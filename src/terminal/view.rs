@@ -7950,8 +7950,8 @@ impl TerminalView {
             true => self.link_roots(cx),
             false => super::search::LinkRoots::default(),
         };
-        let (link, pending) = self.with_link_probe(cx, |probe| {
-            super::search::link_at(&text, click_idx, &roots, files, probe)
+        let ((link, candidates), pending) = self.with_link_probe(cx, |probe| {
+            super::search::link_at_with_candidates(&text, click_idx, &roots, files, probe)
         });
         let link = link.or_else(|| {
             include_loopback.then(|| {
@@ -7979,7 +7979,7 @@ impl TerminalView {
             // Nothing answered. Hand back what the token *said* so a click can
             // say so out loud instead of looking broken.
             None => match files
-                .then(|| super::search::unresolved_candidate(&text, click_idx, roots.style))
+                .then(|| super::search::unresolved_candidate(&candidates, roots.style))
                 .flatten()
             {
                 Some(candidate) => LinkAt::Unresolved { candidate, pending },
