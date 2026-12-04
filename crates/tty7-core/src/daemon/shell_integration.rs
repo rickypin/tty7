@@ -2080,12 +2080,15 @@ fi
         #[test]
         fn real_shells_answer_the_probe_as_themselves() {
             use std::process::Command;
+            let scratch = tempfile::tempdir().expect("tempdir");
+            let runtime = crate::daemon::shell_integration::tests::pwsh_runtime_dir(scratch.path());
             let run = |bin: &str, args: &[&str]| {
                 Command::new(bin)
                     .args(args)
                     .arg("-c")
                     .arg(PROBE_COMMAND)
                     .env("SHELL", format!("/usr/bin/{bin}"))
+                    .env("XDG_RUNTIME_DIR", &runtime)
                     .output()
                     .ok()
             };
@@ -2231,12 +2234,17 @@ fi
             assert_eq!(ps_quote(r"C:\x $y"), r"'C:\x $y'");
         }
 
-        /// A throwaway home for a pwsh run, so no real profile is read.
+        /// A throwaway home for a pwsh run, so no real profile is read, and
+        /// a runtime directory of its own (see `pwsh_runtime_dir`).
         #[cfg(unix)]
         fn pwsh(home: &std::path::Path) -> std::process::Command {
             let mut cmd = std::process::Command::new("pwsh");
             cmd.current_dir(home)
                 .env("HOME", home)
+                .env(
+                    "XDG_RUNTIME_DIR",
+                    crate::daemon::shell_integration::tests::pwsh_runtime_dir(home),
+                )
                 .env("XDG_CONFIG_HOME", home.join(".config"))
                 .env("XDG_DATA_HOME", home.join(".local/share"))
                 .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -2574,6 +2582,32 @@ mod tests {
             .to_string()
     }
 
+    /// A runtime directory of pwsh's own, made under `parent`, for
+    /// `XDG_RUNTIME_DIR`.
+    ///
+    /// On Linux, pwsh 7.6's .NET keeps named-mutex state under
+    /// `$XDG_RUNTIME_DIR/.dotnet/shm`, and creates that directory when it
+    /// starts. Two pwsh processes starting together on a runtime directory
+    /// without it can race to create it, and the loser then fails to make
+    /// anything in it: its `mkdirat` returns ENOENT. PSReadLine takes a named
+    /// mutex at pwsh's first prompt, so the pty test could fail when another
+    /// pwsh test started alongside it on a fresh runtime directory, as on a CI
+    /// runner, where it failed about one run in two. On a Linux host, six pwsh
+    /// processes taking a named mutex at once on one empty runtime directory
+    /// failed in 8 and in 20 tries out of 30; with `.dotnet/shm` already there,
+    /// or with a directory each, in none. Other platforms and .NET versions may
+    /// keep this state elsewhere (macOS usually under `$TMPDIR`), where a
+    /// directory of its own changes nothing.
+    #[cfg(unix)]
+    pub(super) fn pwsh_runtime_dir(parent: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = parent.join("runtime");
+        std::fs::create_dir_all(&dir).expect("runtime dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("runtime dir is private");
+        dir
+    }
+
     #[cfg(unix)]
     fn pwsh_on_path() -> Option<String> {
         let path = std::env::var_os("PATH")?;
@@ -2594,7 +2628,15 @@ mod tests {
             eprintln!("skipping: pwsh not installed");
             return;
         };
-        let injection = setup(Some(&pwsh), &[], false).expect("powershell integration");
+        let mut injection = setup(Some(&pwsh), &[], false).expect("powershell integration");
+        let runtime = tempfile::tempdir().expect("tempdir");
+        injection.env.insert(
+            "XDG_RUNTIME_DIR".into(),
+            pwsh_runtime_dir(runtime.path())
+                .to_str()
+                .expect("runtime dir path is UTF-8")
+                .to_owned(),
+        );
         // From $HOME, so the title's `~` abbreviation is exercised rather than
         // assumed — it is the half that silently did nothing on Unix.
         let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
