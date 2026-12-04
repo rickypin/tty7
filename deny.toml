@@ -1,7 +1,12 @@
 # cargo-deny: what may come into the build, and from where.
 #
-#   cargo deny --locked check bans licenses sources   # CI, on every change
-#   cargo deny --locked check advisories              # advisories.yml, daily
+#   cargo deny --workspace --locked check bans licenses sources   # CI
+#   cargo deny --workspace --locked check advisories              # daily
+#
+# `--workspace`: the root manifest is a package as well as the workspace, and
+# without it only the desktop app's graph is checked, not the CLI's or the
+# server's. The mobile app (mobile/src-tauri) is a workspace of its own with
+# its own lockfile, and is not checked here.
 #
 # Advisories run on a schedule rather than with the rest: a new advisory is
 # published against code that has not changed, and would otherwise turn every
@@ -41,17 +46,22 @@ allow = [
 ]
 confidence-threshold = 0.8
 exceptions = [
-    # Zed's logging and tracing crates are GPL-3.0-or-later, and gpui links
-    # them (gpui -> sum_tree -> ztracing -> zlog), as it does upstream. Using
-    # tty7 is unaffected; a binary handed to someone else carries GPLv3
-    # obligations for these crates. Not taken on for anything new.
-    { allow = ["GPL-3.0-or-later"], crate = "zlog" },
-    { allow = ["GPL-3.0-or-later"], crate = "ztracing" },
-    { allow = ["GPL-3.0-or-later"], crate = "ztracing_macro" },
+    # Zed's logging and tracing crates declare GPL-3.0-or-later, and gpui
+    # depends on them, as it does upstream: gpui -> sum_tree -> ztracing ->
+    # zlog. ztracing_macro is a proc macro and runs only at build time;
+    # ztracing calls into zlog only when built with `--cfg ztracing`, which
+    # tty7 is not. Whether any of their code ends up in a tty7 binary, and
+    # what that means for handing one to someone else, is to be settled
+    # before tty7 binaries are distributed. Pinned to the version reviewed, so
+    # a new one is looked at again. Not taken on for anything new.
+    { allow = ["GPL-3.0-or-later"], crate = "zlog@0.1.0" },
+    { allow = ["GPL-3.0-or-later"], crate = "ztracing@0.1.0" },
+    { allow = ["GPL-3.0-or-later"], crate = "ztracing_macro@0.1.0" },
 ]
 
-# Off: it would skip every crate marked `publish = false`, and that is all of
-# gpui's, not only the workspace's own (which declare Apache-2.0 anyway).
+# Off: it would skip every crate marked `publish = false`, not only the
+# workspace's own (which declare Apache-2.0 anyway) but most of the Zed crates
+# gpui depends on, the three GPL ones above among them.
 # Three crates have no `license` field (gpui_shared_string, gpui_util,
 # tree-sitter-graphql) and are judged by their license files instead, with a
 # warning each.
@@ -68,9 +78,12 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# A git dependency names a rev, not a branch or a tag that can move.
+required-git-spec = "rev"
 # Git dependencies, by repository. The l0ng-ai forks are built from mirrors
 # under rickypin, pinned by rev and tagged `tty7-pin-*` (see Cargo.toml).
-# The rest come in through gpui and proptest, as Zed's own forks.
+# The rest come in through gpui (Zed's own forks) and through proptest (its
+# own repository).
 allow-git = [
     "https://github.com/proptest-rs/proptest",
     "https://github.com/rickypin/alacritty",

@@ -81,7 +81,7 @@ jobs:
         with:
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
-      - run: cargo deny --locked check bans licenses sources
+      - run: cargo deny --workspace --locked check bans licenses sources
 
   # Docs-only PRs skip the Rust jobs: no markdown or docs/ file is compiled in.
   # Workflow-level `paths-ignore` would leave the required checks pending
