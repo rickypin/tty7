@@ -198,8 +198,9 @@ struct Lifecycle<'a> {
 }
 
 /// How long a pane list is waited for. `List` takes the registry's lock and
-/// every pane's, and a daemon wedged on one is what a restart is for: an
-/// unbounded read would hang the restart where it used to go ahead.
+/// every pane's: on a daemon wedged on one, an unbounded read would hang a
+/// restart that used to go ahead without listing. Such a daemon cannot hand
+/// off either; `--hard` is what stops it.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// [`restart`], asking `client` what it serves.
@@ -337,11 +338,14 @@ fn running_panes_within(client: &PaneClient, wait: Duration) -> std::io::Result<
             return Err(std::io::Error::other("the list was abandoned"));
         }
     };
-    Ok(panes
+    let mut running: Vec<u64> = panes
         .into_iter()
         .filter(|pane| pane.alive)
         .map(|pane| pane.pane_id)
-        .collect())
+        .collect();
+    // The registry lists them in no order; the report names them in one.
+    running.sort_unstable();
+    Ok(running)
 }
 
 /// What became of the panes that were running before a restart.
@@ -387,7 +391,12 @@ impl Receipt {
     fn human(&self, after_error: Option<&str>) -> String {
         let before = self.kept.len() + self.lost.len() + self.unverified.len();
         if before == 0 {
-            return "no session was running".to_string();
+            return match after_error {
+                Some(e) => format!(
+                    "no session was running; the panes could not be listed afterwards ({e})"
+                ),
+                None => "no session was running".to_string(),
+            };
         }
         if !self.unverified.is_empty() {
             return format!(
@@ -844,6 +853,11 @@ mod tests {
         assert!(said.contains("not known"), "{said}");
 
         assert_eq!(Receipt::default().human(None), "no session was running");
+        let said = Receipt::default().human(Some("connection refused"));
+        assert!(
+            said.contains("could not be listed afterwards (connection refused)"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -940,20 +954,25 @@ mod tests {
         }
     }
 
-    /// A daemon that cannot restart in place, with a session running: the
+    /// A daemon that cannot restart in place, with sessions running: the
     /// default restart is refused before anything is stopped.
     #[cfg(unix)]
     #[test]
     fn a_daemon_without_the_handoff_is_not_stopped_under_its_sessions() {
         let daemon = FakeDaemon::new(|msg| match msg {
             ClientMsg::Version => Some(version("a", false)),
-            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(7, true), pane(8, false)])),
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![
+                pane(9, true),
+                pane(8, false),
+                pane(7, true),
+            ])),
             other => panic!("not a question for this daemon: {other:?}"),
         });
         let refused = restart_with(&daemon.client(), false, None, &untouchable())
-            .expect_err("a restart would end the session on pane 7")
+            .expect_err("a restart would end the sessions on panes 7 and 9")
             .to_string();
-        assert!(refused.contains("1 session (pane 7)"), "{refused}");
+        // Named in id order, as the registry does not list them in one.
+        assert!(refused.contains("2 sessions (panes 7, 9)"), "{refused}");
         assert_eq!(daemon.asked(), vec![ClientMsg::Version, ClientMsg::List]);
     }
 
@@ -1131,5 +1150,43 @@ mod tests {
 
         let (report, _) = restart_in_place_against(Some(vec![]), None);
         assert_eq!(report.json["sessions_kept"], false, "{}", report.json);
+        assert!(
+            report.human.contains("could not be listed afterwards"),
+            "{}",
+            report.human
+        );
+    }
+
+    /// A daemon that refuses the handoff is left running: nothing is stopped
+    /// or started in its place, and nothing more is asked of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_handoff_leaves_the_server_alone() {
+        let daemon = FakeDaemon::new(|msg| match msg {
+            ClientMsg::Version => Some(version("a", true)),
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true)])),
+            ClientMsg::Handoff { .. } => Some(DaemonMsg::Error("a stop is under way".into())),
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let lifecycle = Lifecycle {
+            server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
+            ..untouchable()
+        };
+        let refused = restart_with(&daemon.client(), false, None, &lifecycle)
+            .expect_err("the handoff was refused")
+            .to_string();
+        assert!(refused.contains("left running"), "{refused}");
+        assert!(refused.contains("a stop is under way"), "{refused}");
+        assert!(
+            matches!(
+                daemon.asked().as_slice(),
+                [
+                    ClientMsg::Version,
+                    ClientMsg::List,
+                    ClientMsg::Handoff { .. }
+                ]
+            ),
+            "asked more of a daemon that refused"
+        );
     }
 }
