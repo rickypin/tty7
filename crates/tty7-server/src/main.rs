@@ -71,17 +71,19 @@ fn main() -> ExitCode {
     {
         #[cfg(unix)]
         {
-            if tty7_core::daemon::spawn::stop() {
+            let stopped = tty7_core::daemon::spawn::stop_outcome();
+            if stopped == tty7_core::daemon::spawn::Stopped::Free {
                 return ExitCode::SUCCESS;
             }
             eprintln!(
                 "tty7-server: a daemon still holds this config directory{}",
-                tty7_core::daemon::spawn::seat_holder_note()
+                stopped.note()
             );
             return ExitCode::FAILURE;
         }
-        // Windows has no seat to check, so a 0 here could not mean what the
-        // flag promises. Its restart uses `--stop`.
+        // On Windows who holds the seat cannot be asked (the lock is a file
+        // opened with no sharing), so a 0 here could not mean what the flag
+        // promises. Its restart uses `--stop`.
         #[cfg(not(unix))]
         {
             eprintln!(

@@ -467,7 +467,12 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     // panes on one socket, an empty pane registry answering the machine tree on
     // the other. That is how a workspace switch came to rebuild live sessions:
     // no error anywhere, just every pane reading as dead. See `singleton`.
-    let _seat = match crate::daemon::singleton::claim() {
+    //
+    // Patiently: the seat reads as taken for a moment while another process
+    // probes it or cleans up under it, and standing down then would leave
+    // nobody serving. A server that really holds it keeps this one waiting a
+    // second before it stands down.
+    let _seat = match crate::daemon::singleton::claim_patiently(std::time::Duration::from_secs(1)) {
         crate::daemon::singleton::Claim::Held(seat) => Some(seat),
         crate::daemon::singleton::Claim::Taken => {
             log::info!("another server already serves this config dir; exiting");

@@ -7,7 +7,7 @@ use serde_json::json;
 use tty7_core::client::PaneClient;
 use tty7_core::core::config;
 use tty7_core::daemon::protocol::FEATURE_HANDOFF;
-use tty7_core::daemon::spawn;
+use tty7_core::daemon::spawn::{self, Stopped};
 
 use crate::commands::{Outcome, Report};
 
@@ -99,7 +99,7 @@ pub fn stop() -> Result<Outcome> {
         // Answering nothing is not the same as being gone: a stranded server
         // (#667) still holds the seat, and stop is the verb people reach for
         // to clear it. Only a free seat means there is truly nothing to stop.
-        use tty7_core::daemon::singleton::{Seat, seat, seat_among};
+        use tty7_core::daemon::singleton::{Seat, seat};
 
         // A seat held by a process nothing names is still held: not "not
         // running", and nothing `stop` can reap either.
@@ -113,34 +113,38 @@ pub fn stop() -> Result<Outcome> {
             Seat::HeldBy(pid) => Some(pid),
             Seat::HeldByUnnamed => None,
         };
-        spawn::stop();
-        // Compared against the pid, not mere occupancy: a fresh daemon may
-        // legitimately claim the freed seat in this very window, and it is
-        // not the thing this command failed to stop.
-        let still_held = match seat_among(stranded.as_slice()) {
-            Seat::Free => false,
-            Seat::HeldBy(pid) => Some(pid) == stranded,
-            Seat::HeldByUnnamed => stranded.is_none(),
+        // The target is the holder found here, and no later one: a fresh
+        // daemon may legitimately claim the freed seat in the meantime, and
+        // it is not the thing this command set out to stop.
+        return match spawn::stop_target(stranded) {
+            Stopped::Free => report(
+                match stranded {
+                    Some(pid) => format!("stopped a stranded server (pid {pid})"),
+                    None => "stopped a stranded server".to_string(),
+                },
+                json!({ "stopped": true, "stranded": true, "pid": stranded }),
+            ),
+            Stopped::Replaced(by) => report(
+                format!(
+                    "stopped a stranded server; pid {by} has claimed the seat since, and serves"
+                ),
+                json!({ "stopped": true, "stranded": true, "pid": stranded, "replaced_by": by }),
+            ),
+            held @ (Stopped::Held(_) | Stopped::Unrecognised(_)) => {
+                bail!("the stranded server could not be reaped{}", held.note())
+            }
         };
-        if still_held {
-            bail!(
-                "the stranded server could not be reaped{}",
-                spawn::seat_holder_note()
-            );
+    }
+    match spawn::stop_outcome() {
+        Stopped::Free => report("stopped", json!({ "stopped": true })),
+        Stopped::Replaced(by) => report(
+            format!("stopped; pid {by} has claimed the seat since, and serves"),
+            json!({ "stopped": true, "replaced_by": by }),
+        ),
+        held @ (Stopped::Held(_) | Stopped::Unrecognised(_)) => {
+            bail!("the server did not shut down on request{}", held.note())
         }
-        return report(
-            match stranded {
-                Some(pid) => format!("stopped a stranded server (pid {pid})"),
-                None => "stopped a stranded server".to_string(),
-            },
-            json!({ "stopped": true, "stranded": true, "pid": stranded }),
-        );
     }
-    spawn::stop();
-    if running() {
-        bail!("the server did not shut down on request");
-    }
-    report("stopped", json!({ "stopped": true }))
 }
 
 pub fn restart(hard: bool) -> Result<Outcome> {

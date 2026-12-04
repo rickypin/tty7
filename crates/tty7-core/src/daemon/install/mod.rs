@@ -385,8 +385,8 @@ pub const PROTOCOL_FLAG: &str = "--protocol";
 /// stale pidfile there can name another process called `tty7-server-*`, and
 /// one build always reports success. A build that predates this flag does not
 /// know it and fails, and the restart stops there rather than trusting it.
-/// Unix only: on Windows, where there is no seat to check, the server refuses
-/// it, and the restart still uses `--stop`.
+/// Unix only: on Windows, where who holds the seat cannot be asked, the
+/// server refuses it, and the restart still uses `--stop`.
 pub const STOP_INSTANCE_FLAG: &str = "--stop-instance";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1317,8 +1317,8 @@ impl<'a> Installer<'a> {
                 return Err(InstallError::Launch {
                     reason: format!(
                         "could not stop the remote daemon with {}: {reason}. An installed \
-                         server older than this client cannot stop it safely; reinstalling \
-                         the server replaces it",
+                         server older than this client cannot stop it safely; updating the \
+                         remote server, which uploads this build's over it, replaces it",
                         paths.binary
                     ),
                 });
