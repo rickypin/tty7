@@ -527,21 +527,31 @@ mod tests {
         );
     }
 
-    /// In a directory of its own: the shared temp directory also holds the
-    /// files other test processes are between creating and unlinking.
+    /// Listed in a directory of its own: the shared temp directory also holds
+    /// the files other test processes are between creating and unlinking.
     #[test]
     fn the_staged_file_has_no_name_to_read_it_by() {
+        let links = |file: &std::fs::File| {
+            std::os::unix::fs::MetadataExt::nlink(&file.metadata().expect("fstat"))
+        };
+        let staged = anonymous_file().expect("temp file");
+        assert_eq!(
+            links(&staged),
+            0,
+            "the staged file is still linked under some name"
+        );
+        drop(staged);
+
         let dir = tempfile::tempdir().expect("a directory of its own");
         let file = anonymous_file_in(dir.path()).expect("temp file");
-        assert_eq!(
-            std::os::unix::fs::MetadataExt::nlink(&file.metadata().expect("fstat")),
-            0,
-            "the file is still linked under some name"
-        );
+        assert_eq!(links(&file), 0, "the file is still linked under some name");
+        // By prefix: a network filesystem can keep a name of its own for an
+        // unlinked file that is still open.
         let leaked: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read the directory")
             .flatten()
             .map(|e| e.file_name())
+            .filter(|name| name.to_string_lossy().starts_with("tty7-handoff-"))
             .collect();
         assert!(
             leaked.is_empty(),

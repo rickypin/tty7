@@ -6902,7 +6902,8 @@ mod tests {
 
     /// A route whose daemon promised to echo every resize, over a socket pair
     /// the test plays the daemon on. The switch tests build the same route
-    /// against a real pane.
+    /// against a real pane. The daemon's end has no read timeout of its own:
+    /// read it through `resize_within`, which sets one.
     fn echoing_pair() -> (RemoteTerminal, UnixStream) {
         let (client_side, daemon_side) = UnixStream::pair().unwrap();
         let mut term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
@@ -6963,9 +6964,12 @@ mod tests {
             .checked_sub(RESIZE_ECHO_GRACE + std::time::Duration::from_millis(1));
     }
 
+    /// As long as `next_resize` waits: the echo is applied on the pane's
+    /// reader thread, which a loaded machine holds up as it does the sender.
     fn wait_for_columns(term: &RemoteTerminal, cols: usize) {
         use alacritty_terminal::grid::Dimensions as _;
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             if term.term.lock().columns() == cols {
                 return;
             }
@@ -6986,7 +6990,15 @@ mod tests {
         use alacritty_terminal::grid::Dimensions as _;
 
         let (mut term, mut daemon_side) = echoing_pair();
+        let before = std::time::Instant::now();
         term.resize(TermSize::new(120, 30), 8, 17);
+        // The grace runs from the send; `just_sent_a_resize` below stands in
+        // for how long ago that was, not for whether it was recorded.
+        assert!(
+            term.resize_sent_at
+                .is_some_and(|at| at >= before && at <= std::time::Instant::now()),
+            "resize() did not record the frame it just sent"
+        );
         assert_eq!(next_resize(&mut daemon_side), Some((120, 30)));
 
         // Every frame asks again. While the echo can still be on its way that
