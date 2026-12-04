@@ -1071,13 +1071,15 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
 #[cfg(all(test, unix))]
 #[test]
 fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
-    use std::os::unix::net::UnixListener;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
     let dir = tempfile::tempdir().unwrap();
     crate::core::config::set_config_dir(dir.path().to_path_buf());
-    let path = transport::socket_path_for(dir.path());
+    // Bound where a daemon of this directory binds, and where `answers_by`
+    // connects: `transport::bind`, not a path worked out here.
+    let bind = || transport::bind().unwrap();
+    let unbind = transport::remove_stale_endpoint;
     let reply = || {
         let mut frame = Vec::new();
         DaemonMsg::Version(DaemonVersion {
@@ -1108,18 +1110,27 @@ fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
     // Answering: heard, well before the deadline.
     // Every connection is answered, not only the first: on a loaded machine
     // this thread can get to the first after the handshake on it has timed
-    // out, and the answer has to be there for the next.
-    let listener = UnixListener::bind(&path).unwrap();
+    // out, and the answer has to be there for the next. It looks for the
+    // next one without blocking, so it ends when told to.
+    let listener = bind();
+    listener.set_nonblocking(true).unwrap();
     let frame = reply();
     let heard = Arc::new(AtomicBool::new(false));
     let server = std::thread::spawn({
         let heard = heard.clone();
         move || {
-            for conn in listener.incoming() {
-                if heard.load(Ordering::SeqCst) {
-                    return;
-                }
-                let Ok(mut conn) = conn else { continue };
+            while !heard.load(Ordering::SeqCst) {
+                let mut conn = match listener.accept() {
+                    Ok((conn, _)) => conn,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                // Accepted from a non-blocking listener, which a BSD socket
+                // passes on.
+                conn.set_nonblocking(false).unwrap();
                 if let Ok(msg) = ClientMsg::read(&mut conn) {
                     assert_eq!(msg, ClientMsg::Version);
                     let _ = io::Write::write_all(&mut conn, &frame);
@@ -1127,22 +1138,28 @@ fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
             }
         }
     });
-    assert!(answers_by(Instant::now() + Duration::from_secs(10)));
+    if !answers_by(Instant::now() + Duration::from_secs(10)) {
+        panic!(
+            "a server that answers was not heard: endpoint {} (exists: {}), connect_now: {:?}",
+            transport::endpoint_display(),
+            transport::endpoint_exists(),
+            transport::connect_now().map(|_| ()),
+        );
+    }
     heard.store(true, Ordering::SeqCst);
-    let _ = std::os::unix::net::UnixStream::connect(&path);
     server.join().unwrap();
-    std::fs::remove_file(&path).unwrap();
+    unbind();
 
     // Listening, never accepting: connects complete out of the backlog, and
     // the version asked for never comes.
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = bind();
     gave_up("a server that never answers");
     drop(listener);
-    std::fs::remove_file(&path).unwrap();
+    unbind();
 
     // Answering a byte at a time, each well inside a handshake timeout: the
     // whole reply arrives long after the deadline.
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = bind();
     let frame = reply();
     std::thread::spawn(move || {
         let Ok((mut conn, _)) = listener.accept() else {
@@ -1157,7 +1174,7 @@ fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
         }
     });
     gave_up("a reply that trickles in");
-    let _ = std::fs::remove_file(&path);
+    unbind();
 
     // Nobody listening at all.
     gave_up("an endpoint nobody listens on");
