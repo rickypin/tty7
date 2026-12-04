@@ -1012,6 +1012,12 @@ mod tests {
             );
         }
         assert!(detail.contains("9.0 MiB"), "{detail}");
+        // The URL and the path carry the version too: the version line is
+        // the one that pairs it with the asset.
+        assert!(
+            detail.contains(&format!("{} ({})", request.version, request.asset)),
+            "the version line gives the request's version: {detail}"
+        );
         assert_eq!(
             install_title(&request),
             t_fmt(

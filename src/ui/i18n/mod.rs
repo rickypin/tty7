@@ -1825,6 +1825,7 @@ l10n_keys! {
     CmdUpdateRemoteServerSubtitle,
     AppLocalServerAlreadyCurrent,
     RemoteUpdateBody,
+    RemoteUpdateBodyWsl,
     RemoteUpdateNeedsLocalServer,
     // ---- The right panel's GitHub tab ----
     GitHubIssues,

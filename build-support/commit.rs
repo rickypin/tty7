@@ -13,8 +13,9 @@
 // When this runs again: when any of `sources` changes, or the commit does
 // (HEAD, or the branch it names). That keeps `modified` true to the sources.
 // A change to them rebuilds the binary anyway; a commit rebuilds it once
-// more, to carry the new commit. A commit on another branch, in another
-// worktree, does not.
+// more, to carry the new commit. With the files ref store, a commit on
+// another branch, in another worktree, does not; with reftable, whose table
+// list every worktree shares, it can.
 //
 // `sources` are watched whole, a crate's tests included: a change to a file
 // that does not go into the binary still reads as `modified`. That errs on

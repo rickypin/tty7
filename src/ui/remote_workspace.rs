@@ -171,6 +171,29 @@ pub(crate) fn mismatch_action_key(refusal: &str) -> L10nKey {
     }
 }
 
+/// What the palette's "Update tty7 server" asks before it ends every session
+/// on `target`. The local daemon carries the update out
+/// ([`crate::daemon::install`]), so the server it puts there is the one
+/// shipped beside that daemon or, over SSH and with none shipped, the release
+/// of the daemon's version (`daemon_build`), which need not be this app's. A
+/// WSL distribution takes only a shipped server, and is never sent to GitHub.
+pub(crate) fn update_body(target: &RemoteTarget, label: &str, daemon_build: &str) -> String {
+    match target {
+        RemoteTarget::Wsl { .. } => t_fmt(L10nKey::RemoteUpdateBodyWsl, &[("machine", label)]),
+        _ => t_fmt(
+            L10nKey::RemoteUpdateBody,
+            &[
+                ("machine", label),
+                ("build", daemon_build),
+                (
+                    "release",
+                    &crate::daemon::install::asset::release_tag(daemon_build),
+                ),
+            ],
+        ),
+    }
+}
+
 /// One line for an install in flight — bytes moved, or the wait for the far end
 /// to come back up. Shared by the switcher's progress bar and the strip's, so a
 /// user watching both is not told two different things.
@@ -1046,9 +1069,12 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !crate::daemon::spawn::local_daemon_supports(
+        // The local daemon carries the update out, with the server shipped
+        // beside it or, over SSH, the release of its own version: the prompt
+        // names that, not this app's, which can be a different build.
+        let Some(daemon_build) = crate::daemon::spawn::local_daemon_build_with(
             crate::daemon::protocol::FEATURE_UPDATE_SERVER,
-        ) {
+        ) else {
             window.push_notification(
                 t_fmt(
                     L10nKey::RemoteUpdateNeedsLocalServer,
@@ -1057,22 +1083,12 @@ impl Tty7App {
                 cx,
             );
             return;
-        }
+        };
+        let body = update_body(&target, &label, &daemon_build);
         let answer = window.prompt(
             PromptLevel::Warning,
             &t_fmt(L10nKey::RemoteMismatchTitle, &[("machine", &label)]),
-            Some(&t_fmt(
-                L10nKey::RemoteUpdateBody,
-                &[
-                    ("machine", &label),
-                    (
-                        "release",
-                        &crate::daemon::install::asset::release_tag(
-                            crate::daemon::install::client_version(),
-                        ),
-                    ),
-                ],
-            )),
+            Some(&body),
             &crate::ui::confirm_answers(
                 t(L10nKey::RemoteMismatchReplaceServer),
                 t(L10nKey::Cancel),
@@ -2911,6 +2927,52 @@ pub(crate) fn workspace_is_preempted(cx: &gpui::App, workspace: WorkspaceId) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The update names the release the local daemon downloads, of its own
+    /// version, not this app's: a GUI that kept an older daemon would
+    /// otherwise promise one release and install another. A WSL
+    /// distribution is never promised a download, in any language.
+    #[test]
+    fn the_update_prompt_names_what_the_local_daemon_installs() {
+        let ssh = RemoteTarget::Alias {
+            alias: "build-box".into(),
+        };
+        let wsl = RemoteTarget::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let app_release =
+            crate::daemon::install::asset::release_tag(crate::daemon::install::client_version());
+        assert_ne!(
+            app_release, "v26.9.4",
+            "the fixture needs a different build"
+        );
+
+        for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(lang.code);
+            let older = update_body(&ssh, "build-box", "26.9.4");
+            assert!(
+                older.contains("v26.9.4") && older.matches("26.9.4").count() == 2,
+                "{}: {older}",
+                lang.code
+            );
+            assert!(!older.contains(&app_release), "{}: {older}", lang.code);
+            let fork = update_body(&ssh, "build-box", "26.10.0+rp.1");
+            assert!(
+                fork.contains("v26.10.0") && !fork.contains("v26.10.0+"),
+                "{}: build metadata stays out of the release: {fork}",
+                lang.code
+            );
+
+            let distro = update_body(&wsl, "Ubuntu", "26.9.4");
+            assert!(
+                !distro.contains("GitHub") && !distro.contains("v26.9.4"),
+                "{}: {distro}",
+                lang.code
+            );
+            assert!(!distro.contains('{'), "{}: {distro}", lang.code);
+        }
+        crate::ui::i18n::set_locale("en");
+    }
 
     /// The per-workspace relink clock: a miss puts the workspace on the next
     /// backoff step, panes all found their way back retires the entry — so a
