@@ -28,9 +28,11 @@ that would make the output ambiguous, or a PATH with no `.rs` files.
 Guessing past such input could hide production code.
 
 --allow TEXT holds `PATH|SUBSTRING` lines (`#` comments, blank lines
-ignored). A hit on PATH whose code contains SUBSTRING is not reported;
-`PATH|*` exempts the whole file. Comments are blanked first, so a
-SUBSTRING that appears only in a comment exempts nothing.
+ignored). A line of PATH is not reported when every pattern match on it lies
+inside an occurrence of one of PATH's SUBSTRINGs, so an exempted call does
+not cover a second, different one beside it. `PATH|*` exempts the whole
+file. Comments are blanked first, so a SUBSTRING that appears only in a
+comment exempts nothing.
 """
 
 import argparse
@@ -39,7 +41,10 @@ import os
 import re
 import sys
 
-NON_ASCII = r"[^\x00-\x7f]"
+# Rust's whitespace (Pattern_White_Space): ASCII's, plus five non-ASCII
+# characters that must not be read as part of an identifier.
+WS = r"\t\n\x0b\x0c\r\x20\x85\u200e\u200f\u2028\u2029"
+NON_ASCII = r"[^\x00-\x7f\x85\u200e\u200f\u2028\u2029]"
 IDENT_START = rf"(?:[A-Za-z_]|{NON_ASCII})"
 IDENT_CONT = rf"(?:\w|{NON_ASCII})"
 # A literal may carry an identifier suffix (`1u8`, and in macro input any
@@ -48,7 +53,7 @@ IDENT_CONT = rf"(?:\w|{NON_ASCII})"
 SUFFIX = re.compile(rf"{IDENT_START}{IDENT_CONT}*")
 TOKEN = re.compile(
     rf"""
-      (?P<ws>\s+)
+      (?P<ws>[{WS}]+)
     | (?P<line_comment>//[^\n]*)
     | (?P<block_comment>/\*)
     | (?P<raw_str>(?:br|cr|r)(?P<hashes>\#*)")
@@ -56,14 +61,16 @@ TOKEN = re.compile(
     | (?P<char>b?'(?:\\(?:x[0-9a-fA-F]{{2}}|u\{{[0-9a-fA-F_]*\}}|.)|[^\\'\n])')
     | (?P<lifetime>'(?:r\#)?{IDENT_START}{IDENT_CONT}*)
     | (?P<ident>(?:r\#)?{IDENT_START}{IDENT_CONT}*)
-    | (?P<number>\d{IDENT_CONT}*)
+    | (?P<number>[0-9]{IDENT_CONT}*)
     | (?P<punct>.)
     """,
     re.VERBOSE | re.DOTALL,
 )
 STRING_BODY = re.compile(r'(?:[^"\\]|\\.)*"', re.DOTALL)
 BLOCK_COMMENT_PART = re.compile(r"/\*|\*/")
-SHEBANG_LOOKAHEAD = re.compile(r"(?:\s+|//[^\n]*|/\*.*?\*/)*", re.DOTALL)
+# Doc comments, which rustc does not skip when deciding whether `#!` opens a
+# shebang: `///` but not `////`, `//!`, `/**` but not `/***` or `/**/`, `/*!`.
+DOC_COMMENT = re.compile(r"///(?!/)|//!|/\*\*(?![*/])|/\*!")
 OPEN = {"(": ")", "[": "]", "{": "}"}
 CLOSE = set(OPEN.values())
 
@@ -74,19 +81,51 @@ class Refused(Exception):
         self.offset = offset
 
 
+def block_comment_end(src, start, pos):
+    """End of the (nested) block comment opened at `start`; `pos` is past
+    its `/*`."""
+    depth = 1
+    while depth:
+        part = BLOCK_COMMENT_PART.search(src, pos)
+        if not part:
+            raise Refused(start, "block comment never closes")
+        depth += 1 if part.group() == "/*" else -1
+        pos = part.end()
+    return pos
+
+
+def is_shebang(src, pos):
+    """rustc's rule: `#!` at `pos` starts a shebang line unless the first
+    token after it, skipping whitespace and comments other than doc comments,
+    is `[`, which makes it an inner attribute."""
+    if not src.startswith("#!", pos):
+        return False
+    pos += 2
+    while pos < len(src):
+        m = TOKEN.match(src, pos)
+        kind = m.lastgroup
+        if kind == "ws":
+            pos = m.end()
+        elif kind in ("line_comment", "block_comment") and not DOC_COMMENT.match(src, pos):
+            pos = m.end() if kind == "line_comment" else block_comment_end(src, pos, m.end())
+        else:
+            return m.group() != "["
+    return True
+
+
 def tokenize(src):
     """Returns (tokens, comments): tokens as (text, start, end) with literals
-    as the placeholder `<lit>`, comments as (start, end) spans."""
+    as the placeholder `<lit>`, comments as (start, end) spans. A leading
+    byte order mark and a shebang line count as comments."""
     tokens, comments = [], []
     pos, n = 0, len(src)
-    # A first line starting `#!` is a shebang, unless it opens an inner
-    # attribute (`#![`, possibly with whitespace or comments before the `[`).
-    if src.startswith("#!"):
-        after = SHEBANG_LOOKAHEAD.match(src, 2).end()
-        if not src.startswith("[", after):
-            pos = src.find("\n")
-            pos = n if pos < 0 else pos
-            comments.append((0, pos))
+    if src.startswith("\ufeff"):
+        comments.append((0, 1))
+        pos = 1
+    if is_shebang(src, pos):
+        start, pos = pos, src.find("\n", pos)
+        pos = n if pos < 0 else pos
+        comments.append((start, pos))
     while pos < n:
         m = TOKEN.match(src, pos)
         kind = m.lastgroup
@@ -99,13 +138,7 @@ def tokenize(src):
             comments.append((start, pos))
             continue
         if kind == "block_comment":
-            depth = 1
-            while depth:
-                part = BLOCK_COMMENT_PART.search(src, pos)
-                if not part:
-                    raise Refused(start, "block comment never closes")
-                depth += 1 if part.group() == "/*" else -1
-                pos = part.end()
+            pos = block_comment_end(src, start, pos)
             comments.append((start, pos))
             continue
         if kind == "raw_str":
@@ -278,12 +311,25 @@ def scan_file(path, pattern, allowed):
         k = bisect.bisect_right(span_starts, first) - 1
         if k >= 0 and last < spans[k][1]:
             continue
-        if not pattern.search(code):
-            continue
-        if exempt_whole_file or any(sub in code for sub in allowed):
+        if exempt_whole_file or not has_unexempted_match(code, pattern, allowed):
             continue
         hits.append((number, code))
     return hits
+
+
+def has_unexempted_match(code, pattern, allowed):
+    """Whether some pattern match in `code` lies outside every occurrence of
+    the allowed substrings."""
+    covers = []
+    for sub in allowed:
+        at = code.find(sub)
+        while at >= 0:
+            covers.append((at, at + len(sub)))
+            at = code.find(sub, at + 1)
+    return any(
+        not any(lo <= m.start() and m.end() <= hi for lo, hi in covers)
+        for m in pattern.finditer(code)
+    )
 
 
 def line_of(path, offset):
