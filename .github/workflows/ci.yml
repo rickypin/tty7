@@ -158,9 +158,27 @@ jobs:
       # to be re-discarded before every commit. The release workflow locks its
       # build too; only nightly stays unlocked, because it stamps Cargo.toml's
       # version and relies on cargo refreshing the lock's own root entry.
+      #
+      # Linux and macOS build, and below test, through scripts/test.sh, the
+      # same sandboxed entry point used locally: same steps, same flags. It also
+      # takes `-D warnings` into its `--config`. Windows keeps the bare
+      # commands until it leaves CI.
+      - name: Install cargo-nextest
+        if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Build
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
         # Cold-cache builds have been observed at ~10 min; warm ones at ~90s.
+        # 35 minutes: test.sh's own 30-minute limit for the step, plus margin,
+        # so the script reports a hang before Actions kills the job.
+        timeout-minutes: 35
+        run: bash scripts/test.sh --target ${{ matrix.target }} build
+
+      - name: Build (Windows)
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Windows'
         timeout-minutes: 30
         run: cargo build --locked --config "${{ env.DENY_WARNINGS }}" --target ${{ matrix.target }}
 
@@ -189,7 +207,9 @@ jobs:
 
       # `cargo test` has no timeout of its own, so one hung test is
       # indistinguishable from a slow suite until the job hits GitHub's six-hour
-      # limit. The suite intermittently hangs here — roughly one run in ten, on
+      # limit. (On Linux and macOS, nextest now gives every test its own timeout
+      # — .config/nextest.toml — so a hang fails as one named test; the step
+      # timeouts stay as the backstop.) The suite intermittently hangs here — roughly one run in ten, on
       # any branch, while the same commit passes on a re-run — and every time it
       # did, the job held a runner slot for hours and reported nothing.
       #
@@ -198,15 +218,28 @@ jobs:
       # further is ever written.
       #
       # The step's honest budget is small: ~75s warm and ~3.5 min when this step
-      # also has to compile the test targets, on every platform. 20 minutes is
-      # pure headroom, so a trip means a hang, not a slow runner.
+      # also has to compile the test targets, on every platform. Windows's 20
+      # minutes are pure headroom, so a trip means a hang, not a slow runner.
+      # Linux and macOS get test.sh's per-step limits plus a margin instead.
       - name: Test
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
+        # test.sh's limits for these steps add up to 30 minutes (20 + 5 + 5).
+        timeout-minutes: 35
+        run: bash scripts/test.sh --target ${{ matrix.target }} nextest e2e doc
+
+      - name: Test desktop updater
+        if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
+        # test.sh stops the step at 7 minutes.
+        timeout-minutes: 10
+        run: bash scripts/test.sh --target ${{ matrix.target }} updater
+
+      - name: Test (Windows)
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Windows'
         timeout-minutes: 20
         run: cargo test --locked --config "${{ env.DENY_WARNINGS }}" --target ${{ matrix.target }}
 
-      - name: Test desktop updater
-        if: needs.changes.outputs.code == 'true'
+      - name: Test desktop updater (Windows)
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Windows'
         timeout-minutes: 10
         run: cargo test --locked --config "${{ env.DENY_WARNINGS }}" --features updater --bin tty7-updater --target ${{ matrix.target }}
 

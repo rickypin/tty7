@@ -1295,12 +1295,21 @@ mod detail_gpui_tests {
         // What the graph hands over: a row it already holds. The subject is
         // deliberately not the real one, so a `git show` behind our back would
         // overwrite it and show up here.
-        let mut seed = tty7_core::core::git::log::load_commit(
-            &*tty7_core::host::local::LocalHost::new(),
-            &root,
-            &head,
-        )
-        .expect("the scratch repo answers");
+        // Read off this thread: `panel_on` made it the UI thread, where a
+        // Host call trips `guard_off_ui`.
+        let mut seed = {
+            let (root, head) = (root.clone(), head.clone());
+            std::thread::spawn(move || {
+                tty7_core::core::git::log::load_commit(
+                    &*tty7_core::host::local::LocalHost::new(),
+                    &root,
+                    &head,
+                )
+            })
+            .join()
+            .unwrap()
+            .expect("the scratch repo answers")
+        };
         seed.summary = "what the graph already knew".into();
         app.update_in(&mut vcx, |app, _, cx| {
             app.open_commit_detail(repo.clone(), head.clone(), Some(seed), cx)

@@ -1,0 +1,21 @@
+# cargo-nextest settings. Run the suite through `scripts/test.sh`, which also
+# sandboxes it; a bare `cargo nextest run` from a real login would let tests
+# reach the real config dir, agent hooks and ssh agent.
+
+[store]
+dir = "target/nextest"
+
+[profile.default]
+# What failed is reported as failed. A test that passes on a second try has a
+# bug, and a retry would hide it.
+retries = 0
+# Run everything, so one failure does not hide another.
+fail-fast = false
+# Each test gets its own timeout: flagged as slow after 60s, killed after 180s.
+# A hang is then one named failure, not a job that sits to its step timeout.
+# The slowest test takes well under 60s on CI.
+slow-timeout = { period = "60s", terminate-after = 3 }
+# `cli_e2e` (harness = false) runs its cases against one shared daemon and
+# does not speak libtest's `--list` protocol, so nextest cannot list or run it.
+# `scripts/test.sh` runs it with `cargo test` instead.
+default-filter = "not binary(cli_e2e)"
