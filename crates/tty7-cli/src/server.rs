@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 use tty7_core::client::PaneClient;
 use tty7_core::core::config;
-use tty7_core::daemon::protocol::{FEATURE_HANDOFF, PaneInfo};
+use tty7_core::daemon::protocol::FEATURE_HANDOFF;
 use tty7_core::daemon::spawn::{self, Stopped};
 
 use crate::commands::{Outcome, Report};
@@ -173,31 +173,68 @@ fn stopped_for_good() -> Result<()> {
 pub fn restart(hard: bool) -> Result<Outcome> {
     // Settled before the version probe, as in `stop`.
     let target = spawn::daemon_to_stop();
-    restart_with(&PaneClient::local(), hard, target)
+    restart_with(
+        &PaneClient::local(),
+        hard,
+        target,
+        &Lifecycle {
+            server_exe: &server_exe,
+            start: &start_reaping,
+            stop_and_start: &stop_and_start,
+        },
+    )
 }
 
-/// [`restart`], asking `client` what it serves. The stop and the start act on
-/// the config directory's server, which `client` is everywhere but a test.
-fn restart_with(client: &PaneClient, hard: bool, target: Option<u32>) -> Result<Outcome> {
+/// What a restart does other than ask the daemon through its client: find the
+/// server binary, and start and stop the config directory's server. A test
+/// stands in for these, so that a restart that goes wrong in one cannot reach
+/// a real server.
+struct Lifecycle<'a> {
+    server_exe: &'a dyn Fn() -> Result<PathBuf>,
+    /// [`start_reaping`].
+    start: &'a dyn Fn(Option<u32>) -> Result<Outcome>,
+    /// [`stop_and_start`].
+    stop_and_start: &'a dyn Fn(Option<u32>, &str, &str) -> Result<Outcome>,
+}
+
+/// How long a pane list is waited for. `List` takes the registry's lock and
+/// every pane's, and a daemon wedged on one is what a restart is for: an
+/// unbounded read would hang the restart where it used to go ahead.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// [`restart`], asking `client` what it serves.
+fn restart_with(
+    client: &PaneClient,
+    hard: bool,
+    target: Option<u32>,
+    lifecycle: &Lifecycle,
+) -> Result<Outcome> {
     let Ok(old) = client.version() else {
-        return start_reaping(target);
+        return (lifecycle.start)(target);
     };
     if !hard && old.has_feature(FEATURE_HANDOFF) {
-        return restart_in_place(client, &old);
+        return restart_in_place(client, &old, lifecycle);
     }
     // Either `--hard`, or a daemon that cannot replace itself in place —
     // Windows, or a build from before the handoff existed. Stopping is the
     // only restart that daemon has, and it ends every session on it. The
     // default restart promises sessions kept, so without `--hard` it goes
     // ahead only when there is no session to end.
-    if !hard {
-        nothing_to_end(client.list())?;
-    }
-    let how = if hard {
-        "stopped and started"
+    if hard {
+        (lifecycle.stop_and_start)(target, "stopped and started", "sessions ended")
     } else {
-        "stopped and started (this server cannot restart in place, and no session was running)"
-    };
+        nothing_to_end(running_panes(client))?;
+        (lifecycle.stop_and_start)(
+            target,
+            "stopped and started (this server cannot restart in place)",
+            "no session was running when checked",
+        )
+    }
+}
+
+/// Stops the config directory's server and starts one; `how` and `sessions`
+/// open the report.
+fn stop_and_start(target: Option<u32>, how: &str, sessions: &str) -> Result<Outcome> {
     match spawn::stop_target(target) {
         // The daemon found before is gone and the seat was free: a daemon
         // holding it by the time `start` looks claimed it since, and is not
@@ -221,7 +258,7 @@ fn restart_with(client: &PaneClient, hard: bool, target: Option<u32>) -> Result<
             }
             return report(
                 format!(
-                    "stopped; sessions ended; pid {by} has claimed the seat since, and a server \
+                    "stopped; {sessions}; pid {by} has claimed the seat since, and a server \
                      answers"
                 ),
                 json!({
@@ -238,7 +275,7 @@ fn restart_with(client: &PaneClient, hard: bool, target: Option<u32>) -> Result<
     }
     match start_reaping(None)? {
         Outcome::Report(r) => report(
-            format!("{how}; sessions ended; {}", r.human),
+            format!("{how}; {sessions}; {}", r.human),
             json!({
                 "restarted": true,
                 "in_place": false,
@@ -250,21 +287,16 @@ fn restart_with(client: &PaneClient, hard: bool, target: Option<u32>) -> Result<
     }
 }
 
-/// Refuses a restart that would end sessions without `--hard`: one or more
-/// panes running, or no list to tell.
-fn nothing_to_end(listed: std::io::Result<Vec<PaneInfo>>) -> Result<()> {
-    let panes = listed.map_err(|e| {
+/// Refuses a restart that would end sessions without `--hard`: a pane
+/// running, or no list to tell.
+fn nothing_to_end(listed: std::io::Result<Vec<u64>>) -> Result<()> {
+    let running = listed.map_err(|e| {
         anyhow::anyhow!(
             "this server cannot restart in place, and its panes could not be listed to tell \
              whether a restart would end sessions: {e} — `tty7 server restart --hard` stops \
              and starts it, ending every session"
         )
     })?;
-    let running: Vec<u64> = panes
-        .iter()
-        .filter(|pane| pane.alive)
-        .map(|pane| pane.pane_id)
-        .collect();
     if !running.is_empty() {
         bail!(
             "this server cannot restart in place, so a restart would end {} ({}) — \
@@ -276,29 +308,31 @@ fn nothing_to_end(listed: std::io::Result<Vec<PaneInfo>>) -> Result<()> {
     Ok(())
 }
 
-/// A pane that was running before a restart in place, and whether this
-/// machine holds its pty. Only those cross: the daemon closes the others,
-/// native-SSH panes whose pty is on the far host, at the exec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Running {
-    id: u64,
-    /// `None` when the daemon cannot say: a build from before it could.
-    local_pty: Option<bool>,
+/// The ids of the panes running on the server now, waited for up to
+/// [`LIST_TIMEOUT`].
+fn running_panes(client: &PaneClient) -> std::io::Result<Vec<u64>> {
+    running_panes_within(client, LIST_TIMEOUT)
 }
 
-fn running_panes(client: &PaneClient) -> std::io::Result<Vec<Running>> {
-    Ok(client
-        .list()?
+/// [`running_panes`], waited for up to `wait`.
+fn running_panes_within(client: &PaneClient, wait: Duration) -> std::io::Result<Vec<u64>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asking = client.clone();
+    // Left behind if it never answers: the command ends soon after, and the
+    // thread with it.
+    std::thread::spawn(move || {
+        let _ = tx.send(asking.list());
+    });
+    let panes = rx.recv_timeout(wait).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer within {wait:?}"),
+        ))
+    })?;
+    Ok(panes
         .into_iter()
         .filter(|pane| pane.alive)
-        .map(|pane| Running {
-            id: pane.pane_id,
-            local_pty: client
-                .procs(pane.pane_id)
-                .ok()
-                .and_then(|procs| procs.context)
-                .map(|context| context.local_pty),
-        })
+        .map(|pane| pane.pane_id)
         .collect())
 }
 
@@ -309,8 +343,6 @@ struct Receipt {
     kept: Vec<u64>,
     /// Running before and not after: no longer listed, or listed as ended.
     lost: Vec<u64>,
-    /// Of `lost`, the ones with no pty on this machine.
-    lost_without_local_pty: Vec<u64>,
     /// Running before, with no list afterwards to look them up in.
     unverified: Vec<u64>,
 }
@@ -318,20 +350,13 @@ struct Receipt {
 impl Receipt {
     /// `after` is `None` when it could not be listed. Panes that appear only
     /// after are not the restart's to answer for, and are left out.
-    fn of(before: &[Running], after: Option<&[PaneInfo]>) -> Receipt {
+    fn of(before: &[u64], after: Option<&[u64]>) -> Receipt {
         let mut receipt = Receipt::default();
-        for pane in before {
-            let Some(after) = after else {
-                receipt.unverified.push(pane.id);
-                continue;
-            };
-            if after.iter().any(|now| now.pane_id == pane.id && now.alive) {
-                receipt.kept.push(pane.id);
-            } else {
-                receipt.lost.push(pane.id);
-                if pane.local_pty == Some(false) {
-                    receipt.lost_without_local_pty.push(pane.id);
-                }
+        for &pane in before {
+            match after {
+                None => receipt.unverified.push(pane),
+                Some(after) if after.contains(&pane) => receipt.kept.push(pane),
+                Some(_) => receipt.lost.push(pane),
             }
         }
         receipt
@@ -346,7 +371,6 @@ impl Receipt {
         json!({
             "kept": self.kept,
             "lost": self.lost,
-            "lost_without_local_pty": self.lost_without_local_pty,
             "unverified": self.unverified,
         })
     }
@@ -373,20 +397,14 @@ impl Receipt {
                 panes_named(&self.kept),
             );
         }
-        let mut human = format!(
-            "{} of {} kept running; not running after it: {}",
+        format!(
+            "{} of {} kept running; not running after it: {} — a restart in place closes a \
+             pane whose pty is not on this machine, as a native-SSH pane's is not, and a pane \
+             can also have ended on its own meanwhile",
             self.kept.len(),
             sessions(before),
             panes_named(&self.lost),
-        );
-        if !self.lost_without_local_pty.is_empty() {
-            human.push_str(&format!(
-                " — {} had no pty on this machine, as a native-SSH pane does, and a restart in \
-                 place closes those",
-                panes_named(&self.lost_without_local_pty),
-            ));
-        }
-        human
+        )
     }
 }
 
@@ -421,8 +439,9 @@ fn panes_named(ids: &[u64]) -> String {
 fn restart_in_place(
     client: &PaneClient,
     old: &tty7_core::daemon::protocol::DaemonVersion,
+    lifecycle: &Lifecycle,
 ) -> Result<Outcome> {
-    let exe = server_exe()?;
+    let exe = (lifecycle.server_exe)()?;
     let before = running_panes(client);
     client.hand_off(&exe).map_err(|e| {
         anyhow::anyhow!(
@@ -450,7 +469,7 @@ fn restart_in_place(
                     false,
                 ),
                 Ok(before) => {
-                    let after = client.list();
+                    let after = running_panes(client);
                     let receipt = Receipt::of(before, after.as_deref().ok());
                     let error = after.as_ref().err().map(ToString::to_string);
                     (
@@ -504,7 +523,7 @@ fn restart_in_place(
         Ok(before) => Receipt::of(before, Some(&[])).json(),
         Err(_) => serde_json::Value::Null,
     };
-    match start_reaping(None)? {
+    match (lifecycle.start)(None)? {
         Outcome::Report(r) => report(
             format!(
                 "the server went away during the handoff, ending its sessions; {}",
@@ -755,6 +774,10 @@ mod tests {
         assert_eq!(got, Some(PathBuf::from("/usr/bin/tty7-server")));
     }
 
+    #[cfg(unix)]
+    use tty7_core::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, PaneInfo};
+
+    #[cfg(unix)]
     fn pane(id: u64, alive: bool) -> PaneInfo {
         PaneInfo {
             pane_id: id,
@@ -766,40 +789,26 @@ mod tests {
         }
     }
 
-    fn running(id: u64, local_pty: Option<bool>) -> Running {
-        Running { id, local_pty }
-    }
-
     #[test]
     fn a_receipt_names_each_pane_that_was_running_by_what_became_of_it() {
-        let before = [
-            running(1, Some(true)),
-            running(2, Some(true)),
-            running(3, Some(false)),
-            running(4, None),
-        ];
-        // 2 is gone from the list, 3 is listed as ended, 4 is gone and the
-        // daemon could not say where its pty was; 9 is new.
-        let after = [pane(1, true), pane(3, false), pane(9, true)];
-        let receipt = Receipt::of(&before, Some(&after));
+        // 2 and 3 are gone; 9 is new, and not the restart's to answer for.
+        let receipt = Receipt::of(&[1, 2, 3], Some(&[1, 9]));
         assert_eq!(
             receipt,
             Receipt {
                 kept: vec![1],
-                lost: vec![2, 3, 4],
-                lost_without_local_pty: vec![3],
+                lost: vec![2, 3],
                 unverified: vec![],
             }
         );
         assert!(!receipt.kept_them_all());
-        assert!(Receipt::of(&before[..1], Some(&after)).kept_them_all());
+        assert!(Receipt::of(&[1], Some(&[1, 9])).kept_them_all());
         assert!(Receipt::of(&[], None).kept_them_all(), "none to keep");
     }
 
     #[test]
     fn without_a_list_afterwards_every_pane_is_unverified() {
-        let before = [running(1, Some(true)), running(2, Some(false))];
-        let receipt = Receipt::of(&before, None);
+        let receipt = Receipt::of(&[1, 2], None);
         assert_eq!(
             receipt,
             Receipt {
@@ -812,26 +821,19 @@ mod tests {
 
     #[test]
     fn a_receipt_reads_out_what_it_found() {
-        let all_kept = Receipt::of(&[running(1, Some(true))], Some(&[pane(1, true)]));
-        assert_eq!(all_kept.human(None), "1 session kept running (pane 1)");
-
-        let lost = Receipt::of(
-            &[
-                running(1, Some(true)),
-                running(2, Some(true)),
-                running(3, Some(false)),
-            ],
-            Some(&[pane(1, true)]),
+        assert_eq!(
+            Receipt::of(&[1], Some(&[1])).human(None),
+            "1 session kept running (pane 1)"
         );
-        let said = lost.human(None);
+
+        let said = Receipt::of(&[1, 2, 3], Some(&[1])).human(None);
         assert!(
             said.starts_with("1 of 3 sessions kept running; not running after it: panes 2, 3"),
             "{said}"
         );
-        assert!(said.contains("pane 3 had no pty on this machine"), "{said}");
+        assert!(said.contains("native-SSH"), "{said}");
 
-        let unknown = Receipt::of(&[running(1, Some(true))], None);
-        let said = unknown.human(Some("connection refused"));
+        let said = Receipt::of(&[1], None).human(Some("connection refused"));
         assert!(said.contains("(connection refused)"), "{said}");
         assert!(said.contains("1 session (pane 1)"), "{said}");
         assert!(said.contains("not known"), "{said}");
@@ -842,9 +844,8 @@ mod tests {
     #[test]
     fn a_restart_that_cannot_keep_sessions_goes_ahead_only_with_none_running() {
         assert!(nothing_to_end(Ok(vec![])).is_ok());
-        assert!(nothing_to_end(Ok(vec![pane(1, false)])).is_ok());
 
-        let refused = nothing_to_end(Ok(vec![pane(1, false), pane(4, true), pane(6, true)]))
+        let refused = nothing_to_end(Ok(vec![4, 6]))
             .expect_err("two sessions would end")
             .to_string();
         assert!(refused.contains("2 sessions (panes 4, 6)"), "{refused}");
@@ -857,46 +858,185 @@ mod tests {
         assert!(unlisted.contains("--hard"), "{unlisted}");
     }
 
-    /// A daemon that cannot restart in place, with a session running: the
-    /// default restart is refused before anything is stopped. The stop would
-    /// go to the config directory's server; the version and the list are all
-    /// this one is asked.
+    /// A daemon on a socket of its own that answers each connection's one
+    /// request with `answer`'s reply; `None` hangs up without one, as a daemon
+    /// taking a handoff does. Returns the endpoint and, once `connections`
+    /// were served, the requests in the order they came.
     #[cfg(unix)]
-    #[test]
-    fn a_daemon_without_the_handoff_is_not_stopped_under_its_sessions() {
-        use tty7_core::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion};
-
+    fn fake_daemon(
+        connections: usize,
+        mut answer: impl FnMut(&ClientMsg) -> Option<DaemonMsg> + Send + 'static,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        std::thread::JoinHandle<Vec<ClientMsg>>,
+    ) {
         let dir = tempfile::tempdir().expect("a directory for the endpoint");
         let endpoint = dir.path().join("daemon.sock");
         let listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind");
-        let asked = std::thread::spawn(move || {
+        let served = std::thread::spawn(move || {
             let mut asked = Vec::new();
-            // One request per connection, as `PaneClient` makes them.
-            for _ in 0..2 {
+            for _ in 0..connections {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let msg = ClientMsg::read(&mut stream).expect("a request");
-                let reply = match &msg {
-                    ClientMsg::Version => {
-                        let mut version = DaemonVersion::current();
-                        version.features.retain(|f| f != FEATURE_HANDOFF);
-                        DaemonMsg::Version(version)
-                    }
-                    ClientMsg::List => DaemonMsg::PaneList(vec![pane(7, true)]),
-                    other => panic!("not a question for this daemon: {other:?}"),
-                };
-                reply.encode(&mut stream).expect("reply");
+                if let Some(reply) = answer(&msg) {
+                    reply.encode(&mut stream).expect("reply");
+                }
                 asked.push(msg);
             }
             asked
         });
+        (dir, endpoint, served)
+    }
 
-        let refused = restart_with(&PaneClient::at(&endpoint), false, None)
+    #[cfg(unix)]
+    fn version(instance: &str, handoff: bool) -> DaemonMsg {
+        let mut version = DaemonVersion::current();
+        version.features.retain(|f| f != FEATURE_HANDOFF);
+        if handoff {
+            version.features.push(FEATURE_HANDOFF.to_string());
+        }
+        version.instance = instance.to_string();
+        DaemonMsg::Version(version)
+    }
+
+    #[cfg(unix)]
+    fn json_of(outcome: Outcome) -> serde_json::Value {
+        match outcome {
+            Outcome::Report(report) => report.json,
+            _ => panic!("a restart reports"),
+        }
+    }
+
+    /// Stands in for every step that would act on the config directory's
+    /// server; none of them may be reached.
+    #[cfg(unix)]
+    fn untouchable() -> Lifecycle<'static> {
+        Lifecycle {
+            server_exe: &|| panic!("no server binary is needed"),
+            start: &|_| panic!("nothing may be started"),
+            stop_and_start: &|_, _, _| panic!("nothing may be stopped"),
+        }
+    }
+
+    /// A daemon that cannot restart in place, with a session running: the
+    /// default restart is refused before anything is stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_without_the_handoff_is_not_stopped_under_its_sessions() {
+        let (_dir, endpoint, served) = fake_daemon(2, |msg| match msg {
+            ClientMsg::Version => Some(version("a", false)),
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(7, true), pane(8, false)])),
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let refused = restart_with(&PaneClient::at(&endpoint), false, None, &untouchable())
             .expect_err("a restart would end the session on pane 7")
             .to_string();
         assert!(refused.contains("1 session (pane 7)"), "{refused}");
         assert_eq!(
-            asked.join().expect("the fake daemon"),
+            served.join().expect("the fake daemon"),
             vec![ClientMsg::Version, ClientMsg::List]
         );
+    }
+
+    /// The same daemon with only an ended pane: nothing to end, so the stop
+    /// and start go ahead, and the report does not say sessions ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_without_the_handoff_or_a_session_is_stopped_and_started() {
+        let (_dir, endpoint, served) = fake_daemon(2, |msg| match msg {
+            ClientMsg::Version => Some(version("a", false)),
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(8, false)])),
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let said = std::sync::Mutex::new(Vec::new());
+        let lifecycle = Lifecycle {
+            server_exe: &|| panic!("no server binary is needed"),
+            start: &|_| panic!("a stop comes first"),
+            stop_and_start: &|_, how, sessions| {
+                said.lock().unwrap().push(format!("{how}; {sessions}"));
+                report("", json!({}))
+            },
+        };
+        restart_with(&PaneClient::at(&endpoint), false, None, &lifecycle)
+            .expect("a restart with no session to end");
+        assert_eq!(
+            said.into_inner().unwrap(),
+            vec![
+                "stopped and started (this server cannot restart in place); no session was \
+                 running when checked"
+                    .to_string()
+            ]
+        );
+        served.join().expect("the fake daemon");
+    }
+
+    /// A daemon that takes the list request and sits on it: the list is
+    /// given up on, and says why, rather than holding the restart.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_is_not_answered_is_given_up_on() {
+        let (_dir, endpoint, served) = fake_daemon(1, |msg| {
+            assert_eq!(msg, &ClientMsg::List);
+            std::thread::sleep(Duration::from_secs(2));
+            None
+        });
+        let asked = Instant::now();
+        let error = running_panes_within(&PaneClient::at(&endpoint), Duration::from_millis(200))
+            .expect_err("there was no answer");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "waited for the daemon instead: {:?}",
+            asked.elapsed()
+        );
+        served.join().expect("the fake daemon");
+    }
+
+    /// A restart in place, against a daemon that hands off by hanging up and
+    /// comes back as a new instance with one of its two panes ended: the
+    /// receipt is read from the new image's list.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_in_place_reports_what_the_new_image_lists() {
+        let mut handed_off = false;
+        let (_dir, endpoint, served) = fake_daemon(5, move |msg| match msg {
+            ClientMsg::Version => Some(version(if handed_off { "b" } else { "a" }, true)),
+            ClientMsg::List if !handed_off => {
+                Some(DaemonMsg::PaneList(vec![pane(1, true), pane(2, true)]))
+            }
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true), pane(2, false)])),
+            ClientMsg::Handoff { .. } => {
+                handed_off = true;
+                None
+            }
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let lifecycle = Lifecycle {
+            server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
+            ..untouchable()
+        };
+        let receipt = json_of(
+            restart_with(&PaneClient::at(&endpoint), false, None, &lifecycle)
+                .expect("the restart went through"),
+        );
+        assert_eq!(receipt["in_place"], true, "{receipt}");
+        assert_eq!(receipt["sessions_kept"], false, "{receipt}");
+        assert_eq!(
+            receipt["panes"],
+            json!({ "kept": [1], "lost": [2], "unverified": [] })
+        );
+        let asked: Vec<&'static str> = served
+            .join()
+            .expect("the fake daemon")
+            .iter()
+            .map(|msg| match msg {
+                ClientMsg::Version => "version",
+                ClientMsg::List => "list",
+                ClientMsg::Handoff { .. } => "handoff",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(asked, ["version", "list", "handoff", "version", "list"]);
     }
 }
