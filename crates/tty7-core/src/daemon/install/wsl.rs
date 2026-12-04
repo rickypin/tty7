@@ -523,6 +523,9 @@ impl ServerBinarySource for BundledServerBinary {
         Ok(LoadedBinary {
             bytes,
             origin: path.display().to_string(),
+            // Not read from the file: one found here, in the directory
+            // `TTY7_BUNDLED_SERVER_DIR` names above all, can be any build.
+            version: String::new(),
         })
     }
 }
@@ -687,15 +690,17 @@ pub fn restart_wsl_daemon(distro: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Restart the distro's daemon after making sure the binary it launches is this
-/// build's. The bundled server is already on this computer, so unlike SSH there
-/// is nothing to download — the copy is the whole install.
+/// Restart the distro's daemon after making sure the binary it launches speaks
+/// our dialect, copying in the server found on this computer if it does not.
+/// That server is already here, so unlike SSH there is nothing to download —
+/// the copy is the whole install.
 pub fn replace_wsl_server(distro: &str) -> io::Result<()> {
     put_server_in_distro(distro, false)
 }
 
-/// Copy this build's server in over the one already there, even when it
-/// speaks our dialect, and restart it. See [`Installer::replace_forced`].
+/// Copy the server found on this computer in over the one already there, even
+/// when that one speaks our dialect, and restart it. The copy can be any build:
+/// whatever the bundled directories hold. See [`Installer::replace_forced`].
 pub fn update_wsl_server(distro: &str) -> io::Result<()> {
     put_server_in_distro(distro, true)
 }

@@ -1416,6 +1416,8 @@ l10n_keys! {
     RemoteInstallDetail,
     RemoteInstallPathLabel,
     RemoteInstallVersionLabel,
+    RemoteInstallVersionUnchecked,
+    RemoteInstallVersionNamedBySource,
     RemoteInstallSizeLabel,
     RemoteInstallFromLabel,
     RemoteInstallShaLabel,
@@ -1825,6 +1827,7 @@ l10n_keys! {
     CmdUpdateRemoteServerSubtitle,
     AppLocalServerAlreadyCurrent,
     RemoteUpdateBody,
+    RemoteUpdateBodyWsl,
     RemoteUpdateNeedsLocalServer,
     // ---- The right panel's GitHub tab ----
     GitHubIssues,

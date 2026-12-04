@@ -104,6 +104,14 @@ pub trait AssetFetcher: Send + Sync {
 pub struct LoadedBinary {
     pub bytes: Vec<u8>,
     pub origin: String,
+    /// The version these bytes were asked for, or empty where nothing
+    /// says: a downloaded server's is that of the release asked for, which
+    /// leaves the build metadata out ([`asset::release_version`]), and a
+    /// fixed tag's release holds that version, while the rolling `nightly`
+    /// holds whatever was published last; a bundled one is not read from
+    /// the file, and can be any build. The consent prompt gives the
+    /// version only as the source's address names it.
+    pub version: String,
 }
 
 impl std::fmt::Debug for LoadedBinary {
@@ -111,6 +119,7 @@ impl std::fmt::Debug for LoadedBinary {
         f.debug_struct("LoadedBinary")
             .field("bytes", &format_args!("{} bytes", self.bytes.len()))
             .field("origin", &self.origin)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -232,6 +241,7 @@ impl ServerBinarySource for ReleaseDownload<'_> {
         Ok(LoadedBinary {
             bytes,
             origin: asset_url,
+            version: asset::release_version(version).to_string(),
         })
     }
 }
@@ -481,9 +491,9 @@ pub fn record_remote_mismatches(entries: Vec<MismatchedRemoteDaemon>) {
     }
 }
 
-/// Retires the notes a machine earned before its server was restarted or
-/// replaced into this build. Keyed the way the notes are — by the route origin
-/// that discovered them — so notes about other machines stay owed.
+/// Retires the notes a machine earned before its server was restarted, or
+/// replaced by one of our dialect. Keyed the way the notes are — by the route
+/// origin that discovered them — so notes about other machines stay owed.
 pub fn forget_remote_mismatch(host: &str) {
     if let Ok(mut slot) = MISMATCHED.lock() {
         slot.retain(|e| e.host != host);
@@ -750,8 +760,8 @@ impl<'a> Installer<'a> {
         self.put_ours_and_cycle(false)
     }
 
-    /// [`Installer::replace`] without the "already there" shortcut: upload this
-    /// build's server over whatever sits at the dialect's path, then restart.
+    /// [`Installer::replace`] without the "already there" shortcut: upload the
+    /// source's server over whatever sits at the dialect's path, then restart.
     ///
     /// The shortcut is right for a mismatch and wrong for an update. The path
     /// is named after the dialect alone, so a server from any build that
@@ -1011,13 +1021,14 @@ impl<'a> Installer<'a> {
         let LoadedBinary {
             bytes,
             origin: asset_url,
+            version,
         } = self.load_binary(asset)?;
         let asset_origin = asset_url.clone();
 
         let confirmed = if self.is_first_install(paths) {
             let request = InstallRequest {
                 host: self.host.clone(),
-                version: self.version.clone(),
+                version,
                 asset,
                 source_url: asset_url,
                 remote_path: paths.binary.clone(),
@@ -1905,8 +1916,10 @@ pub fn replace_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
     put_server_on_remote(conn, false)
 }
 
-/// Install this build's server over the one already there, even when it speaks
-/// our dialect, and restart it. See [`Installer::replace_forced`].
+/// Install a server over the one already there, even when that one speaks our
+/// dialect, and restart it: one found on this computer or, with none, the
+/// release download ([`BundledOrRelease`]), either of which can be another
+/// build than this one. See [`Installer::replace_forced`].
 pub fn update_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
     put_server_on_remote(conn, true)
 }

@@ -158,17 +158,34 @@ impl RemoteStatus {
 
 /// Which way the one button points.
 ///
-/// Both directions do the same thing — put *this* build's server on that
-/// machine — and that is an update only while the machine is behind. On one
-/// that is ahead it is a downgrade, and the copy beside the button says so:
-/// updating tty7 here is the first suggestion, replacing the server there the
-/// second. The button is the second one, so it should not wear the first one's
-/// word.
+/// Both directions do the same thing — have the local daemon put a server of
+/// our dialect on that machine — and that is an update only while the machine
+/// is behind. On one that is ahead it is a downgrade, and the copy beside the
+/// button says so: updating tty7 here is the first suggestion, replacing the
+/// server there the second. The button is the second one, so it should not
+/// wear the first one's word.
 pub(crate) fn mismatch_action_key(refusal: &str) -> L10nKey {
     match crate::daemon::control::parse_dialect_refusal(refusal) {
         Some(r) if r.peer > r.ours => L10nKey::RemoteMismatchDowngradeServer,
         _ => L10nKey::RemoteMismatchReplaceServer,
     }
+}
+
+/// What the palette's "Update tty7 server" asks before it ends every session
+/// on `target`. The local daemon carries the update out
+/// ([`crate::daemon::install`]), and the one that does is whichever runs when
+/// the user confirms, which need not be the one running now, nor this app's
+/// build. So no version is promised: over SSH the server is one for that
+/// machine the daemon finds on this computer or, with none and if it can
+/// download, one it picks from GitHub (a nightly daemon takes the rolling
+/// nightly). A WSL distribution takes only a server found on this computer,
+/// and is never sent to GitHub.
+pub(crate) fn update_body(target: &RemoteTarget, label: &str) -> String {
+    let key = match target {
+        RemoteTarget::Wsl { .. } => L10nKey::RemoteUpdateBodyWsl,
+        _ => L10nKey::RemoteUpdateBody,
+    };
+    t_fmt(key, &[("machine", label)])
 }
 
 /// One line for an install in flight — bytes moved, or the wait for the far end
@@ -989,7 +1006,7 @@ impl Tty7App {
             remote_connect::clear_install_progress(host_id);
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
-                    log::info!("{label} is now serving this client's build");
+                    log::info!("{label} now runs a server of our dialect");
                     this.server_replaced(&target_for_error, &label, &host, cx);
                 }
                 Err(e) => {
@@ -1031,10 +1048,12 @@ impl Tty7App {
         .detach();
     }
 
-    /// The palette's "Update tty7 server" for a remote host: put this build's
-    /// server there even when one of our dialect already is. Between dialect
-    /// bumps that is the only way a daemon-side fix reaches a machine — the
-    /// mismatch path never fires, and a restart relaunches the same old file.
+    /// The palette's "Update tty7 server" for a remote host: have the local
+    /// daemon put a server there even when one of our dialect already is. Which
+    /// server that is, and why it need not be this build's: `update_body`.
+    /// Between dialect bumps that is the only way a daemon-side fix reaches a
+    /// machine — the mismatch path never fires, and a restart relaunches the
+    /// same old file.
     ///
     /// Asked for only where the local daemon can route it. One that predates
     /// the action cannot even decode the request and hangs up without a word,
@@ -1058,10 +1077,11 @@ impl Tty7App {
             );
             return;
         }
+        let body = update_body(&target, &label);
         let answer = window.prompt(
             PromptLevel::Warning,
             &t_fmt(L10nKey::RemoteMismatchTitle, &[("machine", &label)]),
-            Some(&t_fmt(L10nKey::RemoteUpdateBody, &[("machine", &label)])),
+            Some(&body),
             &crate::ui::confirm_answers(
                 t(L10nKey::RemoteMismatchReplaceServer),
                 t(L10nKey::Cancel),
@@ -1115,7 +1135,7 @@ impl Tty7App {
             remote_connect::clear_install_progress(host_id);
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
-                    log::info!("{label} is now serving this client's build");
+                    log::info!("{label} now runs a server of our dialect");
                     this.server_replaced(&target_for_error, &label, &host, cx);
                 }
                 Err(e) => {
@@ -2136,9 +2156,10 @@ pub(crate) fn drain_events(cx: &mut gpui::App) {
 
 fn reconnect_after_restart(origin: &str, cx: &mut gpui::App) {
     // The mismatch note this machine's old daemon earned is answered now —
-    // the restart just put this build's server there. Left in the queue it
-    // outlives the fix, and the next successful connect raises it again as a
-    // second "update this server?" about a server that was already updated.
+    // the replacement just put a server of our dialect there. Left in the
+    // queue it outlives the fix, and the next successful connect raises it
+    // again as a second "update this server?" about a server that was
+    // already updated.
     crate::daemon::install::forget_remote_mismatch(origin);
     let Some(host) = remote_connect::origin_host(origin) else {
         return;
@@ -2900,6 +2921,66 @@ pub(crate) fn workspace_is_preempted(cx: &gpui::App, workspace: WorkspaceId) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The update promises no release, nor any version: the local daemon
+    /// that carries it out picks the server, and it can be another build
+    /// than this app's, or another again by the time the user confirms. Nor
+    /// does it promise a WSL distribution a download, in any language.
+    #[test]
+    fn the_update_prompt_promises_no_release_and_wsl_no_download() {
+        let ssh = RemoteTarget::Alias {
+            alias: "build-box".into(),
+        };
+        let wsl = RemoteTarget::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let app_release =
+            crate::daemon::install::asset::release_tag(crate::daemon::install::client_version());
+        // A digit, a dot and a digit: how any version reads ("tty7" alone
+        // does not).
+        let names_a_version = |s: &str| {
+            s.as_bytes()
+                .windows(3)
+                .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+        };
+
+        for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(lang.code);
+            let over_ssh = update_body(&ssh, "build-box");
+            assert!(
+                over_ssh.contains("build-box") && over_ssh.contains("GitHub"),
+                "{}: {over_ssh}",
+                lang.code
+            );
+            assert!(
+                !over_ssh.contains(&app_release) && !over_ssh.contains('{'),
+                "{}: no release is named: {over_ssh}",
+                lang.code
+            );
+            // Nor any version: which one the daemon installs, the app cannot
+            // know.
+            assert!(
+                !names_a_version(&over_ssh),
+                "{}: no version is named: {over_ssh}",
+                lang.code
+            );
+
+            let distro = update_body(&wsl, "Ubuntu");
+            assert!(
+                distro.contains("Ubuntu") && !distro.contains("GitHub"),
+                "{}: {distro}",
+                lang.code
+            );
+            assert!(
+                !distro.contains(&app_release)
+                    && !distro.contains('{')
+                    && !names_a_version(&distro),
+                "{}: {distro}",
+                lang.code
+            );
+        }
+        crate::ui::i18n::set_locale("en");
+    }
 
     /// The per-workspace relink clock: a miss puts the workspace on the next
     /// backoff step, panes all found their way back retires the entry — so a

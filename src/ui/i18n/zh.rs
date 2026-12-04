@@ -1530,7 +1530,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteRestartFailedBody => {
             "{error}\n\
              \n\
-             那里仍在运行的会话用的还是旧版本。如果它们已经结束，重新连接就会启动此版本的 server。"
+             那里仍在运行的会话还在原来的 server 上。如果它们已经结束，重新连接就会启动一个与此客户端协议匹配的 server。"
         }
         L10nKey::RemoteHostUnreachable => "无法连接到 {machine}：{error}",
         L10nKey::RemoteInstallTitle => "在“{machine}”上安装 tty7 server？",
@@ -1548,6 +1548,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::RemoteInstallPathLabel => "路径",
         L10nKey::RemoteInstallVersionLabel => "版本",
+        L10nKey::RemoteInstallVersionUnchecked => "未知，未从文件读取",
+        L10nKey::RemoteInstallVersionNamedBySource => "{version} ({asset})，依来源地址所标",
         L10nKey::RemoteInstallSizeLabel => "大小",
         L10nKey::RemoteInstallFromLabel => "来源",
         L10nKey::RemoteInstallShaLabel => "SHA-256",
@@ -1555,7 +1557,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "字节",
         L10nKey::RemoteMismatchTitle => "更新“{machine}”上的 tty7 server？",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} 上正在运行的 server（{running}）与此客户端（{wanted}）的协议不兼容。匹配的 server 已经安装，但你的会话仍在当前运行的 server 上。\n\n{replace_server}\u{2003}换成 {wanted}，并结束它托管的所有会话。\n{cancel}\u{2003}保持 {machine} 现状。此窗口不会连接。"
+            "{machine} 上正在运行的 server（{running}）与此客户端（{wanted}）的协议不兼容。匹配的 server 已经安装，但你的会话仍在当前运行的 server 上。\n\n{replace_server}\u{2003}换成那里已安装的、与此客户端协议匹配的 server，并结束它托管的所有会话。\n{cancel}\u{2003}保持 {machine} 现状。此窗口不会连接。"
         }
         L10nKey::RemoteMismatchReplaceServer => "更新 server",
         L10nKey::RemoteMismatchDowngradeServer => "替换 server",
@@ -2026,12 +2028,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdUpdateLocalServer => "更新本机的 tty7 server…",
         L10nKey::CmdUpdateLocalServerSubtitle => "重启到当前应用的版本",
         L10nKey::CmdUpdateRemoteServer => "更新“{machine}”上的 tty7 server…",
-        L10nKey::CmdUpdateRemoteServerSubtitle => {
-            "在那台机器上重新安装当前版本的 server；结束其上所有会话"
-        }
+        L10nKey::CmdUpdateRemoteServerSubtitle => "在那台机器上重新安装 server；结束其上所有会话",
         L10nKey::AppLocalServerAlreadyCurrent => "本机的 tty7 server 已经是当前版本（{build}）。",
         L10nKey::RemoteUpdateBody => {
-            "tty7 会在 {machine} 上安装当前版本的 server（即使那里的 server 版本号相同也会覆盖），然后重启它。\n\n{machine} 上运行的所有会话都会结束，包括此窗口未连接的会话。"
+            "tty7 会在 {machine} 上重新安装 server（即使那里的 server 版本号相同也会覆盖），然后重启它。安装由你确认时本机正在运行的 tty7 server 执行：用它在本机找到的、适用于那台机器的 server；找不到且它能下载时，用它从 GitHub 选取的 server。两者的版本都可能与本应用不同。\n\n{machine} 上运行的所有会话都会结束，包括此窗口未连接的会话。"
+        }
+        L10nKey::RemoteUpdateBodyWsl => {
+            "tty7 会在 {machine} 中重新安装 server（即使那里的 server 版本号相同也会覆盖），然后重启它。安装的是本机 tty7 server 在本机找到的、适用于该发行版架构的 server；不会下载，找不到时不做任何改动。\n\n{machine} 中运行的所有会话都会结束，包括此窗口未连接的会话。"
         }
         L10nKey::RemoteUpdateNeedsLocalServer => {
             "本机的 tty7 server 版本过旧，无法更新 {machine} 上的 server。请先更新本机的 server，再重试。"

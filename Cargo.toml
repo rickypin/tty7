@@ -314,7 +314,13 @@ rust-version = "1.96"
 # they must never drift apart. This is the line a release bump edits (and the
 # one nightly's `awk '/^version = /'` stamps: it is the first such line in the
 # file, since the package entries above are all `version.workspace = true`).
-version = "26.10.0"
+#
+# This fork's builds carry `+rp.N` after upstream's version, so that no build
+# of one passes for a build of the other: build strings are compared whole
+# (`tty7_core::core::build_info`). N goes up for every build deployed anywhere;
+# a merge from upstream keeps the `+rp.N` and takes upstream's numbers before
+# it, and a test fails if the marker goes missing.
+version = "26.10.0+rp.1"
 
 [workspace.dependencies]
 # Every git dependency below that is one of our forks (gpui-component, the

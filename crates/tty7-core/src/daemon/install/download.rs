@@ -99,7 +99,7 @@ impl HttpsFetcher {
         let status = response.status().as_u16();
         if status == 404 {
             return Err(format!(
-                "{url} does not exist (404) — this build's release may not be published"
+                "{url} does not exist (404) — that release may not be published"
             ));
         }
         if !(200..300).contains(&status) {

@@ -742,6 +742,29 @@ fn the_confirmation_states_path_size_and_origin() {
     assert_eq!(request.version, VERSION);
 }
 
+/// The version the prompt gives is that of the server that is installed: a
+/// build with metadata downloads its release's server, which does not carry
+/// the metadata, and the prompt must not say it does.
+#[test]
+fn the_confirmation_gives_the_version_of_the_server_it_downloads() {
+    let remote = FakeRemote::new();
+    let release = FakeRelease::new();
+    let user = FakeUser::approving();
+    installer(&remote, &release, &user, "me@fresh-box:22")
+        .with_version(format!("{VERSION}+rp.1"))
+        .run()
+        .unwrap();
+
+    let asked = user.asked();
+    assert_eq!(asked.len(), 1, "asked exactly once");
+    assert_eq!(asked[0].version, VERSION);
+    assert!(
+        asked[0].source_url.contains(&format!("/v{VERSION}/")),
+        "{}",
+        asked[0].source_url
+    );
+}
+
 #[test]
 fn declining_installs_nothing() {
     let remote = FakeRemote::new();
@@ -2114,9 +2137,19 @@ fn without_a_bundle_the_source_is_the_plain_download() {
         fallback_on_missing: false,
     };
     let loaded = source
-        .load("26.7.5", ASSET_LINUX_X86_64)
+        .load("26.7.5+rp.1", ASSET_LINUX_X86_64)
         .expect("downloads");
     assert_eq!(loaded.bytes, SERVER_BYTES);
+    assert_eq!(
+        loaded.version, "26.7.5",
+        "a downloaded server is its release's version, without the build metadata"
+    );
+    assert!(
+        release
+            .fetched()
+            .iter()
+            .all(|url| url.contains("/v26.7.5/"))
+    );
     assert_eq!(
         release.fetched().len(),
         2,
@@ -2138,9 +2171,13 @@ fn a_bundle_is_used_instead_of_downloading() {
         fallback_on_missing: false,
     };
     let loaded = source
-        .load("26.7.5", ASSET_LINUX_X86_64)
+        .load("26.7.5+rp.1", ASSET_LINUX_X86_64)
         .expect("loads locally");
     assert_eq!(loaded.bytes, b"\x7fELF local build");
+    assert_eq!(
+        loaded.version, "",
+        "a bundled server's version is not read from it, so none is claimed"
+    );
     assert!(
         release.fetched().is_empty(),
         "a local install must not touch the network"
