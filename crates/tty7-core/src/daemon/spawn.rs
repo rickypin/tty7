@@ -1072,6 +1072,8 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
 #[test]
 fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
     use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     let dir = tempfile::tempdir().unwrap();
     crate::core::config::set_config_dir(dir.path().to_path_buf());
@@ -1104,14 +1106,30 @@ fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
     };
 
     // Answering: heard, well before the deadline.
+    // Every connection is answered, not only the first: on a loaded machine
+    // this thread can get to the first after the handshake on it has timed
+    // out, and the answer has to be there for the next.
     let listener = UnixListener::bind(&path).unwrap();
     let frame = reply();
-    let server = std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        assert_eq!(ClientMsg::read(&mut conn).unwrap(), ClientMsg::Version);
-        io::Write::write_all(&mut conn, &frame).unwrap();
+    let heard = Arc::new(AtomicBool::new(false));
+    let server = std::thread::spawn({
+        let heard = heard.clone();
+        move || {
+            for conn in listener.incoming() {
+                if heard.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(mut conn) = conn else { continue };
+                if let Ok(msg) = ClientMsg::read(&mut conn) {
+                    assert_eq!(msg, ClientMsg::Version);
+                    let _ = io::Write::write_all(&mut conn, &frame);
+                }
+            }
+        }
     });
     assert!(answers_by(Instant::now() + Duration::from_secs(10)));
+    heard.store(true, Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(&path);
     server.join().unwrap();
     std::fs::remove_file(&path).unwrap();
 
@@ -1443,10 +1461,23 @@ pub fn stop_outcome() -> Stopped {
 /// before deciding to stop it, if it found one. A daemon that claims the
 /// seat after that was not asked to stop, and is left alone; choosing the
 /// target once, where the decision is made, is what keeps it so.
+///
+/// On Windows `target` is not used: there is no seat to ask, only the
+/// pidfile, and that is read here, just before the daemon is asked. A daemon
+/// writes its pid after it opens its endpoint, so a record read any earlier
+/// (before the caller asked for the version, say) can be a previous
+/// daemon's while the request goes to the next one; the reap there would
+/// then aim at the previous one, or at whatever has its pid now, and miss
+/// the one that was asked.
 pub fn stop_target(target: Option<u32>) -> Stopped {
     use std::io::Write as _;
 
     daemon_generation_moved();
+    #[cfg(not(unix))]
+    let target = {
+        let _ = target;
+        daemon_to_stop()
+    };
 
     // The pid comes from before the daemon was asked to die: the endpoint
     // disappearing is not the same event as the process releasing its image
@@ -1523,7 +1554,8 @@ pub fn daemon_to_stop() -> Option<u32> {
 /// holder it names. A caller that decides whether to stop on what it sees
 /// after that look (whether the daemon answers, say) passes the seat it saw
 /// first, so that a daemon claiming the seat in between is not the one
-/// chosen. On Windows `seat` cannot be asked, and the pidfile is read now.
+/// chosen. On Windows `seat` cannot be asked, and the pidfile is read now
+/// (and read again by [`stop_target`], which does not take this one).
 pub fn daemon_to_stop_at(seat: crate::daemon::singleton::Seat) -> Option<u32> {
     // A seat holder is a real process whatever its number: a small pid
     // namespace gives a daemon 2, 3 or 4. A pidfile is only a record, and on

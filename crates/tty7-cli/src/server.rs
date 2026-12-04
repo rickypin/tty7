@@ -110,6 +110,8 @@ pub fn stop() -> Result<Outcome> {
     // version probe below can wait on a holder that is going away by itself,
     // and a daemon that claims the seat meanwhile is not what this command
     // set out to stop: chosen after the probe, it would be the one stopped.
+    // (On Windows there is no seat to look at, and `stop_target` reads the
+    // pidfile itself, just before it asks.)
     let found = seat();
     let target = spawn::daemon_to_stop_at(found);
     if !running() {

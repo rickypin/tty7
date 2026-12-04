@@ -59,8 +59,8 @@ fn main() -> ExitCode {
 
     // Before anything acts on a directory: a stop given `--config-dir` and
     // no directory would otherwise stop the default directory's daemon.
-    if let Some(option) = option_missing_its_value(&args) {
-        eprint!("tty7-server: {option} needs a value\n\n{USAGE}");
+    if let Some(option) = option_without_a_value(&args) {
+        eprint!("tty7-server: {option} needs a value, and not an empty one\n\n{USAGE}");
         return ExitCode::FAILURE;
     }
     apply_config_dir_arg(&args);
@@ -410,14 +410,26 @@ fn flag_value(args: &[String], option: &str) -> Option<String> {
     None
 }
 
-/// The first of [`VALUE_OPTIONS`] given as the last argument, with nothing
-/// after it to be its value.
-fn option_missing_its_value(args: &[String]) -> Option<&'static str> {
+/// The first of [`VALUE_OPTIONS`] given without a value: as the last
+/// argument, with nothing after it, or with an empty one (`--config-dir ""`,
+/// `--config-dir=`). An empty path is not a default: joined with a file
+/// name, it names that file in the current directory, so a stop given one
+/// would stop the daemon of whatever directory it was run in. `.` is how to
+/// mean the current directory.
+fn option_without_a_value(args: &[String]) -> Option<&'static str> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if let Some(&option) = VALUE_OPTIONS.iter().find(|&&option| arg == option)
-            && it.next().is_none()
-        {
+        let Some(option) = VALUE_OPTIONS
+            .into_iter()
+            .find(|&option| arg == option || arg.starts_with(&format!("{option}=")))
+        else {
+            continue;
+        };
+        let value = match arg.split_once('=') {
+            Some((_, value)) => Some(value),
+            None => it.next().map(String::as_str),
+        };
+        if value.is_none_or(str::is_empty) {
             return Some(option);
         }
     }
@@ -555,7 +567,7 @@ mod tests {
     #[test]
     fn an_option_given_no_value_is_missing_it() {
         let stop = tty7_core::daemon::install::STOP_INSTANCE_FLAG;
-        let missing = |args: &[&str]| option_missing_its_value(&argv(args));
+        let missing = |args: &[&str]| option_without_a_value(&argv(args));
         assert_eq!(missing(&[stop, "--config-dir"]), Some("--config-dir"));
         assert_eq!(
             missing(&["--config-dir", "/x", "--control-sock"]),
@@ -566,6 +578,12 @@ mod tests {
         // Taken as `--control-sock`'s value, not left without one.
         assert_eq!(missing(&["--control-sock", "--config-dir"]), None);
         assert_eq!(missing(&[stop]), None);
+        // An empty value is none: as a path it is the current directory.
+        assert_eq!(missing(&[stop, "--config-dir", ""]), Some("--config-dir"));
+        assert_eq!(missing(&[stop, "--config-dir="]), Some("--config-dir"));
+        assert_eq!(missing(&["--control-sock="]), Some("--control-sock"));
+        assert_eq!(missing(&[stop, "--config-dir", "."]), None);
+        assert_eq!(missing(&[stop, "--config-dir=a=b"]), None);
     }
 
     /// Nor does a path read like a flag that answers and exits: the stop it
