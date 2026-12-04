@@ -175,10 +175,11 @@ pub(crate) fn mismatch_action_key(refusal: &str) -> L10nKey {
 /// on `target`. The local daemon carries the update out
 /// ([`crate::daemon::install`]), and the one that does is whichever runs when
 /// the user confirms, which need not be the one running now, nor this app's
-/// build. So no version is promised: over SSH the server is the one shipped
-/// beside that daemon or, with none shipped and if that daemon can download,
-/// the one from the release of its own version. A WSL distribution takes
-/// only a shipped server, and is never sent to GitHub.
+/// build. So no version is promised: over SSH the server is one for that
+/// machine the daemon finds on this computer or, with none and if it can
+/// download, one it picks from GitHub (a nightly daemon takes the rolling
+/// nightly). A WSL distribution takes only a server found on this computer,
+/// and is never sent to GitHub.
 pub(crate) fn update_body(target: &RemoteTarget, label: &str) -> String {
     let key = match target {
         RemoteTarget::Wsl { .. } => L10nKey::RemoteUpdateBodyWsl,
@@ -2918,10 +2919,10 @@ pub(crate) fn workspace_is_preempted(cx: &gpui::App, workspace: WorkspaceId) -> 
 mod tests {
     use super::*;
 
-    /// The update promises no release: the local daemon that carries it out
-    /// picks the one of its own version, and it can be another build than
-    /// this app's, or another again by the time the user confirms. Nor does
-    /// it promise a WSL distribution a download, in any language.
+    /// The update promises no release, nor any version: the local daemon
+    /// that carries it out picks the server, and it can be another build
+    /// than this app's, or another again by the time the user confirms. Nor
+    /// does it promise a WSL distribution a download, in any language.
     #[test]
     fn the_update_prompt_promises_no_release_and_wsl_no_download() {
         let ssh = RemoteTarget::Alias {

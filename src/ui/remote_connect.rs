@@ -540,11 +540,10 @@ impl HostLinks {
 }
 
 pub fn install_detail(request: &InstallRequest) -> String {
-    // Empty where nobody read it: a bundled server's, which can be any build.
-    let version = if request.version.is_empty() {
-        t(L10nKey::RemoteInstallVersionUnchecked)
-    } else {
+    let version = if version_is_sourced(request) {
         request.version.as_str()
+    } else {
+        t(L10nKey::RemoteInstallVersionUnchecked)
     };
     t_fmt(
         L10nKey::RemoteInstallDetail,
@@ -563,6 +562,20 @@ pub fn install_detail(request: &InstallRequest) -> String {
             ("silent_upgrades", t(L10nKey::RemoteInstallSilentUpgrades)),
         ],
     )
+}
+
+/// Whether the request's version is the server's: only for a download from
+/// the release tagged with that version. The daemon fills the version in
+/// from what it asked for, not from the file. A daemon of this build leaves
+/// it empty for a server it found on this computer, but one from before
+/// gives its own version for that too, and a rolling release (`nightly`)
+/// is whatever was published last, whatever date the daemon asked with.
+fn version_is_sourced(request: &InstallRequest) -> bool {
+    !request.version.is_empty()
+        && (request.source_url.starts_with("https://") || request.source_url.starts_with("http://"))
+        && request
+            .source_url
+            .contains(&format!("/v{}/", request.version))
 }
 
 pub fn install_title(request: &InstallRequest) -> String {
@@ -1030,31 +1043,49 @@ mod tests {
         );
     }
 
-    /// A bundled server's version is not read from the file, and the
-    /// prompt says so instead of giving the app's, in every language.
+    /// The prompt gives a version only where the source says it, in every
+    /// language: not for a server found on this computer, whether the
+    /// daemon left the version empty or (one from before this build) gave
+    /// its own, and not for the rolling nightly, whatever date the daemon
+    /// asked with.
     #[test]
     fn the_install_prompt_claims_no_version_it_did_not_read() {
-        let request = InstallRequest {
-            version: String::new(),
-            source_url: "/opt/servers/tty7-server-linux-x86_64-musl".into(),
+        let local = |version: &str| InstallRequest {
+            version: version.into(),
+            source_url: "/opt/servers/v0.9.1/tty7-server-linux-x86_64-musl".into(),
             remote_path: "/home/me/.local/share/tty7/bin/tty7-server-c12p6".into(),
+            ..request()
+        };
+        let nightly = InstallRequest {
+            version: "26.7.7-nightly.20261101".into(),
+            source_url: "https://github.com/o/r/releases/download/nightly/tty7-server".into(),
             ..request()
         };
         for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
             crate::ui::i18n::set_locale(lang.code);
-            let detail = install_detail(&request);
+            for request in [local(""), local("0.9.1"), nightly.clone()] {
+                let detail = install_detail(&request);
+                assert!(
+                    detail.contains(&format!(
+                        "{} ({})",
+                        t(L10nKey::RemoteInstallVersionUnchecked),
+                        request.asset
+                    )),
+                    "{}: {detail}",
+                    lang.code
+                );
+                if !request.version.is_empty() {
+                    assert!(
+                        !detail.contains(&format!("{} (", request.version)),
+                        "{}: {detail}",
+                        lang.code
+                    );
+                }
+            }
+            let tagged = install_detail(&request());
             assert!(
-                detail.contains(&format!(
-                    "{} ({})",
-                    t(L10nKey::RemoteInstallVersionUnchecked),
-                    request.asset
-                )),
-                "{}: {detail}",
-                lang.code
-            );
-            assert!(
-                !detail.contains(crate::daemon::install::client_version()),
-                "{}: {detail}",
+                tagged.contains("0.9.1 (tty7-server-linux-x86_64-musl)"),
+                "{}: a download from the release tagged with it gives the version: {tagged}",
                 lang.code
             );
         }
