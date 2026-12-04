@@ -11,6 +11,8 @@
 # empty environment plus the allowlist below. It gets a fresh, short
 # directory (unix socket paths are capped near 104 bytes) for HOME, the XDG
 # dirs and TMPDIR. Parallel runs, say one per worktree, never share it.
+# A Cargo config that would hand the tests variables of its own (`[env]`) or
+# run them through something else (a target `runner`) is refused.
 #
 # Signals: each step starts with no signal blocked and TERM, INT, HUP, QUIT
 # and PIPE at their default action, whatever this shell inherited. (Rust's
@@ -19,13 +21,14 @@
 # Rust's `Command` passes on to every child. A test that SIGTERMs a child it
 # spawned then fails, and the code is not at fault.
 #
-# Each step runs in a process group of its own, and a step that runs out of
-# time has the whole group stopped. Processes that left the group (daemons
-# detach) are found by their environment: a variable, other than PWD and
-# OLDPWD, whose value lies inside the sandbox. The sandbox path is random and
-# new each run, so a shell that merely `cd`s into it, or a `tail -f` of a file
-# in it, does not match. They are stopped when the script exits, and
-# reported; if the scan itself fails, the run fails.
+# Each step runs in a process group of its own. A step that runs out of time
+# has the whole group stopped, and so does one that ends with part of its
+# group still running. Processes that left the group (daemons detach) are
+# found by their environment: a variable, other than PWD and OLDPWD, whose
+# value lies inside the sandbox. The sandbox path is random and new each run,
+# so a shell that merely `cd`s into it, or a `tail -f` of a file in it, does
+# not match. They are stopped when the script exits, and reported; if the
+# scan itself fails, the run fails.
 #
 # Usage: scripts/test.sh [--target TRIPLE] [--threads N] [--profile P] [--keep] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
@@ -79,35 +82,62 @@ for tool in cargo rustup cargo-nextest; do
     case ":$tool_path:" in *":$dir:"*) ;; *) tool_path=${tool_path:+$tool_path:}$dir ;; esac
 done
 real_rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
-# Cargo reads `[env]` from every .cargo/config.toml above the repository and
-# from CARGO_HOME, and hands those variables to the tests: a way back in for a
-# live socket or an agent's config. Such a config is refused, not guessed at.
-dir=$(cd .. && pwd)
+if [ -z "$threads" ]; then
+    threads=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
+    [ "$threads" -le 16 ] || threads=16
+fi
+# A terminal with `tostop` set stops a background process group the moment it
+# writes, and every step is one: the run would hang at its first line.
+if modes=$(stty -a 2>/dev/null </dev/tty) &&
+    printf '%s\n' "$modes" | grep -Eq '(^|[[:space:];])tostop([[:space:];]|$)'; then
+    die "the terminal has tostop set, which would stop each step at its first line of output; run: stty -tostop"
+fi
+
+# Cargo reads the .cargo/config(.toml) of the repository, of every directory
+# above it, and of CARGO_HOME. Two things there would undo the sandbox, so a
+# config that has them is refused, not guessed at: `[env]`, whose variables
+# reach the tests (a way back in for a live socket or an agent's config), and
+# a target `runner`, which could stand in for the tests (`echo` passes them
+# all without running one). `include` is refused too, since this check does
+# not follow it.
+# shellcheck disable=SC2016 # perl, not shell
+CONFIG_CHECK='
+use strict;
+my $bad = 0;
+for my $file (@ARGV) {
+    open(my $fh, "<", $file) or next;
+    my ($table, %said) = ("");
+    while (my $line = <$fh>) {
+        my $path;
+        if ($line =~ /^\s*\[\[?(.*?)\]\]?\s*(?:#.*)?$/) {
+            ($table = $1) =~ s/[\s"\x27]//g;
+            $path = $table;
+        } elsif ($line =~ /^\s*([^=#\[]+?)\s*=/) {
+            (my $key = $1) =~ s/[\s"\x27]//g;
+            $path = $table eq "" ? $key : "$table.$key";
+        } else {
+            next;
+        }
+        my $why =
+            $path =~ /^env(\.|$)/ ? "sets [env], which would reach the tests"
+          : $path =~ /^target(\.|$)/ && $line =~ /\brunner\b/ ? "sets a target runner, which could stand in for the tests"
+          : $path eq "include" ? "includes other config files, which this check does not follow"
+          : undef;
+        next unless defined $why && !$said{$why}++;
+        print STDERR "test.sh: $file:$.: $why; move it out of the way\n";
+        $bad = 1;
+    }
+}
+exit $bad;
+'
 configs=("$real_cargo_home/config" "$real_cargo_home/config.toml")
+dir=$(pwd)
 while :; do
     configs+=("$dir/.cargo/config" "$dir/.cargo/config.toml")
     [ "$dir" != / ] || break
     dir=$(dirname "$dir")
 done
-for config in "${configs[@]}"; do
-    [ -f "$config" ] || continue
-    ! grep -Eq '^[[:space:]]*(\[env\]|env[[:space:]]*[.=])' "$config" ||
-        die "$config sets [env], which would reach the tests; move it out of the way"
-done
-if [ -z "$target" ]; then
-    target=$(rustc -vV | sed -n 's/^host: //p')
-    [ -n "$target" ] || die "could not tell the host triple; pass --target"
-fi
-if [ -z "$threads" ]; then
-    threads=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
-    [ "$threads" -le 16 ] || threads=16
-fi
-case " ${steps[*]} " in
-*" nextest "* | *" updater "*)
-    cargo nextest --version >/dev/null 2>&1 ||
-        die "cargo-nextest is not installed: cargo install cargo-nextest --locked"
-    ;;
-esac
+perl -e "$CONFIG_CHECK" "${configs[@]}" || exit 2
 
 # ---------------------------------------------------------------- the sandbox
 
@@ -115,6 +145,9 @@ sb=$(mktemp -d /tmp/t7.XXXXXX) || die "could not create the sandbox directory"
 [ -d "$sb" ] || die "could not create the sandbox directory"
 mkdir -p "$sb"/{home,config,data,cache,state,run,tmp}
 chmod 700 "$sb" "$sb/run"
+# The same directory as the kernel names it: on macOS /tmp is a link to
+# /private/tmp, and a test that resolves its temp dir hands on that form.
+sb_real=$(cd "$sb" && pwd -P) || die "could not resolve the sandbox directory"
 
 case $(uname -s) in
 Darwin) lang=en_US.UTF-8 ;;
@@ -139,19 +172,20 @@ sandbox_env=(
 )
 [ "$(uname -s)" != Linux ] || [ -n "${LIBGSSAPI_IMPL:-}" ] || sandbox_env+=(LIBGSSAPI_IMPL=mit)
 # Settings that change how things are built, never what runs or what a test
-# touches, pass through, by name. Everything else stays out, notably:
-# the RUSTFLAGS family, which would override the `--config` rustflags below and
-# drop `-D warnings`; CARGO_TARGET_*_RUNNER, which could run the tests through
-# anything at all, `echo` included; RUSTUP_TOOLCHAIN, which would override
-# rust-toolchain.toml; NEXTEST_*, which could turn retries back on; and
-# registry tokens.
+# touches, pass through, by name (CARGO_TARGET_*_LINKER names a linker).
+# Everything else stays out, notably: the RUSTFLAGS family, which would
+# override the `--config` rustflags below and drop `-D warnings`;
+# CARGO_TARGET_*_RUNNER, which could run the tests through anything at all,
+# `echo` included; RUSTUP_TOOLCHAIN, which would override rust-toolchain.toml;
+# NEXTEST_*, which could turn retries back on; and registry tokens.
 for name in $(compgen -e); do
     case $name in
     CARGO_TARGET_DIR | CARGO_INCREMENTAL | CARGO_BUILD_JOBS | CARGO_TERM_COLOR | \
         CARGO_NET_RETRY | CARGO_NET_GIT_FETCH_WITH_CLI | CARGO_NET_OFFLINE | \
         CARGO_PROFILE_*_DEBUG | CARGO_PROFILE_*_INCREMENTAL | CARGO_PROFILE_*_CODEGEN_UNITS | \
         RUSTC_WRAPPER | RUSTC_WORKSPACE_WRAPPER | RUST_BACKTRACE | CI | \
-        LIBGSSAPI_IMPL | PKG_CONFIG_PATH | CC | CXX | AR | CFLAGS | CXXFLAGS | LDFLAGS | \
+        CARGO_TARGET_*_LINKER | LIBGSSAPI_IMPL | PKG_CONFIG_PATH | PKG_CONFIG_LIBDIR | \
+        PKG_CONFIG_SYSROOT_DIR | CC | CXX | AR | CFLAGS | CXXFLAGS | LDFLAGS | \
         SDKROOT | DEVELOPER_DIR | MACOSX_DEPLOYMENT_TARGET)
         sandbox_env+=("$name=${!name}")
         ;;
@@ -161,7 +195,10 @@ done
 # Runs "$@" in the sandbox: empty environment plus the list above, signals
 # unblocked and at their defaults, in a process group of its own, stopped
 # after `$1` seconds. A command that runs out of time exits 124, as with
-# timeout(1); its whole group gets TERM, then KILL 30s later, and the cleanup
+# timeout(1); its whole group gets TERM, then KILL 30s later. Whatever is
+# still in the group when the command itself has exited (a test binary its
+# cargo gave up on, a child that ignores TERM) is stopped the same way before
+# the runner returns, so nothing of one step overlaps the next. The cleanup
 # below stops whatever left the group. INT and TERM sent to the runner are
 # passed on to the group.
 # shellcheck disable=SC2016 # perl, not shell
@@ -191,6 +228,13 @@ alarm $limit;
 while (waitpid($pid, 0) < 0) { die "waitpid: $!\n" unless $!{EINTR}; }
 my $status = $?;
 alarm 0;
+if (kill 0, -$pid) {
+    print STDERR "test.sh: stopping what the step left in its process group\n";
+    kill "TERM", -$pid;
+    my $deadline = time + 30;
+    select(undef, undef, undef, 0.2) while kill(0, -$pid) && time < $deadline;
+    kill "KILL", -$pid;
+}
 if ($timed_out) { print STDERR "test.sh: still running after ${limit}s, stopped\n"; exit 124; }
 exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
 '
@@ -200,17 +244,21 @@ in_sandbox() {
 
 # Pids of live processes with an environment variable, other than PWD and
 # OLDPWD, whose value (or one `:`-separated part of it) is the sandbox or
-# lies inside it. Neither this script's environment nor the scanner's has
-# one. Fails when it cannot look.
+# lies inside it, under either of its names. Neither this script's
+# environment nor the scanner's has one. Fails when it cannot look. On Linux a
+# process that made itself undumpable hides its environment and is missed;
+# nothing the tests start does that.
 # shellcheck disable=SC2016 # perl, not shell
 LEFTOVERS='
 use strict;
-my $sb = shift @ARGV;
+my @roots = @ARGV;
 sub ours {
     my ($name, $value) = @_;
     return 0 if $name eq "PWD" || $name eq "OLDPWD";
     for my $part (split /:/, $value) {
-        return 1 if $part eq $sb || index($part, "$sb/") == 0;
+        for my $root (@roots) {
+            return 1 if $part eq $root || index($part, "$root/") == 0;
+        }
     }
     return 0;
 }
@@ -226,21 +274,30 @@ if ($^O eq "linux") {
         }
     }
 } else {
-    # macOS: `ps -E` appends the environment to the command line. Only
-    # NAME=value words count, so a path among the arguments does not.
-    my @ps = `ps -E -ww -x -o pid=,command= 2>/dev/null`;
-    die "ps failed\n" if $? != 0;
-    for (@ps) {
-        my ($pid, @words) = split " ";
-        next if $pid == $$;
-        for my $word (@words) {
+    # macOS: `ps -E` prints the command line and then the environment, on
+    # one line. The command line, as plain `ps` prints it, is cut off the
+    # front first, so an argument that looks like NAME=value (a `grep
+    # HOME=...` watching the run) does not count.
+    my %command;
+    sub ps {
+        my @lines = `ps @_ -ww -x -o pid=,command= 2>/dev/null`;
+        die "ps failed\n" if $? != 0;
+        return map { chomp; s/^\s+//; [split / /, $_, 2] } @lines;
+    }
+    $command{$_->[0]} = $_->[1] // "" for ps();
+    for (ps("-E")) {
+        my ($pid, $line) = ($_->[0], $_->[1] // "");
+        my $command = $command{$pid};
+        # Not there a moment ago, or it has since changed its command line.
+        next if $pid == $$ || !defined $command || index($line, $command) != 0;
+        for my $word (split " ", substr($line, length $command)) {
             if ($word =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/ && ours($1, $2)) { print "$pid\n"; last; }
         }
     }
 }
 '
 leftovers() {
-    perl -e "$LEFTOVERS" "$sb"
+    perl -e "$LEFTOVERS" "$sb" "$sb_real"
 }
 
 failed=()
@@ -271,8 +328,19 @@ cleanup() {
     if $scan_failed; then exit 2; fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# A step runs in the background, with this shell waiting on it, so that INT or
+# TERM reach this shell at once rather than when the step ends. They are
+# passed on, and the step is given the time it needs to stop its group.
+current=
+on_signal() { # signal, exit status
+    if [ -n "$current" ]; then
+        kill -s "$1" "$current" 2>/dev/null || true
+        wait "$current" 2>/dev/null || true
+    fi
+    exit "$2"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
 
 # The point of the exercise: prove the children really start unblocked.
 if [ -r /proc/self/status ]; then
@@ -285,6 +353,16 @@ fi
 # And that the toolchain is reachable from inside it, so a broken PATH is a
 # setup error here rather than every step failing.
 in_sandbox 60 cargo --version >/dev/null || die "cargo does not run inside the sandbox (PATH=$tool_path:...)"
+case " ${steps[*]} " in
+*" nextest "* | *" updater "*)
+    in_sandbox 60 cargo nextest --version >/dev/null 2>&1 ||
+        die "cargo-nextest does not run inside the sandbox; install it: cargo install cargo-nextest --locked"
+    ;;
+esac
+if [ -z "$target" ]; then
+    target=$(in_sandbox 60 rustc -vV | sed -n 's/^host: //p') || target=
+    [ -n "$target" ] || die "could not tell the host triple; pass --target"
+fi
 
 # -------------------------------------------------------------------- steps
 
@@ -298,7 +376,11 @@ step() { # name, timeout in seconds, command...
     start=$(date +%s)
     # stdin is /dev/null: the step runs in a process group of its own, which a
     # terminal would stop the moment anything in it read from the terminal.
-    in_sandbox "$limit" "$@" </dev/null || status=$?
+    # `exec`, so that $! is the runner itself, which passes signals on.
+    (exec env -i "${sandbox_env[@]}" perl -e "$RUN" "$limit" "$@") </dev/null &
+    current=$!
+    wait "$current" || status=$?
+    current=
     if [ "$status" -eq 0 ]; then
         echo "==> $name: ok in $(($(date +%s) - start))s" >&2
     else
