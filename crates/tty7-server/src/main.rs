@@ -38,23 +38,23 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("tty7-server {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    if args
-        .iter()
-        .any(|a| a == tty7_core::daemon::install::PROTOCOL_FLAG)
-    {
-        println!(
-            "{}",
-            tty7_core::daemon::install::RemoteProtocol::of_this_build().to_line()
-        );
-        return ExitCode::SUCCESS;
-    }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
+    match answer_only(&args) {
+        Some(Answer::Version) => {
+            println!("tty7-server {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some(Answer::Protocol) => {
+            println!(
+                "{}",
+                tty7_core::daemon::install::RemoteProtocol::of_this_build().to_line()
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some(Answer::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        None => {}
     }
 
     apply_config_dir_arg(&args);
@@ -399,9 +399,35 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 /// The options whose value, unless given with `=`, is the next argument.
 const VALUE_OPTIONS: [&str; 2] = ["--control-sock", "--config-dir"];
 
+/// What the arguments ask to be told instead of anything being done, if
+/// that is all: these print and exit at once, before every other flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Version,
+    Protocol,
+    Help,
+}
+
+/// [`Answer`], with the flags read by [`has_flag`]: a path that reads like
+/// one is a path. Otherwise `--stop-instance --config-dir --help` would
+/// print the usage and exit 0 — reported as a stop that succeeded, without
+/// a stop.
+fn answer_only(args: &[String]) -> Option<Answer> {
+    if has_flag(args, "--version") || has_flag(args, "-V") {
+        Some(Answer::Version)
+    } else if has_flag(args, tty7_core::daemon::install::PROTOCOL_FLAG) {
+        Some(Answer::Protocol)
+    } else if has_flag(args, "--help") || has_flag(args, "-h") {
+        Some(Answer::Help)
+    } else {
+        None
+    }
+}
+
 /// Whether `flag` is given as an argument of its own, and not as the value
 /// of an option that takes one: `--control-sock --stop` names a socket.
-/// For the flags that stop a daemon, which a path must never turn into.
+/// For the flags that stop a daemon, which a path must never turn into, and
+/// the ones that answer and exit instead ([`answer_only`]).
 fn has_flag(args: &[String], flag: &str) -> bool {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -459,5 +485,34 @@ mod tests {
             "--stop"
         ));
         assert!(!has_flag(&argv(&["--control-sock=--stop"]), "--stop"));
+    }
+
+    /// Nor does a path read like a flag that answers and exits: the stop it
+    /// came with must not exit 0 without stopping anything.
+    #[test]
+    fn an_answering_flag_given_as_an_options_value_is_not_the_flag() {
+        let stop = tty7_core::daemon::install::STOP_INSTANCE_FLAG;
+        let protocol = tty7_core::daemon::install::PROTOCOL_FLAG;
+        assert_eq!(answer_only(&argv(&["--version"])), Some(Answer::Version));
+        assert_eq!(answer_only(&argv(&["-V"])), Some(Answer::Version));
+        assert_eq!(answer_only(&argv(&[protocol])), Some(Answer::Protocol));
+        assert_eq!(answer_only(&argv(&["-h"])), Some(Answer::Help));
+        assert_eq!(
+            answer_only(&argv(&["--config-dir", "/x", "--help"])),
+            Some(Answer::Help)
+        );
+        assert_eq!(answer_only(&argv(&[stop, "--config-dir", "/x"])), None);
+        for value in ["--help", "-h", "--version", "-V", protocol] {
+            assert_eq!(
+                answer_only(&argv(&[stop, "--config-dir", value])),
+                None,
+                "{value} as the config directory"
+            );
+            assert_eq!(
+                answer_only(&argv(&["--stdio", "--control-sock", value])),
+                None,
+                "{value} as the control socket"
+            );
+        }
     }
 }

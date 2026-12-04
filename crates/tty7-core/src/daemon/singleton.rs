@@ -370,7 +370,7 @@ fn candidates(known: &[u32], path: &std::path::Path, lock: &std::fs::Metadata) -
 /// are the same namespace. A kernel too old to say (before 4.1) is not
 /// trusted.
 #[cfg(target_os = "linux")]
-fn proc_is_ours() -> bool {
+pub(crate) fn proc_is_ours() -> bool {
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return false;
     };
@@ -443,6 +443,15 @@ fn holders_in(table: &str, device: &str, inode: &str) -> Vec<u32> {
 /// open, and the lock table, matched by inode alone ([`flock_holders`]),
 /// can list a process that holds a lock on another device's file of the
 /// same number. A kernel that lists no locks in `fdinfo` names nobody.
+///
+/// A descriptor number can be closed and given to another file between the
+/// `stat` and the read of its `fdinfo`. So the descriptor is `stat`ed on
+/// both sides of the read, and the `fdinfo` itself has to name the lock
+/// file's inode: in its lock line, and in its `ino:` line where the kernel
+/// writes one (newer ones do). What would still pass is a descriptor given to
+/// a file of the same inode number on another device, that holds an
+/// exclusive `flock` there, and given back to this lock file, all between
+/// the two `stat`s.
 #[cfg(target_os = "linux")]
 fn holds_seat(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
@@ -451,36 +460,51 @@ fn holds_seat(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
         return None;
     }
     let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    Some(fds.flatten().any(|fd| {
-        // Follows the link to the open file itself, which is there to stat
-        // even if its name has since been unlinked.
+    let fdinfo = std::path::Path::new("/proc")
+        .join(pid.to_string())
+        .join("fdinfo");
+    // Follows the link to the open file itself, which is there to stat even
+    // if its name has since been unlinked.
+    let on_lock = |fd: &std::fs::DirEntry| {
         std::fs::metadata(fd.path()).is_ok_and(|m| m.dev() == lock.dev() && m.ino() == lock.ino())
-            && std::fs::read_to_string(
-                std::path::Path::new("/proc")
-                    .join(pid.to_string())
-                    .join("fdinfo")
-                    .join(fd.file_name()),
-            )
-            .is_ok_and(|info| holds_flock(&info))
+    };
+    Some(fds.flatten().any(|fd| {
+        on_lock(&fd)
+            && std::fs::read_to_string(fdinfo.join(fd.file_name()))
+                .is_ok_and(|info| holds_flock(&info, lock.ino()))
+            && on_lock(&fd)
     }))
 }
 
 /// Whether a descriptor's `fdinfo` lists an exclusive `flock` held through
-/// it: `lock:\t1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`.
+/// it on a file of inode `inode`:
+/// `lock:\t1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`.
+/// The device is not compared, for the reason [`flock_holders`] gives. An
+/// `ino:` line, if there is one, has to name `inode` too.
 #[cfg(target_os = "linux")]
-fn holds_flock(fdinfo: &str) -> bool {
+fn holds_flock(fdinfo: &str, inode: u64) -> bool {
+    let named = |field: &str| field.trim().parse::<u64>().ok() == Some(inode);
     fdinfo
         .lines()
-        .filter_map(|line| line.strip_prefix("lock:"))
-        .any(|lock| {
-            let mut fields = lock.split_whitespace().skip(1);
-            fields.next() == Some("FLOCK") && fields.nth(1) == Some("WRITE")
-        })
+        .find_map(|line| line.strip_prefix("ino:"))
+        .is_none_or(named)
+        && fdinfo
+            .lines()
+            .filter_map(|line| line.strip_prefix("lock:"))
+            .any(|lock| {
+                let mut fields = lock.split_whitespace().skip(1);
+                fields.next() == Some("FLOCK")
+                    && fields.nth(1) == Some("WRITE")
+                    && fields
+                        .nth(1)
+                        .and_then(|file| file.rsplit_once(':'))
+                        .is_some_and(|(_, ino)| named(ino))
+            })
 }
 
-/// Elsewhere, whether `pid` has the lock file open ([`holds_open`]): that is
-/// what libproc tells on macOS, and not whether it holds the lock.
-#[cfg(not(target_os = "linux"))]
+/// Elsewhere on unix, whether `pid` has the lock file open ([`holds_open`]):
+/// that is what libproc tells on macOS, and not whether it holds the lock.
+#[cfg(all(unix, not(target_os = "linux")))]
 fn holds_seat(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
     holds_open(pid, lock)
 }
@@ -1197,19 +1221,51 @@ mod tests {
     fn fdinfo_tells_an_exclusive_flock_from_other_locks() {
         let info =
             |lock: &str| format!("pos:\t0\nflags:\t02100000\nmnt_id:\t31\nino:\t4242\n{lock}");
-        assert!(holds_flock(&info(
-            "lock:\t1: FLOCK  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n"
-        )));
-        assert!(!holds_flock(&info("")));
-        assert!(!holds_flock(&info(
-            "lock:\t1: FLOCK  ADVISORY  READ  100 fc:03:4242 0 EOF\n"
-        )));
-        assert!(!holds_flock(&info(
-            "lock:\t1: POSIX  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n"
-        )));
-        assert!(!holds_flock(&info(
-            "lock:\t1: OFDLCK ADVISORY  WRITE -1 fc:03:4242 0 EOF\n"
-        )));
+        assert!(holds_flock(
+            &info("lock:\t1: FLOCK  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n"),
+            4242
+        ));
+        assert!(!holds_flock(&info(""), 4242));
+        assert!(!holds_flock(
+            &info("lock:\t1: FLOCK  ADVISORY  READ  100 fc:03:4242 0 EOF\n"),
+            4242
+        ));
+        assert!(!holds_flock(
+            &info("lock:\t1: POSIX  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n"),
+            4242
+        ));
+        assert!(!holds_flock(
+            &info("lock:\t1: OFDLCK ADVISORY  WRITE -1 fc:03:4242 0 EOF\n"),
+            4242
+        ));
+    }
+
+    /// A descriptor's `fdinfo` read after its number went to another file
+    /// describes that file, and is not taken for the lock file's: its lock
+    /// line and its `ino:` line have to name the lock file's inode. The
+    /// device in the lock line is not compared, since it can differ from
+    /// what `stat` says on btrfs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdinfo_for_another_file_is_not_the_lock_files() {
+        let lock = "lock:\t1: FLOCK  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n";
+        let elsewhere = "lock:\t1: FLOCK  ADVISORY  WRITE 100 fc:03:5151 0 EOF\n";
+        let at = |ino: &str, lock: &str| format!("pos:\t0\nflags:\t02\nmnt_id:\t31\n{ino}{lock}");
+        assert!(holds_flock(&at("ino:\t4242\n", lock), 4242));
+        assert!(!holds_flock(&at("ino:\t4242\n", elsewhere), 4242));
+        assert!(!holds_flock(&at("ino:\t5151\n", lock), 4242));
+        assert!(!holds_flock(&at("ino:\t5151\n", elsewhere), 4242));
+        // A kernel from before `ino:` has only the lock line to go by.
+        assert!(holds_flock(&at("", lock), 4242));
+        assert!(!holds_flock(&at("", elsewhere), 4242));
+        // Another device, same inode: the lock line's device is not stat's.
+        assert!(holds_flock(
+            &at(
+                "ino:\t4242\n",
+                "lock:\t1: FLOCK  ADVISORY  WRITE 100 00:2f:4242 0 EOF\n"
+            ),
+            4242
+        ));
     }
 
     /// Whether the kernel's lock table lists a holder of `path` that this
@@ -1367,10 +1423,17 @@ mod tests {
     fn this_process_sees_its_own_proc() {
         // `/proc/self` is this process as the mounted `/proc` numbers it:
         // another number means another pid namespace's `/proc`, where the
-        // check is right to say no.
+        // check is right to say no. The same number can still be another
+        // namespace's, one this process's namespace is nested in; then
+        // `NStgid` lists more than one pid.
         let seen = std::fs::read_link("/proc/self").unwrap();
-        if seen != std::path::Path::new(&std::process::id().to_string()) {
-            eprintln!("skipped: /proc is another pid namespace's");
+        let nested = std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("NStgid:"))
+            .is_none_or(|pids| pids.split_whitespace().count() != 1);
+        if seen != std::path::Path::new(&std::process::id().to_string()) || nested {
+            eprintln!("skipped: /proc is another pid namespace's, or cannot say");
             return;
         }
         assert!(proc_is_ours());

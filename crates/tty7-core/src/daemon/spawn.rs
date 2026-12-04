@@ -546,8 +546,22 @@ pub fn ensure_running() -> anyhow::Result<()> {
 /// refusal delay on.
 ///
 /// A healthy server is the caller's to detect first — everything here acts on
-/// the premise that nobody answered.
+/// the premise that nobody answered. A caller that asks whether anybody
+/// answers chooses the process to reap before asking, and passes it to
+/// [`reap_stranded_target`]: chosen here, after the asking, it can be a
+/// daemon that has claimed the seat since, which nobody found stranded.
 pub fn reap_stranded() {
+    reap_stranded_target(daemon_to_stop());
+}
+
+/// [`reap_stranded`], at `target`: the daemon to stop that the caller chose
+/// ([`daemon_to_stop`]) before it found that nobody answers, if it found
+/// one. A process that claims the seat after that look is left alone, as is
+/// one holding the seat when the caller found it free, or found nobody it
+/// could name: whoever started it is the one waiting on it. On Windows,
+/// where who holds the seat cannot be asked, the reap is still of what the
+/// pidfile names, checked by name only.
+pub fn reap_stranded_target(target: Option<u32>) {
     daemon_generation_moved();
 
     // A seat holder mid-handoff or mid-startup — claimed, not yet listening —
@@ -563,15 +577,10 @@ pub fn reap_stranded() {
     // the reap's subject, not its exception — waiting out the rest of the
     // grace on it would only delay what its silence already decided.
 
-    // Chosen once, here: a daemon that claims the seat after this look is
-    // not the one found stranded, and it is left alone rather than reaped
-    // without the grace.
-    let seat = crate::daemon::singleton::seat();
-    let target = match seat {
-        crate::daemon::singleton::Seat::HeldBy(pid) => Some(pid),
-        _ => None,
-    };
-    if seat != crate::daemon::singleton::Seat::Free {
+    // Only a holder the reap could act on is waited for: on unix a reap with
+    // no target signals nobody. On Windows the seat cannot be asked about,
+    // and the reap there has never waited.
+    if cfg!(unix) && target.is_some() {
         let deadline = Instant::now() + STRANDED_GRACE;
         while Instant::now() < deadline {
             if let Ok(mut stream) = transport::connect_now() {
@@ -650,10 +659,16 @@ fn holder_note(pid: u32) -> String {
 }
 
 fn query_daemon_version(stream: &mut transport::Stream) -> VersionProbe {
+    query_daemon_version_within(stream, HANDSHAKE_TIMEOUT)
+}
+
+/// [`query_daemon_version`], waiting at most `timeout` for the reply.
+fn query_daemon_version_within(stream: &mut transport::Stream, timeout: Duration) -> VersionProbe {
     use std::io::Write as _;
 
     let started = Instant::now();
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    // A zero timeout is refused, and would mean no timeout if it were not.
+    let _ = stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))));
     if let Err(e) = ClientMsg::Version
         .encode(stream)
         .and_then(|()| stream.flush())
@@ -907,15 +922,20 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
             .unwrap(),
     );
     let pid = successor.0.id();
-    let mut lines = io::BufReader::new(successor.0.stdout.take().unwrap()).lines();
-    loop {
-        match lines.next() {
-            // On the line libtest began for the test's name, when it runs
-            // tests one at a time.
-            Some(Ok(line)) if line.contains(READY) => break,
-            Some(Ok(_)) => continue,
-            other => panic!("the successor never took the seat: {other:?}"),
-        }
+    let stdout = successor.0.stdout.take().unwrap();
+    let (ready, seated) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // On the line libtest began for the test's name, when it runs tests
+        // one at a time.
+        let found = io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains(READY));
+        let _ = ready.send(found);
+    });
+    match seated.recv_timeout(Duration::from_secs(30)) {
+        Ok(true) => {}
+        other => panic!("the successor never took the seat: {other:?}"),
     }
     // A, the daemon the stop was for: gone by now.
     let mut gone = Command::new("true").spawn().unwrap();
@@ -923,6 +943,11 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
     gone.wait().unwrap();
 
     crate::core::config::set_config_dir(dir.path().to_path_buf());
+    #[cfg(target_os = "linux")]
+    if !crate::daemon::singleton::proc_is_ours() {
+        eprintln!("skipped: /proc is another pid namespace's, and names no seat holder");
+        return;
+    }
     assert_eq!(
         crate::daemon::singleton::seat(),
         crate::daemon::singleton::Seat::HeldBy(pid),
@@ -958,6 +983,72 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
     assert!(
         process_alive(pid as libc::pid_t),
         "a stop aimed at nobody must not reap the holder it finds"
+    );
+    // Nor does the clearing a start does before it spawns, when nobody
+    // answered: aimed at A, found holding the seat before the asking (as
+    // after a restart's probe found nobody), or at nobody (as after a
+    // restart's stop left the seat free), it leaves B and B's endpoint to
+    // whoever started B.
+    reap_stranded_target(Some(a));
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "the clearing before a start, aimed at another daemon, must not reap the one that \
+         took the seat since"
+    );
+    reap_stranded_target(None);
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "the clearing before a start, aimed at nobody, must not reap the holder it finds"
+    );
+    assert_eq!(
+        crate::daemon::singleton::seat(),
+        crate::daemon::singleton::Seat::HeldBy(pid)
+    );
+}
+
+/// A successor that takes connections and never answers is given up on by
+/// the deadline: neither the connect nor the wait for its reply runs past
+/// it. A restart that found its daemon replaced waits this way on the one
+/// that replaced it, which may have wedged for good.
+#[cfg(all(test, unix))]
+#[test]
+fn a_server_that_never_answers_is_given_up_on_by_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::core::config::set_config_dir(dir.path().to_path_buf());
+    // Listening, never accepting: connects complete out of the backlog,
+    // and the version asked for never comes.
+    let listener =
+        std::os::unix::net::UnixListener::bind(transport::socket_path_for(dir.path())).unwrap();
+    let started = Instant::now();
+    assert!(!answers_by(started + Duration::from_millis(200)));
+    let took = started.elapsed();
+    assert!(
+        took < HANDSHAKE_TIMEOUT - Duration::from_millis(200),
+        "gave up after {took:?}: the reply was waited for past the deadline"
+    );
+    // Nobody listening at all is no answer either, by the same deadline.
+    drop(listener);
+    let started = Instant::now();
+    assert!(!answers_by(started + Duration::from_millis(200)));
+    assert!(started.elapsed() < HANDSHAKE_TIMEOUT - Duration::from_millis(200));
+}
+
+/// The reply to a version request is waited for as long as the caller says,
+/// and no longer.
+#[cfg(all(test, unix))]
+#[test]
+fn a_version_request_waits_for_its_reply_as_long_as_asked() {
+    let (mut client, _daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        query_daemon_version_within(&mut client, Duration::from_millis(100)),
+        VersionProbe::Unresponsive
+    );
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(100), "{took:?}");
+    assert!(
+        took < HANDSHAKE_TIMEOUT - Duration::from_millis(200),
+        "{took:?}"
     );
 }
 
@@ -1338,6 +1429,28 @@ pub fn daemon_to_stop_at(seat: crate::daemon::singleton::Seat) -> Option<u32> {
         pidfile::read().filter(|&pid| pid > 4)
     };
     pid.filter(|&pid| pid != std::process::id())
+}
+
+/// Whether a server answers at this config directory's endpoint by
+/// `deadline`, asked again until then: a version handshake, its connect
+/// failing at once rather than waiting ([`transport::connect_now`]) and its
+/// reply waited for no longer than the time left. An answer says that a
+/// server of a dialect that has the question serves the directory, not
+/// which process it is.
+pub fn answers_by(deadline: Instant) -> bool {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        if let Ok(mut stream) = transport::connect_now()
+            && let VersionProbe::Speaks(_) =
+                query_daemon_version_within(&mut stream, left.min(HANDSHAKE_TIMEOUT))
+        {
+            return true;
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    }
 }
 
 /// Removes the endpoint a daemon left behind, if no daemon holds this

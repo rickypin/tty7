@@ -35,16 +35,25 @@ fn running() -> bool {
 /// endpoint these verbs reach and the one `tty7 status` reports on are one and
 /// the same by construction.
 pub fn start() -> Result<Outcome> {
+    // Settled before the server is asked anything, as in `stop`.
+    start_reaping(spawn::daemon_to_stop())
+}
+
+/// [`start`], reaping `target` if nobody answers: the daemon to stop the
+/// caller chose before it last asked whether a server answers, if it found
+/// one ([`spawn::reap_stranded_target`]).
+fn start_reaping(target: Option<u32>) -> Result<Outcome> {
     if running() {
         return report(
             "the server is already running",
             json!({ "started": false, "running": true }),
         );
     }
-    // Nobody answered, so whatever is recorded or still holding the server
-    // seat is a stranded process (#667) — left alone it would make the spawn
-    // below stand down and time out with nothing to show for it.
-    spawn::reap_stranded();
+    // Nobody answered, so what held the server seat before the asking is a
+    // stranded process (#667) — left alone it would make the spawn below
+    // stand down and time out with nothing to show for it. A daemon that has
+    // claimed the seat since was not found stranded, and is left alone.
+    spawn::reap_stranded_target(target);
     let exe = server_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.arg("--daemon");
@@ -164,7 +173,7 @@ pub fn restart(hard: bool) -> Result<Outcome> {
     let target = spawn::daemon_to_stop();
     let client = PaneClient::local();
     let Ok(old) = client.version() else {
-        return start();
+        return start_reaping(target);
     };
     if !hard && old.has_feature(FEATURE_HANDOFF) {
         return restart_in_place(&client, &old);
@@ -179,25 +188,30 @@ pub fn restart(hard: bool) -> Result<Outcome> {
         "stopped and started (this server cannot restart in place)"
     };
     match spawn::stop_target(target) {
+        // The daemon found before is gone and the seat was free: a daemon
+        // holding it by the time `start` looks claimed it since, and is not
+        // reaped (`start_reaping`, at nobody).
         Stopped::Free => stopped_for_good()?,
         // Another daemon has claimed the seat since, and whoever started it
         // has done the starting. `start` would take it for stranded while it
         // has not answered yet, and reap it; it is waited for instead.
+        //
+        // Asked with a handshake bounded by the time left: a connect or read
+        // with no bound would wait on a successor that has wedged for good.
+        // An answer is from whichever server serves the directory by then,
+        // which need not be pid `by` any more.
         Stopped::Replaced(by) => {
-            let deadline = Instant::now() + START_TIMEOUT;
-            while !running() {
-                if Instant::now() >= deadline {
-                    bail!(
-                        "the server stopped; pid {by} has claimed the server seat since, and \
-                         did not answer within {START_TIMEOUT:?} — it was not started here, \
-                         and was left alone"
-                    );
-                }
-                std::thread::sleep(POLL_INTERVAL);
+            if !spawn::answers_by(Instant::now() + START_TIMEOUT) {
+                bail!(
+                    "the server stopped; pid {by} has claimed the server seat since, and no \
+                     server answered within {START_TIMEOUT:?} — pid {by} was not started \
+                     here, and was left alone"
+                );
             }
             return report(
                 format!(
-                    "stopped; sessions ended; pid {by} has claimed the seat since, and answers"
+                    "stopped; sessions ended; pid {by} has claimed the seat since, and a server \
+                     answers"
                 ),
                 json!({
                     "restarted": true,
@@ -211,7 +225,7 @@ pub fn restart(hard: bool) -> Result<Outcome> {
             bail!("the server did not shut down on request{}", held.note())
         }
     }
-    match start()? {
+    match start_reaping(None)? {
         Outcome::Report(r) => report(
             format!("{how}; sessions ended; {}", r.human),
             json!({
