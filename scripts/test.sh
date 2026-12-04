@@ -63,7 +63,17 @@ done
 [ ${#steps[@]} -gt 0 ] || steps=(build nextest e2e doc updater)
 
 command -v perl >/dev/null || die "perl is required"
+command -v cargo >/dev/null || die "cargo is required"
 real_cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# The sandbox's PATH starts with wherever this shell finds the toolchain:
+# rustup's proxies are in ~/.cargo/bin when rustup installed itself, and in a
+# keg of their own when Homebrew did (GitHub's macOS runners).
+tool_path=
+for tool in cargo rustup cargo-nextest; do
+    found=$(command -v "$tool") || continue
+    dir=$(dirname "$found")
+    case ":$tool_path:" in *":$dir:"*) ;; *) tool_path=${tool_path:+$tool_path:}$dir ;; esac
+done
 real_rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 if [ -z "$target" ]; then
     target=$(rustc -vV | sed -n 's/^host: //p')
@@ -92,7 +102,7 @@ Darwin) lang=en_US.UTF-8 ;;
 *) lang=C.UTF-8 ;;
 esac
 sandbox_env=(
-    PATH="$real_cargo_home/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    PATH="$tool_path:$real_cargo_home/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     HOME="$sb/home"
     USER="${USER:-$(id -un)}"
     LOGNAME="${USER:-$(id -un)}"
@@ -211,6 +221,9 @@ if [ -r /proc/self/status ]; then
     *[!0]* | '') die "the sandbox still blocks signals (SigBlk: ${blocked:-?})" ;;
     esac
 fi
+# And that the toolchain is reachable from inside it, so a broken PATH is a
+# setup error here rather than every step failing.
+in_sandbox 60 cargo --version >/dev/null || die "cargo does not run inside the sandbox (PATH=$tool_path:...)"
 
 # -------------------------------------------------------------------- steps
 
