@@ -107,6 +107,11 @@ fn main() {
             "worktree_new_sets_up_the_checkout_and_rm_takes_it_down",
             worktree_new_sets_up_the_checkout_and_rm_takes_it_down,
         ),
+        #[cfg(unix)]
+        (
+            "restart_in_place_names_every_pane_it_kept",
+            restart_in_place_names_every_pane_it_kept,
+        ),
     ];
 
     let mut failed = 0;
@@ -1103,6 +1108,54 @@ fn capture_tail_trims_a_real_panes_answer(daemon: &Daemon) {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// The daemon becomes a new image of itself and keeps its panes; the receipt
+/// says which, by id. The new image is this test binary, which serves as the
+/// daemon whenever `DAEMON_ENV` is set, as it still is across the exec.
+#[cfg(unix)]
+fn restart_in_place_names_every_pane_it_kept(daemon: &Daemon) {
+    let first = bare_pane(daemon, "/bin/cat");
+    let second = bare_pane(daemon, "/bin/cat");
+    let own = std::env::current_exe().expect("own test binary path");
+    let out = daemon
+        .cli(&["server", "restart", "--json"])
+        .env("TTY7_SERVER_EXE", &own)
+        .output()
+        .expect("run tty7 server restart");
+    assert!(
+        out.status.success(),
+        "tty7 server restart failed ({}): {}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("tty7 server restart --json printed JSON");
+    assert_eq!(receipt["in_place"], true, "{receipt}");
+    assert_eq!(receipt["sessions_kept"], true, "{receipt}");
+    let mut kept: Vec<u64> = receipt["panes"]["kept"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no kept panes in {receipt}"))
+        .iter()
+        .map(|id| id.as_u64().expect("a pane id"))
+        .collect();
+    kept.sort_unstable();
+    assert_eq!(kept, vec![first, second], "{receipt}");
+    for list in ["lost", "unverified"] {
+        assert_eq!(receipt["panes"][list], serde_json::json!([]), "{receipt}");
+    }
+    let running: Vec<u64> = PaneClient::at(daemon.pane_endpoint())
+        .list()
+        .expect("the new image answers")
+        .into_iter()
+        .filter(|pane| pane.alive)
+        .map(|pane| pane.pane_id)
+        .collect();
+    assert!(
+        running.contains(&first) && running.contains(&second),
+        "the receipt says kept, the daemon lists {running:?}"
+    );
 }
 
 /// A pane running `program` with no shell in front of it — so no prompt marks
