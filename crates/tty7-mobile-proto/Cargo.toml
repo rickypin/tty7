@@ -1,6 +1,7 @@
 [package]
 name = "tty7-mobile-proto"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 description = "The wire protocol between the tty7 mobile app and the desktop gateway it dials over iroh"
 repository = "https://github.com/l0ng-ai/tty7"

@@ -126,8 +126,9 @@ jobs:
             libkrb5-dev libfuse2 file imagemagick
           echo "LIBGSSAPI_IMPL=mit" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
@@ -284,8 +285,9 @@ jobs:
         working-directory: tty7
         run: bash .github/scripts/stamp-version.sh "${{ needs.plan.outputs.version }}"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: mlugg/setup-zig@v2
@@ -376,8 +378,9 @@ jobs:
         working-directory: tty7
         run: bash .github/scripts/stamp-version.sh "${{ needs.plan.outputs.version }}"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
@@ -467,8 +470,9 @@ jobs:
         shell: bash
         run: bash .github/scripts/stamp-version.sh "${{ needs.plan.outputs.version }}"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2

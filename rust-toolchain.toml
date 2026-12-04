@@ -1,0 +1,12 @@
+# The one Rust toolchain this fork builds with, locally and in CI.
+#
+# CI used to take whatever `stable` was that day, and builds deny warnings, so a
+# new rustc lint could turn every PR red without a line of ours changing. Pinned
+# here instead: rustup picks it up in this directory, and CI installs exactly
+# this channel through `.github/actions/rust-toolchain`. Moving to a newer
+# toolchain is a deliberate change to this line (and `rust-version` in
+# Cargo.toml), in its own PR, with the warnings it brings fixed in the same PR.
+[toolchain]
+channel = "1.96.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

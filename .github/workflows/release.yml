@@ -74,8 +74,9 @@ jobs:
             libkrb5-dev libfuse2 file imagemagick
           echo "LIBGSSAPI_IMPL=mit" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
@@ -230,8 +231,9 @@ jobs:
         with:
           path: tty7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       # zig provides the musl sysroot and the C cross-compiler for both targets
@@ -331,8 +333,9 @@ jobs:
         with:
           path: tty7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
@@ -428,8 +431,9 @@ jobs:
         with:
           path: tty7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./tty7/.github/actions/rust-toolchain
         with:
+          path: tty7
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
