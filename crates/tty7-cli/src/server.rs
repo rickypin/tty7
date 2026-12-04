@@ -960,6 +960,34 @@ mod tests {
         served.join().expect("the fake daemon");
     }
 
+    /// `--hard`, against a daemon that could restart in place: it stops and
+    /// starts without asking about panes, and says the sessions ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_restart_stops_and_starts_without_asking_about_panes() {
+        let (_dir, endpoint, served) = fake_daemon(1, |msg| match msg {
+            ClientMsg::Version => Some(version("a", true)),
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let said = std::sync::Mutex::new(Vec::new());
+        let lifecycle = Lifecycle {
+            stop_and_start: &|_, how, sessions| {
+                said.lock().unwrap().push(format!("{how}; {sessions}"));
+                report("", json!({}))
+            },
+            ..untouchable()
+        };
+        restart_with(&PaneClient::at(&endpoint), true, None, &lifecycle).expect("a hard restart");
+        assert_eq!(
+            said.into_inner().unwrap(),
+            vec!["stopped and started; sessions ended".to_string()]
+        );
+        assert_eq!(
+            served.join().expect("the fake daemon"),
+            vec![ClientMsg::Version]
+        );
+    }
+
     /// A daemon that takes the list request and sits on it: the list is
     /// given up on, and says why, rather than holding the restart.
     #[cfg(unix)]
