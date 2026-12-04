@@ -4,7 +4,7 @@ description: "Native builds for macOS, Windows, and Linux — plus building from
 ---
 
 Upstream ([l0ng-ai/tty7](https://github.com/l0ng-ai/tty7)) publishes native
-builds of every release on
+builds of every desktop release on
 [**GitHub Releases**](https://github.com/l0ng-ai/tty7/releases), and the
 downloads below are those. This fork publishes none of its own: to run it,
 [build it from source](#building-from-source). There is no runtime to install
@@ -132,8 +132,8 @@ switching behaves.
 
 ## Building from source
 
-`rust-toolchain.toml` pins the Rust version; with rustup, the first build in
-the checkout installs it. The build is a plain `cargo build`; the app binary
+`rust-toolchain.toml` pins the Rust version; rustup, by default, installs it
+on the first build in the checkout. The build is a plain `cargo build`; the app binary
 is `tty7-app`.
 
 ```bash
