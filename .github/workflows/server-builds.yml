@@ -1,0 +1,153 @@
+name: Server builds
+
+# The headless server as release builds it for remote machines: static musl
+# for any Linux, and both macOS slices. This fork deploys neither (its server
+# is built on the host that runs it, and its Macs are arm64, which CI's
+# `build & test` covers on every change), so these run weekly and on demand
+# rather than on every pull request, and gate nothing. A pull request that
+# changes this file, or the scripts its asserts use, runs it too.
+on:
+  schedule:
+    - cron: "23 2 * * 1" # Mondays 02:23 UTC = 10:23 Beijing
+  pull_request:
+    paths:
+      - .github/workflows/server-builds.yml
+      - .github/scripts/assert-static.sh
+      - .github/scripts/assert-macho.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Static musl builds of the headless server binary that remote workspaces push
+  # onto the far machine (decision D10).
+  # One binary has to run on any distro without regard to the target's glibc
+  # version, so it is linked fully static against musl rather than built per
+  # distro. Compile-only — this job publishes nothing; release.yml and
+  # nightly.yml carry the same job with an upload step.
+  server-musl:
+    name: tty7-server musl (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    # `-C strip=symbols` is applied by rustc through the linker, so it strips the
+    # aarch64 output from an x86_64 runner — plain `strip(1)` would not. Set here
+    # rather than in [profile.release] because the release profile is shared with
+    # the GUI builds, which keep their symbols.
+    env:
+      RUSTFLAGS: -D warnings -C strip=symbols
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: ${{ matrix.target }}
+
+      # zig supplies both the musl sysroot and the C cross-compiler, which is
+      # what makes one x86_64 runner able to emit both musl targets. russh's
+      # default crypto backend (aws-lc-rs) builds a sizable C/asm library through
+      # cmake, and that is the part every other approach trips over: `cross`
+      # needs a custom image to get cmake into the sandbox, and Ubuntu's
+      # `musl-tools` only ships an x86_64 `musl-gcc` wrapper with no C++ driver
+      # and nothing at all for aarch64. Verified locally: both targets link
+      # statically and the resulting binaries run under Alpine.
+      #
+      # If setup-zig ever becomes a problem (its GitHub repo is a mirror of a
+      # Codeberg original), cargo-zigbuild also accepts zig from PyPI —
+      # `pip3 install ziglang`, which it finds via CARGO_ZIGBUILD_PYTHON_PATH —
+      # so this can drop to zero third-party actions without changing anything
+      # else.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+
+      # `-p tty7-server` addresses the package by name, so this survives whatever
+      # directory layout the split settles on. It also keeps feature unification
+      # scoped to the server's own dependency graph: the GUI crate is the one
+      # that turns on tty7-core's `gssapi` feature, and that feature cannot build
+      # under musl (libgssapi-sys wants a system MIT/Heimdal krb5). Building the
+      # whole workspace here would drag it in and fail.
+      - name: Build static tty7-server
+        run: cargo zigbuild --release --locked -p tty7-server --target ${{ matrix.target }}
+
+      - name: Assert the binary is static
+        run: bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/tty7-server"
+
+  # The same headless server for remote Macs. A second job rather than more rows
+  # in `server-musl`: that one exists to cross-compile from Linux with zig, and
+  # neither half of it applies here — an Apple target needs an Apple runner for
+  # the SDK, and there is no musl to link.
+  #
+  # Both slices come off one arm64 runner. Cross-compiling to x86_64 needs
+  # nothing but the rustup target: the Xcode SDK carries both architectures, and
+  # the linker is the same one.
+  #
+  # Compile-only, like `server-musl` — release.yml and nightly.yml carry the
+  # same job with an upload step.
+  server-macos:
+    name: tty7-server macOS (${{ matrix.target }})
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      RUSTFLAGS: -D warnings -C strip=symbols
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+
+      # `-p tty7-server` for the same two reasons as the musl job: it addresses
+      # the package by name whatever the layout, and it keeps the GUI's `gssapi`
+      # feature out of the unified feature set. That feature does resolve on
+      # macOS, unlike under musl, but linking Heimdal into a binary that gets
+      # pushed to someone else's Mac is exactly the kind of dependency
+      # assert-macho.sh is there to refuse.
+      - name: Build tty7-server
+        run: cargo build --release --locked -p tty7-server --target ${{ matrix.target }}
+
+      # Ad-hoc, so it needs no identity and no secrets — this is not the code
+      # signing the GUI bundles get, and it buys nothing with Gatekeeper. It is
+      # the signature the arm64 kernel requires before it will execute anything
+      # at all. The linker already applies one to the arm64 slice; x86_64 comes
+      # out bare, and that is the slice a Rosetta shell on an Apple Silicon Mac
+      # asks for. `--force` makes this idempotent across both.
+      - name: Ad-hoc sign the binary
+        run: codesign --force --sign - "target/${{ matrix.target }}/release/tty7-server"
+
+      - name: Assert the binary is self-contained
+        run: |
+          bash .github/scripts/assert-macho.sh \
+            "target/${{ matrix.target }}/release/tty7-server" "${{ matrix.arch }}"

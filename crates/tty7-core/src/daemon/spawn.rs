@@ -2396,7 +2396,8 @@ mod tests {
     /// Checks the environment the suite runs in, not the code. A process
     /// started with SIGTERM blocked passes that on to every child `Command`
     /// spawns, so the test below would fail with nothing wrong in the code.
-    /// A shell inside a tty7 pane can carry the daemon's blocked SIGTERM.
+    /// A shell in a pane of a daemon older than `daemon::sigterm` carries that
+    /// daemon's blocked SIGTERM.
     /// `scripts/test.sh` starts the suite unblocked; this says so plainly
     /// when something else did not.
     #[cfg(any(target_os = "macos", target_os = "linux"))]

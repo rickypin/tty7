@@ -237,8 +237,9 @@ jobs:
           targets: ${{ matrix.target }}
 
       # zig provides the musl sysroot and the C cross-compiler for both targets
-      # from one x86_64 runner — see the same job in ci.yml for why the
-      # alternatives (cross, musl-tools) do not cope with aws-lc-rs' cmake build.
+      # from one x86_64 runner — see the same job in server-builds.yml for why
+      # the alternatives (cross, musl-tools) do not cope with aws-lc-rs' cmake
+      # build.
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -305,8 +306,9 @@ jobs:
   # The same server for remote Macs, published under the same contract: flat,
   # version-free names that `install::asset` derives from `uname -sm`. Separate
   # from `server-musl` because an Apple target needs an Apple runner, and both
-  # slices come off one arm64 runner — the Xcode SDK carries both. See ci.yml's
-  # `server-macos` for the rest of the reasoning; keep the three in sync.
+  # slices come off one arm64 runner — the Xcode SDK carries both. See
+  # server-builds.yml's `server-macos` for the rest of the reasoning; keep the
+  # three in sync.
   #
   # Not code-signed or notarized, and deliberately: this binary is never
   # downloaded by the destination Mac. The client fetches it, verifies it against

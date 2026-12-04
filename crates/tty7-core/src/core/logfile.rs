@@ -211,13 +211,6 @@ pub fn capture_stderr() -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("tty7-stderr-log".into())
         .spawn(move || {
-            #[cfg(unix)]
-            unsafe {
-                let mut signals: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut signals);
-                libc::sigaddset(&mut signals, libc::SIGTERM);
-                libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
-            }
             let mut bytes = [0; 4096];
             loop {
                 match reader.read(&mut bytes) {

@@ -23,9 +23,10 @@ git-fetch-with-cli = true
 # redistributable. `+crt-static` pulls both in statically, so the binaries have
 # no CRT imports left at all.
 #
-# It lives here rather than in the release workflow on purpose: CI's Windows
-# `build & test` job then compiles under the same flag as a release, so a
-# dependency that cannot link statically fails a pull request instead of a tag.
+# It lives here rather than in the release workflow on purpose: every Windows
+# build then compiles under the same flag as a release. This fork's CI builds
+# no Windows target, so a dependency that cannot link statically shows up in
+# the next Windows build anyone makes, at the latest in a release.
 # Keep in mind for future work:
 #   * `cc`-built C/C++ dependencies pick this up through
 #     CARGO_CFG_TARGET_FEATURE and switch to /MT, so the CRT choice stays
