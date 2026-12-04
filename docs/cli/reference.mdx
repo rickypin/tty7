@@ -428,7 +428,16 @@ list a retry needs.
 | `server logs` | Tail the server log and print its path; info logging is enabled by default (`TTY7_LOG=off` disables it) |
 | `server start` | Bring up a server on this machine |
 | `server stop` | Stop it — **every pane on the machine dies** |
-| `server restart` | Stop, then start — same consequence |
+| `server restart` | Restart in place: the server becomes the installed `tty7-server` without stopping, and sessions keep running. A pane with no pty on this machine (a native-SSH pane) is closed |
+| `server restart --hard` | Stop, then start — **every pane on the machine dies** |
+
+`server restart` lists the running panes before and after, and reports which
+were kept and which are not running afterwards. JSON: `{"restarted","in_place",
+"build","sessions_kept","panes":{"kept","lost","lost_without_local_pty",
+"unverified"}}`; `sessions_kept` is true only when both lists were read and
+none was lost. A server that cannot restart in place (on Windows, or an older
+build) can only be stopped and started; without `--hard` that is refused while
+a session runs on it.
 
 <Warning>
   Do not run `start`, `stop`, or `restart` on someone else's behalf. They change
