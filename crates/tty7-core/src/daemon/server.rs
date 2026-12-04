@@ -395,12 +395,17 @@ pub fn run_daemon() -> anyhow::Result<()> {
     // Uncaught, a handoff's SIGTERM is still blocked, and waits.
     #[cfg(target_os = "macos")]
     crate::daemon::responsibility::disclaim_inherited();
+    // Then, before SIGTERM is caught: catching it takes descriptors of its
+    // own. A launcher can leave a soft limit with one to spare and room under
+    // the hard one; caught first, the catch fails, and SIGTERM stays at its
+    // default for good, though the limit is raised right after and the
+    // daemon serves.
+    #[cfg(unix)]
+    raise_open_file_limit();
     // Then: every thread and child the daemon starts from here on takes its
     // signal mask from this thread. See `daemon::sigterm`.
     #[cfg(unix)]
     crate::daemon::sigterm::catch();
-    #[cfg(unix)]
-    raise_open_file_limit();
     let result = run_daemon_inner();
     if let Err(e) = &result {
         log::error!("daemon exited with error: {e:#}");
@@ -637,8 +642,18 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     // comes after this does not: the handoff gives way to it at the last
     // look, and the stop writes down the panes that are left. The ones closed
     // below are gone, as they would have been had the handoff gone through.
-    if crate::daemon::sigterm::waiting() {
-        return anyhow::anyhow!("cannot hand off now: a SIGTERM came first, and the daemon stops");
+    match crate::daemon::sigterm::waiting() {
+        Ok(false) => {}
+        Ok(true) => {
+            return anyhow::anyhow!(
+                "cannot hand off now: a SIGTERM came first, and the daemon stops"
+            );
+        }
+        Err(e) => {
+            return anyhow::anyhow!(
+                "cannot hand off now: could not tell whether a SIGTERM came first: {e}"
+            );
+        }
     }
 
     let mut carried = Vec::new();

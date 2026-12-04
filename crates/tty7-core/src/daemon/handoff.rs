@@ -216,14 +216,22 @@ pub fn take_over(
     // (std's `exec` still prepares the attempt, and the kernel then ends the
     // other threads), goes down with that thread, and is lost. One that
     // arrives once this thread is the last one waits for the new image.
-    if crate::daemon::sigterm::waiting() {
+    let refused = match crate::daemon::sigterm::waiting() {
+        Ok(false) => None,
+        Ok(true) => Some(format!(
+            "a SIGTERM came first; the daemon stops instead of becoming {}",
+            exe.display()
+        )),
+        Err(e) => Some(format!(
+            "could not tell whether a SIGTERM came first ({e}); not becoming {}",
+            exe.display()
+        )),
+    };
+    if let Some(why) = refused {
         for fd in &kept {
             let _ = close_on_exec_again(*fd);
         }
-        return anyhow::anyhow!(
-            "a SIGTERM came first; the daemon stops instead of becoming {}",
-            exe.display()
-        );
+        return anyhow::anyhow!(why);
     }
     // Only ever returns an error: on success this process is already the new
     // program and this code no longer exists.

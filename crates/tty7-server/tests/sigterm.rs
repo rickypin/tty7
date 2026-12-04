@@ -26,6 +26,7 @@ use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const STREAM_WITHIN: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
 const EXIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// Set in the daemon's environment, and so in every pane's, to make
@@ -45,6 +46,12 @@ impl Daemon {
     /// from a pane of an older build has SIGTERM blocked, and SIGTERM and
     /// SIGUSR2 at their defaults, whatever this test process has them at.
     fn start_with_blocked(blocked: &'static [libc::c_int]) -> Daemon {
+        Self::start(blocked, None)
+    }
+
+    /// [`Daemon::start_with_blocked`], and with a soft limit of `open_files`
+    /// descriptors when given, under a hard limit left as it was.
+    fn start(blocked: &'static [libc::c_int], open_files: Option<libc::rlim_t>) -> Daemon {
         let dir = tempfile::TempDir::new().unwrap();
         let mut command = Command::new(Self::binary());
         command
@@ -72,6 +79,16 @@ impl Daemon {
                 if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                if let Some(soft) = open_files {
+                    let mut limits: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    limits.rlim_cur = soft;
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
@@ -89,10 +106,12 @@ impl Daemon {
         PaneClient::at(self.dir.path().join("daemon.sock"))
     }
 
+    #[cfg(target_os = "linux")]
     fn pid(&self) -> libc::pid_t {
         self.child.id() as libc::pid_t
     }
 
+    #[cfg(target_os = "linux")]
     fn snapshot_of(&self, pane_id: u64) -> Option<Vec<u8>> {
         std::fs::read(
             self.dir
@@ -121,6 +140,7 @@ impl Daemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn await_exit(&mut self) -> std::process::ExitStatus {
         let deadline = Instant::now() + EXIT_WITHIN;
         loop {
@@ -152,6 +172,7 @@ fn size() -> WinSize {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn windows_contain(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -174,6 +195,7 @@ fn output_until_exit(session: &mut PaneSession) -> Vec<u8> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn collect_until(session: &mut PaneSession, marker: &[u8]) {
     let mut seen = Vec::new();
     while !windows_contain(&seen, marker) {
@@ -431,6 +453,32 @@ fn sigterm_to_the_control_listener_writes_everything_down_and_exits_cleanly() {
     assert!(
         windows_contain(&snapshot, MARKER),
         "the written-down screen is missing what the pane showed"
+    );
+}
+
+/// A launcher can leave the daemon a soft limit with one descriptor to spare
+/// and room under the hard limit. Catching SIGTERM takes two (a socket pair,
+/// see `daemon::sigterm`), so the limit has to be raised before it is caught.
+/// Caught first, the catch fails and SIGTERM stays at its default: the
+/// raised limit lets the daemon serve, and its stop then kills it with
+/// nothing written down.
+///
+/// Linux only: how many descriptors a process needs on its way to `main` is
+/// the loader's business, and four (the three standard ones, and one for the
+/// loader to open each library with) is enough for Linux's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_launched_with_one_descriptor_to_spare_still_stops_cleanly() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let mut daemon = Daemon::start(&[], Some(4));
+    let sent = unsafe { libc::kill(daemon.pid(), libc::SIGTERM) };
+    assert_eq!(sent, 0, "kill: {}", std::io::Error::last_os_error());
+    let status = daemon.await_exit();
+    assert_eq!(
+        (status.code(), status.signal()),
+        (Some(0), None),
+        "SIGTERM killed the daemon outright: it was not caught, though the daemon serves"
     );
 }
 

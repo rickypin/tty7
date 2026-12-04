@@ -168,29 +168,26 @@ pub(crate) fn serve(stop: impl FnOnce() + Send + 'static) {
 
 /// Whether a SIGTERM has been caught that no stop has taken yet. For a
 /// handoff, which gives way to it: the wake-up is in a socket that the
-/// `exec` would close, and the SIGTERM with it. When it cannot be told, yes:
-/// a handoff that does not happen costs a retry, a SIGTERM the `exec` takes
-/// costs the stop.
+/// `exec` would close, and the SIGTERM with it. An error when it cannot be
+/// told, which a handoff takes as a reason not to go ahead: one that does
+/// not happen costs a retry, a SIGTERM the `exec` takes costs the stop.
 ///
 /// Only a wake-up already written counts. A handler running on another
 /// thread that has not written yet is not seen, and neither is a SIGTERM
-/// that comes after this looks.
-pub(crate) fn waiting() -> bool {
+/// that comes after this looks. Nor is one once the waiter has given up
+/// (`give_up`): from then on SIGTERM has its default action, and a handoff
+/// that goes ahead can take the waiter, and a wake-up it has not read yet,
+/// with it.
+pub(crate) fn waiting() -> std::io::Result<bool> {
     let Some(read) = READ_END.get() else {
-        return false;
+        return Ok(false);
     };
     // SIGTERM has its default action again: one that comes now ends the
     // process, and what is left in the socket is nobody's.
     if GAVE_UP.load(Ordering::SeqCst) {
-        return false;
+        return Ok(false);
     }
-    match readable_within(read, 0) {
-        Ok(caught) => caught,
-        Err(e) => {
-            log::warn!("could not look for a caught SIGTERM ({e}); taking it that there is one");
-            true
-        }
-    }
+    readable_within(read, 0)
 }
 
 /// The waiter: turns a byte from the handler into a stop.
@@ -683,7 +680,11 @@ mod tests {
     fn sigterm_and_report_the_end() {
         let _ = BEFORE_DYING.set(|| {
             let waited = SENT.get().is_some_and(|sent| sent.elapsed() >= SHORT_GRACE);
-            println!("DYING after_grace={waited} kept={}", waiting());
+            let kept = match waiting() {
+                Ok(kept) => kept.to_string(),
+                Err(e) => format!("unknown({e})"),
+            };
+            println!("DYING after_grace={waited} kept={kept}");
         });
         let _ = SENT.set(Instant::now());
         sigterm_to_the_process();
@@ -801,7 +802,7 @@ mod tests {
             "the waiter never went to wait for the handoff",
         );
         assert!(
-            waiting(),
+            waiting().expect("look for the wake-up"),
             "the wake-up stays put during a handoff, for the handoff to find"
         );
         // The exec did not happen.
@@ -871,7 +872,10 @@ mod tests {
         let handoff = ending::begin_handoff().expect("a serving daemon can hand off");
         unsafe { libc::raise(libc::SIGTERM) };
         assert!(pending_here(libc::SIGTERM), "held off on this thread");
-        assert!(!waiting(), "and not caught yet");
+        assert!(
+            !waiting().expect("look for the wake-up"),
+            "and not caught yet"
+        );
         OVER.store(true, Ordering::SeqCst);
         drop(handoff);
         linger();
