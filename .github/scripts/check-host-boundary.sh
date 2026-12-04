@@ -25,12 +25,15 @@
 #      by tokenizing, comments and literals included, because a line-based
 #      guess can be walked past production code by a `}` in a raw string. It
 #      also blanks comments, so prose neither trips the pattern nor satisfies
-#      the allowlist. Input it cannot delimit fails the run rather than being
+#      the allowlist, and matches the pattern with string and character
+#      literals blanked as well, so a message that names an API is not a
+#      call to it. Input it cannot delimit fails the run rather than being
 #      guessed at, and a self-test proves the skipping on every run.
 #   2. An explicit allowlist, keyed on (file, pattern) rather than whole files, so
 #      a module exempted for its `.is_absolute()` still trips on a new
 #      `std::fs::`, even on the same line. Every entry carries the reason its
-#      paths cannot be remote.
+#      paths cannot be remote, and an entry that no longer exempts anything
+#      fails the run, so one cannot outlive its code and cover what comes next.
 #
 # Adding an entry is a deliberate act: if the path could ever be a workspace
 # path, the answer is `Host`, not an allowlist line.
@@ -47,25 +50,51 @@ cd "$(dirname "$0")/../.."
 
 ROOTS=(src/ui src/terminal)
 
-# The forbidden constructs, as regex alternatives (Python `re`).
-PATTERN='std::fs::|Command::new\("git"\)|\.canonicalize\(\)|\.is_absolute\(\)'
+# The forbidden constructs, as regex alternatives (Python `re`), matched
+# against code with comments and string and character literals blanked:
+#   - std::fs, however it is named: `std::fs::x`, `use std::fs;` then `fs::x`
+#     (which also catches tokio's and smol's `fs::`), `fs as x` in a `use`
+#     list, and `File::open(` / `File::create(` after `use std::fs::File`;
+#   - starting a process at all (`Command::new(`), git or not;
+#   - `std::path` methods that ask the filesystem: canonicalize, exists,
+#     is_dir, is_file and the rest, and `is_absolute`, which answers by this
+#     machine's rules.
+# A method of the same name on another type (a `Metadata`'s `is_dir()`) trips
+# it too and is allowlisted by its exact text.
+PATTERN='\bfs::|\bstd::fs\b|\bfs\s+as\b|\bFile::(?:open|create)\(|\bCommand::new\(|\.canonicalize\(\)|\.is_absolute\(\)|\.(?:exists|try_exists|is_dir|is_file|is_symlink|read_dir|read_link|metadata|symlink_metadata)\(\)'
 
 # Allowlist entries are `<path>|<literal pattern>`, one per line. `<path>|*`
-# exempts a file wholesale (used only for the boundary module itself). The
-# pattern side is a plain substring of the line's code, comments blanked, and
+# would exempt a file wholesale; nothing needs that now, the boundary module
+# (`ui::host_ops`) included, which goes through `tty7_core`'s `Host`. The
+# pattern side is a plain substring of the line's code, comments blanked
+# (literals are kept, so `Command::new("open")` names that one call), and
 # exempts only the matches inside it: a line is reported if any match on it
-# lies outside every allowed substring.
+# lies outside every allowed substring. An entry that exempts nothing fails
+# the run.
 ALLOW=$(
     cat <<'EOF'
-# The host boundary itself: every routed filesystem call lands here by design.
-src/ui/host_ops.rs|*
-
 # Themes and presets are app-owned files under the local config dir
 # (`themes_dir()`), never a workspace path — a remote workspace does not carry
 # the user's color schemes with it.
 src/ui/presets.rs|std::fs::
 src/ui/presets.rs|.is_absolute()
+src/ui/presets.rs|dir.join(format!("{stem}.yaml")).exists()
 src/ui/app.rs|std::fs::create_dir_all
+
+# tty7's own settings file (`config_path("config.json")`), written out if it
+# is missing and then handed to the desktop to open or show; and the gateway's
+# state directory under the same config dir. App state on this machine.
+src/ui/app.rs|!path.exists()
+src/ui/app.rs|Command::new(opener)
+src/ui/settings/pages.rs|!path.exists()
+src/ui/settings/mobile.rs|dir.is_dir()
+
+# The default working directory setting is the local daemon's: it says where
+# panes that this machine's daemon starts open, so it is checked on this disk.
+src/ui/app.rs|std::path::Path::new(path).is_dir()
+
+# This machine's own name, which is what the caller asks for.
+src/ui/remote_connect.rs|Command::new("hostname")
 
 # The editor's record of which files each tab had open is app state under the
 # local config dir, like the themes above — not a file in any workspace.
@@ -85,6 +114,7 @@ src/ui/settings.rs|std::fs::metadata
 # this app's own history search. A remote pane's history is the remote shell's
 # business, read over the wire, not through here.
 src/terminal/history.rs|std::fs::
+src/terminal/history.rs|p.is_file()
 
 # Completion is already remote-aware: a remote pane is signalled by `cwd: None`,
 # which disables exactly these local-filesystem candidate sources in favour of
@@ -92,15 +122,23 @@ src/terminal/history.rs|std::fs::
 # this machine's `$PATH`, deliberately withheld from remote panes.
 src/terminal/completion.rs|std::fs::read_dir
 src/terminal/completion.rs|.is_absolute()
+src/terminal/completion.rs|t.is_dir() || (t.is_symlink() && entry.path().is_dir())
+# Completion generators run in the pane's cwd only when the pane's paths are
+# local (`paths_are_local()`), under this machine's shell, which on Windows is
+# a bash.exe found on this machine's PATH.
+src/terminal/generator.rs|Command::new(shell)
+src/terminal/generator.rs|Command::new("/bin/sh")
+src/terminal/generator.rs|p.is_file()
 
 # Bundled completion specs shipped in `assets/completions`, resolved from the
 # app bundle / dev manifest dir. Program data, not user or workspace data.
 src/terminal/signature.rs|std::fs::read_to_string
 
-# Opening a path scraped out of terminal output resolves it against the local
-# cwd — a local-pane affordance; `resolve_existing_path` declines when there is
-# no local cwd.
-src/terminal/search.rs|.is_absolute()
+# `local_probe` answers whether a path scraped out of terminal output exists,
+# and the view asks it only for a local pane; a remote one goes to
+# `LinkProbes`, which asks the pane's own host.
+src/terminal/search.rs|path.is_file()
+src/terminal/search.rs|path.is_dir()
 
 # Clipboard-image paste stages the bytes into the OS temp dir so an agent TUI
 # can be handed a path. Always `std::env::temp_dir()` on this machine.
@@ -111,18 +149,57 @@ src/terminal/view.rs|std::fs::write
 # asking whether one is a directory is a local read. The remote side of the
 # copy goes over SFTP.
 src/terminal/view.rs|std::fs::metadata
+src/terminal/view.rs|meta.is_dir()
+# A completion candidate's own `is_dir()`, which reads its kind, not a disk.
+src/terminal/view.rs|cand.is_dir()
+# Handing a path to the desktop (open, reveal, the user's link command). Every
+# caller passes a path from a local pane: a remote pane's link opens in the
+# built-in editor whatever the setting says, and open-with and reveal return
+# early on one.
+src/terminal/view.rs|Command::new(opener)
+src/terminal/view.rs|Command::new("open")
+src/terminal/view.rs|Command::new("explorer")
+src/terminal/view.rs|Command::new("xdg-open")
+src/terminal/view.rs|Command::new(program)
+
+# SFTP's local side: downloads land in this machine's download directory, and
+# uploads start from paths picked or dropped on this machine.
+src/ui/sftp.rs|p.exists()
+src/ui/sftp.rs|path.is_dir()
+
+# Folders dropped on the sidebar come from this machine's desktop, and the
+# drop is refused on a remote workspace before they are looked at.
+src/ui/tab_sidebar.rs|p.is_dir()
+
+# Resuming an agent session checks its directory only when the agent would be
+# started on this machine (`spawn_host(cx).is_local()`).
+src/ui/agent_launch.rs|dir.is_dir()
+
+# OpenCode @-mentions are resolved against the cwd only for a local pane
+# (`host_id().is_local()`).
+src/terminal/composer.rs|cwd.join(p).exists()
 
 # Asking whether a file would be *launched* rather than shown before handing it
-# to the desktop opener. Only reachable behind `host_id.is_local()` — a path on
-# another machine takes the earlier arm and never gets here.
+# to the desktop opener, and handing it to the browser. Only reachable behind
+# `host_id.is_local()` — a path on another machine takes the earlier arm and
+# never gets here. The `PermissionsExt` import reads mode bits off metadata
+# already fetched.
 src/ui/code_editor.rs|std::fs::metadata
+src/ui/code_editor.rs|m.is_file()
+src/ui/code_editor.rs|std::os::unix::fs::PermissionsExt
+src/ui/code_editor.rs|Command::new("open")
 
 # The source side of a file drop. What the desktop hands over is by
 # construction a path on the desktop's own machine, so reading it is a local
 # read even when the tree being dropped on is remote — the destination side of
-# that copy goes through `Host`, and the one `std::fs::copy` that touches a
-# destination sits inside a branch already gated on `host.id().is_local()`.
+# that copy goes through `Host`, and the `std::fs::copy` and `File::create`
+# that touch a destination sit inside a branch already gated on
+# `host.id().is_local()`.
 src/ui/file_copy.rs|std::fs::
+src/ui/file_copy.rs|src.exists()
+src/ui/file_copy.rs|meta.is_dir()
+src/ui/file_copy.rs|std::fs::File::open(src)
+src/ui/file_copy.rs|std::fs::File::create(dest)
 
 # The code editor's language servers run on this machine and only ever take a
 # local buffer: `OpenFile::local` refuses anything whose host is not local, so
@@ -134,8 +211,13 @@ src/ui/file_copy.rs|std::fs::
 src/ui/lsp/editor.rs|std::fs::read_to_string
 src/ui/lsp/locations.rs|std::fs::read_to_string
 src/ui/lsp/mod.rs|std::fs::read_to_string
+src/ui/lsp/client.rs|Command::new(program)
 src/ui/lsp/servers.rs|std::fs::metadata
 src/ui/lsp/servers.rs|std::fs::read_to_string
+src/ui/lsp/servers.rs|meta.is_file()
+src/ui/lsp/servers.rs|std::os::unix::fs::PermissionsExt
+src/ui/lsp/servers.rs|p.join(m).exists()
+src/ui/lsp/servers.rs|dir.join(marker).exists()
 # Its tests live in their own file (not a trailing `mod tests`), writing
 # fixtures into a local temp dir.
 src/ui/lsp/tests.rs|std::fs::write
@@ -239,21 +321,50 @@ EOF
     printf '#! /** doc */ [cfg(test)]\ntype ProdI = std::fs::File;\n' >"$dir/shebangdoc.rs" || exit 1
     printf '\xef\xbb\xbf#!/bin/true ; #![cfg(test)]\ntype ProdJ = std::fs::File;\n' >"$dir/bom.rs" || exit 1
     # U+0301 continues the identifier `cafe\u{301}std`, so the allowed text inside it is not a match.
-    printf 'fn f() { let _ = cafe\xcc\x81std::fs::create_dir_all("r"); }\n' >"$dir/combining.rs" || exit 1
+    # The second line is the same call allowed, so the entry is in use.
+    printf 'fn f() { let _ = cafe\xcc\x81std::fs::create_dir_all("r"); }\nfn g() { let _ = std::fs::create_dir_all("s"); }\n' >"$dir/combining.rs" || exit 1
     # U+0085 is Rust whitespace, not part of `match`, so `r#"` opens a raw string.
     printf 'fn f() {\n    match\xc2\x85r#""//"# { _ => drop(std::fs::read("o")) }\n}\n' >"$dir/nel.rs" || exit 1
     printf '#![cfg(test)]\nfn only_in_tests() { let _ = std::fs::read("z"); }\n' >"$dir/inner.rs" || exit 1
+    # Every spelling the pattern stands for, and literals that only name them.
+    cat >"$dir/wide.rs" <<'EOF' || exit 1
+use std::fs;
+fn a() { let _ = fs::write(x, y); }
+use std::fs as sfs;
+use std::{
+    fs as f3,
+    io,
+};
+fn b(p: &Path) -> bool { p.exists() }
+fn c(q: &Path) -> bool { q.exists() }
+fn d(q: &Path) -> bool { q.is_dir() || q.is_file() }
+fn e() { let _ = File::open(x); }
+fn f() { let _ = std::process::Command::new("open"); }
+fn g() { let _ = tokio::fs::read(x); }
+const HELP: &str = "std::fs::read_to_string wants UTF-8";
+const RAW: &str = r#"Command::new("git") and p.exists()"#;
+fn h() { let _ = (b'x', '{', p.join("std::fs::").exists()); }
+fn i() { let _ = x.metadata(); }
+EOF
 
     status=0
+    # In wide.rs, `p.exists()` is allowed, and so is the call spelled with its
+    # literal; an entry for code that is not there is reported.
     allow="$dir/mixed.rs|std::fs::create_dir_all
-$dir/combining.rs|std::fs::create_dir_all"
+$dir/combining.rs|std::fs::create_dir_all
+$dir/wide.rs|p.exists()
+$dir/wide.rs|p.join(\"std::fs::\").exists()
+$dir/wide.rs|Command::new(\"git\")
+$dir/wide.rs|gone.exists()"
     got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$allow" \
         "$dir/mixed.rs" "$dir/cr.rs" "$dir/shebang.rs" "$dir/nul.rs" "$dir/shebangnested.rs" \
-        "$dir/shebangdoc.rs" "$dir/bom.rs" "$dir/combining.rs" "$dir/nel.rs" "$dir/inner.rs") || status=$?
+        "$dir/shebangdoc.rs" "$dir/bom.rs" "$dir/combining.rs" "$dir/nel.rs" "$dir/inner.rs" \
+        "$dir/wide.rs") || status=$?
     [ "$status" -eq 1 ] || fail_self_test "the fixtures scanned with status $status, want 1"
-    got=$(printf '%s\n' "$got" | sed -E 's|^.*/([a-z]+)\.rs:([0-9]+):.*$|\1:\2|' | tr '\n' ' ') ||
+    got=$(printf '%s\n' "$got" | sed -E -e 's|^.*/([a-z]+)\.rs:([0-9]+):.*$|\1:\2|' \
+        -e 's#^.*/([a-z]+)\.rs\|.*: allowlist entry exempts nothing; remove it$#unused:\1#' | tr '\n' ' ') ||
         fail_self_test "could not list the hits"
-    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 mixed:67 mixed:68 mixed:69 cr:2 shebang:2 nul:2 shebangnested:1 shebangdoc:2 bom:2 combining:1 nel:2 "
+    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 mixed:67 mixed:68 mixed:69 cr:2 shebang:2 nul:2 shebangnested:1 shebangdoc:2 bom:2 combining:1 nel:2 wide:1 wide:2 wide:3 wide:5 wide:9 wide:10 wide:11 wide:12 wide:13 wide:17 unused:wide unused:wide "
     [ "$got" = "$want" ] || fail_self_test "hits '$got', want '$want'"
 
     # Input it cannot delimit has to stop the scan, for the stated reason.
@@ -294,7 +405,7 @@ out=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$ALLOW" --min-files 10 "${RO
 case $status in
 0)
     case $out in '' | *[!0-9]*) echo "check-host-boundary: the scanner said '$out', not a file count" >&2; exit 2 ;; esac
-    echo "host boundary clean: $out files in ${ROOTS[*]}, no direct fs/git calls"
+    echo "host boundary clean: $out files in ${ROOTS[*]}, no unreviewed filesystem or process calls"
     exit 0
     ;;
 1)
@@ -308,7 +419,7 @@ esac
 cat >&2 <<'EOF'
 
 --------------------------------------------------------------------------------
-The GUI reached the filesystem/git directly.
+The GUI reached the filesystem, or started a process, directly.
 
 A path in `ui::` or `terminal::` may belong to a remote workspace, where these
 calls answer for the wrong machine. Route it through `ui::host_ops` / `Host`
@@ -316,6 +427,9 @@ instead (`Host::read_dir`, `join`, `is_absolute`, `canonicalize`, …).
 
 If the path genuinely cannot be remote — app config, bundled assets, the local
 temp dir — add it to the allowlist in this script with the reason why.
+
+An allowlist entry that "exempts nothing" names code that is gone or has
+changed: remove the entry, or update it to the code as it now reads.
 --------------------------------------------------------------------------------
 EOF
 exit 1

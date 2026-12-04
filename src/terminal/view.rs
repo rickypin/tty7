@@ -1508,9 +1508,9 @@ fn start_paste_uploads(
                     .map(|n| n.to_string_lossy().into_owned())
                     .filter(|n| crate::daemon::ssh::sftp::safe_local_name(n))
                     .ok_or_else(|| format!("{} has no file name", local.display()))?;
-                let is_dir = std::fs::metadata(local)
-                    .map_err(|e| format!("{}: {e}", local.display()))?
-                    .is_dir();
+                let meta =
+                    std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
+                let is_dir = meta.is_dir();
                 let remote = crate::daemon::ssh::sftp::remote_join(&paste_dir, &name);
                 let job = route.transfer_start(SftpTransferSpec {
                     pane_id,
@@ -6744,6 +6744,12 @@ impl TerminalView {
     }
 
     fn reveal_menu_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu greys this out on a remote pane, where this machine's file
+        // manager would show whatever it keeps at that path; an action
+        // dispatched some other way must not get past that either.
+        if !self.host_id.is_local() {
+            return;
+        }
         let Some(path) = self.menu_link_path().map(std::path::Path::to_path_buf) else {
             return;
         };

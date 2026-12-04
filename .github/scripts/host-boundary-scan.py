@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """The scanner behind check-host-boundary.sh: pattern hits in Rust sources,
-outside test-only items and outside comments.
+outside test-only items, comments and literals.
 
 Usage: host-boundary-scan.py --pattern REGEX [--allow TEXT] [--min-files N] PATH...
 
 PATH is a `.rs` file or a directory to walk for them. On a clean scan prints
 the number of files scanned and exits 0. On hits prints `PATH:LINE:CODE`
-lines and exits 1; CODE is the line with its comments blanked. Exits 2,
-saying why, when it cannot scan everything it was given.
+lines and exits 1; CODE is the line with its comments blanked. The pattern
+is matched with string and character literals blanked too, so text inside
+them never counts as a hit. Also exits 1, naming it, for an allowlist entry
+that exempted nothing. Exits 2, saying why, when it cannot scan everything
+it was given.
 
 Skipped: every top-level item gated on `cfg(test)` or `cfg(all(..., test,
 ...))`, from its first attribute to its end, and whole files with an inner
@@ -36,8 +39,12 @@ ignored). A line of PATH is not reported when every pattern match on it lies
 inside an occurrence of one of PATH's SUBSTRINGs, so an exempted call does
 not cover a second, different one beside it. An occurrence counts only as
 a whole token run: `std::fs::read` does not cover `std::fs::read_dir`. `PATH|*` exempts the whole
-file. Comments are blanked first, so a SUBSTRING that appears only in a
-comment exempts nothing.
+file. SUBSTRINGs are looked for in the line with comments blanked, so one
+that appears only in a comment exempts nothing, while one may spell out a
+literal (`Command::new("open")`) to exempt that call and no other. An entry
+that exempts no match at all, because its code is gone or changed or its
+file was renamed, is reported: left in place, it would quietly exempt
+whatever is written there next.
 """
 
 import argparse
@@ -119,10 +126,11 @@ def is_shebang(src, pos):
 
 
 def tokenize(src):
-    """Returns (tokens, comments): tokens as (text, start, end) with literals
-    as the placeholder `<lit>`, comments as (start, end) spans. A leading
-    byte order mark and a shebang line count as comments."""
-    tokens, comments = [], []
+    """Returns (tokens, comments, literals): tokens as (text, start, end) with
+    literals as the placeholder `<lit>`; comments, and string and character
+    literals, as (start, end) spans. A leading byte order mark and a shebang
+    line count as comments."""
+    tokens, comments, literals = [], [], []
     pos, n = 0, len(src)
     if src.startswith("\ufeff"):
         comments.append((0, 1))
@@ -166,11 +174,13 @@ def tokenize(src):
                 if suffix:
                     pos = suffix.end()
             tokens.append(("<lit>", start, pos))
+            if kind != "number":
+                literals.append((start, pos))
         else:  # lifetime, ident, punct
             if m.group() == "'":
                 raise Refused(start, "a `'` that starts no character literal or lifetime")
             tokens.append((m.group(), start, pos))
-    return tokens, comments
+    return tokens, comments, literals
 
 
 def split_args(toks):
@@ -298,29 +308,26 @@ def test_spans(tokens):
 
 
 def scan_file(path, pattern, allowed):
-    """Hits in one file, as (line number, code)."""
+    """Hits in one file, as (line number, code), and the set of `allowed`
+    entries that exempted a match."""
     with open(path, encoding="utf-8", newline="") as f:
         src = f.read()
-    tokens, comments = tokenize(src)
+    tokens, comments, literals = tokenize(src)
     spans = test_spans(tokens)
+    used = set()
     if spans is None:
-        return []
+        return [], used
     span_starts = [s for s, _ in spans]
-    comment_starts = [s for s, _ in comments]
+    comments = (comments, [s for s, _ in comments])
+    literals = (literals, [s for s, _ in literals])
     exempt_whole_file = "*" in allowed
     hits, offset = [], 0
     for number, line in enumerate(src.split("\n"), 1):
         line_start, offset = offset, offset + len(line) + 1
-        # Blank the comments on this line.
-        code = list(line)
-        k = max(bisect.bisect_right(comment_starts, line_start) - 1, 0)
-        while k < len(comments) and comments[k][0] < line_start + len(line):
-            lo = max(comments[k][0], line_start) - line_start
-            hi = min(comments[k][1], line_start + len(line)) - line_start
-            for c in range(lo, hi):
-                code[c] = " "
-            k += 1
-        code = "".join(code).rstrip()
+        # Blanking keeps every offset, so a match found in `code` lines up
+        # with the allowed text found in `shown`.
+        shown = blank(line, line_start, comments)
+        code = blank(shown, line_start, literals)
         stripped = code.lstrip()
         if not stripped:
             continue
@@ -329,10 +336,30 @@ def scan_file(path, pattern, allowed):
         k = bisect.bisect_right(span_starts, first) - 1
         if k >= 0 and last < spans[k][1]:
             continue
-        if exempt_whole_file or not has_unexempted_match(code, pattern, allowed):
+        if exempt_whole_file:
+            if pattern.search(code):
+                used.add("*")
             continue
-        hits.append((number, code))
-    return hits
+        if not has_unexempted_match(code, shown, pattern, allowed, used):
+            continue
+        hits.append((number, shown.rstrip()))
+    return hits, used
+
+
+def blank(line, line_start, spans_and_starts):
+    """`line`, which starts at `line_start` in the file, with the parts that
+    the sorted spans cover turned into spaces; `spans_and_starts` holds the
+    spans and their start offsets."""
+    spans, starts = spans_and_starts
+    code = list(line)
+    k = max(bisect.bisect_right(starts, line_start) - 1, 0)
+    while k < len(spans) and spans[k][0] < line_start + len(line):
+        lo = max(spans[k][0], line_start) - line_start
+        hi = min(spans[k][1], line_start + len(line)) - line_start
+        for c in range(lo, hi):
+            code[c] = " "
+        k += 1
+    return "".join(code)
 
 
 IDENT_CHAR = re.compile(IDENT_CONT)
@@ -343,23 +370,26 @@ def is_ident_char(c):
     return IDENT_CHAR.fullmatch(c) is not None
 
 
-def has_unexempted_match(code, pattern, allowed):
-    """Whether some pattern match in `code` lies outside every occurrence of
-    the allowed substrings."""
+def has_unexempted_match(code, shown, pattern, allowed, used):
+    """Whether some pattern match in `code` lies outside every occurrence in
+    `shown` (the same line, its literals left in) of the allowed substrings.
+    Adds to `used` each substring that covered one."""
     covers = []
     for sub in allowed:
-        at = code.find(sub)
+        at = shown.find(sub)
         while at >= 0:
             end = at + len(sub)
-            cut_before = at > 0 and is_ident_char(sub[0]) and is_ident_char(code[at - 1])
-            cut_after = end < len(code) and is_ident_char(sub[-1]) and is_ident_char(code[end])
+            cut_before = at > 0 and is_ident_char(sub[0]) and is_ident_char(shown[at - 1])
+            cut_after = end < len(shown) and is_ident_char(sub[-1]) and is_ident_char(shown[end])
             if not (cut_before or cut_after):
-                covers.append((at, end))
-            at = code.find(sub, at + 1)
-    return any(
-        not any(lo <= m.start() and m.end() <= hi for lo, hi in covers)
-        for m in pattern.finditer(code)
-    )
+                covers.append((at, end, sub))
+            at = shown.find(sub, at + 1)
+    unexempted = False
+    for m in pattern.finditer(code):
+        by = [sub for lo, hi, sub in covers if lo <= m.start() and m.end() <= hi]
+        used.update(by)
+        unexempted = unexempted or not by
+    return unexempted
 
 
 def line_of(path, offset):
@@ -422,11 +452,13 @@ def main():
     if not problems and len(files) < args.min_files:
         problems.append(f"only {len(files)} files to scan, fewer than {args.min_files}: the paths look wrong")
 
-    hits = []
+    hits, used = [], set()
     if not problems:
         for path in files:
             try:
-                hits.extend((path, n, code) for n, code in scan_file(path, pattern, allow.get(path, [])))
+                found, by = scan_file(path, pattern, allow.get(path, []))
+                hits.extend((path, n, code) for n, code in found)
+                used.update((path, sub) for sub in by)
             except Refused as e:
                 where = f"{path}:{line_of(path, e.offset)}" if e.offset is not None else path
                 problems.append(f"{where}: {e}")
@@ -438,7 +470,10 @@ def main():
         return 2
     for path, n, code in hits:
         print(f"{path}:{n}:{code}")
-    if hits:
+    unused = [(path, sub) for path, subs in allow.items() for sub in subs if (path, sub) not in used]
+    for path, sub in unused:
+        print(f"{path}|{sub}: allowlist entry exempts nothing; remove it")
+    if hits or unused:
         return 1
     print(len(files))
     return 0
