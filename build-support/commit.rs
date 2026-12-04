@@ -54,7 +54,9 @@ fn describe_commit(root: &std::path::Path, sources: &[&str]) -> Option<String> {
     // the branch it names does. Watched: this worktree's HEAD and its
     // reflog, which every commit, checkout and reset here appends to; the
     // branch's own ref and reflog, where they exist; and the files a packed
-    // or reftable ref store keeps refs in. A file that does not exist yet
+    // or reftable ref store keeps refs in: with reftable, the shared list
+    // (which a commit to any branch, in any worktree, rewrites) and a linked
+    // worktree's own, where its HEAD is. A file that does not exist yet
     // cannot be watched (cargo takes a missing one as always changed), so a
     // packed branch that the next commit writes loose is seen through the
     // reflog — unless reflogs are switched off, and then not until something
@@ -72,6 +74,9 @@ fn describe_commit(root: &std::path::Path, sources: &[&str]) -> Option<String> {
         common.join("packed-refs"),
         common.join("reftable").join("tables.list"),
     ];
+    if git_dir != common {
+        watched.push(git_dir.join("reftable").join("tables.list"));
+    }
     if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
         watched.push(common.join(&branch));
         watched.push(common.join("logs").join(&branch));

@@ -1897,7 +1897,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "байт",
         L10nKey::RemoteMismatchTitle => "Обновить сервер tty7 на «{machine}»?",
         L10nKey::RemoteMismatchDetail => {
-            "На {machine} работает сервер {running}, несовместимый с клиентом {wanted}. Подходящий сервер уже установлен, но сеансы используют работающий.\n\n{replace_server} заменит его на {wanted} и завершит все его сеансы.\n{cancel} сохранит текущее состояние {machine}. Окно не подключится."
+            "На {machine} работает сервер {running}, несовместимый с клиентом {wanted}. Подходящий сервер уже установлен, но сеансы используют работающий.\n\n{replace_server} заменит его установленным там сервером, совместимым с этим клиентом, и завершит все его сеансы.\n{cancel} сохранит текущее состояние {machine}. Окно не подключится."
         }
         L10nKey::RemoteMismatchUnknownBuild => "неизвестная сборка",
         L10nKey::RemoteMismatchUnknownBuildFromExe => "неизвестная сборка (из {exe})",
@@ -2396,13 +2396,13 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdUpdateLocalServerSubtitle => "перезапустить с версией этого приложения",
         L10nKey::CmdUpdateRemoteServer => "Обновить сервер tty7 на «{machine}»…",
         L10nKey::CmdUpdateRemoteServerSubtitle => {
-            "переустановить эту сборку сервера и завершить все его сеансы"
+            "переустановить сервер и завершить все его сеансы"
         }
         L10nKey::AppLocalServerAlreadyCurrent => {
             "Сервер tty7 на этом компьютере уже использует эту сборку ({build})."
         }
         L10nKey::RemoteUpdateBody => {
-            "tty7 установит сервер этой сборки на {machine}, даже поверх совместимой версии, и перезапустит его.\n\nВсе сеансы на {machine} завершатся, включая не подключённые к этому окну."
+            "tty7 переустановит сервер на {machine}, даже поверх той же версии, и перезапустит его. Это сервер, поставляемый с приложением для этой машины, а если его нет — сервер релиза {release} с GitHub.\n\nВсе сеансы на {machine} завершатся, включая не подключённые к этому окну."
         }
         L10nKey::RemoteUpdateNeedsLocalServer => {
             "Локальный сервер tty7 слишком старый, чтобы обновить сервер на {machine}. Сначала обновите сервер на этом компьютере и повторите попытку."

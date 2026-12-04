@@ -104,6 +104,11 @@ pub trait AssetFetcher: Send + Sync {
 pub struct LoadedBinary {
     pub bytes: Vec<u8>,
     pub origin: String,
+    /// The version of the server these bytes are, as the consent prompt
+    /// gives it: a bundled server is the version asked for, and a
+    /// downloaded one that of its release, which leaves the build metadata
+    /// out ([`asset::release_version`]).
+    pub version: String,
 }
 
 impl std::fmt::Debug for LoadedBinary {
@@ -111,6 +116,7 @@ impl std::fmt::Debug for LoadedBinary {
         f.debug_struct("LoadedBinary")
             .field("bytes", &format_args!("{} bytes", self.bytes.len()))
             .field("origin", &self.origin)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -232,6 +238,7 @@ impl ServerBinarySource for ReleaseDownload<'_> {
         Ok(LoadedBinary {
             bytes,
             origin: asset_url,
+            version: asset::release_version(version).to_string(),
         })
     }
 }
@@ -968,13 +975,14 @@ impl<'a> Installer<'a> {
         let LoadedBinary {
             bytes,
             origin: asset_url,
+            version,
         } = self.load_binary(asset)?;
         let asset_origin = asset_url.clone();
 
         let confirmed = if self.is_first_install(paths) {
             let request = InstallRequest {
                 host: self.host.clone(),
-                version: self.version.clone(),
+                version,
                 asset,
                 source_url: asset_url,
                 remote_path: paths.binary.clone(),

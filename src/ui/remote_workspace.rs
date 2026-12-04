@@ -1061,7 +1061,18 @@ impl Tty7App {
         let answer = window.prompt(
             PromptLevel::Warning,
             &t_fmt(L10nKey::RemoteMismatchTitle, &[("machine", &label)]),
-            Some(&t_fmt(L10nKey::RemoteUpdateBody, &[("machine", &label)])),
+            Some(&t_fmt(
+                L10nKey::RemoteUpdateBody,
+                &[
+                    ("machine", &label),
+                    (
+                        "release",
+                        &crate::daemon::install::asset::release_tag(
+                            crate::daemon::install::client_version(),
+                        ),
+                    ),
+                ],
+            )),
             &crate::ui::confirm_answers(
                 t(L10nKey::RemoteMismatchReplaceServer),
                 t(L10nKey::Cancel),

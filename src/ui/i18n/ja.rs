@@ -1725,7 +1725,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "バイト",
         L10nKey::RemoteMismatchTitle => "「{machine}」上の tty7 serverを更新しますか？",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} はサーバー {running} で動いていますが、このクライアント（{wanted}）はそのプロトコルを話せません。対応するサーバーはインストール済みですが、セッションは実行中のサーバー上にあります。\n\n{replace_server}\u{2003}{wanted} に置き換え、そのサーバー上のセッションをすべて終了します。\n{cancel}\u{2003}{machine} はそのままです。このウィンドウは接続しません"
+            "{machine} はサーバー {running} で動いていますが、このクライアント（{wanted}）はそのプロトコルを話せません。対応するサーバーはインストール済みですが、セッションは実行中のサーバー上にあります。\n\n{replace_server}\u{2003}インストール済みの、このクライアントのプロトコルに対応するサーバーに置き換え、そのサーバー上のセッションをすべて終了します。\n{cancel}\u{2003}{machine} はそのままです。このウィンドウは接続しません"
         }
         L10nKey::RemoteMismatchReplaceServer => "サーバーを更新",
         L10nKey::RemoteMismatchDowngradeServer => "サーバーを置き換え",
@@ -2245,13 +2245,13 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdUpdateLocalServerSubtitle => "このアプリのビルドで再起動",
         L10nKey::CmdUpdateRemoteServer => "「{machine}」上の tty7 server を更新…",
         L10nKey::CmdUpdateRemoteServerSubtitle => {
-            "このビルドのサーバーを再インストールし、そこのセッションはすべて終了"
+            "サーバーを再インストールし、そこのセッションはすべて終了"
         }
         L10nKey::AppLocalServerAlreadyCurrent => {
             "このコンピュータの tty7 server はすでにこのビルド（{build}）で動いています"
         }
         L10nKey::RemoteUpdateBody => {
-            "tty7 は {machine} にこのビルドのサーバーをインストールし（同じバージョンのものがあっても上書きします）、再起動します。\n\n{machine} で実行中のすべてのセッションが終了します。このウィンドウが接続していないセッションも含みます"
+            "tty7 は {machine} にサーバーを再インストールし（同じバージョンのものがあっても上書きします）、再起動します。インストールするのは、このアプリに同梱されたそのマシン用のサーバーか、同梱がなければ GitHub から取得するリリース {release} のサーバーです。\n\n{machine} で実行中のすべてのセッションが終了します。このウィンドウが接続していないセッションも含みます"
         }
         L10nKey::RemoteUpdateNeedsLocalServer => {
             "このコンピュータの tty7 server は古すぎて、{machine} のサーバーを更新できません。先にこのコンピュータのサーバーを更新してから、もう一度お試しください"
