@@ -47,12 +47,18 @@ other.
 
 Each entry is pinned to the number of lines it exempts a match on: one, or
 N when written `PATH:N|...`. An entry that exempts a different number is
-reported, so a new call written the same way as an exempted one is not
-exempted along with it, and neither is one that replaces it. One that
-exempts nothing at all, because its code is gone or changed or its file was
-renamed, is reported as such: left in place, it would quietly exempt
-whatever is written there next. `PATH|*` exempts the whole file, takes no
-count, and is reported only when the file has no match at all.
+reported, so a new call written the same way as an exempted one, on a line
+of its own, is not exempted along with it. The count cannot tell a second
+such call on a line already counted, or a call moved elsewhere in the file:
+those are for review of the diff. One that exempts nothing at all, because
+its code is gone or changed or its file was renamed, is reported as such:
+left in place, it would quietly exempt whatever is written there next.
+`PATH|*` exempts the whole file, takes no count, and is reported only when
+the file has no match at all.
+
+Lines are matched one at a time, so a construct the pattern spells across a
+line break (`fs` and `as` on two lines) is not seen; rustfmt, which CI
+enforces, keeps those on one line.
 """
 
 import argparse
@@ -439,7 +445,7 @@ def main():
             continue
         target, sep, sub = entry.partition("|")
         path, colon, count = target.partition(":")
-        if not sep or not sub or not path or colon and (sub == "*" or not re.fullmatch(r"[1-9][0-9]*", count)):
+        if not sep or not sub or not path or colon and (sub == "*" or not re.fullmatch(r"[1-9][0-9]{0,5}", count)):
             print(f"host-boundary-scan: malformed allowlist entry {entry!r}", file=sys.stderr)
             return 2
         if (path, sub) in pinned:
@@ -463,8 +469,8 @@ def main():
         except Refused as e:
             problems.append(f"{path}: {e}")
     for path in files:
-        if any(c in path for c in ":\n\r"):
-            problems.append(f"{path!r}: a ':' or line break in the name would make the output ambiguous")
+        if any(c in path for c in ":|\n\r"):
+            problems.append(f"{path!r}: a ':', '|' or line break in the name would make the output or the allowlist ambiguous")
     if not problems and len(files) < args.min_files:
         problems.append(f"only {len(files)} files to scan, fewer than {args.min_files}: the paths look wrong")
 
