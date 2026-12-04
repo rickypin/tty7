@@ -227,6 +227,7 @@ type ProdD = std::fs::File; // std::fs::create_dir_all
 fn allowed() { let _ = std::fs::create_dir_all("l"); }
 // let _ = std::fs::read("only in a comment");
 fn half_allowed() { let _ = std::fs::create_dir_all("m"); let _ = std::fs::read("n"); }
+fn longer_name() { let _ = std::fs::create_dir_all_of("p"); }
 EOF
     printf '// note\r#![cfg(test)]\ntype ProdE = std::fs::File;\n' >"$dir/cr.rs" || exit 1
     printf '#!/bin/true ; #![cfg(test)]\ntype ProdF = std::fs::File;\n' >"$dir/shebang.rs" || exit 1
@@ -247,7 +248,7 @@ EOF
     [ "$status" -eq 1 ] || fail_self_test "the fixtures scanned with status $status, want 1"
     got=$(printf '%s\n' "$got" | sed -E 's|^.*/([a-z]+)\.rs:([0-9]+):.*$|\1:\2|' | tr '\n' ' ') ||
         fail_self_test "could not list the hits"
-    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 mixed:67 cr:2 shebang:2 nul:2 shebangnested:1 shebangdoc:2 bom:2 nel:2 "
+    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 mixed:67 mixed:68 cr:2 shebang:2 nul:2 shebangnested:1 shebangdoc:2 bom:2 nel:2 "
     [ "$got" = "$want" ] || fail_self_test "hits '$got', want '$want'"
 
     # Input it cannot delimit has to stop the scan, for the stated reason.
@@ -255,9 +256,15 @@ EOF
     printf '#[cfg(test)]\nmod t {)\ntype P = std::fs::File;\n' >"$dir/mismatched.rs" || exit 1
     printf 'fn f() {}\n}\nfn g() { let _ = std::fs::read("m"); }\n' >"$dir/stray.rs" || exit 1
     printf 'fn f() {}\n#[cfg(test)]\n' >"$dir/dangling.rs" || exit 1
+    printf 'type P = std::fs::File;\n#![cfg(test)]\n' >"$dir/lateinner.rs" || exit 1
+    printf '#![cfg(test)]\n}\n' >"$dir/teststray.rs" || exit 1
+    printf "const C: char = ';\\ntype P = std::fs::File;\\n" >"$dir/quote.rs" || exit 1
+    printf -- '---\n# ; #![cfg(test)]\n---\ntype P = std::fs::File;\n' >"$dir/frontmatter.rs" || exit 1
     mkdir "$dir/empty" || exit 1
     for case in "unterminated.rs|raw string never closes" "mismatched.rs|does not match its opener" \
-        "stray.rs|closes nothing" "dangling.rs|attribute with no item" "empty|no .rs files"; do
+        "stray.rs|closes nothing" "dangling.rs|attribute with no item" \
+        "lateinner.rs|inner attribute after an item" "teststray.rs|closes nothing" \
+        "quote.rs|starts no character literal" "frontmatter.rs|frontmatter is not supported" "empty|no .rs files"; do
         path=$dir/${case%%|*}
         status=0
         err=$(python3 "$SCAN" --pattern "$PATTERN" "$path" 2>&1 >/dev/null) || status=$?

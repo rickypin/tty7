@@ -20,17 +20,22 @@ closing `}` at depth 0) is only structure outside comments and literals. A
 line-based guess can be walked past production code by a `}` in a raw
 string or a `} // tests`.
 
+It lexes as Rust 2021 and later do (raw lifetimes, C strings, reserved
+prefixes), the editions of the crates it is pointed at.
+
 Anything it cannot tokenize or delimit stops the scan with exit 2: an
-unterminated literal or comment, a closer that does not match its opener,
-an attribute with no item, an unreadable or non-UTF-8 file, an unlistable
-directory, a symlinked directory it would not descend into, a file name
-that would make the output ambiguous, or a PATH with no `.rs` files.
-Guessing past such input could hide production code.
+unterminated literal or comment, a stray `'`, a closer that does not match
+its opener, an attribute with no item, an inner attribute after an item,
+frontmatter, an unreadable or non-UTF-8 file, an unlistable directory, a
+symlinked directory it would not descend into, a file name that would make
+the output ambiguous, or a PATH with no `.rs` files. Guessing past such
+input could hide production code.
 
 --allow TEXT holds `PATH|SUBSTRING` lines (`#` comments, blank lines
 ignored). A line of PATH is not reported when every pattern match on it lies
 inside an occurrence of one of PATH's SUBSTRINGs, so an exempted call does
-not cover a second, different one beside it. `PATH|*` exempts the whole
+not cover a second, different one beside it. An occurrence counts only as
+a whole token run: `std::fs::read` does not cover `std::fs::read_dir`. `PATH|*` exempts the whole
 file. Comments are blanked first, so a SUBSTRING that appears only in a
 comment exempts nothing.
 """
@@ -126,6 +131,9 @@ def tokenize(src):
         start, pos = pos, src.find("\n", pos)
         pos = n if pos < 0 else pos
         comments.append((start, pos))
+    frontmatter = re.compile(rf"[{WS}]*---").match(src, pos)
+    if frontmatter:
+        raise Refused(frontmatter.end() - 3, "frontmatter is not supported")
     while pos < n:
         m = TOKEN.match(src, pos)
         kind = m.lastgroup
@@ -159,6 +167,8 @@ def tokenize(src):
                     pos = suffix.end()
             tokens.append(("<lit>", start, pos))
         else:  # lifetime, ident, punct
+            if m.group() == "'":
+                raise Refused(start, "a `'` that starts no character literal or lifetime")
             tokens.append((m.group(), start, pos))
     return tokens, comments
 
@@ -206,6 +216,8 @@ def test_spans(tokens):
     None when an inner attribute makes the whole file test-only."""
     spans = []
     i, n = 0, len(tokens)
+    seen_item = False
+    whole_file_test_only = False
 
     def text(k):
         return tokens[k][0] if k < n else None
@@ -236,8 +248,11 @@ def test_spans(tokens):
             end = group_end(opener)
             body = [t for t, _, _ in tokens[opener + 1 : end - 1]]
             if inner:
-                if attribute_is_test_only(body):
-                    return None
+                # Only the file's leading attributes apply to the file. One
+                # anywhere else is not valid there, so nothing is assumed.
+                if seen_item or item_start is not None:
+                    raise Refused(tokens[i][1], "inner attribute after an item")
+                whole_file_test_only = whole_file_test_only or attribute_is_test_only(body)
             else:
                 if item_start is None:
                     item_start = tokens[i][1]
@@ -275,8 +290,11 @@ def test_spans(tokens):
             j += 1
         if test_only:
             spans.append((item_start, tokens[j][2]))
+        seen_item = True
         i = j + 1
-    return spans
+    # Delimited to the end even when the whole file is test-only, so input it
+    # cannot read is refused there too.
+    return None if whole_file_test_only else spans
 
 
 def scan_file(path, pattern, allowed):
@@ -317,6 +335,10 @@ def scan_file(path, pattern, allowed):
     return hits
 
 
+def is_ident_char(c):
+    return c == "_" or c.isalnum()
+
+
 def has_unexempted_match(code, pattern, allowed):
     """Whether some pattern match in `code` lies outside every occurrence of
     the allowed substrings."""
@@ -324,7 +346,11 @@ def has_unexempted_match(code, pattern, allowed):
     for sub in allowed:
         at = code.find(sub)
         while at >= 0:
-            covers.append((at, at + len(sub)))
+            end = at + len(sub)
+            cut_before = at > 0 and is_ident_char(sub[0]) and is_ident_char(code[at - 1])
+            cut_after = end < len(code) and is_ident_char(sub[-1]) and is_ident_char(code[end])
+            if not (cut_before or cut_after):
+                covers.append((at, end))
             at = code.find(sub, at + 1)
     return any(
         not any(lo <= m.start() and m.end() <= hi for lo, hi in covers)
