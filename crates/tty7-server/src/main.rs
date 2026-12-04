@@ -9,6 +9,7 @@ USAGE:
     tty7-server --stdio [--serve | --bridge] [--control-sock <path>]
     tty7-server --stdio --pane [--config-dir <dir>]
     tty7-server --stop [--config-dir <dir>]
+    tty7-server --stop-instance [--config-dir <dir>]
     tty7-server agent-hook <agent> <event>
 
 OPTIONS:
@@ -19,6 +20,8 @@ OPTIONS:
       --pane                Forward to the machine's *pane* socket instead
       --control-sock <p>    Use <p> as the control socket instead of the default
     --stop                Ask the running daemon to shut down, and wait for it
+    --stop-instance       The same, and fail if a daemon still holds this
+                          config directory afterwards
     --config-dir <dir>    Use <dir> for the socket, config and session files
     --protocol            Print the dialects this binary speaks, as JSON
     -V, --version         Print the version and exit
@@ -59,9 +62,23 @@ fn main() -> ExitCode {
     tty7_core::core::crash::install("server");
     tty7_core::core::logfile::install("server");
 
-    // What a remote Windows host is restarted with. Unix hosts are sent a
-    // SIGTERM, which Windows has no equivalent of; this is the graceful
-    // shutdown a local tty7 uses there, with its reap as the fallback.
+    // What a remote host is restarted with (`Installer::cycle_daemon`): the
+    // graceful shutdown through the daemon's own endpoint, with the reap as
+    // the fallback, for this config directory's daemon and no other.
+    if args
+        .iter()
+        .any(|a| a == tty7_core::daemon::install::STOP_INSTANCE_FLAG)
+    {
+        if tty7_core::daemon::spawn::stop() {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "tty7-server: a daemon still holds this config directory{}",
+            tty7_core::daemon::spawn::seat_holder_note()
+        );
+        return ExitCode::FAILURE;
+    }
+    // Older clients' restart, and Windows': always succeeds.
     if args.iter().any(|a| a == "--stop") {
         tty7_core::daemon::spawn::stop();
         return ExitCode::SUCCESS;

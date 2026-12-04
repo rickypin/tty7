@@ -240,7 +240,7 @@ impl RemoteOps for FakeRemote {
             let exe = self.running_exe.lock().unwrap().clone().unwrap_or_default();
             return ok(&exe);
         }
-        if cmd == under_sh(TERMINATE_RUNNING_COMMAND) {
+        if cmd == unix_stop_command(BINARY) {
             if self.stop_fails {
                 return Ok(ExecOutput {
                     status: Some(127),
@@ -1120,7 +1120,7 @@ fn restart_replaces_the_running_daemon() {
     let journal = remote.journal();
     let killed = journal
         .iter()
-        .position(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND)))
+        .position(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY)))
         .expect("the old daemon is asked to stop");
     let launched = journal.iter().position(|j| *j == Journal::Launch).unwrap();
     assert!(killed < launched, "stop before start — one socket, not two");
@@ -1151,7 +1151,7 @@ fn a_restart_with_nothing_to_start_leaves_the_running_daemon_alone() {
         !remote
             .journal()
             .iter()
-            .any(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND))),
+            .any(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))),
         "nothing was stopped: {:?}",
         remote.journal()
     );
@@ -1184,7 +1184,7 @@ fn replacing_installs_the_matching_server_and_then_restarts_into_it() {
     let journal = remote.journal();
     let killed = journal
         .iter()
-        .position(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND)))
+        .position(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY)))
         .expect("the old daemon is asked to stop");
     let written = journal
         .iter()
@@ -1272,7 +1272,7 @@ fn a_forced_replace_uploads_over_a_same_dialect_server_and_restarts_into_it() {
     );
     let killed = journal
         .iter()
-        .position(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND)))
+        .position(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY)))
         .expect("the old daemon is asked to stop");
     let launched = journal
         .iter()
@@ -1308,7 +1308,7 @@ fn a_forced_upload_that_speaks_the_wrong_dialect_leaves_the_running_server_alone
         !remote
             .journal()
             .iter()
-            .any(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND))),
+            .any(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))),
         "and nothing was stopped"
     );
 }
@@ -1442,6 +1442,7 @@ fn quoted_words_survive_every_login_shell() {
         r"it's\".to_string(),
         launch_script(BINARY, &log, Some("sleep 1\n".to_string())),
         RUNNING_EXE_COMMAND.to_string(),
+        format!("{} --stop", shell_quote(r"/home/o'brien/a b\c/tty7-server")),
     ];
     for shell in login_shells() {
         for word in &words {
@@ -1464,18 +1465,16 @@ fn quoted_words_survive_every_login_shell() {
 /// that parses an SSH `exec` need not be POSIX. Bare, fish refused the launch
 /// on its first word and no daemon ever started. Under `sh -c` they reach sh
 /// whatever the login shell is — run here for real in every shell present,
-/// fish included, with the probe standing in for the stop (see
-/// `the_probe_runs_clean_in_every_shell_this_machine_has`).
+/// fish included (the stop in `the_stop_runs_the_binary_from_any_login_shell`).
 #[cfg(unix)]
 #[test]
 fn every_posix_script_reaches_sh_from_any_login_shell() {
     let log = StartupLog::for_binary(BINARY);
-    for script in [
-        launch_script(BINARY, &log, None),
-        TERMINATE_RUNNING_COMMAND.to_string(),
-    ] {
-        assert!(under_sh(&script).starts_with("sh -c '"), "{script}");
-    }
+    assert!(
+        under_sh(&launch_script(BINARY, &log, None)).starts_with("sh -c '"),
+        "the launch"
+    );
+    assert!(unix_stop_command(BINARY).starts_with("sh -c '"), "the stop");
     for shell in login_shells() {
         let out = std::process::Command::new(&shell)
             .arg("-c")
@@ -1504,61 +1503,54 @@ fn the_launch_command_quotes_its_binary() {
 #[test]
 fn the_running_exe_probe_cannot_fail_the_command() {
     assert!(RUNNING_EXE_COMMAND.trim_end().ends_with("true"));
-    assert!(TERMINATE_RUNNING_COMMAND.trim_end().ends_with("true"));
-    assert!(TERMINATE_RUNNING_COMMAND.contains("*/tty7-server-*"));
 }
 
-/// Both commands have to work on a machine with no `/proc`, which is every Mac
-/// and every BSD, and the `/proc` glob has to stay inside the guard: zsh is the
+/// The probe has to work on a machine with no `/proc`, which is every Mac and
+/// every BSD, and the `/proc` glob has to stay inside the guard: zsh is the
 /// login shell over there, and a top-level glob that matches nothing takes the
 /// rest of the command line with it — including the trailing `true`.
 #[test]
 fn finding_the_running_server_survives_a_machine_without_proc() {
-    for cmd in [RUNNING_EXE_COMMAND, TERMINATE_RUNNING_COMMAND] {
-        assert!(
-            cmd.starts_with("if [ -d /proc ]; then"),
-            "the glob has to be unreachable before the guard passes: {cmd}"
-        );
-        let (guarded, fallback) = cmd
-            .split_once("; else ")
-            .expect("a machine with no /proc still needs an answer");
-        assert!(
-            guarded.contains("/proc/[0-9]*") && !fallback.contains("/proc/"),
-            "the fallback reads ps, not a filesystem that is not there: {cmd}"
-        );
-        assert!(
-            fallback.contains("ps -xwwo pid=,comm="),
-            "unwrapped, unabbreviated, and this user's processes only: {cmd}"
-        );
-        assert!(
-            guarded.contains("--daemon") && fallback.contains("--daemon"),
-            "both arms pick out the daemon, not any process of the binary: {cmd}"
-        );
-    }
+    let cmd = RUNNING_EXE_COMMAND;
+    assert!(
+        cmd.starts_with("if [ -d /proc ]; then"),
+        "the glob has to be unreachable before the guard passes: {cmd}"
+    );
+    let (guarded, fallback) = cmd
+        .split_once("; else ")
+        .expect("a machine with no /proc still needs an answer");
+    assert!(
+        guarded.contains("/proc/[0-9]*") && !fallback.contains("/proc/"),
+        "the fallback reads ps, not a filesystem that is not there: {cmd}"
+    );
+    assert!(
+        fallback.contains("ps -xwwo pid=,comm="),
+        "unwrapped, unabbreviated, and this user's processes only: {cmd}"
+    );
+    assert!(
+        guarded.contains("--daemon") && fallback.contains("--daemon"),
+        "both arms pick out the daemon, not any process of the binary: {cmd}"
+    );
 }
 
 /// Whichever branch the far end takes, the command has to parse — a syntax
 /// error here is invisible in production, where the output is read as "no
 /// server is running" and the failure is a ten-second timeout.
-///
-/// Parsed, not run: the terminate command would kill this developer's own
-/// server, and this test is not the place to find that out.
 #[cfg(unix)]
 #[test]
 fn both_branches_of_the_probe_are_valid_shell() {
-    for cmd in [RUNNING_EXE_COMMAND, TERMINATE_RUNNING_COMMAND] {
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-n")
-            .arg("-c")
-            .arg(cmd)
-            .output()
-            .expect("every unix has /bin/sh");
-        assert!(
-            out.status.success(),
-            "{cmd}\nstderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let cmd = RUNNING_EXE_COMMAND;
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-n")
+        .arg("-c")
+        .arg(cmd)
+        .output()
+        .expect("every unix has /bin/sh");
+    assert!(
+        out.status.success(),
+        "{cmd}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// `sh -n` cannot see the failure that started all this: a glob matching
@@ -1567,10 +1559,6 @@ fn both_branches_of_the_probe_are_valid_shell() {
 /// no `/proc` in the first place. So run the probe for real, in every shell
 /// this machine has, and hold it to an exit status: the old shape answered 1
 /// under zsh, having abandoned the command line before the trailing `true`.
-///
-/// Only the probe. The terminate command differs from it by one word, and that
-/// word would end whatever server the developer running this happens to have
-/// up; the test above pins the two to the same shape.
 #[cfg(unix)]
 #[test]
 fn the_probe_runs_clean_in_every_shell_this_machine_has() {
@@ -1762,28 +1750,68 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
         .collect()
 }
 
-/// Restarting a remote daemon has to stop the daemon — every daemon, an older
-/// dialect's included — and nothing else. Every SSH pane link keeps a bridge
-/// of the same binary alive over there; signalling that instead left the
-/// daemon serving and the restart timing out after ten seconds (#1181).
+/// Restarting a remote server asks it to stop through the binary about to
+/// replace it, which acts on the far end's own config directory and nothing
+/// else. It used to SIGTERM every `tty7-server-*` started with `--daemon` on
+/// the machine: another directory's server, a developer's test daemon,
+/// whatever shared the name. And it asks with `--stop-instance`, which fails
+/// when a daemon survives, not `--stop`, which an older build carries out by
+/// name and always reports as done.
 #[cfg(unix)]
 #[test]
-fn stopping_the_remote_server_signals_every_daemon_and_no_bridge() {
-    for with_proc in [true, false] {
-        for (shell, _, mut killed) in
-            run_against_fake_processes(TERMINATE_RUNNING_COMMAND, with_proc)
-        {
-            killed.sort();
-            assert_eq!(
-                killed,
-                vec![
-                    format!("-TERM {}", FAKE_DAEMON.0),
-                    format!("-TERM {}", FAKE_OLD_DAEMON.0),
-                ],
-                "{shell}, {}: the daemons and only the daemons",
-                if with_proc { "/proc" } else { "ps" },
-            );
-        }
+fn the_remote_stop_names_the_binary_and_signals_nobody() {
+    let binary = "/home/me/.local/share/tty7/bin/tty7-server-c9p9";
+    assert_eq!(
+        unix_stop_command(binary),
+        under_sh(&format!("{} --stop-instance", shell_quote(binary)))
+    );
+    assert!(
+        !unix_stop_command(binary).contains("kill"),
+        "{}",
+        unix_stop_command(binary)
+    );
+}
+
+/// The stop runs the binary it names, with `--stop-instance` and nothing else, from
+/// any login shell — fish included — and with any path, quotes and
+/// backslashes included. A stand-in binary records what it was given.
+#[cfg(unix)]
+#[test]
+fn the_stop_runs_the_binary_from_any_login_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let bin_dir = dir.path().join(r"o'brien \ x");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let binary = bin_dir.join("tty7-server-c9p9");
+    let record = dir.path().join("args");
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+            shell_quote(&record.to_string_lossy())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for shell in login_shells() {
+        let _ = std::fs::remove_file(&record);
+        let out = std::process::Command::new(&shell)
+            .arg("-c")
+            .arg(unix_stop_command(&binary.to_string_lossy()))
+            .output()
+            .unwrap_or_else(|e| panic!("{shell} would not run: {e}"));
+        assert!(
+            out.status.success(),
+            "{shell} did not run the stop\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap_or_default(),
+            "--stop-instance\n",
+            "{shell} ran the binary with something other than --stop-instance"
+        );
     }
 }
 
@@ -1805,12 +1833,16 @@ fn the_running_server_is_the_daemon_not_a_bridge() {
     }
 }
 
-/// A stop that never reached the far end has to say so. It used to be
-/// discarded outright, so the only thing anyone saw was the wait timing out —
-/// which reads as "the daemon refused to die" when the truth was that the
-/// command asking it to had fallen over before the `kill`.
+/// A stop that failed ends the restart there, saying why, with nothing
+/// launched. The stop is the only judge of whether the far end's daemon is
+/// gone: it fails when a daemon still holds the directory, when the installed
+/// build is too old to know `--stop-instance`, or when it never ran at all. A
+/// replacement launched over a survivor would only stand down against it, and
+/// a wait for it to go would blame the daemon for a stop nobody delivered.
+/// The failure used to be discarded outright, so the only thing anyone saw
+/// was the wait timing out.
 #[test]
-fn a_stop_that_failed_is_named_in_the_timeout() {
+fn a_stop_that_failed_ends_the_restart_with_its_reason() {
     let remote = FakeRemote::new()
         .with_previous_install()
         .refusing_to_stop()
@@ -1819,17 +1851,26 @@ fn a_stop_that_failed_is_named_in_the_timeout() {
     let release = FakeRelease::new();
     let user = FakeUser::declining();
 
+    let started = std::time::Instant::now();
     let failed = installer(&remote, &release, &user, "me@stubborn-box:22")
-        .with_shutdown_timeout(Duration::from_millis(30))
+        .with_shutdown_timeout(Duration::from_secs(60))
         .restart_daemon()
         .expect_err("nothing stopped, so the restart cannot claim to have worked");
 
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "a failed stop is the answer; there is no daemon going away to wait for"
+    );
     let InstallError::Launch { reason } = &failed else {
         panic!("{failed:?}");
     };
     assert!(
-        reason.contains("did not stop") && reason.contains("no shell over here"),
+        reason.contains("could not stop") && reason.contains("no shell over here"),
         "the reason has to carry why the stop failed, not just that it did: {reason}"
+    );
+    assert!(
+        !remote.journal.lock().unwrap().contains(&Journal::Launch),
+        "nothing is launched over a daemon that may still be there"
     );
     assert!(
         *remote.daemon_running.lock().unwrap(),

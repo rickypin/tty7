@@ -4,7 +4,12 @@
 //! must still recognise it when its executable has been deleted under it,
 //! which is what every update that replaces the installation does.
 //!
-//! Unix-only: both tests drive the daemon through unix sockets and signals.
+//! The reap acts on this config directory's daemon and no other: a pidfile
+//! can name a pid the OS has since given to another directory's daemon, which
+//! is called `tty7-server` too, so only the process holding this directory's
+//! seat is ever signalled.
+//!
+//! Unix-only: the tests drive the daemon through unix sockets and signals.
 //! One process-wide config dir (`set_config_dir` is first-wins), so the tests
 //! serialize on a mutex and each cleans up the daemon it started.
 
@@ -166,9 +171,10 @@ fn a_seat_holder_with_no_pidfile_is_still_found_and_reaped() {
     waiter.join().unwrap().expect("collect the second daemon");
 }
 
-/// `reap_stranded` is the road the GUI's `ensure_running` and `tty7 server
-/// start` take into the #667 state; it must clear the survivor the same way
-/// `stop` does — after granting the grace a daemon mid-handoff would need.
+/// `reap_stranded` is the road `tty7 server start` takes into the #667
+/// state (the GUI's `ensure_running` deliberately does not reap); it must
+/// clear the survivor the same way `stop` does — after granting the grace a
+/// daemon mid-handoff would need.
 #[test]
 fn reap_stranded_clears_a_seat_holder_with_no_pidfile() {
     let _gate = serialized();
@@ -304,4 +310,292 @@ fn a_daemon_running_from_a_deleted_executable_is_still_ours_to_reap() {
         !dir.join("daemon.pid").exists(),
         "a confirmed reap clears the pidfile"
     );
+}
+
+/// A daemon in a config directory of its own, the way another tty7 on the
+/// same machine runs one — a second user setup, a test, a development build.
+/// Killed when dropped.
+struct Elsewhere {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Elsewhere {
+    fn start() -> Elsewhere {
+        let dir = pinned_dir().join("elsewhere");
+        std::fs::create_dir_all(&dir).expect("create the other config dir");
+        clear_stale_files(&dir);
+        let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), &dir);
+        await_ready(&dir);
+        Elsewhere { child, dir }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn assert_serving(&mut self, after: &str) {
+        assert!(
+            self.child
+                .try_wait()
+                .expect("query the other daemon")
+                .is_none(),
+            "{after}: the other config directory's daemon (pid {}) was killed",
+            self.pid()
+        );
+        assert!(
+            PaneClient::at(self.dir.join("daemon.sock"))
+                .version()
+                .is_ok(),
+            "{after}: the other config directory's daemon stopped answering"
+        );
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// This directory's daemon is gone, and the pid in its pidfile has since gone
+/// to another directory's daemon. Neither `stop` nor `reap_stranded` may
+/// touch it; the record is what is stale.
+#[test]
+fn a_stale_pidfile_naming_another_directorys_daemon_does_not_get_it_reaped() {
+    let _gate = serialized();
+    let dir = pinned_dir();
+    clear_stale_files(dir);
+    let mut other = Elsewhere::start();
+
+    std::fs::write(dir.join("daemon.pid"), other.pid().to_string()).unwrap();
+    tty7_core::daemon::spawn::stop();
+    other.assert_serving("stop()");
+    assert!(
+        !dir.join("daemon.pid").exists(),
+        "stop() clears the stale record"
+    );
+
+    std::fs::write(dir.join("daemon.pid"), other.pid().to_string()).unwrap();
+    tty7_core::daemon::spawn::reap_stranded();
+    other.assert_serving("reap_stranded()");
+    assert!(
+        !dir.join("daemon.pid").exists(),
+        "reap_stranded() clears the stale record"
+    );
+}
+
+/// The same stale record with this directory's daemon running: `stop` ends
+/// that one, and only that one.
+#[test]
+fn stop_ends_this_directorys_daemon_and_not_the_one_a_stale_pidfile_names() {
+    let _gate = serialized();
+    let dir = pinned_dir();
+    clear_stale_files(dir);
+    let mut other = Elsewhere::start();
+
+    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
+    let pid = child.id();
+    await_ready(dir);
+    let waiter = collect_on_exit(child);
+    std::fs::write(dir.join("daemon.pid"), other.pid().to_string()).unwrap();
+
+    tty7_core::daemon::spawn::stop();
+
+    assert_dies(
+        pid,
+        "stop() with a pidfile naming another directory's daemon",
+    );
+    waiter.join().unwrap().expect("collect the stopped daemon");
+    other.assert_serving("stop() of this directory");
+}
+
+/// And with this directory's daemon wedged: `reap_stranded` reaps the
+/// process holding the seat, not the one the pidfile names.
+#[test]
+fn reap_stranded_reaps_the_seat_holder_not_the_pid_in_a_stale_pidfile() {
+    let _gate = serialized();
+    let dir = pinned_dir();
+    clear_stale_files(dir);
+    let mut other = Elsewhere::start();
+
+    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
+    let pid = child.id();
+    await_ready(dir);
+    let waiter = collect_on_exit(child);
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) },
+        0,
+        "freeze the daemon"
+    );
+    std::fs::write(dir.join("daemon.pid"), other.pid().to_string()).unwrap();
+
+    tty7_core::daemon::spawn::reap_stranded();
+
+    assert_dies(
+        pid,
+        "reap_stranded() with a pidfile naming another directory's daemon",
+    );
+    waiter.join().unwrap().expect("collect the reaped daemon");
+    other.assert_serving("reap_stranded() of this directory");
+}
+
+/// The lock file's record is a candidate, never the holder by itself. A
+/// daemon of an older build holds the seat without writing its pid, over a
+/// number left there by whoever held it before — and the OS may since have
+/// given that number to another directory's daemon. `stop` reaps the
+/// process the kernel says holds the seat, where the kernel will say (Linux),
+/// and otherwise reaps nobody and says the seat is still held. Never the
+/// process the record names.
+#[test]
+fn a_stale_lock_record_naming_another_directorys_daemon_does_not_get_it_reaped() {
+    let _gate = serialized();
+    let dir = pinned_dir();
+    clear_stale_files(dir);
+    let mut other = Elsewhere::start();
+
+    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
+    let pid = child.id();
+    await_ready(dir);
+    let waiter = collect_on_exit(child);
+    // Unreachable and unrecorded: nothing names this daemon but the seat it
+    // holds, and the record names the other one.
+    std::fs::remove_file(dir.join("daemon.sock")).unwrap();
+    std::fs::remove_file(dir.join("daemon.pid")).unwrap();
+    std::fs::write(dir.join("daemon.lock"), other.pid().to_string()).unwrap();
+
+    let freed = tty7_core::daemon::spawn::stop();
+
+    other.assert_serving("stop() with the lock file naming it");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            freed,
+            "the kernel named the holder, so the seat ends up free"
+        );
+        assert_dies(pid, "stop() with a stale lock record");
+        waiter.join().unwrap().expect("collect the reaped daemon");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.lock")).unwrap(),
+            "",
+            "and the stale record goes with it"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(!freed, "a holder nothing can name is reported, not freed");
+        assert!(
+            unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 && !waiter.is_finished(),
+            "and left alone: nothing proved it is this directory's daemon"
+        );
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        waiter.join().unwrap().expect("collect the daemon");
+    }
+}
+
+/// A daemon that has only just claimed the seat has not written its pid
+/// yet, and one of an older build never does: the record is empty. The
+/// pidfile still names it, and it has the lock file open, so it is the
+/// holder.
+#[test]
+fn an_unrecorded_seat_holder_its_pidfile_names_is_reaped() {
+    let _gate = serialized();
+    let dir = pinned_dir();
+    clear_stale_files(dir);
+
+    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
+    let pid = child.id();
+    await_ready(dir);
+    let waiter = collect_on_exit(child);
+    // Unlinked so that the shutdown request cannot reach it: what is under
+    // test is finding the holder to reap.
+    std::fs::remove_file(dir.join("daemon.sock")).unwrap();
+    std::fs::write(dir.join("daemon.lock"), "").unwrap();
+
+    assert!(
+        tty7_core::daemon::spawn::stop(),
+        "the holder was named and reaped, so the seat ends up free"
+    );
+    assert_dies(pid, "stop() with an empty lock record");
+    waiter.join().unwrap().expect("collect the reaped daemon");
+    assert!(
+        !dir.join("daemon.pid").exists(),
+        "a confirmed reap clears the pidfile"
+    );
+}
+
+/// `tty7-server --stop-instance`, against this directory and nothing else.
+fn stop_instance(dir: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tty7-server"))
+        .arg("--stop-instance")
+        .arg("--config-dir")
+        .arg(dir)
+        .env("TTY7_DATA_DIR", dir)
+        .env_remove("TTY7_CONFIG_DIR")
+        .env_remove("TTY7_CONTROL_SOCK")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run tty7-server --stop-instance")
+}
+
+/// `--stop-instance` is what a remote restart goes by: it succeeds only if
+/// no daemon holds the directory once it is done. Nothing there is success;
+/// a daemon there is stopped, and success; a holder it cannot prove is this
+/// directory's daemon is left alone, and failure — the restart then stops
+/// rather than launching a server that would only stand down.
+#[test]
+fn stop_instance_succeeds_only_when_the_seat_ends_up_free() {
+    use std::os::unix::io::AsRawFd as _;
+
+    let _gate = serialized();
+    let dir = pinned_dir();
+    clear_stale_files(dir);
+
+    let out = stop_instance(dir);
+    assert!(
+        out.status.success(),
+        "nothing to stop is not a failure to stop it: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
+    let pid = child.id();
+    await_ready(dir);
+    let waiter = collect_on_exit(child);
+    let out = stop_instance(dir);
+    assert!(
+        out.status.success(),
+        "a daemon stopped is success: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_dies(pid, "--stop-instance");
+    waiter.join().unwrap().expect("collect the stopped daemon");
+
+    // This test process takes the seat: a holder that is not a tty7 server.
+    let seat = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("daemon.lock"))
+        .unwrap();
+    let deadline = Instant::now() + READY_WITHIN;
+    while unsafe { libc::flock(seat.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        assert!(Instant::now() < deadline, "take the seat");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = stop_instance(dir);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a seat still held is a failure, whoever holds it"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("a daemon still holds this config directory"),
+        "and says so: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Reaching here at all says the holder was not signalled.
+    drop(seat);
 }

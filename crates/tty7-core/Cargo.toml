@@ -162,6 +162,9 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# A connect that does not wait on a daemon that stopped accepting
+# (`daemon::transport::connect_now`).
+socket2 = "0.6"
 # GSSAPI/Kerberos SSH auth — see the `gssapi` feature below for why it is
 # optional rather than an unconditional Unix dependency.
 libgssapi = { version = "0.11", optional = true }

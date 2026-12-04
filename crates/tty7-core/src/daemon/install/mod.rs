@@ -376,6 +376,17 @@ pub fn install_progress() -> Arc<dyn InstallProgress> {
 
 pub const PROTOCOL_FLAG: &str = "--protocol";
 
+/// What a far end's server is run with to stop the daemon of its config
+/// directory, and no other ([`Installer::cycle_daemon`]): exits 0 only if no
+/// daemon holds that directory's seat by the end.
+///
+/// A flag of its own, not `--stop`, which every build since the remote
+/// install began accepts and older ones carry out by a pidfile and a name: a
+/// stale pidfile there can name another process called `tty7-server-*`, and
+/// one build always reports success. A build that predates this flag does not
+/// know it and fails, and the restart stops there rather than trusting it.
+pub const STOP_INSTANCE_FLAG: &str = "--stop-instance";
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteProtocol {
     pub control: u32,
@@ -1238,14 +1249,16 @@ impl<'a> Installer<'a> {
     /// build speaks to.
     ///
     /// Which is not the same binary: the path is named after *our* dialect
-    /// (`tty7-server-c{control}p{protocol}`), while the kill matches any
-    /// `tty7-server-*` — see [`TERMINATE_RUNNING_COMMAND`]. When
-    /// the far end is a machine we have never installed onto — the other side
-    /// of a dialect bump, most of all — the two are different files and the
-    /// second one is not there. Restarting into it would end every session on
-    /// the machine, including other clients', and then have nothing to launch.
-    /// So look before killing: a machine with no matching server to start is
-    /// left exactly as it was, and told to install one first.
+    /// (`tty7-server-c{control}p{protocol}`), while the stop ends whichever
+    /// build serves the far end's config directory — see [`cycle_daemon`].
+    /// When the far end is a machine we have never installed onto — the other
+    /// side of a dialect bump, most of all — the two are different files and
+    /// the second one is not there. Restarting into it would end every session
+    /// on the machine, including other clients', and then have nothing to
+    /// launch. So look before stopping: a machine with no matching server to
+    /// start is left exactly as it was, and told to install one first.
+    ///
+    /// [`cycle_daemon`]: Self::cycle_daemon
     pub fn restart_daemon(&self) -> Result<(), InstallError> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
         let paths = self.paths_for(RemotePlatform::of_sftp_home(&home), &home);
@@ -1260,20 +1273,34 @@ impl<'a> Installer<'a> {
 
     /// The restart itself, for callers that have just put the binary there and
     /// do not need to be told again that it is there.
+    ///
+    /// The stop is run by the server this build is about to launch, against
+    /// the far end's config directory. On unix it is `<binary>
+    /// --stop-instance` ([`STOP_INSTANCE_FLAG`]): it asks the daemon serving
+    /// that directory to shut down, through its endpoint, and reaps it only if
+    /// it still holds that directory's seat afterwards (`spawn::stop`).
+    /// Whatever else runs there is left alone — a server of another config
+    /// directory, a test daemon, anything that merely shares the name. It used
+    /// to be a SIGTERM to every `tty7-server-*` started with `--daemon` on the
+    /// machine. The shutdown request is one every build since the remote
+    /// install began understands, so an older dialect's daemon stops the same
+    /// way. On Windows it is still `<binary> --stop`.
+    ///
+    /// On unix the stop's exit status is the verdict: it fails if a daemon
+    /// still holds the directory, if the binary is too old to know the flag,
+    /// or if it never ran. The restart then stops there, with nothing
+    /// launched: a replacement would only stand down against the survivor.
     fn cycle_daemon(&self, paths: &RemotePaths) -> Result<(), InstallError> {
         install_progress().report(&self.host, InstallPhase::Restarting);
 
-        // Keep why the stop failed, if it did. The command ends in `true`, so
-        // anything short of success means the far end never reached the kill at
-        // all — a login shell that choked on the script, a connection that went
-        // away. Throwing that away is half of what made the no-`/proc` bug cost
-        // a report instead of one glance at a log: the only thing anyone ever
-        // saw was the timeout below, and it blames a daemon for not stopping
-        // when nothing had asked it to.
         let stop = match paths.platform {
-            RemotePlatform::Unix => under_sh(TERMINATE_RUNNING_COMMAND),
+            RemotePlatform::Unix => unix_stop_command(&paths.binary),
             RemotePlatform::Windows => windows_host::stop_command(&paths.binary),
         };
+        // Keep why the stop failed, if it did. Throwing that away is half of
+        // what made the no-`/proc` bug cost a report instead of one glance at
+        // a log: the only thing anyone ever saw was the timeout below, and it
+        // blames a daemon for not stopping when nothing had asked it to.
         let stop_failure = match self.ops.run(&stop) {
             Ok(out) if out.success() => None,
             Ok(out) => Some(out.failure_reason()),
@@ -1284,6 +1311,16 @@ impl<'a> Installer<'a> {
                 "remote {}: asking the running server to stop did not succeed: {reason}",
                 self.host,
             );
+            if paths.platform == RemotePlatform::Unix {
+                return Err(InstallError::Launch {
+                    reason: format!(
+                        "could not stop the remote daemon with {}: {reason}. An installed \
+                         server older than this client cannot stop it safely; reinstalling \
+                         the server replaces it",
+                        paths.binary
+                    ),
+                });
+            }
         }
 
         let shutdown_timeout = self.shutdown_timeout;
@@ -1353,10 +1390,12 @@ const RUNNING_EXE_COMMAND: &str = r#"if [ -d /proc ]; then for p in /proc/[0-9]*
 /// answered, so nothing a login script prints can pass for it.
 const QUICK_PROVE_MARK: &str = "tty7-quick-prove ";
 
-/// [`RUNNING_EXE_COMMAND`]'s twin, signalling instead of printing — and
-/// signalling *every* daemon it finds rather than stopping at the first, so
-/// that an older dialect's daemon left running beside ours is stopped too.
-const TERMINATE_RUNNING_COMMAND: &str = r#"if [ -d /proc ]; then for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon && kill -TERM "${p#/proc/}" 2>/dev/null;; esac; done; else ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) kill -TERM "$pid" 2>/dev/null;; esac;; esac; done; fi; true"#;
+/// How a unix far end is asked to stop its server: see
+/// [`Installer::cycle_daemon`]. Under `sh -c`, like the launch, because the
+/// login shell that parses an SSH `exec` need not be POSIX.
+pub(crate) fn unix_stop_command(binary: &str) -> String {
+    under_sh(&format!("{} {STOP_INSTANCE_FLAG}", shell_quote(binary)))
+}
 
 /// The two files a launch writes beside the server binary. Named here because
 /// `is_first_install` reads the same directory and must not mistake one of
