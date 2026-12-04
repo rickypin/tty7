@@ -1879,7 +1879,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::RemoteRestartFailedTitle => "Сервер tty7 на «{machine}» не перезапущен",
         L10nKey::RemoteRestartFailedBody => {
-            "{error}\n\nОставшиеся сеансы используют старую сборку. Если сеансов уже нет, переподключение запустит сервер этой сборки."
+            "{error}\n\nОставшиеся сеансы работают на прежнем сервере. Если сеансов уже нет, переподключение запустит сервер, совместимый с этим клиентом."
         }
         L10nKey::RemoteHostUnreachable => "не удалось подключиться к {machine}: {error}",
         L10nKey::RemoteInstallTitle => "Установить сервер tty7 на «{machine}»?",

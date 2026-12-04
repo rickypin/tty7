@@ -469,9 +469,9 @@ pub fn record_remote_mismatches(entries: Vec<MismatchedRemoteDaemon>) {
     }
 }
 
-/// Retires the notes a machine earned before its server was restarted or
-/// replaced into this build. Keyed the way the notes are — by the route origin
-/// that discovered them — so notes about other machines stay owed.
+/// Retires the notes a machine earned before its server was restarted, or
+/// replaced by one of our dialect. Keyed the way the notes are — by the route
+/// origin that discovered them — so notes about other machines stay owed.
 pub fn forget_remote_mismatch(host: &str) {
     if let Ok(mut slot) = MISMATCHED.lock() {
         slot.retain(|e| e.host != host);

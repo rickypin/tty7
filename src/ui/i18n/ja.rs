@@ -1707,7 +1707,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "「{machine}」上の tty7 serverは再起動されませんでした"
         }
         L10nKey::RemoteRestartFailedBody => {
-            "{error}\n\nそこで実行中のセッションは古いビルドのままです。セッションがなくなっている場合は、再接続時にこのビルドのサーバーが起動します"
+            "{error}\n\nそこで実行中のセッションは元のサーバー上のままです。セッションがなくなっている場合は、再接続時にこのクライアントのプロトコルに対応するサーバーが起動します"
         }
         L10nKey::RemoteHostUnreachable => "{machine} に到達できませんでした: {error}",
         L10nKey::RemoteInstallTitle => "「{machine}」に tty7 serverをインストールしますか？",

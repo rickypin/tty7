@@ -158,12 +158,12 @@ impl RemoteStatus {
 
 /// Which way the one button points.
 ///
-/// Both directions do the same thing — put *this* build's server on that
-/// machine — and that is an update only while the machine is behind. On one
-/// that is ahead it is a downgrade, and the copy beside the button says so:
-/// updating tty7 here is the first suggestion, replacing the server there the
-/// second. The button is the second one, so it should not wear the first one's
-/// word.
+/// Both directions do the same thing — have the local daemon put a server of
+/// our dialect on that machine — and that is an update only while the machine
+/// is behind. On one that is ahead it is a downgrade, and the copy beside the
+/// button says so: updating tty7 here is the first suggestion, replacing the
+/// server there the second. The button is the second one, so it should not
+/// wear the first one's word.
 pub(crate) fn mismatch_action_key(refusal: &str) -> L10nKey {
     match crate::daemon::control::parse_dialect_refusal(refusal) {
         Some(r) if r.peer > r.ours => L10nKey::RemoteMismatchDowngradeServer,
@@ -1006,7 +1006,7 @@ impl Tty7App {
             remote_connect::clear_install_progress(host_id);
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
-                    log::info!("{label} is now serving this client's build");
+                    log::info!("{label} now runs a server of our dialect");
                     this.server_replaced(&target_for_error, &label, &host, cx);
                 }
                 Err(e) => {
@@ -1135,7 +1135,7 @@ impl Tty7App {
             remote_connect::clear_install_progress(host_id);
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
-                    log::info!("{label} is now serving this client's build");
+                    log::info!("{label} now runs a server of our dialect");
                     this.server_replaced(&target_for_error, &label, &host, cx);
                 }
                 Err(e) => {

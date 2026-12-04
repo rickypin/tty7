@@ -1530,7 +1530,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteRestartFailedBody => {
             "{error}\n\
              \n\
-             那里仍在运行的会话用的还是旧版本。如果它们已经结束，重新连接就会启动此版本的 server。"
+             那里仍在运行的会话还在原来的 server 上。如果它们已经结束，重新连接就会启动一个与此客户端协议匹配的 server。"
         }
         L10nKey::RemoteHostUnreachable => "无法连接到 {machine}：{error}",
         L10nKey::RemoteInstallTitle => "在“{machine}”上安装 tty7 server？",
