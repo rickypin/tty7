@@ -208,8 +208,13 @@ pub fn take_over(
     // handoff began is a wake-up in a socket the `exec` closes, with its stop
     // waiting for this handoff to be over (`ending::claim_stop_for_sigterm`).
     // So the handoff gives way, and the stop has a daemon that is serving
-    // again to stop. One caught on another thread later than this, in the
-    // moments the `exec` itself takes, goes down with that thread; one that
+    // again to stop.
+    //
+    // Only a wake-up already written is seen (`sigterm::waiting`). A SIGTERM
+    // whose handler, on another thread, has not written its byte by now, or
+    // one that comes after this look and before this thread is the last one
+    // (std's `exec` still prepares the attempt, and the kernel then ends the
+    // other threads), goes down with that thread, and is lost. One that
     // arrives once this thread is the last one waits for the new image.
     if crate::daemon::sigterm::waiting() {
         for fd in &kept {

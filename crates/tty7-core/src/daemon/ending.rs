@@ -82,6 +82,8 @@ pub(crate) fn claim_stop_for_sigterm(deadline: Instant) -> Claim {
                 let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     return Claim::HandingOff;
                 };
+                #[cfg(test)]
+                PARKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 ending = HANDOFF_OVER
                     .wait_timeout(ending, left)
                     .unwrap_or_else(PoisonError::into_inner)
@@ -130,7 +132,13 @@ pub(crate) struct Handoff {
 /// waits for the handoff to be over ([`claim_stop_for_sigterm`]). The
 /// handoff looks for one just before the `exec` and gives way to it
 /// (`daemon::handoff::take_over`): the stop then has a daemon that is
-/// serving again to stop.
+/// serving again to stop. What that look cannot see is lost with the
+/// `exec`: a handler that has not written by then, or a SIGTERM in the
+/// moments after it.
+///
+/// A SIGTERM sent to this thread itself, rather than to the process, stays
+/// pending here: caught once a handoff that did not happen is over, or
+/// handed to the new image, which catches it if it is a build that does.
 #[cfg(unix)]
 pub(crate) fn begin_handoff() -> Result<Handoff, &'static str> {
     let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -186,6 +194,11 @@ impl Drop for Handoff {
         HANDOFF_OVER.notify_all();
     }
 }
+
+/// How many times a SIGTERM's stop has gone to wait for a handoff to be over:
+/// for a test to know the waiter is parked there, and what it left behind.
+#[cfg(all(test, unix))]
+pub(crate) static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(test, unix))]
 pub(crate) fn is_stopping() -> bool {

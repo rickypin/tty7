@@ -26,10 +26,11 @@
 //! gives way to it: it looks for one just before its `exec` ([`waiting`]),
 //! and if there is one, it does not happen and the daemon stops. Its wake-up
 //! is left in the socket until a stop is claimed, which is where the handoff
-//! looks.
+//! looks; or, if the handoff outlasts the grace, until the process is gone.
 
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,11 @@ static STOP: (Mutex<Option<Stop>>, Condvar) = (Mutex::new(None), Condvar::new())
 
 /// The waiter's end of the handler's socket, for [`waiting`].
 static READ_END: OnceLock<Arc<UnixStream>> = OnceLock::new();
+
+/// Set once nobody reads the handler's socket any more ([`give_up`]): from
+/// then on SIGTERM has its default action, and a handler that was already
+/// running when that changed ends the process itself.
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 /// Catch SIGTERM from here on, and unblock it in this thread.
 ///
@@ -125,12 +131,12 @@ fn install() -> std::io::Result<UnixStream> {
         let byte = 1u8;
         loop {
             if unsafe { libc::write(write.as_raw_fd(), (&raw const byte).cast(), 1) } == 1 {
-                return;
+                break;
             }
             match std::io::Error::last_os_error().kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 // Full: the wake-ups already in it will do.
-                std::io::ErrorKind::WouldBlock => return,
+                std::io::ErrorKind::WouldBlock => break,
                 // Nobody can be told. Rather stopped without writing anything
                 // down than not stopped.
                 _ => {
@@ -139,10 +145,15 @@ fn install() -> std::io::Result<UnixStream> {
                 }
             }
         }
+        // Written after the waiter gave up, and after it took what was there
+        // (`give_up` sets this first): nobody will read it.
+        if GAVE_UP.load(Ordering::SeqCst) {
+            let _ = signal_hook::low_level::emulate_default_handler(libc::SIGTERM);
+        }
     };
     // SAFETY: the action only calls `getpid`, `write` and
-    // `emulate_default_handler`, all async-signal-safe; it reads `errno` and
-    // allocates nothing.
+    // `emulate_default_handler`, all async-signal-safe, and loads an atomic;
+    // it reads `errno` and allocates nothing.
     unsafe { signal_hook::low_level::register(libc::SIGTERM, action) }?;
     Ok(read)
 }
@@ -157,11 +168,29 @@ pub(crate) fn serve(stop: impl FnOnce() + Send + 'static) {
 
 /// Whether a SIGTERM has been caught that no stop has taken yet. For a
 /// handoff, which gives way to it: the wake-up is in a socket that the
-/// `exec` would close, and the SIGTERM with it.
+/// `exec` would close, and the SIGTERM with it. When it cannot be told, yes:
+/// a handoff that does not happen costs a retry, a SIGTERM the `exec` takes
+/// costs the stop.
+///
+/// Only a wake-up already written counts. A handler running on another
+/// thread that has not written yet is not seen, and neither is a SIGTERM
+/// that comes after this looks.
 pub(crate) fn waiting() -> bool {
-    READ_END
-        .get()
-        .is_some_and(|read| readable_within(read, 0).unwrap_or(false))
+    let Some(read) = READ_END.get() else {
+        return false;
+    };
+    // SIGTERM has its default action again: one that comes now ends the
+    // process, and what is left in the socket is nobody's.
+    if GAVE_UP.load(Ordering::SeqCst) {
+        return false;
+    }
+    match readable_within(read, 0) {
+        Ok(caught) => caught,
+        Err(e) => {
+            log::warn!("could not look for a caught SIGTERM ({e}); taking it that there is one");
+            true
+        }
+    }
 }
 
 /// The waiter: turns a byte from the handler into a stop.
@@ -173,23 +202,32 @@ fn wait(read: &UnixStream, grace: Duration) {
         match readable_within(read, -1) {
             Ok(true) => {}
             Ok(false) => continue,
+            // Short of resources for a moment: macOS's `poll` can say so
+            // even for one descriptor. Asking again loses nothing; giving up
+            // would turn every later SIGTERM into the default action.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ENOMEM)) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             Err(e) => {
                 log::error!("lost the SIGTERM socket: {e}");
                 break;
             }
         }
         let deadline = Instant::now() + grace;
-        let claim = ending::claim_stop_for_sigterm(deadline);
-        // Taken only now, once claimed: during a handoff the wake-up has to
-        // stay where the handoff looks for it.
-        drain(read);
-        match claim {
+        // The wake-up is taken only once a stop is claimed: during a
+        // handoff it has to stay where the handoff looks for it.
+        match ending::claim_stop_for_sigterm(deadline) {
             ending::Claim::Ours => {
+                drain(read);
                 log::info!("daemon shutting down on SIGTERM");
                 stop_by(deadline, grace);
             }
-            ending::Claim::Stopping => {}
+            ending::Claim::Stopping => drain(read),
             ending::Claim::HandingOff => {
+                // Left in the socket: a handoff that gets as far as its last
+                // look finds it and does not `exec`, which would take this
+                // thread, and the SIGTERM, with it.
                 log::warn!(
                     "SIGTERM during a handoff that is still under way after {grace:?}; ending \
                      the daemon without writing anything down"
@@ -288,6 +326,9 @@ fn stop_by(deadline: Instant, grace: Duration) -> ! {
 /// that arrives at once, or when the block comes off where SIGTERM is
 /// blocked.
 fn give_up(read: &UnixStream) {
+    // First: a handler that writes after the socket is emptied below must see
+    // it, and end the process itself.
+    GAVE_UP.store(true, Ordering::SeqCst);
     restore_default();
     let mut byte = 0u8;
     loop {
@@ -310,8 +351,16 @@ fn give_up(read: &UnixStream) {
     }
 }
 
+/// What a test looks at just before the process ends: it cannot afterwards.
+#[cfg(test)]
+static BEFORE_DYING: OnceLock<fn()> = OnceLock::new();
+
 /// End the process the way an uncaught SIGTERM does.
 fn die_by_sigterm() -> ! {
+    #[cfg(test)]
+    if let Some(look) = BEFORE_DYING.get() {
+        look();
+    }
     log::logger().flush();
     restore_default();
     set_blocked(libc::SIG_UNBLOCK);
@@ -623,18 +672,33 @@ mod tests {
         assert_exits("early", STOPPED);
     }
 
+    /// The grace the `stuck` scenarios give.
+    const SHORT_GRACE: Duration = Duration::from_millis(300);
+
+    /// When a `stuck` scenario sent its SIGTERM.
+    static SENT: OnceLock<Instant> = OnceLock::new();
+
+    /// Sends the SIGTERM, and has the process say, as it ends, whether the
+    /// grace was waited out and whether a wake-up is still in the socket.
+    fn sigterm_and_report_the_end() {
+        let _ = BEFORE_DYING.set(|| {
+            let waited = SENT.get().is_some_and(|sent| sent.elapsed() >= SHORT_GRACE);
+            println!("DYING after_grace={waited} kept={}", waiting());
+        });
+        let _ = SENT.set(Instant::now());
+        sigterm_to_the_process();
+    }
+
     // ... but not forever: a daemon stuck starting must still be stoppable.
     fn stuck() {
-        catch_with(spawn_waiter, Duration::from_millis(300));
-        sigterm_to_the_process();
-        eventually(ending::is_stopping, "the waiter never took the SIGTERM");
-        println!("CAUGHT");
+        catch_with(spawn_waiter, SHORT_GRACE);
+        sigterm_and_report_the_end();
         linger();
     }
 
     #[test]
     fn a_sigterm_during_a_startup_that_never_finishes_ends_the_daemon() {
-        assert_killed_by_sigterm_after("stuck", "CAUGHT");
+        assert_killed_by_sigterm_after("stuck", "DYING after_grace=true");
     }
 
     fn returning() {
@@ -732,8 +796,10 @@ mod tests {
             woken(&read_end(), Duration::from_secs(5)),
             "the handler ran"
         );
-        // Time enough for the waiter to have taken it, which it must not.
-        std::thread::sleep(Duration::from_millis(200));
+        eventually(
+            || ending::PARKED.load(Ordering::SeqCst) > 0,
+            "the waiter never went to wait for the handoff",
+        );
         assert!(
             waiting(),
             "the wake-up stays put during a handoff, for the handoff to find"
@@ -781,22 +847,20 @@ mod tests {
 
     // ... and a handoff that never ends must not leave the daemon
     // unstoppable.
+    // The wake-up stays in the socket to the end: a handoff that is only
+    // slow, not stuck, must still find it at its last look, and not `exec`
+    // while the process is on its way out.
     fn stuck_handoff() {
-        catch_with(spawn_waiter, Duration::from_millis(300));
+        catch_with(spawn_waiter, SHORT_GRACE);
         stop_once_over();
         let _handoff = ending::begin_handoff().expect("a serving daemon can hand off");
-        sigterm_to_the_process();
-        assert!(
-            woken(&read_end(), Duration::from_secs(5)),
-            "the handler ran"
-        );
-        println!("CAUGHT");
+        sigterm_and_report_the_end();
         linger();
     }
 
     #[test]
     fn a_sigterm_during_a_handoff_that_never_ends_ends_the_daemon() {
-        assert_killed_by_sigterm_after("stuck_handoff", "CAUGHT");
+        assert_killed_by_sigterm_after("stuck_handoff", "DYING after_grace=true kept=true");
     }
 
     // A SIGTERM sent to the thread doing the handoff waits on it, and is

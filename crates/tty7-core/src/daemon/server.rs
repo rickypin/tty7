@@ -633,7 +633,10 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         Err(why) => return anyhow::anyhow!("cannot hand off now: {why}"),
     };
     // A SIGTERM already caught wins (`handoff::take_over` looks again at the
-    // last moment); finding it here spares the panes closed below.
+    // last moment); finding it here spares the panes closed below. One that
+    // comes after this does not: the handoff gives way to it at the last
+    // look, and the stop writes down the panes that are left. The ones closed
+    // below are gone, as they would have been had the handoff gone through.
     if crate::daemon::sigterm::waiting() {
         return anyhow::anyhow!("cannot hand off now: a SIGTERM came first, and the daemon stops");
     }
