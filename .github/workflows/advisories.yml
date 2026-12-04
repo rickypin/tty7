@@ -13,6 +13,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - crates/*/Cargo.toml
+      - vendor/*/Cargo.toml
       - deny.toml
       - .github/workflows/advisories.yml
   workflow_dispatch:

@@ -50,10 +50,12 @@ exceptions = [
     # depends on them, as it does upstream: gpui -> sum_tree -> ztracing ->
     # zlog. ztracing_macro is a proc macro and runs only at build time;
     # ztracing calls into zlog only when built with `--cfg ztracing`, which
-    # tty7 is not. Whether any of their code ends up in a tty7 binary, and
-    # what that means for handing one to someone else, is to be settled
-    # before tty7 binaries are distributed. Pinned to the version reviewed, so
-    # a new one is looked at again. Not taken on for anything new.
+    # its build script sets when ZTRACING or ZTRACING_WITH_MEMORY is in the
+    # build environment, as it is in none of tty7's builds. Whether any of
+    # their code ends up in a tty7 binary, and what that means for handing one
+    # to someone else, is to be settled before tty7 binaries are distributed.
+    # Pinned to the version reviewed, so a new one is looked at again. Not
+    # taken on for anything new.
     { allow = ["GPL-3.0-or-later"], crate = "zlog@0.1.0" },
     { allow = ["GPL-3.0-or-later"], crate = "ztracing@0.1.0" },
     { allow = ["GPL-3.0-or-later"], crate = "ztracing_macro@0.1.0" },
@@ -82,8 +84,9 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 required-git-spec = "rev"
 # Git dependencies, by repository. The l0ng-ai forks are built from mirrors
 # under rickypin, pinned by rev and tagged `tty7-pin-*` (see Cargo.toml).
-# The rest come in through gpui (Zed's own forks) and through proptest (its
-# own repository).
+# The zed-industries ones are Zed's forks of third-party crates, which the Zed
+# and gpui-component crates tty7 uses depend on; proptest is proptest's own
+# repository.
 allow-git = [
     "https://github.com/proptest-rs/proptest",
     "https://github.com/rickypin/alacritty",
