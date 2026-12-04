@@ -1659,6 +1659,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::RemoteInstallPathLabel => "Path",
         L10nKey::RemoteInstallVersionLabel => "Version",
+        L10nKey::RemoteInstallVersionUnchecked => "unknown, not read from the file",
         L10nKey::RemoteInstallSizeLabel => "Size",
         L10nKey::RemoteInstallFromLabel => "From",
         L10nKey::RemoteInstallShaLabel => "SHA-256",
@@ -2180,10 +2181,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "tty7 server on this computer is already running this build ({build})."
         }
         L10nKey::RemoteUpdateBody => {
-            "tty7 will reinstall the server on {machine} — even over one of the same version — and restart it. tty7's server on this computer, as it runs when you confirm, does the install: with the server shipped beside it for that machine or, if there is none and it can download, the one from the GitHub release of its own version, which need not be this app's.\n\nEvery session running on {machine} ends, including any this window is not connected to."
+            "tty7 will reinstall the server on {machine} — even over one of the same version — and restart it. tty7's server on this computer, as it runs when you confirm, does the install: with a server for that machine that it finds on this computer or, if there is none and it can download, one it picks from GitHub. Either can be of another version than this app.\n\nEvery session running on {machine} ends, including any this window is not connected to."
         }
         L10nKey::RemoteUpdateBodyWsl => {
-            "tty7 will reinstall the server in {machine} — even over one of the same version — and restart it. The server is the one shipped with tty7's server on this computer for that distribution's architecture; nothing is downloaded, and without one nothing is changed.\n\nEvery session running in {machine} ends, including any this window is not connected to."
+            "tty7 will reinstall the server in {machine} — even over one of the same version — and restart it. The server is one for that distribution's architecture that tty7's server finds on this computer; nothing is downloaded, and without one nothing is changed.\n\nEvery session running in {machine} ends, including any this window is not connected to."
         }
         L10nKey::RemoteUpdateNeedsLocalServer => {
             "tty7 server on this computer is too old to update the one on {machine}. Update this computer's server first, then try again."

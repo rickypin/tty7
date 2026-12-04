@@ -540,15 +540,18 @@ impl HostLinks {
 }
 
 pub fn install_detail(request: &InstallRequest) -> String {
+    // Empty where nobody read it: a bundled server's, which can be any build.
+    let version = if request.version.is_empty() {
+        t(L10nKey::RemoteInstallVersionUnchecked)
+    } else {
+        request.version.as_str()
+    };
     t_fmt(
         L10nKey::RemoteInstallDetail,
         &[
             ("machine", &request.host),
             ("path", &request.remote_path),
-            (
-                "version",
-                &format!("{} ({})", request.version, request.asset),
-            ),
+            ("version", &format!("{version} ({})", request.asset)),
             ("size", &human_bytes(request.size_bytes)),
             ("from", &request.source_url),
             ("sha256", &request.sha256),
@@ -1025,6 +1028,37 @@ mod tests {
                 &[("machine", "me@build-box:22")]
             )
         );
+    }
+
+    /// A bundled server's version is not read from the file, and the
+    /// prompt says so instead of giving the app's, in every language.
+    #[test]
+    fn the_install_prompt_claims_no_version_it_did_not_read() {
+        let request = InstallRequest {
+            version: String::new(),
+            source_url: "/opt/servers/tty7-server-linux-x86_64-musl".into(),
+            remote_path: "/home/me/.local/share/tty7/bin/tty7-server-c12p6".into(),
+            ..request()
+        };
+        for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(lang.code);
+            let detail = install_detail(&request);
+            assert!(
+                detail.contains(&format!(
+                    "{} ({})",
+                    t(L10nKey::RemoteInstallVersionUnchecked),
+                    request.asset
+                )),
+                "{}: {detail}",
+                lang.code
+            );
+            assert!(
+                !detail.contains(crate::daemon::install::client_version()),
+                "{}: {detail}",
+                lang.code
+            );
+        }
+        crate::ui::i18n::set_locale("en");
     }
 
     #[test]

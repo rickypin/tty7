@@ -2932,6 +2932,13 @@ mod tests {
         };
         let app_release =
             crate::daemon::install::asset::release_tag(crate::daemon::install::client_version());
+        // A digit, a dot and a digit: how any version reads ("tty7" alone
+        // does not).
+        let names_a_version = |s: &str| {
+            s.as_bytes()
+                .windows(3)
+                .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+        };
 
         for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
             crate::ui::i18n::set_locale(lang.code);
@@ -2946,6 +2953,13 @@ mod tests {
                 "{}: no release is named: {over_ssh}",
                 lang.code
             );
+            // Nor any version: which one the daemon installs, the app cannot
+            // know.
+            assert!(
+                !names_a_version(&over_ssh),
+                "{}: no version is named: {over_ssh}",
+                lang.code
+            );
 
             let distro = update_body(&wsl, "Ubuntu");
             assert!(
@@ -2954,7 +2968,9 @@ mod tests {
                 lang.code
             );
             assert!(
-                !distro.contains(&app_release) && !distro.contains('{'),
+                !distro.contains(&app_release)
+                    && !distro.contains('{')
+                    && !names_a_version(&distro),
                 "{}: {distro}",
                 lang.code
             );

@@ -105,9 +105,10 @@ pub struct LoadedBinary {
     pub bytes: Vec<u8>,
     pub origin: String,
     /// The version of the server these bytes are, as the consent prompt
-    /// gives it: a bundled server is the version asked for, and a
-    /// downloaded one that of its release, which leaves the build metadata
-    /// out ([`asset::release_version`]).
+    /// gives it, or empty where nobody has checked: a downloaded server is
+    /// that of its release, which leaves the build metadata out
+    /// ([`asset::release_version`]); a bundled one is not read from the
+    /// file, and can be any build.
     pub version: String,
 }
 

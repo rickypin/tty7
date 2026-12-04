@@ -1932,8 +1932,8 @@ fn a_bundle_is_used_instead_of_downloading() {
         .expect("loads locally");
     assert_eq!(loaded.bytes, b"\x7fELF local build");
     assert_eq!(
-        loaded.version, "26.7.5+rp.1",
-        "a bundled server is this build's"
+        loaded.version, "",
+        "a bundled server's version is not read from it, so none is claimed"
     );
     assert!(
         release.fetched().is_empty(),

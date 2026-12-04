@@ -504,7 +504,7 @@ impl BundledServerBinary {
 }
 
 impl ServerBinarySource for BundledServerBinary {
-    fn load(&self, version: &str, asset: &'static str) -> Result<LoadedBinary, InstallError> {
+    fn load(&self, _version: &str, asset: &'static str) -> Result<LoadedBinary, InstallError> {
         let missing = |extra: Option<String>| InstallError::MissingBundled {
             asset,
             searched: match extra {
@@ -523,7 +523,9 @@ impl ServerBinarySource for BundledServerBinary {
         Ok(LoadedBinary {
             bytes,
             origin: path.display().to_string(),
-            version: version.to_string(),
+            // Not read from the file: one found here, in the directory
+            // `TTY7_BUNDLED_SERVER_DIR` names above all, can be any build.
+            version: String::new(),
         })
     }
 }
