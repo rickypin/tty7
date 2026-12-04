@@ -125,15 +125,6 @@ pub fn local_daemon_supports(feature: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The build string of the local daemon, if it was last heard to support
-/// `feature` and gave one. Read from the same answer as
-/// [`local_daemon_supports`], so the two cannot describe different daemons.
-pub fn local_daemon_build_with(feature: &str) -> Option<String> {
-    let guard = LOCAL_DAEMON.lock().ok()?;
-    let version = guard.as_ref()?;
-    (version.has_feature(feature) && !version.build.is_empty()).then(|| version.build.clone())
-}
-
 fn note_local_daemon(version: Option<DaemonVersion>) {
     if let Ok(mut slot) = LOCAL_DAEMON.lock() {
         *slot = version;

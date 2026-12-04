@@ -2029,7 +2029,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdUpdateRemoteServerSubtitle => "在那台机器上重新安装 server；结束其上所有会话",
         L10nKey::AppLocalServerAlreadyCurrent => "本机的 tty7 server 已经是当前版本（{build}）。",
         L10nKey::RemoteUpdateBody => {
-            "tty7 会在 {machine} 上重新安装 server（即使那里的 server 版本号相同也会覆盖），然后重启它。安装由本机的 tty7 server（{build}）执行：安装的是随它附带的、适用于那台机器的 server；没有随附时，从 GitHub 下载 {release} 发布的 server。\n\n{machine} 上运行的所有会话都会结束，包括此窗口未连接的会话。"
+            "tty7 会在 {machine} 上重新安装 server（即使那里的 server 版本号相同也会覆盖），然后重启它。安装由你确认时本机正在运行的 tty7 server 执行：用随它附带的、适用于那台机器的 server；没有随附且它能下载时，从 GitHub 下载与它自身版本对应的 release 中的 server，该版本未必与本应用相同。\n\n{machine} 上运行的所有会话都会结束，包括此窗口未连接的会话。"
         }
         L10nKey::RemoteUpdateBodyWsl => {
             "tty7 会在 {machine} 中重新安装 server（即使那里的 server 版本号相同也会覆盖），然后重启它。安装的是本机 tty7 server 随附的、适用于该发行版架构的 server；不会下载，没有随附时不做任何改动。\n\n{machine} 中运行的所有会话都会结束，包括此窗口未连接的会话。"
