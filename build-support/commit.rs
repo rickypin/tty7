@@ -10,9 +10,15 @@
 // The version string alone cannot tell two builds of one version apart, and a
 // build from a working tree with changes in it is not the commit it names.
 //
-// When this runs again: when any of `sources` changes, or the commit does.
-// That keeps `modified` true to the sources, and costs nothing a build would
-// not spend anyway: a change to them rebuilds the binary regardless.
+// When this runs again: when any of `sources` changes, or the commit does
+// (HEAD, or the branch it names). That keeps `modified` true to the sources.
+// A change to them rebuilds the binary anyway; a commit rebuilds it once
+// more, to carry the new commit. A commit on another branch, in another
+// worktree, does not.
+//
+// `sources` are watched whole, a crate's tests included: a change to a file
+// that does not go into the binary still reads as `modified`. That errs on
+// the side of saying so.
 
 /// Emit `TTY7_COMMIT`, and when to work it out again. `root` is the
 /// workspace root; `sources` are paths under it, the ones this binary is
@@ -31,22 +37,46 @@ fn emit_commit(root: &std::path::Path, sources: &[&str]) {
 }
 
 fn describe_commit(root: &std::path::Path, sources: &[&str]) -> Option<String> {
-    let sha = git(root, &["rev-parse", "--short=12", "HEAD"])?;
+    // Only the repository whose work tree this is: a source tree unpacked
+    // inside some other repository is not that repository's commit.
+    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    if std::fs::canonicalize(&top).ok()? != std::fs::canonicalize(root).ok()? {
+        return None;
+    }
+    // Twelve digits, always: `--short` gives more where twelve would be
+    // ambiguous in this repository, and the binaries promise twelve.
+    let sha: String = git(root, &["rev-parse", "HEAD"])?.chars().take(12).collect();
+    if sha.len() != 12 {
+        return None;
+    }
 
     // The commit moves when HEAD does (a checkout, a detached HEAD) or when
-    // the branch it names does: a loose ref under refs/heads, or one in
-    // packed-refs. The whole refs/heads tree is watched, so a branch packed
-    // now and written loose by the next commit is still seen.
+    // the branch it names does. Watched: this worktree's HEAD and its
+    // reflog, which every commit, checkout and reset here appends to; the
+    // branch's own ref and reflog, where they exist; and the files a packed
+    // or reftable ref store keeps refs in. A file that does not exist yet
+    // cannot be watched (cargo takes a missing one as always changed), so a
+    // packed branch that the next commit writes loose is seen through the
+    // reflog — unless reflogs are switched off, and then not until something
+    // else here moves.
     let git_dir = git(root, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
     let common = git(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    for watched in [
-        std::path::Path::new(&git_dir).join("HEAD"),
-        std::path::Path::new(&common).join("refs").join("heads"),
-        std::path::Path::new(&common).join("packed-refs"),
-    ] {
+    let git_dir = std::path::Path::new(&git_dir);
+    let common = std::path::Path::new(&common);
+    let mut watched = vec![
+        git_dir.join("HEAD"),
+        git_dir.join("logs").join("HEAD"),
+        common.join("packed-refs"),
+        common.join("reftable").join("tables.list"),
+    ];
+    if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
+        watched.push(common.join(&branch));
+        watched.push(common.join("logs").join(&branch));
+    }
+    for watched in watched {
         if watched.exists() {
             println!("cargo:rerun-if-changed={}", watched.display());
         }

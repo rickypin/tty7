@@ -172,15 +172,17 @@ fn version_and_help_report_on_stdout() {
 }
 
 /// `--version` names the build: `tty7-server <version> (<commit>)`, the
-/// commit as its first 12 hex digits, with `, modified` after them for a build
-/// from a working tree with changes, or `commit unknown` where the build could
-/// not tell (`tty7_core::core::build_info`).
+/// commit its build script found (`TTY7_COMMIT`, which this test is built
+/// with too): its first 12 hex digits, with `, modified` after them for a
+/// build from a working tree with changes, or `commit unknown` where the
+/// build could not tell (`tty7_core::core::build_info`).
 fn names_the_build(stdout: &str) {
     let commit = stdout
         .trim_end()
         .strip_prefix(&format!("tty7-server {} (", env!("CARGO_PKG_VERSION")))
         .and_then(|rest| rest.strip_suffix(')'))
         .unwrap_or_else(|| panic!("not `tty7-server <version> (<commit>)`: {stdout:?}"));
+    assert_eq!(commit, env!("TTY7_COMMIT"), "{stdout:?}");
     let sha = commit.strip_suffix(", modified").unwrap_or(commit);
     assert!(
         commit == "commit unknown"
