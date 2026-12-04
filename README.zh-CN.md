@@ -10,11 +10,12 @@
 
 <br />
 
-[![CI](https://github.com/l0ng-ai/tty7/actions/workflows/ci.yml/badge.svg)](https://github.com/l0ng-ai/tty7/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/github/v/release/l0ng-ai/tty7?label=version&color=3FDD8C)](https://github.com/l0ng-ai/tty7/releases)
+[![CI](https://github.com/rickypin/tty7/actions/workflows/ci.yml/badge.svg)](https://github.com/rickypin/tty7/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-blue)](https://github.com/l0ng-ai/tty7/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5%E8%AE%A8%E8%AE%BA-5865F2?logo=discord&logoColor=white)](https://discord.gg/s3dethqz2V)
+
+<sub>本仓库是 [l0ng-ai/tty7](https://github.com/l0ng-ai/tty7) 的维护分支（fork），自己不发布版本：下文的下载都来自上游，本 fork 从源码构建。</sub>
 
 <sub>[English](README.md) · 简体中文</sub>
 

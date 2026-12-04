@@ -129,13 +129,14 @@ switching behaves.
 
 ## Building from source
 
-You need a stable Rust toolchain. The build is a plain `cargo build`; the app
+You need rustup: `rust-toolchain.toml` pins the Rust version, and rustup
+installs it on the first build. The build is a plain `cargo build`; the app
 binary is `tty7-app`.
 
 <Tabs>
   <Tab title="macOS / Windows">
     ```bash
-    git clone https://github.com/l0ng-ai/tty7
+    git clone https://github.com/rickypin/tty7
     cd tty7
     cargo build --release
     ```
