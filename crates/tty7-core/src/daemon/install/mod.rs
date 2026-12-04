@@ -380,25 +380,15 @@ pub const PROTOCOL_FLAG: &str = "--protocol";
 /// directory, and no other ([`Installer::cycle_daemon`]): exits 0 only if no
 /// daemon holds that directory's seat by the end.
 ///
-/// A flag of its own, not `--stop`, which the first remote installs did not
-/// have at all and which older builds carry out by a pidfile and a name: a
-/// stale pidfile there can name another process called `tty7-server-*`, and
-/// one build always reports success. A build that predates this flag does not
-/// know it and fails, and the restart stops there rather than trusting it.
-/// Unix only: on Windows, where who holds the seat cannot be asked, the
-/// server refuses it, and the restart still uses `--stop`.
+/// A flag of its own, not `--stop`, which older builds carry out by a pidfile
+/// and a name: a stale pidfile there can name another process called
+/// `tty7-server-*`, and one build always reports success. A server that
+/// predates this flag (upstream's releases among them) says so on
+/// `--protocol`, and the restart stops it with its own `--stop` instead
+/// ([`Installer::cycle_daemon`]). Unix only: on Windows, where who holds the
+/// seat cannot be asked, the server refuses it, and the restart still uses
+/// `--stop`.
 pub const STOP_INSTANCE_FLAG: &str = "--stop-instance";
-
-/// What follows an [`Installer::install`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AfterInstall {
-    /// An update's restart: the far end's daemon is stopped with the binary
-    /// just installed ([`Installer::cycle_daemon`]), which is then started.
-    Restart,
-    /// A connection's: the binary is started if nothing serves, and nothing
-    /// is stopped.
-    Start,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteProtocol {
@@ -406,8 +396,8 @@ pub struct RemoteProtocol {
     pub protocol: u32,
     pub build: String,
     /// Whether the server stops the daemon of its own config directory, and
-    /// no other, with [`STOP_INSTANCE_FLAG`]: what the restart after an
-    /// update runs on unix ([`Installer::cycle_daemon`]). Builds from before
+    /// no other, with [`STOP_INSTANCE_FLAG`]: how a restart on unix stops a
+    /// server that does ([`Installer::cycle_daemon`]). Builds from before
     /// the flag print no such field, and read as `false`.
     #[serde(default)]
     pub stop_instance: bool,
@@ -430,14 +420,6 @@ impl RemoteProtocol {
 
     pub fn serves(&self, other: &RemoteProtocol) -> bool {
         self.control == other.control && self.protocol == other.protocol
-    }
-
-    /// Whether this server can be the stop of a restart on `platform`
-    /// ([`Installer::cycle_daemon`]): on unix that takes
-    /// [`STOP_INSTANCE_FLAG`]; on Windows it is `--stop`, which every build
-    /// installed there has.
-    pub fn stops_on(&self, platform: RemotePlatform) -> bool {
-        platform == RemotePlatform::Windows || self.stop_instance
     }
 
     pub fn to_line(&self) -> String {
@@ -551,14 +533,6 @@ pub enum InstallError {
         wanted: RemoteProtocol,
         spoke: Option<RemoteProtocol>,
     },
-    /// An update's server binary, from `origin`, speaks this build's dialect
-    /// but cannot stop a daemon by its config directory
-    /// ([`STOP_INSTANCE_FLAG`]), which the restart that follows runs on
-    /// unix. Nothing was replaced and nothing stopped.
-    CannotStopInstance {
-        origin: String,
-        asset: &'static str,
-    },
 }
 
 impl std::fmt::Display for InstallError {
@@ -615,15 +589,6 @@ impl std::fmt::Display for InstallError {
                     wsl::BUNDLED_DIR_ENV,
                 )
             }
-            Self::CannotStopInstance { origin, asset } => write!(
-                f,
-                "{origin} speaks this build's dialect but cannot stop a server by its config \
-                 directory ({STOP_INSTANCE_FLAG}), which restarting the remote server after \
-                 the update needs; nothing was replaced. Servers built before that flag lack \
-                 it, upstream's releases among them. Point {} at a directory holding {asset} \
-                 built from this client's source for that machine.",
-                wsl::BUNDLED_DIR_ENV,
-            ),
         }
     }
 }
@@ -636,8 +601,7 @@ impl From<InstallError> for io::Error {
             InstallError::Unsupported(_)
             | InstallError::MissingBundled { .. }
             | InstallError::NoServerToRestart { .. }
-            | InstallError::DialectMismatch { .. }
-            | InstallError::CannotStopInstance { .. } => io::ErrorKind::Unsupported,
+            | InstallError::DialectMismatch { .. } => io::ErrorKind::Unsupported,
             InstallError::Declined { .. } => io::ErrorKind::PermissionDenied,
             InstallError::Checksum(_) => io::ErrorKind::InvalidData,
             InstallError::Launch { .. } => io::ErrorKind::TimedOut,
@@ -805,29 +769,34 @@ impl<'a> Installer<'a> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
         let paths = self.paths_for(RemotePlatform::of_sftp_home(&home), &home);
 
-        // An installed server is kept only if it can also be the restart's
-        // stop: one that speaks the dialect from before the flag would make
-        // the restart below fail on every try.
-        let keep = !force
-            && self.published_binary(&paths)?.is_some_and(|spoken| {
-                spoken.serves(&self.dialect) && spoken.stops_on(paths.platform)
-            });
-        if !keep {
-            let (platform, asset) = self.detect_target()?;
-            self.check_platform(platform, &home)?;
-            self.install(asset, &paths, AfterInstall::Restart)?;
-        }
+        let kept = match force {
+            true => None,
+            false => self.published_server(&paths)?,
+        };
+        let spoken = match kept {
+            Some(spoken) => spoken,
+            None => {
+                let (platform, asset) = self.detect_target()?;
+                self.check_platform(platform, &home)?;
+                self.install(asset, &paths)?.1
+            }
+        };
 
         // Straight to the cycle: this is the one caller that has just proved
         // the binary is there, so `restart_daemon`'s guard would only spend
         // another round trip re-proving it.
-        self.cycle_daemon(&paths)
+        self.cycle_daemon(&paths, &spoken)
     }
 
-    fn published_binary_serves_us(&self, paths: &RemotePaths) -> Result<bool, InstallError> {
+    /// What the server at the dialect's path says it speaks, if one is there
+    /// that speaks ours.
+    fn published_server(
+        &self,
+        paths: &RemotePaths,
+    ) -> Result<Option<RemoteProtocol>, InstallError> {
         Ok(self
             .published_binary(paths)?
-            .is_some_and(|spoken| spoken.serves(&self.dialect)))
+            .filter(|spoken| spoken.serves(&self.dialect)))
     }
 
     /// What the server at the dialect's path says it speaks, if one is there
@@ -912,7 +881,7 @@ impl<'a> Installer<'a> {
                     report.reused = Some(spoken);
                 }
                 None => {
-                    let (confirmed, _) = self.install(asset, &paths, AfterInstall::Start)?;
+                    let (confirmed, _) = self.install(asset, &paths)?;
                     report.installed = true;
                     report.confirmed = confirmed;
                     // The upload's caption was the last thing reported, so the
@@ -1038,8 +1007,7 @@ impl<'a> Installer<'a> {
         &self,
         asset: &'static str,
         paths: &RemotePaths,
-        then: AfterInstall,
-    ) -> Result<(bool, Vec<u8>), InstallError> {
+    ) -> Result<(bool, RemoteProtocol), InstallError> {
         let LoadedBinary {
             bytes,
             origin: asset_url,
@@ -1104,27 +1072,17 @@ impl<'a> Installer<'a> {
                 })?;
         }
 
-        let spoke = self.probe_protocol(paths.platform, &temp);
-        if !spoke.as_ref().is_some_and(|s| s.serves(&self.dialect)) {
-            let _ = self.ops.remove_file(&temp);
-            return Err(InstallError::DialectMismatch {
-                origin: asset_origin,
-                wanted: self.dialect.clone(),
-                spoke,
-            });
-        }
-        // Checked before the rename: a binary that cannot carry out the stop
-        // must not take the place of one that might, and the update's
-        // restart would fail on it every time.
-        if then == AfterInstall::Restart
-            && !spoke.as_ref().is_some_and(|s| s.stops_on(paths.platform))
-        {
-            let _ = self.ops.remove_file(&temp);
-            return Err(InstallError::CannotStopInstance {
-                origin: asset_origin,
-                asset,
-            });
-        }
+        let spoke = match self.probe_protocol(paths.platform, &temp) {
+            Some(spoke) if spoke.serves(&self.dialect) => spoke,
+            spoke => {
+                let _ = self.ops.remove_file(&temp);
+                return Err(InstallError::DialectMismatch {
+                    origin: asset_origin,
+                    wanted: self.dialect.clone(),
+                    spoke,
+                });
+            }
+        };
 
         if let Err(reason) = self.ops.rename(&temp, &paths.binary) {
             match paths.platform {
@@ -1151,7 +1109,7 @@ impl<'a> Installer<'a> {
                 })?;
         }
 
-        Ok((confirmed, bytes))
+        Ok((confirmed, spoke))
     }
 
     /// Best-effort removal of images [`Installer::install`] moved aside on
@@ -1338,39 +1296,60 @@ impl<'a> Installer<'a> {
     pub fn restart_daemon(&self) -> Result<(), InstallError> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
         let paths = self.paths_for(RemotePlatform::of_sftp_home(&home), &home);
-        if !self.published_binary_serves_us(&paths)? {
+        let Some(spoken) = self.published_server(&paths)? else {
             return Err(InstallError::NoServerToRestart {
                 host: self.host.clone(),
                 path: paths.binary.clone(),
             });
-        }
-        self.cycle_daemon(&paths)
+        };
+        self.cycle_daemon(&paths, &spoken)
     }
 
     /// The restart itself, for callers that have just put the binary there and
     /// do not need to be told again that it is there.
     ///
-    /// The stop is run by the server this build is about to launch, against
-    /// the far end's config directory. On unix it is `<binary>
-    /// --stop-instance` ([`STOP_INSTANCE_FLAG`]): it asks the daemon serving
-    /// that directory to shut down, through its endpoint, and reaps it only if
-    /// it still holds that directory's seat afterwards (`spawn::stop`).
-    /// Whatever else runs there is left alone — a server of another config
-    /// directory, a test daemon, anything that merely shares the name. It used
-    /// to be a SIGTERM to every `tty7-server-*` started with `--daemon` on the
-    /// machine. The shutdown request is one every build since the remote
+    /// The stop is run by the server this build is about to launch, whose
+    /// `--protocol` the caller has read (`spoken`), against the far end's
+    /// config directory. On unix, from a server that knows it, it is
+    /// `<binary> --stop-instance` ([`STOP_INSTANCE_FLAG`]): it asks the daemon
+    /// serving that directory to shut down, through its endpoint, and reaps it
+    /// only if it still holds that directory's seat afterwards
+    /// (`spawn::stop`). Whatever else runs there is left alone — a server of
+    /// another config directory, a test daemon, anything that merely shares
+    /// the name. The shutdown request is one every build since the remote
     /// install began understands, so an older dialect's daemon stops the same
-    /// way. On Windows it is still `<binary> --stop`.
+    /// way. Its exit status is the verdict: it fails if a daemon still holds
+    /// the directory, or if it never ran, and the restart then stops there,
+    /// with nothing launched: a replacement would only stand down against the
+    /// survivor.
     ///
-    /// On unix the stop's exit status is the verdict: it fails if a daemon
-    /// still holds the directory, if the binary is too old to know the flag,
-    /// or if it never ran. The restart then stops there, with nothing
-    /// launched: a replacement would only stand down against the survivor.
-    fn cycle_daemon(&self, paths: &RemotePaths) -> Result<(), InstallError> {
+    /// A server that predates the flag (upstream's releases among them) is
+    /// asked with its own `<binary> --stop`, as Windows always is. That goes
+    /// by the directory's pidfile and a process name, which a stale pidfile
+    /// can lead astray, and some builds report success whatever happened, so
+    /// its exit status decides nothing: whether a daemon still serves the
+    /// directory afterwards does. It is still the far end's own directory
+    /// that is asked about. The restart used to send SIGTERM to every
+    /// `tty7-server-*` started with `--daemon` on the machine.
+    fn cycle_daemon(
+        &self,
+        paths: &RemotePaths,
+        spoken: &RemoteProtocol,
+    ) -> Result<(), InstallError> {
         install_progress().report(&self.host, InstallPhase::Restarting);
 
+        let by_seat = paths.platform == RemotePlatform::Unix && spoken.stop_instance;
         let stop = match paths.platform {
-            RemotePlatform::Unix => unix_stop_command(&paths.binary),
+            RemotePlatform::Unix if by_seat => unix_stop_command(&paths.binary),
+            RemotePlatform::Unix => {
+                log::warn!(
+                    "remote {}: the installed server ({}) does not know {STOP_INSTANCE_FLAG}; \
+                     asking it to stop with its own --stop, which goes by its pidfile",
+                    self.host,
+                    spoken.build,
+                );
+                unix_pidfile_stop_command(&paths.binary)
+            }
             RemotePlatform::Windows => windows_host::stop_command(&paths.binary),
         };
         // Keep why the stop failed, if it did. Throwing that away is half of
@@ -1387,12 +1366,12 @@ impl<'a> Installer<'a> {
                 "remote {}: asking the running server to stop did not succeed: {reason}",
                 self.host,
             );
-            if paths.platform == RemotePlatform::Unix {
+            if by_seat {
                 return Err(InstallError::Launch {
                     reason: format!(
-                        "could not stop the remote daemon with {}: {reason}. An installed \
-                         server older than this client cannot stop it safely; updating the \
-                         remote server, which uploads this build's over it, replaces it",
+                        "could not stop the remote daemon with {} {STOP_INSTANCE_FLAG}: \
+                         {reason}. Nothing was launched: a new server would only stand down \
+                         against one still holding the far end's config directory",
                         paths.binary
                     ),
                 });
@@ -1405,6 +1384,17 @@ impl<'a> Installer<'a> {
             if Instant::now() >= deadline {
                 return Err(InstallError::Launch {
                     reason: match &stop_failure {
+                        // On unix only the `--stop` fallback gets here
+                        // with a failure. A same-dialect server from before
+                        // `--stop` knows neither flag; the server an update
+                        // puts there has `--stop` at least, and runs this
+                        // stop in its place.
+                        Some(reason) if paths.platform == RemotePlatform::Unix => format!(
+                            "the running remote daemon did not stop within {shutdown_timeout:?}, \
+                             and the command asking it to stop failed: {reason}. A server \
+                             older than --stop cannot be asked to stop; updating the remote \
+                             server puts one there that can"
+                        ),
                         Some(reason) => format!(
                             "the running remote daemon did not stop within {shutdown_timeout:?}, \
                              and the command asking it to stop failed: {reason}"
@@ -1471,6 +1461,12 @@ const QUICK_PROVE_MARK: &str = "tty7-quick-prove ";
 /// login shell that parses an SSH `exec` need not be POSIX.
 pub(crate) fn unix_stop_command(binary: &str) -> String {
     under_sh(&format!("{} {STOP_INSTANCE_FLAG}", shell_quote(binary)))
+}
+
+/// How a unix far end whose server predates [`STOP_INSTANCE_FLAG`] is asked
+/// to stop: its own `--stop`, by its pidfile ([`Installer::cycle_daemon`]).
+pub(crate) fn unix_pidfile_stop_command(binary: &str) -> String {
+    under_sh(&format!("{} --stop", shell_quote(binary)))
 }
 
 /// The two files a launch writes beside the server binary. Named here because

@@ -59,6 +59,13 @@ struct FakeRemote {
     /// a login shell that could not read the script, which is the shape the
     /// no-`/proc` bug took on every Mac.
     stop_fails: bool,
+    /// A server's own `--stop` (the restart's stop for a server from before
+    /// `--stop-instance`) reports success and leaves the daemon serving, as
+    /// a stop that went by a stale pidfile does.
+    pidfile_stop_misses: bool,
+    /// The installed server does not know `--stop` either (upstream's
+    /// v26.9.4 and older of this dialect), and says it has nothing to do.
+    knows_no_stop: bool,
     /// SFTP metadata reads — the realpath behind `home_dir` and every `stat`.
     /// The journal carries commands and writes; these are the other half of
     /// what a probe spends on the wire, and #695 is a count of both.
@@ -91,6 +98,8 @@ impl FakeRemote {
             speaks: Mutex::new(HashMap::new()),
             installed_speaks: Some(ours()),
             stop_fails: false,
+            pidfile_stop_misses: false,
+            knows_no_stop: false,
             sftp_reads: Mutex::new(0),
         }
     }
@@ -98,6 +107,22 @@ impl FakeRemote {
     fn refusing_to_stop(mut self) -> Self {
         self.stop_fails = true;
         self
+    }
+
+    fn with_a_pidfile_stop_that_misses(mut self) -> Self {
+        self.pidfile_stop_misses = true;
+        self
+    }
+
+    fn knowing_no_stop(mut self) -> Self {
+        self.knows_no_stop = true;
+        self
+    }
+
+    fn ran(&self, cmd: &str) -> bool {
+        self.journal()
+            .iter()
+            .any(|j| matches!(j, Journal::Exec(c) if c == cmd))
     }
 
     /// A daemon that starts, complains, and exits — the shape a machine whose
@@ -239,6 +264,21 @@ impl RemoteOps for FakeRemote {
         if cmd == under_sh(RUNNING_EXE_COMMAND) {
             let exe = self.running_exe.lock().unwrap().clone().unwrap_or_default();
             return ok(&exe);
+        }
+        if cmd == unix_pidfile_stop_command(BINARY) {
+            if self.knows_no_stop {
+                return Ok(ExecOutput {
+                    status: Some(2),
+                    stdout: String::new(),
+                    stderr: "tty7-server: nothing to do without --daemon or --stdio".into(),
+                });
+            }
+            if !self.pidfile_stop_misses {
+                *self.daemon_running.lock().unwrap() = false;
+                *self.running_exe.lock().unwrap() = None;
+            }
+            // Success either way: some builds report it whatever happened.
+            return ok("");
         }
         if cmd == unix_stop_command(BINARY) {
             if self.stop_fails {
@@ -1323,58 +1363,47 @@ fn ours_without_the_stop() -> RemoteProtocol {
     }
 }
 
-/// The restart after an update stops the far end's daemon with the binary
-/// it has just put in place. One that cannot do that is not put there: the
-/// restart would fail on it every time, and the server it would replace
-/// may well be able to.
+/// An update whose server predates `--stop-instance` is put in place, and
+/// the restart stops the far end's daemon with that server's own `--stop`:
+/// upstream's release, which a build with no server of its own for the
+/// machine downloads, can be updated and restarted like any other server.
 #[test]
-fn an_update_whose_server_cannot_stop_by_config_directory_replaces_nothing() {
+fn an_update_to_a_server_without_the_flag_stops_with_its_own_stop() {
     let remote =
         a_same_dialect_host_on_an_older_build().uploads_speaking(Some(ours_without_the_stop()));
     let release = FakeRelease::new();
     let user = FakeUser::declining();
 
-    let err = installer(&remote, &release, &user, "me@stale-box:22")
+    installer(&remote, &release, &user, "me@stale-box:22")
         .replace_forced()
-        .expect_err("an upload that cannot carry out the restart's stop is not published");
+        .expect("put in place, and the daemon restarted");
 
-    assert!(
-        matches!(err, InstallError::CannotStopInstance { .. }),
-        "{err:?}"
-    );
-    let said = err.to_string();
-    assert!(
-        said.contains(STOP_INSTANCE_FLAG) && said.contains(wsl::BUNDLED_DIR_ENV),
-        "the message names what is missing and where a server that has it goes: {said}"
-    );
-    assert_eq!(
+    assert_ne!(
         remote.file(BINARY).unwrap().bytes,
         b"last month's tty7-server".to_vec(),
-        "the old server's file is untouched"
+        "the old server's file was replaced"
     );
     assert!(
-        remote
-            .files
-            .lock()
-            .unwrap()
-            .keys()
-            .all(|path| path == HOME || !path.contains(".tty7-server")),
-        "the staged upload is gone"
+        remote.ran(&unix_pidfile_stop_command(BINARY)),
+        "{:?}",
+        remote.journal()
     );
-    let journal = remote.journal();
     assert!(
-        !journal.iter().any(
-            |j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))
-                || matches!(j, Journal::Launch)
-        ),
-        "and nothing was stopped or started: {journal:?}"
+        !remote.ran(&unix_stop_command(BINARY)),
+        "a server that does not know the flag is not asked with it: {:?}",
+        remote.journal()
+    );
+    assert!(
+        remote.journal().contains(&Journal::Launch),
+        "and the new daemon started: {:?}",
+        remote.journal()
     );
 }
 
-/// The shortcut a plain replace takes over a server of our dialect is not
-/// taken over one that cannot be the restart's stop.
+/// A plain replace keeps a server of our dialect that predates the flag, as
+/// it keeps any server of our dialect, and restarts it with its own `--stop`.
 #[test]
-fn a_plain_replace_overwrites_a_same_dialect_server_that_cannot_stop_by_config_directory() {
+fn a_plain_replace_keeps_a_same_dialect_server_without_the_flag() {
     let remote = a_same_dialect_host_on_an_older_build().speaking(
         BINARY,
         RemoteProtocol {
@@ -1387,21 +1416,73 @@ fn a_plain_replace_overwrites_a_same_dialect_server_that_cannot_stop_by_config_d
 
     installer(&remote, &release, &user, "me@stale-box:22")
         .replace()
-        .expect("this build's server is put over it, and restarted");
+        .expect("restarted");
 
-    assert_ne!(
+    assert_eq!(
         remote.file(BINARY).unwrap().bytes,
         b"last month's tty7-server".to_vec(),
-        "the old server's file was replaced"
+        "the installed server was kept"
     );
+    assert!(remote.ran(&unix_pidfile_stop_command(BINARY)));
+    assert!(!remote.ran(&unix_stop_command(BINARY)));
+    assert!(remote.journal().contains(&Journal::Launch));
+}
+
+/// That `--stop` decides nothing by its exit status, which some builds give
+/// as success whatever happened. Whether a daemon still serves the far end's
+/// directory decides: one that outlasts the wait fails the restart, and
+/// nothing is launched over it.
+#[test]
+fn a_pidfile_stop_that_leaves_the_daemon_serving_launches_nothing() {
+    let remote = a_same_dialect_host_on_an_older_build()
+        .speaking(BINARY, ours_without_the_stop())
+        .with_a_pidfile_stop_that_misses();
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    let failed = installer(&remote, &release, &user, "me@stale-box:22")
+        .with_shutdown_timeout(Duration::from_millis(300))
+        .restart_daemon()
+        .expect_err("the daemon is still serving");
+
+    let InstallError::Launch { reason } = &failed else {
+        panic!("{failed:?}");
+    };
+    assert!(reason.contains("did not stop within"), "{reason}");
+    assert!(remote.ran(&unix_pidfile_stop_command(BINARY)));
     assert!(
-        remote
-            .journal()
-            .iter()
-            .any(|j| matches!(j, Journal::Launch)),
-        "and the new one started: {:?}",
+        !remote.journal().contains(&Journal::Launch),
+        "nothing is launched over a daemon still serving: {:?}",
         remote.journal()
     );
+    assert!(*remote.daemon_running.lock().unwrap());
+}
+
+/// A server of our dialect from before `--stop` cannot be asked to stop at
+/// all. The restart fails with nothing launched, and says that updating the
+/// remote server, whose server has `--stop` at least, is the way out.
+#[test]
+fn a_server_that_knows_no_stop_fails_the_restart_and_points_at_an_update() {
+    let remote = a_same_dialect_host_on_an_older_build()
+        .speaking(BINARY, ours_without_the_stop())
+        .knowing_no_stop();
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    let failed = installer(&remote, &release, &user, "me@stale-box:22")
+        .with_shutdown_timeout(Duration::from_millis(300))
+        .restart_daemon()
+        .expect_err("nothing stopped the daemon");
+
+    let InstallError::Launch { reason } = &failed else {
+        panic!("{failed:?}");
+    };
+    assert!(
+        reason.contains("nothing to do") && reason.contains("updating the remote server"),
+        "{reason}"
+    );
+    assert!(!remote.journal().contains(&Journal::Launch));
+    assert!(*remote.daemon_running.lock().unwrap());
 }
 
 /// A connection's install stops nothing, so a server without the flag still
@@ -1427,11 +1508,6 @@ fn the_protocol_line_says_whether_the_server_stops_by_config_directory() {
     let older = RemoteProtocol::parse(r#"{"control":2,"protocol":6,"build":"26.10.0"}"#)
         .expect("a line from before the field still parses");
     assert!(!older.stop_instance, "and says it cannot");
-    assert!(!older.stops_on(RemotePlatform::Unix));
-    assert!(
-        older.stops_on(RemotePlatform::Windows),
-        "Windows restarts with `--stop`"
-    );
 }
 
 #[test]
