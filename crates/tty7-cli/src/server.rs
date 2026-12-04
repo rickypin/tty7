@@ -300,9 +300,10 @@ fn nothing_to_end(listed: std::io::Result<Vec<u64>>) -> Result<()> {
     if !running.is_empty() {
         bail!(
             "this server cannot restart in place, so a restart would end {} ({}) — \
-             `tty7 server restart --hard` stops and starts it, ending them",
+             `tty7 server restart --hard` stops and starts it, ending {}",
             sessions(running.len()),
             panes_named(&running),
+            if running.len() == 1 { "it" } else { "them" },
         );
     }
     Ok(())
@@ -318,17 +319,24 @@ fn running_panes(client: &PaneClient) -> std::io::Result<Vec<u64>> {
 fn running_panes_within(client: &PaneClient, wait: Duration) -> std::io::Result<Vec<u64>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let asking = client.clone();
-    // Left behind if it never answers: the command ends soon after, and the
-    // thread with it.
-    std::thread::spawn(move || {
-        let _ = tx.send(asking.list());
-    });
-    let panes = rx.recv_timeout(wait).unwrap_or_else(|_| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("no answer within {wait:?}"),
-        ))
-    })?;
+    // Left behind if it never answers, until the command exits.
+    std::thread::Builder::new()
+        .name("tty7-list".into())
+        .spawn(move || {
+            let _ = tx.send(asking.list());
+        })?;
+    let panes = match rx.recv_timeout(wait) {
+        Ok(listed) => listed?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {wait:?}"),
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(std::io::Error::other("the list was abandoned"));
+        }
+    };
     Ok(panes
         .into_iter()
         .filter(|pane| pane.alive)
@@ -384,7 +392,7 @@ impl Receipt {
         if !self.unverified.is_empty() {
             return format!(
                 "the panes could not be listed afterwards{}, so whether {} ({}) kept running is \
-                 not known — check `tty7 ls`",
+                 not known — check `tty7 pane ls --all`",
                 after_error.map(|e| format!(" ({e})")).unwrap_or_default(),
                 sessions(before),
                 panes_named(&self.unverified),
@@ -399,8 +407,8 @@ impl Receipt {
         }
         format!(
             "{} of {} kept running; not running after it: {} — a restart in place closes a \
-             pane whose pty is not on this machine, as a native-SSH pane's is not, and a pane \
-             can also have ended on its own meanwhile",
+             pane it cannot carry over, as it cannot a native-SSH pane, whose pty is not on \
+             this machine; a pane can also have ended on its own meanwhile",
             self.kept.len(),
             sessions(before),
             panes_named(&self.lost),
@@ -463,7 +471,7 @@ fn restart_in_place(
                 Err(e) => (
                     format!(
                         "the panes could not be listed beforehand ({e}), so which sessions kept \
-                         running is not known — check `tty7 ls`"
+                         running is not known — check `tty7 pane ls --all`"
                     ),
                     serde_json::Value::Null,
                     false,
@@ -857,33 +865,57 @@ mod tests {
 
     /// A daemon on a socket of its own that answers each connection's one
     /// request with `answer`'s reply; `None` hangs up without one, as a daemon
-    /// taking a handoff does. Returns the endpoint and, once `connections`
-    /// were served, the requests in the order they came.
+    /// taking a handoff does.
     #[cfg(unix)]
-    fn fake_daemon(
-        connections: usize,
-        mut answer: impl FnMut(&ClientMsg) -> Option<DaemonMsg> + Send + 'static,
-    ) -> (
-        tempfile::TempDir,
-        PathBuf,
-        std::thread::JoinHandle<Vec<ClientMsg>>,
-    ) {
-        let dir = tempfile::tempdir().expect("a directory for the endpoint");
-        let endpoint = dir.path().join("daemon.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind");
-        let served = std::thread::spawn(move || {
-            let mut asked = Vec::new();
-            for _ in 0..connections {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let msg = ClientMsg::read(&mut stream).expect("a request");
-                if let Some(reply) = answer(&msg) {
-                    reply.encode(&mut stream).expect("reply");
+    struct FakeDaemon {
+        _dir: tempfile::TempDir,
+        endpoint: PathBuf,
+        served: std::thread::JoinHandle<Vec<ClientMsg>>,
+    }
+
+    #[cfg(unix)]
+    impl FakeDaemon {
+        fn new(
+            mut answer: impl FnMut(&ClientMsg) -> Option<DaemonMsg> + Send + 'static,
+        ) -> FakeDaemon {
+            let dir = tempfile::tempdir().expect("a directory for the endpoint");
+            let endpoint = dir.path().join("daemon.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind");
+            let served = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                loop {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    // A connection with no request on it is `asked`'s: the
+                    // client is done.
+                    let Ok(msg) = ClientMsg::read(&mut stream) else {
+                        return asked;
+                    };
+                    if let Some(reply) = answer(&msg) {
+                        reply.encode(&mut stream).expect("reply");
+                    }
+                    asked.push(msg);
                 }
-                asked.push(msg);
+            });
+            FakeDaemon {
+                _dir: dir,
+                endpoint,
+                served,
             }
-            asked
-        });
-        (dir, endpoint, served)
+        }
+
+        fn client(&self) -> PaneClient {
+            PaneClient::at(&self.endpoint)
+        }
+
+        /// Every request the daemon had, in order, once the client is done
+        /// with it: one more than expected is in the list, and one fewer does
+        /// not leave this waiting for it.
+        fn asked(self) -> Vec<ClientMsg> {
+            // Refused only when the daemon's thread has panicked; the join
+            // says why.
+            let _ = std::os::unix::net::UnixStream::connect(&self.endpoint);
+            self.served.join().expect("the fake daemon")
+        }
     }
 
     #[cfg(unix)]
@@ -913,19 +945,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_daemon_without_the_handoff_is_not_stopped_under_its_sessions() {
-        let (_dir, endpoint, served) = fake_daemon(2, |msg| match msg {
+        let daemon = FakeDaemon::new(|msg| match msg {
             ClientMsg::Version => Some(version("a", false)),
             ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(7, true), pane(8, false)])),
             other => panic!("not a question for this daemon: {other:?}"),
         });
-        let refused = restart_with(&PaneClient::at(&endpoint), false, None, &untouchable())
+        let refused = restart_with(&daemon.client(), false, None, &untouchable())
             .expect_err("a restart would end the session on pane 7")
             .to_string();
         assert!(refused.contains("1 session (pane 7)"), "{refused}");
-        assert_eq!(
-            served.join().expect("the fake daemon"),
-            vec![ClientMsg::Version, ClientMsg::List]
-        );
+        assert_eq!(daemon.asked(), vec![ClientMsg::Version, ClientMsg::List]);
     }
 
     /// The same daemon with only an ended pane: nothing to end, so the stop
@@ -933,7 +962,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_daemon_without_the_handoff_or_a_session_is_stopped_and_started() {
-        let (_dir, endpoint, served) = fake_daemon(2, |msg| match msg {
+        let daemon = FakeDaemon::new(|msg| match msg {
             ClientMsg::Version => Some(version("a", false)),
             ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(8, false)])),
             other => panic!("not a question for this daemon: {other:?}"),
@@ -947,7 +976,7 @@ mod tests {
                 report("", json!({}))
             },
         };
-        restart_with(&PaneClient::at(&endpoint), false, None, &lifecycle)
+        restart_with(&daemon.client(), false, None, &lifecycle)
             .expect("a restart with no session to end");
         assert_eq!(
             said.into_inner().unwrap(),
@@ -957,7 +986,7 @@ mod tests {
                     .to_string()
             ]
         );
-        served.join().expect("the fake daemon");
+        daemon.asked();
     }
 
     /// `--hard`, against a daemon that could restart in place: it stops and
@@ -965,7 +994,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hard_restart_stops_and_starts_without_asking_about_panes() {
-        let (_dir, endpoint, served) = fake_daemon(1, |msg| match msg {
+        let daemon = FakeDaemon::new(|msg| match msg {
             ClientMsg::Version => Some(version("a", true)),
             other => panic!("not a question for this daemon: {other:?}"),
         });
@@ -977,15 +1006,12 @@ mod tests {
             },
             ..untouchable()
         };
-        restart_with(&PaneClient::at(&endpoint), true, None, &lifecycle).expect("a hard restart");
+        restart_with(&daemon.client(), true, None, &lifecycle).expect("a hard restart");
         assert_eq!(
             said.into_inner().unwrap(),
             vec!["stopped and started; sessions ended".to_string()]
         );
-        assert_eq!(
-            served.join().expect("the fake daemon"),
-            vec![ClientMsg::Version]
-        );
+        assert_eq!(daemon.asked(), vec![ClientMsg::Version]);
     }
 
     /// A daemon that takes the list request and sits on it: the list is
@@ -993,13 +1019,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_list_that_is_not_answered_is_given_up_on() {
-        let (_dir, endpoint, served) = fake_daemon(1, |msg| {
+        let daemon = FakeDaemon::new(|msg| {
             assert_eq!(msg, &ClientMsg::List);
             std::thread::sleep(Duration::from_secs(2));
             None
         });
         let asked = Instant::now();
-        let error = running_panes_within(&PaneClient::at(&endpoint), Duration::from_millis(200))
+        let error = running_panes_within(&daemon.client(), Duration::from_millis(200))
             .expect_err("there was no answer");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
         assert!(
@@ -1007,7 +1033,7 @@ mod tests {
             "waited for the daemon instead: {:?}",
             asked.elapsed()
         );
-        served.join().expect("the fake daemon");
+        daemon.asked();
     }
 
     /// A restart in place, against a daemon that hands off by hanging up and
@@ -1019,10 +1045,8 @@ mod tests {
         before: Option<Vec<PaneInfo>>,
         after: Option<Vec<PaneInfo>>,
     ) -> (Report, Vec<&'static str>) {
-        // Without a list before, there is no list after.
-        let connections = if before.is_some() { 5 } else { 4 };
         let mut handed_off = false;
-        let (_dir, endpoint, served) = fake_daemon(connections, move |msg| match msg {
+        let daemon = FakeDaemon::new(move |msg| match msg {
             ClientMsg::Version => Some(version(if handed_off { "b" } else { "a" }, true)),
             ClientMsg::List if !handed_off => before.clone().map(DaemonMsg::PaneList),
             ClientMsg::List => after.clone().map(DaemonMsg::PaneList),
@@ -1036,15 +1060,13 @@ mod tests {
             server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
             ..untouchable()
         };
-        let Outcome::Report(report) =
-            restart_with(&PaneClient::at(&endpoint), false, None, &lifecycle)
-                .expect("the restart went through")
+        let Outcome::Report(report) = restart_with(&daemon.client(), false, None, &lifecycle)
+            .expect("the restart went through")
         else {
             panic!("a restart reports");
         };
-        let asked = served
-            .join()
-            .expect("the fake daemon")
+        let asked = daemon
+            .asked()
             .iter()
             .map(|msg| match msg {
                 ClientMsg::Version => "version",

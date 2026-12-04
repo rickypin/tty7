@@ -437,10 +437,13 @@ afterwards; a pane lost that way does not make it exit non-zero. JSON:
 `{"restarted","in_place","build","sessions_kept","panes":{"kept","lost","unverified"}}`.
 `panes` is `null` when the panes could not be listed beforehand, `unverified`
 holds the panes that could not be looked up afterwards, and `sessions_kept` is
-true only when both lists were read and none was lost. A server that cannot
-restart in place (on Windows, or an older build) can only be stopped and
-started; without `--hard` that is refused while a session runs on it, or while
-its panes cannot be listed. A stop and start reports `"in_place": false` and
+true only when both lists were read and none was lost; a list not answered
+within 5 seconds counts as not read. A server that answers but cannot restart
+in place (on Windows, or an older build) can only be stopped and started;
+without `--hard` that is refused while a session runs on it, or while its
+panes cannot be listed. A server that does not answer at all is handled as
+`server start` handles it: one stranded on the server seat is stopped, and a
+new one started. A stop and start reports `"in_place": false` and
 `"sessions_kept": false`, with no `panes`, as does a restart in place whose
 server went away during the handoff.
 
