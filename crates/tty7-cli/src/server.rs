@@ -851,6 +851,8 @@ mod tests {
         assert!(said.contains("(connection refused)"), "{said}");
         assert!(said.contains("1 session (pane 1)"), "{said}");
         assert!(said.contains("not known"), "{said}");
+        // `tty7 ls` counts a workspace's panes, dead or alive; this lists them.
+        assert!(said.contains("`tty7 pane ls --all`"), "{said}");
 
         assert_eq!(Receipt::default().human(None), "no session was running");
         let said = Receipt::default().human(Some("connection refused"));
@@ -863,6 +865,14 @@ mod tests {
     #[test]
     fn a_restart_that_cannot_keep_sessions_goes_ahead_only_with_none_running() {
         assert!(nothing_to_end(Ok(vec![])).is_ok());
+
+        let refused = nothing_to_end(Ok(vec![4]))
+            .expect_err("a session would end")
+            .to_string();
+        assert!(
+            refused.contains("1 session (pane 4)") && refused.ends_with("ending it"),
+            "{refused}"
+        );
 
         let refused = nothing_to_end(Ok(vec![4, 6]))
             .expect_err("two sessions would end")
@@ -928,7 +938,11 @@ mod tests {
             // Refused only when the daemon's thread has panicked; the join
             // says why.
             let _ = std::os::unix::net::UnixStream::connect(&self.endpoint);
-            self.served.join().expect("the fake daemon")
+            match self.served.join() {
+                Ok(asked) => asked,
+                // Its own panic, message and all.
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
         }
     }
 
@@ -1005,7 +1019,7 @@ mod tests {
                     .to_string()
             ]
         );
-        daemon.asked();
+        assert_eq!(daemon.asked(), vec![ClientMsg::Version, ClientMsg::List]);
     }
 
     /// `--hard`, against a daemon that could restart in place: it stops and
@@ -1052,7 +1066,12 @@ mod tests {
             "waited for the daemon instead: {:?}",
             asked.elapsed()
         );
-        daemon.asked();
+        assert_eq!(daemon.asked(), vec![ClientMsg::List], "asked again");
+        assert_eq!(
+            LIST_TIMEOUT,
+            Duration::from_secs(5),
+            "docs/cli/reference.mdx gives the wait as 5 seconds"
+        );
     }
 
     /// A restart in place, against a daemon that hands off by hanging up and
@@ -1126,7 +1145,8 @@ mod tests {
         assert_eq!(receipt["sessions_kept"], false, "{receipt}");
         assert_eq!(receipt["panes"], serde_json::Value::Null, "{receipt}");
         assert!(
-            report.human.contains("could not be listed beforehand"),
+            report.human.contains("could not be listed beforehand")
+                && report.human.contains("`tty7 pane ls --all`"),
             "{}",
             report.human
         );

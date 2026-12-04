@@ -441,9 +441,7 @@ true only when both lists were read and none was lost; a list not answered
 within 5 seconds counts as not read. A server that answers but cannot restart
 in place (on Windows, or an older build) can only be stopped and started;
 without `--hard` that is refused while a session runs on it, or while its
-panes cannot be listed. A server that does not answer at all is handled as
-`server start` handles it: one stranded on the server seat is stopped, and a
-new one started. A stop and start reports `"in_place": false` and
+panes cannot be listed. A stop and start reports `"in_place": false` and
 `"sessions_kept": false`, with no `panes`, as does a restart in place whose
 server went away during the handoff.
 
