@@ -39,3 +39,6 @@ repomix-output.*
 
 # Scratch design mockups (HTML previews made while designing, not shipped)
 /design/
+
+# Python bytecode, from running the CI helper scripts locally
+__pycache__/

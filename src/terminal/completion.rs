@@ -163,11 +163,12 @@ fn complete_inner(
     let word_start = shell_word_start(&chars, cursor);
     let word: String = chars[word_start..cursor].iter().collect();
 
+    let path_cwd = path_cwd(&word, cwd, this_machine, quoting);
     let is_command = at_command_position(&chars, word_start);
     let (word_cands, pending) = if is_command && !word.contains('/') {
         (complete_command(&word, this_machine), Vec::new())
     } else {
-        match complete_signature(&chars, word_start, &word, cwd, quoting) {
+        match complete_signature(&chars, word_start, &word, path_cwd, quoting) {
             Some(sig) => (
                 sig.cands,
                 if this_machine {
@@ -176,12 +177,8 @@ fn complete_inner(
                     Vec::new()
                 },
             ),
-            None => match cwd {
+            None => match path_cwd {
                 None => (Vec::new(), Vec::new()),
-                // `~` is the *shell's* home; on a foreign pane resolve_dir
-                // would expand it to this machine's, so leave the word to the
-                // shell instead of listing the wrong home.
-                Some(_) if !this_machine && word.starts_with('~') => (Vec::new(), Vec::new()),
                 Some(cwd) => {
                     let dirs_only = current_command(&chars, word_start)
                         .is_some_and(|c| DIR_ONLY_COMMANDS.contains(&c.as_str()));
@@ -395,6 +392,25 @@ pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) 
     }
     sort_candidates_by_closeness(&mut out);
     out
+}
+
+/// The directory path completion may list for `word`, if any: `cwd`, except
+/// on a foreign pane for a word that starts with `~` once unquoted, the way
+/// complete_path reads it. `~` is the *shell's* home there, and resolve_dir
+/// would expand it to this machine's; so no path source sees such a word,
+/// whether a command's spec asks for paths or not, and it is left to the
+/// shell instead of listing the wrong home.
+fn path_cwd<'a>(
+    word: &str,
+    cwd: Option<&'a Path>,
+    this_machine: bool,
+    quoting: Quoting,
+) -> Option<&'a Path> {
+    if !this_machine && unquote_word(word, quoting).starts_with('~') {
+        None
+    } else {
+        cwd
+    }
 }
 
 fn complete_path(word: &str, cwd: &Path, dirs_only: bool, quoting: Quoting) -> Vec<WordCand> {
@@ -1243,8 +1259,45 @@ mod tests {
             );
         }
 
-        // `~` is the distro's home, not this machine's — leave it to the shell.
-        assert!(complete_foreign("cat ~/ap", 8, dir.as_path()).is_none());
+        // `~` is the distro's home, not this machine's — leave it to the shell,
+        // also where a command's spec asks for paths (as `vim`'s argument and
+        // as the value of `git -C`), and however the word is quoted.
+        for line in ["cat ~/ap", "vim ~/", "git -C ~/", "vim '~'/", "cat \\~/"] {
+            let got = complete_foreign(line, line.chars().count(), dir.as_path());
+            assert!(
+                got.is_none(),
+                "{line:?} listed this machine's home: {:?}",
+                got.map(|c| c.candidates.into_iter().map(|c| c.text).collect::<Vec<_>>())
+            );
+        }
+    }
+
+    /// What decides that a foreign pane's `~` word is listed nowhere, tested
+    /// on its own: the end-to-end assertions above would also pass for a
+    /// listing of this machine's home that happened to find nothing.
+    #[test]
+    fn no_path_source_sees_a_tilde_word_on_a_foreign_pane() {
+        let share = Path::new("/share");
+        for word in ["~", "~/", "~/dev/", "'~'/", "\\~/", "\"~/\""] {
+            assert_eq!(
+                path_cwd(word, Some(share), false, Quoting::Posix),
+                None,
+                "{word}"
+            );
+            assert_eq!(
+                path_cwd(word, Some(share), true, Quoting::Posix),
+                Some(share),
+                "{word}"
+            );
+        }
+        for word in ["", "src/", "/etc/", "a~b"] {
+            assert_eq!(
+                path_cwd(word, Some(share), false, Quoting::Posix),
+                Some(share),
+                "{word}"
+            );
+        }
+        assert_eq!(path_cwd("~/", None, false, Quoting::Posix), None);
     }
 
     #[cfg(windows)]
