@@ -6924,6 +6924,7 @@ mod tests {
     /// The geometry of a frame the pane sent right away, if it sent one. A
     /// frame the sender thread is late with is missed: under load this can
     /// pass when it should fail, but it does not fail when it should pass.
+    /// Waits end on the read timeout this sets; any other read error fails.
     fn resize_sent_at_once(daemon_side: &mut UnixStream) -> Option<(u16, u16)> {
         resize_within(daemon_side, std::time::Duration::from_millis(150))
     }
@@ -6936,8 +6937,23 @@ mod tests {
         match ClientMsg::read(daemon_side) {
             Ok(ClientMsg::Resize(ws)) => Some((ws.cols, ws.rows)),
             Ok(other) => panic!("expected a Resize, got {other:?}"),
-            Err(_) => None,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                None
+            }
+            Err(e) => panic!("the pane's end of the link failed: {e}"),
         }
+    }
+
+    /// Makes the last resize as recent as if it had just been sent. The
+    /// sender thread can take longer than the grace to put a frame on the
+    /// wire; a check of what happens inside the grace must not depend on it.
+    fn just_sent_a_resize(term: &mut RemoteTerminal) {
+        term.resize_sent_at = Some(std::time::Instant::now());
     }
 
     /// Makes the last resize old enough that an echo for it is no longer
@@ -6975,6 +6991,7 @@ mod tests {
 
         // Every frame asks again. While the echo can still be on its way that
         // is not a reason to resend.
+        just_sent_a_resize(&mut term);
         term.resize(TermSize::new(120, 30), 8, 17);
         assert_eq!(
             resize_sent_at_once(&mut daemon_side),

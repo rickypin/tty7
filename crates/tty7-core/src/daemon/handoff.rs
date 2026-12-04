@@ -533,6 +533,11 @@ mod tests {
     fn the_staged_file_has_no_name_to_read_it_by() {
         let dir = tempfile::tempdir().expect("a directory of its own");
         let file = anonymous_file_in(dir.path()).expect("temp file");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::nlink(&file.metadata().expect("fstat")),
+            0,
+            "the file is still linked under some name"
+        );
         let leaked: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read the directory")
             .flatten()

@@ -1616,6 +1616,11 @@ mod tests {
         let reg = SshForwardRegistry::default();
         let guard = push_listener(&reg, ForwardOwner::Pane(7), 3).await;
         let port = reg.list(7)[0].bind_port;
+        assert_eq!(
+            Arc::strong_count(&guard),
+            2,
+            "the forward is listening before it is switched off"
+        );
 
         let list = reg.set_enabled(7, None, 3, false).await.unwrap();
         assert_eq!(list.len(), 1, "the forward is still listed");
