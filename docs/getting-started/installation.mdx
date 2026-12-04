@@ -3,10 +3,13 @@ title: "Installation"
 description: "Native builds for macOS, Windows, and Linux — plus building from source."
 ---
 
-Every release publishes native builds on
-[**GitHub Releases**](https://github.com/l0ng-ai/tty7/releases). There is no
-runtime to install first: fonts are embedded in the binary, and the Linux
-AppImage bundles its own X11/Wayland/font libraries.
+Upstream ([l0ng-ai/tty7](https://github.com/l0ng-ai/tty7)) publishes native
+builds of every release on
+[**GitHub Releases**](https://github.com/l0ng-ai/tty7/releases), and the
+downloads below are those. This fork publishes none of its own: to run it,
+[build it from source](#building-from-source). There is no runtime to install
+first: fonts are embedded in the binary, and the Linux AppImage bundles its
+own X11/Wayland/font libraries.
 
 <Tabs>
   <Tab title="macOS">
@@ -129,15 +132,18 @@ switching behaves.
 
 ## Building from source
 
-You need rustup: `rust-toolchain.toml` pins the Rust version, and rustup
-installs it on the first build. The build is a plain `cargo build`; the app
-binary is `tty7-app`.
+`rust-toolchain.toml` pins the Rust version; with rustup, the first build in
+the checkout installs it. The build is a plain `cargo build`; the app binary
+is `tty7-app`.
+
+```bash
+git clone https://github.com/rickypin/tty7
+cd tty7
+```
 
 <Tabs>
   <Tab title="macOS / Windows">
     ```bash
-    git clone https://github.com/rickypin/tty7
-    cd tty7
     cargo build --release
     ```
   </Tab>

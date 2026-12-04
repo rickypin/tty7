@@ -15,7 +15,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5%E8%AE%A8%E8%AE%BA-5865F2?logo=discord&logoColor=white)](https://discord.gg/s3dethqz2V)
 
-<sub>本仓库是 [l0ng-ai/tty7](https://github.com/l0ng-ai/tty7) 的维护分支（fork），自己不发布版本：下文的下载都来自上游，本 fork 从源码构建。</sub>
+<sub>本仓库是 [l0ng-ai/tty7](https://github.com/l0ng-ai/tty7) 的维护分支（fork），自己不发布版本、不受理 issue：下文的桌面安装包来自上游，文档和应用里的问题反馈链接只适用于上游构建也有的问题；本 fork [从源码构建](docs/getting-started/installation.mdx#building-from-source)。</sub>
 
 <sub>[English](README.md) · 简体中文</sub>
 
