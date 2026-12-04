@@ -60,6 +60,29 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash .github/scripts/check-host-boundary.sh
 
+  # What may come into the build, and from where: licenses, banned crates, and
+  # the registry and git sources (deny.toml). Advisories are checked daily in
+  # advisories.yml instead, so that one published overnight against unchanged
+  # code does not turn every open pull request red.
+  cargo-deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny@0.22.3
+      # cargo-deny reads the graph through `cargo metadata`, which fetches every
+      # dependency, the git ones (a clone of Zed among them) included: only
+      # Cargo's home is cached, there is no target dir.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo deny --workspace --locked check bans licenses sources
+
   # Docs-only PRs skip the Rust jobs: no markdown or docs/ file is compiled in.
   # Workflow-level `paths-ignore` would leave the required checks pending
   # forever, and a matrix job skipped by a job-level `if` reports under an

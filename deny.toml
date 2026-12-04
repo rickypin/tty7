@@ -1,0 +1,100 @@
+# cargo-deny: what may come into the build, and from where.
+#
+#   cargo deny --workspace --locked check bans licenses sources   # CI
+#   cargo deny --workspace --locked check advisories              # daily
+#
+# `--workspace`: the root manifest is a package as well as the workspace, and
+# without it only the desktop app's graph is checked, not the CLI's or the
+# server's. The mobile app (mobile/src-tauri) is a workspace of its own with
+# its own lockfile, and is not checked here.
+#
+# Advisories run on a schedule rather than with the rest: a new advisory is
+# published against code that has not changed, and would otherwise turn every
+# open pull request red overnight.
+
+[graph]
+# Every target and every feature: a dependency that only one platform or one
+# feature pulls in still ships somewhere.
+all-features = true
+
+[advisories]
+# Each entry needs a reason, and a bd issue that removes it.
+ignore = []
+
+[licenses]
+# Permissive licenses, plus MPL-2.0 (file-level copyleft: it binds changes to
+# the MPL files themselves, not the program that links them).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.8
+exceptions = [
+    # Zed's logging and tracing crates declare GPL-3.0-or-later, and gpui
+    # depends on them, as it does upstream: gpui -> sum_tree -> ztracing ->
+    # zlog. ztracing_macro is a proc macro and runs only at build time;
+    # ztracing calls into zlog only when built with `--cfg ztracing`, which
+    # its build script sets when ZTRACING or ZTRACING_WITH_MEMORY is in the
+    # build environment, as it is in none of tty7's builds. Whether any of
+    # their code ends up in a tty7 binary, and what that means for handing one
+    # to someone else, is to be settled before tty7 binaries are distributed.
+    # Pinned to the version reviewed, so a new one is looked at again. Not
+    # taken on for anything new.
+    { allow = ["GPL-3.0-or-later"], crate = "zlog@0.1.0" },
+    { allow = ["GPL-3.0-or-later"], crate = "ztracing@0.1.0" },
+    { allow = ["GPL-3.0-or-later"], crate = "ztracing_macro@0.1.0" },
+]
+
+# Off: it would skip every crate marked `publish = false`, not only the
+# workspace's own (which declare Apache-2.0 anyway) but most of the Zed crates
+# gpui depends on, the three GPL ones above among them.
+# Three crates have no `license` field (gpui_shared_string, gpui_util,
+# tree-sitter-graphql) and are judged by their license files instead, with a
+# warning each.
+[licenses.private]
+ignore = false
+
+[bans]
+# gpui alone brings in more than a hundred duplicate versions; not a goal yet.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# A git dependency names a rev, not a branch or a tag that can move.
+required-git-spec = "rev"
+# Git dependencies, by repository. The l0ng-ai forks are built from mirrors
+# under rickypin, pinned by rev and tagged `tty7-pin-*` (see Cargo.toml).
+# The zed-industries ones are Zed's forks of third-party crates, which the Zed
+# and gpui-component crates tty7 uses depend on; proptest is proptest's own
+# repository.
+allow-git = [
+    "https://github.com/proptest-rs/proptest",
+    "https://github.com/rickypin/alacritty",
+    "https://github.com/rickypin/gpui-component",
+    "https://github.com/rickypin/russh",
+    "https://github.com/rickypin/zed",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/reqwest.git",
+    "https://github.com/zed-industries/wgpu.git",
+    "https://github.com/zed-industries/xim-rs.git",
+]

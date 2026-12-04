@@ -1,0 +1,43 @@
+name: Advisories
+
+# RustSec advisories against Cargo.lock (deny.toml has the policy). Daily, and
+# not among the checks every pull request runs: an advisory is published
+# against code that has not changed, and would otherwise turn every open pull
+# request red overnight. A pull request that changes the lockfile, a manifest
+# or the policy runs it too, to show what that fixes or brings in.
+on:
+  schedule:
+    - cron: "37 1 * * *" # 01:37 UTC = 09:37 Beijing
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - vendor/*/Cargo.toml
+      - deny.toml
+      - .github/workflows/advisories.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    name: advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny@0.22.3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo deny --workspace --locked check advisories
