@@ -65,10 +65,7 @@ fn main() -> ExitCode {
     // What a remote host is restarted with (`Installer::cycle_daemon`): the
     // graceful shutdown through the daemon's own endpoint, with the reap as
     // the fallback, for this config directory's daemon and no other.
-    if args
-        .iter()
-        .any(|a| a == tty7_core::daemon::install::STOP_INSTANCE_FLAG)
-    {
+    if has_flag(&args, tty7_core::daemon::install::STOP_INSTANCE_FLAG) {
         #[cfg(unix)]
         {
             let stopped = tty7_core::daemon::spawn::stop_outcome();
@@ -94,7 +91,7 @@ fn main() -> ExitCode {
         }
     }
     // Older clients' restart, and Windows': always succeeds.
-    if args.iter().any(|a| a == "--stop") {
+    if has_flag(&args, "--stop") {
         tty7_core::daemon::spawn::stop();
         return ExitCode::SUCCESS;
     }
@@ -399,6 +396,25 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+/// The options whose value, unless given with `=`, is the next argument.
+const VALUE_OPTIONS: [&str; 2] = ["--control-sock", "--config-dir"];
+
+/// Whether `flag` is given as an argument of its own, and not as the value
+/// of an option that takes one: `--control-sock --stop` names a socket.
+/// For the flags that stop a daemon, which a path must never turn into.
+fn has_flag(args: &[String], flag: &str) -> bool {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == flag {
+            return true;
+        }
+        if VALUE_OPTIONS.contains(&arg.as_str()) {
+            it.next();
+        }
+    }
+    false
+}
+
 fn log_stderr(args: std::fmt::Arguments<'_>) {
     eprintln!("tty7-server: {args}");
 }
@@ -423,5 +439,25 @@ mod tests {
         assert!(may_start_daemon(&argv(&["--serve"])));
         assert!(!may_start_daemon(&argv(&["--control-sock", "/tmp/x.sock"])));
         assert!(!may_start_daemon(&argv(&["--control-sock=/tmp/x.sock"])));
+    }
+
+    /// A path that happens to read like a stop flag is a path: the bridge
+    /// it names is what was asked for, not a stop of this directory's
+    /// daemon.
+    #[test]
+    fn a_stop_flag_given_as_an_options_value_is_not_the_flag() {
+        let stop = tty7_core::daemon::install::STOP_INSTANCE_FLAG;
+        assert!(has_flag(&argv(&[stop]), stop));
+        assert!(has_flag(&argv(&["--config-dir", "/x", stop]), stop));
+        assert!(has_flag(&argv(&["--control-sock=/x", "--stop"]), "--stop"));
+        assert!(!has_flag(
+            &argv(&["--stdio", "--bridge", "--control-sock", stop]),
+            stop
+        ));
+        assert!(!has_flag(
+            &argv(&["--daemon", "--config-dir", "--stop"]),
+            "--stop"
+        ));
+        assert!(!has_flag(&argv(&["--control-sock=--stop"]), "--stop"));
     }
 }

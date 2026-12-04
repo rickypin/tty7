@@ -206,11 +206,13 @@ pub enum Seat {
 /// `flock` locks, `/proc/locks`, says who holds the lock, and only a holder
 /// it lists is a candidate: one it does not list (the table cannot be read,
 /// or the holder is in a pid namespace this process cannot see) is not
-/// named, whatever the records say.
+/// named, whatever the records say. A candidate there is the holder if one
+/// of its descriptors is open on this lock file and holds the lock, as
+/// `/proc/<pid>/fdinfo` lists it.
 ///
 /// Probing takes the lock, shared, for a moment when it turns out to be
 /// free, so a server claiming in exactly that window is told `Taken`; it
-/// asks again for a while before it stands down (`claim_patiently`).
+/// asks again for up to a second before it stands down (`claim_patiently`).
 #[cfg(unix)]
 pub fn seat() -> Seat {
     seat_among(&[])
@@ -262,7 +264,7 @@ pub fn seat_among(known: &[u32]) -> Seat {
             continue;
         }
         asked.push(pid);
-        if holds_open(pid, &lock) == Some(true) {
+        if holds_seat(pid, &lock) == Some(true) {
             return Seat::HeldBy(pid);
         }
     }
@@ -284,7 +286,8 @@ pub fn holder_pid() -> Option<u32> {
 /// the seat before it writes anything, so nothing `cleanup` finds can belong
 /// to a daemon that is serving, and none can claim the seat and write
 /// meanwhile: a [`claim`] is told `Taken`, as during any probe, and a server
-/// starting up asks again until `cleanup` is done ([`claim_patiently`]).
+/// starting up asks again for up to a second ([`claim_patiently`]), and
+/// stands down if `cleanup` takes longer.
 /// `None`, without
 /// running `cleanup`, when the seat is held, or is still held after
 /// [`SEAT_RELEASE_GRACE`]: a seat whose holder has just died is not free the
@@ -390,7 +393,7 @@ fn proc_is_ours() -> bool {
 ///
 /// Where the kernel and `stat` disagree on a file's device (btrfs
 /// subvolumes), no line matches device and inode both; then the lines that
-/// match the inode alone are the candidates, which [`holds_open`] checks
+/// match the inode alone are the candidates, which [`holds_seat`] checks
 /// against device and inode as `stat` gives them. `None` when the table
 /// cannot be read, or is not this pid namespace's.
 #[cfg(target_os = "linux")]
@@ -431,10 +434,17 @@ fn holders_in(table: &str, device: &str, inode: &str) -> Vec<u32> {
     if exact.is_empty() { by_inode } else { exact }
 }
 
-/// Whether `pid` has the file `lock` describes open: `None` when that cannot
-/// be found out (the process is gone, or is not this user's).
+/// Whether `pid` holds the seat whose lock file `lock` describes: `None`
+/// when that cannot be found out (the process is gone, or is not this
+/// user's). It does if one of its descriptors is open on that file, by
+/// device and inode as `stat` gives them, and holds the exclusive `flock`
+/// through it, as the descriptor's `fdinfo` lists the locks held through
+/// it. Neither alone is enough: any process that opens the file has it
+/// open, and the lock table, matched by inode alone ([`flock_holders`]),
+/// can list a process that holds a lock on another device's file of the
+/// same number. A kernel that lists no locks in `fdinfo` names nobody.
 #[cfg(target_os = "linux")]
-fn holds_open(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
+fn holds_seat(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
 
     if !proc_is_ours() {
@@ -445,10 +455,39 @@ fn holds_open(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
         // Follows the link to the open file itself, which is there to stat
         // even if its name has since been unlinked.
         std::fs::metadata(fd.path()).is_ok_and(|m| m.dev() == lock.dev() && m.ino() == lock.ino())
+            && std::fs::read_to_string(
+                std::path::Path::new("/proc")
+                    .join(pid.to_string())
+                    .join("fdinfo")
+                    .join(fd.file_name()),
+            )
+            .is_ok_and(|info| holds_flock(&info))
     }))
 }
 
-/// [`holds_open`] through libproc, which is what `lsof` asks on macOS.
+/// Whether a descriptor's `fdinfo` lists an exclusive `flock` held through
+/// it: `lock:\t1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`.
+#[cfg(target_os = "linux")]
+fn holds_flock(fdinfo: &str) -> bool {
+    fdinfo
+        .lines()
+        .filter_map(|line| line.strip_prefix("lock:"))
+        .any(|lock| {
+            let mut fields = lock.split_whitespace().skip(1);
+            fields.next() == Some("FLOCK") && fields.nth(1) == Some("WRITE")
+        })
+}
+
+/// Elsewhere, whether `pid` has the lock file open ([`holds_open`]): that is
+/// what libproc tells on macOS, and not whether it holds the lock.
+#[cfg(not(target_os = "linux"))]
+fn holds_seat(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
+    holds_open(pid, lock)
+}
+
+/// Whether `pid` has the file `lock` describes open, through libproc, which
+/// is what `lsof` asks on macOS: `None` when that cannot be found out (the
+/// process is gone, or is not this user's).
 #[cfg(target_os = "macos")]
 fn holds_open(pid: u32, lock: &std::fs::Metadata) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
@@ -527,8 +566,8 @@ fn holds_open(_pid: u32, _lock: &std::fs::Metadata) -> Option<bool> {
 /// skipped rather than erasing the new holder's record.
 ///
 /// Like [`holder_pid`]'s probe, this holds the lock for a moment
-/// ([`with_seat_free`]): a server starting up meanwhile asks again until it
-/// is done ([`claim_patiently`]).
+/// ([`with_seat_free`]): a server starting up meanwhile asks again for up
+/// to a second ([`claim_patiently`]).
 ///
 /// It waits [`SEAT_RELEASE_GRACE`] for the seat rather than reading one
 /// `EWOULDBLOCK` as "still held", because a seat whose holder has just died is
@@ -886,40 +925,71 @@ mod tests {
         Waiting,
     }
 
+    /// `path` as the child's system calls take it. Made before the fork: the
+    /// child must not allocate.
+    #[cfg(unix)]
+    fn c_path(path: &std::path::Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
     #[cfg(unix)]
     impl Elsewhere {
         fn start(lock: &std::path::Path, doing: Doing) -> Elsewhere {
-            use std::os::unix::ffi::OsStrExt as _;
+            let path = c_path(lock);
+            Elsewhere::fork(|ready| unsafe {
+                if doing != Doing::Living {
+                    let fd = libc::open(path.as_ptr(), libc::O_RDONLY);
+                    if fd < 0 {
+                        libc::_exit(2);
+                    }
+                    if doing == Doing::Waiting {
+                        libc::write(ready, b"w".as_ptr().cast(), 1);
+                    }
+                    // Blocking for the holder too: a seat a forked
+                    // neighbour still references comes back shortly.
+                    if libc::flock(fd, libc::LOCK_EX) != 0 {
+                        libc::_exit(3);
+                    }
+                }
+                if doing != Doing::Waiting {
+                    libc::write(ready, b"r".as_ptr().cast(), 1);
+                }
+            })
+        }
 
-            // Everything the child needs, made before the fork: it must not
-            // allocate.
-            let path = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+        /// A process that has `open` open, unlocked, and holds the exclusive
+        /// `flock` on `held`: what the lock table's inode-only match lists
+        /// when `held` has `open`'s inode number on another device.
+        #[cfg(target_os = "linux")]
+        fn open_while_holding(open: &std::path::Path, held: &std::path::Path) -> Elsewhere {
+            let (open, held) = (c_path(open), c_path(held));
+            Elsewhere::fork(|ready| unsafe {
+                let held = libc::open(held.as_ptr(), libc::O_RDONLY);
+                if held < 0 || libc::flock(held, libc::LOCK_EX) != 0 {
+                    libc::_exit(3);
+                }
+                if libc::open(open.as_ptr(), libc::O_RDONLY) < 0 {
+                    libc::_exit(2);
+                }
+                libc::write(ready, b"r".as_ptr().cast(), 1);
+            })
+        }
+
+        /// Fork a child that runs `child` and then waits to be killed.
+        /// `child` makes only system calls, and says how far it got by
+        /// writing a byte to the descriptor it is given; this returns once
+        /// that byte arrives.
+        fn fork(child: impl FnOnce(libc::c_int)) -> Elsewhere {
             let mut ready = [0; 2];
             assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0, "a pipe");
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0, "fork");
             if pid == 0 {
-                unsafe {
-                    if doing != Doing::Living {
-                        let fd = libc::open(path.as_ptr(), libc::O_RDONLY);
-                        if fd < 0 {
-                            libc::_exit(2);
-                        }
-                        if doing == Doing::Waiting {
-                            libc::write(ready[1], b"w".as_ptr().cast(), 1);
-                        }
-                        // Blocking for the holder too: a seat a forked
-                        // neighbour still references comes back shortly.
-                        if libc::flock(fd, libc::LOCK_EX) != 0 {
-                            libc::_exit(3);
-                        }
-                    }
-                    if doing != Doing::Waiting {
-                        libc::write(ready[1], b"r".as_ptr().cast(), 1);
-                    }
-                    loop {
-                        libc::pause();
-                    }
+                child(ready[1]);
+                loop {
+                    unsafe { libc::pause() };
                 }
             }
             let elsewhere = Elsewhere { pid };
@@ -1006,6 +1076,10 @@ mod tests {
         let path = dir.join("daemon.lock");
         std::fs::write(&path, b"").unwrap();
         let holder = Elsewhere::start(&path, Doing::Holding);
+        if cfg!(target_os = "linux") && !kernel_lists_a_holder(&path) {
+            eprintln!("skipped: the kernel's lock table lists no holder this process can see");
+            return;
+        }
         std::fs::write(&path, holder.pid().to_string()).unwrap();
         assert_eq!(seat(), Seat::HeldBy(holder.pid()));
         assert_eq!(holder_pid(), Some(holder.pid()));
@@ -1018,6 +1092,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_kernel_names_the_holder_and_not_a_process_waiting_for_it() {
+        if !proc_is_ours() {
+            eprintln!("skipped: /proc does not show this process's pid namespace");
+            return;
+        }
         let (dir, _guard) = pin_dir("proc-locks");
         let path = dir.join("daemon.lock");
         std::fs::write(&path, b"").unwrap();
@@ -1051,9 +1129,10 @@ mod tests {
         drop(holder);
     }
 
-    /// The test `seat` puts to every candidate, against this process's own
-    /// descriptors, a file it does not have open, and a process that is gone.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// The test `seat` puts to every candidate on macOS, against this
+    /// process's own descriptors, a file it does not have open, and a process
+    /// that is gone.
+    #[cfg(target_os = "macos")]
     #[test]
     fn holds_open_tells_an_open_file_from_a_closed_one_and_a_gone_process() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1069,11 +1148,74 @@ mod tests {
         assert_eq!(holds_open(pid, &closed), None);
     }
 
+    /// The test `seat` puts to every candidate on Linux: a descriptor open on
+    /// the lock file that holds the lock through it. A process that holds an
+    /// exclusive `flock` on another file and has ours open, unlocked, is not
+    /// the holder, though the lock table's inode-only match would list it
+    /// were the other file's inode number ours on another device. Nor is a
+    /// process that only has the file open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_linux_the_holder_holds_the_lock_through_a_descriptor_on_the_file() {
+        if !proc_is_ours() {
+            eprintln!("skipped: /proc does not show this process's pid namespace");
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("daemon.lock");
+        let another = dir.path().join("another.lock");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::write(&another, b"").unwrap();
+        let lock = std::fs::metadata(&path).unwrap();
+        // Forked before this process opens either file.
+        let bystander = Elsewhere::open_while_holding(&path, &another);
+        let holder = Elsewhere::start(&path, Doing::Holding);
+
+        assert_eq!(holds_seat(holder.pid(), &lock), Some(true));
+        assert_eq!(
+            holds_seat(bystander.pid(), &lock),
+            Some(false),
+            "a lock on another file, with ours open, is not holding ours"
+        );
+        let open = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            holds_seat(std::process::id(), &lock),
+            Some(false),
+            "having the file open is not holding it"
+        );
+        drop(open);
+        let pid = holder.pid();
+        drop(holder);
+        assert_eq!(holds_seat(pid, &lock), None);
+        drop(bystander);
+    }
+
+    /// Reading a descriptor's `fdinfo`: an exclusive `flock` held through it,
+    /// and no other kind of lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdinfo_tells_an_exclusive_flock_from_other_locks() {
+        let info =
+            |lock: &str| format!("pos:\t0\nflags:\t02100000\nmnt_id:\t31\nino:\t4242\n{lock}");
+        assert!(holds_flock(&info(
+            "lock:\t1: FLOCK  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n"
+        )));
+        assert!(!holds_flock(&info("")));
+        assert!(!holds_flock(&info(
+            "lock:\t1: FLOCK  ADVISORY  READ  100 fc:03:4242 0 EOF\n"
+        )));
+        assert!(!holds_flock(&info(
+            "lock:\t1: POSIX  ADVISORY  WRITE 100 fc:03:4242 0 EOF\n"
+        )));
+        assert!(!holds_flock(&info(
+            "lock:\t1: OFDLCK ADVISORY  WRITE -1 fc:03:4242 0 EOF\n"
+        )));
+    }
+
     /// Whether the kernel's lock table lists a holder of `path` that this
-    /// process can read. Not on macOS, and not on a Linux whose `/proc`
-    /// belongs to another pid namespace or whose filesystem reports another
-    /// device to `stat` than the table prints (a btrfs subvolume): there the
-    /// holder can only be named from a record or from what the caller knows.
+    /// process can read. Never on macOS, where the holder is named from a
+    /// record or from what the caller knows. On Linux not where `/proc`
+    /// belongs to another pid namespace, and there nothing names the holder.
     #[cfg(unix)]
     fn kernel_lists_a_holder(path: &std::path::Path) -> bool {
         #[cfg(target_os = "linux")]
@@ -1223,6 +1365,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_sees_its_own_proc() {
+        // `/proc/self` is this process as the mounted `/proc` numbers it:
+        // another number means another pid namespace's `/proc`, where the
+        // check is right to say no.
+        let seen = std::fs::read_link("/proc/self").unwrap();
+        if seen != std::path::Path::new(&std::process::id().to_string()) {
+            eprintln!("skipped: /proc is another pid namespace's");
+            return;
+        }
         assert!(proc_is_ours());
     }
 
@@ -1328,7 +1478,7 @@ mod tests {
 ";
         assert_eq!(holders_in(table, "00:2b", "4242"), vec![100]);
         // A device `stat` reports and the table does not (a btrfs
-        // subvolume): the inode alone, for `holds_open` to settle.
+        // subvolume): the inode alone, for `holds_seat` to settle.
         assert_eq!(holders_in(table, "00:3a", "4242"), vec![100, 105]);
         assert_eq!(holders_in(table, "00:2b", "9999"), Vec::<u32>::new());
     }

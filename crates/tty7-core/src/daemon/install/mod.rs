@@ -389,11 +389,28 @@ pub const PROTOCOL_FLAG: &str = "--protocol";
 /// server refuses it, and the restart still uses `--stop`.
 pub const STOP_INSTANCE_FLAG: &str = "--stop-instance";
 
+/// What follows an [`Installer::install`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterInstall {
+    /// An update's restart: the far end's daemon is stopped with the binary
+    /// just installed ([`Installer::cycle_daemon`]), which is then started.
+    Restart,
+    /// A connection's: the binary is started if nothing serves, and nothing
+    /// is stopped.
+    Start,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteProtocol {
     pub control: u32,
     pub protocol: u32,
     pub build: String,
+    /// Whether the server stops the daemon of its own config directory, and
+    /// no other, with [`STOP_INSTANCE_FLAG`]: what the restart after an
+    /// update runs on unix ([`Installer::cycle_daemon`]). Builds from before
+    /// the flag print no such field, and read as `false`.
+    #[serde(default)]
+    pub stop_instance: bool,
 }
 
 impl RemoteProtocol {
@@ -402,6 +419,8 @@ impl RemoteProtocol {
             control: crate::daemon::control::CONTROL_VERSION,
             protocol: crate::daemon::protocol::PROTOCOL_VERSION,
             build: client_version().to_string(),
+            // A Windows server refuses the flag; see `STOP_INSTANCE_FLAG`.
+            stop_instance: cfg!(unix),
         }
     }
 
@@ -411,6 +430,14 @@ impl RemoteProtocol {
 
     pub fn serves(&self, other: &RemoteProtocol) -> bool {
         self.control == other.control && self.protocol == other.protocol
+    }
+
+    /// Whether this server can be the stop of a restart on `platform`
+    /// ([`Installer::cycle_daemon`]): on unix that takes
+    /// [`STOP_INSTANCE_FLAG`]; on Windows it is `--stop`, which every build
+    /// installed there has.
+    pub fn stops_on(&self, platform: RemotePlatform) -> bool {
+        platform == RemotePlatform::Windows || self.stop_instance
     }
 
     pub fn to_line(&self) -> String {
@@ -524,6 +551,14 @@ pub enum InstallError {
         wanted: RemoteProtocol,
         spoke: Option<RemoteProtocol>,
     },
+    /// An update's server binary, from `origin`, speaks this build's dialect
+    /// but cannot stop a daemon by its config directory
+    /// ([`STOP_INSTANCE_FLAG`]), which the restart that follows runs on
+    /// unix. Nothing was replaced and nothing stopped.
+    CannotStopInstance {
+        origin: String,
+        asset: &'static str,
+    },
 }
 
 impl std::fmt::Display for InstallError {
@@ -580,6 +615,15 @@ impl std::fmt::Display for InstallError {
                     wsl::BUNDLED_DIR_ENV,
                 )
             }
+            Self::CannotStopInstance { origin, asset } => write!(
+                f,
+                "{origin} speaks this build's dialect but cannot stop a server by its config \
+                 directory ({STOP_INSTANCE_FLAG}), which restarting the remote server after \
+                 the update needs; nothing was replaced. Servers built before that flag lack \
+                 it, upstream's releases among them. Point {} at a directory holding {asset} \
+                 built from this client's source for that machine.",
+                wsl::BUNDLED_DIR_ENV,
+            ),
         }
     }
 }
@@ -592,7 +636,8 @@ impl From<InstallError> for io::Error {
             InstallError::Unsupported(_)
             | InstallError::MissingBundled { .. }
             | InstallError::NoServerToRestart { .. }
-            | InstallError::DialectMismatch { .. } => io::ErrorKind::Unsupported,
+            | InstallError::DialectMismatch { .. }
+            | InstallError::CannotStopInstance { .. } => io::ErrorKind::Unsupported,
             InstallError::Declined { .. } => io::ErrorKind::PermissionDenied,
             InstallError::Checksum(_) => io::ErrorKind::InvalidData,
             InstallError::Launch { .. } => io::ErrorKind::TimedOut,
@@ -760,10 +805,17 @@ impl<'a> Installer<'a> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
         let paths = self.paths_for(RemotePlatform::of_sftp_home(&home), &home);
 
-        if force || !self.published_binary_serves_us(&paths)? {
+        // An installed server is kept only if it can also be the restart's
+        // stop: one that speaks the dialect from before the flag would make
+        // the restart below fail on every try.
+        let keep = !force
+            && self.published_binary(&paths)?.is_some_and(|spoken| {
+                spoken.serves(&self.dialect) && spoken.stops_on(paths.platform)
+            });
+        if !keep {
             let (platform, asset) = self.detect_target()?;
             self.check_platform(platform, &home)?;
-            self.install(asset, &paths)?;
+            self.install(asset, &paths, AfterInstall::Restart)?;
         }
 
         // Straight to the cycle: this is the one caller that has just proved
@@ -773,6 +825,17 @@ impl<'a> Installer<'a> {
     }
 
     fn published_binary_serves_us(&self, paths: &RemotePaths) -> Result<bool, InstallError> {
+        Ok(self
+            .published_binary(paths)?
+            .is_some_and(|spoken| spoken.serves(&self.dialect)))
+    }
+
+    /// What the server at the dialect's path says it speaks, if one is there
+    /// to run and answers.
+    fn published_binary(
+        &self,
+        paths: &RemotePaths,
+    ) -> Result<Option<RemoteProtocol>, InstallError> {
         let stat = self
             .ops
             .stat(&paths.binary)
@@ -781,11 +844,9 @@ impl<'a> Installer<'a> {
                 reason,
             })?;
         if !stat.is_some_and(|s| runnable(paths.platform, s)) {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(self
-            .probe_protocol(paths.platform, &paths.binary)
-            .is_some_and(|spoken| spoken.serves(&self.dialect)))
+        Ok(self.probe_protocol(paths.platform, &paths.binary))
     }
 
     pub fn with_timeouts(mut self, startup: Duration, poll: Duration) -> Self {
@@ -851,7 +912,7 @@ impl<'a> Installer<'a> {
                     report.reused = Some(spoken);
                 }
                 None => {
-                    let (confirmed, _) = self.install(asset, &paths)?;
+                    let (confirmed, _) = self.install(asset, &paths, AfterInstall::Start)?;
                     report.installed = true;
                     report.confirmed = confirmed;
                     // The upload's caption was the last thing reported, so the
@@ -977,6 +1038,7 @@ impl<'a> Installer<'a> {
         &self,
         asset: &'static str,
         paths: &RemotePaths,
+        then: AfterInstall,
     ) -> Result<(bool, Vec<u8>), InstallError> {
         let LoadedBinary {
             bytes,
@@ -1049,6 +1111,18 @@ impl<'a> Installer<'a> {
                 origin: asset_origin,
                 wanted: self.dialect.clone(),
                 spoke,
+            });
+        }
+        // Checked before the rename: a binary that cannot carry out the stop
+        // must not take the place of one that might, and the update's
+        // restart would fail on it every time.
+        if then == AfterInstall::Restart
+            && !spoke.as_ref().is_some_and(|s| s.stops_on(paths.platform))
+        {
+            let _ = self.ops.remove_file(&temp);
+            return Err(InstallError::CannotStopInstance {
+                origin: asset_origin,
+                asset,
             });
         }
 

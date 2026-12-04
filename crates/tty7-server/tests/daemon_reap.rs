@@ -114,6 +114,33 @@ fn collect_on_exit(
     })
 }
 
+/// Whether a stop or a reap can name the seat's holder here, which it must
+/// to signal it: on Linux only where `/proc` shows this process's own pid
+/// namespace (`singleton::seat`), and on macOS from the records. A test of
+/// the reap skips where it cannot, rather than fail on a refusal that is
+/// right.
+fn holders_are_named() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let named = std::fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("NStgid:"))
+                .is_some_and(|pids| {
+                    let mut pids = pids.split_whitespace();
+                    pids.next() == Some(std::process::id().to_string().as_str())
+                        && pids.next().is_none()
+                })
+        });
+        if !named {
+            eprintln!("/proc does not show this process's pid namespace: no seat holder is named");
+        }
+        named
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
 fn assert_dies(pid: u32, what: &str) {
     let deadline = Instant::now() + DEAD_WITHIN;
     while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
@@ -132,6 +159,9 @@ fn assert_dies(pid: u32, what: &str) {
 #[test]
 fn a_seat_holder_with_no_pidfile_is_still_found_and_reaped() {
     let _gate = serialized();
+    if !holders_are_named() {
+        return;
+    }
     let dir = pinned_dir();
     clear_stale_files(dir);
 
@@ -178,6 +208,9 @@ fn a_seat_holder_with_no_pidfile_is_still_found_and_reaped() {
 #[test]
 fn reap_stranded_clears_a_seat_holder_with_no_pidfile() {
     let _gate = serialized();
+    if !holders_are_named() {
+        return;
+    }
     let dir = pinned_dir();
     clear_stale_files(dir);
 
@@ -241,6 +274,9 @@ fn a_holder_that_answers_the_handshake_is_left_alone() {
 #[test]
 fn a_connectable_holder_that_answers_nothing_is_still_reaped() {
     let _gate = serialized();
+    if !holders_are_named() {
+        return;
+    }
     let dir = pinned_dir();
     clear_stale_files(dir);
 
@@ -279,6 +315,9 @@ fn a_connectable_holder_that_answers_nothing_is_still_reaped() {
 #[test]
 fn a_daemon_running_from_a_deleted_executable_is_still_ours_to_reap() {
     let _gate = serialized();
+    if !holders_are_named() {
+        return;
+    }
     let dir = pinned_dir();
     clear_stale_files(dir);
 
@@ -416,6 +455,9 @@ fn stop_ends_this_directorys_daemon_and_not_the_one_a_stale_pidfile_names() {
 #[test]
 fn reap_stranded_reaps_the_seat_holder_not_the_pid_in_a_stale_pidfile() {
     let _gate = serialized();
+    if !holders_are_named() {
+        return;
+    }
     let dir = pinned_dir();
     clear_stale_files(dir);
     let mut other = Elsewhere::start();
@@ -468,8 +510,7 @@ fn a_stale_lock_record_naming_another_directorys_daemon_does_not_get_it_reaped()
     let freed = tty7_core::daemon::spawn::stop();
 
     other.assert_serving("stop() with the lock file naming it");
-    #[cfg(target_os = "linux")]
-    {
+    if cfg!(target_os = "linux") && holders_are_named() {
         assert!(
             freed,
             "the kernel named the holder, so the seat ends up free"
@@ -481,9 +522,7 @@ fn a_stale_lock_record_naming_another_directorys_daemon_does_not_get_it_reaped()
             "",
             "and the stale record goes with it"
         );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
+    } else {
         assert!(!freed, "a holder nothing can name is reported, not freed");
         assert!(
             unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 && !waiter.is_finished(),
@@ -501,6 +540,9 @@ fn a_stale_lock_record_naming_another_directorys_daemon_does_not_get_it_reaped()
 #[test]
 fn an_unrecorded_seat_holder_its_pidfile_names_is_reaped() {
     let _gate = serialized();
+    if !holders_are_named() {
+        return;
+    }
     let dir = pinned_dir();
     clear_stale_files(dir);
 

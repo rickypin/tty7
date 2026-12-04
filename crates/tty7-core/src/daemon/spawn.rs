@@ -1315,13 +1315,28 @@ pub fn stop_target(target: Option<u32>) -> Stopped {
 /// has since given to another directory's daemon. On Windows the pidfile,
 /// which the reap there checks by name.
 pub fn daemon_to_stop() -> Option<u32> {
+    daemon_to_stop_at(crate::daemon::singleton::seat())
+}
+
+/// [`daemon_to_stop`], for a seat the caller has looked at already: the
+/// holder it names. A caller that decides whether to stop on what it sees
+/// after that look (whether the daemon answers, say) passes the seat it saw
+/// first, so that a daemon claiming the seat in between is not the one
+/// chosen. On Windows `seat` cannot be asked, and the pidfile is read now.
+pub fn daemon_to_stop_at(seat: crate::daemon::singleton::Seat) -> Option<u32> {
     // A seat holder is a real process whatever its number: a small pid
     // namespace gives a daemon 2, 3 or 4. A pidfile is only a record, and on
     // Windows the low numbers are the system's own.
     #[cfg(unix)]
-    let pid = crate::daemon::singleton::holder_pid().filter(|&pid| pid > 1);
+    let pid = match seat {
+        crate::daemon::singleton::Seat::HeldBy(pid) => Some(pid).filter(|&pid| pid > 1),
+        _ => None,
+    };
     #[cfg(not(unix))]
-    let pid = pidfile::read().filter(|&pid| pid > 4);
+    let pid = {
+        let _ = seat;
+        pidfile::read().filter(|&pid| pid > 4)
+    };
     pid.filter(|&pid| pid != std::process::id())
 }
 

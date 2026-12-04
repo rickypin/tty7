@@ -1068,6 +1068,7 @@ fn an_older_running_daemon_is_kept_and_reported() {
             control: CONTROL - 1,
             protocol: PROTOCOL,
             build: "26.7.4".to_string(),
+            stop_instance: false,
         },
     );
     let release = FakeRelease::new();
@@ -1310,6 +1311,126 @@ fn a_forced_upload_that_speaks_the_wrong_dialect_leaves_the_running_server_alone
             .iter()
             .any(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))),
         "and nothing was stopped"
+    );
+}
+
+/// A server of our dialect from before `--stop-instance`: what an update
+/// downloads when the only server this version has is upstream's release.
+fn ours_without_the_stop() -> RemoteProtocol {
+    RemoteProtocol {
+        stop_instance: false,
+        ..ours()
+    }
+}
+
+/// The restart after an update stops the far end's daemon with the binary
+/// it has just put in place. One that cannot do that is not put there: the
+/// restart would fail on it every time, and the server it would replace
+/// may well be able to.
+#[test]
+fn an_update_whose_server_cannot_stop_by_config_directory_replaces_nothing() {
+    let remote =
+        a_same_dialect_host_on_an_older_build().uploads_speaking(Some(ours_without_the_stop()));
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    let err = installer(&remote, &release, &user, "me@stale-box:22")
+        .replace_forced()
+        .expect_err("an upload that cannot carry out the restart's stop is not published");
+
+    assert!(
+        matches!(err, InstallError::CannotStopInstance { .. }),
+        "{err:?}"
+    );
+    let said = err.to_string();
+    assert!(
+        said.contains(STOP_INSTANCE_FLAG) && said.contains(wsl::BUNDLED_DIR_ENV),
+        "the message names what is missing and where a server that has it goes: {said}"
+    );
+    assert_eq!(
+        remote.file(BINARY).unwrap().bytes,
+        b"last month's tty7-server".to_vec(),
+        "the old server's file is untouched"
+    );
+    assert!(
+        remote
+            .files
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|path| path == HOME || !path.contains(".tty7-server")),
+        "the staged upload is gone"
+    );
+    let journal = remote.journal();
+    assert!(
+        !journal.iter().any(
+            |j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))
+                || matches!(j, Journal::Launch)
+        ),
+        "and nothing was stopped or started: {journal:?}"
+    );
+}
+
+/// The shortcut a plain replace takes over a server of our dialect is not
+/// taken over one that cannot be the restart's stop.
+#[test]
+fn a_plain_replace_overwrites_a_same_dialect_server_that_cannot_stop_by_config_directory() {
+    let remote = a_same_dialect_host_on_an_older_build().speaking(
+        BINARY,
+        RemoteProtocol {
+            build: OTHER_BUILD.to_string(),
+            ..ours_without_the_stop()
+        },
+    );
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    installer(&remote, &release, &user, "me@stale-box:22")
+        .replace()
+        .expect("this build's server is put over it, and restarted");
+
+    assert_ne!(
+        remote.file(BINARY).unwrap().bytes,
+        b"last month's tty7-server".to_vec(),
+        "the old server's file was replaced"
+    );
+    assert!(
+        remote
+            .journal()
+            .iter()
+            .any(|j| matches!(j, Journal::Launch)),
+        "and the new one started: {:?}",
+        remote.journal()
+    );
+}
+
+/// A connection's install stops nothing, so a server without the flag still
+/// serves it.
+#[test]
+fn a_first_install_takes_a_server_without_the_stop_by_config_directory() {
+    let remote = FakeRemote::new().uploads_speaking(Some(ours_without_the_stop()));
+    let release = FakeRelease::new();
+    let user = FakeUser::approving();
+
+    installer(&remote, &release, &user, "me@new-box:22")
+        .run()
+        .expect("installed and started");
+
+    assert!(remote.file(BINARY).is_some());
+}
+
+#[test]
+fn the_protocol_line_says_whether_the_server_stops_by_config_directory() {
+    let ours = RemoteProtocol::of_this_build();
+    assert_eq!(ours.stop_instance, cfg!(unix));
+    assert_eq!(RemoteProtocol::parse(&ours.to_line()), Some(ours));
+    let older = RemoteProtocol::parse(r#"{"control":2,"protocol":6,"build":"26.10.0"}"#)
+        .expect("a line from before the field still parses");
+    assert!(!older.stop_instance, "and says it cannot");
+    assert!(!older.stops_on(RemotePlatform::Unix));
+    assert!(
+        older.stops_on(RemotePlatform::Windows),
+        "Windows restarts with `--stop`"
     );
 }
 
@@ -2306,6 +2427,7 @@ fn ours() -> RemoteProtocol {
         control: CONTROL,
         protocol: PROTOCOL,
         build: VERSION.to_string(),
+        stop_instance: true,
     }
 }
 
@@ -2501,6 +2623,7 @@ fn an_upload_that_speaks_the_wrong_dialect_is_not_published() {
         control: CONTROL - 1,
         protocol: PROTOCOL,
         build: "26.7.4".to_string(),
+        stop_instance: false,
     }));
     let release = FakeRelease::new();
     let user = FakeUser::approving();
@@ -2643,6 +2766,7 @@ fn replacing_reuses_a_published_binary_that_already_serves_us() {
             control: CONTROL - 1,
             protocol: PROTOCOL,
             build: "26.7.4".to_string(),
+            stop_instance: false,
         },
     );
     let release = FakeRelease::new();
@@ -2684,6 +2808,7 @@ fn replacing_overwrites_a_published_binary_that_does_not_serve_us() {
             control: CONTROL - 1,
             protocol: PROTOCOL,
             build: "hand-placed".to_string(),
+            stop_instance: false,
         },
     );
     let release = FakeRelease::new();
@@ -2803,6 +2928,7 @@ mod proving_the_server_once_per_connection {
                 control: CONTROL - 1,
                 protocol: PROTOCOL,
                 build: "26.7.4".to_string(),
+                stop_instance: false,
             },
         );
         let user = FakeUser::approving();
