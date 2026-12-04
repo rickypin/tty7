@@ -387,8 +387,25 @@ macro_rules! startup_note {
 }
 
 pub fn run_daemon() -> anyhow::Result<()> {
+    // First, before a handoff is adopted: the re-exec keeps every inherited
+    // descriptor open, and adopting one marks it close-on-exec again. And
+    // before SIGTERM is caught: the re-exec puts a caught SIGTERM back to its
+    // default and keeps the mask, so caught first, a SIGTERM could kill the
+    // process between the two images with every pane a handoff carried.
+    // Uncaught, a handoff's SIGTERM is still blocked, and waits.
+    #[cfg(target_os = "macos")]
+    crate::daemon::responsibility::disclaim_inherited();
+    // Then, before SIGTERM is caught: catching it takes descriptors of its
+    // own. A launcher can leave a soft limit with one to spare and room under
+    // the hard one; caught first, the catch fails, and SIGTERM stays at its
+    // default for good, though the limit is raised right after and the
+    // daemon serves.
     #[cfg(unix)]
     raise_open_file_limit();
+    // Then: every thread and child the daemon starts from here on takes its
+    // signal mask from this thread. See `daemon::sigterm`.
+    #[cfg(unix)]
+    crate::daemon::sigterm::catch();
     let result = run_daemon_inner();
     if let Err(e) = &result {
         log::error!("daemon exited with error: {e:#}");
@@ -443,11 +460,6 @@ fn raise_open_file_limit() {
 }
 
 fn run_daemon_inner() -> anyhow::Result<()> {
-    // First, before a handoff is adopted: the re-exec keeps every inherited
-    // descriptor open, and adopting one marks it close-on-exec again.
-    #[cfg(target_os = "macos")]
-    crate::daemon::responsibility::disclaim_inherited();
-
     if let Err(e) = crate::core::logfile::capture_stderr() {
         log::warn!("could not capture daemon stderr: {e}");
     }
@@ -615,6 +627,35 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
+    // Before anything is closed: a stop running beside this would leave the
+    // new image adopting panes it had already hung up. Held until this
+    // returns, which is only when the exec did not happen. From here a
+    // SIGTERM's stop waits for the handoff to be over, so nothing below may
+    // block for long: a stop that escalates kills a daemon that does not
+    // answer its SIGTERM.
+    let _handoff = match crate::daemon::ending::begin_handoff() {
+        Ok(handoff) => handoff,
+        Err(why) => return anyhow::anyhow!("cannot hand off now: {why}"),
+    };
+    // A SIGTERM already caught wins (`handoff::take_over` looks again at the
+    // last moment); finding it here spares the panes closed below. One that
+    // comes after this does not: the handoff gives way to it at the last
+    // look, and the stop writes down the panes that are left. The ones closed
+    // below are gone, as they would have been had the handoff gone through.
+    match crate::daemon::sigterm::waiting() {
+        Ok(false) => {}
+        Ok(true) => {
+            return anyhow::anyhow!(
+                "cannot hand off now: a SIGTERM came first, and the daemon stops"
+            );
+        }
+        Err(e) => {
+            return anyhow::anyhow!(
+                "cannot hand off now: could not tell whether a SIGTERM came first: {e}"
+            );
+        }
+    }
+
     let mut carried = Vec::new();
     for pane in registry.all() {
         match pane.carry() {
@@ -730,7 +771,18 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
     crate::daemon::mobile::supervise();
 
     #[cfg(unix)]
-    serve_sigterm(registry.clone());
+    crate::daemon::sigterm::serve({
+        let registry = registry.clone();
+        move || {
+            // Ahead of the kill: `drain_and_kill` hangs up every pty, and a
+            // pane whose shell has already been reaped has nothing left to
+            // photograph.
+            store_scrollback_now(&registry);
+            registry.drain_and_kill();
+            on_shutdown();
+            exit_now();
+        }
+    });
 
     if let Some(store) = crate::core::machine::observed_store() {
         registry.seed_ids_past(&store.machine());
@@ -785,36 +837,6 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn serve_sigterm(registry: Arc<Registry>) {
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
-            log::warn!("could not block SIGTERM; keeping default termination");
-            return;
-        }
-        set
-    };
-    std::thread::Builder::new()
-        .name("tty7-daemon-sigterm".to_string())
-        .spawn(move || {
-            let mut sig: libc::c_int = 0;
-            if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
-                log::info!("daemon shutting down on SIGTERM");
-                // Ahead of the kill: `drain_and_kill` hangs up every pty, and a
-                // pane whose shell has already been reaped has nothing left to
-                // photograph.
-                store_scrollback_now(&registry);
-                registry.drain_and_kill();
-                on_shutdown();
-                exit_now();
-            }
-        })
-        .ok();
-}
-
 fn on_shutdown() {
     if let Some(store) = crate::core::machine::observed_store() {
         store.flush();
@@ -849,6 +871,18 @@ fn exit_now() -> ! {
     }
     #[cfg(not(unix))]
     std::process::exit(0)
+}
+
+/// [`exit_now`] for a stop that failed partway: the daemon has given up
+/// serving ([`crate::daemon::ending::claim_stop`]), so it must still end.
+fn exit_failed() -> ! {
+    log::logger().flush();
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(1)
 }
 
 fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
@@ -1037,27 +1071,43 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         }
 
         ClientMsg::Shutdown => {
+            match crate::daemon::ending::claim_stop() {
+                crate::daemon::ending::Claim::Ours => {}
+                crate::daemon::ending::Claim::Stopping => return Ok(()),
+                // The image the handoff starts answers on the same endpoint,
+                // so the client that asked sees a daemon that did not stop,
+                // and goes on to its reap: a SIGTERM, which that image takes.
+                #[cfg(unix)]
+                crate::daemon::ending::Claim::HandingOff => {
+                    log::warn!("not shutting down on client request: a handoff is under way");
+                    return Ok(());
+                }
+            }
             log::info!("daemon shutting down on client request");
-            // This is the path a restart takes, so it is the one that decides
-            // whether panes come back showing anything. Ahead of the kill:
-            // `drain_and_kill` hangs up every pty, and a pane whose shell has
-            // been reaped has nothing left to photograph.
-            store_scrollback_now(&registry);
-            registry.drain_and_kill();
-            // The ConPTY hosts (OpenConsole.exe) are this process's children,
-            // not the shells', so the per-pane kill never reaches them — and
-            // exiting right away would leave them holding the installed
-            // OpenConsole.exe image open while an updater tries to replace it.
-            // Reap everything still below us and wait for the images to be
-            // released before the endpoint disappears, because the endpoint
-            // going away is what tells `spawn::stop` the shutdown is complete.
-            #[cfg(windows)]
-            crate::daemon::winproc::reap_descendants_of(
-                std::process::id(),
-                std::time::Duration::from_secs(3),
-            );
-            on_shutdown();
-            exit_now();
+            crate::daemon::ending::carry_out(|| {
+                // This is the path a restart takes, so it is the one that
+                // decides whether panes come back showing anything. Ahead of
+                // the kill: `drain_and_kill` hangs up every pty, and a pane
+                // whose shell has been reaped has nothing left to photograph.
+                store_scrollback_now(&registry);
+                registry.drain_and_kill();
+                // The ConPTY hosts (OpenConsole.exe) are this process's
+                // children, not the shells', so the per-pane kill never
+                // reaches them — and exiting right away would leave them
+                // holding the installed OpenConsole.exe image open while an
+                // updater tries to replace it. Reap everything still below us
+                // and wait for the images to be released before the endpoint
+                // disappears, because the endpoint going away is what tells
+                // `spawn::stop` the shutdown is complete.
+                #[cfg(windows)]
+                crate::daemon::winproc::reap_descendants_of(
+                    std::process::id(),
+                    std::time::Duration::from_secs(3),
+                );
+                on_shutdown();
+                exit_now();
+            });
+            exit_failed()
         }
 
         ClientMsg::Kill { pane_id } => {
