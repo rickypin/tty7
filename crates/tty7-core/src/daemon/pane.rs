@@ -2802,6 +2802,18 @@ impl DaemonPane {
         self.pty().and_then(|p| p.shell_pid)
     }
 
+    /// Poisons this pane's input lock, as a panic while writing would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn break_input_for_test(&self) {
+        let writer = self.writer.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = writer.lock();
+            panic!("a pane's input panicking with its lock held");
+        })
+        .join();
+        assert!(self.is_broken());
+    }
+
     /// Poisons this pane's state lock, as a panic in its reader would.
     #[cfg(all(test, unix))]
     pub(crate) fn break_for_test(&self) {
