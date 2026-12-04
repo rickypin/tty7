@@ -163,11 +163,20 @@ fn complete_inner(
     let word_start = shell_word_start(&chars, cursor);
     let word: String = chars[word_start..cursor].iter().collect();
 
+    // `~` is the *shell's* home; on a foreign pane resolve_dir would expand it
+    // to this machine's, so no path source sees such a word, whether a
+    // command's spec asks for paths or not: it is left to the shell instead
+    // of listing the wrong home.
+    let path_cwd = if !this_machine && word.starts_with('~') {
+        None
+    } else {
+        cwd
+    };
     let is_command = at_command_position(&chars, word_start);
     let (word_cands, pending) = if is_command && !word.contains('/') {
         (complete_command(&word, this_machine), Vec::new())
     } else {
-        match complete_signature(&chars, word_start, &word, cwd, quoting) {
+        match complete_signature(&chars, word_start, &word, path_cwd, quoting) {
             Some(sig) => (
                 sig.cands,
                 if this_machine {
@@ -176,12 +185,8 @@ fn complete_inner(
                     Vec::new()
                 },
             ),
-            None => match cwd {
+            None => match path_cwd {
                 None => (Vec::new(), Vec::new()),
-                // `~` is the *shell's* home; on a foreign pane resolve_dir
-                // would expand it to this machine's, so leave the word to the
-                // shell instead of listing the wrong home.
-                Some(_) if !this_machine && word.starts_with('~') => (Vec::new(), Vec::new()),
                 Some(cwd) => {
                     let dirs_only = current_command(&chars, word_start)
                         .is_some_and(|c| DIR_ONLY_COMMANDS.contains(&c.as_str()));
@@ -1243,8 +1248,17 @@ mod tests {
             );
         }
 
-        // `~` is the distro's home, not this machine's — leave it to the shell.
-        assert!(complete_foreign("cat ~/ap", 8, dir.as_path()).is_none());
+        // `~` is the distro's home, not this machine's — leave it to the shell,
+        // also where a command's spec asks for paths: as `vim`'s argument and
+        // as the value of `git -C`.
+        for line in ["cat ~/ap", "vim ~/", "git -C ~/"] {
+            let got = complete_foreign(line, line.chars().count(), dir.as_path());
+            assert!(
+                got.is_none(),
+                "{line:?} listed this machine's home: {:?}",
+                got.map(|c| c.candidates.into_iter().map(|c| c.text).collect::<Vec<_>>())
+            );
+        }
     }
 
     #[cfg(windows)]
