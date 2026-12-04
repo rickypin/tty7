@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition.workspace = true
 description = "tty7's mobile gateway: lets a paired phone watch and drive this machine's panes over iroh"
-repository = "https://github.com/l0ng-ai/tty7"
+repository = "https://github.com/rickypin/tty7"
 license = "Apache-2.0"
 publish = false
 

@@ -10,11 +10,12 @@
 
 <br />
 
-[![CI](https://github.com/l0ng-ai/tty7/actions/workflows/ci.yml/badge.svg)](https://github.com/l0ng-ai/tty7/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/github/v/release/l0ng-ai/tty7?label=version&color=3FDD8C)](https://github.com/l0ng-ai/tty7/releases)
+[![CI](https://github.com/rickypin/tty7/actions/workflows/ci.yml/badge.svg)](https://github.com/rickypin/tty7/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-blue)](https://github.com/l0ng-ai/tty7/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-join%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/s3dethqz2V)
+
+<sub>A maintained fork of [l0ng-ai/tty7](https://github.com/l0ng-ai/tty7). It publishes no releases and takes no issues of its own: the installers below are upstream's, the issue links in the docs and the app are for problems that upstream's builds have too, and this fork is [built from source](docs/getting-started/installation.mdx#building-from-source).</sub>
 
 <sub>English · [简体中文](README.zh-CN.md)</sub>
 
