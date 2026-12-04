@@ -11622,6 +11622,7 @@ dependencies = [
  "signal-hook",
  "smallvec",
  "smol",
+ "socket2",
  "system-configuration 0.8.0",
  "system-configuration-sys",
  "tempfile",

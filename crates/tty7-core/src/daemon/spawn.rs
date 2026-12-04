@@ -457,7 +457,7 @@ pub fn ensure_running() -> anyhow::Result<()> {
         // A failed connection is not evidence that the process died. In
         // particular, an exec handoff or an overloaded daemon still owns its
         // sessions. Only an explicit restart may terminate a live seat holder.
-        preserve_live_daemon(live_daemon_pid())?;
+        preserve_live_daemon(live_daemon())?;
         log::info!(
             "recovering stale daemon endpoint; recorded_pid={:?}",
             pidfile::read()
@@ -546,8 +546,30 @@ pub fn ensure_running() -> anyhow::Result<()> {
 /// refusal delay on.
 ///
 /// A healthy server is the caller's to detect first — everything here acts on
-/// the premise that nobody answered.
+/// the premise that nobody answered. A caller that asks whether anybody
+/// answers chooses the process to reap before asking, and passes it to
+/// [`reap_stranded_target`]: chosen here, after the asking, it can be a
+/// daemon that has claimed the seat since, which nobody found stranded.
 pub fn reap_stranded() {
+    reap_stranded_target(daemon_to_stop());
+}
+
+/// [`reap_stranded`], at `target`: the daemon to stop that the caller chose
+/// ([`daemon_to_stop`]) before it found that nobody answers, if it found
+/// one. A process that claims the seat after that look is left alone, as is
+/// one holding the seat when the caller found it free, or found nobody it
+/// could name: whoever started it is the one waiting on it.
+///
+/// On Windows `target` is not used. Who holds the seat cannot be asked
+/// there, so nothing proves a pid read earlier still names this directory's
+/// daemon; the reap is of what the pidfile names when it runs, checked by
+/// name only, as it always was.
+pub fn reap_stranded_target(target: Option<u32>) {
+    #[cfg(not(unix))]
+    let target = {
+        let _ = target;
+        None
+    };
     daemon_generation_moved();
 
     // A seat holder mid-handoff or mid-startup — claimed, not yet listening —
@@ -563,10 +585,13 @@ pub fn reap_stranded() {
     // the reap's subject, not its exception — waiting out the rest of the
     // grace on it would only delay what its silence already decided.
 
-    if crate::daemon::singleton::holder_pid().is_some() {
+    // Only a holder the reap could act on is waited for: on unix a reap with
+    // no target signals nobody. On Windows the seat cannot be asked about,
+    // the target is always none here, and the reap there has never waited.
+    if target.is_some() {
         let deadline = Instant::now() + STRANDED_GRACE;
         while Instant::now() < deadline {
-            if let Ok(mut stream) = transport::connect() {
+            if let Ok(mut stream) = transport::connect_now() {
                 match query_daemon_version(&mut stream) {
                     VersionProbe::Speaks(_) | VersionProbe::Legacy => return,
                     VersionProbe::Unresponsive => break,
@@ -576,11 +601,9 @@ pub fn reap_stranded() {
         }
     }
 
-    reap_recorded_daemon(None);
+    reap_recorded_daemon(target);
 
-    if transport::endpoint_exists() {
-        transport::remove_stale_endpoint();
-    }
+    remove_endpoint_if_unserved();
     // The daemon's control listener probes control.port for a live
     // predecessor before binding; a stale file would cost it the same
     // refused-connect delay the reap above just made unnecessary.
@@ -602,27 +625,34 @@ const STRANDED_GRACE: Duration = Duration::from_secs(1);
 /// number), and an ungated message would be telling the user to kill
 /// whatever process the OS reuses that pid for.
 pub fn seat_holder_note() -> String {
-    let Some(pid) = crate::daemon::singleton::holder_pid() else {
-        return String::new();
-    };
+    use crate::daemon::singleton::Seat;
+
+    match crate::daemon::singleton::seat() {
+        Seat::Free => String::new(),
+        Seat::HeldByUnnamed => unnamed_holder_note().to_string(),
+        Seat::HeldBy(pid) => holder_note(pid),
+    }
+}
+
+fn unnamed_holder_note() -> &'static str {
+    "; the server seat is still held, by a process nothing on record names — find the \
+     holder of daemon.lock before killing anything"
+}
+
+/// [`seat_holder_note`] for a holder already named: `pid`.
+fn holder_note(pid: u32) -> String {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        if !process_alive(pid as libc::pid_t) {
-            return format!(
-                "; the server seat is still held, but its recorded pid {pid} is no longer \
-                 alive — find the holder of daemon.lock before killing anything"
-            );
-        }
         return match process_identity(pid as libc::pid_t) {
             ProcessIdentity::OurDaemon => format!(
                 "; the server seat is still held by pid {pid}, which could not be reaped — \
                  `kill {pid}` and retry"
             ),
             ProcessIdentity::Foreign => format!(
-                "; the server seat is still held, but its recorded pid {pid} now names an \
-                 unrelated process — find the holder of daemon.lock before killing anything"
+                "; the server seat is still held by pid {pid}, which is not named like a tty7 \
+                 server — check it with `ps -p {pid}` before killing anything"
             ),
-            // Alive, seat held, executable unreadable: most likely this *is*
+            // Holding the seat, executable unreadable: most likely this *is*
             // the stranded server — saying otherwise would talk the user out
             // of the one action that frees the seat.
             ProcessIdentity::Unknown => format!(
@@ -633,14 +663,76 @@ pub fn seat_holder_note() -> String {
         };
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    format!("; the server seat is still held (recorded pid {pid})")
+    format!("; the server seat is still held (pid {pid})")
 }
 
 fn query_daemon_version(stream: &mut transport::Stream) -> VersionProbe {
-    use std::io::Write as _;
-
-    let started = Instant::now();
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    ask_daemon_version(stream)
+}
+
+/// [`query_daemon_version`], answered by `deadline` or not at all: every
+/// read and write of the exchange waits only for the time left until then,
+/// so a reply that comes in pieces cannot stretch it past.
+fn query_daemon_version_by(stream: &mut transport::Stream, deadline: Instant) -> VersionProbe {
+    ask_daemon_version(&mut ByDeadline { stream, deadline })
+}
+
+/// A stream whose reads and writes give up at `deadline`, one shared by all
+/// of them rather than a timeout each.
+struct ByDeadline<'a> {
+    stream: &'a mut transport::Stream,
+    deadline: Instant,
+}
+
+impl ByDeadline<'_> {
+    /// The time left, set as the stream's timeouts. A zero timeout is
+    /// refused, and would mean none if it were not: past the deadline the
+    /// exchange is over instead.
+    ///
+    /// macOS refuses to set a timeout (`EINVAL`) on a socket whose peer has
+    /// shut down, as a daemon does once it has answered: the reply is then
+    /// all in the buffer, a read cannot block on it, and the exchange reads
+    /// on. Failing there instead left every answer unheard on macOS, the
+    /// second read of a reply coming after the daemon had closed.
+    fn time_left(&mut self) -> io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
+        }
+        match self
+            .stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| self.stream.set_write_timeout(Some(left)))
+        {
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            set => set,
+        }
+    }
+}
+
+impl io::Read for ByDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.time_left()?;
+        self.stream.read(buf)
+    }
+}
+
+impl io::Write for ByDeadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.time_left()?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Asks for the daemon's version over `stream`, whose timeouts the caller
+/// has set.
+fn ask_daemon_version(stream: &mut (impl io::Read + io::Write)) -> VersionProbe {
+    let started = Instant::now();
     if let Err(e) = ClientMsg::Version
         .encode(stream)
         .and_then(|()| stream.flush())
@@ -748,35 +840,49 @@ fn dialect_of<S: io::Read + io::Write>(mut link: S) -> DialectAnswer {
     }
 }
 
-fn live_daemon_pid() -> Option<u32> {
-    let holder = crate::daemon::singleton::holder_pid();
+/// Who holds this directory's seat, for the automatic recovery, which must
+/// not touch a live daemon.
+fn live_daemon() -> crate::daemon::singleton::Seat {
     #[cfg(windows)]
-    let holder = holder.or_else(|| {
+    {
+        use crate::daemon::singleton::Seat;
         // Windows holds the singleton file with share_mode(0), so its pid
         // cannot be read while held. Use the live recorded process instead.
-        let pid = pidfile::read()?;
-        if !daemon_process_alive(pid) {
-            return None;
-        }
+        let Some(pid) = pidfile::read().filter(|&pid| daemon_process_alive(pid)) else {
+            return Seat::Free;
+        };
         let ours = pid == std::process::id()
             || crate::daemon::winproc::snapshot()
                 .iter()
                 .any(|p| p.pid == pid && is_reapable_daemon_name(&p.name));
-        ours.then_some(pid)
-    });
-    holder
+        if ours { Seat::HeldBy(pid) } else { Seat::Free }
+    }
+    #[cfg(not(windows))]
+    crate::daemon::singleton::seat()
 }
 
-fn preserve_live_daemon(holder: Option<u32>) -> anyhow::Result<()> {
-    if let Some(pid) = holder {
-        log::warn!(
-            "automatic recovery refused to terminate live daemon pid={pid}; keeping sessions"
-        );
-        anyhow::bail!(
-            "daemon pid {pid} is still running but not answering; its sessions were left intact. Retry, or explicitly restart the background server if it remains unresponsive"
-        );
+fn preserve_live_daemon(seat: crate::daemon::singleton::Seat) -> anyhow::Result<()> {
+    use crate::daemon::singleton::Seat;
+
+    match seat {
+        Seat::Free => Ok(()),
+        Seat::HeldBy(pid) => {
+            log::warn!(
+                "automatic recovery refused to terminate live daemon pid={pid}; keeping sessions"
+            );
+            anyhow::bail!(
+                "daemon pid {pid} is still running but not answering; its sessions were left intact. Retry, or explicitly restart the background server if it remains unresponsive"
+            );
+        }
+        Seat::HeldByUnnamed => {
+            log::warn!(
+                "automatic recovery found the server seat held by an unnamed process; keeping sessions"
+            );
+            anyhow::bail!(
+                "a daemon is still holding the server seat but not answering; its sessions were left intact. Retry, or explicitly restart the background server if it remains unresponsive"
+            );
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -795,7 +901,10 @@ fn automatic_recovery_preserves_a_live_unresponsive_daemon() {
         let error = ensure_running().unwrap_err().to_string();
         assert!(error.contains("left intact"), "{error}");
         assert_eq!(pidfile::read(), Some(std::process::id()));
-        assert!(live_daemon_pid().is_some());
+        assert_eq!(
+            live_daemon(),
+            crate::daemon::singleton::Seat::HeldBy(std::process::id())
+        );
         // Also exercise an accepting listener that stalls during the handshake.
         let listener = transport::bind().unwrap();
         let peer = std::thread::spawn(move || {
@@ -820,7 +929,284 @@ fn automatic_recovery_preserves_a_live_unresponsive_daemon() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(preserve_live_daemon(None).is_ok());
+    assert!(preserve_live_daemon(crate::daemon::singleton::Seat::Free).is_ok());
+    assert!(
+        preserve_live_daemon(crate::daemon::singleton::Seat::HeldByUnnamed).is_err(),
+        "a held seat nobody can name is still a live daemon to keep"
+    );
+}
+
+/// A reap meant for one daemon leaves alone the daemon that has taken the
+/// seat since. The stop asked daemon A to shut down; A did, and B claimed the
+/// freed seat before the stop got round to reaping. B was asked nothing and
+/// is serving. Named like a daemon and holding the seat, it is everything the
+/// reap looks for, except the daemon the reap was for.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
+    use std::io::BufRead as _;
+
+    const VAR: &str = "TTY7_TEST_SUCCESSOR_DIR";
+    const READY: &str = "tty7-test-successor-ready";
+    if let Some(dir) = std::env::var_os(VAR) {
+        // The successor: holds the seat, under a daemon's name, until killed.
+        crate::core::config::set_config_dir(PathBuf::from(dir));
+        let _seat = match crate::daemon::singleton::claim() {
+            crate::daemon::singleton::Claim::Held(seat) => seat,
+            other => panic!("could not claim test seat: {other:?}"),
+        };
+        println!("{READY}");
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    struct Killed(std::process::Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let named = bin.path().join("tty7-server");
+    std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
+    let mut successor = Killed(
+        Command::new(&named)
+            .args([
+                "--exact",
+                "daemon::spawn::a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone",
+                "--nocapture",
+            ])
+            .env(VAR, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = successor.0.id();
+    let stdout = successor.0.stdout.take().unwrap();
+    let (ready, seated) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // On the line libtest began for the test's name, when it runs tests
+        // one at a time.
+        let found = io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains(READY));
+        let _ = ready.send(found);
+    });
+    match seated.recv_timeout(Duration::from_secs(30)) {
+        Ok(true) => {}
+        other => panic!("the successor never took the seat: {other:?}"),
+    }
+    // A, the daemon the stop was for: gone by now.
+    let mut gone = Command::new("true").spawn().unwrap();
+    let a = gone.id();
+    gone.wait().unwrap();
+
+    crate::core::config::set_config_dir(dir.path().to_path_buf());
+    #[cfg(target_os = "linux")]
+    if !crate::daemon::singleton::proc_is_ours() {
+        eprintln!("skipped: /proc is another pid namespace's, and names no seat holder");
+        return;
+    }
+    assert_eq!(
+        crate::daemon::singleton::seat(),
+        crate::daemon::singleton::Seat::HeldBy(pid),
+        "this process must be looking at the successor's config directory"
+    );
+    reap_recorded_daemon(Some(a));
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "the daemon that took the seat since must not be reaped"
+    );
+    assert_eq!(
+        crate::daemon::singleton::seat(),
+        crate::daemon::singleton::Seat::HeldBy(pid)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("daemon.lock"))
+            .unwrap()
+            .trim(),
+        pid.to_string(),
+        "nor its record cleared"
+    );
+    // The whole stop, aimed at A by its caller, says so instead of failing
+    // or claiming the seat is free.
+    assert_eq!(stop_target(Some(a)), Stopped::Replaced(pid));
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "a stop aimed at another daemon must not reap the one that took the seat since"
+    );
+    // Aimed at nobody, as when the holder could not be named at first, the
+    // stop leaves the holder it names afterwards alone as well, and does not
+    // pass it off as the one that would not stop.
+    assert_eq!(stop_target(None), Stopped::Unrecognised(pid));
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "a stop aimed at nobody must not reap the holder it finds"
+    );
+    // Nor does the clearing a start does before it spawns, when nobody
+    // answered: aimed at A, found holding the seat before the asking (as
+    // after a restart's probe found nobody), or at nobody (as after a
+    // restart's stop left the seat free), it leaves B and B's endpoint to
+    // whoever started B.
+    reap_stranded_target(Some(a));
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "the clearing before a start, aimed at another daemon, must not reap the one that \
+         took the seat since"
+    );
+    reap_stranded_target(None);
+    assert!(
+        process_alive(pid as libc::pid_t),
+        "the clearing before a start, aimed at nobody, must not reap the holder it finds"
+    );
+    assert_eq!(
+        crate::daemon::singleton::seat(),
+        crate::daemon::singleton::Seat::HeldBy(pid)
+    );
+}
+
+/// Whether a server answers by a deadline is decided by that deadline, not
+/// a handshake timeout later, whatever the server at the endpoint does: one
+/// that answers is heard; one that takes connections and says nothing, one
+/// whose reply trickles in, and an endpoint nobody listens on are given up
+/// on. A restart that found its daemon replaced waits this way on the one
+/// that replaced it, which may have wedged for good.
+///
+/// The bounds leave the deadline a handshake timeout (a second) of room, so
+/// a slow machine does not fail them; what they catch is a wait that runs a
+/// handshake timeout past the deadline, or a reply finished past it.
+#[cfg(all(test, unix))]
+#[test]
+fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    crate::core::config::set_config_dir(dir.path().to_path_buf());
+    // Bound where a daemon of this directory binds, and where `answers_by`
+    // connects: `transport::bind`, not a path worked out here.
+    let bind = || transport::bind().unwrap();
+    let unbind = transport::remove_stale_endpoint;
+    let reply = || {
+        let mut frame = Vec::new();
+        DaemonMsg::Version(DaemonVersion {
+            protocol: PROTOCOL_VERSION,
+            build: "test".into(),
+            features: Vec::new(),
+            instance: "inst-test".into(),
+        })
+        .encode(&mut frame)
+        .unwrap();
+        frame
+    };
+    let wait = Duration::from_millis(150);
+    let gave_up = |what: &str| {
+        let started = Instant::now();
+        assert!(!answers_by(started + wait), "{what}: taken for an answer");
+        let took = started.elapsed();
+        assert!(
+            took >= wait,
+            "{what}: gave up after {took:?}, before the deadline"
+        );
+        assert!(
+            took < wait + HANDSHAKE_TIMEOUT,
+            "{what}: gave up after {took:?}, a handshake timeout past the deadline"
+        );
+    };
+
+    // Answering: heard, well before the deadline.
+    // Every connection is answered, not only the first: on a loaded machine
+    // this thread can get to the first after the handshake on it has timed
+    // out, and the answer has to be there for the next. It looks for the
+    // next one without blocking, so it ends when told to.
+    let listener = bind();
+    listener.set_nonblocking(true).unwrap();
+    let frame = reply();
+    let heard = Arc::new(AtomicBool::new(false));
+    let server = std::thread::spawn({
+        let heard = heard.clone();
+        move || {
+            while !heard.load(Ordering::SeqCst) {
+                let mut conn = match listener.accept() {
+                    Ok((conn, _)) => conn,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                // Accepted from a non-blocking listener, which a BSD socket
+                // passes on.
+                conn.set_nonblocking(false).unwrap();
+                if let Ok(msg) = ClientMsg::read(&mut conn) {
+                    assert_eq!(msg, ClientMsg::Version);
+                    let _ = io::Write::write_all(&mut conn, &frame);
+                }
+            }
+        }
+    });
+    if !answers_by(Instant::now() + Duration::from_secs(10)) {
+        panic!(
+            "a server that answers was not heard: endpoint {} (exists: {}), connect_now: {:?}",
+            transport::endpoint_display(),
+            transport::endpoint_exists(),
+            transport::connect_now().map(|_| ()),
+        );
+    }
+    heard.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    unbind();
+
+    // Listening, never accepting: connects complete out of the backlog, and
+    // the version asked for never comes.
+    let listener = bind();
+    gave_up("a server that never answers");
+    drop(listener);
+    unbind();
+
+    // Answering a byte at a time, each well inside a handshake timeout: the
+    // whole reply arrives long after the deadline.
+    let listener = bind();
+    let frame = reply();
+    std::thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let _ = ClientMsg::read(&mut conn);
+        for byte in frame {
+            std::thread::sleep(Duration::from_millis(40));
+            if io::Write::write_all(&mut conn, &[byte]).is_err() {
+                return;
+            }
+        }
+    });
+    gave_up("a reply that trickles in");
+    unbind();
+
+    // Nobody listening at all.
+    gave_up("an endpoint nobody listens on");
+}
+
+/// The reply to a version request is waited for until the deadline the
+/// caller gives, and no longer.
+#[cfg(all(test, unix))]
+#[test]
+fn a_version_request_waits_for_its_reply_until_the_deadline() {
+    let (mut client, _daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+    let wait = Duration::from_millis(100);
+    let started = Instant::now();
+    assert_eq!(
+        query_daemon_version_by(&mut client, started + wait),
+        VersionProbe::Unresponsive
+    );
+    let took = started.elapsed();
+    assert!(took >= wait, "{took:?}");
+    assert!(took < wait + HANDSHAKE_TIMEOUT, "{took:?}");
 }
 
 #[track_caller]
@@ -1049,32 +1435,98 @@ pub fn hand_off() -> anyhow::Result<()> {
     }
 }
 
-pub fn stop() {
+/// How a stop of this config directory's daemon ([`stop_target`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// Nobody holds the seat.
+    Free,
+    /// The daemon the stop was for is gone, and the pid here has claimed the
+    /// seat since. It was not asked to stop, and was left alone.
+    Replaced(u32),
+    /// The seat is still held: by the daemon the stop was for, or by a
+    /// process nobody can name.
+    Held(Option<u32>),
+    /// The seat is held by the pid here, which the stop found no name for
+    /// when it began, and so did not reap: it may be the holder that could
+    /// not be named then, or a daemon that has claimed the seat since.
+    Unrecognised(u32),
+}
+
+impl Stopped {
+    /// What to tell the user about a stop that did not leave the seat free,
+    /// to follow an error message; empty for [`Stopped::Free`].
+    pub fn note(self) -> String {
+        match self {
+            Stopped::Free => String::new(),
+            Stopped::Replaced(pid) => {
+                format!("; pid {pid} has claimed the server seat since, and was not asked to stop")
+            }
+            Stopped::Held(Some(pid)) => holder_note(pid),
+            Stopped::Held(None) => unnamed_holder_note().to_string(),
+            Stopped::Unrecognised(pid) => format!(
+                "; the server seat is held by pid {pid}, which could not be named when the \
+                 stop began and was not reaped: it may be the server that would not stop, \
+                 or one started since — check it with `ps -p {pid}` before killing anything"
+            ),
+        }
+    }
+}
+
+/// Stop this config directory's daemon ([`stop_target`], at the daemon that
+/// holds its seat now). Returns whether the directory is free of a daemon by
+/// the end. On Windows, where who holds the seat cannot be asked
+/// (`singleton::seat`), always true.
+pub fn stop() -> bool {
+    stop_outcome() == Stopped::Free
+}
+
+/// [`stop`], saying how it ended.
+pub fn stop_outcome() -> Stopped {
+    stop_target(daemon_to_stop())
+}
+
+/// Stop this config directory's daemon: ask it, through its endpoint, and
+/// reap `target` if it will not go — the seat holder the caller found
+/// before deciding to stop it, if it found one. A daemon that claims the
+/// seat after that was not asked to stop, and is left alone; choosing the
+/// target once, where the decision is made, is what keeps it so.
+///
+/// On Windows `target` is not used: there is no seat to ask, only the
+/// pidfile, and that is read here, just before the daemon is asked. A daemon
+/// writes its pid after it opens its endpoint, so a record read any earlier
+/// (before the caller asked for the version, say) can be a previous
+/// daemon's while the request goes to the next one; the reap there would
+/// then aim at the previous one, or at whatever has its pid now, and miss
+/// the one that was asked.
+pub fn stop_target(target: Option<u32>) -> Stopped {
     use std::io::Write as _;
 
     daemon_generation_moved();
+    #[cfg(not(unix))]
+    let target = {
+        let _ = target;
+        daemon_to_stop()
+    };
 
-    // Read the pid before asking the daemon to die: the endpoint disappearing
-    // is not the same event as the process releasing its image — the gap
-    // between them is exactly where an installer starts replacing files that
-    // are still locked — and an old build's shutdown still deletes the pidfile
-    // before the process is gone, so this is the last moment the pid is
-    // guaranteed readable. When the pidfile is already gone (#667), the pid
-    // recorded in the singleton lock file is the remaining name for a
-    // survivor that is still holding the seat.
-    let recorded = pidfile::read()
-        .or_else(crate::daemon::singleton::holder_pid)
-        .filter(|&pid| pid > 4 && pid != std::process::id());
+    // The pid comes from before the daemon was asked to die: the endpoint
+    // disappearing is not the same event as the process releasing its image
+    // — the gap between them is exactly where an installer starts replacing
+    // files that are still locked — and an old build's shutdown still deletes
+    // the pidfile before the process is gone, so before is the last moment
+    // the pid is guaranteed readable.
+    let recorded = target.filter(|&pid| pid != std::process::id());
 
+    // `connect_now`: a daemon that has stopped accepting must not hold the
+    // stop up before it gets to the reap, which is what such a daemon needs.
     let mut asked = false;
-    if let Ok(mut stream) = transport::connect() {
-        if ClientMsg::Shutdown.encode(&mut stream).is_ok() {
-            let _ = stream.flush();
-            asked = true;
-            let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-            while Instant::now() < deadline && transport::connect().is_ok() {
-                std::thread::sleep(POLL_INTERVAL);
-            }
+    if let Ok(mut stream) = transport::connect_now()
+        && ClientMsg::Shutdown.encode(&mut stream).is_ok()
+    {
+        let _ = stream.flush();
+        asked = true;
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while Instant::now() < deadline && transport::connect_now().is_ok() {
+            std::thread::sleep(POLL_INTERVAL);
         }
     }
 
@@ -1098,8 +1550,107 @@ pub fn stop() {
     // (#653).
     reap_recorded_daemon(recorded);
 
-    if transport::endpoint_exists() {
-        transport::remove_stale_endpoint();
+    if remove_endpoint_if_unserved() {
+        return Stopped::Free;
+    }
+    #[cfg(unix)]
+    {
+        use crate::daemon::singleton::Seat;
+        match crate::daemon::singleton::seat_among(recorded.as_slice()) {
+            Seat::Free => Stopped::Free,
+            Seat::HeldBy(pid) => match recorded {
+                Some(target) if target == pid => Stopped::Held(Some(pid)),
+                Some(_) => Stopped::Replaced(pid),
+                None => Stopped::Unrecognised(pid),
+            },
+            Seat::HeldByUnnamed => Stopped::Held(None),
+        }
+    }
+    #[cfg(not(unix))]
+    Stopped::Held(None)
+}
+
+/// The daemon [`stop`] is to stop, if it can be named: on unix the process
+/// the kernel says holds this config directory's seat (`singleton::seat`),
+/// and never what a record says alone — a stale record can name a pid the OS
+/// has since given to another directory's daemon. On Windows the pidfile,
+/// which the reap there checks by name.
+pub fn daemon_to_stop() -> Option<u32> {
+    daemon_to_stop_at(crate::daemon::singleton::seat())
+}
+
+/// [`daemon_to_stop`], for a seat the caller has looked at already: the
+/// holder it names. A caller that decides whether to stop on what it sees
+/// after that look (whether the daemon answers, say) passes the seat it saw
+/// first, so that a daemon claiming the seat in between is not the one
+/// chosen. On Windows `seat` cannot be asked, and the pidfile is read now
+/// (and read again by [`stop_target`], which does not take this one).
+pub fn daemon_to_stop_at(seat: crate::daemon::singleton::Seat) -> Option<u32> {
+    // A seat holder is a real process whatever its number: a small pid
+    // namespace gives a daemon 2, 3 or 4. A pidfile is only a record, and on
+    // Windows the low numbers are the system's own.
+    #[cfg(unix)]
+    let pid = match seat {
+        crate::daemon::singleton::Seat::HeldBy(pid) => Some(pid).filter(|&pid| pid > 1),
+        _ => None,
+    };
+    #[cfg(not(unix))]
+    let pid = {
+        let _ = seat;
+        pidfile::read().filter(|&pid| pid > 4)
+    };
+    pid.filter(|&pid| pid != std::process::id())
+}
+
+/// Whether a server answers at this config directory's endpoint by
+/// `deadline`, asked again until then: a version handshake, its connect
+/// failing at once rather than waiting ([`transport::connect_now`]; on
+/// Windows a loopback connect, which has its own half-second bound) and the
+/// rest of the exchange given only the time left. An answer says that a
+/// server of a dialect that has the question serves the directory, not
+/// which process it is.
+pub fn answers_by(deadline: Instant) -> bool {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        if let Ok(mut stream) = transport::connect_now()
+            && let VersionProbe::Speaks(_) =
+                query_daemon_version_by(&mut stream, deadline.min(now + HANDSHAKE_TIMEOUT))
+        {
+            return true;
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// Removes the endpoint a daemon left behind, if no daemon holds this
+/// directory's seat; returns whether none does. A held seat's endpoint is
+/// that daemon's: one that has just claimed the seat, after the daemon this
+/// stop ended, binds it, and unlinking it would leave that daemon serving
+/// nobody.
+fn remove_endpoint_if_unserved() -> bool {
+    #[cfg(unix)]
+    {
+        // Under the free seat, so that no daemon can claim it and bind in
+        // between; after a grace, for a holder that has only just died.
+        let cleaned = crate::daemon::singleton::with_seat_free(|_| {
+            if transport::endpoint_exists() {
+                transport::remove_stale_endpoint();
+            }
+        });
+        // Not taken: held, or the lock file could not be opened to take it.
+        // Only the first means a daemon is still there.
+        cleaned.is_some()
+            || crate::daemon::singleton::seat() == crate::daemon::singleton::Seat::Free
+    }
+    #[cfg(not(unix))]
+    {
+        if transport::endpoint_exists() {
+            transport::remove_stale_endpoint();
+        }
+        true
     }
 }
 
@@ -1128,60 +1679,88 @@ fn wait_for_recorded_exit(_pid: u32, _timeout: Duration) -> bool {
     true
 }
 
-/// `recorded` is a pid the caller captured before asking the daemon to die;
-/// the pidfile is the first fallback, because a shutdown that stalled after
-/// its cleanup may have already deleted it — and the pid in the singleton
-/// lock file is the last one, for the #667 state where the pidfile is gone
-/// entirely but a survivor still holds the seat.
+/// `recorded` is the seat holder the caller found before asking the daemon to
+/// die, if it found one: the daemon to reap, and no other. One that has
+/// claimed the seat since was not asked to stop and has done nothing to
+/// deserve a reap.
+///
+/// Only the process holding this config directory's seat — proven so by the
+/// kernel, not by a record (`singleton::seat`) — is ever signalled. A name is
+/// not enough: every daemon is called `tty7-server` or close to it, and a pid
+/// on record can have gone to another directory's daemon since. What this
+/// gives up: a daemon that holds no seat — a build from before the seat, or
+/// one that could not lock it — is left alone; one whose seat the kernel
+/// cannot tie to a pid is left alone too, records and all.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reap_recorded_daemon(recorded: Option<u32>) {
-    let Some(pid) = recorded
-        .or_else(pidfile::read)
-        .or_else(crate::daemon::singleton::holder_pid)
-    else {
-        return;
+    use crate::daemon::singleton::Seat;
+
+    // `recorded` is asked about by name: an old build deletes its pidfile on
+    // the way out, and a daemon stuck after that is otherwise unnamed.
+    let pid = match crate::daemon::singleton::seat_among(recorded.as_slice()) {
+        Seat::Free => {
+            // Nothing serves this directory, so what the records name is
+            // gone, or is not this directory's daemon.
+            for pid in recorded.into_iter().chain(pidfile::read()) {
+                if pid > 1 && pid != std::process::id() && process_alive(pid as libc::pid_t) {
+                    log::warn!(
+                        "pid {pid} is on record as this config directory's daemon but holds \
+                         no seat here; leaving it alone"
+                    );
+                }
+            }
+            forget_daemon();
+            return;
+        }
+        Seat::HeldByUnnamed => {
+            // The pidfile may be the only thing left that names it: keep it.
+            log::warn!(
+                "this config directory's seat is held by a process that cannot be named; \
+                 leaving it, and every record of it, alone"
+            );
+            return;
+        }
+        Seat::HeldBy(pid) => pid,
     };
-    if pid <= 1 || pid == std::process::id() {
-        clear_daemon_records();
+    if pid == std::process::id() {
         return;
     }
-    if !process_alive(pid as libc::pid_t) {
-        clear_daemon_records();
+    if recorded != Some(pid) {
+        log::info!(
+            "pid {pid} holds the seat now, and is not the daemon this was asked to stop; \
+             leaving it alone"
+        );
         return;
     }
     match process_identity(pid as libc::pid_t) {
         ProcessIdentity::OurDaemon => {
             log::warn!("reaping unreachable daemon (pid {pid}); its sessions will be hung up");
-            if !reap_process(pid as libc::pid_t) {
-                // The pid is the only handle left on the survivor; keep the
-                // file so the next attempt still has someone to reap.
-                return;
+            if reap_seat_holder(pid) {
+                forget_daemon();
             }
         }
-        // The recorded pid now belongs to some unrelated program: the record
-        // is stale, not the process.
-        ProcessIdentity::Foreign => {}
-        ProcessIdentity::Unknown => {
-            // Alive but unnameable. Deleting the record here is what used to
-            // strand the machine (#667): the pid is the only handle on
-            // whatever this is, so it must outlive this attempt.
-            log::warn!(
-                "recorded daemon pid {pid} is alive but its executable cannot be identified; \
-                 keeping its record and leaving it alone"
-            );
-            return;
-        }
+        ProcessIdentity::Foreign => log::warn!(
+            "pid {pid} holds this config directory's seat but is not named like a tty7 \
+             server; leaving it alone"
+        ),
+        // Alive, holding the seat, unnameable. The pid is the only handle on
+        // whatever this is (#667), so every record of it stays.
+        ProcessIdentity::Unknown => log::warn!(
+            "pid {pid} holds this config directory's seat but its executable cannot be \
+             identified; leaving it alone"
+        ),
     }
-    clear_daemon_records();
 }
 
-/// Clears both records of a daemon the reap has confirmed dealt with — the
-/// pidfile, and the pid in the lock file (which is only touched if the seat
-/// is actually free; see `clear_record_if_free`).
+/// Clears the records of a daemon that is gone: the pidfile and the lock
+/// file's pid, under the free seat (`singleton::with_seat_free`), so that
+/// a daemon which has claimed the seat since keeps its own.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn clear_daemon_records() {
-    pidfile::remove();
-    crate::daemon::singleton::clear_record_if_free();
+fn forget_daemon() {
+    let _ = crate::daemon::singleton::with_seat_free(|lock| {
+        pidfile::remove();
+        let _ = lock.set_len(0);
+    });
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1208,10 +1787,30 @@ fn process_identity(pid: libc::pid_t) -> ProcessIdentity {
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .or_else(|| process_comm(pid));
     match named {
-        Some(name) if is_reapable_daemon_name(&name) => ProcessIdentity::OurDaemon,
+        Some(name) if is_reapable_daemon_name(&name) || is_installed_server_name(&name) => {
+            ProcessIdentity::OurDaemon
+        }
         Some(_) => ProcessIdentity::Foreign,
         None => ProcessIdentity::Unknown,
     }
+}
+
+/// A server installed onto a remote machine, named after the dialect it
+/// speaks (`tty7-server-c12p6`, see `install::asset`). On Linux the comm name
+/// keeps 15 bytes of it, `tty7-server-c12`, which still matches.
+///
+/// Any name with something after `tty7-server-` passes: the dialect is not
+/// checked, and a binary of another program named that way would pass too.
+/// The seat is what tells ours apart, not the name.
+///
+/// Only for [`process_identity`], whose callers have already established that
+/// the process holds this config directory's seat: that is what makes an
+/// older dialect's server, which a remote restart has to be able to stop, as
+/// much ours as one of this build's names.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_installed_server_name(name: &str) -> bool {
+    name.strip_prefix("tty7-server-")
+        .is_some_and(|dialect| !dialect.is_empty())
 }
 
 #[cfg(target_os = "macos")]
@@ -1240,13 +1839,30 @@ fn process_comm(pid: libc::pid_t) -> Option<String> {
     (!comm.is_empty()).then(|| comm.to_string())
 }
 
-/// Whether the process is gone by the end.
+/// SIGTERM, then SIGKILL, the daemon holding this directory's seat. Whether
+/// it has let the seat go by the end.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn reap_process(pid: libc::pid_t) -> bool {
-    if signal_and_await_exit(pid, libc::SIGTERM, REAP_TERM_TIMEOUT) {
+fn reap_seat_holder(pid: u32) -> bool {
+    let process = pid as libc::pid_t;
+    if signal_and_await_exit(process, libc::SIGTERM, REAP_TERM_TIMEOUT) {
         return true;
     }
-    if signal_and_await_exit(pid, libc::SIGKILL, REAP_KILL_TIMEOUT) {
+    // Asked again before the kill: the daemon may have exited at the last
+    // moment and its pid gone to another process since. Asked about by
+    // name, so that a holder whose records are gone is still found.
+    if crate::daemon::singleton::seat_among(&[pid]) != crate::daemon::singleton::Seat::HeldBy(pid) {
+        return true;
+    }
+    if !matches!(
+        process_identity(pid as libc::pid_t),
+        ProcessIdentity::OurDaemon
+    ) {
+        log::warn!(
+            "pid {pid} holds the seat but is no longer named like a tty7 server; not killing it"
+        );
+        return false;
+    }
+    if signal_and_await_exit(process, libc::SIGKILL, REAP_KILL_TIMEOUT) {
         return true;
     }
     log::error!("daemon pid {pid} survived SIGKILL; leaving it behind");
@@ -1868,6 +2484,25 @@ mod exe_name_tests {
                 !is_reapable_daemon_name(name),
                 "{name:?} must be protected from the reap"
             );
+        }
+    }
+
+    /// A seat holder's name is checked by `process_identity`, which also takes
+    /// the servers a remote install names after their dialect, an older
+    /// dialect's included, and the 15 bytes of one Linux keeps as its comm.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_installed_servers_dialect_name_is_ours_when_it_holds_the_seat() {
+        for name in ["tty7-server-c12p6", "tty7-server-c9p9", "tty7-server-c12"] {
+            assert!(is_installed_server_name(name), "{name}");
+        }
+        for name in [
+            "tty7-server-",
+            "tty7-server",
+            "tty7-serverx",
+            "x-tty7-server-c1p1",
+        ] {
+            assert!(!is_installed_server_name(name), "{name:?}");
         }
     }
 
