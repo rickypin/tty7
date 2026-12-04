@@ -7,7 +7,7 @@ use serde_json::json;
 use tty7_core::client::PaneClient;
 use tty7_core::core::config;
 use tty7_core::daemon::protocol::FEATURE_HANDOFF;
-use tty7_core::daemon::spawn;
+use tty7_core::daemon::spawn::{self, Stopped};
 
 use crate::commands::{Outcome, Report};
 
@@ -35,16 +35,25 @@ fn running() -> bool {
 /// endpoint these verbs reach and the one `tty7 status` reports on are one and
 /// the same by construction.
 pub fn start() -> Result<Outcome> {
+    // Settled before the server is asked anything, as in `stop`.
+    start_reaping(spawn::daemon_to_stop())
+}
+
+/// [`start`], reaping `target` if nobody answers: the daemon to stop the
+/// caller chose before it last asked whether a server answers, if it found
+/// one ([`spawn::reap_stranded_target`]).
+fn start_reaping(target: Option<u32>) -> Result<Outcome> {
     if running() {
         return report(
             "the server is already running",
             json!({ "started": false, "running": true }),
         );
     }
-    // Nobody answered, so whatever is recorded or still holding the server
-    // seat is a stranded process (#667) — left alone it would make the spawn
-    // below stand down and time out with nothing to show for it.
-    spawn::reap_stranded();
+    // Nobody answered, so what held the server seat before the asking is a
+    // stranded process (#667) — left alone it would make the spawn below
+    // stand down and time out with nothing to show for it. A daemon that has
+    // claimed the seat since was not found stranded, and is left alone.
+    spawn::reap_stranded_target(target);
     let exe = server_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.arg("--daemon");
@@ -95,42 +104,78 @@ pub fn start() -> Result<Outcome> {
 }
 
 pub fn stop() -> Result<Outcome> {
+    use tty7_core::daemon::singleton::{Seat, seat};
+
+    // What to stop is settled before the server is asked anything. The
+    // version probe below can wait on a holder that is going away by itself,
+    // and a daemon that claims the seat meanwhile is not what this command
+    // set out to stop: chosen after the probe, it would be the one stopped.
+    // (On Windows there is no seat to look at, and `stop_target` reads the
+    // pidfile itself, just before it asks.)
+    let found = seat();
+    let target = spawn::daemon_to_stop_at(found);
     if !running() {
         // Answering nothing is not the same as being gone: a stranded server
         // (#667) still holds the seat, and stop is the verb people reach for
         // to clear it. Only a free seat means there is truly nothing to stop.
-        let Some(stranded) = tty7_core::daemon::singleton::holder_pid() else {
+        // A seat held by a process nothing names is still held: not "not
+        // running", and nothing `stop` can reap either.
+        if found == Seat::Free {
             return report(
                 "the server is not running",
                 json!({ "stopped": false, "running": false }),
             );
-        };
-        spawn::stop();
-        // Compared against the pid, not mere occupancy: a fresh daemon may
-        // legitimately claim the freed seat in this very window, and it is
-        // not the thing this command failed to stop.
-        if tty7_core::daemon::singleton::holder_pid() == Some(stranded) {
-            bail!(
-                "the stranded server could not be reaped{}",
-                spawn::seat_holder_note()
-            );
         }
-        return report(
-            format!("stopped a stranded server (pid {stranded})"),
-            json!({ "stopped": true, "stranded": true, "pid": stranded }),
-        );
+        return match spawn::stop_target(target) {
+            Stopped::Free => report(
+                match target {
+                    Some(pid) => format!("stopped a stranded server (pid {pid})"),
+                    None => "stopped a stranded server".to_string(),
+                },
+                json!({ "stopped": true, "stranded": true, "pid": target }),
+            ),
+            Stopped::Replaced(by) => report(
+                format!("stopped a stranded server; pid {by} has claimed the seat since"),
+                json!({ "stopped": true, "stranded": true, "pid": target, "replaced_by": by }),
+            ),
+            held @ (Stopped::Held(_) | Stopped::Unrecognised(_)) => {
+                bail!("the stranded server could not be reaped{}", held.note())
+            }
+        };
     }
-    spawn::stop();
+    match spawn::stop_target(target) {
+        Stopped::Free => {
+            stopped_for_good()?;
+            report("stopped", json!({ "stopped": true }))
+        }
+        Stopped::Replaced(by) => report(
+            format!("stopped; pid {by} has claimed the seat since"),
+            json!({ "stopped": true, "replaced_by": by }),
+        ),
+        held @ (Stopped::Held(_) | Stopped::Unrecognised(_)) => {
+            bail!("the server did not shut down on request{}", held.note())
+        }
+    }
+}
+
+/// After a stop that found the seat free, whether the server really is gone.
+/// On unix the free seat says so. On Windows the stop cannot ask who holds
+/// the seat and always finds it free, so whether a server still answers is
+/// what tells.
+fn stopped_for_good() -> Result<()> {
+    #[cfg(not(unix))]
     if running() {
         bail!("the server did not shut down on request");
     }
-    report("stopped", json!({ "stopped": true }))
+    Ok(())
 }
 
 pub fn restart(hard: bool) -> Result<Outcome> {
+    // Settled before the version probe, as in `stop`.
+    let target = spawn::daemon_to_stop();
     let client = PaneClient::local();
     let Ok(old) = client.version() else {
-        return start();
+        return start_reaping(target);
     };
     if !hard && old.has_feature(FEATURE_HANDOFF) {
         return restart_in_place(&client, &old);
@@ -139,16 +184,50 @@ pub fn restart(hard: bool) -> Result<Outcome> {
     // Windows, or a build from before the handoff existed. Stopping is the
     // only restart that daemon has — and the report has to own that, because
     // the default restart's promise is sessions kept.
-    spawn::stop();
-    if running() {
-        bail!("the server did not shut down on request");
-    }
     let how = if hard {
         "stopped and started"
     } else {
         "stopped and started (this server cannot restart in place)"
     };
-    match start()? {
+    match spawn::stop_target(target) {
+        // The daemon found before is gone and the seat was free: a daemon
+        // holding it by the time `start` looks claimed it since, and is not
+        // reaped (`start_reaping`, at nobody).
+        Stopped::Free => stopped_for_good()?,
+        // Another daemon has claimed the seat since, and whoever started it
+        // has done the starting. `start` would take it for stranded while it
+        // has not answered yet, and reap it; it is waited for instead.
+        //
+        // Asked with a handshake bounded by the time left: a connect or read
+        // with no bound would wait on a successor that has wedged for good.
+        // An answer is from whichever server serves the directory by then,
+        // which need not be pid `by` any more.
+        Stopped::Replaced(by) => {
+            if !spawn::answers_by(Instant::now() + START_TIMEOUT) {
+                bail!(
+                    "the server stopped; pid {by} has claimed the server seat since, and no \
+                     server answered within {START_TIMEOUT:?} — pid {by} was not started \
+                     here, and was left alone"
+                );
+            }
+            return report(
+                format!(
+                    "stopped; sessions ended; pid {by} has claimed the seat since, and a server \
+                     answers"
+                ),
+                json!({
+                    "restarted": true,
+                    "in_place": false,
+                    "sessions_kept": false,
+                    "replaced_by": by,
+                }),
+            );
+        }
+        held @ (Stopped::Held(_) | Stopped::Unrecognised(_)) => {
+            bail!("the server did not shut down on request{}", held.note())
+        }
+    }
+    match start_reaping(None)? {
         Outcome::Report(r) => report(
             format!("{how}; sessions ended; {}", r.human),
             json!({
@@ -221,7 +300,7 @@ fn restart_in_place(
     // held seat is the handed-off daemon still coming up, carrying every
     // session. `start` would grant it one second of grace and then reap it —
     // ending exactly the sessions this command promised to keep.
-    if tty7_core::daemon::singleton::holder_pid().is_some() {
+    if tty7_core::daemon::singleton::seat() != tty7_core::daemon::singleton::Seat::Free {
         bail!(
             "the server took the handoff but has not started answering within \
              {START_TIMEOUT:?} — it still holds the server seat, so its sessions may yet \
@@ -229,8 +308,10 @@ fn restart_in_place(
         );
     }
     // The seat is free: it went down mid-handoff, and its sessions with it;
-    // what is left to restore is a serving endpoint.
-    match start()? {
+    // what is left to restore is a serving endpoint. A daemon holding the
+    // seat by the time `start` looks has claimed it since, and is not reaped
+    // (`start_reaping`, at nobody).
+    match start_reaping(None)? {
         Outcome::Report(r) => report(
             format!(
                 "the server went away during the handoff, ending its sessions; {}",

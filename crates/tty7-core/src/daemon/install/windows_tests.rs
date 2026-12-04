@@ -30,6 +30,7 @@ fn ours() -> RemoteProtocol {
         control: CONTROL,
         protocol: PROTOCOL,
         build: VERSION.to_string(),
+        stop_instance: false,
     }
 }
 
@@ -632,6 +633,7 @@ fn another_builds_daemon_is_reported_in_the_installers_spelling() {
             control: 2,
             protocol: 4,
             build: "26.8.1".into(),
+            stop_instance: false,
         },
     );
     let release = Release::new();
