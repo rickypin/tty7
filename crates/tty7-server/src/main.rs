@@ -21,7 +21,7 @@ OPTIONS:
       --control-sock <p>    Use <p> as the control socket instead of the default
     --stop                Ask the running daemon to shut down, and wait for it
     --stop-instance       The same, and fail if a daemon still holds this
-                          config directory afterwards
+                          config directory afterwards (not on Windows)
     --config-dir <dir>    Use <dir> for the socket, config and session files
     --protocol            Print the dialects this binary speaks, as JSON
     -V, --version         Print the version and exit
@@ -69,14 +69,27 @@ fn main() -> ExitCode {
         .iter()
         .any(|a| a == tty7_core::daemon::install::STOP_INSTANCE_FLAG)
     {
-        if tty7_core::daemon::spawn::stop() {
-            return ExitCode::SUCCESS;
+        #[cfg(unix)]
+        {
+            if tty7_core::daemon::spawn::stop() {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "tty7-server: a daemon still holds this config directory{}",
+                tty7_core::daemon::spawn::seat_holder_note()
+            );
+            return ExitCode::FAILURE;
         }
-        eprintln!(
-            "tty7-server: a daemon still holds this config directory{}",
-            tty7_core::daemon::spawn::seat_holder_note()
-        );
-        return ExitCode::FAILURE;
+        // Windows has no seat to check, so a 0 here could not mean what the
+        // flag promises. Its restart uses `--stop`.
+        #[cfg(not(unix))]
+        {
+            eprintln!(
+                "tty7-server: {} is not available on this platform; use --stop",
+                tty7_core::daemon::install::STOP_INSTANCE_FLAG
+            );
+            return ExitCode::FAILURE;
+        }
     }
     // Older clients' restart, and Windows': always succeeds.
     if args.iter().any(|a| a == "--stop") {

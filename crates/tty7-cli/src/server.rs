@@ -99,24 +99,40 @@ pub fn stop() -> Result<Outcome> {
         // Answering nothing is not the same as being gone: a stranded server
         // (#667) still holds the seat, and stop is the verb people reach for
         // to clear it. Only a free seat means there is truly nothing to stop.
-        let Some(stranded) = tty7_core::daemon::singleton::holder_pid() else {
-            return report(
-                "the server is not running",
-                json!({ "stopped": false, "running": false }),
-            );
+        use tty7_core::daemon::singleton::{Seat, seat, seat_among};
+
+        // A seat held by a process nothing names is still held: not "not
+        // running", and nothing `stop` can reap either.
+        let stranded = match seat() {
+            Seat::Free => {
+                return report(
+                    "the server is not running",
+                    json!({ "stopped": false, "running": false }),
+                );
+            }
+            Seat::HeldBy(pid) => Some(pid),
+            Seat::HeldByUnnamed => None,
         };
         spawn::stop();
         // Compared against the pid, not mere occupancy: a fresh daemon may
         // legitimately claim the freed seat in this very window, and it is
         // not the thing this command failed to stop.
-        if tty7_core::daemon::singleton::holder_pid() == Some(stranded) {
+        let still_held = match seat_among(stranded.as_slice()) {
+            Seat::Free => false,
+            Seat::HeldBy(pid) => Some(pid) == stranded,
+            Seat::HeldByUnnamed => stranded.is_none(),
+        };
+        if still_held {
             bail!(
                 "the stranded server could not be reaped{}",
                 spawn::seat_holder_note()
             );
         }
         return report(
-            format!("stopped a stranded server (pid {stranded})"),
+            match stranded {
+                Some(pid) => format!("stopped a stranded server (pid {pid})"),
+                None => "stopped a stranded server".to_string(),
+            },
             json!({ "stopped": true, "stranded": true, "pid": stranded }),
         );
     }
@@ -221,7 +237,7 @@ fn restart_in_place(
     // held seat is the handed-off daemon still coming up, carrying every
     // session. `start` would grant it one second of grace and then reap it —
     // ending exactly the sessions this command promised to keep.
-    if tty7_core::daemon::singleton::holder_pid().is_some() {
+    if tty7_core::daemon::singleton::seat() != tty7_core::daemon::singleton::Seat::Free {
         bail!(
             "the server took the handoff but has not started answering within \
              {START_TIMEOUT:?} — it still holds the server seat, so its sessions may yet \

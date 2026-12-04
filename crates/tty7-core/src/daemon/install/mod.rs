@@ -380,11 +380,13 @@ pub const PROTOCOL_FLAG: &str = "--protocol";
 /// directory, and no other ([`Installer::cycle_daemon`]): exits 0 only if no
 /// daemon holds that directory's seat by the end.
 ///
-/// A flag of its own, not `--stop`, which every build since the remote
-/// install began accepts and older ones carry out by a pidfile and a name: a
+/// A flag of its own, not `--stop`, which the first remote installs did not
+/// have at all and which older builds carry out by a pidfile and a name: a
 /// stale pidfile there can name another process called `tty7-server-*`, and
 /// one build always reports success. A build that predates this flag does not
 /// know it and fails, and the restart stops there rather than trusting it.
+/// Unix only: on Windows, where there is no seat to check, the server refuses
+/// it, and the restart still uses `--stop`.
 pub const STOP_INSTANCE_FLAG: &str = "--stop-instance";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
