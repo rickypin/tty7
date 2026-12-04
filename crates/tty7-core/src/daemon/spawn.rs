@@ -689,13 +689,25 @@ impl ByDeadline<'_> {
     /// The time left, set as the stream's timeouts. A zero timeout is
     /// refused, and would mean none if it were not: past the deadline the
     /// exchange is over instead.
+    ///
+    /// macOS refuses to set a timeout (`EINVAL`) on a socket whose peer has
+    /// shut down, as a daemon does once it has answered: the reply is then
+    /// all in the buffer, a read cannot block on it, and the exchange reads
+    /// on. Failing there instead left every answer unheard on macOS, the
+    /// second read of a reply coming after the daemon had closed.
     fn time_left(&mut self) -> io::Result<()> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
         }
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.set_write_timeout(Some(left))
+        match self
+            .stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| self.stream.set_write_timeout(Some(left)))
+        {
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            set => set,
+        }
     }
 }
 

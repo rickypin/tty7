@@ -384,8 +384,8 @@ pub const PROTOCOL_FLAG: &str = "--protocol";
 /// and a name: a stale pidfile there can name another process called
 /// `tty7-server-*`, and one build always reports success. A server that
 /// predates this flag (upstream's releases among them) says so on
-/// `--protocol`, and the restart stops it with its own `--stop` instead
-/// ([`Installer::cycle_daemon`]). Unix only: on Windows, where who holds the
+/// `--protocol`, and the restart stops it as it always did
+/// ([`TERMINATE_RUNNING_COMMAND`]). Unix only: on Windows, where who holds the
 /// seat cannot be asked, the server refuses it, and the restart still uses
 /// `--stop`.
 pub const STOP_INSTANCE_FLAG: &str = "--stop-instance";
@@ -1324,13 +1324,13 @@ impl<'a> Installer<'a> {
     /// survivor.
     ///
     /// A server that predates the flag (upstream's releases among them) is
-    /// asked with its own `<binary> --stop`, as Windows always is. That goes
-    /// by the directory's pidfile and a process name, which a stale pidfile
-    /// can lead astray, and some builds report success whatever happened, so
-    /// its exit status decides nothing: whether a daemon still serves the
-    /// directory afterwards does. It is still the far end's own directory
-    /// that is asked about. The restart used to send SIGTERM to every
-    /// `tty7-server-*` started with `--daemon` on the machine.
+    /// stopped as every restart before the flag stopped it: SIGTERM to every
+    /// `tty7-server-*` started with `--daemon` on the machine
+    /// ([`TERMINATE_RUNNING_COMMAND`]). Not that server's own `--stop`: after
+    /// its shutdown request it removes the directory's pidfile and endpoint,
+    /// which a daemon another client started in the meantime may already
+    /// have made its own. The command always exits 0, so whether a daemon
+    /// still serves the directory afterwards is what decides.
     fn cycle_daemon(
         &self,
         paths: &RemotePaths,
@@ -1344,11 +1344,12 @@ impl<'a> Installer<'a> {
             RemotePlatform::Unix => {
                 log::warn!(
                     "remote {}: the installed server ({}) does not know {STOP_INSTANCE_FLAG}; \
-                     asking it to stop with its own --stop, which goes by its pidfile",
+                     stopping it as before, with SIGTERM to every tty7-server daemon on the \
+                     machine",
                     self.host,
                     spoken.build,
                 );
-                unix_pidfile_stop_command(&paths.binary)
+                under_sh(TERMINATE_RUNNING_COMMAND)
             }
             RemotePlatform::Windows => windows_host::stop_command(&paths.binary),
         };
@@ -1384,17 +1385,6 @@ impl<'a> Installer<'a> {
             if Instant::now() >= deadline {
                 return Err(InstallError::Launch {
                     reason: match &stop_failure {
-                        // On unix only the `--stop` fallback gets here
-                        // with a failure. A same-dialect server from before
-                        // `--stop` knows neither flag; the server an update
-                        // puts there has `--stop` at least, and runs this
-                        // stop in its place.
-                        Some(reason) if paths.platform == RemotePlatform::Unix => format!(
-                            "the running remote daemon did not stop within {shutdown_timeout:?}, \
-                             and the command asking it to stop failed: {reason}. A server \
-                             older than --stop cannot be asked to stop; updating the remote \
-                             server puts one there that can"
-                        ),
                         Some(reason) => format!(
                             "the running remote daemon did not stop within {shutdown_timeout:?}, \
                              and the command asking it to stop failed: {reason}"
@@ -1452,6 +1442,16 @@ impl<'a> Installer<'a> {
 /// out its ten seconds for a daemon nobody had asked to stop.
 const RUNNING_EXE_COMMAND: &str = r#"if [ -d /proc ]; then for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon || continue; printf '%s' "${e% (deleted)}"; break;; esac; done; else ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) printf '%s' "$e"; break;; esac;; esac; done; fi; true"#;
 
+/// How a unix far end whose server predates [`STOP_INSTANCE_FLAG`] is
+/// stopped, as every restart before the flag stopped it
+/// ([`Installer::cycle_daemon`]): [`RUNNING_EXE_COMMAND`]'s twin, signalling
+/// instead of printing — and signalling *every* daemon it finds rather than
+/// stopping at the first, so that an older dialect's daemon left running
+/// beside ours is stopped too. Every daemon on the machine, that is, whatever
+/// config directory it serves; [`STOP_INSTANCE_FLAG`] is what stops only the
+/// far end's own.
+const TERMINATE_RUNNING_COMMAND: &str = r#"if [ -d /proc ]; then for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon && kill -TERM "${p#/proc/}" 2>/dev/null;; esac; done; else ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) kill -TERM "$pid" 2>/dev/null;; esac;; esac; done; fi; true"#;
+
 /// Starts the line [`Installer::quick_prove`]'s script prints once the server
 /// answered, so nothing a login script prints can pass for it.
 const QUICK_PROVE_MARK: &str = "tty7-quick-prove ";
@@ -1461,12 +1461,6 @@ const QUICK_PROVE_MARK: &str = "tty7-quick-prove ";
 /// login shell that parses an SSH `exec` need not be POSIX.
 pub(crate) fn unix_stop_command(binary: &str) -> String {
     under_sh(&format!("{} {STOP_INSTANCE_FLAG}", shell_quote(binary)))
-}
-
-/// How a unix far end whose server predates [`STOP_INSTANCE_FLAG`] is asked
-/// to stop: its own `--stop`, by its pidfile ([`Installer::cycle_daemon`]).
-pub(crate) fn unix_pidfile_stop_command(binary: &str) -> String {
-    under_sh(&format!("{} --stop", shell_quote(binary)))
 }
 
 /// The two files a launch writes beside the server binary. Named here because
