@@ -228,6 +228,7 @@ fn allowed() { let _ = std::fs::create_dir_all("l"); }
 // let _ = std::fs::read("only in a comment");
 fn half_allowed() { let _ = std::fs::create_dir_all("m"); let _ = std::fs::read("n"); }
 fn longer_name() { let _ = std::fs::create_dir_all_of("p"); }
+fn prefixed() { let _ = local_std::fs::create_dir_all("q"); }
 EOF
     printf '// note\r#![cfg(test)]\ntype ProdE = std::fs::File;\n' >"$dir/cr.rs" || exit 1
     printf '#!/bin/true ; #![cfg(test)]\ntype ProdF = std::fs::File;\n' >"$dir/shebang.rs" || exit 1
@@ -237,18 +238,22 @@ EOF
     printf '#! /* a /* b */ a */ [allow(dead_code)] type ProdH = std::fs::File;\n' >"$dir/shebangnested.rs" || exit 1
     printf '#! /** doc */ [cfg(test)]\ntype ProdI = std::fs::File;\n' >"$dir/shebangdoc.rs" || exit 1
     printf '\xef\xbb\xbf#!/bin/true ; #![cfg(test)]\ntype ProdJ = std::fs::File;\n' >"$dir/bom.rs" || exit 1
+    # U+0301 continues the identifier `cafe\u{301}std`, so the allowed text inside it is not a match.
+    printf 'fn f() { let _ = cafe\xcc\x81std::fs::create_dir_all("r"); }\n' >"$dir/combining.rs" || exit 1
     # U+0085 is Rust whitespace, not part of `match`, so `r#"` opens a raw string.
     printf 'fn f() {\n    match\xc2\x85r#""//"# { _ => drop(std::fs::read("o")) }\n}\n' >"$dir/nel.rs" || exit 1
     printf '#![cfg(test)]\nfn only_in_tests() { let _ = std::fs::read("z"); }\n' >"$dir/inner.rs" || exit 1
 
     status=0
-    got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$dir/mixed.rs|std::fs::create_dir_all" \
+    allow="$dir/mixed.rs|std::fs::create_dir_all
+$dir/combining.rs|std::fs::create_dir_all"
+    got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$allow" \
         "$dir/mixed.rs" "$dir/cr.rs" "$dir/shebang.rs" "$dir/nul.rs" "$dir/shebangnested.rs" \
-        "$dir/shebangdoc.rs" "$dir/bom.rs" "$dir/nel.rs" "$dir/inner.rs") || status=$?
+        "$dir/shebangdoc.rs" "$dir/bom.rs" "$dir/combining.rs" "$dir/nel.rs" "$dir/inner.rs") || status=$?
     [ "$status" -eq 1 ] || fail_self_test "the fixtures scanned with status $status, want 1"
     got=$(printf '%s\n' "$got" | sed -E 's|^.*/([a-z]+)\.rs:([0-9]+):.*$|\1:\2|' | tr '\n' ' ') ||
         fail_self_test "could not list the hits"
-    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 mixed:67 mixed:68 cr:2 shebang:2 nul:2 shebangnested:1 shebangdoc:2 bom:2 nel:2 "
+    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 mixed:67 mixed:68 mixed:69 cr:2 shebang:2 nul:2 shebangnested:1 shebangdoc:2 bom:2 combining:1 nel:2 "
     [ "$got" = "$want" ] || fail_self_test "hits '$got', want '$want'"
 
     # Input it cannot delimit has to stop the scan, for the stated reason.

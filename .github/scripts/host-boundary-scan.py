@@ -335,8 +335,12 @@ def scan_file(path, pattern, allowed):
     return hits
 
 
+IDENT_CHAR = re.compile(IDENT_CONT)
+
+
 def is_ident_char(c):
-    return c == "_" or c.isalnum()
+    """The tokenizer's notion, so a combining mark (U+0301) counts too."""
+    return IDENT_CHAR.fullmatch(c) is not None
 
 
 def has_unexempted_match(code, pattern, allowed):
