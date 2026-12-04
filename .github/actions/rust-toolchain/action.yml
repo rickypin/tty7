@@ -3,6 +3,14 @@ description: >-
   Install the toolchain rust-toolchain.toml names, with clippy and rustfmt, plus
   any extra targets. The channel is read from that file so it lives in one place.
 inputs:
+  path:
+    description: >-
+      Directory of the checkout holding rust-toolchain.toml — the workflows
+      that check tty7 out under `tty7/` pass that. Targets are installed for
+      the toolchain cargo will pick up there, not for whatever the runner's
+      default happens to be.
+    required: false
+    default: "."
   targets:
     description: Extra rustup targets, separated by commas or spaces.
     required: false
@@ -11,13 +19,16 @@ runs:
   using: composite
   steps:
     - shell: bash
+      working-directory: ${{ inputs.path }}
       env:
         TARGETS: ${{ inputs.targets }}
       run: |
         set -euo pipefail
-        channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+        # `tr` first: a Windows checkout with autocrlf leaves a \r after the
+        # closing quote, and `$` would then match nothing.
+        channel=$(tr -d '\r' <rust-toolchain.toml | sed -n 's/^channel *= *"\(.*\)" *$/\1/p')
         if [ -z "$channel" ]; then
-          echo "::error::no channel in rust-toolchain.toml" >&2
+          echo "::error::no channel in $PWD/rust-toolchain.toml" >&2
           exit 1
         fi
         rustup toolchain install "$channel" --profile minimal \
