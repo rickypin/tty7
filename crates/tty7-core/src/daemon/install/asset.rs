@@ -178,8 +178,10 @@ pub fn interned(name: &str) -> &'static str {
 }
 
 /// `version` without its build metadata: the version of the release a
-/// server of `version` is downloaded from ([`release_tag`]), and so of the
-/// server that comes down.
+/// server of `version` is downloaded from ([`release_tag`]). For a fixed
+/// tag that is the version of the server that comes down; the rolling
+/// `nightly` holds whatever was published last, whatever date `version`
+/// gives.
 pub fn release_version(version: &str) -> &str {
     version.split_once('+').map_or(version, |(base, _)| base)
 }

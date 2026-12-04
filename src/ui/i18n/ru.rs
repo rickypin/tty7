@@ -1889,6 +1889,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallPathLabel => "Путь",
         L10nKey::RemoteInstallVersionLabel => "Версия",
         L10nKey::RemoteInstallVersionUnchecked => "неизвестна, не прочитана из файла",
+        L10nKey::RemoteInstallVersionNamedBySource => {
+            "{version} ({asset}), как указано в адресе источника"
+        }
         L10nKey::RemoteInstallSizeLabel => "Размер",
         L10nKey::RemoteInstallFromLabel => "Источник",
         L10nKey::RemoteInstallShaLabel => "SHA-256",

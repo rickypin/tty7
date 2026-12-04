@@ -1417,6 +1417,7 @@ l10n_keys! {
     RemoteInstallPathLabel,
     RemoteInstallVersionLabel,
     RemoteInstallVersionUnchecked,
+    RemoteInstallVersionNamedBySource,
     RemoteInstallSizeLabel,
     RemoteInstallFromLabel,
     RemoteInstallShaLabel,

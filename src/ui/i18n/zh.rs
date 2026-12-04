@@ -1549,6 +1549,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallPathLabel => "路径",
         L10nKey::RemoteInstallVersionLabel => "版本",
         L10nKey::RemoteInstallVersionUnchecked => "未知，未从文件读取",
+        L10nKey::RemoteInstallVersionNamedBySource => "{version} ({asset})，依来源地址所标",
         L10nKey::RemoteInstallSizeLabel => "大小",
         L10nKey::RemoteInstallFromLabel => "来源",
         L10nKey::RemoteInstallShaLabel => "SHA-256",

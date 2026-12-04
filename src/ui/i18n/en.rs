@@ -1660,6 +1660,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteInstallPathLabel => "Path",
         L10nKey::RemoteInstallVersionLabel => "Version",
         L10nKey::RemoteInstallVersionUnchecked => "unknown, not read from the file",
+        L10nKey::RemoteInstallVersionNamedBySource => {
+            "{version} ({asset}), as its source's address names it"
+        }
         L10nKey::RemoteInstallSizeLabel => "Size",
         L10nKey::RemoteInstallFromLabel => "From",
         L10nKey::RemoteInstallShaLabel => "SHA-256",

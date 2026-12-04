@@ -1717,6 +1717,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallPathLabel => "パス",
         L10nKey::RemoteInstallVersionLabel => "バージョン",
         L10nKey::RemoteInstallVersionUnchecked => "不明（ファイルからは読み取っていません）",
+        L10nKey::RemoteInstallVersionNamedBySource => {
+            "{version} ({asset})（取得元のアドレスの表記による）"
+        }
         L10nKey::RemoteInstallSizeLabel => "サイズ",
         L10nKey::RemoteInstallFromLabel => "取得元",
         L10nKey::RemoteInstallShaLabel => "SHA-256",

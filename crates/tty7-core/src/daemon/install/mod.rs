@@ -104,11 +104,13 @@ pub trait AssetFetcher: Send + Sync {
 pub struct LoadedBinary {
     pub bytes: Vec<u8>,
     pub origin: String,
-    /// The version of the server these bytes are, as the consent prompt
-    /// gives it, or empty where nobody has checked: a downloaded server is
-    /// that of its release, which leaves the build metadata out
-    /// ([`asset::release_version`]); a bundled one is not read from the
-    /// file, and can be any build.
+    /// The version these bytes were asked for, or empty where nothing
+    /// says: a downloaded server's is that of the release asked for, which
+    /// leaves the build metadata out ([`asset::release_version`]), and a
+    /// fixed tag's release holds that version, while the rolling `nightly`
+    /// holds whatever was published last; a bundled one is not read from
+    /// the file, and can be any build. The consent prompt gives the
+    /// version only as the source's address names it.
     pub version: String,
 }
 

@@ -540,17 +540,12 @@ impl HostLinks {
 }
 
 pub fn install_detail(request: &InstallRequest) -> String {
-    let version = if version_is_sourced(request) {
-        request.version.as_str()
-    } else {
-        t(L10nKey::RemoteInstallVersionUnchecked)
-    };
     t_fmt(
         L10nKey::RemoteInstallDetail,
         &[
             ("machine", &request.host),
             ("path", &request.remote_path),
-            ("version", &format!("{version} ({})", request.asset)),
+            ("version", &install_version(request)),
             ("size", &human_bytes(request.size_bytes)),
             ("from", &request.source_url),
             ("sha256", &request.sha256),
@@ -564,12 +559,32 @@ pub fn install_detail(request: &InstallRequest) -> String {
     )
 }
 
-/// Whether the request's version is the server's: only for a download from
-/// the release tagged with that version. The daemon fills the version in
+/// The version line: the request's version only where the source's address
+/// names it, and said to be that, not read from the file.
+fn install_version(request: &InstallRequest) -> String {
+    if version_is_sourced(request) {
+        t_fmt(
+            L10nKey::RemoteInstallVersionNamedBySource,
+            &[("version", &request.version), ("asset", request.asset)],
+        )
+    } else {
+        format!(
+            "{} ({})",
+            t(L10nKey::RemoteInstallVersionUnchecked),
+            request.asset
+        )
+    }
+}
+
+/// Whether the source's address names the request's version: a web
+/// address of the release tagged with it. The daemon fills the version in
 /// from what it asked for, not from the file. A daemon of this build leaves
 /// it empty for a server it found on this computer, but one from before
 /// gives its own version for that too, and a rolling release (`nightly`)
 /// is whatever was published last, whatever date the daemon asked with.
+/// The source is a string either way: a daemon from before can name a
+/// local file by a relative path spelled like a web address, so the prompt
+/// says where the version comes from rather than that the file is it.
 fn version_is_sourced(request: &InstallRequest) -> bool {
     !request.version.is_empty()
         && (request.source_url.starts_with("https://") || request.source_url.starts_with("http://"))
@@ -1043,49 +1058,67 @@ mod tests {
         );
     }
 
-    /// The prompt gives a version only where the source says it, in every
-    /// language: not for a server found on this computer, whether the
-    /// daemon left the version empty or (one from before this build) gave
-    /// its own, and not for the rolling nightly, whatever date the daemon
-    /// asked with.
+    /// The prompt gives a version only where the source's address names
+    /// it, in every language, and says that is where it comes from: not for
+    /// a server found on this computer, whether the daemon left the version
+    /// empty or (one from before this build) gave its own, and not for the
+    /// rolling nightly, whatever date the daemon asked with. A relative
+    /// local path spelled like an address, which a daemon from before can
+    /// send, gets no more than a download does: the address's word for it.
     #[test]
     fn the_install_prompt_claims_no_version_it_did_not_read() {
-        let local = |version: &str| InstallRequest {
+        let local = |version: &str, source: &str| InstallRequest {
             version: version.into(),
-            source_url: "/opt/servers/v0.9.1/tty7-server-linux-x86_64-musl".into(),
+            source_url: source.into(),
             remote_path: "/home/me/.local/share/tty7/bin/tty7-server-c12p6".into(),
             ..request()
         };
+        let path = "/opt/servers/v0.9.1/tty7-server-linux-x86_64-musl";
         let nightly = InstallRequest {
             version: "26.7.7-nightly.20261101".into(),
             source_url: "https://github.com/o/r/releases/download/nightly/tty7-server".into(),
             ..request()
         };
+        let spelled_like_an_address = local(
+            "0.9.1",
+            "https://cache/v0.9.1/tty7-server-linux-x86_64-musl",
+        );
         for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
             crate::ui::i18n::set_locale(lang.code);
-            for request in [local(""), local("0.9.1"), nightly.clone()] {
-                let detail = install_detail(&request);
-                assert!(
-                    detail.contains(&format!(
-                        "{} ({})",
-                        t(L10nKey::RemoteInstallVersionUnchecked),
-                        request.asset
-                    )),
-                    "{}: {detail}",
-                    lang.code
-                );
-                if !request.version.is_empty() {
-                    assert!(
-                        !detail.contains(&format!("{} (", request.version)),
-                        "{}: {detail}",
-                        lang.code
-                    );
-                }
+            let version_line = |request: &InstallRequest| {
+                let detail = install_detail(request);
+                let label = format!("{}\u{2003}", t(L10nKey::RemoteInstallVersionLabel));
+                detail
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&label).map(str::to_string))
+                    .unwrap_or_else(|| panic!("{}: no version line in {detail}", lang.code))
+            };
+            let unchecked = format!(
+                "{} (tty7-server-linux-x86_64-musl)",
+                t(L10nKey::RemoteInstallVersionUnchecked)
+            );
+            for request in [local("", path), local("0.9.1", path), nightly.clone()] {
+                assert_eq!(version_line(&request), unchecked, "{}", lang.code);
             }
-            let tagged = install_detail(&request());
-            assert!(
-                tagged.contains("0.9.1 (tty7-server-linux-x86_64-musl)"),
-                "{}: a download from the release tagged with it gives the version: {tagged}",
+            let named = t_fmt(
+                L10nKey::RemoteInstallVersionNamedBySource,
+                &[
+                    ("version", "0.9.1"),
+                    ("asset", "tty7-server-linux-x86_64-musl"),
+                ],
+            );
+            assert!(named.contains("0.9.1 (tty7-server-linux-x86_64-musl)"));
+            assert_eq!(
+                version_line(&request()),
+                named,
+                "{}: a download from the release tagged with it gives the version, as the \
+                 address's",
+                lang.code
+            );
+            assert_eq!(
+                version_line(&spelled_like_an_address),
+                named,
+                "{}",
                 lang.code
             );
         }
