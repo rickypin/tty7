@@ -82,10 +82,8 @@ src/ui/presets.rs|dir.join(format!("{stem}.yaml")).exists()
 src/ui/app.rs|std::fs::create_dir_all
 
 # tty7's own settings file (`config_path("config.json")`), written out if it
-# is missing and then handed to the desktop to open or show; and the gateway's
-# state directory under the same config dir. App state on this machine.
-src/ui/app.rs|!path.exists()
-src/ui/app.rs|Command::new(opener)
+# is missing before it is shown; and the gateway's state directory under the
+# same config dir. App state on this machine.
 src/ui/settings/pages.rs|!path.exists()
 src/ui/settings/mobile.rs|dir.is_dir()
 

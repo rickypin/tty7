@@ -9258,28 +9258,6 @@ impl Tty7App {
         crate::ui::keymap::rebind(cx);
         cx.notify();
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn open_config_file(&self, cx: &Context<Self>) {
-        let Some(path) = crate::core::config::config_path("config.json") else {
-            return;
-        };
-        if !path.exists() {
-            cx.global::<Config>().save();
-        }
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else if cfg!(windows) {
-            "explorer"
-        } else {
-            "xdg-open"
-        };
-        if let Err(e) =
-            tty7_core::core::proc::spawn_reaped(std::process::Command::new(opener).arg(&path))
-        {
-            log::warn!("failed to open {}: {e}", path.display());
-        }
-    }
 }
 
 #[cfg(test)]
