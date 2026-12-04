@@ -19,7 +19,14 @@ all-features = true
 
 [advisories]
 # Each entry needs a reason, and a bd issue that removes it.
-ignore = []
+ignore = [
+    # russh 0.62.2 pins rsa to =0.10.0-rc.18; rsa 0.10.0 has the fix, and
+    # russh 0.65 allows it. Removed by tty7-nw3.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.10.0-rc.18 is pinned by russh 0.62.2. tty7 uses an RSA key only to sign its own SSH client authentication, once per connection, and never decrypts with RSA." },
+    # russh 0.62.2 pins curve25519-dalek to =5.0.0-rc.1; 5.1.0 has the fix,
+    # and russh 0.65 allows it. Removed by tty7-42k.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0-rc.1 is pinned by russh 0.62.2, and is affected only when built on nightly with --cfg curve25519_dalek_backend=\"unstable_avx512\". tty7 builds on the stable toolchain that rust-toolchain.toml pins, without that cfg." },
+]
 
 [licenses]
 # Permissive licenses, plus MPL-2.0 (file-level copyleft: it binds changes to
