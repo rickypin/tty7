@@ -19,14 +19,14 @@
 #      only removes the attribute line itself, leaving the whole test module
 #      behind it in scope; here each top-level test-only item (a test module, a
 #      test-only helper fn) is skipped from its attribute to its end, and
-#      everything around it is scanned. `non-test-lines.py` finds those ends by
-#      tokenizing — comments, strings and raw strings included — because a
-#      line-based guess can be walked past production code by a `}` in a raw
-#      string. This used to stop at the first `#[cfg(test)] mod …` instead, on
-#      the theory that tests come last; they do not, and production code after
-#      a test module (in `terminal/remote.rs`, `ui/tray/mod.rs`, `ui/app.rs`, …)
-#      went unscanned. Input the tokenizer cannot delimit fails the run rather
-#      than being guessed at, and a self-test proves the skipper on every run.
+#      everything around it is scanned; so is code after a test module, which
+#      the first version (stop at the first `#[cfg(test)] mod …`, on the theory
+#      that tests come last) never saw. `host-boundary-scan.py` finds item ends
+#      by tokenizing, comments and literals included, because a line-based
+#      guess can be walked past production code by a `}` in a raw string. It
+#      also blanks comments, so prose neither trips the pattern nor satisfies
+#      the allowlist. Input it cannot delimit fails the run rather than being
+#      guessed at, and a self-test proves the skipping on every run.
 #   2. An explicit allowlist, keyed on (file, pattern) rather than whole files, so
 #      a module exempted for its `.is_absolute()` still trips on a new
 #      `std::fs::`. Every entry carries the reason its paths cannot be remote.
@@ -46,12 +46,13 @@ cd "$(dirname "$0")/../.."
 
 ROOTS=(src/ui src/terminal)
 
-# The forbidden constructs, as extended-regex alternatives.
+# The forbidden constructs, as regex alternatives (Python `re`).
 PATTERN='std::fs::|Command::new\("git"\)|\.canonicalize\(\)|\.is_absolute\(\)'
 
 # Allowlist entries are `<path>|<literal pattern>`, one per line. `<path>|*`
 # exempts a file wholesale (used only for the boundary module itself). The
-# pattern side is matched as a plain substring of the offending line.
+# pattern side is matched as a plain substring of the offending line's code,
+# comments blanked.
 ALLOW=$(
     cat <<'EOF'
 # The host boundary itself: every routed filesystem call lands here by design.
@@ -140,48 +141,21 @@ src/ui/lsp/tests.rs|.canonicalize()
 EOF
 )
 
-# Violations among the given files, one `<file>:<line>:<text>` per line:
-# pattern hits outside test-only items (see non-test-lines.py), minus comment
-# lines and allowlisted lines. Fails when the files could not be read in full —
-# never reports a partial read as clean. A pipeline rather than here-strings,
-# so nothing depends on writable temp space.
-scan() {
-    python3 .github/scripts/non-test-lines.py "$@" |
-        { grep -E "^[^:]+:[0-9]+:.*($PATTERN)" || [ $? -eq 1 ]; } |
-        while IFS= read -r hit; do
-            file=${hit%%:*}
-            rest=${hit#*:}
-            text=${rest#*:}
-            # Prose, not code.
-            case "$(printf '%s' "$text" | sed 's/^[[:space:]]*//')" in '//'*) continue ;; esac
-            if allowed "$file" "$text"; then
-                continue
-            fi
-            printf '%s\n' "$hit"
-        done
+SCAN=.github/scripts/host-boundary-scan.py
+
+fail_self_test() {
+    echo "check-host-boundary: self-test failed: $*" >&2
+    exit 1
 }
 
-allowed() {
-    local file=$1 line=$2 entry path pat
-    while IFS= read -r entry; do
-        case "$entry" in '' | '#'*) continue ;; esac
-        path=${entry%%|*}
-        pat=${entry#*|}
-        [ "$path" = "$file" ] || continue
-        if [ "$pat" = '*' ] || [ "${line#*"$pat"}" != "$line" ]; then
-            return 0
-        fi
-    done <<<"$ALLOW"
-    return 1
-}
-
-# The skipper is the part that can go quietly wrong, so every run proves it on
-# fixtures first. Each shape here once led a line-based skipper past
-# production code, or must not be mistaken for test-only. Run as a subshell
-# whose every step is checked by hand: it is called from an `if`, where
-# `set -e` does not apply.
+# The scanner's test-item skipping is the part that can go quietly wrong, so
+# every run proves it on fixtures first. Each shape below once led a skipper
+# past production code, or must not be mistaken for test-only. The function
+# runs as a subshell and checks every step by hand: it is called from an `if`,
+# where `set -e` does not apply.
 self_test() (
-    dir=$(mktemp -d) && [ -d "$dir" ] || exit 1
+    dir=$(mktemp -d) || exit 1
+    [ -d "$dir" ] || exit 1
     trap 'rm -rf "$dir"' EXIT
     cat >"$dir/mixed.rs" <<'EOF' || exit 1
 fn before() { let _ = std::fs::read("a"); }
@@ -236,27 +210,47 @@ mod example {
 #[cfg(test)]
 const CHARS: [char; 2] = ['{', '"'];
 fn after_chars() { let _ = std::fs::read("k"); }
+#[cfg(test)]
+const A: [char; 2] = ['\u{4_____1}', '['];
+type ProdA = std::fs::File;
+const B: [char; 2] = ['\u{4_____1}', ']'];
+macro_rules! sink { ($($t:tt)*) => {} }
+#[cfg(test)]
+sink! { ""r"\"" }
+type ProdB = std::fs::File;
+// " }
+/*
+// */ type ProdC = std::fs::File;
+type ProdD = std::fs::File; // std::fs::create_dir_all
+fn allowed() { let _ = std::fs::create_dir_all("l"); }
+// let _ = std::fs::read("only in a comment");
 EOF
-    printf '#![cfg(test)]\nfn only_in_tests() { let _ = std::fs::read("l"); }\n' >"$dir/inner.rs" || exit 1
-    got=$(scan "$dir/mixed.rs" "$dir/inner.rs" | cut -d: -f2 | tr '\n' ' ') || {
-        echo "check-host-boundary: self-test failed: the fixtures could not be scanned" >&2
-        exit 1
-    }
-    want="1 11 15 27 29 35 37 40 42 48 52 "
-    if [ "$got" != "$want" ]; then
-        echo "check-host-boundary: self-test failed: hits on lines '$got', want '$want'" >&2
-        exit 1
-    fi
-    # Input it cannot delimit has to fail the scan, not be guessed at.
+    printf '// note\r#![cfg(test)]\ntype ProdE = std::fs::File;\n' >"$dir/cr.rs" || exit 1
+    printf '#!/bin/true ; #![cfg(test)]\ntype ProdF = std::fs::File;\n' >"$dir/shebang.rs" || exit 1
+    printf '//\0\ntype ProdG = std::fs::File;\n' >"$dir/nul.rs" || exit 1
+    printf '#![cfg(test)]\nfn only_in_tests() { let _ = std::fs::read("z"); }\n' >"$dir/inner.rs" || exit 1
+
+    status=0
+    got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$dir/mixed.rs|std::fs::create_dir_all" \
+        "$dir/mixed.rs" "$dir/cr.rs" "$dir/shebang.rs" "$dir/nul.rs" "$dir/inner.rs") || status=$?
+    [ "$status" -eq 1 ] || fail_self_test "the fixtures scanned with status $status, want 1"
+    got=$(printf '%s\n' "$got" | sed -E 's|^.*/([a-z]+)\.rs:([0-9]+):.*$|\1:\2|' | tr '\n' ' ')
+    want="mixed:1 mixed:11 mixed:15 mixed:27 mixed:29 mixed:35 mixed:37 mixed:40 mixed:42 mixed:48 mixed:52 mixed:55 mixed:60 mixed:63 mixed:64 cr:2 shebang:2 nul:2 "
+    [ "$got" = "$want" ] || fail_self_test "hits '$got', want '$want'"
+
+    # Input it cannot delimit has to stop the scan, for the stated reason.
     printf '#[cfg(test)]\nmod t {\n    const S: &str = r#"\n}\n' >"$dir/unterminated.rs" || exit 1
-    printf 'fn f() {}\n}\nfn g() { let _ = std::fs::read("m"); }\n' >"$dir/unbalanced.rs" || exit 1
+    printf '#[cfg(test)]\nmod t {)\ntype P = std::fs::File;\n' >"$dir/mismatched.rs" || exit 1
+    printf 'fn f() {}\n}\nfn g() { let _ = std::fs::read("m"); }\n' >"$dir/stray.rs" || exit 1
     printf 'fn f() {}\n#[cfg(test)]\n' >"$dir/dangling.rs" || exit 1
-    for refused in unterminated unbalanced dangling; do
-        [ -s "$dir/$refused.rs" ] || exit 1
-        if scan "$dir/$refused.rs" >/dev/null 2>&1; then
-            echo "check-host-boundary: self-test failed: $refused.rs was not refused" >&2
-            exit 1
-        fi
+    mkdir "$dir/empty" || exit 1
+    for case in "unterminated.rs|raw string never closes" "mismatched.rs|does not match its opener" \
+        "stray.rs|closes nothing" "dangling.rs|attribute with no item" "empty|no .rs files"; do
+        path=$dir/${case%%|*}
+        status=0
+        err=$(python3 "$SCAN" --pattern "$PATTERN" "$path" 2>&1 >/dev/null) || status=$?
+        [ "$status" -eq 2 ] || fail_self_test "${case%%|*}: status $status, want 2"
+        case $err in *"${case#*|}"*) ;; *) fail_self_test "${case%%|*}: refused with '$err'" ;; esac
     done
 )
 
@@ -268,42 +262,26 @@ if [ "${1:-}" = --self-test ]; then
     exit 0
 fi
 
-# A guard that scans nothing reports success, which is the one failure mode worse
-# than a noisy guard. Fail loudly if a root has moved out from under us, or
-# cannot be listed in full.
-for root in "${ROOTS[@]}"; do
-    if [ ! -d "$root" ]; then
-        echo "check-host-boundary: scan root '$root' does not exist (moved? renamed?)" >&2
-        exit 2
-    fi
-done
-listing=$(find "${ROOTS[@]}" -name '*.rs' | sort) || {
-    echo "check-host-boundary: could not list the scan roots (see above)" >&2
-    exit 2
-}
-files=()
-while IFS= read -r file; do
-    files+=("$file")
-done <<<"$listing"
-scanned=${#files[@]}
-
-if [ "$scanned" -lt 10 ]; then
-    echo "check-host-boundary: only $scanned files scanned — the roots look wrong" >&2
-    exit 2
-fi
-
-found=$(scan "${files[@]}") || {
+# The scanner refuses missing or unlistable roots, and fewer than ten files in
+# all — a guard that scans nothing reports success, the one failure mode worse
+# than a noisy guard.
+status=0
+out=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$ALLOW" --min-files 10 "${ROOTS[@]}") || status=$?
+case $status in
+0)
+    case $out in '' | *[!0-9]*) echo "check-host-boundary: the scanner said '$out', not a file count" >&2; exit 2 ;; esac
+    echo "host boundary clean: $out files in ${ROOTS[*]}, no direct fs/git calls"
+    exit 0
+    ;;
+1)
+    printf '%s\n' "$out" >&2
+    ;;
+*)
     echo "check-host-boundary: the scan did not complete (see above)" >&2
     exit 2
-}
-violations=0
-if [ -n "$found" ]; then
-    printf '%s\n' "$found" >&2
-    violations=$(printf '%s\n' "$found" | wc -l)
-fi
-
-if [ "$violations" -ne 0 ]; then
-    cat >&2 <<'EOF'
+    ;;
+esac
+cat >&2 <<'EOF'
 
 --------------------------------------------------------------------------------
 The GUI reached the filesystem/git directly.
@@ -316,7 +294,4 @@ If the path genuinely cannot be remote — app config, bundled assets, the local
 temp dir — add it to the allowlist in this script with the reason why.
 --------------------------------------------------------------------------------
 EOF
-    exit 1
-fi
-
-echo "host boundary clean: $scanned files in ${ROOTS[*]}, no direct fs/git calls"
+exit 1
