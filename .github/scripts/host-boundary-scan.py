@@ -57,8 +57,9 @@ left in place, it would quietly exempt whatever is written there next.
 the file has no match at all.
 
 Lines are matched one at a time, so a construct the pattern spells across a
-line break (`fs` and `as` on two lines) is not seen; rustfmt, which CI
-enforces, keeps those on one line.
+line break (`fs` and `as` on two lines, or a comment between `p.exists` and
+`()`) is not seen. rustfmt, which CI enforces, joins the usual shapes, but
+not one split by a comment; review of the diff has to catch that.
 """
 
 import argparse
@@ -378,6 +379,9 @@ def blank(line, line_start, spans_and_starts):
 
 
 IDENT_CHAR = re.compile(IDENT_CONT)
+# Characters a scanned path may not contain: `:` and line breaks separate the
+# fields of a hit, and `|` those of an allowlist entry.
+AMBIGUOUS = ":|\n\r"
 
 
 def is_ident_char(c):
@@ -454,8 +458,14 @@ def main():
         allow.setdefault(path, []).append(sub)
         pinned[path, sub] = (entry, int(count) if colon else 1)
 
+    ambiguous = "a ':', '|' or line break in the name would make the output or the allowlist ambiguous"
     files, problems = [], []
     for path in args.paths:
+        # Before the path is looked up, so a name that cannot be scanned is
+        # refused as such whether it exists or not.
+        if any(c in path for c in AMBIGUOUS):
+            problems.append(f"{path!r}: {ambiguous}")
+            continue
         try:
             if os.path.isdir(path):
                 found = rust_files(path)
@@ -469,8 +479,8 @@ def main():
         except Refused as e:
             problems.append(f"{path}: {e}")
     for path in files:
-        if any(c in path for c in ":|\n\r"):
-            problems.append(f"{path!r}: a ':', '|' or line break in the name would make the output or the allowlist ambiguous")
+        if any(c in path for c in AMBIGUOUS):
+            problems.append(f"{path!r}: {ambiguous}")
     if not problems and len(files) < args.min_files:
         problems.append(f"only {len(files)} files to scan, fewer than {args.min_files}: the paths look wrong")
 

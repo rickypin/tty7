@@ -122,8 +122,8 @@ src/ui/settings.rs|std::fs::metadata
 # `~/.zsh_history` &co., and those the shell integration lists in
 # `shell-histfiles`) for the local scope only, and reads and appends to the
 # app's own history files under the local config dir (`history`, and one per
-# remote host in `history.d`). A remote shell's own history files are not
-# read.
+# remote host in `history.d`). A remote shell's own history files are read
+# through its `Host`, not through these calls.
 src/terminal/history.rs:7|std::fs::
 src/terminal/history.rs|p.is_file()
 
@@ -458,16 +458,23 @@ $dir/pinned.rs|t.is_dir() || t.is_file()"
     got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$dir/clean.rs|p.exists()
 $dir/clean.rs|gone.exists()" "$dir/clean.rs") || status=$?
     got=$(printf '%s\n' "$got" | normalize | tr '\n' ' ') || fail_self_test "could not list the hits"
-    [ "$status" -eq 1 ] && [ "$got" = "unused:clean|gone.exists() " ] ||
+    if [ "$status" -ne 1 ] || [ "$got" != "unused:clean|gone.exists() " ]; then
         fail_self_test "a stale entry alone: status $status, '$got'"
-    status=0
-    got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$dir/clean.rs:2|p.exists()" "$dir/clean.rs") || status=$?
-    got=$(printf '%s\n' "$got" | normalize | tr '\n' ' ') || fail_self_test "could not list the hits"
-    [ "$status" -eq 1 ] && [ "$got" = "count:clean|p.exists():1/2 " ] ||
-        fail_self_test "a miscounted entry alone: status $status, '$got'"
+    fi
+    # The largest count there is still reads as one.
+    for count in 2 999999; do
+        status=0
+        got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$dir/clean.rs:$count|p.exists()" "$dir/clean.rs") || status=$?
+        got=$(printf '%s\n' "$got" | normalize | tr '\n' ' ') || fail_self_test "could not list the hits"
+        if [ "$status" -ne 1 ] || [ "$got" != "count:clean|p.exists():1/$count " ]; then
+            fail_self_test "an entry miscounted as $count alone: status $status, '$got'"
+        fi
+    done
     status=0
     got=$(python3 "$SCAN" --pattern "$PATTERN" --allow "$dir/clean.rs|p.exists()" "$dir/clean.rs") || status=$?
-    [ "$status" -eq 0 ] && [ "$got" = 1 ] || fail_self_test "an exact entry: status $status, '$got'"
+    if [ "$status" -ne 0 ] || [ "$got" != 1 ]; then
+        fail_self_test "an exact entry: status $status, '$got'"
+    fi
 
     # So does an entry the scanner cannot read as one.
     for entry in "$dir/clean.rs:0|p.exists()" "$dir/clean.rs:|p.exists()" "$dir/clean.rs:x|p.exists()" \
@@ -478,8 +485,9 @@ $dir/clean.rs|gone.exists()" "$dir/clean.rs") || status=$?
         [ "$status" -eq 2 ] || fail_self_test "entry '$entry': status $status, want 2"
         case $err in *"malformed allowlist entry"*) ;; *) fail_self_test "entry '$entry': refused with '$err'" ;; esac
     done
-    # A name with a '|' could not be named in the allowlist.
-    printf 'fn f() {}\n' >"$dir/a|b.rs" || exit 1
+    # A name with a '|' could not be named in the allowlist. It is refused for
+    # its name before it is looked up, so the file need not exist (and a file
+    # system that refuses the name cannot fail the self-test).
     status=0
     err=$(python3 "$SCAN" --pattern "$PATTERN" "$dir/a|b.rs" 2>&1 >/dev/null) || status=$?
     [ "$status" -eq 2 ] || fail_self_test "a '|' in a file name: status $status, want 2"
