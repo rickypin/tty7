@@ -6911,14 +6911,28 @@ mod tests {
             resize_echo: true,
             size_lease: false,
         };
-        daemon_side
-            .set_read_timeout(Some(std::time::Duration::from_millis(150)))
-            .unwrap();
         (term, daemon_side)
     }
 
-    /// The geometry of the next frame the pane sent, if it sent one at all.
+    /// The geometry of the next frame the pane sent. Frames go out on the
+    /// link's own sender thread, which a loaded machine can hold up for far
+    /// longer than `resize_sent_at_once` waits.
     fn next_resize(daemon_side: &mut UnixStream) -> Option<(u16, u16)> {
+        resize_within(daemon_side, std::time::Duration::from_secs(10))
+    }
+
+    /// The geometry of a frame the pane sent right away, if it sent one. A
+    /// frame the sender thread is late with is missed: under load this can
+    /// pass when it should fail, but it does not fail when it should pass.
+    fn resize_sent_at_once(daemon_side: &mut UnixStream) -> Option<(u16, u16)> {
+        resize_within(daemon_side, std::time::Duration::from_millis(150))
+    }
+
+    fn resize_within(
+        daemon_side: &mut UnixStream,
+        wait: std::time::Duration,
+    ) -> Option<(u16, u16)> {
+        daemon_side.set_read_timeout(Some(wait)).unwrap();
         match ClientMsg::read(daemon_side) {
             Ok(ClientMsg::Resize(ws)) => Some((ws.cols, ws.rows)),
             Ok(other) => panic!("expected a Resize, got {other:?}"),
@@ -6963,7 +6977,7 @@ mod tests {
         // is not a reason to resend.
         term.resize(TermSize::new(120, 30), 8, 17);
         assert_eq!(
-            next_resize(&mut daemon_side),
+            resize_sent_at_once(&mut daemon_side),
             None,
             "an echo still in flight must not be chased with duplicates"
         );
@@ -6999,7 +7013,7 @@ mod tests {
         outlive_the_echo_grace(&mut term);
         term.resize(TermSize::new(120, 30), 8, 17);
         assert_eq!(
-            next_resize(&mut daemon_side),
+            resize_sent_at_once(&mut daemon_side),
             None,
             "a grid that reached the requested size must not be resized again"
         );
