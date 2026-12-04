@@ -3,8 +3,6 @@
 .DS_Store
 
 # Local dev-tool state — kept out of the repo but retained on disk.
-/CLAUDE.md
-/AGENTS.md
 /AUDIT.md
 .brooks-lint-history.json
 openwiki/.last-update.json
@@ -15,6 +13,10 @@ openwiki/.last-update.json
 
 # Claude Code agent worktrees (transient)
 .claude/worktrees/
+
+# bd (beads): local connection config only, never committed
+.beads/
+.beads.gate.lock
 
 # local scratch notes (never committed)
 /todo.md
