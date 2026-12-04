@@ -1721,8 +1721,10 @@ mod tests {
         assert!(!path_is_in_temp_dir(std::path::Path::new(
             "/nonexistent-tty7-test-path"
         )));
-        // The temp dir itself is not a file we'd ever unlink.
-        assert!(!path_is_in_temp_dir(&std::env::temp_dir()));
+        // A temp root itself is not a file we'd ever unlink. `/tmp` rather
+        // than `temp_dir()`: a TMPDIR that is a directory under `/tmp` (a
+        // sandboxed test run's) is, correctly, inside a temp dir.
+        assert!(!path_is_in_temp_dir(std::path::Path::new("/tmp")));
     }
 
     #[test]

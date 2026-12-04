@@ -35,6 +35,17 @@ including the one an agent is itself running in. Losing it loses their work.
   `cargo dev` runs the app against `.tty7-dev/`.
 - Do not point two git worktrees at one `CARGO_TARGET_DIR`.
 
+## Testing
+
+- Run tests through `scripts/test.sh` (`--help` for options), not a bare
+  `cargo test`. It runs CI's steps in a sandbox: a fresh `HOME`, XDG
+  directories and `TMPDIR`, an empty environment plus an allowlist, no
+  blocked signals, a time limit per step, and cleanup of the processes tests
+  leave behind. `scripts/test.sh nextest` runs one step.
+- After touching `src/ui` or `src/terminal`, run
+  `bash .github/scripts/check-host-boundary.sh`; before pushing, also
+  `cargo fmt --check`.
+
 ## Keep the repository publishable
 
 This repository is public. Do not commit internal hostnames or addresses,

@@ -2043,6 +2043,27 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// Checks the environment the suite runs in, not the code. A process
+    /// started with SIGTERM blocked passes that on to every child `Command`
+    /// spawns, so the test below would fail with nothing wrong in the code.
+    /// A shell inside a tty7 pane can carry the daemon's blocked SIGTERM.
+    /// `scripts/test.sh` starts the suite unblocked; this says so plainly
+    /// when something else did not.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_suite_runs_with_sigterm_unblocked() {
+        let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked) };
+        assert_eq!(rc, 0, "pthread_sigmask could not read the mask");
+        assert_eq!(
+            unsafe { libc::sigismember(&blocked, libc::SIGTERM) },
+            0,
+            "this test process started with SIGTERM blocked, so every child it \
+             spawns ignores TERM and the signal tests fail for no fault of the \
+             code — run the suite through scripts/test.sh"
+        );
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn signal_and_await_exit_observes_the_death_it_caused() {
