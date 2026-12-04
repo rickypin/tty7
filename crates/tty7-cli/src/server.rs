@@ -472,10 +472,12 @@ fn restart_in_place(
                     let after = running_panes(client);
                     let receipt = Receipt::of(before, after.as_deref().ok());
                     let error = after.as_ref().err().map(ToString::to_string);
+                    // With none running before, a failed list afterwards still
+                    // leaves no pane unverified; it is not a list read.
                     (
                         receipt.human(error.as_deref()),
                         receipt.json(),
-                        receipt.kept_them_all(),
+                        after.is_ok() && receipt.kept_them_all(),
                     )
                 }
             };
@@ -519,10 +521,6 @@ fn restart_in_place(
     // what is left to restore is a serving endpoint. A daemon holding the
     // seat by the time `start` looks has claimed it since, and is not reaped
     // (`start_reaping`, at nobody).
-    let panes = match &before {
-        Ok(before) => Receipt::of(before, Some(&[])).json(),
-        Err(_) => serde_json::Value::Null,
-    };
     match (lifecycle.start)(None)? {
         Outcome::Report(r) => report(
             format!(
@@ -533,7 +531,6 @@ fn restart_in_place(
                 "restarted": true,
                 "in_place": false,
                 "sessions_kept": false,
-                "panes": panes,
                 "start": r.json,
             }),
         ),
@@ -900,14 +897,6 @@ mod tests {
         DaemonMsg::Version(version)
     }
 
-    #[cfg(unix)]
-    fn json_of(outcome: Outcome) -> serde_json::Value {
-        match outcome {
-            Outcome::Report(report) => report.json,
-            _ => panic!("a restart reports"),
-        }
-    }
-
     /// Stands in for every step that would act on the config directory's
     /// server; none of them may be reached.
     #[cfg(unix)]
@@ -994,18 +983,21 @@ mod tests {
     }
 
     /// A restart in place, against a daemon that hands off by hanging up and
-    /// comes back as a new instance with one of its two panes ended: the
-    /// receipt is read from the new image's list.
+    /// comes back as a new instance. `before` and `after` are what it lists
+    /// before the handoff and after; `None` hangs up instead of a list.
+    /// Returns the report and what the daemon was asked, in order.
     #[cfg(unix)]
-    #[test]
-    fn a_restart_in_place_reports_what_the_new_image_lists() {
+    fn restart_in_place_against(
+        before: Option<Vec<PaneInfo>>,
+        after: Option<Vec<PaneInfo>>,
+    ) -> (Report, Vec<&'static str>) {
+        // Without a list before, there is no list after.
+        let connections = if before.is_some() { 5 } else { 4 };
         let mut handed_off = false;
-        let (_dir, endpoint, served) = fake_daemon(5, move |msg| match msg {
+        let (_dir, endpoint, served) = fake_daemon(connections, move |msg| match msg {
             ClientMsg::Version => Some(version(if handed_off { "b" } else { "a" }, true)),
-            ClientMsg::List if !handed_off => {
-                Some(DaemonMsg::PaneList(vec![pane(1, true), pane(2, true)]))
-            }
-            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true), pane(2, false)])),
+            ClientMsg::List if !handed_off => before.clone().map(DaemonMsg::PaneList),
+            ClientMsg::List => after.clone().map(DaemonMsg::PaneList),
             ClientMsg::Handoff { .. } => {
                 handed_off = true;
                 None
@@ -1016,17 +1008,13 @@ mod tests {
             server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
             ..untouchable()
         };
-        let receipt = json_of(
+        let Outcome::Report(report) =
             restart_with(&PaneClient::at(&endpoint), false, None, &lifecycle)
-                .expect("the restart went through"),
-        );
-        assert_eq!(receipt["in_place"], true, "{receipt}");
-        assert_eq!(receipt["sessions_kept"], false, "{receipt}");
-        assert_eq!(
-            receipt["panes"],
-            json!({ "kept": [1], "lost": [2], "unverified": [] })
-        );
-        let asked: Vec<&'static str> = served
+                .expect("the restart went through")
+        else {
+            panic!("a restart reports");
+        };
+        let asked = served
             .join()
             .expect("the fake daemon")
             .iter()
@@ -1037,6 +1025,61 @@ mod tests {
                 _ => "other",
             })
             .collect();
+        (report, asked)
+    }
+
+    /// The new image comes back with one of the two panes ended: the receipt
+    /// is read from its list.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_in_place_reports_what_the_new_image_lists() {
+        let (report, asked) = restart_in_place_against(
+            Some(vec![pane(1, true), pane(2, true)]),
+            Some(vec![pane(1, true), pane(2, false)]),
+        );
+        let receipt = report.json;
+        assert_eq!(receipt["in_place"], true, "{receipt}");
+        assert_eq!(receipt["sessions_kept"], false, "{receipt}");
+        assert_eq!(
+            receipt["panes"],
+            json!({ "kept": [1], "lost": [2], "unverified": [] })
+        );
         assert_eq!(asked, ["version", "list", "handoff", "version", "list"]);
+    }
+
+    /// No list before the handoff: nothing to tell kept from lost by, and
+    /// the report says so rather than that sessions were kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_in_place_without_a_list_before_does_not_say_sessions_kept() {
+        let (report, asked) = restart_in_place_against(None, Some(vec![pane(1, true)]));
+        let receipt = report.json;
+        assert_eq!(receipt["sessions_kept"], false, "{receipt}");
+        assert_eq!(receipt["panes"], serde_json::Value::Null, "{receipt}");
+        assert!(
+            report.human.contains("could not be listed beforehand"),
+            "{}",
+            report.human
+        );
+        assert_eq!(asked, ["version", "list", "handoff", "version"]);
+    }
+
+    /// No list after the handoff: the panes that were running are
+    /// unverified, and with none running there is still no list read.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_in_place_without_a_list_after_does_not_say_sessions_kept() {
+        let (report, asked) = restart_in_place_against(Some(vec![pane(1, true)]), None);
+        let receipt = report.json;
+        assert_eq!(receipt["sessions_kept"], false, "{receipt}");
+        assert_eq!(
+            receipt["panes"],
+            json!({ "kept": [], "lost": [], "unverified": [1] })
+        );
+        assert!(report.human.contains("not known"), "{}", report.human);
+        assert_eq!(asked, ["version", "list", "handoff", "version", "list"]);
+
+        let (report, _) = restart_in_place_against(Some(vec![]), None);
+        assert_eq!(report.json["sessions_kept"], false, "{}", report.json);
     }
 }

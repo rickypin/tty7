@@ -431,8 +431,8 @@ list a retry needs.
 | `server restart` | Restart in place: the server becomes the installed `tty7-server` without stopping, and sessions keep running. A pane whose pty is not on this machine (a native-SSH pane) is closed |
 | `server restart --hard` | Stop, then start — **every pane on the machine dies** |
 
-`server restart` lists the running panes before the restart and again once the
-new server answers, and reports which were kept and which are not running
+A restart in place lists the running panes before the handoff and again once
+the new server answers, and reports which were kept and which are not running
 afterwards; a pane lost that way does not make it exit non-zero. JSON:
 `{"restarted","in_place","build","sessions_kept","panes":{"kept","lost","unverified"}}`.
 `panes` is `null` when the panes could not be listed beforehand, `unverified`
@@ -441,7 +441,8 @@ true only when both lists were read and none was lost. A server that cannot
 restart in place (on Windows, or an older build) can only be stopped and
 started; without `--hard` that is refused while a session runs on it, or while
 its panes cannot be listed. A stop and start reports `"in_place": false` and
-`"sessions_kept": false`.
+`"sessions_kept": false`, as does a restart in place whose server went away
+during the handoff.
 
 <Warning>
   Do not run `start`, `stop`, or `restart` on someone else's behalf. They change
