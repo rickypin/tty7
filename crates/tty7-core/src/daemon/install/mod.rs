@@ -738,8 +738,8 @@ impl<'a> Installer<'a> {
         self.put_ours_and_cycle(false)
     }
 
-    /// [`Installer::replace`] without the "already there" shortcut: upload this
-    /// build's server over whatever sits at the dialect's path, then restart.
+    /// [`Installer::replace`] without the "already there" shortcut: upload the
+    /// source's server over whatever sits at the dialect's path, then restart.
     ///
     /// The shortcut is right for a mismatch and wrong for an update. The path
     /// is named after the dialect alone, so a server from any build that
@@ -1811,8 +1811,10 @@ pub fn replace_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
     put_server_on_remote(conn, false)
 }
 
-/// Install this build's server over the one already there, even when it speaks
-/// our dialect, and restart it. See [`Installer::replace_forced`].
+/// Install a server over the one already there, even when that one speaks our
+/// dialect, and restart it: one found on this computer or, with none, the
+/// release download ([`BundledOrRelease`]), either of which can be another
+/// build than this one. See [`Installer::replace_forced`].
 pub fn update_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
     put_server_on_remote(conn, true)
 }

@@ -1108,6 +1108,11 @@ mod tests {
                 ],
             );
             assert!(named.contains("0.9.1 (tty7-server-linux-x86_64-musl)"));
+            assert_ne!(
+                named, "0.9.1 (tty7-server-linux-x86_64-musl)",
+                "{}: a version line that names the version must say where it comes from",
+                lang.code
+            );
             assert_eq!(
                 version_line(&request()),
                 named,

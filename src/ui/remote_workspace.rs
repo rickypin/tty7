@@ -1048,10 +1048,12 @@ impl Tty7App {
         .detach();
     }
 
-    /// The palette's "Update tty7 server" for a remote host: put this build's
-    /// server there even when one of our dialect already is. Between dialect
-    /// bumps that is the only way a daemon-side fix reaches a machine — the
-    /// mismatch path never fires, and a restart relaunches the same old file.
+    /// The palette's "Update tty7 server" for a remote host: have the local
+    /// daemon put a server there even when one of our dialect already is. Which
+    /// server that is, and why it need not be this build's: `update_body`.
+    /// Between dialect bumps that is the only way a daemon-side fix reaches a
+    /// machine — the mismatch path never fires, and a restart relaunches the
+    /// same old file.
     ///
     /// Asked for only where the local daemon can route it. One that predates
     /// the action cannot even decode the request and hangs up without a word,
@@ -2154,9 +2156,10 @@ pub(crate) fn drain_events(cx: &mut gpui::App) {
 
 fn reconnect_after_restart(origin: &str, cx: &mut gpui::App) {
     // The mismatch note this machine's old daemon earned is answered now —
-    // the restart just put this build's server there. Left in the queue it
-    // outlives the fix, and the next successful connect raises it again as a
-    // second "update this server?" about a server that was already updated.
+    // the replacement just put a server of our dialect there. Left in the
+    // queue it outlives the fix, and the next successful connect raises it
+    // again as a second "update this server?" about a server that was
+    // already updated.
     crate::daemon::install::forget_remote_mismatch(origin);
     let Some(host) = remote_connect::origin_host(origin) else {
         return;
