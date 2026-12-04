@@ -172,7 +172,9 @@ jobs:
       - name: Build
         if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
         # Cold-cache builds have been observed at ~10 min; warm ones at ~90s.
-        timeout-minutes: 30
+        # 35 minutes: test.sh's own 30-minute limit for the step, plus margin,
+        # so the script reports a hang before Actions kills the job.
+        timeout-minutes: 35
         run: bash scripts/test.sh --target ${{ matrix.target }} build
 
       - name: Build (Windows)
@@ -216,15 +218,18 @@ jobs:
       # further is ever written.
       #
       # The step's honest budget is small: ~75s warm and ~3.5 min when this step
-      # also has to compile the test targets, on every platform. 20 minutes is
-      # pure headroom, so a trip means a hang, not a slow runner.
+      # also has to compile the test targets, on every platform. Windows's 20
+      # minutes are pure headroom, so a trip means a hang, not a slow runner.
+      # Linux and macOS get test.sh's per-step limits plus a margin instead.
       - name: Test
         if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
-        timeout-minutes: 20
+        # test.sh's limits for these steps add up to 30 minutes (20 + 5 + 5).
+        timeout-minutes: 35
         run: bash scripts/test.sh --target ${{ matrix.target }} nextest e2e doc
 
       - name: Test desktop updater
         if: needs.changes.outputs.code == 'true' && runner.os != 'Windows'
+        # test.sh stops the step at 7 minutes.
         timeout-minutes: 10
         run: bash scripts/test.sh --target ${{ matrix.target }} updater
 

@@ -12,16 +12,20 @@
 # directory (unix socket paths are capped near 104 bytes) for HOME, the XDG
 # dirs and TMPDIR. Parallel runs, say one per worktree, never share it.
 #
-# Signals: the tests are started with no signal blocked and TERM, INT, HUP,
-# QUIT and PIPE at their default action, whatever this shell inherited.
+# Signals: each step starts with no signal blocked and TERM, INT, HUP, QUIT
+# and PIPE at their default action, whatever this shell inherited. (Rust's
+# runtime then ignores SIGPIPE in its own binaries, as it always does.)
 # A shell inside a tty7 pane can inherit the daemon's blocked SIGTERM, which
 # Rust's `Command` passes on to every child. A test that SIGTERMs a child it
 # spawned then fails, and the code is not at fault.
 #
-# Processes a test leaves behind are found by the sandbox path in their
-# environment. Daemons detach from the process group, so the group would miss
-# them. The path is random and new each run, so nothing outside the run
-# matches. They are stopped when the script exits, and reported.
+# Each step runs in a process group of its own, and a step that runs out of
+# time has the whole group stopped. Processes that left the group (daemons
+# detach) are found by their environment: a variable, other than PWD and
+# OLDPWD, whose value lies inside the sandbox. The sandbox path is random and
+# new each run, so a shell that merely `cd`s into it, or a `tail -f` of a file
+# in it, does not match. They are stopped when the script exits, and
+# reported; if the scan itself fails, the run fails.
 #
 # Usage: scripts/test.sh [--target TRIPLE] [--threads N] [--profile P] [--keep] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
@@ -31,7 +35,7 @@
 #   --profile nextest profile from .config/nextest.toml; default: `default`.
 #   --keep    keep the sandbox directory even when everything passed.
 # Every requested step runs. The exit status is 1 if any failed, 2 on a usage
-# or setup error.
+# or setup error, or when leftover processes could not be looked for.
 #
 # Needs cargo-nextest (`cargo install cargo-nextest --locked`) and perl.
 
@@ -75,6 +79,21 @@ for tool in cargo rustup cargo-nextest; do
     case ":$tool_path:" in *":$dir:"*) ;; *) tool_path=${tool_path:+$tool_path:}$dir ;; esac
 done
 real_rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+# Cargo reads `[env]` from every .cargo/config.toml above the repository and
+# from CARGO_HOME, and hands those variables to the tests: a way back in for a
+# live socket or an agent's config. Such a config is refused, not guessed at.
+dir=$(cd .. && pwd)
+configs=("$real_cargo_home/config" "$real_cargo_home/config.toml")
+while :; do
+    configs+=("$dir/.cargo/config" "$dir/.cargo/config.toml")
+    [ "$dir" != / ] || break
+    dir=$(dirname "$dir")
+done
+for config in "${configs[@]}"; do
+    [ -f "$config" ] || continue
+    ! grep -Eq '^[[:space:]]*(\[env\]|env[[:space:]]*[.=])' "$config" ||
+        die "$config sets [env], which would reach the tests; move it out of the way"
+done
 if [ -z "$target" ]; then
     target=$(rustc -vV | sed -n 's/^host: //p')
     [ -n "$target" ] || die "could not tell the host triple; pass --target"
@@ -119,15 +138,20 @@ sandbox_env=(
     RUSTUP_HOME="$real_rustup_home"
 )
 [ "$(uname -s)" != Linux ] || [ -n "${LIBGSSAPI_IMPL:-}" ] || sandbox_env+=(LIBGSSAPI_IMPL=mit)
-# Settings that change how things are built, never what a test touches, pass
-# through. The RUSTFLAGS family does not: it would override the `--config`
-# rustflags below and silently drop `-D warnings`.
+# Settings that change how things are built, never what runs or what a test
+# touches, pass through, by name. Everything else stays out, notably:
+# the RUSTFLAGS family, which would override the `--config` rustflags below and
+# drop `-D warnings`; CARGO_TARGET_*_RUNNER, which could run the tests through
+# anything at all, `echo` included; RUSTUP_TOOLCHAIN, which would override
+# rust-toolchain.toml; NEXTEST_*, which could turn retries back on; and
+# registry tokens.
 for name in $(compgen -e); do
     case $name in
-    CARGO_HOME | RUSTUP_HOME) ;;
-    RUSTFLAGS | RUSTDOCFLAGS | CARGO_ENCODED_RUST*FLAGS | CARGO_BUILD_RUST*FLAGS | CARGO_TARGET_*_RUSTFLAGS) ;;
-    CARGO_* | RUSTUP_* | RUSTC_WRAPPER | RUSTC_WORKSPACE_WRAPPER | RUST_BACKTRACE | NEXTEST_* | CI | \
-        LIBGSSAPI_IMPL | PKG_CONFIG* | CC | CXX | AR | CFLAGS | CXXFLAGS | LDFLAGS | \
+    CARGO_TARGET_DIR | CARGO_INCREMENTAL | CARGO_BUILD_JOBS | CARGO_TERM_COLOR | \
+        CARGO_NET_RETRY | CARGO_NET_GIT_FETCH_WITH_CLI | CARGO_NET_OFFLINE | \
+        CARGO_PROFILE_*_DEBUG | CARGO_PROFILE_*_INCREMENTAL | CARGO_PROFILE_*_CODEGEN_UNITS | \
+        RUSTC_WRAPPER | RUSTC_WORKSPACE_WRAPPER | RUST_BACKTRACE | CI | \
+        LIBGSSAPI_IMPL | PKG_CONFIG_PATH | CC | CXX | AR | CFLAGS | CXXFLAGS | LDFLAGS | \
         SDKROOT | DEVELOPER_DIR | MACOSX_DEPLOYMENT_TARGET)
         sandbox_env+=("$name=${!name}")
         ;;
@@ -135,9 +159,11 @@ for name in $(compgen -e); do
 done
 
 # Runs "$@" in the sandbox: empty environment plus the list above, signals
-# unblocked and at their defaults, stopped after `$1` seconds. A command that
-# runs out of time exits 124, as with timeout(1), and the cleanup below stops
-# whatever it left running.
+# unblocked and at their defaults, in a process group of its own, stopped
+# after `$1` seconds. A command that runs out of time exits 124, as with
+# timeout(1); its whole group gets TERM, then KILL 30s later, and the cleanup
+# below stops whatever left the group. INT and TERM sent to the runner are
+# passed on to the group.
 # shellcheck disable=SC2016 # perl, not shell
 RUN='
 use strict;
@@ -146,12 +172,19 @@ my $limit = shift @ARGV;
 $SIG{$_} = "DEFAULT" for qw(TERM INT HUP QUIT PIPE);
 POSIX::sigprocmask(POSIX::SIG_SETMASK(), POSIX::SigSet->new()) or die "sigprocmask: $!\n";
 my $pid = fork() // die "fork: $!\n";
-if ($pid == 0) { exec { $ARGV[0] } @ARGV; die "exec $ARGV[0]: $!\n"; }
+if ($pid == 0) {
+    POSIX::setpgid(0, 0) or die "setpgid: $!\n";
+    exec { $ARGV[0] } @ARGV;
+    die "exec $ARGV[0]: $!\n";
+}
+POSIX::setpgid($pid, $pid);  # also from this side, so it holds before any kill
+$SIG{INT} = sub { kill "INT", -$pid };
+$SIG{TERM} = sub { kill "TERM", -$pid };
 my $timed_out = 0;
 $SIG{ALRM} = sub {
-    if ($timed_out) { kill "KILL", $pid; return; }
+    if ($timed_out) { kill "KILL", -$pid; return; }
     $timed_out = 1;
-    kill "TERM", $pid;
+    kill "TERM", -$pid;
     alarm 30;
 };
 alarm $limit;
@@ -165,49 +198,77 @@ in_sandbox() {
     env -i "${sandbox_env[@]}" perl -e "$RUN" "$@"
 }
 
-# Pids of live processes whose environment mentions the sandbox. This script's
-# own environment does not, nor does the grep's. Never fails: it runs from the
-# EXIT trap.
+# Pids of live processes with an environment variable, other than PWD and
+# OLDPWD, whose value (or one `:`-separated part of it) is the sandbox or
+# lies inside it. Neither this script's environment nor the scanner's has
+# one. Fails when it cannot look.
+# shellcheck disable=SC2016 # perl, not shell
+LEFTOVERS='
+use strict;
+my $sb = shift @ARGV;
+sub ours {
+    my ($name, $value) = @_;
+    return 0 if $name eq "PWD" || $name eq "OLDPWD";
+    for my $part (split /:/, $value) {
+        return 1 if $part eq $sb || index($part, "$sb/") == 0;
+    }
+    return 0;
+}
+if ($^O eq "linux") {
+    opendir(my $proc, "/proc") or die "cannot read /proc: $!\n";
+    for my $pid (grep { /^\d+$/ } readdir $proc) {
+        open(my $fh, "<", "/proc/$pid/environ") or next;  # gone, or not ours to read
+        local $/;
+        my $env = <$fh> // next;
+        for my $entry (split /\0/, $env) {
+            my ($name, $value) = split /=/, $entry, 2;
+            if (defined $value && ours($name, $value)) { print "$pid\n"; last; }
+        }
+    }
+} else {
+    # macOS: `ps -E` appends the environment to the command line. Only
+    # NAME=value words count, so a path among the arguments does not.
+    my @ps = `ps -E -ww -x -o pid=,command= 2>/dev/null`;
+    die "ps failed\n" if $? != 0;
+    for (@ps) {
+        my ($pid, @words) = split " ";
+        next if $pid == $$;
+        for my $word (@words) {
+            if ($word =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/ && ours($1, $2)) { print "$pid\n"; last; }
+        }
+    }
+}
+'
 leftovers() {
-    local pid rest out
-    case $(uname -s) in
-    Linux)
-        { grep -lzF -- "$sb" /proc/[0-9]*/environ 2>/dev/null || true; } |
-            sed -n 's|^/proc/\([0-9]*\)/environ$|\1|p'
-        ;;
-    Darwin)
-        # Matched in bash: a grep over `ps -E` would find itself.
-        out=$(ps -E -ww -x -o pid=,command= 2>/dev/null) || return 0
-        while read -r pid rest; do
-            case $rest in *"$sb"*) echo "$pid" ;; esac
-        done <<<"$out"
-        ;;
-    esac
-    return 0
+    perl -e "$LEFTOVERS" "$sb"
 }
 
 failed=()
 cleanup() {
-    local pids
-    pids=$(leftovers)
+    local pids scan_failed=false
+    pids=$(leftovers) || { pids=; scan_failed=true; }
     if [ -n "$pids" ]; then
         echo "test.sh: stopping processes the tests left running:" >&2
         ps -o pid=,command= -p "$(printf '%s\n' "$pids" | paste -sd, -)" >&2 || true
         # shellcheck disable=SC2086
         kill -TERM $pids 2>/dev/null || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            [ -n "$(leftovers)" ] || break
+            [ -n "$(leftovers || true)" ] || break
             sleep 0.5
         done
-        pids=$(leftovers)
+        pids=$(leftovers) || { pids=; scan_failed=true; }
         # shellcheck disable=SC2086
         [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
     fi
-    if [ ${#failed[@]} -eq 0 ] && ! $keep; then
+    if $scan_failed; then
+        echo "test.sh: could not look for processes the tests left running" >&2
+    fi
+    if [ ${#failed[@]} -eq 0 ] && ! $keep && ! $scan_failed; then
         rm -rf "$sb"
     else
         echo "test.sh: sandbox kept at $sb" >&2
     fi
+    if $scan_failed; then exit 2; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -235,7 +296,9 @@ step() { # name, timeout in seconds, command...
     shift 2
     echo "==> $name: $*" >&2
     start=$(date +%s)
-    in_sandbox "$limit" "$@" || status=$?
+    # stdin is /dev/null: the step runs in a process group of its own, which a
+    # terminal would stop the moment anything in it read from the terminal.
+    in_sandbox "$limit" "$@" </dev/null || status=$?
     if [ "$status" -eq 0 ]; then
         echo "==> $name: ok in $(($(date +%s) - start))s" >&2
     else
@@ -246,11 +309,13 @@ step() { # name, timeout in seconds, command...
 
 for s in "${steps[@]}"; do
     case $s in
-    build) step build 3600 cargo build "${cargo_args[@]}" ;;
-    nextest) step nextest 2400 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" ;;
-    e2e) step e2e 900 cargo test "${cargo_args[@]}" -p tty7-cli --test cli_e2e ;;
-    doc) step doc 1200 cargo test "${cargo_args[@]}" --doc ;;
-    updater) step updater 1200 cargo nextest run "${cargo_args[@]}" --profile "$profile" --features updater --bin tty7-updater ;;
+    # Time limits sit inside CI's step limits (ci.yml), so a hang is reported
+    # here, step by step, before Actions kills the job.
+    build) step build 1800 cargo build "${cargo_args[@]}" ;;
+    nextest) step nextest 1200 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" ;;
+    e2e) step e2e 300 cargo test "${cargo_args[@]}" -p tty7-cli --test cli_e2e ;;
+    doc) step doc 300 cargo test "${cargo_args[@]}" --doc ;;
+    updater) step updater 420 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" --features updater --bin tty7-updater ;;
     esac
 done
 
