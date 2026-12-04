@@ -44,6 +44,15 @@
 
 set -euo pipefail
 
+# A shell in a tty7 pane can have TERM blocked (see Signals above), and so
+# would this script then: its traps would never run, and a TERM sent to it
+# would be lost. So it starts over once, with nothing blocked.
+if [ -z "${T7_TEST_SH_UNBLOCKED:-}" ] && command -v perl >/dev/null; then
+    T7_TEST_SH_UNBLOCKED=1 exec perl -MPOSIX -e '
+        POSIX::sigprocmask(POSIX::SIG_SETMASK(), POSIX::SigSet->new()) or die "sigprocmask: $!\n";
+        exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n";' -- "$BASH" "$0" "$@"
+fi
+
 cd "$(dirname "$0")/.."
 
 die() {
@@ -87,8 +96,8 @@ if [ -z "$threads" ]; then
     [ "$threads" -le 16 ] || threads=16
 fi
 # A terminal with `tostop` set stops a background process group the moment it
-# writes, and every step is one: the run would hang at its first line.
-if modes=$(stty -a 2>/dev/null </dev/tty) &&
+# writes to it, and every step is one: the run would hang at its first line.
+if { [ -t 1 ] || [ -t 2 ]; } && modes=$(stty -a 2>/dev/null </dev/tty) &&
     printf '%s\n' "$modes" | grep -Eq '(^|[[:space:];])tostop([[:space:];]|$)'; then
     die "the terminal has tostop set, which would stop each step at its first line of output; run: stty -tostop"
 fi
@@ -108,19 +117,23 @@ for my $file (@ARGV) {
     open(my $fh, "<", $file) or next;
     my ($table, %said) = ("");
     while (my $line = <$fh>) {
-        my $path;
+        $line =~ s/^\xEF\xBB\xBF// if $. == 1;
+        next if $line =~ /^\s*#/;
+        my $path = $table;  # a line that goes on with an inline table
         if ($line =~ /^\s*\[\[?(.*?)\]\]?\s*(?:#.*)?$/) {
             ($table = $1) =~ s/[\s"\x27]//g;
             $path = $table;
-        } elsif ($line =~ /^\s*([^=#\[]+?)\s*=/) {
+        } elsif ($line =~ /^\s*([^=#\[{]+?)\s*=/) {
             (my $key = $1) =~ s/[\s"\x27]//g;
             $path = $table eq "" ? $key : "$table.$key";
-        } else {
-            next;
         }
+        # `runner` is a key only under [target], however the table is written
+        # (dotted keys, inline tables over several lines); an alias may share
+        # the name.
         my $why =
             $path =~ /^env(\.|$)/ ? "sets [env], which would reach the tests"
-          : $path =~ /^target(\.|$)/ && $line =~ /\brunner\b/ ? "sets a target runner, which could stand in for the tests"
+          : $table ne "alias" && $line =~ /(?:^|[\s{,.])["\x27]?runner["\x27]?\s*=/
+            ? "sets a target runner, which could stand in for the tests"
           : $path eq "include" ? "includes other config files, which this check does not follow"
           : undef;
         next unless defined $why && !$said{$why}++;
@@ -130,10 +143,16 @@ for my $file (@ARGV) {
 }
 exit $bad;
 '
-configs=("$real_cargo_home/config" "$real_cargo_home/config.toml")
-dir=$(pwd)
+# Where both `config` and `config.toml` exist, Cargo reads only the first.
+# The walk starts from the physical directory, as Cargo's does.
+config_in() {
+    if [ -f "$1/config" ]; then configs+=("$1/config"); else configs+=("$1/config.toml"); fi
+}
+configs=()
+config_in "$real_cargo_home"
+dir=$(pwd -P)
 while :; do
-    configs+=("$dir/.cargo/config" "$dir/.cargo/config.toml")
+    config_in "$dir/.cargo"
     [ "$dir" != / ] || break
     dir=$(dirname "$dir")
 done
@@ -205,35 +224,54 @@ done
 RUN='
 use strict;
 use POSIX ();
+use Time::HiRes ();
 my $limit = shift @ARGV;
 $SIG{$_} = "DEFAULT" for qw(TERM INT HUP QUIT PIPE);
+my ($pid, $stopping, $last_cancel, $timed_out);  # $stopping: when the group was first told to stop
+sub stop_group {
+    my ($sig) = @_;
+    kill $sig, -$pid;
+    return if defined $stopping;
+    $stopping = time;
+    alarm 30;  # then KILL, however many times it is asked to stop
+}
+# INT or TERM: passed on to the group once. A second one within two seconds is
+# the same request twice (a terminal Ctrl-C reaches this runner and test.sh,
+# which passes it on as well); a later one is passed on again.
+sub cancel {
+    my ($sig) = @_;
+    my $now = Time::HiRes::time();
+    return if defined $last_cancel && $now - $last_cancel < 2;
+    $last_cancel = $now;
+    stop_group($sig) if $pid;
+}
+$SIG{INT} = sub { cancel("INT") };
+$SIG{TERM} = sub { cancel("TERM") };
+$SIG{ALRM} = sub {
+    if (defined $stopping) { kill "KILL", -$pid; return; }
+    $timed_out = 1;
+    stop_group("TERM");
+};
 POSIX::sigprocmask(POSIX::SIG_SETMASK(), POSIX::SigSet->new()) or die "sigprocmask: $!\n";
-my $pid = fork() // die "fork: $!\n";
-if ($pid == 0) {
+$pid = fork() // die "fork: $!\n";
+if ($pid == 0) {  # exec resets the two handlers above to their defaults
     POSIX::setpgid(0, 0) or die "setpgid: $!\n";
     exec { $ARGV[0] } @ARGV;
     die "exec $ARGV[0]: $!\n";
 }
 POSIX::setpgid($pid, $pid);  # also from this side, so it holds before any kill
-$SIG{INT} = sub { kill "INT", -$pid };
-$SIG{TERM} = sub { kill "TERM", -$pid };
-my $timed_out = 0;
-$SIG{ALRM} = sub {
-    if ($timed_out) { kill "KILL", -$pid; return; }
-    $timed_out = 1;
-    kill "TERM", -$pid;
-    alarm 30;
-};
-alarm $limit;
+if (defined $last_cancel) { stop_group("TERM"); } else { alarm $limit; }
 while (waitpid($pid, 0) < 0) { die "waitpid: $!\n" unless $!{EINTR}; }
 my $status = $?;
 alarm 0;
 if (kill 0, -$pid) {
-    print STDERR "test.sh: stopping what the step left in its process group\n";
-    kill "TERM", -$pid;
-    my $deadline = time + 30;
-    select(undef, undef, undef, 0.2) while kill(0, -$pid) && time < $deadline;
-    kill "KILL", -$pid;
+    unless (defined $stopping) {
+        print STDERR "test.sh: stopping what the step left in its process group\n";
+        kill "TERM", -$pid;
+        $stopping = time;
+    }
+    select(undef, undef, undef, 0.2) while kill(0, -$pid) && time < $stopping + 30;
+    kill "KILL", -$pid if kill 0, -$pid;
 }
 if ($timed_out) { print STDERR "test.sh: still running after ${limit}s, stopped\n"; exit 124; }
 exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
@@ -277,22 +315,32 @@ if ($^O eq "linux") {
     # macOS: `ps -E` prints the command line and then the environment, on
     # one line. The command line, as plain `ps` prints it, is cut off the
     # front first, so an argument that looks like NAME=value (a `grep
-    # HOME=...` watching the run) does not count.
-    my %command;
+    # HOME=...` watching the run) does not count. Plain `ps` runs before and
+    # after, and a process that names the sandbox but changed its command
+    # line in between (it started, or ran exec) means another look.
     sub ps {
         my @lines = `ps @_ -ww -x -o pid=,command= 2>/dev/null`;
         die "ps failed\n" if $? != 0;
-        return map { chomp; s/^\s+//; [split / /, $_, 2] } @lines;
+        return map { chomp; s/^\s+//; my ($pid, $rest) = split / /, $_, 2; [$pid, $rest // ""] } @lines;
     }
-    $command{$_->[0]} = $_->[1] // "" for ps();
-    for (ps("-E")) {
-        my ($pid, $line) = ($_->[0], $_->[1] // "");
-        my $command = $command{$pid};
-        # Not there a moment ago, or it has since changed its command line.
-        next if $pid == $$ || !defined $command || index($line, $command) != 0;
-        for my $word (split " ", substr($line, length $command)) {
-            if ($word =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/ && ours($1, $2)) { print "$pid\n"; last; }
+    for my $look (1 .. 3) {
+        my %before = map { @$_ } ps();
+        my @with_env = ps("-E");
+        my %after = map { @$_ } ps();
+        my ($unsettled, @found) = (0);
+        for (@with_env) {
+            my ($pid, $line) = @$_;
+            next if $pid == $$ || !grep { index($line, $_) >= 0 } @roots;
+            my $command = $before{$pid};
+            if (!defined $command || ($after{$pid} // "") ne $command || index($line, $command) != 0) {
+                $unsettled = 1;
+                next;
+            }
+            for my $word (split " ", substr($line, length $command)) {
+                if ($word =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/ && ours($1, $2)) { push @found, $pid; last; }
+            }
         }
+        if (!$unsettled || $look == 3) { print "$_\n" for @found; last; }
     }
 }
 '
@@ -329,18 +377,20 @@ cleanup() {
 }
 trap cleanup EXIT
 # A step runs in the background, with this shell waiting on it, so that INT or
-# TERM reach this shell at once rather than when the step ends. They are
-# passed on, and the step is given the time it needs to stop its group.
+# TERM reach this shell at once rather than when the step ends. Either is
+# passed on to the runner as TERM (a background job starts with INT ignored,
+# until the runner resets it), and the runner gets the time it needs to stop
+# its group: 30 seconds at most.
 current=
-on_signal() { # signal, exit status
+on_signal() { # exit status
     if [ -n "$current" ]; then
-        kill -s "$1" "$current" 2>/dev/null || true
+        kill -TERM "$current" 2>/dev/null || true
         wait "$current" 2>/dev/null || true
     fi
-    exit "$2"
+    exit "$1"
 }
-trap 'on_signal INT 130' INT
-trap 'on_signal TERM 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 # The point of the exercise: prove the children really start unblocked.
 if [ -r /proc/self/status ]; then
