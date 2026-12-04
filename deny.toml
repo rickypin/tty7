@@ -1,0 +1,84 @@
+# cargo-deny: what may come into the build, and from where.
+#
+#   cargo deny --locked check bans licenses sources   # CI, on every change
+#   cargo deny --locked check advisories              # advisories.yml, daily
+#
+# Advisories run on a schedule rather than with the rest: a new advisory is
+# published against code that has not changed, and would otherwise turn every
+# open pull request red overnight.
+
+[graph]
+# Every target and every feature: a dependency that only one platform or one
+# feature pulls in still ships somewhere.
+all-features = true
+
+[advisories]
+# Each entry needs a reason, and a bd issue that removes it.
+ignore = []
+
+[licenses]
+# Permissive licenses, plus MPL-2.0 (file-level copyleft: it binds changes to
+# the MPL files themselves, not the program that links them).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.8
+exceptions = [
+    # Zed's logging and tracing crates are GPL-3.0-or-later, and gpui links
+    # them (gpui -> sum_tree -> ztracing -> zlog), as it does upstream. Using
+    # tty7 is unaffected; a binary handed to someone else carries GPLv3
+    # obligations for these crates. Not taken on for anything new.
+    { allow = ["GPL-3.0-or-later"], crate = "zlog" },
+    { allow = ["GPL-3.0-or-later"], crate = "ztracing" },
+    { allow = ["GPL-3.0-or-later"], crate = "ztracing_macro" },
+]
+
+# Off: it would skip every crate marked `publish = false`, and that is all of
+# gpui's, not only the workspace's own (which declare Apache-2.0 anyway).
+# Three crates have no `license` field (gpui_shared_string, gpui_util,
+# tree-sitter-graphql) and are judged by their license files instead, with a
+# warning each.
+[licenses.private]
+ignore = false
+
+[bans]
+# gpui alone brings in more than a hundred duplicate versions; not a goal yet.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Git dependencies, by repository. The l0ng-ai forks are built from mirrors
+# under rickypin, pinned by rev and tagged `tty7-pin-*` (see Cargo.toml).
+# The rest come in through gpui and proptest, as Zed's own forks.
+allow-git = [
+    "https://github.com/proptest-rs/proptest",
+    "https://github.com/rickypin/alacritty",
+    "https://github.com/rickypin/gpui-component",
+    "https://github.com/rickypin/russh",
+    "https://github.com/rickypin/zed",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/reqwest.git",
+    "https://github.com/zed-industries/wgpu.git",
+    "https://github.com/zed-industries/xim-rs.git",
+]
