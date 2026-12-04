@@ -833,7 +833,9 @@ mod tests {
         let failed =
             crate::daemon::handoff::take_over(std::path::Path::new("/bin/sh"), Vec::new(), 1, None);
         assert!(
-            failed.to_string().contains("SIGTERM came first"),
+            failed
+                .to_string()
+                .starts_with("a SIGTERM came first; the daemon stops"),
             "the handoff gives way to the SIGTERM: {failed}"
         );
         OVER.store(true, Ordering::SeqCst);
