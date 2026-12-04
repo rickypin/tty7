@@ -22,7 +22,7 @@ fn record(role: &str, info: &std::panic::PanicHookInfo<'_>) {
         "\n=== {} {} v{} pid {} thread {:?}\n{info}\n{}\n",
         utc_timestamp(),
         role,
-        env!("CARGO_PKG_VERSION"),
+        crate::core::build_info::describe(),
         std::process::id(),
         thread.name().unwrap_or("<unnamed>"),
         std::backtrace::Backtrace::force_capture(),

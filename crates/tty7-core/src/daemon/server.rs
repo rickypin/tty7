@@ -463,7 +463,10 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     if let Err(e) = crate::core::logfile::capture_stderr() {
         log::warn!("could not capture daemon stderr: {e}");
     }
-    log::info!("daemon starting; version={}", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "daemon starting; version={}",
+        crate::core::build_info::describe()
+    );
 
     #[cfg(unix)]
     if let Some(inheritance) = crate::daemon::handoff::requested() {

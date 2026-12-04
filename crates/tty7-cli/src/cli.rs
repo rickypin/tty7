@@ -3,7 +3,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(
     name = "tty7",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TTY7_COMMIT"), ")"),
     about = "A terminal workbench, from the command line",
     long_about = "One name, three artifacts: this CLI, the tty7 GUI (tty7-app), and\n\
                   tty7-server.\n\n\
@@ -1181,5 +1181,20 @@ mod tests {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");
         }
+    }
+
+    /// `tty7 --version` names the build, as `tty7-server --version` does:
+    /// the version and the commit (`tty7_core::core::build_info`).
+    #[test]
+    fn the_version_names_the_commit_too() {
+        let err = Cli::try_parse_from(["tty7", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        let said = err.to_string();
+        let commit = said
+            .trim_end()
+            .strip_prefix(&format!("tty7 {} (", env!("CARGO_PKG_VERSION")))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not `tty7 <version> (<commit>)`: {said:?}"));
+        assert_eq!(commit, env!("TTY7_COMMIT"));
     }
 }

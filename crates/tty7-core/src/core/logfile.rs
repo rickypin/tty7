@@ -103,7 +103,7 @@ pub fn install(role: &'static str) {
         log::set_max_level(level);
         log::info!(
             "process started; version={} level={level}",
-            env!("CARGO_PKG_VERSION")
+            crate::core::build_info::describe()
         );
     }
 }

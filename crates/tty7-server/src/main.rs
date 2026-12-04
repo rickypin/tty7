@@ -26,6 +26,7 @@ OPTIONS:
 ";
 
 fn main() -> ExitCode {
+    tty7_core::core::build_info::set_commit(env!("TTY7_COMMIT"));
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.first().map(String::as_str) == Some("agent-hook") {
@@ -36,7 +37,7 @@ fn main() -> ExitCode {
     }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("tty7-server {}", env!("CARGO_PKG_VERSION"));
+        println!("tty7-server {}", tty7_core::core::build_info::describe());
         return ExitCode::SUCCESS;
     }
     if args

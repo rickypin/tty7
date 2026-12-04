@@ -1,4 +1,25 @@
+include!("build-support/commit.rs");
+
 fn main() {
+    // Everything `tty7-app` is built from, besides the registry: its own
+    // sources, the workspace crates it links (tty7-core, tty7-gateway and
+    // the protocol crate that pulls in; not the CLI, the server or the
+    // mobile client), the vendored crates the manifest patches in, and the
+    // build itself.
+    emit_commit(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[
+            "Cargo.toml",
+            "Cargo.lock",
+            "build.rs",
+            "build-support",
+            "src",
+            "crates/tty7-core",
+            "crates/tty7-gateway",
+            "crates/tty7-mobile-proto",
+            "vendor",
+        ],
+    );
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=assets/favicon.ico");
