@@ -15,8 +15,9 @@ it was given.
 Skipped: every top-level item gated on `cfg(test)` or `cfg(all(..., test,
 ...))`, from its first attribute to its end, and whole files with an inner
 `#![cfg(test)]`. `any(...)` and `not(test)` are production code somewhere,
-so they are scanned. A line is skipped only when all of its code is inside
-such an item, so a line shared with production code is always scanned.
+so they are scanned. What is skipped is each match inside such an item, not
+its lines: on a line shared with production code, the production code is
+still scanned, and the test code still is not.
 
 Items are delimited by tokenizing, because what ends an item (a `;` or a
 closing `}` at depth 0) is only structure outside comments and literals. A
@@ -34,17 +35,24 @@ symlinked directory it would not descend into, a file name that would make
 the output ambiguous, or a PATH with no `.rs` files. Guessing past such
 input could hide production code.
 
---allow TEXT holds `PATH|SUBSTRING` lines (`#` comments, blank lines
-ignored). A line of PATH is not reported when every pattern match on it lies
-inside an occurrence of one of PATH's SUBSTRINGs, so an exempted call does
-not cover a second, different one beside it. An occurrence counts only as
-a whole token run: `std::fs::read` does not cover `std::fs::read_dir`. `PATH|*` exempts the whole
-file. SUBSTRINGs are looked for in the line with comments blanked, so one
-that appears only in a comment exempts nothing, while one may spell out a
-literal (`Command::new("open")`) to exempt that call and no other. An entry
-that exempts no match at all, because its code is gone or changed or its
-file was renamed, is reported: left in place, it would quietly exempt
-whatever is written there next.
+--allow TEXT holds `PATH|SUBSTRING` and `PATH:N|SUBSTRING` lines (`#`
+comments, blank lines ignored). A line of PATH is not reported when every
+pattern match on it lies inside an occurrence of one of PATH's SUBSTRINGs,
+so an exempted call does not cover a second, different one beside it. An
+occurrence counts only as a whole token run: `std::fs::read` does not cover
+`std::fs::read_dir`. SUBSTRINGs are looked for in the line with comments
+blanked, so one that appears only in a comment exempts nothing, while one
+may spell out a literal (`Command::new("open")`) to exempt that call and no
+other.
+
+Each entry is pinned to the number of lines it exempts a match on: one, or
+N when written `PATH:N|...`. An entry that exempts a different number is
+reported, so a new call written the same way as an exempted one is not
+exempted along with it, and neither is one that replaces it. One that
+exempts nothing at all, because its code is gone or changed or its file was
+renamed, is reported as such: left in place, it would quietly exempt
+whatever is written there next. `PATH|*` exempts the whole file, takes no
+count, and is reported only when the file has no match at all.
 """
 
 import argparse
@@ -308,16 +316,21 @@ def test_spans(tokens):
 
 
 def scan_file(path, pattern, allowed):
-    """Hits in one file, as (line number, code), and the set of `allowed`
-    entries that exempted a match."""
+    """Hits in one file, as (line number, code), and for each `allowed`
+    entry the number of lines on which it exempted a match."""
     with open(path, encoding="utf-8", newline="") as f:
         src = f.read()
     tokens, comments, literals = tokenize(src)
     spans = test_spans(tokens)
-    used = set()
+    exempted = {}
     if spans is None:
-        return [], used
+        return [], exempted
     span_starts = [s for s, _ in spans]
+
+    def in_test_item(at):
+        k = bisect.bisect_right(span_starts, at) - 1
+        return k >= 0 and at < spans[k][1]
+
     comments = (comments, [s for s, _ in comments])
     literals = (literals, [s for s, _ in literals])
     exempt_whole_file = "*" in allowed
@@ -325,25 +338,21 @@ def scan_file(path, pattern, allowed):
     for number, line in enumerate(src.split("\n"), 1):
         line_start, offset = offset, offset + len(line) + 1
         # Blanking keeps every offset, so a match found in `code` lines up
-        # with the allowed text found in `shown`.
+        # with the allowed text found in `shown`, and with the test items.
         shown = blank(line, line_start, comments)
         code = blank(shown, line_start, literals)
-        stripped = code.lstrip()
-        if not stripped:
-            continue
-        first = line_start + len(code) - len(stripped)
-        last = line_start + len(code) - 1
-        k = bisect.bisect_right(span_starts, first) - 1
-        if k >= 0 and last < spans[k][1]:
+        matches = [m for m in pattern.finditer(code) if not in_test_item(line_start + m.start())]
+        if not matches:
             continue
         if exempt_whole_file:
-            if pattern.search(code):
-                used.add("*")
+            exempted["*"] = exempted.get("*", 0) + 1
             continue
-        if not has_unexempted_match(code, shown, pattern, allowed, used):
-            continue
-        hits.append((number, shown.rstrip()))
-    return hits, used
+        unexempted, by = exemptions(matches, shown, allowed)
+        for sub in by:
+            exempted[sub] = exempted.get(sub, 0) + 1
+        if unexempted:
+            hits.append((number, shown.rstrip()))
+    return hits, exempted
 
 
 def blank(line, line_start, spans_and_starts):
@@ -370,10 +379,10 @@ def is_ident_char(c):
     return IDENT_CHAR.fullmatch(c) is not None
 
 
-def has_unexempted_match(code, shown, pattern, allowed, used):
-    """Whether some pattern match in `code` lies outside every occurrence in
-    `shown` (the same line, its literals left in) of the allowed substrings.
-    Adds to `used` each substring that covered one."""
+def exemptions(matches, shown, allowed):
+    """Whether one of a line's pattern `matches` lies outside every
+    occurrence in `shown` (the line, its literals left in) of the allowed
+    substrings, and the set of substrings that covered one."""
     covers = []
     for sub in allowed:
         at = shown.find(sub)
@@ -384,12 +393,12 @@ def has_unexempted_match(code, shown, pattern, allowed, used):
             if not (cut_before or cut_after):
                 covers.append((at, end, sub))
             at = shown.find(sub, at + 1)
-    unexempted = False
-    for m in pattern.finditer(code):
+    unexempted, used = False, set()
+    for m in matches:
         by = [sub for lo, hi, sub in covers if lo <= m.start() and m.end() <= hi]
         used.update(by)
         unexempted = unexempted or not by
-    return unexempted
+    return unexempted, used
 
 
 def line_of(path, offset):
@@ -421,16 +430,23 @@ def main():
     parser.add_argument("paths", nargs="+")
     args = parser.parse_args()
     pattern = re.compile(args.pattern)
-    allow = {}
+    # path -> substrings, and (path, substring) -> (entry as written, the
+    # number of lines it is pinned to), in the order written.
+    allow, pinned = {}, {}
     for entry in args.allow.split("\n"):
         entry = entry.strip()
         if not entry or entry.startswith("#"):
             continue
-        path, sep, sub = entry.partition("|")
-        if not sep or not sub:
+        target, sep, sub = entry.partition("|")
+        path, colon, count = target.partition(":")
+        if not sep or not sub or not path or colon and (sub == "*" or not re.fullmatch(r"[1-9][0-9]*", count)):
             print(f"host-boundary-scan: malformed allowlist entry {entry!r}", file=sys.stderr)
             return 2
+        if (path, sub) in pinned:
+            print(f"host-boundary-scan: allowlist entry {entry!r} repeats {pinned[path, sub][0]!r}", file=sys.stderr)
+            return 2
         allow.setdefault(path, []).append(sub)
+        pinned[path, sub] = (entry, int(count) if colon else 1)
 
     files, problems = [], []
     for path in args.paths:
@@ -452,13 +468,13 @@ def main():
     if not problems and len(files) < args.min_files:
         problems.append(f"only {len(files)} files to scan, fewer than {args.min_files}: the paths look wrong")
 
-    hits, used = [], set()
+    hits, exempted = [], {}
     if not problems:
         for path in files:
             try:
                 found, by = scan_file(path, pattern, allow.get(path, []))
                 hits.extend((path, n, code) for n, code in found)
-                used.update((path, sub) for sub in by)
+                exempted.update(((path, sub), lines) for sub, lines in by.items())
             except Refused as e:
                 where = f"{path}:{line_of(path, e.offset)}" if e.offset is not None else path
                 problems.append(f"{where}: {e}")
@@ -470,10 +486,18 @@ def main():
         return 2
     for path, n, code in hits:
         print(f"{path}:{n}:{code}")
-    unused = [(path, sub) for path, subs in allow.items() for sub in subs if (path, sub) not in used]
-    for path, sub in unused:
-        print(f"{path}|{sub}: allowlist entry exempts nothing; remove it")
-    if hits or unused:
+    stale = 0
+    for key, (entry, want) in pinned.items():
+        got = exempted.get(key, 0)
+        if got == 0:
+            print(f"{entry}: allowlist entry exempts nothing; remove it")
+        elif got != want and key[1] != "*":
+            lines = "line" if got == 1 else "lines"
+            print(f"{entry}: allowlist entry exempts {got} {lines}, not {want}: review each and update its count")
+        else:
+            continue
+        stale += 1
+    if hits or stale:
         return 1
     print(len(files))
     return 0
