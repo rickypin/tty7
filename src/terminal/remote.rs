@@ -4396,7 +4396,7 @@ mod replay_tests {
                     {
                         match ClientMsg::from_frame(kind, payload) {
                             Ok(ClientMsg::Input(bytes)) if pane.controls(epoch) => {
-                                pane.write_input(&bytes)
+                                let _ = pane.write_input(&bytes);
                             }
                             Ok(ClientMsg::Resize(size)) if pane.controls(epoch) => {
                                 pane.resize(size)
@@ -4468,7 +4468,7 @@ mod replay_tests {
         needle: &str,
     ) -> bool {
         for _ in 0..15 {
-            pane.write_input(line);
+            let _ = pane.write_input(line);
             for _ in 0..80 {
                 if all_text(term).contains(needle) {
                     return true;
@@ -4522,7 +4522,7 @@ mod replay_tests {
         drop(forward);
 
         // The pane keeps working while the window is showing another workspace.
-        pane.write_input(b"echo DURING-THE-SWITCH\r");
+        let _ = pane.write_input(b"echo DURING-THE-SWITCH\r");
         std::thread::sleep(std::time::Duration::from_millis(600));
 
         // Switching back: a brand new view, attaching at the hardcoded size.
@@ -4615,7 +4615,7 @@ mod replay_tests {
         // stripped out of `detach`. `live` is what notices that: a detach that
         // dropped the wrong subscriber silences the surviving view.
         let controls = pane.controls(second_epoch);
-        pane.write_input(b"echo AFTER-THE-RACE\r");
+        let _ = pane.write_input(b"echo AFTER-THE-RACE\r");
         let live = wait_for(&second, "AFTER-THE-RACE");
         let text = all_text(&second);
         pane.kill();

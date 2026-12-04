@@ -9,6 +9,16 @@ use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest,
 use crate::daemon::ssh::SshConnection;
 use crate::daemon::transport::{self, Stream};
 
+/// The daemon's panes, by id.
+///
+/// The lock on the map guards the map and nothing else: under it, one
+/// `HashMap` call on a `u64` key or an `Arc` value at a time, and never a
+/// call into a pane. A pane's own locks can be poisoned, its methods can
+/// panic and its `/proc` reads can be slow; none of that runs while every
+/// other connection waits for the map, and none of it can leave the map
+/// half-changed. So a panic that does happen under the lock (an allocation
+/// failing) has left the map whole, and [`Registry::map`] reads it through
+/// the poison rather than passing the panic on to every caller after it.
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
     next_id: AtomicU64,
@@ -57,53 +67,124 @@ impl Registry {
         }
     }
 
+    /// The map, whole even if a panic poisoned its lock (see [`Registry`]).
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<DaemonPane>>> {
+        self.panes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn insert(&self, pane: Arc<DaemonPane>) {
-        self.panes.lock().unwrap().insert(pane.id, pane);
+        self.map().insert(pane.id, pane);
     }
 
     fn get(&self, id: u64) -> Option<Arc<DaemonPane>> {
-        self.panes.lock().unwrap().get(&id).cloned()
+        self.map().get(&id).cloned()
     }
 
     fn remove(&self, id: u64) -> Option<Arc<DaemonPane>> {
-        self.panes.lock().unwrap().remove(&id)
+        self.map().remove(&id)
     }
 
     fn drain_and_kill(&self) {
-        let panes: Vec<Arc<DaemonPane>> = {
-            let mut guard = self.panes.lock().unwrap();
-            guard.drain().map(|(_, p)| p).collect()
-        };
+        let panes: Vec<Arc<DaemonPane>> = self.map().drain().map(|(_, p)| p).collect();
         for pane in panes {
-            pane.kill();
+            each_pane(&pane, "kill", |pane| pane.kill());
         }
     }
 
     fn all(&self) -> Vec<Arc<DaemonPane>> {
-        self.panes.lock().unwrap().values().cloned().collect()
+        let mut panes: Vec<_> = self.map().values().cloned().collect();
+        panes.sort_by_key(|p| p.id);
+        panes
     }
 
+    fn len(&self) -> usize {
+        self.map().len()
+    }
+
+    /// [`Self::all`] but the broken panes ([`DaemonPane::is_broken`]): the
+    /// ones the loops over every pane do their work on. A broken pane's
+    /// state cannot be read, and asking it to would only panic again on
+    /// every pass.
+    fn working(&self) -> Vec<Arc<DaemonPane>> {
+        let mut panes = self.all();
+        panes.retain(|pane| !pane.is_broken());
+        panes
+    }
+
+    /// What every pane says about itself, asked of each outside the map's
+    /// lock. A broken pane ([`DaemonPane::is_broken`]) is listed as not
+    /// running, with nothing else it would have to read its state for.
     fn list(&self) -> Vec<crate::daemon::protocol::PaneInfo> {
-        self.panes
-            .lock()
-            .unwrap()
-            .values()
-            .map(|p| p.info())
+        self.all()
+            .iter()
+            .map(|pane| {
+                if pane.is_broken() {
+                    return pane.broken_info();
+                }
+                each_pane(pane, "describe", |pane| pane.info())
+                    .unwrap_or_else(|| pane.broken_info())
+            })
             .collect()
+    }
+}
+
+/// The answer to a client that asks to attach to, or watch, a broken pane
+/// ([`DaemonPane::is_broken`]): its screen and input go through the state a
+/// panic has poisoned, so there is nothing to stream. It can still be closed.
+fn refuse_broken(mut w: impl std::io::Write, pane_id: u64) -> anyhow::Result<()> {
+    DaemonMsg::Error(format!(
+        "pane {pane_id} is broken: a panic poisoned a lock it needs; it can only be closed"
+    ))
+    .encode(&mut w)?;
+    Ok(())
+}
+
+/// `work` on `pane`, with a panic in it kept to that pane: logged, and
+/// `None`. For the work done on every pane in turn (snapshots, sweeps, the
+/// shutdown's last writes), where one broken pane — a lock poisoned by a
+/// panic in a thread of its own — would otherwise end the loop for every
+/// pane after it, and the thread running it.
+fn each_pane<T>(
+    pane: &Arc<DaemonPane>,
+    what: &str,
+    work: impl FnOnce(&Arc<DaemonPane>) -> T,
+) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(pane))) {
+        Ok(done) => Some(done),
+        Err(_) => {
+            log::error!(
+                "pane {}: {what} panicked{}; skipping it",
+                pane.id,
+                if pane.is_broken() {
+                    " (its state lock is poisoned)"
+                } else {
+                    ""
+                }
+            );
+            None
+        }
     }
 }
 
 impl crate::host::server::PaneDirectory for Registry {
     fn pane_count(&self) -> u64 {
-        self.panes.lock().unwrap().len() as u64
+        self.len() as u64
     }
 
     fn panes(&self) -> Vec<crate::daemon::protocol::PaneInfo> {
         self.list()
     }
 
+    /// Nothing for a broken pane ([`DaemonPane::is_broken`]): its process
+    /// list comes with context read from its state, and asking would only
+    /// panic again, and write another crash report, on every request.
     fn pane_procs(&self, pane_id: u64) -> crate::daemon::protocol::PaneProcs {
-        self.get(pane_id).map(|p| p.procs()).unwrap_or_default()
+        self.get(pane_id)
+            .filter(|p| !p.is_broken())
+            .and_then(|p| each_pane(&p, "list processes", |p| p.procs()))
+            .unwrap_or_default()
     }
 
     fn hibernate_pane(&self, pane_id: u64) {
@@ -114,9 +195,14 @@ impl crate::host::server::PaneDirectory for Registry {
         kill_pane(self, pane_id);
     }
 
+    /// The working panes' ([`Registry::working`]): a broken one cannot read
+    /// its agent, and would panic on every request that asks.
     fn agent_states(&self) -> Vec<crate::daemon::control::PaneAgentState> {
-        let panes: Vec<Arc<DaemonPane>> = self.panes.lock().unwrap().values().cloned().collect();
-        let mut states: Vec<_> = panes.iter().filter_map(|p| p.agent_state()).collect();
+        let mut states: Vec<_> = self
+            .working()
+            .iter()
+            .filter_map(|p| each_pane(p, "report its agent", |p| p.agent_state()).flatten())
+            .collect();
         states.sort_by_key(|s| s.pane_id);
         states
     }
@@ -141,8 +227,16 @@ fn codex_report_pane(
     let agent = event
         .agent
         .filter(|a| matches!(a, CLIAgent::Codex | CLIAgent::Jcode))?;
-    let panes = registry.all();
-    let candidates: Vec<_> = panes.iter().map(|p| p.codex_candidate(agent)).collect();
+    let panes: Vec<_> = registry
+        .working()
+        .into_iter()
+        .filter_map(|pane| {
+            let candidate =
+                each_pane(&pane, "match a hook's report", |p| p.codex_candidate(agent))?;
+            Some((pane, candidate))
+        })
+        .collect();
+    let candidates: Vec<_> = panes.iter().map(|(_, c)| c.clone()).collect();
     let target = crate::daemon::pane::codex_report_target(
         &candidates,
         named,
@@ -150,7 +244,7 @@ fn codex_report_pane(
         event.cwd.as_deref(),
         event.source.as_deref() == Some("clear"),
     )?;
-    let pane = panes.into_iter().find(|p| p.id == target)?;
+    let (pane, _) = panes.into_iter().find(|(p, _)| p.id == target)?;
     Some((pane, event))
 }
 
@@ -160,8 +254,8 @@ fn spawn_agent_stale_sweep(registry: Arc<Registry>) {
         .spawn(move || {
             loop {
                 std::thread::sleep(AGENT_STALE_SWEEP_INTERVAL);
-                for pane in registry.all() {
-                    pane.expire_stale_agent();
+                for pane in registry.working() {
+                    each_pane(&pane, "expire its agent's turn", |p| p.expire_stale_agent());
                 }
             }
         });
@@ -217,8 +311,9 @@ fn spawn_orphan_sweep(registry: Arc<Registry>) {
 /// snapshot of a pane that is very much alive, and the writer would put it
 /// back seconds later.
 fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
-    let mut ids: std::collections::HashSet<u64> =
-        registry.list().into_iter().map(|p| p.pane_id).collect();
+    // Every pane, a broken one too: its last stored screen is still the
+    // one to restore.
+    let mut ids: std::collections::HashSet<u64> = registry.all().iter().map(|p| p.id).collect();
     if let Some(store) = crate::core::machine::observed_store() {
         let machine = store.machine();
         ids.extend(
@@ -258,13 +353,15 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
             let mut marks: HashMap<u64, u64> = HashMap::new();
             loop {
                 std::thread::sleep(crate::daemon::scrollback::SNAPSHOT_INTERVAL);
-                for pane in registry.all() {
-                    if marks.get(&pane.id) == Some(&pane.scrollback_mark()) {
-                        continue;
-                    }
-                    let (segments, title, mark) = pane.scrollback_snapshot();
-                    crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
-                    marks.insert(pane.id, mark);
+                for pane in registry.working() {
+                    each_pane(&pane, "save its screen", |pane| {
+                        if marks.get(&pane.id) == Some(&pane.scrollback_mark()) {
+                            return;
+                        }
+                        let (segments, title, mark) = pane.scrollback_snapshot();
+                        crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
+                        marks.insert(pane.id, mark);
+                    });
                 }
                 // Before the sweep, so a closed tab that has aged out takes its
                 // screens with it on this pass rather than the next.
@@ -291,10 +388,15 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
 /// The periodic writer covers the deaths nobody gets to prepare for; this
 /// covers the ones we do, and makes the copy exact rather than up to
 /// [`SNAPSHOT_INTERVAL`](crate::daemon::scrollback::SNAPSHOT_INTERVAL) stale.
+///
+/// A broken pane is left out: its state cannot be read, and the screen it
+/// last stored stays on disk to be restored from.
 fn store_scrollback_now(registry: &Registry) {
-    for pane in registry.all() {
-        let (segments, title, _) = pane.scrollback_snapshot();
-        crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
+    for pane in registry.working() {
+        each_pane(&pane, "save its screen", |pane| {
+            let (segments, title, _) = pane.scrollback_snapshot();
+            crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
+        });
     }
 }
 
@@ -352,8 +454,13 @@ fn hibernate_pane(registry: &Registry, pane_id: u64) {
     let Some(pane) = registry.remove(pane_id) else {
         return;
     };
-    let (segments, title, _) = pane.scrollback_snapshot();
-    crate::daemon::scrollback::save(pane_id, &segments, title.as_deref());
+    // A broken pane's screen cannot be read; the one it last stored is kept.
+    if !pane.is_broken()
+        && let Some((segments, title, _)) =
+            each_pane(&pane, "save its screen", |p| p.scrollback_snapshot())
+    {
+        crate::daemon::scrollback::save(pane_id, &segments, title.as_deref());
+    }
     pane.kill();
 }
 
@@ -627,6 +734,20 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
+    // A broken pane ([`DaemonPane::is_broken`]) cannot be carried: its
+    // state, which the carry is made of, cannot be read. It would be lost,
+    // and a handoff promises the sessions it can keep, so the handoff is
+    // refused instead, before anything is taken or closed. A pane that
+    // breaks after this look is caught by the carry below, which also takes
+    // stock of every pane before any is closed.
+    if let Some(pane) = registry.all().into_iter().find(|p| p.is_broken()) {
+        return anyhow::anyhow!(
+            "cannot hand off now: pane {} is broken (a panic poisoned a lock it needs) and \
+             could not be carried; close it, or restart with --hard",
+            pane.id
+        );
+    }
+
     // Before anything is closed: a stop running beside this would leave the
     // new image adopting panes it had already hung up. Held until this
     // returns, which is only when the exec did not happen. From here a
@@ -657,18 +778,26 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     }
 
     let mut carried = Vec::new();
+    let mut staying = Vec::new();
     for pane in registry.all() {
-        match pane.carry() {
-            Some(c) => carried.push(c),
-            None => {
-                // A native-SSH pane's session is cipher state in this process's
-                // memory; the socket would cross and nothing able to speak on
-                // it would. Hanging it up here means the far end sees a close
-                // rather than a connection that has stopped answering.
-                log::info!("pane {} cannot cross a handoff; closing it", pane.id);
-                kill_pane(registry, pane.id);
+        match each_pane(&pane, "carry", |p| p.carry()) {
+            Some(Some(c)) => carried.push(c),
+            Some(None) if !pane.is_broken() => staying.push(pane.id),
+            _ => {
+                return anyhow::anyhow!(
+                    "cannot hand off now: pane {} broke as it was being carried",
+                    pane.id
+                );
             }
         }
+    }
+    for id in staying {
+        // A native-SSH pane's session is cipher state in this process's
+        // memory; the socket would cross and nothing able to speak on it
+        // would. Hanging it up here means the far end sees a close rather
+        // than a connection that has stopped answering.
+        log::info!("pane {id} cannot cross a handoff; closing it");
+        kill_pane(registry, id);
     }
 
     // The tree is what the window rebuilds itself from when it reconnects, and
@@ -787,8 +916,12 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
     if let Some(store) = crate::core::machine::observed_store() {
         registry.seed_ids_past(&store.machine());
         let probe = registry.clone();
+        // A broken pane reads as not running, as `list` says it is: its
+        // `info` would panic, here inside a request to the store.
         store.set_liveness_probe(Arc::new(move |id| {
-            probe.get(id).is_some_and(|pane| pane.info().alive)
+            probe
+                .get(id)
+                .is_some_and(|pane| !pane.is_broken() && pane.info().alive)
         }));
     }
 
@@ -1029,6 +1162,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             size: _,
             allow_remote_clipboard_write,
         } => match registry.get(pane_id) {
+            Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
             Some(pane) => stream_pane_with_attach(
                 pane,
                 pane_id,
@@ -1050,6 +1184,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         // the field stays on the wire so a future observer-side viewport does
         // not need another message kind.
         ClientMsg::Observe { pane_id, size: _ } => match registry.get(pane_id) {
+            Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
             Some(pane) => stream_observer(pane, read_stream, write_stream),
             None => {
                 let mut w = write_stream;
@@ -1131,6 +1266,10 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 DaemonMsg::Error(format!("no such pane {}", req.pane_id)).encode(&mut w)?;
                 return Ok(());
             };
+            // Its remote context is kept in its state.
+            if pane.is_broken() {
+                return refuse_broken(w, req.pane_id);
+            }
             let Some(remote) = pane.remote_context() else {
                 DaemonMsg::Error("pane has no ssh remote context".to_string()).encode(&mut w)?;
                 return Ok(());
@@ -1286,7 +1425,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
 
         ClientMsg::QueryProcs { pane_id } => {
             let mut w = write_stream;
-            let procs = registry.get(pane_id).map(|p| p.procs()).unwrap_or_default();
+            let procs = crate::host::server::PaneDirectory::pane_procs(&*registry, pane_id);
             DaemonMsg::Procs(procs).encode(&mut w)?;
             Ok(())
         }
@@ -1294,10 +1433,11 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         ClientMsg::SendInput { pane_id, bytes } => {
             let mut w = write_stream;
             match registry.get(pane_id) {
-                Some(pane) if pane.alive() => {
-                    pane.write_input(&bytes);
-                    DaemonMsg::InputAck { pane_id }.encode(&mut w)?;
-                }
+                Some(pane) if !pane.is_broken() && pane.alive() => match pane.write_input(&bytes) {
+                    Ok(()) => DaemonMsg::InputAck { pane_id }.encode(&mut w)?,
+                    Err(e) => DaemonMsg::Error(format!("pane {pane_id}: input not written: {e}"))
+                        .encode(&mut w)?,
+                },
                 Some(_) => {
                     DaemonMsg::Error(format!("pane {pane_id} is not running")).encode(&mut w)?
                 }
@@ -1315,6 +1455,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             let applied = match codex_report_pane(&registry, pane_id, &event) {
                 Some((pane, parsed)) => pane.apply_reported_agent_event(parsed),
                 None => match registry.get(pane_id) {
+                    Some(pane) if pane.is_broken() => Err(format!(
+                        "pane {pane_id} is broken: a panic poisoned a lock it needs"
+                    )),
                     Some(pane) => pane.report_agent_event(pid, &event),
                     None => Err(format!("no such pane {pane_id}")),
                 },
@@ -1464,7 +1607,16 @@ fn run_stream(
                     if !pane.controls(epoch) {
                         break 'conn;
                     }
-                    pane.write_input(&bytes);
+                    if let Err(e) = pane.write_input(&bytes) {
+                        // A broken pane takes nothing from here on; anything
+                        // else (a shell that has just exited) shows up through
+                        // the reader as the pane ending.
+                        if pane.is_broken() {
+                            log::warn!("pane {}: {e}; closing its connection", pane.id);
+                            break 'conn;
+                        }
+                        log::debug!("pane {}: input not written: {e}", pane.id);
+                    }
                 }
                 ClientMsg::Resize(size) => {
                     if !pane.controls(epoch) {
@@ -1622,6 +1774,240 @@ mod tests {
         assert!(reg.get(1).is_none());
         assert!(reg.remove(1).is_none());
         assert!(reg.list().is_empty());
+    }
+
+    /// A pane whose lock a panic poisoned is kept to itself. Before, the
+    /// first loop over every pane that reached it panicked with the
+    /// registry's lock held, and every connection after that found the lock
+    /// poisoned: one pane's panic took the whole daemon's panes with it.
+    /// Now the other pane is listed, written to, saved and closed as
+    /// usual; the broken one is listed as not running, refuses input, is
+    /// left out of the snapshot and stays restorable from its last one;
+    /// a handoff, which could not carry it, is refused with every pane
+    /// still there; and closing everything still ends both shells.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_pane_is_kept_to_itself() {
+        use crate::host::server::PaneDirectory as _;
+
+        // The same shared directory the scrollback tests pin.
+        let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::core::config::set_config_dir(dir);
+
+        let spawn = |id| {
+            DaemonPane::spawn(
+                id,
+                Some(std::path::PathBuf::from("/")),
+                crate::daemon::protocol::WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                Some(crate::daemon::protocol::ShellSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exec cat".into()],
+                    args_are_tty7_defaults: false,
+                }),
+                None,
+                None,
+                None,
+                false,
+                || {},
+            )
+            .expect("spawn pane")
+        };
+        let (broken_id, working_id) = (90_201, 90_202);
+        crate::daemon::scrollback::forget(broken_id);
+        crate::daemon::scrollback::forget(working_id);
+        let reg = Arc::new(Registry::new());
+        let broken = spawn(broken_id);
+        let working = spawn(working_id);
+        let shells: Vec<u32> = [&broken, &working]
+            .iter()
+            .map(|p| p.shell_pid_for_test().expect("a shell pid"))
+            .collect();
+        reg.insert(broken.clone());
+        reg.insert(working.clone());
+        broken.break_for_test();
+
+        let listed = reg.list();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|p| (p.pane_id, p.alive))
+                .collect::<Vec<_>>(),
+            vec![(broken_id, false), (working_id, true)],
+            "both listed, the broken one as not running"
+        );
+
+        assert!(broken.write_input(b"lost\n").is_err());
+        working
+            .write_input(b"kept\n")
+            .expect("the other pane still takes input");
+
+        assert!(reg.agent_states().iter().all(|s| s.pane_id != broken_id));
+        assert_eq!(
+            reg.pane_procs(broken_id),
+            Default::default(),
+            "nothing to say about a broken pane's processes"
+        );
+        let _ = reg.pane_procs(working_id);
+        let codex = r#"{"v":1,"agent":"codex","event":"prompt-submit","session_id":"s-1"}"#;
+        assert!(
+            codex_report_pane(&reg, broken_id, codex).is_none_or(|(p, _)| p.id != broken_id),
+            "a hook's report is never matched to a broken pane"
+        );
+
+        // The same asked over the wire, one connection per request as a
+        // client makes them. The connection's thread must come back without
+        // a panic, and with an answer.
+        let ask = |msg: ClientMsg| -> Option<DaemonMsg> {
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let served = {
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_conn(server, reg);
+                })
+            };
+            msg.encode(&mut client).unwrap();
+            let reply = DaemonMsg::read(&mut client).ok();
+            drop(client);
+            served
+                .join()
+                .expect("the connection's thread came back without a panic");
+            reply
+        };
+        let refused = |what: &str, reply: Option<DaemonMsg>| match reply {
+            Some(DaemonMsg::Error(m)) if m.contains(&format!("pane {broken_id}")) => {}
+            other => panic!("{what}: expected an error naming pane {broken_id}, got {other:?}"),
+        };
+        let size = crate::daemon::protocol::WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        };
+        refused(
+            "attach",
+            ask(ClientMsg::Attach {
+                pane_id: broken_id,
+                size,
+                allow_remote_clipboard_write: false,
+            }),
+        );
+        refused(
+            "observe",
+            ask(ClientMsg::Observe {
+                pane_id: broken_id,
+                size,
+            }),
+        );
+        refused(
+            "input",
+            ask(ClientMsg::SendInput {
+                pane_id: broken_id,
+                bytes: b"lost\n".to_vec(),
+            }),
+        );
+        refused(
+            "an agent's report",
+            ask(ClientMsg::AgentEvent {
+                pane_id: broken_id,
+                pid: std::process::id(),
+                event: r#"{"v":1,"agent":"claude","event":"prompt-submit","session_id":"s-1"}"#
+                    .into(),
+            }),
+        );
+        refused(
+            "a forward",
+            ask(ClientMsg::EnsureLoopbackForward(
+                crate::daemon::protocol::LoopbackForwardRequest {
+                    pane_id: broken_id,
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: 1,
+                },
+            )),
+        );
+        assert_eq!(
+            ask(ClientMsg::QueryProcs { pane_id: broken_id }),
+            Some(DaemonMsg::Procs(Default::default()))
+        );
+        assert_eq!(
+            ask(ClientMsg::SendInput {
+                pane_id: working_id,
+                bytes: b"kept\n".to_vec(),
+            }),
+            Some(DaemonMsg::InputAck {
+                pane_id: working_id
+            }),
+            "the other pane's input is taken"
+        );
+        match ask(ClientMsg::List) {
+            Some(DaemonMsg::PaneList(panes)) => assert_eq!(
+                panes
+                    .iter()
+                    .map(|p| (p.pane_id, p.alive))
+                    .collect::<Vec<_>>(),
+                vec![(broken_id, false), (working_id, true)]
+            ),
+            other => panic!("expected the pane list, got {other:?}"),
+        }
+
+        store_scrollback_now(&reg);
+        assert!(
+            crate::daemon::scrollback::load(working_id).is_some(),
+            "the working pane's screen was saved"
+        );
+        assert!(
+            crate::daemon::scrollback::load(broken_id).is_none(),
+            "the broken pane's was not read"
+        );
+        let restorable = restorable_pane_ids(&reg);
+        assert!(restorable.contains(&broken_id) && restorable.contains(&working_id));
+
+        // `false`, not this test binary: were the refusal to fail and the
+        // exec to happen, the process would end with a failure, not carry on.
+        let exe = ["/usr/bin/false", "/bin/false"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+            .expect("a false(1)");
+        let refused = hand_over(&reg, exe).to_string();
+        assert!(
+            refused.contains(&format!("pane {broken_id} is broken")),
+            "{refused}"
+        );
+        assert_eq!(reg.len(), 2, "a refused handoff closes nothing");
+        assert!(working.alive(), "and the working pane still runs");
+
+        reg.drain_and_kill();
+        assert_eq!(reg.len(), 0);
+        // Gone, or a zombie nobody has reaped yet: either way not running.
+        let running = |pid: u32| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        for shell in shells {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while running(shell) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "shell {shell} outlived the close"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        crate::daemon::scrollback::forget(working_id);
     }
 
     #[test]

@@ -2744,18 +2744,74 @@ impl DaemonPane {
         self.gate.clone()
     }
 
-    pub fn write_input(&self, bytes: &[u8]) {
+    /// Write `bytes` to the pane's input, and say whether they got there. A
+    /// broken pane ([`Self::is_broken`]) takes nothing; a write the pty or
+    /// channel refuses is the error it gave.
+    pub fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
-        let agent = self.state.lock().unwrap().agent;
+        if self.is_broken() {
+            return Err(self.broken_error());
+        }
+        let agent = self.state.lock().map_err(|_| self.broken_error())?.agent;
         if interrupts(agent, bytes) {
             arm_interrupt(&self.state);
         }
-        if let Ok(mut writer) = self.writer.lock() {
-            let _ = writer.write_all(bytes);
-            let _ = writer.flush();
+        let mut writer = self.writer.lock().map_err(|_| self.broken_error())?;
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+
+    /// Whether a panic in one of this pane's threads has poisoned a lock it
+    /// cannot work without: its state, its input, or its pty. Such a pane
+    /// cannot be shown, written to or carried across a handoff, and every
+    /// method that takes its state would panic in turn; the daemon keeps it
+    /// apart from the rest (`daemon::server`'s `each_pane`) and lists it as not
+    /// running. What it can still be is killed: the kill does not need the
+    /// state.
+    pub fn is_broken(&self) -> bool {
+        self.state.is_poisoned()
+            || self.writer.is_poisoned()
+            || matches!(&self.backend, PaneBackend::Pty(pty) if pty.master.is_poisoned())
+    }
+
+    fn broken_error(&self) -> std::io::Error {
+        std::io::Error::other(format!(
+            "pane {} is broken: a panic in one of its threads poisoned a lock it needs",
+            self.id
+        ))
+    }
+
+    /// What [`Self::info`] says of a broken pane: its id and owner, and that
+    /// it is not running. Nothing it would need its state to read.
+    pub fn broken_info(&self) -> PaneInfo {
+        PaneInfo {
+            pane_id: self.id,
+            cwd: None,
+            title: String::new(),
+            osc_title: None,
+            alive: false,
+            owner: self.owner.clone(),
         }
+    }
+
+    /// The pid of the pane's shell, for tests outside this module.
+    #[cfg(all(test, unix))]
+    pub(crate) fn shell_pid_for_test(&self) -> Option<u32> {
+        self.pty().and_then(|p| p.shell_pid)
+    }
+
+    /// Poisons this pane's state lock, as a panic in its reader would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn break_for_test(&self) {
+        let state = self.state.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = state.lock();
+            panic!("a pane's thread panicking with its state locked");
+        })
+        .join();
+        assert!(self.is_broken());
     }
 
     pub fn procs(&self) -> crate::daemon::protocol::PaneProcs {
@@ -4815,7 +4871,7 @@ mod tests {
 
         let mut reported = None;
         for _ in 0..200 {
-            pane.write_input(b"\n");
+            let _ = pane.write_input(b"\n");
             while let Ok(msg) = rx.try_recv() {
                 if let DaemonMsg::Cwd(p) = msg {
                     reported = Some(p);
