@@ -48,12 +48,21 @@ set -euo pipefail
 # would this script then: its traps would never run, and a TERM sent to it
 # would be lost. So it starts over once, with nothing blocked.
 if [ -z "${T7_TEST_SH_UNBLOCKED:-}" ] && command -v perl >/dev/null; then
+    xtrace=
+    case $- in *x*) xtrace=-x ;; esac
     T7_TEST_SH_UNBLOCKED=1 exec perl -MPOSIX -e '
         POSIX::sigprocmask(POSIX::SIG_SETMASK(), POSIX::SigSet->new()) or die "sigprocmask: $!\n";
-        exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n";' -- "$BASH" "$0" "$@"
+        exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n";' -- "$BASH" ${xtrace:+"$xtrace"} "$0" "$@"
 fi
 
-cd "$(dirname "$0")/.."
+# The script itself, links resolved, so that it finds the repository however
+# it was started: through a link from elsewhere, or as `bash test.sh`.
+script=$(perl -MCwd -e 'print Cwd::abs_path(shift)' "$0") || script=
+if [ -z "$script" ]; then
+    echo "test.sh: cannot tell where this script is" >&2
+    exit 2
+fi
+cd "$(dirname "$script")/.."
 
 die() {
     echo "test.sh: $*" >&2
@@ -72,7 +81,7 @@ while [ $# -gt 0 ]; do
     --profile) profile=${2:?--profile needs a value}; shift 2 ;;
     --keep) keep=true; shift ;;
     build | nextest | e2e | doc | updater) steps+=("$1"); shift ;;
-    -h | --help) sed -n '3,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    -h | --help) sed -n '3,/^$/s/^# \{0,1\}//p' "$script"; exit 0 ;;
     *) die "unknown argument '$1' (see --help)" ;;
     esac
 done
@@ -118,7 +127,9 @@ for my $file (@ARGV) {
     my ($table, %said) = ("");
     while (my $line = <$fh>) {
         $line =~ s/^\xEF\xBB\xBF// if $. == 1;
-        next if $line =~ /^\s*#/;
+        # Drop a comment: a # outside quotes and everything after it.
+        $line =~ s/^((?:[^#"\x27]|"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27)*)#.*/$1/s;
+        next if $line =~ /^\s*$/;
         my $path = $table;  # a line that goes on with an inline table
         if ($line =~ /^\s*\[\[?(.*?)\]\]?\s*(?:#.*)?$/) {
             ($table = $1) =~ s/[\s"\x27]//g;
@@ -132,7 +143,7 @@ for my $file (@ARGV) {
         # the name.
         my $why =
             $path =~ /^env(\.|$)/ ? "sets [env], which would reach the tests"
-          : $table ne "alias" && $line =~ /(?:^|[\s{,.])["\x27]?runner["\x27]?\s*=/
+          : $path !~ /^alias(\.|$)/ && $line =~ /(?:^|[\s{,.])["\x27]?runner["\x27]?\s*=/
             ? "sets a target runner, which could stand in for the tests"
           : $path eq "include" ? "includes other config files, which this check does not follow"
           : undef;
@@ -162,11 +173,12 @@ perl -e "$CONFIG_CHECK" "${configs[@]}" || exit 2
 
 sb=$(mktemp -d /tmp/t7.XXXXXX) || die "could not create the sandbox directory"
 [ -d "$sb" ] || die "could not create the sandbox directory"
+# Named as the kernel names it. On macOS /tmp is a link to /private/tmp, and a
+# shell that reports its resolved cwd would otherwise not see HOME in it (no
+# `~`), nor would the cleanup know a test's resolved temp dir as the sandbox.
+sb=$(cd "$sb" && pwd -P) || die "could not resolve the sandbox directory"
 mkdir -p "$sb"/{home,config,data,cache,state,run,tmp}
 chmod 700 "$sb" "$sb/run"
-# The same directory as the kernel names it: on macOS /tmp is a link to
-# /private/tmp, and a test that resolves its temp dir hands on that form.
-sb_real=$(cd "$sb" && pwd -P) || die "could not resolve the sandbox directory"
 
 case $(uname -s) in
 Darwin) lang=en_US.UTF-8 ;;
@@ -281,11 +293,10 @@ in_sandbox() {
 }
 
 # Pids of live processes with an environment variable, other than PWD and
-# OLDPWD, whose value (or one `:`-separated part of it) is the sandbox or
-# lies inside it, under either of its names. Neither this script's
-# environment nor the scanner's has one. Fails when it cannot look. On Linux a
-# process that made itself undumpable hides its environment and is missed;
-# nothing the tests start does that.
+# OLDPWD, whose value (or one `:`-separated part of it) is the sandbox or lies
+# inside it. Neither this script's environment nor the scanner's has one.
+# Fails when it cannot look. On Linux a process that made itself undumpable
+# hides its environment and is missed; nothing the tests start does that.
 # shellcheck disable=SC2016 # perl, not shell
 LEFTOVERS='
 use strict;
@@ -317,7 +328,10 @@ if ($^O eq "linux") {
     # front first, so an argument that looks like NAME=value (a `grep
     # HOME=...` watching the run) does not count. Plain `ps` runs before and
     # after, and a process that names the sandbox but changed its command
-    # line in between (it started, or ran exec) means another look.
+    # line in between (it started, or ran exec) means another look. A value
+    # with spaces in it still reads as several words, so a variable quoting
+    # ` NAME=<sandbox path>` would be misread; nothing outside the run knows
+    # the path, which is random.
     sub ps {
         my @lines = `ps @_ -ww -x -o pid=,command= 2>/dev/null`;
         die "ps failed\n" if $? != 0;
@@ -345,7 +359,7 @@ if ($^O eq "linux") {
 }
 '
 leftovers() {
-    perl -e "$LEFTOVERS" "$sb" "$sb_real"
+    perl -e "$LEFTOVERS" "$sb"
 }
 
 failed=()
