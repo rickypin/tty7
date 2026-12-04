@@ -1,5 +1,7 @@
 pub mod control;
 pub mod duplex;
+/// Stopping and handing off, kept from running side by side.
+pub(crate) mod ending;
 /// Upgrading the daemon in place, keeping the ptys and the shells on them.
 ///
 /// Unix only, and not for want of trying: `execve` is what makes it possible,
@@ -23,6 +25,10 @@ pub mod responsibility;
 pub mod router;
 pub mod scrollback;
 pub mod server;
+/// SIGTERM, caught by a handler so that neither a thread nor a child inherits
+/// it blocked.
+#[cfg(unix)]
+pub(crate) mod sigterm;
 pub mod singleton;
 pub mod spawn;
 pub mod ssh;

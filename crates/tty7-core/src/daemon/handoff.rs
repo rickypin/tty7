@@ -194,20 +194,36 @@ pub fn take_over(
         panes.len(),
         exe.display()
     );
-    // `exec` resets this thread's signal mask and puts SIGPIPE back to its
-    // default before the attempt, and a failed attempt undoes neither — the
-    // std docs say as much. A daemon that keeps serving with SIGPIPE fatal
-    // dies on the first write to a client that hung up, which is to say: soon.
-    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask) };
-
+    // The new image starts with this thread's signal mask, which `exec` keeps
+    // (std has left the mask alone since Rust 1.66), and with every caught
+    // signal back at its default. The caller holds SIGTERM off in this thread
+    // for the crossing (`ending::begin_handoff`).
+    //
+    // std's `exec` also puts SIGPIPE back to its default before the attempt,
+    // and a failed attempt does not undo it. A daemon that keeps serving with
+    // SIGPIPE fatal dies on the first write to a client that hung up, which is
+    // to say: soon. It comes back below if the exec fails.
+    //
+    // Last, as close to the `exec` as it gets: a SIGTERM caught since the
+    // handoff began is a wake-up in a socket the `exec` closes, with its stop
+    // waiting for this handoff to be over (`ending::claim_stop_for_sigterm`).
+    // So the handoff gives way, and the stop has a daemon that is serving
+    // again to stop. One caught on another thread later than this, in the
+    // moments the `exec` itself takes, goes down with that thread; one that
+    // arrives once this thread is the last one waits for the new image.
+    if crate::daemon::sigterm::waiting() {
+        for fd in &kept {
+            let _ = close_on_exec_again(*fd);
+        }
+        return anyhow::anyhow!(
+            "a SIGTERM came first; the daemon stops instead of becoming {}",
+            exe.display()
+        );
+    }
     // Only ever returns an error: on success this process is already the new
     // program and this code no longer exists.
     let failure = std::os::unix::process::CommandExt::exec(&mut cmd);
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
-    }
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     for fd in &kept {
         let _ = close_on_exec_again(*fd);
     }

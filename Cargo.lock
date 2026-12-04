@@ -11619,6 +11619,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.11.0",
+ "signal-hook",
  "smallvec",
  "smol",
  "system-configuration 0.8.0",
