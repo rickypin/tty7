@@ -1,6 +1,7 @@
 [package]
 name = "tty7-mobile-client"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 description = "The phone side of the tty7 mobile link: pair with a gateway, list its panes, watch and type into them"
 repository = "https://github.com/l0ng-ai/tty7"

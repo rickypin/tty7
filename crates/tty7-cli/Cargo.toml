@@ -5,6 +5,7 @@
 [package]
 name = "tty7-cli"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 description = "tty7's command line: a thin client for the tty7 server — workspaces, tabs, panes, agents, no GUI required"
 repository = "https://github.com/l0ng-ai/tty7"
