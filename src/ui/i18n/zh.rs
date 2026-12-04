@@ -1439,6 +1439,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::WindowDeleteUnreachable => {
             "无法连接到其所在机器。仍在运行的 shell 将会被终止，布局也将被清除。"
         }
+        L10nKey::WindowStopUnlisted => {
+            "tty7 本地 server 有应答，但列不出它的 shell，无法得知还有几个在运行。此工作区布局里的 shell 将会被终止。"
+        }
+        L10nKey::WindowDeleteUnlisted => {
+            "tty7 本地 server 有应答，但列不出它的 shell，无法得知还有几个在运行。此工作区布局里的 shell 将会被终止，布局也将被清除。"
+        }
         L10nKey::WindowStopShells => "{count} 个正在运行的 shell 将会被终止。",
         L10nKey::WindowDeleteShells => "{count} 个正在运行的 shell 将会被终止，布局也将被清除。",
         L10nKey::DiffReading => "正在读取 diff…",

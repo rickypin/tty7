@@ -552,22 +552,61 @@ pub fn pane_count_query(cx: &App, workspace: WorkspaceId) -> Option<PaneCountQue
     })
 }
 
-pub fn live_pane_count(q: &PaneCountQuery) -> Option<usize> {
+/// What a stop or a delete can tell about the shells it would end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveShells {
+    /// The list says this many of the workspace's shells are running.
+    Counted(usize),
+    /// The workspace's machine could not be asked.
+    Unreachable,
+    /// This machine's server answered, but could not list its shells.
+    Unlisted,
+}
+
+pub fn live_pane_count(q: &PaneCountQuery) -> LiveShells {
     let PaneCountQuery { route, claimed } = q;
     if claimed.is_empty() {
-        return Some(0);
+        return LiveShells::Counted(0);
     }
-    match crate::terminal::RemoteTerminal::try_list_panes_on(route) {
+    count_live(
+        claimed,
+        crate::terminal::RemoteTerminal::try_list_panes_on(route),
+        matches!(route, crate::terminal::PaneRoute::Local),
+        crate::terminal::RemoteTerminal::local_daemon_answers,
+    )
+}
+
+/// How many of `claimed` the list says are running. Without a list there is
+/// no count, except on this machine when no server answers at all, which is
+/// read as none of them running. That reading is wrong while a server hands
+/// over to a new build (it holds the panes before it listens again) or takes
+/// longer than a second to answer. A server that answers but could not list
+/// (one of its panes is broken, say) still runs the shells it holds, and still
+/// ends them when asked, so stopping them is confirmed, saying why there is no
+/// count.
+fn count_live(
+    claimed: &[u64],
+    listed: anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>>,
+    local: bool,
+    daemon_answers: impl FnOnce() -> bool,
+) -> LiveShells {
+    match listed {
         Ok(panes) => {
             let alive: std::collections::HashSet<u64> = panes
                 .into_iter()
                 .filter(|p| p.alive)
                 .map(|p| p.pane_id)
                 .collect();
-            Some(claimed.iter().filter(|id| alive.contains(id)).count())
+            LiveShells::Counted(claimed.iter().filter(|id| alive.contains(id)).count())
         }
-        Err(_) if matches!(route, crate::terminal::PaneRoute::Local) => Some(0),
-        Err(_) => None,
+        Err(_) if local => {
+            if daemon_answers() {
+                LiveShells::Unlisted
+            } else {
+                LiveShells::Counted(0)
+            }
+        }
+        Err(_) => LiveShells::Unreachable,
     }
 }
 
@@ -579,13 +618,15 @@ pub fn confirm_and_delete(cx: &mut App, window: &mut Window, workspace: Workspac
     confirm_destructive(cx, window, workspace, "Delete", delete_workspace);
 }
 
-fn destructive_detail(live: Option<usize>, verb: &str) -> String {
+fn destructive_detail(live: LiveShells, verb: &str) -> String {
     match (live, verb) {
-        (None, "Delete") => t(L10nKey::WindowDeleteUnreachable).to_string(),
-        (None, _) => t(L10nKey::WindowStopUnreachable).to_string(),
-        (Some(0), _) => t_plural(L10nKey::WindowStopShells, 0, &[]),
-        (Some(n), "Delete") => t_plural(L10nKey::WindowDeleteShells, n, &[]),
-        (Some(n), _) => t_plural(L10nKey::WindowStopShells, n, &[]),
+        (LiveShells::Unreachable, "Delete") => t(L10nKey::WindowDeleteUnreachable).to_string(),
+        (LiveShells::Unreachable, _) => t(L10nKey::WindowStopUnreachable).to_string(),
+        (LiveShells::Unlisted, "Delete") => t(L10nKey::WindowDeleteUnlisted).to_string(),
+        (LiveShells::Unlisted, _) => t(L10nKey::WindowStopUnlisted).to_string(),
+        (LiveShells::Counted(0), _) => t_plural(L10nKey::WindowStopShells, 0, &[]),
+        (LiveShells::Counted(n), "Delete") => t_plural(L10nKey::WindowDeleteShells, n, &[]),
+        (LiveShells::Counted(n), _) => t_plural(L10nKey::WindowStopShells, n, &[]),
     }
 }
 
@@ -607,10 +648,10 @@ fn confirm_destructive(
                 cx.background_spawn(async move { live_pane_count(&q) })
                     .await
             }
-            None => None,
+            None => LiveShells::Unreachable,
         };
 
-        if live == Some(0) && verb == "Stop" {
+        if live == LiveShells::Counted(0) && verb == "Stop" {
             let _ = cx.update(|cx| act(cx, workspace));
             return;
         }
@@ -1160,43 +1201,97 @@ mod tests {
     }
 
     #[test]
-    fn the_confirmation_says_which_of_the_three_answers_it_got() {
+    fn a_count_comes_from_a_list_or_from_no_daemon_at_all() {
+        let info = |pane_id, alive| crate::daemon::protocol::PaneInfo {
+            pane_id,
+            cwd: None,
+            title: String::new(),
+            osc_title: None,
+            alive,
+            owner: None,
+        };
+        let claimed = [1, 2, 3];
+        assert_eq!(
+            count_live(
+                &claimed,
+                Ok(vec![info(1, true), info(2, false), info(9, true)]),
+                true,
+                || panic!("a list needs no probe"),
+            ),
+            LiveShells::Counted(1)
+        );
+        assert_eq!(
+            count_live(&claimed, Err(anyhow::anyhow!("refused")), true, || false),
+            LiveShells::Counted(0),
+            "no server on this machine: none of its shells runs"
+        );
+        assert_eq!(
+            count_live(&claimed, Err(anyhow::anyhow!("eof")), true, || true),
+            LiveShells::Unlisted,
+            "a server that answers but could not list still runs them"
+        );
+        assert_eq!(
+            count_live(&claimed, Err(anyhow::anyhow!("eof")), false, || {
+                panic!("a remote's list is not probed for here")
+            }),
+            LiveShells::Unreachable
+        );
+    }
+
+    #[test]
+    fn the_confirmation_says_which_answer_it_got() {
         set_locale("en");
         assert_eq!(
-            destructive_detail(Some(1), "Stop"),
+            destructive_detail(LiveShells::Counted(1), "Stop"),
             t_plural(L10nKey::WindowStopShells, 1, &[])
         );
         assert_eq!(
-            destructive_detail(Some(3), "Stop"),
+            destructive_detail(LiveShells::Counted(3), "Stop"),
             t_plural(L10nKey::WindowStopShells, 3, &[])
         );
         assert_eq!(
-            destructive_detail(Some(1), "Delete"),
+            destructive_detail(LiveShells::Counted(1), "Delete"),
             t_plural(L10nKey::WindowDeleteShells, 1, &[])
         );
         assert_eq!(
-            destructive_detail(Some(3), "Delete"),
+            destructive_detail(LiveShells::Counted(3), "Delete"),
             t_plural(L10nKey::WindowDeleteShells, 3, &[])
         );
         assert_eq!(
-            destructive_detail(Some(0), "Delete"),
+            destructive_detail(LiveShells::Counted(0), "Delete"),
             t_plural(L10nKey::WindowStopShells, 0, &[])
         );
 
-        for verb in ["Stop", "Delete"] {
-            let detail = destructive_detail(None, verb);
-            assert!(
-                detail.contains("could not be reached"),
-                "{verb}: {detail:?} must say why there is no count"
-            );
-            assert!(
-                !detail.contains("forgotten.") || verb == "Delete",
-                "{verb}: {detail:?} promises a delete-only consequence"
-            );
-            assert!(
-                !detail.chars().any(|c| c.is_ascii_digit()),
-                "{verb}: {detail:?} states a count it does not have"
-            );
+        for (live, why) in [
+            (LiveShells::Unreachable, "could not be reached"),
+            (LiveShells::Unlisted, "could not list"),
+        ] {
+            for verb in ["Stop", "Delete"] {
+                let detail = destructive_detail(live, verb);
+                assert!(
+                    detail.contains(why),
+                    "{verb}: {detail:?} must say why there is no count"
+                );
+                assert!(
+                    live == LiveShells::Unreachable || !detail.contains("could not be reached"),
+                    "{verb}: {detail:?} says a machine that answered could not be reached"
+                );
+                assert!(
+                    !detail.contains("forgotten.") || verb == "Delete",
+                    "{verb}: {detail:?} promises a delete-only consequence"
+                );
+                assert!(
+                    detail.contains("forgotten.") || verb == "Stop",
+                    "{verb}: {detail:?} leaves out that the layout goes"
+                );
+                assert!(
+                    !detail
+                        .replace("tty7", "")
+                        .chars()
+                        .any(|c| c.is_ascii_digit()),
+                    "{verb}: {detail:?} states a count it does not have"
+                );
+            }
         }
     }
 

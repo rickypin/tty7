@@ -1610,6 +1610,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::WindowDeleteUnreachable => {
             "そのマシンに到達できませんでした。そこでまだ実行中のシェルはすべて終了し、レイアウトは消去されます"
         }
+        L10nKey::WindowStopUnlisted => {
+            "tty7 のローカルサーバーは応答しましたが、シェルを一覧できませんでした。実行中の数は分かりません。このワークスペースのレイアウトにあるシェルは終了します"
+        }
+        L10nKey::WindowDeleteUnlisted => {
+            "tty7 のローカルサーバーは応答しましたが、シェルを一覧できませんでした。実行中の数は分かりません。このワークスペースのレイアウトにあるシェルは終了し、レイアウトは消去されます"
+        }
         L10nKey::WindowStopShells => "{count} 個の実行中シェルが終了します",
         L10nKey::WindowDeleteShells => "{count} 個の実行中シェルが終了し、レイアウトが消去されます",
         L10nKey::DiffReading => "Diff を読み込み中…",
