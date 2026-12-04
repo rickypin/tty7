@@ -30,7 +30,7 @@
 # not match. They are stopped when the script exits, and reported; if the
 # scan itself fails, the run fails.
 #
-# Usage: scripts/test.sh [--target TRIPLE] [--threads N] [--profile P] [--keep] [STEP...]
+# Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
 #   --target  default: the host triple. CI passes its matrix target.
 #   --threads nextest's test threads; default: `num-cpus`, the CPUs this

@@ -545,8 +545,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("a directory of its own");
         let file = anonymous_file_in(dir.path()).expect("temp file");
         assert_eq!(links(&file), 0, "the file is still linked under some name");
-        // By prefix: a network filesystem can keep a name of its own for an
-        // unlinked file that is still open.
+        // The names it could have been made under. A filesystem that keeps a
+        // name of its own for an open, unlinked file (NFS) also leaves it a
+        // link, so the checks above already fail there.
         let leaked: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read the directory")
             .flatten()
