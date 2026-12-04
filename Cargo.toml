@@ -317,18 +317,25 @@ rust-version = "1.96"
 version = "26.10.0"
 
 [workspace.dependencies]
+# Every git dependency below that is one of our forks (gpui-component, the
+# alacritty fork, russh, and the gpui fork in `[patch]` at the end) comes from a
+# rickypin/* repository and is pinned to an exact `rev`. Each pinned commit is
+# tagged `tty7-pin-<first 12 hex digits>` in that repository, so it stays
+# fetchable even if the branch moves or is deleted. Bumping one means pushing
+# the new commit, tagging it the same way and pushing the tag, then changing
+# the `rev` here.
+#
 # Our fork's `tty7` branch carries the local customizations tty7 relies on:
 # `PopupMenu::with_size`, the 1px hairline menu separator, and the custom-button
-# label color the chrome tiles need. The exact commit is still pinned by
-# Cargo.lock. For co-developing the UI crate, point these back at a sibling
+# label color the chrome tiles need. For co-developing the UI crate, point these back at a sibling
 # checkout: `path = "../gpui-component/crates/{ui,assets}"` — but never commit
 # that, since a path dependency can't resolve on CI.
 #
 # `tree-sitter-languages` compiles the grammars the code editor highlights with.
-gpui-component = { git = "https://github.com/l0ng-ai/gpui-component", branch = "tty7", version = "0.5.2", features = [
+gpui-component = { git = "https://github.com/rickypin/gpui-component", rev = "f5d9ab30c31ebbd01dd3787d51499743e0d6043d", version = "0.5.2", features = [
     "tree-sitter-languages",
 ] }
-gpui-component-assets = { git = "https://github.com/l0ng-ai/gpui-component", branch = "tty7", version = "0.5.1" }
+gpui-component-assets = { git = "https://github.com/rickypin/gpui-component", rev = "f5d9ab30c31ebbd01dd3787d51499743e0d6043d", version = "0.5.1" }
 
 gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
 # Base features are cross-platform (`font-kit`, `runtime_shaders` only map to the
@@ -375,7 +382,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1d217ee3
 # `emoji_presentation_sequences_reserve_two_columns`,
 # `a_prompt_forgets_kitty_flags_a_killed_program_left_on_either_screen`); drop
 # this fork once they land upstream and #415 has another home.
-alacritty_terminal = { git = "https://github.com/l0ng-ai/alacritty", rev = "fe249ca805b4813940fbaee3974357b7e73df30a" }
+alacritty_terminal = { git = "https://github.com/rickypin/alacritty", rev = "fe249ca805b4813940fbaee3974357b7e73df30a" }
 
 anyhow = "1"
 log = "0.4"
@@ -385,7 +392,7 @@ smallvec = "1"
 smol = "2"
 
 [patch.crates-io]
-# Our fork (l0ng-ai/russh, branch `tty7`): ayamir's gssapi-with-mic client auth
+# Our fork (rickypin/russh, branch `tty7`): ayamir's gssapi-with-mic client auth
 # (0d1d073) plus Eugeny/russh 58886f4d + 24e2c374, which stop zlib from
 # truncating packets that inflate past 2x — without them a host with
 # `Compression yes` connects and never prints a byte (#997). GSSAPI has since
@@ -396,7 +403,7 @@ smol = "2"
 # moving to 0.65.0+, the first release with all three. Pinned
 # to an exact rev (never a branch): russh is the SSH protocol layer handling
 # user credentials, and `cargo update` must not change what it builds.
-russh = { git = "https://github.com/l0ng-ai/russh", rev = "1511ab781b5bf13fbcd19efa3aa6258adf314dde" }
+russh = { git = "https://github.com/rickypin/russh", rev = "1511ab781b5bf13fbcd19efa3aa6258adf314dde" }
 # simple-dns 0.12.0 with the EDNS OPT TTL read at RFC 6891's offsets: upstream
 # takes the extended RCODE from the low byte, where the DO/Z flags live, so a
 # resolver that sets a Z bit (Clash-style fake-IP DNS does) turns every answer
@@ -492,10 +499,12 @@ codegen-units = 1
 # (`gpui_macos`, `gpui_web`, …) come along through their in-repo path deps.
 #
 # When bumping the upstream rev: rebase the fork's `tty7` branch onto the new rev,
-# push, then update the `rev` pins above — the branch here follows automatically.
+# push it, tag the new head and push the tag (see the top of
+# `[workspace.dependencies]`), then update the upstream `rev` pins above and the
+# fork `rev` here.
 [patch."https://github.com/zed-industries/zed"]
-gpui = { git = "https://github.com/l0ng-ai/zed", branch = "tty7" }
-gpui_platform = { git = "https://github.com/l0ng-ai/zed", branch = "tty7" }
-gpui_macros = { git = "https://github.com/l0ng-ai/zed", branch = "tty7" }
-gpui_web = { git = "https://github.com/l0ng-ai/zed", branch = "tty7" }
-reqwest_client = { git = "https://github.com/l0ng-ai/zed", branch = "tty7" }
+gpui = { git = "https://github.com/rickypin/zed", rev = "fb4472347db56abd807008a7a9c5557474679363" }
+gpui_platform = { git = "https://github.com/rickypin/zed", rev = "fb4472347db56abd807008a7a9c5557474679363" }
+gpui_macros = { git = "https://github.com/rickypin/zed", rev = "fb4472347db56abd807008a7a9c5557474679363" }
+gpui_web = { git = "https://github.com/rickypin/zed", rev = "fb4472347db56abd807008a7a9c5557474679363" }
+reqwest_client = { git = "https://github.com/rickypin/zed", rev = "fb4472347db56abd807008a7a9c5557474679363" }
