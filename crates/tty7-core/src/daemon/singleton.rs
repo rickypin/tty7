@@ -121,7 +121,7 @@ pub unsafe fn adopt(fd: std::os::fd::RawFd) -> Singleton {
 /// [`claim`], asking again for up to `patience` while the seat reads as
 /// taken, which is what a server starting up does. The seat can read as
 /// taken for a moment with nobody serving: a probe ([`seat`]) or a cleanup
-/// ([`with_seat_free`]) holds it shared, and a forked child of a holder that
+/// (`with_seat_free`, on unix) holds it shared, and a forked child of a holder that
 /// has just exited keeps it referenced until its own `exec`. A server that
 /// stood down then would leave nobody serving. One that is really held stays
 /// held, and the claim is refused once `patience` is out.

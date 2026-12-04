@@ -57,6 +57,12 @@ fn main() -> ExitCode {
         None => {}
     }
 
+    // Before anything acts on a directory: a stop given `--config-dir` and
+    // no directory would otherwise stop the default directory's daemon.
+    if let Some(option) = option_missing_its_value(&args) {
+        eprint!("tty7-server: {option} needs a value\n\n{USAGE}");
+        return ExitCode::FAILURE;
+    }
     apply_config_dir_arg(&args);
 
     tty7_core::core::crash::install("server");
@@ -382,15 +388,37 @@ fn may_start_daemon(args: &[String]) -> bool {
     flag_value(args, "--control-sock").is_none()
 }
 
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    let with_eq = format!("{flag}=");
+/// The value given to `option`, one of [`VALUE_OPTIONS`]: `option value` or
+/// `option=value`, read the way [`has_flag`] reads the arguments, so that
+/// what one reader takes for another option's value the other does not take
+/// for an option. `--control-sock --config-dir=/x` names a socket, and no
+/// directory.
+fn flag_value(args: &[String], option: &str) -> Option<String> {
+    let with_eq = format!("{option}=");
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if let Some(v) = arg.strip_prefix(&with_eq) {
             return Some(v.to_string());
         }
-        if arg == flag {
+        if arg == option {
             return it.next().cloned();
+        }
+        if VALUE_OPTIONS.contains(&arg.as_str()) {
+            it.next();
+        }
+    }
+    None
+}
+
+/// The first of [`VALUE_OPTIONS`] given as the last argument, with nothing
+/// after it to be its value.
+fn option_missing_its_value(args: &[String]) -> Option<&'static str> {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if let Some(&option) = VALUE_OPTIONS.iter().find(|&&option| arg == option)
+            && it.next().is_none()
+        {
+            return Some(option);
         }
     }
     None
@@ -485,6 +513,59 @@ mod tests {
             "--stop"
         ));
         assert!(!has_flag(&argv(&["--control-sock=--stop"]), "--stop"));
+    }
+
+    /// An option's value is read the way the flags are: a value another
+    /// option takes is not an option, and a stop finds the directory it was
+    /// given, not one hidden in a socket's path.
+    #[test]
+    fn an_options_value_is_read_past_the_values_other_options_take() {
+        let stop = tty7_core::daemon::install::STOP_INSTANCE_FLAG;
+        let dir = |args: &[&str]| flag_value(&argv(args), "--config-dir");
+        assert_eq!(dir(&[stop, "--config-dir", "/b"]).as_deref(), Some("/b"));
+        assert_eq!(dir(&[stop, "--config-dir=/b"]).as_deref(), Some("/b"));
+        assert_eq!(
+            dir(&[
+                stop,
+                "--control-sock",
+                "--config-dir=/a",
+                "--config-dir",
+                "/b"
+            ])
+            .as_deref(),
+            Some("/b")
+        );
+        assert_eq!(
+            dir(&["--control-sock", "--config-dir", "--config-dir", "/b"]).as_deref(),
+            Some("/b")
+        );
+        assert_eq!(dir(&["--stdio", "--control-sock", "--config-dir=/a"]), None);
+        assert_eq!(
+            flag_value(
+                &argv(&["--config-dir", "--control-sock=/s"]),
+                "--control-sock"
+            ),
+            None
+        );
+    }
+
+    /// A value option with nothing after it is refused before anything
+    /// runs, rather than read as given no directory: `--stop-instance
+    /// --config-dir` must not stop the default directory's daemon.
+    #[test]
+    fn an_option_given_no_value_is_missing_it() {
+        let stop = tty7_core::daemon::install::STOP_INSTANCE_FLAG;
+        let missing = |args: &[&str]| option_missing_its_value(&argv(args));
+        assert_eq!(missing(&[stop, "--config-dir"]), Some("--config-dir"));
+        assert_eq!(
+            missing(&["--config-dir", "/x", "--control-sock"]),
+            Some("--control-sock")
+        );
+        assert_eq!(missing(&[stop, "--config-dir", "/x"]), None);
+        assert_eq!(missing(&[stop, "--config-dir=/x"]), None);
+        // Taken as `--control-sock`'s value, not left without one.
+        assert_eq!(missing(&["--control-sock", "--config-dir"]), None);
+        assert_eq!(missing(&[stop]), None);
     }
 
     /// Nor does a path read like a flag that answers and exits: the stop it

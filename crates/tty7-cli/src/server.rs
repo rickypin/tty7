@@ -306,8 +306,10 @@ fn restart_in_place(
         );
     }
     // The seat is free: it went down mid-handoff, and its sessions with it;
-    // what is left to restore is a serving endpoint.
-    match start()? {
+    // what is left to restore is a serving endpoint. A daemon holding the
+    // seat by the time `start` looks has claimed it since, and is not reaped
+    // (`start_reaping`, at nobody).
+    match start_reaping(None)? {
         Outcome::Report(r) => report(
             format!(
                 "the server went away during the handoff, ending its sessions; {}",

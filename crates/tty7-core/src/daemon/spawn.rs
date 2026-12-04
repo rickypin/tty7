@@ -558,10 +558,18 @@ pub fn reap_stranded() {
 /// ([`daemon_to_stop`]) before it found that nobody answers, if it found
 /// one. A process that claims the seat after that look is left alone, as is
 /// one holding the seat when the caller found it free, or found nobody it
-/// could name: whoever started it is the one waiting on it. On Windows,
-/// where who holds the seat cannot be asked, the reap is still of what the
-/// pidfile names, checked by name only.
+/// could name: whoever started it is the one waiting on it.
+///
+/// On Windows `target` is not used. Who holds the seat cannot be asked
+/// there, so nothing proves a pid read earlier still names this directory's
+/// daemon; the reap is of what the pidfile names when it runs, checked by
+/// name only, as it always was.
 pub fn reap_stranded_target(target: Option<u32>) {
+    #[cfg(not(unix))]
+    let target = {
+        let _ = target;
+        None
+    };
     daemon_generation_moved();
 
     // A seat holder mid-handoff or mid-startup — claimed, not yet listening —
@@ -579,8 +587,8 @@ pub fn reap_stranded_target(target: Option<u32>) {
 
     // Only a holder the reap could act on is waited for: on unix a reap with
     // no target signals nobody. On Windows the seat cannot be asked about,
-    // and the reap there has never waited.
-    if cfg!(unix) && target.is_some() {
+    // the target is always none here, and the reap there has never waited.
+    if target.is_some() {
         let deadline = Instant::now() + STRANDED_GRACE;
         while Instant::now() < deadline {
             if let Ok(mut stream) = transport::connect_now() {
@@ -659,16 +667,60 @@ fn holder_note(pid: u32) -> String {
 }
 
 fn query_daemon_version(stream: &mut transport::Stream) -> VersionProbe {
-    query_daemon_version_within(stream, HANDSHAKE_TIMEOUT)
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    ask_daemon_version(stream)
 }
 
-/// [`query_daemon_version`], waiting at most `timeout` for the reply.
-fn query_daemon_version_within(stream: &mut transport::Stream, timeout: Duration) -> VersionProbe {
-    use std::io::Write as _;
+/// [`query_daemon_version`], answered by `deadline` or not at all: every
+/// read and write of the exchange waits only for the time left until then,
+/// so a reply that comes in pieces cannot stretch it past.
+fn query_daemon_version_by(stream: &mut transport::Stream, deadline: Instant) -> VersionProbe {
+    ask_daemon_version(&mut ByDeadline { stream, deadline })
+}
 
+/// A stream whose reads and writes give up at `deadline`, one shared by all
+/// of them rather than a timeout each.
+struct ByDeadline<'a> {
+    stream: &'a mut transport::Stream,
+    deadline: Instant,
+}
+
+impl ByDeadline<'_> {
+    /// The time left, set as the stream's timeouts. A zero timeout is
+    /// refused, and would mean none if it were not: past the deadline the
+    /// exchange is over instead.
+    fn time_left(&mut self) -> io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.set_write_timeout(Some(left))
+    }
+}
+
+impl io::Read for ByDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.time_left()?;
+        self.stream.read(buf)
+    }
+}
+
+impl io::Write for ByDeadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.time_left()?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Asks for the daemon's version over `stream`, whose timeouts the caller
+/// has set.
+fn ask_daemon_version(stream: &mut (impl io::Read + io::Write)) -> VersionProbe {
     let started = Instant::now();
-    // A zero timeout is refused, and would mean no timeout if it were not.
-    let _ = stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))));
     if let Err(e) = ClientMsg::Version
         .encode(stream)
         .and_then(|()| stream.flush())
@@ -1006,50 +1058,108 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
     );
 }
 
-/// A successor that takes connections and never answers is given up on by
-/// the deadline: neither the connect nor the wait for its reply runs past
-/// it. A restart that found its daemon replaced waits this way on the one
+/// Whether a server answers by a deadline is decided by that deadline, not
+/// a handshake timeout later, whatever the server at the endpoint does: one
+/// that answers is heard; one that takes connections and says nothing, one
+/// whose reply trickles in, and an endpoint nobody listens on are given up
+/// on. A restart that found its daemon replaced waits this way on the one
 /// that replaced it, which may have wedged for good.
+///
+/// The bounds leave the deadline a handshake timeout (a second) of room, so
+/// a slow machine does not fail them; what they catch is a wait that runs a
+/// handshake timeout past the deadline, or a reply finished past it.
 #[cfg(all(test, unix))]
 #[test]
-fn a_server_that_never_answers_is_given_up_on_by_the_deadline() {
+fn a_server_is_heard_by_the_deadline_or_given_up_on_by_it() {
+    use std::os::unix::net::UnixListener;
+
     let dir = tempfile::tempdir().unwrap();
     crate::core::config::set_config_dir(dir.path().to_path_buf());
-    // Listening, never accepting: connects complete out of the backlog,
-    // and the version asked for never comes.
-    let listener =
-        std::os::unix::net::UnixListener::bind(transport::socket_path_for(dir.path())).unwrap();
-    let started = Instant::now();
-    assert!(!answers_by(started + Duration::from_millis(200)));
-    let took = started.elapsed();
-    assert!(
-        took < HANDSHAKE_TIMEOUT - Duration::from_millis(200),
-        "gave up after {took:?}: the reply was waited for past the deadline"
-    );
-    // Nobody listening at all is no answer either, by the same deadline.
+    let path = transport::socket_path_for(dir.path());
+    let reply = || {
+        let mut frame = Vec::new();
+        DaemonMsg::Version(DaemonVersion {
+            protocol: PROTOCOL_VERSION,
+            build: "test".into(),
+            features: Vec::new(),
+            instance: "inst-test".into(),
+        })
+        .encode(&mut frame)
+        .unwrap();
+        frame
+    };
+    let wait = Duration::from_millis(150);
+    let gave_up = |what: &str| {
+        let started = Instant::now();
+        assert!(!answers_by(started + wait), "{what}: taken for an answer");
+        let took = started.elapsed();
+        assert!(
+            took >= wait,
+            "{what}: gave up after {took:?}, before the deadline"
+        );
+        assert!(
+            took < wait + HANDSHAKE_TIMEOUT,
+            "{what}: gave up after {took:?}, a handshake timeout past the deadline"
+        );
+    };
+
+    // Answering: heard, well before the deadline.
+    let listener = UnixListener::bind(&path).unwrap();
+    let frame = reply();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        assert_eq!(ClientMsg::read(&mut conn).unwrap(), ClientMsg::Version);
+        io::Write::write_all(&mut conn, &frame).unwrap();
+    });
+    assert!(answers_by(Instant::now() + Duration::from_secs(10)));
+    server.join().unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    // Listening, never accepting: connects complete out of the backlog, and
+    // the version asked for never comes.
+    let listener = UnixListener::bind(&path).unwrap();
+    gave_up("a server that never answers");
     drop(listener);
-    let started = Instant::now();
-    assert!(!answers_by(started + Duration::from_millis(200)));
-    assert!(started.elapsed() < HANDSHAKE_TIMEOUT - Duration::from_millis(200));
+    std::fs::remove_file(&path).unwrap();
+
+    // Answering a byte at a time, each well inside a handshake timeout: the
+    // whole reply arrives long after the deadline.
+    let listener = UnixListener::bind(&path).unwrap();
+    let frame = reply();
+    std::thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let _ = ClientMsg::read(&mut conn);
+        for byte in frame {
+            std::thread::sleep(Duration::from_millis(40));
+            if io::Write::write_all(&mut conn, &[byte]).is_err() {
+                return;
+            }
+        }
+    });
+    gave_up("a reply that trickles in");
+    let _ = std::fs::remove_file(&path);
+
+    // Nobody listening at all.
+    gave_up("an endpoint nobody listens on");
 }
 
-/// The reply to a version request is waited for as long as the caller says,
-/// and no longer.
+/// The reply to a version request is waited for until the deadline the
+/// caller gives, and no longer.
 #[cfg(all(test, unix))]
 #[test]
-fn a_version_request_waits_for_its_reply_as_long_as_asked() {
+fn a_version_request_waits_for_its_reply_until_the_deadline() {
     let (mut client, _daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+    let wait = Duration::from_millis(100);
     let started = Instant::now();
     assert_eq!(
-        query_daemon_version_within(&mut client, Duration::from_millis(100)),
+        query_daemon_version_by(&mut client, started + wait),
         VersionProbe::Unresponsive
     );
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(100), "{took:?}");
-    assert!(
-        took < HANDSHAKE_TIMEOUT - Duration::from_millis(200),
-        "{took:?}"
-    );
+    assert!(took >= wait, "{took:?}");
+    assert!(took < wait + HANDSHAKE_TIMEOUT, "{took:?}");
 }
 
 #[track_caller]
@@ -1433,19 +1543,20 @@ pub fn daemon_to_stop_at(seat: crate::daemon::singleton::Seat) -> Option<u32> {
 
 /// Whether a server answers at this config directory's endpoint by
 /// `deadline`, asked again until then: a version handshake, its connect
-/// failing at once rather than waiting ([`transport::connect_now`]) and its
-/// reply waited for no longer than the time left. An answer says that a
+/// failing at once rather than waiting ([`transport::connect_now`]; on
+/// Windows a loopback connect, which has its own half-second bound) and the
+/// rest of the exchange given only the time left. An answer says that a
 /// server of a dialect that has the question serves the directory, not
 /// which process it is.
 pub fn answers_by(deadline: Instant) -> bool {
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let now = Instant::now();
+        if now >= deadline {
             return false;
         }
         if let Ok(mut stream) = transport::connect_now()
             && let VersionProbe::Speaks(_) =
-                query_daemon_version_within(&mut stream, left.min(HANDSHAKE_TIMEOUT))
+                query_daemon_version_by(&mut stream, deadline.min(now + HANDSHAKE_TIMEOUT))
         {
             return true;
         }
