@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 use tty7_core::client::PaneClient;
 use tty7_core::core::config;
-use tty7_core::daemon::protocol::FEATURE_HANDOFF;
+use tty7_core::daemon::protocol::{DaemonVersion, FEATURE_HANDOFF};
 use tty7_core::daemon::spawn::{self, Stopped};
 
 use crate::commands::{Outcome, Report};
@@ -455,8 +455,18 @@ fn panes_named(ids: &[u64]) -> String {
 /// adopted every pane it is going to before it answers.
 fn restart_in_place(
     client: &PaneClient,
-    old: &tty7_core::daemon::protocol::DaemonVersion,
+    old: &DaemonVersion,
     lifecycle: &Lifecycle,
+) -> Result<Outcome> {
+    restart_in_place_within(client, old, lifecycle, START_TIMEOUT)
+}
+
+/// [`restart_in_place`], giving the new image up to `wait` to answer.
+fn restart_in_place_within(
+    client: &PaneClient,
+    old: &DaemonVersion,
+    lifecycle: &Lifecycle,
+    wait: Duration,
 ) -> Result<Outcome> {
     let exe = (lifecycle.server_exe)()?;
     let before = running_panes(client);
@@ -466,57 +476,30 @@ fn restart_in_place(
              `tty7 server restart --hard` stops and starts it instead; sessions end"
         )
     })?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if let Ok(new) = client.version()
-            && new.instance != old.instance
-        {
-            let build = if new.build == old.build {
-                format!("build {}", new.build)
-            } else {
-                format!("build {} -> {}", old.build, new.build)
-            };
-            let (said, panes, kept) = match &before {
-                Err(e) => (
-                    format!(
-                        "the panes could not be listed beforehand ({e}), so which sessions kept \
-                         running is not known — check `tty7 pane ls --all`"
-                    ),
-                    serde_json::Value::Null,
-                    false,
-                ),
-                Ok(before) => {
-                    let after = running_panes(client);
-                    let receipt = Receipt::of(before, after.as_deref().ok());
-                    let error = after.as_ref().err().map(ToString::to_string);
-                    // With none running before, a failed list afterwards still
-                    // leaves no pane unverified; it is not a list read.
-                    (
-                        receipt.human(error.as_deref()),
-                        receipt.json(),
-                        after.is_ok() && receipt.kept_them_all(),
-                    )
-                }
-            };
-            return report(
-                format!("restarted in place ({build}); {said}"),
-                json!({
-                    "restarted": true,
-                    "in_place": true,
-                    "build": new.build,
-                    "sessions_kept": kept,
-                    "panes": panes,
-                }),
-            );
+    // Asked until a new instance answers, and once more when the wait is
+    // over. Every answer is held up to the old instance, the last one
+    // included: a new image that first answers just after the wait, slow to
+    // adopt many panes, has kept its sessions, and taking it for the old
+    // image would send the user to `--hard`, which ends them.
+    let deadline = Instant::now() + wait;
+    let mut last = false;
+    let last_answer = loop {
+        match client.version() {
+            Ok(new) if new.instance != old.instance => {
+                return restarted_in_place(client, old, &new, &before);
+            }
+            answer if last => break answer,
+            _ => {}
         }
-        if Instant::now() >= deadline {
-            break;
+        last = Instant::now() >= deadline;
+        if !last {
+            std::thread::sleep(POLL_INTERVAL);
         }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    if client.version().is_ok() {
-        // Still the old instance answering: the handoff was accepted but the
-        // exec never landed. The daemon is intact, and so are its sessions.
+    };
+    if last_answer.is_ok() {
+        // The old instance, still answering (a new one is reported above):
+        // the handoff was accepted but the exec never landed. The daemon is
+        // intact, and so are its sessions.
         bail!(
             "the server took the handoff but is still running its old image — \
              `tty7 server restart --hard` stops and starts it instead; sessions end"
@@ -530,7 +513,7 @@ fn restart_in_place(
     if tty7_core::daemon::singleton::seat() != tty7_core::daemon::singleton::Seat::Free {
         bail!(
             "the server took the handoff but has not started answering within \
-             {START_TIMEOUT:?} — it still holds the server seat, so its sessions may yet \
+             {wait:?} — it still holds the server seat, so its sessions may yet \
              survive; give it a moment and check `tty7 server status`"
         );
     }
@@ -553,6 +536,54 @@ fn restart_in_place(
         ),
         other => Ok(other),
     }
+}
+
+/// What a restart in place that worked reports: `new` answered for the
+/// daemon that was `old`. `before` is what was running on it before the
+/// handoff, for the [`Receipt`].
+fn restarted_in_place(
+    client: &PaneClient,
+    old: &DaemonVersion,
+    new: &DaemonVersion,
+    before: &std::io::Result<Vec<u64>>,
+) -> Result<Outcome> {
+    let build = if new.build == old.build {
+        format!("build {}", new.build)
+    } else {
+        format!("build {} -> {}", old.build, new.build)
+    };
+    let (said, panes, kept) = match before {
+        Err(e) => (
+            format!(
+                "the panes could not be listed beforehand ({e}), so which sessions kept \
+                 running is not known — check `tty7 pane ls --all`"
+            ),
+            serde_json::Value::Null,
+            false,
+        ),
+        Ok(before) => {
+            let after = running_panes(client);
+            let receipt = Receipt::of(before, after.as_deref().ok());
+            let error = after.as_ref().err().map(ToString::to_string);
+            // With none running before, a failed list afterwards still
+            // leaves no pane unverified; it is not a list read.
+            (
+                receipt.human(error.as_deref()),
+                receipt.json(),
+                after.is_ok() && receipt.kept_them_all(),
+            )
+        }
+    };
+    report(
+        format!("restarted in place ({build}); {said}"),
+        json!({
+            "restarted": true,
+            "in_place": true,
+            "build": new.build,
+            "sessions_kept": kept,
+            "panes": panes,
+        }),
+    )
 }
 
 pub fn logs() -> Result<Outcome> {
@@ -1103,8 +1134,13 @@ mod tests {
         else {
             panic!("a restart reports");
         };
-        let asked = daemon
-            .asked()
+        (report, named(&daemon.asked()))
+    }
+
+    /// The requests a daemon had, by name, in order.
+    #[cfg(unix)]
+    fn named(asked: &[ClientMsg]) -> Vec<&'static str> {
+        asked
             .iter()
             .map(|msg| match msg {
                 ClientMsg::Version => "version",
@@ -1112,8 +1148,7 @@ mod tests {
                 ClientMsg::Handoff { .. } => "handoff",
                 _ => "other",
             })
-            .collect();
-        (report, asked)
+            .collect()
     }
 
     /// The new image comes back with one of the two panes ended: the receipt
@@ -1175,6 +1210,84 @@ mod tests {
             "{}",
             report.human
         );
+    }
+
+    /// A restart in place from instance "a", given a short wait, against a
+    /// daemon that hands off by hanging up and lists pane 1 before and after.
+    /// The first version request after the handoff is held until the wait is
+    /// over and then gets no answer, as while the new image is still
+    /// adopting its panes; every request after it is answered by `late`.
+    /// Returns the outcome and what the daemon was asked, in order.
+    #[cfg(unix)]
+    fn restart_in_place_answered_after_the_wait_by(
+        late: &'static str,
+    ) -> (Result<Outcome>, Vec<&'static str>) {
+        let wait = Duration::from_millis(100);
+        let mut waited = false;
+        let daemon = FakeDaemon::new(move |msg| match msg {
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true)])),
+            ClientMsg::Handoff { .. } => None,
+            // Sent after the restart set its deadline, and held for the
+            // whole wait: whatever the restart asks once this is over, it
+            // asks after its deadline, however fast or slow the machine.
+            ClientMsg::Version if !waited => {
+                std::thread::sleep(wait);
+                waited = true;
+                None
+            }
+            ClientMsg::Version => Some(version(late, true)),
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let DaemonMsg::Version(old) = version("a", true) else {
+            unreachable!("a version is a version");
+        };
+        let lifecycle = Lifecycle {
+            server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
+            ..untouchable()
+        };
+        let outcome = restart_in_place_within(&daemon.client(), &old, &lifecycle, wait);
+        (outcome, named(&daemon.asked()))
+    }
+
+    /// A new image that first answers once the wait is over, slow to adopt
+    /// its panes, has restarted in place and kept them: the receipt says so.
+    /// Taken for the old image, it would send the user to `--hard`, which
+    /// ends the sessions the handoff kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_image_that_first_answers_after_the_wait_is_a_restart_in_place() {
+        let (outcome, asked) = restart_in_place_answered_after_the_wait_by("b");
+        let Outcome::Report(report) = outcome.expect("the restart went through") else {
+            panic!("a restart reports");
+        };
+        let receipt = report.json;
+        assert_eq!(receipt["in_place"], true, "{receipt}");
+        assert_eq!(receipt["sessions_kept"], true, "{receipt}");
+        assert_eq!(
+            receipt["panes"],
+            json!({ "kept": [1], "lost": [], "unverified": [] })
+        );
+        assert!(
+            report.human.starts_with("restarted in place"),
+            "{}",
+            report.human
+        );
+        assert_eq!(asked, ["list", "handoff", "version", "version", "list"]);
+    }
+
+    /// The old instance, answering once the wait is over: the exec never
+    /// landed, and the restart fails and says so rather than report a
+    /// restart that did not happen.
+    #[cfg(unix)]
+    #[test]
+    fn the_old_image_answering_after_the_wait_is_not_a_restart() {
+        let (outcome, asked) = restart_in_place_answered_after_the_wait_by("a");
+        let error = outcome
+            .expect_err("the old image still answers")
+            .to_string();
+        assert!(error.contains("still running its old image"), "{error}");
+        assert!(error.contains("--hard"), "{error}");
+        assert_eq!(asked, ["list", "handoff", "version", "version"]);
     }
 
     /// A daemon that refuses the handoff is left running: nothing is stopped
