@@ -1536,6 +1536,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::WindowDeleteUnreachable => {
             "Its machine could not be reached. Any shells still running there will be ended, and the layout forgotten."
         }
+        L10nKey::WindowStopUnlisted => {
+            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended."
+        }
+        L10nKey::WindowDeleteUnlisted => {
+            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended, and the layout forgotten."
+        }
         L10nKey::WindowStopShells => "{count} running shells will be ended.",
         L10nKey::WindowDeleteShells => {
             "{count} running shells will be ended and the layout forgotten."

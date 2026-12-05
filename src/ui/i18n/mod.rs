@@ -1222,6 +1222,8 @@ l10n_keys! {
     WindowConfirmTitle,
     WindowStopUnreachable,
     WindowDeleteUnreachable,
+    WindowStopUnlisted,
+    WindowDeleteUnlisted,
     WindowStopShells,
     WindowDeleteShells,
     DiffReading,
