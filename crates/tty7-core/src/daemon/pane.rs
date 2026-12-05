@@ -1185,8 +1185,9 @@ pub struct DaemonPane {
 /// lock ([`DaemonPane::is_broken`]), for the little that is still sound to
 /// do there: read plain values a panic can leave out of date but not torn
 /// (whether the shell runs, its cwd and titles, the remote it is in, the
-/// prompt marks and mode bits `QueryProcs` reports), let go of a
-/// connection's sender, and mark the shell dead. Nothing that walks the
+/// prompt marks and mode bits `QueryProcs` reports, which agent runs and the
+/// session it last reported, for telling whose a hook's report is), let go
+/// of a connection's sender, and mark the shell dead. Nothing that walks the
 /// screen, the parser or an agent's turn goes through here: those are what a
 /// panic is in the middle of.
 fn even_if_broken(state: &Mutex<PaneState>) -> std::sync::MutexGuard<'_, PaneState> {
@@ -2761,6 +2762,13 @@ impl DaemonPane {
     /// under this pane's shell. The pane id the hook named came from its
     /// environment, and a detached `tmux` server or the like carries that
     /// into processes this pane does not own.
+    ///
+    /// A broken pane ([`Self::is_broken`]) counts the same reports, with the
+    /// agent it runs read as it last was ([`even_if_broken`]): a detached
+    /// report refused here would go to its daemon's tty, if it has one. A
+    /// report it counts is dropped and answered as taken while its shell
+    /// runs (see [`Self::apply_reported_agent_event`]); one from anywhere
+    /// else is refused, as on a whole pane, and goes the hook's other way.
     pub fn report_agent_event(&self, pid: u32, body: &str) -> Result<(), String> {
         let shell = self
             .pty()
@@ -2768,10 +2776,9 @@ impl DaemonPane {
             .ok_or_else(|| format!("pane {} runs no local process", self.id))?;
         let event = crate::core::cli_agent::parse_agent_event_body(body.as_bytes())
             .ok_or_else(|| "not an agent event".to_string())?;
-        let running = self.state.lock().unwrap().agent;
-        if !crate::daemon::procinfo::descends_from(pid, shell)
-            && !owns_detached_report(event.agent, running)
-        {
+        let inside = crate::daemon::procinfo::descends_from(pid, shell);
+        let running = even_if_broken(&self.state).agent;
+        if !inside && !owns_detached_report(event.agent, running) {
             return Err(format!("process {pid} does not run in pane {}", self.id));
         }
         self.apply_reported_agent_event(event)
@@ -2779,13 +2786,33 @@ impl DaemonPane {
 
     /// Apply a hook's report this pane was found to own some other way than
     /// by where the hook runs — see [`codex_report_target`].
+    ///
+    /// A broken pane ([`Self::is_broken`]) whose shell still runs cannot
+    /// take the report: applying it is changing the agent's turn the panic
+    /// may have been in the middle of. It is dropped, and answered as taken.
+    /// An error would send the hook to its tty instead, which is no place for
+    /// it: a shared Codex or jcode server's tty is the pane that started it,
+    /// so the report would be read as that pane's, and a broken pane's own
+    /// tty leads at most to its reader, which stops at the poisoned lock. One
+    /// whose shell has ended refuses the report, as a whole pane does.
     pub fn apply_reported_agent_event(
         &self,
         event: crate::core::cli_agent::AgentEvent,
     ) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
+        let (mut st, broken) = match self.state.lock() {
+            Ok(st) => (st, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
         if !st.alive {
             return Err(format!("pane {} is not running", self.id));
+        }
+        if broken {
+            drop(st);
+            log::info!(
+                "pane {} is broken; dropping an agent's report about it",
+                self.id
+            );
+            return Ok(());
         }
         let before = observed_facts(&st);
         apply_agent_signals(&mut st, vec![event], None);
@@ -2798,14 +2825,21 @@ impl DaemonPane {
     }
 
     /// This pane as a report from `agent`'s shared server sees it, for
-    /// [`codex_report_target`].
+    /// [`codex_report_target`]. A broken pane is read as it last was and
+    /// stays a candidate, marked broken, so a report its session shows to be
+    /// its own is still told from one that is not, and dropped rather than
+    /// given to another pane.
     pub fn codex_candidate(&self, agent: crate::core::cli_agent::CLIAgent) -> CodexCandidate {
-        let st = self.state.lock().unwrap();
+        let (st, broken) = match self.state.lock() {
+            Ok(st) => (st, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
         CodexCandidate {
             pane: self.id,
             runs_codex: st.alive && st.agent == Some(agent),
             cwd: st.cwd.clone(),
             session: st.agent_session.as_ref().and_then(|s| s.session_id.clone()),
+            broken,
         }
     }
 
@@ -2832,14 +2866,16 @@ impl DaemonPane {
     }
 
     /// Whether a panic in one of this pane's threads has poisoned its state
-    /// lock. What needs its screen or its agent (showing it, saving its
-    /// screen, reporting its agent) would panic in turn, so the daemon's
-    /// loops over every pane that do such work leave it out
+    /// lock. What needs its screen or its agent's turn (showing it, saving
+    /// its screen, applying an agent's report) would panic in turn, so the
+    /// daemon's loops over every pane that do such work leave it out
     /// (`daemon::server`'s `Registry::working`), a client asking to see it is
-    /// refused, and input written to it is refused ([`Self::write_input`]).
-    /// What it is (alive, cwd, titles) is still read ([`even_if_broken`]), a
-    /// connection on it can still be let go of, and it can still be killed:
-    /// the kill does not read the state.
+    /// refused, input written to it is refused ([`Self::write_input`]), and
+    /// an agent's report about it is dropped while its shell runs
+    /// ([`Self::apply_reported_agent_event`]). What it is (alive, cwd,
+    /// titles, which agent runs and in which session) is still read
+    /// ([`even_if_broken`]), a connection on it can still be let go of, and
+    /// it can still be killed: the kill does not read the state.
     pub fn is_broken(&self) -> bool {
         self.state.is_poisoned()
     }
@@ -2890,6 +2926,22 @@ impl DaemonPane {
         let mut st = self.state.lock().unwrap();
         st.agent = Some(crate::core::cli_agent::CLIAgent::Claude);
         st.agent_session = Some(Default::default());
+    }
+
+    /// Sets which agent this pane runs and the session it last reported, as
+    /// its hooks' reports would leave them, and nothing else of its turn.
+    #[cfg(all(test, unix))]
+    pub(crate) fn run_agent_for_test(
+        &self,
+        agent: crate::core::cli_agent::CLIAgent,
+        session: &str,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        st.agent = Some(agent);
+        st.agent_session = Some(crate::core::cli_agent::AgentSessionState {
+            session_id: Some(session.to_string()),
+            ..Default::default()
+        });
     }
 
     /// Poisons this pane's state lock the way a panic in an attach would
@@ -4177,13 +4229,15 @@ fn owns_detached_report(
 }
 
 /// A pane as a Codex hook report sees it: whether Codex runs in it, where,
-/// and which session it last reported.
+/// which session it last reported, and whether it is broken
+/// ([`DaemonPane::is_broken`]).
 #[derive(Debug, Clone)]
 pub struct CodexCandidate {
     pub pane: u64,
     pub runs_codex: bool,
     pub cwd: Option<PathBuf>,
     pub session: Option<String>,
+    pub broken: bool,
 }
 
 /// The pane a Codex hook's report belongs to.
@@ -4194,7 +4248,10 @@ pub struct CodexCandidate {
 /// environment — its `$TTY7_PANE` — and runs under that pane's shell only for
 /// as long as that session lasts, so neither says which pane the report is
 /// about. The report does: its session, then its directory. A pane that has
-/// already reported the session owns it; otherwise it is the one pane running
+/// already reported the session owns it. Two can: a window that replaces a
+/// broken pane resumes its agent's session in the new one, so a working
+/// owner comes before a broken one, which keeps only a session no working
+/// pane has. Otherwise it is the one pane running
 /// Codex in that directory, or among every Codex pane when none runs there
 /// (`codex -C` leaves the shell elsewhere). Of several, a session `/new`
 /// started (`cleared`) goes to one that had a session before and any other to
@@ -4214,7 +4271,9 @@ pub fn codex_report_target(
 ) -> Option<u64> {
     let codex = || panes.iter().filter(|p| p.runs_codex);
     if let Some(session) = session
-        && let Some(owner) = codex().find(|p| p.session.as_deref() == Some(session))
+        && let Some(owner) = codex()
+            .filter(|p| p.session.as_deref() == Some(session))
+            .min_by_key(|p| p.broken)
     {
         return Some(owner.pane);
     }
@@ -4869,6 +4928,7 @@ mod tests {
             runs_codex: codex,
             cwd: Some(PathBuf::from(cwd)),
             session: session.map(str::to_string),
+            broken: false,
         };
         let panes = [
             pane(1, true, "/work/a", Some("s-a")),
@@ -4938,6 +4998,38 @@ mod tests {
         };
         assert_eq!(twin(7), Some(7), "a tie goes to the pane the hook named");
         assert_eq!(twin(1), None, "and is no one's otherwise");
+
+        // A window replaced broken pane 8 with pane 9 and resumed its session
+        // there, so both have reported it.
+        let broken = CodexCandidate {
+            broken: true,
+            ..pane(8, true, "/work/e", Some("s-e"))
+        };
+        let resumed = pane(9, true, "/work/e", Some("s-e"));
+        for panes in [
+            [broken.clone(), resumed.clone()],
+            [resumed.clone(), broken.clone()],
+        ] {
+            assert_eq!(
+                codex_report_target(&panes, 8, Some("s-e"), Some(Path::new("/work/e")), false),
+                Some(9),
+                "a session a working pane shares with a broken one is the working one's"
+            );
+        }
+        let alone = [broken, pane(10, true, "/work/e", Some("s-f"))];
+        for named in [8, 10, 1] {
+            assert_eq!(
+                codex_report_target(
+                    &alone,
+                    named,
+                    Some("s-e"),
+                    Some(Path::new("/work/e")),
+                    false
+                ),
+                Some(8),
+                "a session only a broken pane has stays with it, whichever pane the hook names"
+            );
+        }
     }
 
     #[test]
@@ -4983,6 +5075,46 @@ mod tests {
         let status = status.expect("the report reached the pane's subscribers");
         assert_eq!(status.status, crate::core::cli_agent::AgentStatus::Working);
         assert_eq!(status.session_id.as_deref(), Some("s-1"));
+    }
+
+    /// A broken pane takes a report from a hook under its shell and drops it,
+    /// but once its shell has ended it refuses one, as a whole pane does: the
+    /// pid the hook gives can then only be one the system has handed out
+    /// again, and the hook should write the report to its own tty.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_broken_pane_that_ended_refuses_reports() {
+        let pane = DaemonPane::spawn(
+            1,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
+        let body = r#"{"v":1,"agent":"claude","event":"prompt-submit","session_id":"s-1"}"#;
+        pane.break_for_test();
+
+        let running = pane.report_agent_event(shell, body);
+        // As the death report marks a broken pane whose shell ended.
+        even_if_broken(&pane.state).alive = false;
+        let ended = pane.report_agent_event(shell, body);
+        pane.kill();
+
+        assert_eq!(running, Ok(()));
+        assert!(
+            ended.as_ref().is_err_and(|e| e.contains("not running")),
+            "{ended:?}"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
