@@ -41,8 +41,45 @@ fn build(
     window: &mut Window,
     cx: &mut App,
 ) -> RenderablePromptHandle {
-    let prompt = cx.new(|cx| TextPrompt::new(message, detail, answers, cx));
+    let open = OpenPrompt::in_window(window);
+    let prompt = cx.new(|cx| {
+        let mut prompt = TextPrompt::new(message, detail, answers, cx);
+        prompt.open = Some(open);
+        prompt
+    });
     handle.with_view(prompt, window, cx)
+}
+
+/// How many prompts each window has up: gpui keeps one per window, and a
+/// prompt raised over another takes its place and answers it with nothing.
+static OPEN: std::sync::Mutex<Vec<gpui::WindowId>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether `window` has a prompt up. A question raised there unasked — an
+/// install a reconnect wants confirmed — waits for it to go, rather than
+/// putting it away unanswered.
+pub(crate) fn is_open_in(window: &Window) -> bool {
+    let id = window.window_handle().window_id();
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
+
+/// Counts a prompt as up in its window while it lives.
+struct OpenPrompt(gpui::WindowId);
+
+impl OpenPrompt {
+    fn in_window(window: &Window) -> Self {
+        let id = window.window_handle().window_id();
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        Self(id)
+    }
+}
+
+impl Drop for OpenPrompt {
+    fn drop(&mut self) {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = open.iter().position(|id| *id == self.0) {
+            open.swap_remove(at);
+        }
+    }
 }
 
 /// A confirmation card is a sentence and two buttons — v5's alert width. The
@@ -62,6 +99,8 @@ pub(crate) struct TextPrompt {
     detail: Option<String>,
     answers: Vec<PromptButton>,
     focus: FocusHandle,
+    /// Set when raised in a window; see [`is_open_in`].
+    open: Option<OpenPrompt>,
 }
 
 impl TextPrompt {
@@ -76,6 +115,7 @@ impl TextPrompt {
             detail: detail.map(str::to_string).filter(|d| !d.trim().is_empty()),
             answers: answers.to_vec(),
             focus: cx.focus_handle(),
+            open: None,
         }
     }
 
