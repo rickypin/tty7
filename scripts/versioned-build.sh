@@ -11,9 +11,10 @@
 # and binaries that do not report exactly HEAD's commit, unmodified, and a
 # version of this fork (+rp.N): a kept build is the commit it names. A second
 # build of the same commit (another toolchain, other flags) is refused as
-# already kept; a different build wants a new +rp.N.
+# already kept, once it is built and has said its version; a different build
+# wants a new +rp.N.
 #
-# Needs bash and GNU coreutils (mv -T, sha256sum): Linux.
+# Needs bash and GNU coreutils (realpath -m, mv -T, sha256sum): Linux.
 #
 # DIR defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/tty7-builds. The build
 # lands in DIR/<version>-<commit>/:
@@ -22,9 +23,10 @@
 #   BUILD-INFO          commit, version, target, toolchain, RUSTFLAGS, lock
 #                       file digest, time, and what each binary says for
 #                       --version
-# An existing directory of that name is never touched: a build is kept once,
-# and a running server may be executing from it. The directory is filled under
-# a temporary name and renamed into place, so it is either complete or absent.
+# Anything already at that name is never touched: a build is kept once, and a
+# running server may be executing from it. The directory is filled under a
+# temporary name and renamed into place, so it is never half filled, and is
+# then checked against its sums where it landed.
 #
 # The CLI there finds the server next to it, so `<dir>/tty7 server restart`
 # hands a running server over to that build (unless TTY7_SERVER_EXE names
@@ -48,7 +50,10 @@ out=${XDG_DATA_HOME:-$HOME/.local/share}/tty7-builds
 while [ $# -gt 0 ]; do
     case $1 in
         --out)
-            [ $# -ge 2 ] || { echo "--out needs a directory" >&2; exit 2; }
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo "--out needs a directory" >&2
+                exit 2
+            fi
             out=$2
             shift 2
             ;;
@@ -68,11 +73,13 @@ out=$(realpath -m -- "$out")
 root=$(git -C "$(dirname -- "$(realpath -- "$0")")" rev-parse --show-toplevel)
 cd "$root"
 
-# A failed `git status` stops the script (set -e sees an assignment's
-# status), rather than reading as a clean tree.
+# A failed `git status` stops the script, rather than reading as a clean tree.
 require_clean() {
     local changes
-    changes=$(git --no-optional-locks status --porcelain --untracked-files=no)
+    changes=$(git --no-optional-locks status --porcelain --untracked-files=no) || {
+        echo "refusing: could not read the tree's status with git status" >&2
+        exit 1
+    }
     if [ -n "$changes" ]; then
         echo "refusing: tracked files have changes$1; commit or stash them first" >&2
         printf '%s\n' "$changes" >&2
@@ -94,11 +101,12 @@ for bin in tty7-server tty7; do
     [ -x "$bin_dir/$bin" ] || { echo "no $bin in $bin_dir after the build" >&2; exit 1; }
 done
 # The binaries' own `(<commit>, modified)` covers only the sources their
-# build scripts watch; this covers the rest of the tree, as it was during
-# the build.
+# build scripts watch; this covers the rest of the tree, checked before the
+# build and after it (a change made and undone in between is not seen).
 require_clean " since the build started"
-[ "$(git rev-parse HEAD)" = "$commit" ] || {
-    echo "refusing: HEAD moved from $short during the build" >&2
+head_now=$(git rev-parse HEAD)
+[ "$head_now" = "$commit" ] || {
+    echo "refusing: HEAD moved from $short to ${head_now:0:12} during the build" >&2
     exit 1
 }
 
@@ -113,9 +121,11 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-# A signal ends the script through `exit`, so the cleanup above still runs.
+# These signals end the script through `exit`, so the cleanup above still
+# runs.
 trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 131' QUIT
 trap 'exit 143' TERM
 
 # Copied first, and everything below is checked on the copies: the target
@@ -153,9 +163,17 @@ fi
 
 name=$version-$short
 dest=$out/$name
-if [ -e "$dest" ]; then
-    echo "already kept: $dest (left as it is)" >&2
+# Whatever is at `$dest`, a symlink to nothing included, is left as it is.
+refuse_existing() {
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+        echo "already kept: $dest (left as it is)" >&2
+    else
+        echo "refusing: $dest exists and is not a kept build (left as it is)" >&2
+    fi
     exit 1
+}
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    refuse_existing
 fi
 (cd "$tmp" && sha256sum tty7-server tty7 > SHA256SUMS)
 # Each taken on its own, where a failure stops the script, rather than inside
@@ -182,23 +200,37 @@ built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 chmod 0555 "$tmp/tty7-server" "$tmp/tty7"
 chmod 0444 "$tmp/SHA256SUMS" "$tmp/BUILD-INFO"
 chmod 0555 "$tmp"
-# Into place in one step, and never over or into a directory of that name
-# made since the check above: `-n` leaves `$tmp` where it is if `$dest`
-# exists by then, and `-T` keeps it from being moved inside it. (GNU mv
-# skips with status 0 in some versions and 1 in others; `$tmp` still being
-# there is what tells.) Both are in `$out`, so the rename does not need
-# `$tmp` itself to be writable.
-if ! mv -n -T "$tmp" "$dest" 2>"$scratch/mv.err" || [ -e "$tmp" ]; then
-    if [ -e "$tmp" ] && [ -e "$dest" ]; then
-        echo "already kept: $dest (left as it is)" >&2
-    else
-        echo "could not move the build into $dest; nothing was kept:" >&2
+# Into place in one step, and never over or into anything of that name made
+# since the check above: `-n` leaves `$tmp` where it is if `$dest` exists by
+# then, and `-T` keeps it from being moved inside it. Whether `$tmp` is still
+# there is what tells if it moved, not mv's status: GNU mv skips with status
+# 0 in some versions and 1 in others. Both are in `$out`, so the rename does
+# not need `$tmp` itself to be writable.
+mv_status=0
+mv -n -T "$tmp" "$dest" 2>"$scratch/mv.err" || mv_status=$?
+if [ -e "$tmp" ]; then
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        refuse_existing
+    fi
+    echo "could not move the build into $dest; nothing was kept:" >&2
+    if [ -s "$scratch/mv.err" ]; then
         cat "$scratch/mv.err" >&2
+    else
+        echo "mv gave no reason (status $mv_status)" >&2
     fi
     exit 1
 fi
+if [ "$mv_status" -ne 0 ]; then
+    echo "mv reported a failure (status $mv_status), but the build was moved:" >&2
+    cat "$scratch/mv.err" >&2
+fi
 
-# What was kept, checked where it now is.
-(cd "$dest" && sha256sum --quiet -c SHA256SUMS && [ -s BUILD-INFO ])
+# What was kept, checked where it now is. A directory that fails this was
+# renamed into place all the same, and is left there for a look.
+if ! (cd "$dest" && sha256sum --quiet -c SHA256SUMS && [ -s BUILD-INFO ]); then
+    echo "refusing: $dest does not match its SHA256SUMS, or has no BUILD-INFO;" \
+        "it is left there: remove it (chmod -R u+w first) before building this commit again" >&2
+    exit 1
+fi
 echo "kept $dest"
 cat "$dest/SHA256SUMS"
