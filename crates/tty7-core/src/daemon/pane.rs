@@ -2043,26 +2043,50 @@ impl DaemonPane {
     /// lets the caller stage a whole handoff and then abandon it — an `exec`
     /// that fails costs a log line, not a machine's worth of shells.
     ///
-    /// `None` for a native-SSH pane. Its session lives in this process's
+    /// `Ok(None)` for a native-SSH pane. Its session lives in this process's
     /// memory, not in a descriptor, and no amount of copying descriptor numbers
     /// would let the new image speak on the wire the old one had encrypted.
+    /// Such a pane is closed before the exec, broken or not: it cannot cross
+    /// either way, and closing it does not read its state.
+    ///
+    /// An error, saying why, for a broken pty pane ([`Self::is_broken`]): a
+    /// panic may have left its state, whose screen and agent's turn are what
+    /// would cross, half changed. Such a pane can neither cross nor be closed
+    /// unasked, since its shell may still run; the handoff is refused instead.
+    ///
+    /// A pane whose terminal's lock a panic poisoned still crosses. That lock
+    /// guards only the terminal's handle, which nothing here changes while
+    /// holding it (only Windows ever takes it), so the descriptor read through
+    /// the poisoning is the pane's own; in the new image the lock starts
+    /// unpoisoned.
     #[cfg(unix)]
-    pub fn carry(&self) -> Option<crate::daemon::pane::Carried> {
+    pub fn carry(&self) -> Result<Option<crate::daemon::pane::Carried>, String> {
         let PaneBackend::Pty(pty) = &self.backend else {
-            return None;
+            return Ok(None);
         };
         let master_fd = pty
             .master
             .lock()
-            .ok()?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|master| master.as_raw_fd())?;
-        let st = self.state.lock().unwrap();
-        Some(Carried {
+            .and_then(|master| master.as_raw_fd());
+        // The state is asked before anything missing is acted on, so that a
+        // broken pane is refused whatever else it lacks. The terminal's lock
+        // was let go of above: the two are never held together.
+        let st = self.state.lock().map_err(|_| {
+            format!(
+                "pane {} is broken: a panic in one of its threads poisoned its state",
+                self.id
+            )
+        })?;
+        let (Some(master_fd), Some(child_pid)) = (master_fd, pty.shell_pid) else {
+            return Ok(None);
+        };
+        Ok(Some(Carried {
             id: self.id,
             owner: self.owner.clone(),
             master_fd,
-            child_pid: pty.shell_pid?,
+            child_pid,
             integration_dir: pty.integration_dir.clone(),
             size: st.ring.tail_size(),
             ring: st.ring.snapshot(),
@@ -2077,7 +2101,7 @@ impl DaemonPane {
             agent_argv: st.agent_argv.clone(),
             agent_session: st.agent_session.clone(),
             head_modes: st.ring.head_modes.restore_bytes(),
-        })
+        }))
     }
 
     /// Rebuild a pane around a pty this process already holds.
@@ -2849,7 +2873,8 @@ impl DaemonPane {
     /// (`daemon::server`'s `Registry::working`), a client asking to see it is
     /// refused, input written to it is refused ([`Self::write_input`]), and
     /// an agent's report about it is dropped while its shell runs
-    /// ([`Self::apply_reported_agent_event`]). What it is (alive, cwd,
+    /// ([`Self::apply_reported_agent_event`]), and a handoff is refused while
+    /// it has a terminal here (`carry`). What it is (alive, cwd,
     /// titles, which agent runs and in which session) is still read
     /// ([`even_if_broken`]), a connection on it can still be let go of, and
     /// it can still be killed: the kill does not read the state.
@@ -2882,7 +2907,10 @@ impl DaemonPane {
                 Ok(())
             }
         }
-        *self.writer.lock().unwrap() = Box::new(Refusing);
+        let old = std::mem::replace(&mut *self.writer.lock().unwrap(), Box::new(Refusing));
+        // Dropped, a pty's writer types an end of file into the pane, which
+        // ends a shell reading it, and the pane with it.
+        std::mem::forget(old);
     }
 
     /// Poisons this pane's input lock, as a panic while writing would.
@@ -2948,6 +2976,30 @@ impl DaemonPane {
         })
         .join();
         assert!(self.is_broken());
+    }
+
+    /// Poisons this pane's terminal lock, as a panic in a thread holding it
+    /// would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn break_terminal_for_test(&self) {
+        let master = self.pty().expect("a pty pane").master.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = master.lock();
+            panic!("a pane's terminal panicking with its lock held");
+        })
+        .join();
+        assert!(self.pty().unwrap().master.is_poisoned());
+        assert!(!self.is_broken());
+    }
+
+    /// Takes this pane's terminal handle out of the pane, so that a handoff
+    /// closes it as a pane that cannot cross, as it does a native-SSH pane.
+    /// The handle is returned, to keep the terminal open.
+    #[cfg(all(test, unix))]
+    pub(crate) fn uncarriable_for_test(&self) -> Box<dyn MasterPty + Send> {
+        let pty = self.pty().expect("a pty pane");
+        let mut slot = pty.master.lock().expect("an unpoisoned terminal lock");
+        slot.take().expect("a terminal handle")
     }
 
     /// Holds this pane's state lock until what it returns is dropped, as a
