@@ -468,6 +468,12 @@ impl Tty7App {
         }
     }
 
+    /// A sheet is up: it holds the keyboard, and a prompt raised over it would
+    /// cover it.
+    pub(crate) fn ssh_sheet_is_up(&self) -> bool {
+        self.ssh_prompt.model.is_some()
+    }
+
     /// The routed sheet on screen belongs to an attempt that has stopped
     /// waiting for it.
     pub(crate) fn routed_auth_abandoned(&self) -> bool {
