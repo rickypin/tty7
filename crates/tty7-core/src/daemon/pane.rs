@@ -2743,9 +2743,9 @@ impl DaemonPane {
     /// A broken pane ([`Self::is_broken`]) counts the same reports, with the
     /// agent it runs read as it last was ([`even_if_broken`]): a detached
     /// report refused here would go to its daemon's tty, if it has one. A
-    /// report it counts is dropped and answered as taken (see
-    /// [`Self::apply_reported_agent_event`]); one from anywhere else is
-    /// refused, as on a whole pane, and goes the hook's other way.
+    /// report it counts is dropped and answered as taken while its shell
+    /// runs (see [`Self::apply_reported_agent_event`]); one from anywhere
+    /// else is refused, as on a whole pane, and goes the hook's other way.
     pub fn report_agent_event(&self, pid: u32, body: &str) -> Result<(), String> {
         let shell = self
             .pty()
@@ -2848,7 +2848,7 @@ impl DaemonPane {
     /// daemon's loops over every pane that do such work leave it out
     /// (`daemon::server`'s `Registry::working`), a client asking to see it is
     /// refused, input written to it is refused ([`Self::write_input`]), and
-    /// an agent's report about it is dropped
+    /// an agent's report about it is dropped while its shell runs
     /// ([`Self::apply_reported_agent_event`]). What it is (alive, cwd,
     /// titles, which agent runs and in which session) is still read
     /// ([`even_if_broken`]), a connection on it can still be let go of, and
