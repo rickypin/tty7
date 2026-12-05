@@ -11,7 +11,9 @@
 //! `TTY7_HANDOFF_FROM` (a copy of the `tty7-server` the machine runs, say).
 //! `TTY7_HANDOFF_TO` names the build to hand over to, by default the one cargo
 //! built alongside this test. `scripts/test.sh --handoff-from <file>
-//! rehearsal` runs them in its sandbox.
+//! rehearsal` runs them in its sandbox. Naming a build of this same tree as
+//! the other one rehearses this build's own handoff: what goes missing then
+//! is this build's doing.
 //!
 //! What is checked, pane by pane:
 //! - the panes keep their ids, the daemon its pid, and a new image answers;
@@ -29,7 +31,9 @@
 //! panes opened or closed while the handoff runs, a new image that cannot
 //! take over a pane, and the windows of either build reconnecting.
 
-#![cfg(unix)]
+// Linux: it reads signal masks and thread lists from /proc, and the machines
+// it rehearses are Linux.
+#![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -284,8 +288,10 @@ fn has_ended(pid: u32) -> bool {
 const IN_FLIGHT_LIMIT: u64 = 50;
 
 /// The numbers missing from `numbers`, which must otherwise count up one at
-/// a time: one run of at most [`IN_FLIGHT_LIMIT`], beside the last number a
-/// client read before the handoff, `last_before`. Panics on anything else.
+/// a time: one run of at most [`IN_FLIGHT_LIMIT`] that ends with
+/// `last_before`, the last number a window attached at the handoff read.
+/// Those were shown before the exec and are in no ring; a line no window was
+/// shown must never go missing. Panics on anything else.
 fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
     let mut lost = Vec::new();
     let mut runs = 0;
@@ -302,11 +308,15 @@ fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
             lost.extend(w[0] + 1..w[1]);
         }
     }
-    let near = last_before.saturating_sub(IN_FLIGHT_LIMIT)..=last_before + IN_FLIGHT_LIMIT;
     assert!(
-        runs <= 1 && lost.len() as u64 <= IN_FLIGHT_LIMIT && lost.iter().all(|n| near.contains(n)),
+        runs <= 1 && lost.len() as u64 <= IN_FLIGHT_LIMIT,
         "numbered lines are missing away from the handoff or too many: {lost:?} in {runs} \
          run(s) (the attached client last read {last_before})"
+    );
+    assert!(
+        lost.last().is_none_or(|&n| n == last_before),
+        "numbered lines no window was shown before the handoff are missing: {lost:?} (the \
+         attached client last read {last_before})"
     );
     lost
 }
@@ -630,7 +640,13 @@ fn this_build_hands_every_pane_back_to_another() {
 fn lines_in_flight_are_one_short_run_beside_the_handoff() {
     assert_eq!(lost_in_flight(&[1, 2, 3, 4], 3), Vec::<u64>::new());
     assert_eq!(lost_in_flight(&[1, 2, 3, 5, 6], 4), vec![4]);
-    assert_eq!(lost_in_flight(&[7, 8, 12, 13], 9), vec![9, 10, 11]);
+    assert_eq!(lost_in_flight(&[7, 8, 12, 13], 11), vec![9, 10, 11]);
+}
+
+#[test]
+#[should_panic(expected = "no window was shown")]
+fn a_line_no_window_was_shown_is_not_in_flight() {
+    lost_in_flight(&[1, 2, 3, 5, 6], 3);
 }
 
 #[test]
@@ -648,5 +664,5 @@ fn a_second_run_of_lost_lines_is_not_in_flight() {
 #[test]
 #[should_panic(expected = "missing away from the handoff")]
 fn lines_lost_far_from_the_handoff_are_not_in_flight() {
-    lost_in_flight(&[1, 2, 500, 501], 900);
+    lost_in_flight(&[1, 2, 500, 501], 499);
 }
