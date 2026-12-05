@@ -27,7 +27,10 @@
 #
 # The CLI there finds the server next to it, so `<dir>/tty7 server restart`
 # hands a running server over to that build (unless TTY7_SERVER_EXE names
-# another).
+# another). A server tells its clients its version, not its commit: give each
+# build that is deployed a +rp.N of its own, or a later one is told apart
+# from the one it replaced only by its instance. Do not remove a directory a
+# server is running from.
 #
 # The build uses CARGO_TARGET_DIR if set, else this tree's target/; do not
 # share one between worktrees. Nothing here starts or talks to a server:
@@ -59,6 +62,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Before changing directory, so a relative DIR is where it was run from.
+out=$(realpath -m -- "$out")
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
@@ -76,6 +81,7 @@ require_clean() {
 require_clean ""
 commit=$(git rev-parse HEAD)
 short=${commit:0:12}
+echo "building $root at $short into $out" >&2
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 [ -n "$host" ] || { echo "could not tell the host target from rustc -vV" >&2; exit 1; }
@@ -151,17 +157,24 @@ if [ -e "$dest" ]; then
     exit 1
 fi
 (cd "$tmp" && sha256sum tty7-server tty7 > SHA256SUMS)
+# Each taken on its own, where a failure stops the script, rather than inside
+# the echo below, where it would leave an empty field.
+rustc_says=$(rustc -V)
+cargo_says=$(cargo -V)
+lock_sum=$(sha256sum Cargo.lock)
+lock_sum=${lock_sum%% *}
+built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 {
     echo "commit: $commit"
     echo "version: $version"
     echo "target: $host"
     echo "profile: release"
-    echo "rustc: $(rustc -V)"
-    echo "cargo: $(cargo -V)"
+    echo "rustc: $rustc_says"
+    echo "cargo: $cargo_says"
     echo "RUSTFLAGS: ${RUSTFLAGS-(unset)}"
     echo "CARGO_ENCODED_RUSTFLAGS: ${CARGO_ENCODED_RUSTFLAGS-(unset)}"
-    echo "Cargo.lock sha256: $(sha256sum Cargo.lock | cut -d' ' -f1)"
-    echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "Cargo.lock sha256: $lock_sum"
+    echo "built: $built"
     echo "tty7-server --version: $server_says"
     echo "tty7 --version: $cli_says"
 } > "$tmp/BUILD-INFO"
@@ -184,5 +197,7 @@ if ! mv -n -T "$tmp" "$dest" 2>"$scratch/mv.err" || [ -e "$tmp" ]; then
     exit 1
 fi
 
+# What was kept, checked where it now is.
+(cd "$dest" && sha256sum --quiet -c SHA256SUMS && [ -s BUILD-INFO ])
 echo "kept $dest"
 cat "$dest/SHA256SUMS"
