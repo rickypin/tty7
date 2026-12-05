@@ -33,9 +33,9 @@
 # Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep]
 #                        [--handoff-from FILE [--handoff-to FILE]] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
-#             Also `rehearsal`, never by default and on Linux only: hands a
-#             daemon of another build over to this one and back
-#             (crates/tty7-server/tests/handoff_rehearsal.rs).
+#             Also `rehearsal`, never by default and on Linux and macOS
+#             only: hands a daemon of another build over to this one and
+#             back (crates/tty7-server/tests/handoff_rehearsal.rs).
 #   --target  default: the host triple. CI passes its matrix target.
 #   --threads nextest's test threads; default: `num-cpus`, the CPUs this
 #             process may run on.
@@ -113,7 +113,10 @@ case " ${steps[*]} " in
 *" rehearsal "*)
     # Elsewhere its tests compile to nothing, and nextest would only say it
     # found none to run.
-    [ "$(uname -s)" = Linux ] || die "the rehearsal step runs on Linux only"
+    case $(uname -s) in
+    Linux | Darwin) ;;
+    *) die "the rehearsal step runs on Linux and macOS only" ;;
+    esac
     [ -n "$handoff_from" ] || die "the rehearsal step needs --handoff-from FILE: a tty7-server of another build"
     handoff_from=$(absolute_file --handoff-from "$handoff_from")
     [ -z "$handoff_to" ] || handoff_to=$(absolute_file --handoff-to "$handoff_to")

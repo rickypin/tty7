@@ -21,15 +21,21 @@
 //!   printed before the handoff is in the pane's replay after it;
 //! - a pane writing numbered lines throughout replays them from the first,
 //!   repeats none, and loses only one short run at the handoff (see
-//!   [`lost_in_flight`]);
+//!   [`lost_in_flight`]); each line carries its number twice, so a line the
+//!   handoff cut and spliced to the tail of another is not read as one;
 //! - a foreground job keeps its pid and its place in the pane's process tree,
 //!   and Ctrl-C still reaches it;
 //! - both endpoints, the pane one and the control one, answer again, and a
 //!   client attached at the exec sees its connection end;
 //! - the new image's threads, and a pane opened afterwards, do not have
-//!   SIGTERM blocked. Whether the old image blocked it in its threads (as
-//!   upstream's 26.10.0 does), and whether the shells it started still do,
-//!   is reported, not required: a build of this tree blocks it in none.
+//!   SIGTERM blocked. On Linux each thread's mask, and the new pane's shell's,
+//!   is read from /proc. Everywhere, a child of the new pane's shell dies of a
+//!   SIGTERM it sends itself, and the daemon stops when sent one, so at least
+//!   one of its threads takes it; macOS has no way to read another process's
+//!   mask, so there these two are what is checked. Whether the old image
+//!   blocked it in its threads (as upstream's 26.10.0 does on Linux), and
+//!   whether the shells it started still do, is reported on Linux, not
+//!   required: a build of this tree blocks it in none.
 //!
 //! Not covered: native-SSH panes (which an old image closes before the exec),
 //! panes opened or closed while the handoff runs, a new image that cannot
@@ -38,9 +44,9 @@
 //! the last one the window had been sent), or the first few it reads itself:
 //! from outside, that looks like lines in flight.
 
-// Linux: it reads signal masks and thread lists from /proc, and the machines
-// it rehearses are Linux.
-#![cfg(target_os = "linux")]
+// Linux and macOS, the two systems tty7's server runs a local daemon on that
+// hands over: Windows has no `exec`.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,6 +61,7 @@ const FROM_ENV: &str = "TTY7_HANDOFF_FROM";
 const TO_ENV: &str = "TTY7_HANDOFF_TO";
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const STREAM_WITHIN: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
 const SIGTERM_BIT: u64 = 1 << (15 - 1);
 
 /// The other build, which the test cannot build itself.
@@ -282,6 +289,46 @@ fn numbers_after(bytes: &[u8], prefix: &[u8]) -> Vec<u64> {
     found
 }
 
+/// What the counting pane writes, `tty7_seq_<n>_<n>` a line.
+const SEQ_PREFIX: &[u8] = b"tty7_seq_";
+
+/// The numbered lines in `bytes`, in order: [`SEQ_PREFIX`], the number twice,
+/// and a `\r`. A line whose start the handoff cut off and spliced to the
+/// start of another (the end of a ring and the first bytes the new image
+/// read) has numbers that differ, or only one, and is not counted: read as
+/// one number, its halves would make a line that was never written. A line
+/// still being written, with no `\r` yet, is not counted either.
+fn numbered_lines(bytes: &[u8]) -> Vec<u64> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = bytes[at..]
+        .windows(SEQ_PREFIX.len())
+        .position(|w| w == SEQ_PREFIX)
+    {
+        let start = at + offset + SEQ_PREFIX.len();
+        at = start;
+        let Some(len) = bytes[start..].iter().position(|&b| b == b'\r') else {
+            break;
+        };
+        if let Some((a, b)) = std::str::from_utf8(&bytes[start..start + len])
+            .ok()
+            .and_then(|line| line.split_once('_'))
+            && a == b
+            && !a.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && let Ok(n) = a.parse()
+        {
+            found.push(n);
+        }
+    }
+    found
+}
+
+/// A numbered line, as the counting pane writes it.
+fn numbered_line(n: u64) -> String {
+    format!("tty7_seq_{n}_{n}\r")
+}
+
 /// The shell's pid, as the shell itself says it. Every marker waited for is
 /// one only the shell can expand: the terminal echoes the command line back
 /// as typed, `$$` and `$((6*7))` and all.
@@ -297,14 +344,18 @@ fn shell_pid(session: &mut PaneSession, tag: &str) -> u32 {
         .expect("the shell printed its pid") as u32
 }
 
-/// Whether `pid` has ended: gone, or a zombie not yet reaped.
+/// Whether `pid` has ended: gone, or a zombie not yet reaped. `ps` says
+/// either way, on Linux and macOS alike: nothing, or a state that starts
+/// with `Z`.
 fn has_ended(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-    }
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p"])
+        .arg(pid.to_string())
+        .output()
+        .expect("ps runs");
+    let state = String::from_utf8_lossy(&out.stdout);
+    let state = state.trim();
+    state.is_empty() || state.starts_with('Z')
 }
 
 /// At most this many numbered lines may go missing at the handoff: about
@@ -313,12 +364,17 @@ fn has_ended(pid: u32) -> bool {
 /// with a build of this tree.
 const IN_FLIGHT_LIMIT: u64 = 20;
 
+/// How far past the last line a window attached at the handoff read the
+/// lost run may end: the run, and however far that window's reading had
+/// fallen behind the old image's, together. On a busy machine (a CI runner)
+/// the second is the larger, so this is looser than the run's own limit:
+/// about three hundred milliseconds of lines.
+const BEHIND_LIMIT: u64 = 100;
+
 /// The numbers missing from `numbers`, which must otherwise count up one at
 /// a time: at most one run, of at most [`IN_FLIGHT_LIMIT`], that ends no
 /// earlier than `last_before`, the last number a window attached at the
-/// handoff read, and at most [`IN_FLIGHT_LIMIT`] past it. That second bound
-/// covers the run and however far the window had fallen behind what the old
-/// image read, together.
+/// handoff read, and at most [`BEHIND_LIMIT`] past it.
 ///
 /// Those are the lines in flight: an image copies a pane's ring before its
 /// exec and goes on reading the pty until the exec, so what it read in
@@ -354,8 +410,7 @@ fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
          attached client last read {last_before})"
     );
     assert!(
-        lost.last()
-            .is_none_or(|&n| n - last_before <= IN_FLIGHT_LIMIT),
+        lost.last().is_none_or(|&n| n - last_before <= BEHIND_LIMIT),
         "numbered lines are missing well after the last one a window was shown: {lost:?} \
          (the attached client last read {last_before})"
     );
@@ -363,6 +418,7 @@ fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
 }
 
 /// Signals `pid` blocks, from `/proc/<pid>/status`.
+#[cfg(target_os = "linux")]
 fn blocked_signals(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
         .unwrap_or_else(|e| panic!("read /proc/{pid}/status: {e}"));
@@ -375,6 +431,7 @@ fn blocked_signals(pid: u32) -> u64 {
 }
 
 /// How many of `pid`'s threads block SIGTERM, of how many.
+#[cfg(target_os = "linux")]
 fn threads_blocking_sigterm(pid: u32) -> (usize, usize) {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).expect("list the daemon's threads");
     let masks: Vec<u64> = tasks
@@ -456,7 +513,7 @@ fn assert_secret_kept(panes: &PaneClient, pane_id: u64, secret: &str) {
 fn another_build_hands_every_pane_to_this_one() {
     let from = older_build();
     let to = this_build();
-    let daemon = Daemon::start(&from);
+    let mut daemon = Daemon::start(&from);
     let panes = daemon.panes();
     let before = daemon.version();
     assert!(
@@ -477,10 +534,10 @@ fn another_build_hands_every_pane_to_this_one() {
     let counter = counting.pane_id();
     counting
         .input(
-            b"i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo tty7_seq_$i; sleep 0.002; done\r",
+            b"i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo tty7_seq_${i}_$i; sleep 0.002; done\r",
         )
         .expect("the shell takes input");
-    collect_until(&mut counting, b"tty7_seq_50\r");
+    collect_until(&mut counting, numbered_line(50).as_bytes());
     let reader = std::thread::spawn(move || {
         let mut seen = Vec::new();
         loop {
@@ -517,16 +574,19 @@ fn another_build_hands_every_pane_to_this_one() {
 
     let ids_before = alive_ids(&panes);
     assert_eq!(ids_before, BTreeSet::from([quiet, counter, job_pane]));
-    let (blocking, threads) = threads_blocking_sigterm(pid);
-    eprintln!(
-        "before: {blocking} of the daemon's {threads} threads block SIGTERM; \
-         the busy pane's shell {}",
-        if blocked_signals(shell) & SIGTERM_BIT != 0 {
-            "blocks it"
-        } else {
-            "does not block it"
-        }
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let (blocking, threads) = threads_blocking_sigterm(pid);
+        eprintln!(
+            "before: {blocking} of the daemon's {threads} threads block SIGTERM; \
+             the busy pane's shell {}",
+            if blocked_signals(shell) & SIGTERM_BIT != 0 {
+                "blocks it"
+            } else {
+                "does not block it"
+            }
+        );
+    }
 
     panes
         .hand_off(&to)
@@ -540,12 +600,16 @@ fn another_build_hands_every_pane_to_this_one() {
     );
     // An old image that blocked SIGTERM in its threads hands that mask on:
     // `exec` keeps the mask of the thread that calls it. The new image takes
-    // the block off.
-    let (blocking, threads) = threads_blocking_sigterm(pid);
-    assert_eq!(
-        blocking, 0,
-        "after the handoff {blocking} of the daemon's {threads} threads block SIGTERM"
-    );
+    // the block off. (Elsewhere, the daemon stopping on SIGTERM at the end
+    // says so.)
+    #[cfg(target_os = "linux")]
+    {
+        let (blocking, threads) = threads_blocking_sigterm(pid);
+        assert_eq!(
+            blocking, 0,
+            "after the handoff {blocking} of the daemon's {threads} threads block SIGTERM"
+        );
+    }
 
     assert_eq!(alive_ids(&panes), ids_before, "the panes did not all cross");
     assert_secret_kept(&panes, quiet, &secret);
@@ -564,13 +628,13 @@ fn another_build_hands_every_pane_to_this_one() {
         ),
         "the client attached at the exec was not cut off: {ended}"
     );
-    let last_before = *numbers_after(&read_before, b"tty7_seq_")
+    let last_before = *numbered_lines(&read_before)
         .last()
         .expect("the attached client read numbered lines");
     let mut counting = attach(&panes, counter);
-    let past = format!("tty7_seq_{}\r", last_before + 500);
+    let past = numbered_line(last_before + 500);
     let seen = collect_until(&mut counting, past.as_bytes());
-    let numbers = numbers_after(&seen, b"tty7_seq_");
+    let numbers = numbered_lines(&seen);
     let lost = lost_in_flight(&numbers, last_before);
     if !lost.is_empty() {
         eprintln!(
@@ -615,20 +679,61 @@ fn another_build_hands_every_pane_to_this_one() {
         fresh.pane_id() > *ids_before.last().unwrap(),
         "pane ids went back after the handoff"
     );
-    let fresh_shell = shell_pid(&mut fresh, "fresh");
-    eprintln!(
-        "SIGTERM blocked: in a shell that crossed {}, in a new one {}",
-        blocked_signals(shell) & SIGTERM_BIT != 0,
-        blocked_signals(fresh_shell) & SIGTERM_BIT != 0
-    );
-    assert_eq!(
-        blocked_signals(fresh_shell) & SIGTERM_BIT,
-        0,
-        "a shell started after the handoff has SIGTERM blocked"
+    #[cfg(target_os = "linux")]
+    {
+        let fresh_shell = shell_pid(&mut fresh, "fresh");
+        eprintln!(
+            "SIGTERM blocked: in a shell that crossed {}, in a new one {}",
+            blocked_signals(shell) & SIGTERM_BIT != 0,
+            blocked_signals(fresh_shell) & SIGTERM_BIT != 0
+        );
+        assert_eq!(
+            blocked_signals(fresh_shell) & SIGTERM_BIT,
+            0,
+            "a shell started after the handoff has SIGTERM blocked"
+        );
+    }
+    // Asked of the shell itself, which macOS leaves as the only way to ask:
+    // its children start with the mask it was given (an interactive shell
+    // ignores SIGTERM itself, a child it starts does not), and one that sends
+    // itself SIGTERM dies of it unless SIGTERM is blocked.
+    fresh
+        .input(
+            b"bash --norc --noprofile -c 'kill -TERM $$; echo tty7_survived_$((6*7))'; \
+              echo tty7_fresh_done_$((6*7))\r",
+        )
+        .expect("the shell takes input");
+    let seen = collect_until(&mut fresh, b"tty7_fresh_done_42");
+    assert!(
+        !contains(&seen, b"tty7_survived_42"),
+        "a shell started after the handoff starts its children with SIGTERM blocked: {:?}",
+        String::from_utf8_lossy(&tail(&seen))
     );
 
     for id in alive_ids(&panes) {
         let _ = panes.kill(id);
+    }
+
+    // And the daemon stops when sent SIGTERM: one of its threads takes it.
+    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        sent,
+        0,
+        "SIGTERM could not be sent to {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    let deadline = Instant::now() + READY_WITHIN;
+    while daemon
+        .child
+        .try_wait()
+        .expect("wait for the daemon")
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon did not stop within {READY_WITHIN:?} of SIGTERM after the handoff"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -715,8 +820,16 @@ fn a_hole_before_the_last_line_shown_is_not_in_flight() {
 #[test]
 #[should_panic(expected = "well after the last one a window was shown")]
 fn lines_lost_well_after_the_last_line_shown_are_not_in_flight() {
-    let numbers: Vec<u64> = (1..=30).chain([35, 36]).collect();
+    let numbers: Vec<u64> = (1..=130).chain([135, 136]).collect();
     lost_in_flight(&numbers, 2);
+}
+
+/// A window that had fallen behind the old image by more lines than the run
+/// is long still sees the run as in flight.
+#[test]
+fn a_window_well_behind_still_sees_lines_in_flight() {
+    let numbers: Vec<u64> = (1..=60).chain(62..=70).collect();
+    assert_eq!(lost_in_flight(&numbers, 10), vec![61]);
 }
 
 #[test]

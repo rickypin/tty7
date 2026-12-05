@@ -1,0 +1,86 @@
+name: Handoff rehearsal
+
+# A daemon of upstream's release, the build the machines run before this
+# fork's, hands its panes over to this build, and this build hands them back
+# (crates/tty7-server/tests/handoff_rehearsal.rs). On macOS, the system whose
+# local daemon the fork's app takes over the first time it opens, and on
+# Linux, whose upstream server is the one zuan runs. It runs when the handoff,
+# the stop it gives way to, or the rehearsal changes, and on demand; other
+# pull requests pay nothing for it, and it gates nothing else.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/handoff-rehearsal.yml
+      - crates/tty7-server/tests/handoff_rehearsal.rs
+      - crates/tty7-core/src/daemon/handoff.rs
+      - crates/tty7-core/src/daemon/ending.rs
+      - crates/tty7-core/src/daemon/sigterm.rs
+      - scripts/test.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rehearsal:
+    name: rehearsal (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            asset: tty7-server-macos-aarch64
+            sha256: 8546c6d5dd38525fe0585d289e290f5a2f68444fd7ff14d0dd82ae753fa4754f
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: tty7-server-linux-x86_64-musl
+            sha256: 1b6c1a32d0d3f3334300f5433041a5786c89b1d643a87a3151e578477444f8e3
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The release the server comes from, and its digest above: pinned, so
+      # a release replaced in place is refused rather than rehearsed.
+      UPSTREAM: l0ng-ai/tty7
+      UPSTREAM_RELEASE: v26.10.0
+    # Backstop under test.sh's own 15-minute limit for the step.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: ${{ matrix.target }}
+
+      # Only main's cache is readable by every branch; see ci.yml.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Fetch upstream's server
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          dir=$RUNNER_TEMP/upstream
+          mkdir -p "$dir"
+          gh release download "$UPSTREAM_RELEASE" -R "$UPSTREAM" -p "$ASSET" -D "$dir"
+          echo "$SHA256  $dir/$ASSET" | shasum -a 256 -c -
+          chmod +x "$dir/$ASSET"
+          echo "UPSTREAM_SERVER=$dir/$ASSET" >> "$GITHUB_ENV"
+
+      - name: Rehearse
+        timeout-minutes: 20
+        run: bash scripts/test.sh --target ${{ matrix.target }} --handoff-from "$UPSTREAM_SERVER" rehearsal
