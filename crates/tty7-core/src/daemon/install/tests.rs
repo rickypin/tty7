@@ -1754,9 +1754,10 @@ fn both_branches_of_the_probe_are_valid_shell() {
 /// this machine has, and hold it to an exit status: the old shape answered 1
 /// under zsh, having abandoned the command line before the trailing `true`.
 ///
-/// Only the probe. The terminate command differs from it by one word, and that
-/// word would end whatever server the developer running this happens to have
-/// up; the test above pins the two to the same shape.
+/// Only the probe. The terminate command walks the same daemons and signals
+/// every one of them, which would end whatever server the developer running
+/// this happens to have up; the tests above hold both to the same guard and
+/// the same two arms.
 #[cfg(unix)]
 #[test]
 fn the_probe_runs_clean_in_every_shell_this_machine_has() {
@@ -1833,11 +1834,15 @@ fn the_lock_question_is_one_this_machines_lsof_answers() {
         return;
     }
     let held = tempfile::NamedTempFile::new().unwrap();
-    let Ok(out) = std::process::Command::new("lsof")
-        .args(["-t", "--"])
-        .arg(held.path())
-        .output()
-    else {
+    // Where the probe looks for it: the `PATH`, then `/usr/sbin`, which a
+    // test's `PATH` need not hold any more than an SSH session's does.
+    let Some(out) = ["lsof", "/usr/sbin/lsof"].into_iter().find_map(|lsof| {
+        std::process::Command::new(lsof)
+            .args(["-t", "--"])
+            .arg(held.path())
+            .output()
+            .ok()
+    }) else {
         // No `lsof`: the probe takes the first daemon, as it did before.
         return;
     };
@@ -1900,6 +1905,19 @@ enum Arm {
 #[cfg(unix)]
 const ARMS: [Arm; 3] = [Arm::Proc, Arm::Ps, Arm::PsWithoutLsof];
 
+/// Which config directory the stand-in machine's environment names.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum ConfigDir {
+    /// None: `~/.config/tty7`, whose lock the home daemon has open.
+    Home,
+    /// `TTY7_CONFIG_DIR`, whose lock the other daemon (and the bridge) has
+    /// open.
+    Named,
+    /// `TTY7_CONFIG_DIR`, naming a directory whose lock nobody has open.
+    Unserved,
+}
+
 /// Runs `cmd` in every shell this machine has, against a stand-in process
 /// table, and returns, per shell, what it printed and what it asked `kill` to
 /// do.
@@ -1920,19 +1938,22 @@ const ARMS: [Arm; 3] = [Arm::Proc, Arm::Ps, Arm::PsWithoutLsof];
 fn run_against_fake_processes(
     cmd: &str,
     arm: Arm,
-    config_dir_env: bool,
+    config_dir: ConfigDir,
 ) -> Vec<(String, String, Vec<String>)> {
     let table = [FAKE_BRIDGE, FAKE_HOME_DAEMON, FAKE_DAEMON, FAKE_OLD_DAEMON];
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let home_config = home.join(".config/tty7");
     let named_config = dir.path().join("named config");
+    let unserved_config = dir.path().join("unserved config");
     std::fs::create_dir_all(&home_config).unwrap();
     std::fs::create_dir_all(&named_config).unwrap();
+    std::fs::create_dir_all(&unserved_config).unwrap();
     let home_lock = home_config.join("daemon.lock");
     let named_lock = named_config.join("daemon.lock");
     std::fs::write(&home_lock, "").unwrap();
     std::fs::write(&named_lock, "").unwrap();
+    std::fs::write(unserved_config.join("daemon.lock"), "").unwrap();
     let held = |pid: &str| -> Option<&std::path::Path> {
         if pid == FAKE_HOME_DAEMON.0 {
             Some(&home_lock)
@@ -2028,11 +2049,11 @@ fn run_against_fake_processes(
             let _ = std::fs::remove_file(&kill_log);
             let mut command = std::process::Command::new(shell);
             command.arg("-c").arg(&script).env("HOME", &home);
-            if config_dir_env {
-                command.env("TTY7_CONFIG_DIR", &named_config);
-            } else {
-                command.env_remove("TTY7_CONFIG_DIR");
-            }
+            match config_dir {
+                ConfigDir::Home => command.env_remove("TTY7_CONFIG_DIR"),
+                ConfigDir::Named => command.env("TTY7_CONFIG_DIR", &named_config),
+                ConfigDir::Unserved => command.env("TTY7_CONFIG_DIR", &unserved_config),
+            };
             let out = command
                 .output()
                 .unwrap_or_else(|e| panic!("{shell} would not run: {e}"));
@@ -2065,7 +2086,7 @@ fn run_against_fake_processes(
 fn stopping_the_remote_server_signals_every_daemon_and_no_bridge() {
     for arm in ARMS {
         for (shell, _, mut killed) in
-            run_against_fake_processes(TERMINATE_RUNNING_COMMAND, arm, true)
+            run_against_fake_processes(TERMINATE_RUNNING_COMMAND, arm, ConfigDir::Named)
         {
             killed.sort();
             assert_eq!(
@@ -2158,15 +2179,26 @@ fn the_stop_runs_the_binary_from_any_login_shell() {
 #[test]
 fn the_running_server_is_the_daemon_of_this_config_directory() {
     for arm in [Arm::Proc, Arm::Ps] {
-        for (shell, stdout, killed) in run_against_fake_processes(RUNNING_EXE_COMMAND, arm, true) {
+        for (shell, stdout, killed) in
+            run_against_fake_processes(RUNNING_EXE_COMMAND, arm, ConfigDir::Named)
+        {
             assert_eq!(stdout, FAKE_DAEMON.1, "{shell}, {arm:?}, TTY7_CONFIG_DIR");
             assert!(killed.is_empty(), "{shell}: the probe signals nothing");
         }
-        for (shell, stdout, _) in run_against_fake_processes(RUNNING_EXE_COMMAND, arm, false) {
+        for (shell, stdout, _) in
+            run_against_fake_processes(RUNNING_EXE_COMMAND, arm, ConfigDir::Home)
+        {
             assert_eq!(
                 stdout, FAKE_HOME_DAEMON.1,
                 "{shell}, {arm:?}, ~/.config/tty7"
             );
+        }
+        // A directory nobody serves has no running server, however many
+        // other directories' daemons there are: not the first of them.
+        for (shell, stdout, _) in
+            run_against_fake_processes(RUNNING_EXE_COMMAND, arm, ConfigDir::Unserved)
+        {
+            assert_eq!(stdout, "", "{shell}, {arm:?}, a directory nobody serves");
         }
     }
 }
@@ -2178,7 +2210,7 @@ fn the_running_server_is_the_daemon_of_this_config_directory() {
 #[test]
 fn without_lsof_the_running_server_is_the_first_daemon() {
     for (shell, stdout, killed) in
-        run_against_fake_processes(RUNNING_EXE_COMMAND, Arm::PsWithoutLsof, true)
+        run_against_fake_processes(RUNNING_EXE_COMMAND, Arm::PsWithoutLsof, ConfigDir::Named)
     {
         assert_eq!(stdout, FAKE_HOME_DAEMON.1, "{shell}");
         assert!(killed.is_empty(), "{shell}: the probe signals nothing");
