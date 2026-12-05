@@ -2243,6 +2243,12 @@ fn only_a_missing_server_here_reads_as_one() {
             host: "fresh-box".into(),
             path: BINARY.into(),
         },
+        // The nearest wording: a server here, of the wrong dialect.
+        InstallError::DialectMismatch {
+            origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
+            wanted: RemoteProtocol::of_this_build(),
+            spoke: None,
+        },
     ] {
         assert!(!is_missing_server(&other.to_string()), "{other}");
     }

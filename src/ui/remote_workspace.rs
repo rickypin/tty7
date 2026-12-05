@@ -1409,8 +1409,9 @@ pub(crate) struct RemoteLinks {
     /// [`Claim`].
     held_before: std::collections::HashSet<WorkspaceId>,
     /// Machines the pump leaves alone until a person asks for them again:
-    /// disconnected from the switcher, or — since #820 — an authentication
-    /// the user closed the sheet on rather than answered.
+    /// disconnected from the switcher, an authentication the user closed the
+    /// sheet on rather than answered (#820), or no server on this computer to
+    /// install there (tty7-315).
     suspended: std::collections::HashSet<HostId>,
     instances: std::collections::HashMap<HostId, String>,
     #[allow(
@@ -1670,8 +1671,7 @@ fn pump_tick(cx: &mut gpui::App) -> bool {
         if suspended.contains(&host) {
             continue;
         }
-        let live =
-            remote_connect::HostLinks::get(cx, host).is_some_and(|h| h.client().is_connected());
+        let live = link_is_live(cx, host);
         let attempting = cx
             .try_global::<RemoteLinks>()
             .and_then(|l| l.machines.get(&host))
@@ -2251,6 +2251,11 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
     .detach();
 }
 
+/// Whether this machine's link is up, however it came up.
+fn link_is_live(cx: &mut gpui::App, host: HostId) -> bool {
+    remote_connect::HostLinks::get(cx, host).is_some_and(|h| h.client().is_connected())
+}
+
 fn finish_attempt(
     cx: &mut gpui::App,
     host: HostId,
@@ -2391,7 +2396,13 @@ fn finish_attempt(
             // state but `Mismatched` back to `Reconnecting` on its next tick.
             // This is what actually stops the clock, and `retry_now` and the
             // switcher's own connect are what start it again.
-            if waits {
+            //
+            // Unless another way in got through while this attempt was out —
+            // the switcher's own connect, once the server was put in place.
+            // The pump passes over a suspended machine before it looks for a
+            // live link, so parking it now would leave the strip saying it is
+            // not connected over a link that is up.
+            if waits && !link_is_live(cx, host) {
                 cx.default_global::<RemoteLinks>().suspended.insert(host);
             }
         }
@@ -3943,8 +3954,8 @@ mod tests {
                 cx.default_global::<RemoteLinks>()
                     .machines
                     .get(&host)
-                    .is_some_and(|l| l.attempting || l.state == LinkState::Reconnecting),
-                "Retry tries again"
+                    .is_some_and(|l| l.attempting),
+                "Retry dials again on the next tick"
             );
         });
     }
