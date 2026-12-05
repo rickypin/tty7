@@ -36,8 +36,10 @@
 //!   by relevance, not by calendar: a snapshot of a pane nobody will reopen is
 //!   not worth keeping for a month, or for an hour.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use crate::daemon::protocol::WinSize;
 
@@ -169,32 +171,83 @@ fn path_for(pane_id: u64) -> Option<PathBuf> {
     Some(dir()?.join(format!("{pane_id}.bin")))
 }
 
-/// Write one pane's snapshot, replacing whatever was there.
+/// The writers' turns, and per pane the mark of the newest screen this
+/// process has stored for it.
+///
+/// Two writers can be at one pane at once: the periodic writer, and a sleep,
+/// a shutdown or a restore storing the screen exactly. They staged into the
+/// same file (`{pane}.{pid}.tmp`), so the two could interleave in it, and the
+/// one renamed first could put the other's half-written bytes in place. In
+/// turns they cannot. Each screen also comes with the mark it was taken at,
+/// so one taken before another but written after it does not replace it:
+/// the periodic writer, slower to its turn, could otherwise put a stale
+/// screen over the exact copy a shutdown had just stored.
+///
+/// The screens are taken before the turn, not in it. Taking one waits on its
+/// pane's state, and a pane stuck there would otherwise hold up every write
+/// and every forget.
+static STORED: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// The turn, whole even if a panic poisoned it: nothing under it can leave
+/// the map half-changed.
+fn turn() -> std::sync::MutexGuard<'static, BTreeMap<u64, u64>> {
+    STORED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Store a pane's screen, taken at `mark`, in place of whatever was stored
+/// for it, if `wanted` still says so once it is this caller's turn.
+///
+/// `None` when `wanted` said no. Otherwise whether this screen, or one taken
+/// after it, is what is stored now: a later one already stored is left in
+/// place, and the same one is not written twice. A failure is the caller's
+/// to report and to try again: nothing stored before is touched by it.
+pub fn store(
+    pane_id: u64,
+    mark: u64,
+    segments: &[Segment],
+    title: Option<&str>,
+    wanted: impl FnOnce() -> bool,
+) -> Option<io::Result<()>> {
+    let mut stored = turn();
+    if !wanted() {
+        return None;
+    }
+    if stored.get(&pane_id).is_some_and(|&newest| newest >= mark) {
+        return Some(Ok(()));
+    }
+    let written = match dir() {
+        Some(dir) => save_in(&dir, pane_id, segments, title),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "there is no configuration directory to keep it in",
+        )),
+    };
+    if written.is_ok() {
+        stored.insert(pane_id, mark);
+    }
+    Some(written)
+}
+
+/// Write one pane's snapshot into `dir`, replacing whatever was there. Only
+/// [`store`] calls this outside the tests, in its turn.
 ///
 /// Renamed into place so a reader never sees a half-written file, and mode 0600
 /// from creation rather than after the fact — a window in which someone else's
 /// terminal output is world-readable is not one worth leaving open.
-pub fn save(pane_id: u64, segments: &[Segment], title: Option<&str>) {
-    let Some(path) = path_for(pane_id) else {
-        return;
-    };
-    let Some(parent) = path.parent().map(|p| p.to_path_buf()) else {
-        return;
-    };
-    if let Err(e) = std::fs::create_dir_all(&parent) {
-        log::warn!("no scrollback directory ({e}); pane {pane_id} is not persisted");
-        return;
-    }
-    let temp = parent.join(format!("{pane_id}.{}.tmp", std::process::id()));
+fn save_in(dir: &Path, pane_id: u64, segments: &[Segment], title: Option<&str>) -> io::Result<()> {
+    let context = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    std::fs::create_dir_all(dir).map_err(|e| context("no scrollback directory", e))?;
+    let path = dir.join(format!("{pane_id}.bin"));
+    let temp = dir.join(format!("{pane_id}.{}.tmp", std::process::id()));
     if let Err(e) = write_private(&temp, &encode(segments, title)) {
-        log::warn!("could not stage pane {pane_id}'s scrollback: {e}");
         let _ = std::fs::remove_file(&temp);
-        return;
+        return Err(context("could not stage it", e));
     }
     if let Err(e) = std::fs::rename(&temp, &path) {
-        log::warn!("could not store pane {pane_id}'s scrollback: {e}");
         let _ = std::fs::remove_file(&temp);
+        return Err(context("could not put it in place", e));
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -228,7 +281,13 @@ pub fn load(pane_id: u64) -> Option<(Vec<Segment>, Option<String>)> {
     }
 }
 
+/// Drop a pane's stored screen.
+///
+/// In the same turns as [`store`], so a write already under way cannot put
+/// the file back after it was dropped: whichever comes second is what stays.
 pub fn forget(pane_id: u64) {
+    let mut stored = turn();
+    stored.remove(&pane_id);
     if let Some(path) = path_for(pane_id) {
         let _ = std::fs::remove_file(path);
     }
@@ -241,6 +300,8 @@ pub fn forget(pane_id: u64) {
 /// deleted; either way nobody can ask to restore it, so keeping it is only a
 /// way to leave terminal output on disk indefinitely.
 pub fn sweep(keep: &HashSet<u64>) {
+    let mut stored = turn();
+    stored.retain(|id, _| keep.contains(id));
     let Some(dir) = dir() else {
         return;
     };
@@ -339,6 +400,106 @@ mod tests {
             "the ring always has a tail; so does this"
         );
         assert!(segments[0].bytes.is_empty());
+    }
+
+    /// What the daemon's writers do, for a screen these tests make up, each
+    /// one taken after the last.
+    fn save(pane_id: u64, segments: &[Segment], title: Option<&str>) {
+        static MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mark = MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        store(pane_id, mark, segments, title, || true)
+            .expect("wanted")
+            .expect("the config dir takes the file");
+    }
+
+    #[test]
+    fn a_screen_that_cannot_be_kept_says_so() {
+        let dir = std::env::temp_dir().join(format!("tty7-unwritable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let screen = [seg(80, b"x")];
+
+        // Where the directory would be, a file.
+        let blocked = dir.join("not-a-dir");
+        std::fs::write(&blocked, b"").unwrap();
+        let err = save_in(&blocked.join("scrollback"), 90_006, &screen, None)
+            .expect_err("nothing can be made under a file");
+        assert!(
+            err.to_string().starts_with("no scrollback directory: "),
+            "{err}"
+        );
+
+        // Where the snapshot would go, a directory: staged, then not put in
+        // place, and the staged copy is not left behind.
+        let room = dir.join("scrollback");
+        std::fs::create_dir_all(room.join("90007.bin").join("in-the-way")).unwrap();
+        let err =
+            save_in(&room, 90_007, &screen, None).expect_err("a file does not replace a directory");
+        assert!(
+            err.to_string().starts_with("could not put it in place: "),
+            "{err}"
+        );
+        let left: Vec<_> = std::fs::read_dir(&room)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["90007.bin"], "the staged copy is cleaned up");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A screen taken before another does not replace it, whichever is
+    /// written last, and the same screen is not written twice. A forget
+    /// starts the pane over.
+    #[test]
+    fn an_older_screen_does_not_replace_a_newer_one() {
+        pin_config_dir();
+        let pane = 90_008;
+        let put = |mark, bytes: &[u8]| {
+            store(pane, mark, &[seg(80, bytes)], None, || true)
+                .expect("wanted")
+                .expect("stored")
+        };
+        let on_disk = || load(pane).map(|(s, _)| s);
+        put(5, b"taken second");
+        put(4, b"taken first");
+        assert_eq!(on_disk(), Some(vec![seg(80, b"taken second")]));
+        put(5, b"the same screen");
+        assert_eq!(
+            on_disk(),
+            Some(vec![seg(80, b"taken second")]),
+            "not written again"
+        );
+        forget(pane);
+        put(1, b"a pane by that id again");
+        assert_eq!(on_disk(), Some(vec![seg(80, b"a pane by that id again")]));
+        forget(pane);
+    }
+
+    /// A forget waits for a write under way, so the write cannot put the file
+    /// back after it: the one that comes second is what stays.
+    #[test]
+    fn a_forget_waits_for_a_write_under_way() {
+        pin_config_dir();
+        let pane = 90_009;
+        let order = std::sync::Mutex::new(Vec::new());
+        let (inside, go) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                store(pane, 1, &[seg(80, b"x")], None, || {
+                    inside.send(()).unwrap();
+                    // Long enough for the forget below to be waiting.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    order.lock().unwrap().push("writing");
+                    true
+                })
+            });
+            go.recv().unwrap();
+            forget(pane);
+            order.lock().unwrap().push("forgot");
+            writer.join().unwrap().expect("wanted").expect("stored");
+        });
+        assert_eq!(*order.lock().unwrap(), ["writing", "forgot"]);
+        assert!(load(pane).is_none(), "the forget came second, so it stands");
     }
 
     /// The same shared temp directory every other module's tests pin, by the

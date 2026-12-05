@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -341,10 +341,10 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
     let spawned = std::thread::Builder::new()
         .name("tty7-scrollback".into())
         .spawn(move || {
-            let mut marks: HashMap<u64, u64> = HashMap::new();
+            let mut kept = Kept::default();
             loop {
                 std::thread::sleep(crate::daemon::scrollback::SNAPSHOT_INTERVAL);
-                save_changed_screens(&registry, &mut marks);
+                save_changed_screens(&registry, &mut kept);
                 // Before the sweep, so a closed tab that has aged out takes its
                 // screens with it on this pass rather than the next.
                 if let Some(store) = crate::core::machine::observed_store() {
@@ -356,12 +356,29 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
                 let restorable = restorable_pane_ids(&registry);
                 crate::daemon::scrollback::sweep(&restorable);
                 crate::daemon::history::sweep(&restorable);
-                marks.retain(|id, _| registry.get(*id).is_some());
+                kept.forget_closed(&registry);
             }
         });
     if let Err(e) = spawned {
         log::warn!("could not start the scrollback writer: {e}");
     }
+}
+
+/// Store `pane`'s screen as it is now, if `wanted` still says so once it is
+/// this writer's turn ([`scrollback::store`](crate::daemon::scrollback::store)).
+///
+/// `None` when nothing was written: the pane's state cannot be read (see
+/// [`each_pane`]), or `wanted` said no, and whatever it stored before stays.
+/// Otherwise the mark the screen was taken at, and whether it, or a screen
+/// taken after it, is what is stored now.
+fn store_screen(
+    pane: &Arc<DaemonPane>,
+    wanted: impl FnOnce() -> bool,
+) -> Option<(u64, io::Result<()>)> {
+    let (segments, title, mark) = each_pane(pane, "save its screen", |p| p.scrollback_snapshot())?;
+    let stored =
+        crate::daemon::scrollback::store(pane.id, mark, &segments, title.as_deref(), wanted)?;
+    Some((mark, stored))
 }
 
 /// Write every pane's screen one last time, on the way out of a shutdown this
@@ -370,49 +387,110 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
 /// The periodic writer covers the deaths nobody gets to prepare for; this
 /// covers the ones we do, and makes the copy exact rather than up to
 /// [`SNAPSHOT_INTERVAL`](crate::daemon::scrollback::SNAPSHOT_INTERVAL) stale.
+/// Nothing is tried twice on the way out; the log says which panes are left
+/// with the copy they stored before, if any.
 ///
 /// A broken pane is left out: its state cannot be read, and the screen it
 /// last stored stays on disk to be restored from.
 fn store_scrollback_now(registry: &Registry) {
+    let (mut stored, mut failed) = (0, Vec::new());
     for pane in registry.working() {
-        each_pane(&pane, "save its screen", |pane| {
-            let (segments, title, _) = pane.scrollback_snapshot();
-            crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
-        });
+        match store_screen(&pane, || true) {
+            Some((_, Ok(()))) => stored += 1,
+            Some((_, Err(e))) => {
+                log::warn!("pane {}'s last screen is not stored: {e}", pane.id);
+                failed.push(pane.id);
+            }
+            None => {}
+        }
+    }
+    if failed.is_empty() {
+        log::info!("stored {stored} panes' last screens");
+    } else {
+        log::warn!(
+            "stored {stored} panes' last screens; not panes {failed:?}, which keep the copy they stored before, if any"
+        );
+    }
+}
+
+/// What the snapshot keeper knows between its passes.
+#[derive(Default)]
+struct Kept {
+    /// Per pane, the mark of the screen it last stored. A pane is written
+    /// again only once its ring has moved past it.
+    marks: HashMap<u64, u64>,
+    /// The panes whose last write failed: each is warned about once, not on
+    /// every pass, and said again when a write goes through.
+    failing: HashSet<u64>,
+}
+
+impl Kept {
+    fn forget_closed(&mut self, registry: &Registry) {
+        self.marks.retain(|id, _| registry.get(*id).is_some());
+        self.failing.retain(|id| registry.get(*id).is_some());
     }
 }
 
 /// One pass of the snapshot keeper: the screen of every working pane
-/// ([`Registry::working`]) whose ring has moved since `marks` last saw it.
-fn save_changed_screens(registry: &Registry, marks: &mut HashMap<u64, u64>) {
+/// ([`Registry::working`]) whose ring has moved since it was last stored.
+///
+/// A pane whose write fails keeps its old mark, so the next pass tries it
+/// again rather than waiting for its ring to move.
+fn save_changed_screens(registry: &Registry, kept: &mut Kept) {
+    save_changed_screens_with(registry, kept, |pane| store_if_open(registry, pane));
+}
+
+/// The keeper's write. A pane closed since the list was taken is not
+/// written: closing it dropped its file, and a write now would only put it
+/// back.
+fn store_if_open(registry: &Registry, pane: &Arc<DaemonPane>) -> Option<(u64, io::Result<()>)> {
+    store_screen(pane, || registry.get(pane.id).is_some())
+}
+
+fn save_changed_screens_with(
+    registry: &Registry,
+    kept: &mut Kept,
+    mut store: impl FnMut(&Arc<DaemonPane>) -> Option<(u64, io::Result<()>)>,
+) {
     for pane in registry.working() {
-        each_pane(&pane, "save its screen", |pane| {
-            if marks.get(&pane.id) == Some(&pane.scrollback_mark()) {
-                return;
-            }
-            let (segments, title, mark) = pane.scrollback_snapshot();
-            crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
-            marks.insert(pane.id, mark);
+        let moved = each_pane(&pane, "read its screen's mark", |pane| {
+            kept.marks.get(&pane.id) != Some(&pane.scrollback_mark())
         });
+        if moved != Some(true) {
+            continue;
+        }
+        match store(&pane) {
+            Some((mark, Ok(()))) => {
+                kept.marks.insert(pane.id, mark);
+                if kept.failing.remove(&pane.id) {
+                    log::info!("pane {}'s screen is stored again", pane.id);
+                }
+            }
+            Some((_, Err(e))) => {
+                if kept.failing.insert(pane.id) {
+                    log::warn!(
+                        "pane {}'s screen is not stored ({e}); trying again every {}s",
+                        pane.id,
+                        crate::daemon::scrollback::SNAPSHOT_INTERVAL.as_secs()
+                    );
+                } else {
+                    log::debug!("pane {}'s screen is still not stored: {e}", pane.id);
+                }
+            }
+            None => {}
+        }
     }
 }
 
 /// Turn a client's restore request into the screen its new pane opens with.
 ///
-/// The snapshot is dropped as it is handed out. It has been folded into a live
-/// pane's ring, which is where it will be persisted from now on — under that
-/// pane's own id — and a copy left behind could only ever be used to restore
-/// the same screen into a second pane.
+/// Only read: the file stays until the new pane is running and its own copy
+/// is stored ([`retire_predecessor`]). Until then it is the one copy there
+/// is, and the pane it belongs to is the one the window's tree still names.
 fn restored_screen(
     request: crate::daemon::protocol::RestoreFrom,
 ) -> Option<crate::daemon::pane::Restore> {
     let (segments, title) = crate::daemon::scrollback::load(request.pane_id)?;
-    // Dropped either way — this is the one request that will ever be made about
-    // this pane, so nothing is served by keeping the file past it. What the
-    // emptiness check decides is whether a *restore* happened, not whether the
-    // file stays: a snapshot holding nothing is not a screen to hand over, but
-    // it is still a file nobody will read again.
-    crate::daemon::scrollback::forget(request.pane_id);
     if segments.is_empty() {
         return None;
     }
@@ -425,6 +503,34 @@ fn restored_screen(
         banner: request.banner,
         title,
     })
+}
+
+/// Drop what a restored pane's predecessor left on disk, now that `pane`
+/// stands in for it: its screen, once `pane`'s own copy of it is stored.
+///
+/// This is the one request that will ever be made about the predecessor, so
+/// nothing is served by keeping its file past it, and a copy left behind
+/// could only restore the same screen into a second pane. But a daemon dying
+/// before `pane`'s copy is written would lose the screen with it, so the
+/// copy is written here rather than at the next pass, and should it fail,
+/// the predecessor's file stays for the sweeps to drop once no tree names
+/// it. A predecessor whose screen was not restored (none stored, or nothing
+/// on it) has its file dropped at once.
+fn retire_predecessor(pane: &Arc<DaemonPane>, dead: u64, screen_restored: bool) {
+    if screen_restored {
+        match store_screen(pane, || true) {
+            Some((_, Ok(()))) => {}
+            Some((_, Err(e))) => {
+                log::warn!(
+                    "pane {}'s restored screen is not stored ({e}); pane {dead}'s copy is kept",
+                    pane.id
+                );
+                return;
+            }
+            None => return,
+        }
+    }
+    crate::daemon::scrollback::forget(dead);
 }
 
 /// Close a pane for good: stop it, drop it from the registry, and drop the copy
@@ -452,12 +558,14 @@ fn hibernate_pane(registry: &Registry, pane_id: u64) {
         return;
     };
     // A broken pane's screen cannot be read; the one it last stored is
-    // kept. It is closed either way: it has left the registry.
+    // kept. It is closed either way: it has left the registry, and the
+    // window is putting its tab to sleep whatever the disk says.
     if !pane.is_broken()
-        && let Some((segments, title, _)) =
-            each_pane(&pane, "save its screen", |p| p.scrollback_snapshot())
+        && let Some((_, Err(e))) = store_screen(&pane, || true)
     {
-        crate::daemon::scrollback::save(pane_id, &segments, title.as_deref());
+        log::warn!(
+            "pane {pane_id} sleeps without its last screen stored ({e}); it wakes to the one stored before, if any"
+        );
     }
     pane.kill();
 }
@@ -1083,17 +1191,21 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             allow_remote_clipboard_write,
         } => {
             let id = registry.alloc_id();
-            if let Some(dead) = restore.as_ref().map(|r| r.pane_id) {
+            let predecessor = restore.as_ref().map(|r| r.pane_id);
+            // A pane still running is no predecessor: its screen is only
+            // copied, and its commands and its stored screen stay its own.
+            let replaced = predecessor.filter(|dead| registry.get(*dead).is_none());
+            if let Some(dead) = replaced {
                 // Before the spawn, because the spawn is what hands the shell
                 // the name of its history file — and this is what puts the
                 // predecessor's commands behind that name.
                 crate::daemon::history::carry(dead, id);
             }
-            let predecessor = restore.as_ref().map(|r| r.pane_id);
             let restore = restore.and_then(restored_screen);
+            let screen_restored = restore.is_some();
             log::info!(
                 "pane {id} spawn requested; restore_from={predecessor:?} screen_restored={}",
-                restore.is_some()
+                screen_restored
             );
             let on_dead = {
                 let registry = registry.clone();
@@ -1120,6 +1232,12 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             ) {
                 Ok(p) => p,
                 Err(e) => {
+                    if let Some(dead) = replaced {
+                        // Back where the next restore of the same pane will
+                        // look for them, beside its screen, which is still
+                        // stored.
+                        crate::daemon::history::carry(id, dead);
+                    }
                     let mut w = write_stream;
                     log::error!("pane {id} spawn failed: {e}");
                     // The daemon's own error is already a sentence; a second
@@ -1131,6 +1249,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             };
             log::info!("pane {id} spawned");
             registry.insert(pane.clone());
+            if let Some(dead) = replaced {
+                retire_predecessor(&pane, dead, screen_restored);
+            }
 
             {
                 let mut w = &write_stream;
@@ -2136,9 +2257,12 @@ mod tests {
             "the agent states are answered, without the broken pane"
         );
         expire_stale_agents(&reg);
-        let mut marks = HashMap::new();
-        save_changed_screens(&reg, &mut marks);
-        assert_eq!(marks.keys().copied().collect::<Vec<_>>(), vec![working_id]);
+        let mut kept = Kept::default();
+        save_changed_screens(&reg, &mut kept);
+        assert_eq!(
+            kept.marks.keys().copied().collect::<Vec<_>>(),
+            vec![working_id]
+        );
         assert!(crate::daemon::scrollback::load(working_id).is_some());
         crate::daemon::scrollback::forget(working_id);
         store_scrollback_now(&reg);
@@ -2191,6 +2315,108 @@ mod tests {
         assert_eq!(reg.len(), 0);
         await_not_running(working_shell);
         crate::daemon::scrollback::forget(working_id);
+    }
+
+    /// A screen that could not be stored is tried again at the next pass,
+    /// not when its pane next prints something: its mark moves only once a
+    /// write goes through. Before, the mark moved whether or not the write
+    /// did, and an idle pane whose write failed was never written again.
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_that_was_not_stored_is_tried_again() {
+        let pane_id = 90_203;
+        let reg = Arc::new(Registry::new());
+        let pane = cat_pane(pane_id);
+        reg.insert(pane.clone());
+        let mut kept = Kept::default();
+        fn failing(
+            tries: &mut u32,
+        ) -> impl FnMut(&Arc<DaemonPane>) -> Option<(u64, io::Result<()>)> + '_ {
+            move |_| {
+                *tries += 1;
+                Some((7, Err(io::Error::other("the disk is full"))))
+            }
+        }
+
+        let mut tries = 0;
+        save_changed_screens_with(&reg, &mut kept, failing(&mut tries));
+        save_changed_screens_with(&reg, &mut kept, failing(&mut tries));
+        assert_eq!(
+            tries, 2,
+            "tried on both passes, with nothing printed between"
+        );
+        assert!(kept.marks.is_empty(), "no mark for a screen not stored");
+        assert!(kept.failing.contains(&pane_id));
+
+        save_changed_screens(&reg, &mut kept);
+        assert_eq!(
+            kept.marks.get(&pane_id),
+            Some(&pane.scrollback_mark()),
+            "stored, at the mark it was taken at"
+        );
+        assert!(kept.failing.is_empty(), "and no longer failing");
+        assert!(crate::daemon::scrollback::load(pane_id).is_some());
+
+        let mut tries = 0;
+        save_changed_screens_with(&reg, &mut kept, failing(&mut tries));
+        assert_eq!(
+            tries, 0,
+            "a stored screen that has not moved is not written again"
+        );
+
+        save_changed_screens_with(&reg, &mut Kept::default(), |pane| {
+            // Closed after the pass took its list.
+            kill_pane(&reg, pane.id);
+            store_if_open(&reg, pane)
+        });
+        assert!(
+            crate::daemon::scrollback::load(pane_id).is_none(),
+            "a pane closed since the list was taken is not written back"
+        );
+    }
+
+    /// A pane stuck on its own state holds up the storing of its own screen,
+    /// and nothing else: another pane's screen is stored and dropped
+    /// meanwhile. The screen is taken before the writers' turn, not in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_stuck_on_its_state_holds_up_no_other_screen() {
+        let (stuck_id, other_id) = (90_204, 90_205);
+        let reg = Arc::new(Registry::new());
+        let stuck = cat_pane(stuck_id);
+        let other = cat_pane(other_id);
+        reg.insert(stuck.clone());
+        reg.insert(other.clone());
+        let held = stuck.hold_state_for_test();
+        let waiting = {
+            let stuck = stuck.clone();
+            std::thread::spawn(move || store_screen(&stuck, || true).map(|(_, r)| r.is_ok()))
+        };
+        // Long enough for that store to be waiting on the stuck pane.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (done_tx, done) = mpsc::channel();
+        {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let stored = store_screen(&other, || true).map(|(_, r)| r.is_ok());
+                kill_pane(&reg, other.id);
+                let _ = done_tx.send(stored);
+            });
+        }
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the other pane's screen is stored and dropped while one pane is stuck"),
+            Some(true)
+        );
+        assert!(crate::daemon::scrollback::load(other_id).is_none());
+        drop(held);
+        assert_eq!(
+            waiting.join().unwrap(),
+            Some(true),
+            "and the stuck one's, once it is free"
+        );
+        reg.drain_and_kill();
+        crate::daemon::scrollback::forget(stuck_id);
     }
 
     /// A client on a pane when it breaks is let go of at its next message:
