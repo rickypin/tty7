@@ -761,6 +761,10 @@ pub struct Injection {
 
 const ZDOTDIR_PREFIX: &str = "tty7-zdotdir-";
 
+/// What the directory bash's rcfile is written into is called, on this side
+/// and on a remote host alike.
+const BASHRC_PREFIX: &str = "tty7-bashrc-";
+
 pub(crate) fn is_our_zdotdir(path: &str) -> bool {
     Path::new(path)
         .file_name()
@@ -1159,7 +1163,7 @@ fn bash_path(path: &Path) -> String {
 }
 
 fn setup_bash() -> Option<Injection> {
-    let dir = throwaway_dir("tty7-bashrc-")?;
+    let dir = throwaway_dir(BASHRC_PREFIX)?;
     let rcfile = dir.join("bashrc");
     std::fs::write(&rcfile, bash_rcfile()).ok()?;
 
@@ -1359,7 +1363,7 @@ pub fn setup(program: Option<&str>, args: &[String], has_custom_args: bool) -> O
 
 pub mod remote {
     use super::{
-        FISH_INTEGRATION, POWERSHELL_INTEGRATION, ZDOTDIR_PREFIX, bash_rcfile,
+        BASHRC_PREFIX, FISH_INTEGRATION, POWERSHELL_INTEGRATION, ZDOTDIR_PREFIX, bash_rcfile,
         powershell_encoded_command, shell_quote, zsh_redirectors,
     };
 
@@ -1675,8 +1679,8 @@ pub mod remote {
     }
 
     /// Sets `__tty7_d` to the directory the rc files go in, made by
-    /// `mktemp -d` under `$TMPDIR` or, if that fails (a `$TMPDIR` that does
-    /// not exist), under `/tmp`. `mktemp` names it at random and makes it
+    /// `mktemp -d` under `$TMPDIR` or, if that fails (a `$TMPDIR` that is
+    /// not a directory this account can write to), under `/tmp`. `mktemp` names it at random and makes it
     /// only where nothing stood, open to this account alone, and the files
     /// written into it are reached only through it. So in a shared directory
     /// such as `/tmp` (sticky, as it should be), the files the shell reads are
@@ -1704,13 +1708,13 @@ pub mod remote {
             write_file(&mut out, name, &body);
             guard.push_str(&format!("[ -s \"$__tty7_d/{name}\" ] && "));
         }
-        // Files that did not all land are not read, and the directory they
-        // went in is not left behind.
+        // Files that did not all land (one that came out empty did not) are
+        // not read, and the directory they went in is removed.
         out.push_str(&format!(
             "if {guard}true; then\n\
              export ZDOTDIR=\"$__tty7_d\" TTY7_RM_DIR=\"$__tty7_d\"\n\
              else\n\
-             command rm -rf -- \"$__tty7_d\"\n\
+             command rm -rf -- \"$__tty7_d\" 2>/dev/null\n\
              fi\n"
         ));
         out.push_str("fi\n");
@@ -1721,7 +1725,7 @@ pub mod remote {
     fn bash_bootstrap(shell_path: &str) -> String {
         let quoted = shell_quote(shell_path);
         let mut out = String::new();
-        make_rc_dir(&mut out, "tty7-bashrc-");
+        make_rc_dir(&mut out, BASHRC_PREFIX);
         out.push_str("if [ -d \"$__tty7_d\" ]; then\n");
         write_file(
             &mut out,
@@ -1732,7 +1736,7 @@ pub mod remote {
         out.push_str("export TTY7_RM_DIR=\"$__tty7_d\"\n");
         out.push_str(&format!("exec {quoted} --rcfile \"$__tty7_d/bashrc\" -i\n"));
         out.push_str("fi\n");
-        out.push_str("command rm -rf -- \"$__tty7_d\"\n");
+        out.push_str("command rm -rf -- \"$__tty7_d\" 2>/dev/null\n");
         out.push_str("fi\n");
         out.push_str(&format!("exec {quoted} -l\n"));
         out
@@ -2063,13 +2067,15 @@ fi
             }
         }
 
-        /// What the user's shell was handed by a bootstrap.
+        /// What the user's shell was handed by a bootstrap, and what the
+        /// bootstrap said on its way there.
         #[cfg(unix)]
         #[derive(Debug)]
         struct Handed {
             zdotdir: String,
             rm_dir: String,
             args: Vec<String>,
+            /// The bootstrap's own stderr, not anything handed on.
             stderr: String,
         }
 
@@ -2187,7 +2193,7 @@ fi
         #[cfg(unix)]
         const REMOTE_SHELLS: [(RemoteShell, &str, &str); 2] = [
             (RemoteShell::Zsh, "zsh", ZDOTDIR_PREFIX),
-            (RemoteShell::Bash, "bash", "tty7-bashrc-"),
+            (RemoteShell::Bash, "bash", BASHRC_PREFIX),
         ];
 
         #[cfg(unix)]
@@ -2201,8 +2207,8 @@ fi
             std::fs::create_dir(&tmp).expect("tmp");
             let tmpdir = tmp.join("");
             let path = std::env::var_os("PATH").unwrap_or_default();
-            // With nothing masked, a directory made any other way than
-            // `mktemp` would show it.
+            // With nothing masked, a directory made by a `mkdir` that takes
+            // its mode from the umask would show it.
             let unmasked = "umask 000\n";
             for (shell, bin, prefix) in REMOTE_SHELLS {
                 let Some(first) = run_bootstrap(shell, bin, &root, &tmpdir, &path, unmasked) else {
@@ -2294,6 +2300,43 @@ fi
             }
         }
 
+        /// A `mktemp` that answers with a path it did not make is not taken
+        /// at its word.
+        #[cfg(unix)]
+        #[test]
+        fn a_directory_mktemp_did_not_make_is_not_used() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let root = tempfile::tempdir().expect("tempdir");
+            let root = root.path().canonicalize().expect("canonical tempdir");
+            let tmp = root.join("tmp");
+            std::fs::create_dir(&tmp).expect("tmp");
+            let Some(narrow) = path_of_only(&root, &["cat", "mkdir", "rm"]) else {
+                return;
+            };
+            let mktemp = narrow.join("mktemp");
+            assert!(
+                mktemp.symlink_metadata().is_err(),
+                "{mktemp:?} is already there"
+            );
+            let nowhere = root.join("never made");
+            std::fs::write(
+                &mktemp,
+                format!("#!/bin/sh\necho '{}'\n", nowhere.display()),
+            )
+            .expect("write a lying mktemp");
+            std::fs::set_permissions(&mktemp, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
+            for (shell, bin, _) in REMOTE_SHELLS {
+                let Some(handed) = run_bootstrap(shell, bin, &root, &tmp, narrow.as_os_str(), "")
+                else {
+                    continue;
+                };
+                assert_plain(bin, &handed);
+                assert_eq!(handed.stderr, "", "{bin} tried to write there: {handed:?}");
+                assert!(!nowhere.exists(), "{bin} made {nowhere:?}");
+            }
+        }
+
         #[cfg(unix)]
         #[test]
         fn files_that_do_not_land_take_their_directory_with_them() {
@@ -2305,8 +2348,10 @@ fi
             let Some(narrow) = path_of_only(&root, &["mktemp", "rm"]) else {
                 return;
             };
-            // A `cat` that writes nothing, as on a full disk.
+            // A `cat` that writes nothing, as on a full disk. A file of its
+            // own: written through a link, it would be the real one.
             let cat = narrow.join("cat");
+            assert!(cat.symlink_metadata().is_err(), "{cat:?} is already there");
             std::fs::write(&cat, "#!/bin/sh\nexit 1\n").expect("write a failing cat");
             std::fs::set_permissions(&cat, std::fs::Permissions::from_mode(0o755))
                 .expect("make it executable");
