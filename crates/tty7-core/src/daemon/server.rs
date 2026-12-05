@@ -21,8 +21,8 @@ use crate::daemon::transport::{self, Stream};
 /// than passing the panic on to every caller after it.
 ///
 /// Nothing under the lock calls into the scrollback store either: a write or
-/// a sweep there asks the registry in its turn, so the turn is always taken
-/// first, and taking it under this lock would deadlock.
+/// a sweep there that asks the registry asks it in its turn, so the turn is
+/// always taken first, and taking it under this lock would deadlock.
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
     next_id: AtomicU64,
@@ -518,7 +518,8 @@ fn restored_screen(
 }
 
 /// Store a restored pane's screen at once, rather than waiting for the
-/// keeper's next pass (which, not knowing of this write, makes it again):
+/// keeper's next pass (which, not knowing of this write, usually makes it
+/// again):
 /// once its window has its id, its tree soon names it in place of its
 /// predecessor, and a daemon dying before the keeper got to it would leave
 /// that name with nothing stored.

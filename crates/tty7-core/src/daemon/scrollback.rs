@@ -474,10 +474,10 @@ mod tests {
         assert_eq!(on_disk(), Some(vec![seg(80, b"taken second")]));
         // What an outside hand can do without the mark moving.
         std::fs::remove_file(path_for(pane).expect("a config dir")).unwrap();
-        put(5, b"the same mark, resized");
+        put(5, b"the same mark, again");
         assert_eq!(
             on_disk(),
-            Some(vec![seg(80, b"the same mark, resized")]),
+            Some(vec![seg(80, b"the same mark, again")]),
             "written again"
         );
         forget(pane);
