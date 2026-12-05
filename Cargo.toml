@@ -293,6 +293,10 @@ workspace = true
 
 [features]
 default = []
+# Self-update: the app checks upstream's releases, downloads a newer one, and
+# has the `tty7-updater` helper, built only with this feature, install it
+# (`core::update::SELF_UPDATE`). Off by default: those releases are upstream's
+# builds, which would replace this fork's.
 updater = ["dep:async_zip"]
 
 # ---- Standalone workspace mirroring gpui-component's pins so the git/source

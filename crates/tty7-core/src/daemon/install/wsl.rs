@@ -490,11 +490,6 @@ impl BundledServerBinary {
         Self { dirs }
     }
 
-    pub fn from_env_only() -> Option<Self> {
-        let dir = std::env::var_os(BUNDLED_DIR_ENV).filter(|v| !v.is_empty())?;
-        Some(Self::in_dirs(vec![PathBuf::from(dir)]))
-    }
-
     pub fn locate(&self, asset: &str) -> Option<PathBuf> {
         self.dirs
             .iter()
@@ -692,8 +687,7 @@ pub fn restart_wsl_daemon(distro: &str) -> io::Result<()> {
 
 /// Restart the distro's daemon after making sure the binary it launches speaks
 /// our dialect, copying in the server found on this computer if it does not.
-/// That server is already here, so unlike SSH there is nothing to download —
-/// the copy is the whole install.
+/// That server is already here, so the copy is the whole install.
 pub fn replace_wsl_server(distro: &str) -> io::Result<()> {
     put_server_in_distro(distro, false)
 }
@@ -1557,8 +1551,9 @@ mod tests {
             .expect_err("nothing to install");
         assert!(matches!(err, InstallError::MissingBundled { .. }), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("does not ship a Linux server binary"), "{msg}");
+        assert!(msg.contains("downloads no tty7-server"), "{msg}");
         assert!(msg.contains(&dir.display().to_string()), "{msg}");
+        assert!(msg.contains(BUNDLED_DIR_ENV), "{msg}");
         assert!(
             confirm.0.lock().unwrap().is_empty(),
             "nobody is asked about an install that cannot happen"

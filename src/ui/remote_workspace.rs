@@ -178,8 +178,10 @@ pub(crate) fn mismatch_action_key(refusal: &str) -> L10nKey {
 /// build. So no version is promised: over SSH the server is one for that
 /// machine the daemon finds on this computer or, with none and if it can
 /// download, one it picks from GitHub (a nightly daemon takes the rolling
-/// nightly). A WSL distribution takes only a server found on this computer,
-/// and is never sent to GitHub.
+/// nightly). A daemon of this fork's builds downloads none
+/// (`install::server_source`), but the one that runs may be another build. A
+/// WSL distribution takes only a server found on this computer, and is never
+/// sent to GitHub.
 pub(crate) fn update_body(target: &RemoteTarget, label: &str) -> String {
     let key = match target {
         RemoteTarget::Wsl { .. } => L10nKey::RemoteUpdateBodyWsl,

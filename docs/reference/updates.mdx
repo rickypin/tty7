@@ -3,6 +3,14 @@ title: "Updates"
 description: "How tty7 updates itself, and what the two channels mean."
 ---
 
+<Note>
+  Builds of this fork do not update themselves. They check for no update and
+  offer none, in Settings, the menus or the command palette: only a build with
+  the `updater` Cargo feature does, and this fork leaves it off, since the
+  releases it would install are upstream's. To update a build of this fork,
+  pull and build it again. The rest of this page describes upstream's builds.
+</Note>
+
 **Settings → About** shows your current version and lets you check for and
 install updates. **Settings → General → Updates** contains the update channel,
 automatic check and download preferences, and update proxy.

@@ -16,6 +16,15 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 const REPO: &str = "l0ng-ai/tty7";
 
+/// Whether this build updates itself: checks [`REPO`]'s releases, downloads
+/// a newer one, and has `tty7-updater` install it. Only a build with the
+/// `updater` feature, which also builds that helper, does. This fork's builds
+/// leave it off: those releases are upstream's builds, which would replace
+/// this one, and the fork publishes none of its own. Off, nothing here runs at
+/// launch or later, and Settings, the menus and the command palette offer no
+/// update.
+pub const SELF_UPDATE: bool = cfg!(feature = "updater");
+
 /// The rolling prerelease the Nightly channel follows. Force-moved to a new
 /// commit every night, which is exactly why it cannot double as a version.
 const NIGHTLY_TAG: &str = "nightly";

@@ -838,7 +838,16 @@ impl Item {
         push(terminal.into(), CommandGroup::Terminal);
         push(ssh.into(), CommandGroup::Ssh);
         push(agents.into(), CommandGroup::Agents);
-        push(application.into(), CommandGroup::Application);
+        push(
+            application
+                .into_iter()
+                // Only in a build that updates itself (`update::SELF_UPDATE`).
+                .filter(|item| {
+                    crate::core::update::SELF_UPDATE || !matches!(item.kind, CheckForUpdates)
+                })
+                .collect(),
+            CommandGroup::Application,
+        );
 
         // Only where there is a server of ours over there to update. Named for
         // the machine, because the confirmation ends every session on it and
@@ -1058,6 +1067,25 @@ mod gpui_tests {
             // View stays a list of things to show and hide.
             assert!(!cmds.iter().any(|c| c.group == Some(CommandGroup::View)
                 && c.kind.id().unwrap_or("").starts_with("git-")),);
+        });
+    }
+
+    /// Only a build that updates itself (`update::SELF_UPDATE`) offers to
+    /// check for an update, in the palette or as an action to give a key.
+    #[gpui::test]
+    fn only_a_build_that_updates_itself_offers_an_update_check(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        cx.update(|cx| {
+            cx.set_global(Config::default());
+            crate::ui::i18n::set_locale("en");
+            let offered = Item::actions(cx, chrome(None))
+                .iter()
+                .any(|c| c.kind == CommandKind::CheckForUpdates);
+            assert_eq!(offered, crate::core::update::SELF_UPDATE);
+            let bindable = crate::ui::keymap::default_bindings()
+                .iter()
+                .any(|(action, _)| *action == "CheckForUpdates");
+            assert_eq!(bindable, crate::core::update::SELF_UPDATE);
         });
     }
 

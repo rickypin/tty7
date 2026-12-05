@@ -1543,19 +1543,26 @@ impl Tty7App {
                     .on_click(cx.listener(|_, _, _w, cx| crate::core::update::cancel_download(cx))),
                 )
             })
-            .child(
-                kit::button(
-                    "check-update-now",
-                    if matches!(status.phase, UpdatePhase::Checking) {
-                        t(L10nKey::SettingsUpdateChecking)
-                    } else {
-                        t(L10nKey::SettingsUpdateCheckNow)
-                    },
-                    BtnKind::Secondary,
+            // A build that does not update itself (`update::SELF_UPDATE`) has
+            // nothing to check. Nor does it have any update state for the rows
+            // below: nothing it runs fills any in.
+            .when(crate::core::update::SELF_UPDATE, |r| {
+                r.child(
+                    kit::button(
+                        "check-update-now",
+                        if matches!(status.phase, UpdatePhase::Checking) {
+                            t(L10nKey::SettingsUpdateChecking)
+                        } else {
+                            t(L10nKey::SettingsUpdateCheckNow)
+                        },
+                        BtnKind::Secondary,
+                    )
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|_, _, _w, cx| crate::core::update::spawn_check_forced(cx)),
+                    ),
                 )
-                .disabled(busy)
-                .on_click(cx.listener(|_, _, _w, cx| crate::core::update::spawn_check_forced(cx))),
-            )
+            })
             .into_any_element();
         let mut rows = vec![
             self.settings_row(t(L10nKey::SettingsVersion), version_desc, check, cx)
@@ -1797,37 +1804,43 @@ impl Tty7App {
             ),
             None => t(L10nKey::SettingsServerDesc).to_string(),
         };
+        // The first three only in a build that updates itself
+        // (`update::SELF_UPDATE`).
+        let updates = [
+            self.settings_row(
+                t(L10nKey::SettingsAutoDownload),
+                t(L10nKey::SettingsAutoDownloadDesc),
+                auto,
+                cx,
+            ),
+            self.settings_row(
+                t(L10nKey::SettingsCheckUpdatesOnLaunch),
+                t(L10nKey::SettingsCheckUpdatesDesc),
+                check,
+                cx,
+            ),
+            self.settings_row(
+                t(L10nKey::SettingsUpdateChannel),
+                t(L10nKey::SettingsUpdateChannelDesc),
+                channel,
+                cx,
+            ),
+        ]
+        .into_iter()
+        .filter(|_| crate::core::update::SELF_UPDATE);
+        let rest = [
+            self.settings_row(
+                t(L10nKey::SettingsAppHttpProxy),
+                t(L10nKey::SettingsAppHttpProxyDesc),
+                http_proxy,
+                cx,
+            ),
+            self.settings_row(t(L10nKey::SettingsServer), server_desc, restart, cx),
+        ];
         self.settings_group(
             Some(t(L10nKey::SettingsUpdates)),
             None,
-            [
-                self.settings_row(
-                    t(L10nKey::SettingsAutoDownload),
-                    t(L10nKey::SettingsAutoDownloadDesc),
-                    auto,
-                    cx,
-                ),
-                self.settings_row(
-                    t(L10nKey::SettingsCheckUpdatesOnLaunch),
-                    t(L10nKey::SettingsCheckUpdatesDesc),
-                    check,
-                    cx,
-                ),
-                self.settings_row(
-                    t(L10nKey::SettingsUpdateChannel),
-                    t(L10nKey::SettingsUpdateChannelDesc),
-                    channel,
-                    cx,
-                ),
-                self.settings_row(
-                    t(L10nKey::SettingsAppHttpProxy),
-                    t(L10nKey::SettingsAppHttpProxyDesc),
-                    http_proxy,
-                    cx,
-                ),
-                self.settings_row(t(L10nKey::SettingsServer), server_desc, restart, cx),
-            ]
-            .map(IntoElement::into_any_element),
+            updates.chain(rest).map(IntoElement::into_any_element),
             cx,
         )
     }

@@ -6320,7 +6320,12 @@ impl Tty7App {
     }
 
     pub(crate) fn check_for_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::core::update::spawn_check_forced(cx);
+        // A build that does not update itself offers this nowhere, but a key a
+        // user bound to it earlier still lands here: About still names the
+        // build.
+        if crate::core::update::SELF_UPDATE {
+            crate::core::update::spawn_check_forced(cx);
+        }
         self.open_settings_section(SettingsSection::About, window, cx);
     }
 
