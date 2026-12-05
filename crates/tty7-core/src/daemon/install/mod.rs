@@ -536,8 +536,8 @@ impl std::fmt::Display for InstallError {
             Self::Launch { reason } => write!(f, "the remote tty7-server did not start: {reason}"),
             Self::NoServerToRestart { host, path } => write!(
                 f,
-                "{host} has no tty7-server at {path} for this build to start, so nothing was \
-                 stopped; install the matching server there and it will be started as part of that"
+                "{host} has no tty7-server at {path} to start, so nothing was stopped; install \
+                 the matching server there and it will be started as part of that"
             ),
             Self::DialectMismatch {
                 origin,
@@ -832,13 +832,12 @@ impl<'a> Installer<'a> {
             match self.adoptable_running_server(platform)? {
                 Some((exe, spoken)) => {
                     log::info!(
-                        "remote {}: adopting the running {} (control {}, protocol {}) \
-                         instead of installing {} — same dialects",
+                        "remote {}: adopting the running {} (control {}, protocol {}), \
+                         which speaks this daemon's dialects, instead of installing a server",
                         self.host,
                         spoken.build,
                         spoken.control,
                         spoken.protocol,
-                        self.version,
                     );
                     report.paths = asset::remote_paths_for_binary_on(
                         platform,
@@ -1228,7 +1227,7 @@ impl<'a> Installer<'a> {
         let spoken = self.probe_protocol(paths.platform, exe);
         if spoken.as_ref().is_some_and(|s| s.serves(&self.dialect)) {
             log::info!(
-                "remote {} is served by {exe}, a different build this client speaks to anyway",
+                "remote {} is served by {exe}, a different build this daemon speaks to anyway",
                 self.host,
             );
             return None;
@@ -1240,7 +1239,8 @@ impl<'a> Installer<'a> {
             wanted_version: self.version.clone(),
         };
         log::warn!(
-            "remote {} is served by {} but this client is {}; keeping it and deferring to the user",
+            "remote {} is served by {}, which this daemon ({}) cannot speak to; keeping it and \
+             deferring to the user",
             entry.host,
             entry.running_exe.as_deref().unwrap_or("an unknown build"),
             entry.wanted_version,
@@ -1278,7 +1278,7 @@ impl<'a> Installer<'a> {
     /// The restart itself, for callers that have just put the binary there and
     /// do not need to be told again that it is there.
     ///
-    /// The stop is run by the server this build is about to launch, whose
+    /// The stop is run by the server about to be launched (`paths.binary`), whose
     /// `--protocol` the caller has read (`spoken`), against the far end's
     /// config directory. On unix, from a server that knows it, it is
     /// `<binary> --stop-instance` ([`STOP_INSTANCE_FLAG`]): it asks the daemon

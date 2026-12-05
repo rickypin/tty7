@@ -294,7 +294,8 @@ fn hydrate_from_disk(cx: &mut App) {
     // one stays on disk for that build, which may still run here; the rule
     // above drops, in any build, one that is not newer than this build (a
     // `+rp.N` suffix does not count, and a nightly of the same version is
-    // older) or whose plan or files this build cannot use. A failure is shown
+    // older), one whose version or this build's cannot be read as a version,
+    // and one whose plan or files this build cannot use. A failure is shown
     // either way; for a build that does not update itself, About offers only
     // to dismiss it.
     let ready = state.pending.clone().filter(|_| SELF_UPDATE);

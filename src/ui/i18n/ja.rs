@@ -1713,7 +1713,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "「{machine}」上の tty7 serverは再起動されませんでした"
         }
         L10nKey::RemoteRestartFailedBody => {
-            "{error}\n\nそこで実行中のセッションは元のサーバー上のままです。セッションがなくなっている場合は、再接続時にこのクライアントのプロトコルに対応するサーバーが起動します"
+            "{error}\n\nそこで実行中のセッションは、そこでもともと動いていたサーバー上のままです。そこでサーバーがもう動いていない場合は、再接続時に起動します"
         }
         L10nKey::RemoteHostUnreachable => "{machine} に到達できませんでした: {error}",
         L10nKey::RemoteInstallTitle => "「{machine}」に tty7 serverをインストールしますか？",
@@ -1735,7 +1735,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "バイト",
         L10nKey::RemoteMismatchTitle => "「{machine}」上の tty7 serverを更新しますか？",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} はサーバー {running} で動いていますが、このクライアント（{wanted}）はそのプロトコルを話せません。対応するサーバーはインストール済みですが、セッションは実行中のサーバー上にあります。\n\n{replace_server}\u{2003}インストール済みの、このクライアントのプロトコルに対応するサーバーに置き換え、そのサーバー上のセッションをすべて終了します。\n{cancel}\u{2003}{machine} はそのままです。このウィンドウは接続しません"
+            "{machine} はサーバー {running} で動いていますが、このコンピューターの tty7 server（{wanted}）はそのプロトコルを話せません。接続できるサーバーはインストール済みですが、セッションは実行中のサーバー上にあります。\n\n{replace_server}\u{2003}実行中のサーバーをインストール済みのサーバーに置き換え、実行中のサーバー上のセッションをすべて終了します。\n{cancel}\u{2003}{machine} はそのままです。このウィンドウは接続しません"
         }
         L10nKey::RemoteMismatchReplaceServer => "サーバーを更新",
         L10nKey::RemoteMismatchDowngradeServer => "サーバーを置き換え",

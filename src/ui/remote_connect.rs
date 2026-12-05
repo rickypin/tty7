@@ -1439,6 +1439,48 @@ mod tests {
         }
     }
 
+    /// tty7-91d.26. The version the far end cannot speak to is the local
+    /// daemon's (`client_version()` where it runs the install), which need
+    /// not be this window's: neither dialog calls it this client's, in any
+    /// language.
+    #[test]
+    fn the_server_dialogs_do_not_call_the_daemon_this_client() {
+        let m = MismatchedRemoteDaemon {
+            host: "me@build-box:22".into(),
+            running_version: Some("0.8.0".into()),
+            running_exe: None,
+            wanted_version: "0.9.1".into(),
+        };
+        for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(lang.code);
+            let client = match lang.code {
+                "en" => "client",
+                "zh-CN" => "客户端",
+                "ja-JP" => "クライアント",
+                "ru-RU" => "клиент",
+                other => panic!("no word for a client known for {other}"),
+            };
+            let detail = mismatch_detail(&m);
+            let restart = t_fmt(
+                L10nKey::RemoteRestartFailedBody,
+                &[("error", "the old server did not stop")],
+            );
+            for text in [&detail, &restart] {
+                assert!(
+                    !text.to_lowercase().contains(client),
+                    "{}: {text}",
+                    lang.code
+                );
+            }
+            assert!(
+                detail.contains("(0.9.1)") || detail.contains("（0.9.1）"),
+                "{}: the local server's version, beside what it names: {detail}",
+                lang.code
+            );
+        }
+        crate::ui::i18n::set_locale("en");
+    }
+
     #[test]
     fn endpoint_labels_hide_the_default_port() {
         assert_eq!(endpoint_label("me", "box.local", 22), "me@box.local");

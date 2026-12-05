@@ -1885,7 +1885,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::RemoteRestartFailedTitle => "Сервер tty7 на «{machine}» не перезапущен",
         L10nKey::RemoteRestartFailedBody => {
-            "{error}\n\nОставшиеся сеансы работают на прежнем сервере. Если сеансов уже нет, переподключение запустит сервер, совместимый с этим клиентом."
+            "{error}\n\nОставшиеся сеансы работают на сервере, который уже был там запущен. Если сервер там больше не работает, переподключение запустит новый."
         }
         L10nKey::RemoteHostUnreachable => "не удалось подключиться к {machine}: {error}",
         L10nKey::RemoteInstallTitle => "Установить сервер tty7 на «{machine}»?",
@@ -1907,7 +1907,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "байт",
         L10nKey::RemoteMismatchTitle => "Обновить сервер tty7 на «{machine}»?",
         L10nKey::RemoteMismatchDetail => {
-            "На {machine} работает сервер {running}, несовместимый с клиентом {wanted}. Подходящий сервер уже установлен, но сеансы используют работающий.\n\n{replace_server} заменит его установленным там сервером, совместимым с этим клиентом, и завершит все его сеансы.\n{cancel} сохранит текущее состояние {machine}. Окно не подключится."
+            "На {machine} работает сервер {running}, несовместимый с сервером tty7 на этом компьютере ({wanted}). Совместимый сервер уже установлен там, но сеансы используют работающий.\n\n{replace_server} заменит работающий сервер установленным и завершит все его сеансы.\n{cancel} сохранит текущее состояние {machine}. Окно не подключится."
         }
         L10nKey::RemoteMismatchUnknownBuild => "неизвестная сборка",
         L10nKey::RemoteMismatchUnknownBuildFromExe => "неизвестная сборка (из {exe})",
