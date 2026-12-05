@@ -66,11 +66,13 @@ that disagree never quietly half-work — tty7 installs the matching one instead
 Builds of this fork download no server: they install one found on this
 computer, named for the machine it is for (`tty7-server-linux-x86_64-musl`,
 `tty7-server-linux-aarch64-musl`, `tty7-server-macos-aarch64`,
-`tty7-server-macos-x86_64`), in the directory `TTY7_BUNDLED_SERVER_DIR`
-names or beside the app's executable: in a `server` folder there, in the same
-folder, or, in a macOS app bundle, in `Contents/Resources/server`. With none
-there, the install stops before anything on that machine is changed, and says
-where it looked.
+`tty7-server-macos-x86_64`, `tty7-server-windows-x86_64.exe`,
+`tty7-server-windows-aarch64.exe`). tty7's server on this computer, which does
+the install, looks in the directory `TTY7_BUNDLED_SERVER_DIR` names in the
+environment it was started with, then beside its own executable: in a `server` folder there, in
+the same folder, and in `../Resources/server` (in a macOS app bundle,
+`Contents/Resources/server`). With none, the install stops before anything on
+that machine is changed, and says where it looked.
 
 On Windows, a WSL distribution is handed the Linux server the installer already
 shipped, so a WSL workspace needs no network access at all.

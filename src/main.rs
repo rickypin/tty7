@@ -709,18 +709,18 @@ fn main() {
     // window to flash. On success the updater takes over and this process is
     // done; on failure it has already discarded the plan and we start normally.
     //
-    // Neither runs in a build that does not update itself (`SELF_UPDATE`): a
-    // package another build staged here is not this build's to install.
-    if crate::core::update::SELF_UPDATE {
-        if crate::core::update::apply_pending_at_launch() {
-            return;
-        }
-        // If this launch *is* the relaunch an updater just performed, its
-        // outcome file is waiting; fold it into the update state before the
-        // first window reads it. Also covers the recovery relaunch after a
-        // failed install.
-        crate::core::update::absorb_update_outcome_at_launch();
+    // Only a build that updates itself (`SELF_UPDATE`) applies one: a package
+    // another build staged here is not this build's to install.
+    if crate::core::update::SELF_UPDATE && crate::core::update::apply_pending_at_launch() {
+        return;
     }
+    // If this launch *is* the relaunch an updater just performed, its
+    // outcome file is waiting; fold it into the update state before the
+    // first window reads it. Also covers the recovery relaunch after a
+    // failed install. Every build does: it only records the result, and one
+    // left unread would be taken, by the next build that does update itself,
+    // for the result of its own attempt.
+    crate::core::update::absorb_update_outcome_at_launch();
 
     let (config, config_outcome) = crate::core::config::Config::load_with_outcome();
     let gui_language = config.gui_language.clone();
@@ -820,9 +820,7 @@ fn main() {
         crate::ui::presets::load_registry(cx);
         crate::ui::theme::apply_cursor_hide_mode(cx);
         spawn_config_watcher(cx);
-        if crate::core::update::SELF_UPDATE {
-            crate::core::update::spawn_check(cx);
-        }
+        crate::core::update::spawn_check(cx);
         crate::core::update::install_image_client(cx);
         cx.background_executor()
             .spawn(async {

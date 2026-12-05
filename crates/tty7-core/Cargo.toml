@@ -243,11 +243,14 @@ tokio = { version = "1", features = ["test-util", "macros", "rt"] }
 [features]
 default = []
 gssapi = ["dep:libgssapi"]
-# Lets this build download a `tty7-server` release asset over HTTPS and push it
-# onto a remote machine. Off by default so `tty7-server` — which is
+# An HTTPS client (`daemon::install::download`) that can fetch a `tty7-server`
+# release asset (`ReleaseDownload`), and the system proxy resolution it uses.
+# This fork's builds install no downloaded server (`install::server_source`);
+# the GUI's update check, the GitHub tab and the gateway's relay dial use the
+# client or the proxy resolution. Off by default so `tty7-server` — which is
 # the thing being downloaded, and never the thing doing the downloading — links
 # no HTTP client. Without it, `daemon::install` still installs from bytes it is
-# handed and still launches/probes a remote daemon; only the fetch fails, with a
+# handed and still launches/probes a remote daemon; only a fetch fails, with a
 # message saying so.
 # The platform proxy readers ride along: they exist only to configure the
 # downloader, and each is a no-op on the targets it is not written for.

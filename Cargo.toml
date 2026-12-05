@@ -29,9 +29,12 @@ required-features = ["updater"]
 # `gssapi-with-mic` exactly as before.
 #
 # `remote-install` is off there for the same shape of reason: it pulls an HTTPS
-# client used only to *download* a `tty7-server` onto a remote machine
-# (decision D5). The server binary is the thing being downloaded, so it can
-# never take that path; the GUI, which is the client that pushes it, can.
+# client, added to *download* a `tty7-server` onto a remote machine (decision
+# D5). The server binary is the thing being downloaded, so it can never take
+# that path. This fork's builds no longer install a downloaded server
+# (`daemon::install::server_source`); the GUI keeps the client and its proxy
+# resolution for the update check of a build with `updater` and for the
+# GitHub tab.
 #
 # `github` is the right panel's GitHub tab: the same HTTPS client, pointed at
 # api.github.com.

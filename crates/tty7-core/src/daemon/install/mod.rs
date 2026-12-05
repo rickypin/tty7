@@ -517,7 +517,8 @@ impl std::fmt::Display for InstallError {
                 f,
                 "this build of tty7 downloads no tty7-server, and found no usable `{asset}` \
                  in {}; nothing was installed. Put a server built for that machine there \
-                 under that name, or point {} at a directory holding one",
+                 under that name, or start tty7's server on this computer with {} naming a \
+                 directory that holds one",
                 if searched.is_empty() {
                     "any known location".to_string()
                 } else {
