@@ -473,8 +473,10 @@ pub const MISSING_SERVER: &str = "this build of tty7 downloads no tty7-server";
 /// the machine, but not one tty7's server here can speak to.
 pub const MISMATCHED_SERVER: &str = "tty7's server on this computer needs a tty7-server speaking";
 
-/// How [`InstallError::Unsupported`] begins, whichever way the machine was
-/// refused.
+/// How [`InstallError::Unsupported`] begins when the machine said what it is
+/// and no server is built for that. An answer that names no system and
+/// machine ([`UnsupportedTarget::Unparseable`]) does not carry it: like a
+/// probe that failed, it is tried again.
 pub const UNSUPPORTED_MACHINE: &str = "cannot pick a tty7-server for this machine";
 
 /// How [`InstallError::Declined`] begins. It is also what an install prompt
@@ -489,9 +491,12 @@ pub const NOT_CONFIRMED: &str = "installing tty7-server was not confirmed";
 pub enum InstallStop {
     /// [`InstallError::MissingBundled`]: no server here for that machine.
     MissingServer,
-    /// [`InstallError::DialectMismatch`]: a server here, of the wrong dialect.
+    /// [`InstallError::DialectMismatch`]: a server here, of the wrong dialect,
+    /// or one that ran there and did not answer as a server at all. (One the
+    /// question never reached is a [`InstallError::Probe`].)
     MismatchedServer,
-    /// [`InstallError::Unsupported`]: no server for that kind of machine.
+    /// [`InstallError::Unsupported`]: no server for that kind of machine (not
+    /// an answer that names none).
     UnsupportedMachine,
     /// [`InstallError::Declined`]: the install prompt was not answered yes.
     NotConfirmed,
@@ -501,8 +506,7 @@ impl InstallStop {
     /// Which of them a failure is, seen from wherever it ended up: route ack,
     /// `io::Error`, and a localised wrapper around the outside. It asks
     /// whether the message carries the marker its error begins with, as
-    /// `ssh::is_auth_declined` and `control::is_dialect_refusal` do with
-    /// theirs.
+    /// `ssh::is_auth_declined` does with its own.
     pub fn of(message: &str) -> Option<Self> {
         [
             (MISSING_SERVER, Self::MissingServer),
@@ -557,6 +561,9 @@ impl std::fmt::Display for InstallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Probe(reason) => write!(f, "could not identify the remote machine: {reason}"),
+            Self::Unsupported(target @ UnsupportedTarget::Unparseable { .. }) => {
+                write!(f, "{target}")
+            }
             Self::Unsupported(target) => write!(f, "{UNSUPPORTED_MACHINE}: {target}"),
             Self::NoHome(reason) => {
                 write!(f, "could not resolve the remote home directory: {reason}")
@@ -720,13 +727,19 @@ impl<'a> Installer<'a> {
     /// `uname` — or answers from a POSIX layer on Windows (Git for Windows,
     /// MSYS2, Cygwin) is the Windows probe tried. And if that does not answer
     /// either, the error is `uname`'s: on a machine that is neither, it is the
-    /// more useful of the two to read.
+    /// more useful of the two to read. After a POSIX layer's answer it is that
+    /// the machine could not be identified, not that it was refused: Windows
+    /// has a server, and only the Windows probe can say which.
     fn detect_target(&self) -> Result<(RemotePlatform, &'static str), InstallError> {
         let unix_error = match self.ops.run("uname -sm") {
             Ok(out) if out.success() => match asset::asset_for_uname(&out.stdout) {
                 Ok(asset) => return Ok((RemotePlatform::Unix, asset)),
                 Err(target) if asset::uname_reports_windows(&out.stdout) => {
-                    InstallError::Unsupported(target)
+                    InstallError::Probe(format!(
+                        "`uname -sm` answers {:?}, from a POSIX layer on Windows, and the \
+                         Windows probe did not answer",
+                        target.raw()
+                    ))
                 }
                 Err(target) => return Err(InstallError::Unsupported(target)),
             },
@@ -995,15 +1008,26 @@ impl<'a> Installer<'a> {
     }
 
     fn probe_protocol(&self, platform: RemotePlatform, exe: &str) -> Option<RemoteProtocol> {
+        self.ask_protocol(platform, exe).ok().flatten()
+    }
+
+    /// What `exe` says it speaks: `Err` when the question did not reach it
+    /// (the command could not be run over SSH), `Ok(None)` when it ran and did
+    /// not answer as a server of any dialect.
+    fn ask_protocol(
+        &self,
+        platform: RemotePlatform,
+        exe: &str,
+    ) -> Result<Option<RemoteProtocol>, String> {
         let cmd = match platform {
             RemotePlatform::Unix => format!("{} {PROTOCOL_FLAG}", shell_quote(exe)),
             RemotePlatform::Windows => windows_host::protocol_command(exe),
         };
-        let out = self.ops.run(&cmd).ok()?;
+        let out = self.ops.run(&cmd)?;
         if !out.success() {
-            return None;
+            return Ok(None);
         }
-        RemoteProtocol::parse(&out.stdout)
+        Ok(RemoteProtocol::parse(&out.stdout))
     }
 
     /// The running server's image, in the same spelling as the paths the
@@ -1093,14 +1117,22 @@ impl<'a> Installer<'a> {
                 })?;
         }
 
-        let spoke = match self.probe_protocol(paths.platform, &temp) {
-            Some(spoke) if spoke.serves(&self.dialect) => spoke,
-            spoke => {
+        let spoke = match self.ask_protocol(paths.platform, &temp) {
+            Ok(Some(spoke)) if spoke.serves(&self.dialect) => spoke,
+            asked => {
                 let _ = self.ops.remove_file(&temp);
-                return Err(InstallError::DialectMismatch {
-                    origin: asset_origin,
-                    wanted: self.dialect.clone(),
-                    spoke,
+                return Err(match asked {
+                    // The question did not reach the upload: no answer, and
+                    // asked again it may well get one.
+                    Err(reason) => InstallError::Probe(format!(
+                        "could not ask the uploaded tty7-server which dialect it speaks: \
+                         {reason}"
+                    )),
+                    Ok(spoke) => InstallError::DialectMismatch {
+                        origin: asset_origin,
+                        wanted: self.dialect.clone(),
+                        spoke,
+                    },
                 });
             }
         };

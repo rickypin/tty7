@@ -1893,7 +1893,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "нет подходящего tty7-server для установки на {machine}: {error}"
         }
         L10nKey::RemoteMachineUnsupported => "{machine} не поддерживается: {error}",
-        L10nKey::RemoteInstallNotConfirmed => "tty7-server не установлен на {machine}: {error}",
+        L10nKey::RemoteInstallNotConfirmed => "установка на {machine} остановлена: {error}",
         L10nKey::RemoteInstallTitle => "Установить сервер tty7 на «{machine}»?",
         L10nKey::RemoteInstallDetail => {
             "tty7 запишет исполняемый файл сервера на {machine}, чтобы открывать там рабочие области. Другие файлы на {machine} не меняются, sudo не используется.\n\n{path_label} {path}\n{version_label} {version}\n{size_label} {size}\n{from_label} {from}\n{sha_label} {sha256}\n\n{silent_upgrades}"

@@ -55,6 +55,9 @@ struct FakeRemote {
     dies_with: Option<(String, String)>,
     speaks: Mutex<HashMap<String, RemoteProtocol>>,
     installed_speaks: Option<RemoteProtocol>,
+    /// Asking an upload which dialect it speaks fails before it runs: the SSH
+    /// channel closed under the command.
+    upload_unasked: bool,
     /// The stop command comes back as a failure and the daemon keeps serving —
     /// a login shell that could not read the script, which is the shape the
     /// no-`/proc` bug took on every Mac.
@@ -94,6 +97,7 @@ impl FakeRemote {
             dies_with: None,
             speaks: Mutex::new(HashMap::new()),
             installed_speaks: Some(ours()),
+            upload_unasked: false,
             stop_fails: false,
             terminate_misses: false,
             sftp_reads: Mutex::new(0),
@@ -147,6 +151,11 @@ impl FakeRemote {
 
     fn uploads_speaking(mut self, spoken: Option<RemoteProtocol>) -> Self {
         self.installed_speaks = spoken;
+        self
+    }
+
+    fn losing_the_channel_to_the_upload(mut self) -> Self {
+        self.upload_unasked = true;
         self
     }
 
@@ -243,6 +252,9 @@ impl RemoteOps for FakeRemote {
         }
         if let Some(exe) = cmd.strip_suffix(&format!(" {PROTOCOL_FLAG}")) {
             let exe = exe.trim_matches('\'');
+            if self.upload_unasked && exe == temp() {
+                return Err("the SSH channel closed".into());
+            }
             return match self.speaks.lock().unwrap().get(exe) {
                 Some(spoken) => ok(&serde_json::to_string(spoken).unwrap()),
                 None => Ok(ExecOutput {
@@ -2254,7 +2266,6 @@ fn each_install_stop_reads_as_itself_and_nothing_else_as_one() {
             raw: "Linux riscv64".into(),
         },
         UnsupportedTarget::UnknownWindowsMachine { raw: "x86".into() },
-        UnsupportedTarget::Unparseable { raw: String::new() },
     ];
     let cases = [
         (
@@ -2291,7 +2302,28 @@ fn each_install_stop_reads_as_itself_and_nothing_else_as_one() {
             Some(InstallStop::NotConfirmed),
         ),
         (InstallError::Probe("connection reset".into()), None),
+        // A `uname` answer that names no machine, a login script's words in
+        // it, say: not a machine refused, so tried again like a probe.
+        (
+            InstallError::Unsupported(UnsupportedTarget::Unparseable {
+                raw: "Welcome to fresh-box".into(),
+            }),
+            None,
+        ),
         (InstallError::NoHome("no HOME".into()), None),
+        (
+            InstallError::Download {
+                url: "https://example.invalid/tty7-server".into(),
+                reason: "timed out".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::Checksum(ChecksumError::Missing {
+                asset: ASSET_LINUX_X86_64.into(),
+            }),
+            None,
+        ),
         (
             InstallError::Write {
                 path: BINARY.into(),
@@ -2829,6 +2861,12 @@ fn an_upload_that_speaks_the_wrong_dialect_is_not_published() {
         "the message points at the one lever that fixes it: {err}"
     );
     names_the_server_here(&err);
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::MismatchedServer),
+        "{carried}"
+    );
 }
 
 /// The install runs in tty7's server on this computer, which need not be the
@@ -2865,6 +2903,34 @@ fn an_upload_that_cannot_answer_is_not_published() {
         Some(InstallStop::MismatchedServer),
         "{carried}"
     );
+}
+
+/// An upload the dialect question never reached has said nothing: not a
+/// mismatch, and not a stop, since asked again it may well answer.
+#[test]
+fn an_upload_that_could_not_be_asked_is_not_published_and_is_tried_again() {
+    let remote = FakeRemote::new().losing_the_channel_to_the_upload();
+    let release = FakeRelease::new();
+    let user = FakeUser::approving();
+
+    let err = installer(&remote, &release, &user, "me@flaky-box:22")
+        .run()
+        .unwrap_err();
+
+    match &err {
+        InstallError::Probe(reason) => assert!(
+            reason.contains("the SSH channel closed"),
+            "the reason is kept: {reason}"
+        ),
+        other => panic!("expected a probe that did not answer, got {other}"),
+    }
+    assert!(remote.file(BINARY).is_none());
+    assert!(
+        remote.file(&temp()).is_none(),
+        "and the staged file is cleaned up"
+    );
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(InstallStop::of(&carried), None, "{carried}");
 }
 
 #[test]

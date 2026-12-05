@@ -1656,7 +1656,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "no matching tty7-server to install on {machine}: {error}"
         }
         L10nKey::RemoteMachineUnsupported => "{machine} is not supported: {error}",
-        L10nKey::RemoteInstallNotConfirmed => "tty7-server not installed on {machine}: {error}",
+        L10nKey::RemoteInstallNotConfirmed => "install on {machine} stopped: {error}",
         L10nKey::RemoteInstallTitle => "Install tty7's server on \"{machine}\"?",
         L10nKey::RemoteInstallDetail => {
             "tty7 will write its server binary to {machine} so this machine can host \

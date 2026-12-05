@@ -2368,10 +2368,11 @@ fn finish_attempt(
             // there, or none tty7's server here speaks to, or a machine no
             // server runs on, or an install nobody confirmed. Every attempt
             // finds the same until someone changes something here or says
-            // yes, so it waits like a declined prompt, and Retry is that
-            // someone saying it is done. Each attempt it would make also
-            // probes the machine over SSH again — and with a server of the
-            // wrong dialect, uploads it there and deletes it again.
+            // yes, so it waits like a declined prompt, for Retry. Each attempt
+            // it would make also probes the machine over SSH again — and with
+            // a server of the wrong dialect, uploads it there and deletes it
+            // again. (Retry itself puts the install prompt to nobody: only a
+            // window connecting from the switcher shows it, tty7-91d.32.)
             let stopped = (!parked && !declined)
                 .then(|| crate::daemon::install::InstallStop::of(&e))
                 .flatten();
@@ -3906,7 +3907,8 @@ mod tests {
     /// waits for the user, as the installer words it and the route ack
     /// carries it: no server here for `machine`, none tty7's server here
     /// speaks to, a machine no server runs on, and an install not confirmed.
-    fn install_stops(machine: &str) -> [String; 4] {
+    /// Each stop as the route ack carries it, in the order of [`InstallStop`].
+    fn install_errors(machine: &str) -> [String; 4] {
         use crate::daemon::install::{InstallError, RemoteProtocol, UnsupportedTarget};
         [
             InstallError::MissingBundled {
@@ -3926,9 +3928,12 @@ mod tests {
                 path: "/home/me/.local/share/tty7/bin/tty7-server".into(),
             },
         ]
-        .map(|error| {
-            remote_connect::route_failure(machine, &std::io::Error::from(error).to_string())
-        })
+        .map(|error| std::io::Error::from(error).to_string())
+    }
+
+    /// Each stop as the window shows it.
+    fn install_stops(machine: &str) -> [String; 4] {
+        install_errors(machine).map(|error| remote_connect::route_failure(machine, &error))
     }
 
     /// Not "could not reach": the machine answered, and what stopped the
@@ -3941,7 +3946,7 @@ mod tests {
             "no tty7-server to install on build-box: ",
             "no matching tty7-server to install on build-box: ",
             "build-box is not supported: ",
-            "tty7-server not installed on build-box: ",
+            "install on build-box stopped: ",
         ]) {
             assert!(said.starts_with(opening), "{said}");
         }
@@ -3955,6 +3960,36 @@ mod tests {
                 .starts_with("could not reach build-box: "),
             "everything else still reads as before"
         );
+    }
+
+    /// The window tells a stop by the marker inside what it shows, so every
+    /// language's wrapper has to keep the error, and none may read as another.
+    #[test]
+    fn an_install_stop_reads_as_itself_in_every_language() {
+        use crate::daemon::install::InstallStop;
+        let stops = [
+            InstallStop::MissingServer,
+            InstallStop::MismatchedServer,
+            InstallStop::UnsupportedMachine,
+            InstallStop::NotConfirmed,
+        ];
+        for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(lang.code);
+            let unreachable = t(L10nKey::RemoteHostUnreachable);
+            for (error, stop) in install_errors("build-box").iter().zip(stops) {
+                let said = remote_connect::route_failure("build-box", error);
+                assert_eq!(InstallStop::of(&said), Some(stop), "{}: {said}", lang.code);
+                assert_ne!(
+                    said,
+                    unreachable
+                        .replace("{machine}", "build-box")
+                        .replace("{error}", error),
+                    "{}: a stop reads as a machine out of reach",
+                    lang.code
+                );
+            }
+        }
+        crate::ui::i18n::set_locale(crate::ui::i18n::SUPPORTED_LANGUAGES[0].code);
     }
 
     /// tty7-315, tty7-91d.33. When the install stops — no server on this
@@ -4004,19 +4039,24 @@ mod tests {
             for _ in 0..4 {
                 pump_tick(cx);
             }
-            for (host, _, _, error) in &machines {
+            for (host, _, id, error) in &machines {
                 let link = cx.default_global::<RemoteLinks>().machines.get(host);
                 let link = link.expect("the machine is still known");
                 assert!(
-                    matches!(link.state, LinkState::Failed(_)),
+                    matches!(&link.state, LinkState::Failed(e) if e == error),
                     "four ticks later it has not tried again: {error}"
                 );
                 assert!(!link.attempting, "and nothing is dialling behind it");
                 assert_eq!(link.backoff.attempt(), 0, "and no attempt was counted");
+                let status = RemoteLinks::status_of(cx, *id);
+                assert!(
+                    matches!(&status, Some(RemoteStatus::Failed(e)) if e == error),
+                    "the strip still says why: {status:?}"
+                );
                 assert_eq!(
-                    RemoteStatus::Failed(error.clone()).action_label(),
+                    status.as_ref().and_then(RemoteStatus::action_label),
                     Some(t(L10nKey::RemoteActionRetry)),
-                    "the strip offers Retry, for once it is seen to"
+                    "and offers Retry"
                 );
             }
 
