@@ -1754,9 +1754,10 @@ fn both_branches_of_the_probe_are_valid_shell() {
 /// this machine has, and hold it to an exit status: the old shape answered 1
 /// under zsh, having abandoned the command line before the trailing `true`.
 ///
-/// Only the probe. The terminate command differs from it by one word, and that
-/// word would end whatever server the developer running this happens to have
-/// up; the test above pins the two to the same shape.
+/// Only the probe. The terminate command walks the same daemons and signals
+/// every one of them, which would end whatever server the developer running
+/// this happens to have up; the tests above hold both to the same guard and
+/// the same two arms.
 #[cfg(unix)]
 #[test]
 fn the_probe_runs_clean_in_every_shell_this_machine_has() {
@@ -1822,19 +1823,62 @@ fn the_ps_arm_is_a_ps_this_machine_accepts() {
     );
 }
 
+/// The `ps` arm asks `lsof` which processes have the lock open, and swallows
+/// its stderr as well: flags this machine's `lsof` refused would read as
+/// nobody having it open, and the probe would find no server. Where that arm
+/// runs, open a file and ask the same way.
+#[cfg(unix)]
+#[test]
+fn the_lock_question_is_one_this_machines_lsof_answers() {
+    if std::path::Path::new("/proc").is_dir() {
+        return;
+    }
+    let held = tempfile::NamedTempFile::new().unwrap();
+    // Where the probe looks for it: the `PATH`, then `/usr/sbin`, which a
+    // test's `PATH` need not hold any more than an SSH session's does.
+    let Some(out) = ["lsof", "/usr/sbin/lsof"].into_iter().find_map(|lsof| {
+        std::process::Command::new(lsof)
+            .args(["-t", "--"])
+            .arg(held.path())
+            .output()
+            .ok()
+    }) else {
+        // No `lsof`: the probe takes the first daemon, as it did before.
+        return;
+    };
+    let me = std::process::id().to_string();
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|pid| pid.trim() == me),
+        "lsof did not name this process as having {} open: {}\nstderr: {}",
+        held.path().display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// One process table, as both arms of the probes see it: an SSH pane link's
-/// `--stdio --pane` bridge of one build, the daemon of another, an older
-/// dialect's daemon left behind by an upgrade, and things that are not ours.
+/// `--stdio --pane` bridge of one build, the daemon of another, the daemon of
+/// a second config directory, an older dialect's daemon left behind by an
+/// upgrade, and things that are not ours.
 ///
 /// The bridge's pid sorts first on purpose. `/proc/[0-9]*` expands in
 /// lexical order, so a seven-digit pid — or any pid after a wrap — comes
 /// before a six-digit one; that is how the bridge used to win the race to
-/// the first match (#1181).
+/// the first match (#1181). The second directory's daemon comes next, ahead
+/// of the one the probe is after, in both arms (tty7-91d.16).
 #[cfg(unix)]
 const FAKE_BRIDGE: (&str, &str, &[&str]) = (
     "1234567",
     "/home/me/my files/tty7-server-c4p5",
     &["--stdio", "--pane"],
+);
+#[cfg(unix)]
+const FAKE_HOME_DAEMON: (&str, &str, &[&str]) = (
+    "2345678",
+    "/home/me/.local/share/tty7/bin/tty7-server-c5p6",
+    &["--daemon"],
 );
 #[cfg(unix)]
 const FAKE_DAEMON: (&str, &str, &[&str]) = (
@@ -1846,19 +1890,80 @@ const FAKE_DAEMON: (&str, &str, &[&str]) = (
 const FAKE_OLD_DAEMON: (&str, &str, &[&str]) =
     ("99", "/home/me/my files/tty7-server-c2p3", &["--daemon"]);
 
+/// How the stand-in machine answers the question of who holds a lock.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Arm {
+    /// Linux: a `/proc`, with each process's open files under `fd`.
+    Proc,
+    /// No `/proc`, as on a Mac: `ps`, and `lsof` for the lock.
+    Ps,
+    /// No `/proc` and no `lsof` either.
+    PsWithoutLsof,
+}
+
+#[cfg(unix)]
+const ARMS: [Arm; 3] = [Arm::Proc, Arm::Ps, Arm::PsWithoutLsof];
+
+/// Which config directory the stand-in machine's environment names.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum ConfigDir {
+    /// None: `~/.config/tty7`, whose lock the home daemon has open.
+    Home,
+    /// `TTY7_CONFIG_DIR`, whose lock the other daemon (and the bridge) has
+    /// open.
+    Named,
+    /// `TTY7_CONFIG_DIR`, naming a directory whose lock nobody has open.
+    Unserved,
+}
+
 /// Runs `cmd` in every shell this machine has, against a stand-in process
 /// table, and returns, per shell, what it printed and what it asked `kill` to
 /// do.
 ///
-/// Nothing here can reach a real process: `kill` and `ps` are shell functions
-/// that only write down how they were called, and every `/proc` in the script
-/// is pointed at a directory of our own making — the real one when
-/// `with_proc` is set, a path that does not exist (so the `ps` arm runs)
-/// otherwise.
+/// Nothing here can reach a real process: `kill`, `ps` and `lsof` are shell
+/// functions that only write down how they were called or answer from the
+/// table, and every `/proc` in the script is pointed at a directory of our
+/// own making — a stand-in for `/proc` under [`Arm::Proc`], a path that does
+/// not exist (so the `ps` arm runs) otherwise. Under [`Arm::PsWithoutLsof`]
+/// the script asks for a command no machine has instead of `lsof`.
+///
+/// Three config directories, each with a lock: `$HOME/.config/tty7`, whose
+/// lock [`FAKE_HOME_DAEMON`] has open; a named one, whose lock [`FAKE_DAEMON`]
+/// has open — and the bridge too, as though it did, so that only the
+/// `--daemon` test keeps it out; and an unserved one, whose lock nobody has
+/// open. `config_dir` says which of them `TTY7_CONFIG_DIR` names, if any.
 #[cfg(unix)]
-fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String, Vec<String>)> {
-    let table = [FAKE_BRIDGE, FAKE_DAEMON, FAKE_OLD_DAEMON];
+fn run_against_fake_processes(
+    cmd: &str,
+    arm: Arm,
+    config_dir: ConfigDir,
+) -> Vec<(String, String, Vec<String>)> {
+    let table = [FAKE_BRIDGE, FAKE_HOME_DAEMON, FAKE_DAEMON, FAKE_OLD_DAEMON];
     let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let home_config = home.join(".config/tty7");
+    let named_config = dir.path().join("named config");
+    let unserved_config = dir.path().join("unserved config");
+    std::fs::create_dir_all(&home_config).unwrap();
+    std::fs::create_dir_all(&named_config).unwrap();
+    std::fs::create_dir_all(&unserved_config).unwrap();
+    let home_lock = home_config.join("daemon.lock");
+    let named_lock = named_config.join("daemon.lock");
+    std::fs::write(&home_lock, "").unwrap();
+    std::fs::write(&named_lock, "").unwrap();
+    std::fs::write(unserved_config.join("daemon.lock"), "").unwrap();
+    let held = |pid: &str| -> Option<&std::path::Path> {
+        if pid == FAKE_HOME_DAEMON.0 {
+            Some(&home_lock)
+        } else if pid == FAKE_DAEMON.0 || pid == FAKE_BRIDGE.0 {
+            Some(&named_lock)
+        } else {
+            None
+        }
+    };
+
     let proc_dir = dir.path().join("fake-proc");
     std::fs::create_dir(&proc_dir).unwrap();
     for (pid, exe, args) in table {
@@ -1871,6 +1976,16 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
             cmdline.push(0);
         }
         std::fs::write(p.join("cmdline"), cmdline).unwrap();
+        // The old daemon's open files cannot be listed, as another user's
+        // cannot: no `fd` directory at all.
+        if pid != FAKE_OLD_DAEMON.0 {
+            let fd = p.join("fd");
+            std::fs::create_dir(&fd).unwrap();
+            std::os::unix::fs::symlink("/dev/null", fd.join("0")).unwrap();
+            if let Some(lock) = held(pid) {
+                std::os::unix::fs::symlink(lock, fd.join("5")).unwrap();
+            }
+        }
     }
     // Not ours: a shell whose command line happens to say `--daemon`, and a
     // process whose executable cannot be read at all.
@@ -1880,21 +1995,24 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
     std::fs::write(sh.join("cmdline"), b"sh\0-c\0tty7-server-c3p4 --daemon\0").unwrap();
     std::fs::create_dir(proc_dir.join("2")).unwrap();
 
-    let proc_root = if with_proc {
-        proc_dir.clone()
-    } else {
-        dir.path().join("no-proc-here")
+    let proc_root = match arm {
+        Arm::Proc => proc_dir.clone(),
+        Arm::Ps | Arm::PsWithoutLsof => dir.path().join("no-proc-here"),
     };
     let proc_root = proc_root.to_str().unwrap();
     assert!(!proc_root.contains("/proc"), "{proc_root}");
-    let rewritten = cmd.replace("/proc", proc_root);
+    let mut rewritten = cmd.replace("/proc", proc_root);
     assert!(
         rewritten.matches(proc_root).count() == cmd.matches("/proc").count(),
         "every /proc in the script has to be the stand-in: {rewritten}"
     );
+    if let Arm::PsWithoutLsof = arm {
+        rewritten = rewritten.replace("lsof", "tty7-no-such-lsof");
+    }
 
     // `ps` lists pid and `comm`, then answers `-p <pid> -wwo args=` per
     // process — and nothing else, so a change to either call shows up here.
+    // `lsof` answers `-t -- <file>` with the pids that have that file open.
     let listing = dir.path().join("ps-list");
     let args_dir = dir.path().join("ps-args");
     std::fs::create_dir(&args_dir).unwrap();
@@ -1909,10 +2027,15 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
 
     let kill_log = dir.path().join("kill.log");
     let shadows = format!(
-        r#"kill() {{ printf '%s\n' "$*" >> {log}; }}; ps() {{ if [ "$*" = "-xwwo pid=,comm=" ]; then cat {listing}; elif [ "$1" = -p ] && [ "$3" = "-wwo" ] && [ "$4" = "args=" ]; then cat {args}/"$2"; fi; }}; "#,
+        r#"kill() {{ printf '%s\n' "$*" >> {log}; }}; ps() {{ if [ "$*" = "-xwwo pid=,comm=" ]; then cat {listing}; elif [ "$1" = -p ] && [ "$3" = "-wwo" ] && [ "$4" = "args=" ]; then cat {args}/"$2"; fi; }}; lsof() {{ [ "$1" = -t ] && [ "$2" = -- ] || return 1; if [ "$3" -ef {named} ]; then printf '%s\n' {bridge} {daemon}; elif [ "$3" -ef {home_lock} ]; then printf '%s\n' {home_daemon}; else return 1; fi; }}; "#,
         log = shell_quote(kill_log.to_str().unwrap()),
         listing = shell_quote(listing.to_str().unwrap()),
         args = shell_quote(args_dir.to_str().unwrap()),
+        named = shell_quote(named_lock.to_str().unwrap()),
+        home_lock = shell_quote(home_lock.to_str().unwrap()),
+        bridge = FAKE_BRIDGE.0,
+        daemon = FAKE_DAEMON.0,
+        home_daemon = FAKE_HOME_DAEMON.0,
     );
     let script = format!("{shadows}{rewritten}");
 
@@ -1924,9 +2047,14 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
         .into_iter()
         .map(|shell| {
             let _ = std::fs::remove_file(&kill_log);
-            let out = std::process::Command::new(shell)
-                .arg("-c")
-                .arg(&script)
+            let mut command = std::process::Command::new(shell);
+            command.arg("-c").arg(&script).env("HOME", &home);
+            match config_dir {
+                ConfigDir::Home => command.env_remove("TTY7_CONFIG_DIR"),
+                ConfigDir::Named => command.env("TTY7_CONFIG_DIR", &named_config),
+                ConfigDir::Unserved => command.env("TTY7_CONFIG_DIR", &unserved_config),
+            };
+            let out = command
                 .output()
                 .unwrap_or_else(|e| panic!("{shell} would not run: {e}"));
             assert!(
@@ -1956,19 +2084,19 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
 #[cfg(unix)]
 #[test]
 fn stopping_the_remote_server_signals_every_daemon_and_no_bridge() {
-    for with_proc in [true, false] {
+    for arm in ARMS {
         for (shell, _, mut killed) in
-            run_against_fake_processes(TERMINATE_RUNNING_COMMAND, with_proc)
+            run_against_fake_processes(TERMINATE_RUNNING_COMMAND, arm, ConfigDir::Named)
         {
             killed.sort();
             assert_eq!(
                 killed,
                 vec![
+                    format!("-TERM {}", FAKE_HOME_DAEMON.0),
                     format!("-TERM {}", FAKE_DAEMON.0),
                     format!("-TERM {}", FAKE_OLD_DAEMON.0),
                 ],
-                "{shell}, {}: the daemons and only the daemons",
-                if with_proc { "/proc" } else { "ps" },
+                "{shell}, {arm:?}: the daemons and only the daemons",
             );
         }
     }
@@ -2041,20 +2169,51 @@ fn the_stop_runs_the_binary_from_any_login_shell() {
 }
 
 /// The running build is the daemon's, not whichever pane bridge happens to be
-/// listed first — a bridge can be another client's build entirely.
+/// listed first — a bridge can be another client's build entirely — and it is
+/// the daemon of the far end's own config directory, not another directory's
+/// listed ahead of it (tty7-91d.16). Taking that one raised the mismatch
+/// prompt for a server this connection never talks to, and accepting it
+/// restarted the far end's own daemon and left the other where it was, to
+/// raise the prompt again.
 #[cfg(unix)]
 #[test]
-fn the_running_server_is_the_daemon_not_a_bridge() {
-    for with_proc in [true, false] {
-        for (shell, stdout, killed) in run_against_fake_processes(RUNNING_EXE_COMMAND, with_proc) {
-            assert_eq!(
-                stdout,
-                FAKE_DAEMON.1,
-                "{shell}, {}",
-                if with_proc { "/proc" } else { "ps" },
-            );
+fn the_running_server_is_the_daemon_of_this_config_directory() {
+    for arm in [Arm::Proc, Arm::Ps] {
+        for (shell, stdout, killed) in
+            run_against_fake_processes(RUNNING_EXE_COMMAND, arm, ConfigDir::Named)
+        {
+            assert_eq!(stdout, FAKE_DAEMON.1, "{shell}, {arm:?}, TTY7_CONFIG_DIR");
             assert!(killed.is_empty(), "{shell}: the probe signals nothing");
         }
+        for (shell, stdout, _) in
+            run_against_fake_processes(RUNNING_EXE_COMMAND, arm, ConfigDir::Home)
+        {
+            assert_eq!(
+                stdout, FAKE_HOME_DAEMON.1,
+                "{shell}, {arm:?}, ~/.config/tty7"
+            );
+        }
+        // A directory nobody serves has no running server, however many
+        // other directories' daemons there are: not the first of them.
+        for (shell, stdout, _) in
+            run_against_fake_processes(RUNNING_EXE_COMMAND, arm, ConfigDir::Unserved)
+        {
+            assert_eq!(stdout, "", "{shell}, {arm:?}, a directory nobody serves");
+        }
+    }
+}
+
+/// With no `/proc` and no `lsof`, nothing says which daemon holds the lock,
+/// and the probe takes the first daemon, as it did before it asked: still
+/// never a bridge.
+#[cfg(unix)]
+#[test]
+fn without_lsof_the_running_server_is_the_first_daemon() {
+    for (shell, stdout, killed) in
+        run_against_fake_processes(RUNNING_EXE_COMMAND, Arm::PsWithoutLsof, ConfigDir::Named)
+    {
+        assert_eq!(stdout, FAKE_HOME_DAEMON.1, "{shell}");
+        assert!(killed.is_empty(), "{shell}: the probe signals nothing");
     }
 }
 
