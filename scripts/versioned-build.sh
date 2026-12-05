@@ -6,9 +6,13 @@
 #   scripts/versioned-build.sh [--out DIR]
 #
 # Builds what is checked out (HEAD), in release, for the host's own target.
-# Refuses a tree with changes to tracked files, and binaries that do not
-# report exactly HEAD's commit, unmodified, and a version of this fork
-# (+rp.N): a kept build is the commit it names.
+# Refuses a tree with changes to tracked files, before the build or after it,
+# and binaries that do not report exactly HEAD's commit, unmodified, and a
+# version of this fork (+rp.N): a kept build is the commit it names. A second
+# build of the same commit (another toolchain, other flags) is refused as
+# already kept; a different build wants a new +rp.N.
+#
+# Needs bash and GNU coreutils (mv -T, sha256sum): Linux.
 #
 # DIR defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/tty7-builds. The build
 # lands in DIR/<version>-<commit>/:
@@ -58,11 +62,18 @@ done
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-    echo "refusing: tracked files have changes; commit or stash them first" >&2
-    git status --short --untracked-files=no >&2
-    exit 1
-fi
+# A failed `git status` stops the script (set -e sees an assignment's
+# status), rather than reading as a clean tree.
+require_clean() {
+    local changes
+    changes=$(git --no-optional-locks status --porcelain --untracked-files=no)
+    if [ -n "$changes" ]; then
+        echo "refusing: tracked files have changes$1; commit or stash them first" >&2
+        printf '%s\n' "$changes" >&2
+        exit 1
+    fi
+}
+require_clean ""
 commit=$(git rev-parse HEAD)
 short=${commit:0:12}
 
@@ -75,6 +86,14 @@ bin_dir=$target_dir/$host/release
 for bin in tty7-server tty7; do
     [ -x "$bin_dir/$bin" ] || { echo "no $bin in $bin_dir after the build" >&2; exit 1; }
 done
+# The binaries' own `(<commit>, modified)` covers only the sources their
+# build scripts watch; this covers the rest of the tree, as it was during
+# the build.
+require_clean " since the build started"
+[ "$(git rev-parse HEAD)" = "$commit" ] || {
+    echo "refusing: HEAD moved from $short during the build" >&2
+    exit 1
+}
 
 scratch=$(mktemp -d)
 tmp=
@@ -87,6 +106,10 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+# A signal ends the script through `exit`, so the cleanup above still runs.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Copied first, and everything below is checked on the copies: the target
 # directory can be built over meanwhile.
@@ -149,9 +172,15 @@ chmod 0555 "$tmp"
 # made since the check above: `-n` leaves `$tmp` where it is if `$dest`
 # exists by then, and `-T` keeps it from being moved inside it. (GNU mv
 # skips with status 0 in some versions and 1 in others; `$tmp` still being
-# there is what tells.)
-if ! mv -n -T "$tmp" "$dest" 2>/dev/null || [ -e "$tmp" ]; then
-    echo "already kept: $dest (left as it is)" >&2
+# there is what tells.) Both are in `$out`, so the rename does not need
+# `$tmp` itself to be writable.
+if ! mv -n -T "$tmp" "$dest" 2>"$scratch/mv.err" || [ -e "$tmp" ]; then
+    if [ -e "$tmp" ] && [ -e "$dest" ]; then
+        echo "already kept: $dest (left as it is)" >&2
+    else
+        echo "could not move the build into $dest; nothing was kept:" >&2
+        cat "$scratch/mv.err" >&2
+    fi
     exit 1
 fi
 
