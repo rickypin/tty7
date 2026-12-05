@@ -1181,6 +1181,20 @@ pub struct DaemonPane {
     broker: Option<Arc<crate::daemon::ssh::PromptBroker>>,
 }
 
+/// A pane's state even when a panic in one of its threads has poisoned the
+/// lock ([`DaemonPane::is_broken`]), for the little that is still sound to
+/// do there: read plain values a panic can leave out of date but not torn
+/// (whether the shell runs, its cwd and titles, the remote it is in, the
+/// prompt marks and mode bits `QueryProcs` reports), let go of a
+/// connection's sender, and mark the shell dead. Nothing that walks the
+/// screen, the parser or an agent's turn goes through here: those are what a
+/// panic is in the middle of.
+fn even_if_broken(state: &Mutex<PaneState>) -> std::sync::MutexGuard<'_, PaneState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct DeathReporter {
     reported: AtomicBool,
     on_dead: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1215,7 +1229,14 @@ impl DeathReporter {
             .unwrap()
             .as_mut()
             .and_then(|probe| probe());
-        let mut st = state.lock().unwrap();
+        // A broken pane's shell dies the same way: it is marked dead, its
+        // clients are told, and the registry lets it go. Only its agent's
+        // prompt is left as it was. Broken as this lock is taken, not before:
+        // a panic while it is awaited poisons it too.
+        let (mut st, broken) = match state.lock() {
+            Ok(st) => (st, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
         st.alive = false;
         st.exit_code = code;
         let pane = st.id;
@@ -1229,7 +1250,9 @@ impl DeathReporter {
             return;
         }
         let subscribed = st.subscriber.is_some();
-        drop_agent_prompt(&mut st);
+        if !broken {
+            drop_agent_prompt(&mut st);
+        }
         notify(&mut st, DaemonMsg::Exited { code });
         drop(st);
         crate::core::machine::observe_pane(pane, |p| p.live = false);
@@ -2589,9 +2612,23 @@ impl DaemonPane {
         }
     }
 
+    /// Lets go of the controller `epoch` names, if it still is the
+    /// controller, and says whether the pane is now dead with nobody on it.
+    ///
+    /// On a broken pane whatever controller is left is let go of, whichever
+    /// epoch it came with: dropping its sender is what ends its writer, and
+    /// the epoch cannot be trusted to name it. A panic in an attach, between
+    /// moving the epoch on and putting the new sender in, leaves the previous
+    /// controller's sender in place under an epoch that is not its own, and
+    /// its writer would wait on it for good. A controller of a broken pane
+    /// has nothing more coming, so letting go of one that was not asking
+    /// only ends its connection sooner.
     pub fn detach(&self, epoch: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
-        if st.subscriber_epoch == epoch {
+        let (mut st, broken) = match self.state.lock() {
+            Ok(st) => (st, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
+        if broken || st.subscriber_epoch == epoch {
             st.subscriber = None;
             set_clipboard_permission(&mut st, false);
             self.gate.reset();
@@ -2626,11 +2663,20 @@ impl DaemonPane {
     }
 
     pub fn unobserve(&self, observer_id: u64) {
-        let restore = {
-            let mut st = self.state.lock().unwrap();
-            let restore = lease_release(&mut st, observer_id);
-            st.observers.retain(|obs| obs.id != observer_id);
-            restore
+        let restore = match self.state.lock() {
+            Ok(mut st) => {
+                let restore = lease_release(&mut st, observer_id);
+                st.observers.retain(|obs| obs.id != observer_id);
+                restore
+            }
+            // A broken pane: the observer's sender is let go, which ends its
+            // writer, and that is all. A lease it held is not handed back:
+            // that would resize the screen the panic was in the middle of.
+            Err(poisoned) => {
+                let mut st = poisoned.into_inner();
+                st.observers.retain(|obs| obs.id != observer_id);
+                None
+            }
         };
         if let Some(size) = restore {
             self.resize_pty(size);
@@ -2674,7 +2720,7 @@ impl DaemonPane {
     }
 
     pub fn controls(&self, epoch: u64) -> bool {
-        self.state.lock().unwrap().subscriber_epoch == epoch
+        even_if_broken(&self.state).subscriber_epoch == epoch
     }
 
     pub fn agent_state(&self) -> Option<crate::daemon::control::PaneAgentState> {
@@ -2763,10 +2809,14 @@ impl DaemonPane {
     }
 
     /// Whether a panic in one of this pane's threads has poisoned its state
-    /// lock. Every method that reads its state (its screen, its agent,
-    /// whether it runs) would panic in turn, so the daemon's loops over every
-    /// pane leave it out (`daemon::server`'s `Registry::working`). It can
-    /// still be killed: the kill does not read the state.
+    /// lock. What needs its screen or its agent (showing it, saving its
+    /// screen, reporting its agent) would panic in turn, so the daemon's
+    /// loops over every pane that do such work leave it out
+    /// (`daemon::server`'s `Registry::working`), a client asking to see it is
+    /// refused, and input written to it is refused ([`Self::write_input`]).
+    /// What it is (alive, cwd, titles) is still read ([`even_if_broken`]), a
+    /// connection on it can still be let go of, and it can still be killed:
+    /// the kill does not read the state.
     pub fn is_broken(&self) -> bool {
         self.state.is_poisoned()
     }
@@ -2819,6 +2869,23 @@ impl DaemonPane {
         st.agent_session = Some(Default::default());
     }
 
+    /// Poisons this pane's state lock the way a panic in an attach would
+    /// between its two steps: the epoch moved on, the new controller's sender
+    /// never put in, and the previous controller's left in its place.
+    #[cfg(all(test, unix))]
+    pub(crate) fn break_mid_attach_for_test(&self) {
+        let before = self.state.lock().unwrap().subscriber_epoch;
+        let state = self.state.clone();
+        let _ = std::thread::spawn(move || {
+            let mut st = state.lock().unwrap();
+            st.subscriber_epoch += 1;
+            panic!("an attach panicking before its sender was put in");
+        })
+        .join();
+        assert!(self.is_broken());
+        assert_eq!(even_if_broken(&self.state).subscriber_epoch, before + 1);
+    }
+
     /// Poisons this pane's state lock, as a panic in its reader would.
     #[cfg(all(test, unix))]
     pub(crate) fn break_for_test(&self) {
@@ -2857,7 +2924,7 @@ impl DaemonPane {
     /// to qualify, and returning `Default::default()` there would have said
     /// "nothing is running" in the same shape as "we could not look".
     fn context(&self) -> crate::daemon::protocol::PaneContext {
-        let st = self.state.lock().unwrap();
+        let st = even_if_broken(&self.state);
         crate::daemon::protocol::PaneContext {
             // The cached value only. `remote_context()` falls back to probing
             // the pty, and this is answered on a poll: paying a `/proc` walk
@@ -2899,13 +2966,19 @@ impl DaemonPane {
         }
     }
 
+    /// Whether the shell runs, as last known: on a broken pane, whose reader
+    /// may have died with the panic, it reads true until something else saw
+    /// the shell go.
     pub fn alive(&self) -> bool {
-        self.state.lock().unwrap().alive
+        even_if_broken(&self.state).alive
     }
 
+    /// What the pane says about itself, a broken one too: its shell may well
+    /// still run, and a list that left it out, or called it dead, would have
+    /// a window count it as gone, and leave it nowhere to be closed from.
     pub fn info(&self) -> PaneInfo {
         let (cwd, osc_title, alive) = {
-            let st = self.state.lock().unwrap();
+            let st = even_if_broken(&self.state);
             (st.cwd.clone(), st.osc_title.clone(), st.alive)
         };
         PaneInfo {
@@ -2919,7 +2992,7 @@ impl DaemonPane {
     }
 
     pub(crate) fn remote_context(&self) -> Option<RemoteContext> {
-        let cached = self.state.lock().unwrap().remote.clone();
+        let cached = even_if_broken(&self.state).remote.clone();
         cached.or_else(|| self.foreground_remote_context())
     }
 
@@ -7933,6 +8006,129 @@ mod tests {
             DaemonMsg::Output(b) => assert_eq!(b, b"new-width bytes"),
             other => panic!("expected the post-resize Output last, got {other:?}"),
         }
+    }
+
+    /// Poisons `state`'s lock, as a panic in one of a pane's threads would.
+    fn poison(state: &Arc<Mutex<PaneState>>) {
+        let held = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = held.lock();
+            panic!("a pane's thread panicking with its state locked");
+        })
+        .join();
+        assert!(state.is_poisoned());
+    }
+
+    /// A broken pane's shell can still die, and its death is reported as any
+    /// other's: its clients hear it, and with no controller on it the
+    /// registry lets it go. Before, the report panicked on the poisoned lock,
+    /// on the reader's way out: nobody heard, and the pane stayed listed.
+    #[test]
+    fn a_broken_panes_death_is_still_reported() {
+        use crate::core::cli_agent::{AgentPrompt, AgentPromptKind, AgentSessionState};
+
+        let with_controller = Arc::new(Mutex::new(test_state(true)));
+        let (controller_tx, controller_rx) = mpsc::channel();
+        {
+            let mut st = with_controller.lock().unwrap();
+            attach_subscriber(&mut st, controller_tx);
+            st.agent_session = Some(AgentSessionState {
+                prompt: Some(AgentPrompt {
+                    id: "toolu_1".into(),
+                    kind: AgentPromptKind::Permission {
+                        tool: "Bash".into(),
+                        summary: "ls".into(),
+                        detail: None,
+                    },
+                }),
+                ..Default::default()
+            });
+        }
+        drain(&controller_rx);
+        poison(&with_controller);
+        let (dead_tx, dead_rx) = mpsc::channel();
+        DeathReporter::new(move || dead_tx.send(()).unwrap())
+            .report(&with_controller, &AtomicBool::new(false));
+        assert_eq!(
+            drain(&controller_rx),
+            vec![DaemonMsg::Exited { code: None }],
+            "the controller hears the death, and nothing about the agent's prompt"
+        );
+        let st = even_if_broken(&with_controller);
+        assert!(!st.alive);
+        assert!(
+            st.agent_session.as_ref().unwrap().prompt.is_some(),
+            "the agent's turn is left as the panic left it"
+        );
+        drop(st);
+        assert!(
+            dead_rx.try_recv().is_err(),
+            "a controller still defers the reap, as on a whole pane"
+        );
+
+        let alone = Arc::new(Mutex::new(test_state(true)));
+        poison(&alone);
+        let (dead_tx, dead_rx) = mpsc::channel();
+        DeathReporter::new(move || dead_tx.send(()).unwrap())
+            .report(&alone, &AtomicBool::new(false));
+        assert!(!even_if_broken(&alone).alive);
+        assert!(
+            dead_rx.try_recv().is_ok(),
+            "with nobody on it, it is reaped"
+        );
+    }
+
+    /// A pane that breaks while its death report waits for the lock counts
+    /// as broken: the report reads that from the lock it gets, not from a
+    /// look before it waited, so the agent's turn is left alone here too.
+    #[test]
+    fn a_panic_while_the_death_report_waits_counts_as_broken() {
+        use crate::core::cli_agent::{AgentPrompt, AgentPromptKind, AgentSessionState};
+
+        let state = Arc::new(Mutex::new(test_state(true)));
+        state.lock().unwrap().agent_session = Some(AgentSessionState {
+            prompt: Some(AgentPrompt {
+                id: "toolu_1".into(),
+                kind: AgentPromptKind::Permission {
+                    tool: "Bash".into(),
+                    summary: "ls".into(),
+                    detail: None,
+                },
+            }),
+            ..Default::default()
+        });
+        let (held_tx, held_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let holder = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let _held = state.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = go_rx.recv();
+                panic!("a pane's thread panicking while the report waits");
+            })
+        };
+        held_rx.recv().unwrap();
+        let reporter = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                DeathReporter::new(|| {}).report(&state, &AtomicBool::new(false));
+            })
+        };
+        // Long enough for the report to be waiting on the lock. Were it
+        // slower, the report would see the poisoning before it waited, and
+        // this would pass without testing anything; it cannot fail wrongly.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!state.is_poisoned());
+        go_tx.send(()).unwrap();
+        assert!(holder.join().is_err());
+        reporter.join().expect("the report does not panic");
+        let st = even_if_broken(&state);
+        assert!(!st.alive);
+        assert!(
+            st.agent_session.as_ref().unwrap().prompt.is_some(),
+            "the agent's turn is left as the panic left it"
+        );
     }
 
     #[test]
