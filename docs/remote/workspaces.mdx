@@ -52,9 +52,9 @@ Nothing is synced or copied. The repository stays where it is.
 | | |
 |---|---|
 | **What** | A single self-contained `tty7-server` binary |
-| **Where** | `~/.local/share/tty7/bin/tty7-server-c<control>p<protocol>` |
+| **Where** | `~/.local/share/tty7/bin/tty7-server-c<control>p<protocol>` (on Windows, `%LOCALAPPDATA%\tty7\bin\tty7-server-c<control>p<protocol>.exe`) |
 | **Privileges** | None. No sudo, nothing outside your home directory |
-| **Hosts** | Linux (x86-64 or aarch64) and macOS (Apple Silicon or Intel) |
+| **Hosts** | Linux (x86-64 or aarch64), macOS (Apple Silicon or Intel) and Windows (x86-64 or aarch64) |
 
 The Linux binary is linked fully static against musl, so it runs on any
 distribution whatever its glibc vintage. The macOS one links only the libraries
@@ -62,6 +62,17 @@ every Mac already has. Either way nothing is installed beside it.
 
 The binary is named after the wire dialect it speaks, so a client and a server
 that disagree never quietly half-work — tty7 installs the matching one instead.
+
+Builds of this fork download no server: they install one found on this
+computer, named for the machine it is for (`tty7-server-linux-x86_64-musl`,
+`tty7-server-linux-aarch64-musl`, `tty7-server-macos-aarch64`,
+`tty7-server-macos-x86_64`, `tty7-server-windows-x86_64.exe`,
+`tty7-server-windows-aarch64.exe`). tty7's server on this computer, which does
+the install, looks in the directory `TTY7_BUNDLED_SERVER_DIR` names in the
+environment it was started with, then around its own executable: in a `server`
+folder beside it, in its own folder, and in `../Resources/server` (in a macOS
+app bundle, `Contents/Resources/server`). With none, the install stops before
+anything on that machine is changed, and says where it looked.
 
 On Windows, a WSL distribution is handed the Linux server the installer already
 shipped, so a WSL workspace needs no network access at all.

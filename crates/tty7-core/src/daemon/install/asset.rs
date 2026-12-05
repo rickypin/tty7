@@ -18,6 +18,8 @@ pub const ASSET_WINDOWS_AARCH64: &str = "tty7-server-windows-aarch64.exe";
 
 pub const CHECKSUMS_ASSET: &str = "checksums.txt";
 
+/// Upstream's releases. Only [`super::ReleaseDownload`] reads them, and
+/// nothing in this build installs through it (`install::server_source`).
 pub const RELEASE_BASE: &str = "https://github.com/l0ng-ai/tty7/releases/download";
 
 pub const INSTALL_DIR_COMPONENTS: [&str; 4] = [".local", "share", "tty7", "bin"];
