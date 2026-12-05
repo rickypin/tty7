@@ -1442,9 +1442,9 @@ pub(crate) const STARTUP_EXIT_SUFFIX: &str = ".startup.exit";
 /// Where a launched daemon's output and exit status land on the far end.
 ///
 /// One pair of files per binary, truncated at each launch rather than named
-/// uniquely per attempt: these exist to be read seconds later by the client
-/// that wrote them, and a unique name per launch would leave a file behind on
-/// every reconnect for nobody to ever delete.
+/// uniquely per attempt: these exist to be read seconds later by the daemon
+/// that launched it, and a unique name per launch would leave a file behind
+/// on every reconnect for nobody to ever delete.
 ///
 /// What makes the fixed name safe is the nonce. A restart tells the old daemon
 /// to stop and the new one to start, and the old one's wrapper records its
@@ -1463,7 +1463,7 @@ pub(crate) struct StartupLog {
 const TAIL_BYTES: usize = 4096;
 
 /// How much of it reaches the error string. The whole tail goes to this
-/// client's log; a status strip gets the last few lines, which is where the
+/// daemon's log; a status strip gets the last few lines, which is where the
 /// reason always is.
 const TAIL_LINES: usize = 4;
 
