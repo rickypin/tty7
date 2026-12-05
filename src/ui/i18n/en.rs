@@ -1651,6 +1651,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
              this client's protocol."
         }
         L10nKey::RemoteHostUnreachable => "could not reach {machine}: {error}",
+        L10nKey::RemoteServerMissingHere => "no tty7-server to install on {machine}: {error}",
         L10nKey::RemoteInstallTitle => "Install tty7's server on \"{machine}\"?",
         L10nKey::RemoteInstallDetail => {
             "tty7 will write its server binary to {machine} so this machine can host \

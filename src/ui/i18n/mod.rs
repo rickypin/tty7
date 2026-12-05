@@ -1414,6 +1414,7 @@ l10n_keys! {
     RemoteRestartFailedTitle,
     RemoteRestartFailedBody,
     RemoteHostUnreachable,
+    RemoteServerMissingHere,
     RemoteInstallTitle,
     RemoteInstallDetail,
     RemoteInstallPathLabel,
