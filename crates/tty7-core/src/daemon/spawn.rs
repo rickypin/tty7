@@ -1352,11 +1352,14 @@ pub fn take_deferred_adoption() -> Option<String> {
 /// Whether the running daemon holds a live pane a handoff cannot carry.
 ///
 /// The daemon decides that at the exec (`hand_over`), by whether the pane has a
-/// pty here (and refuses the whole handoff while a pane is broken, which this
-/// cannot see, with every pane left as it was); the client can see the same thing through `QueryProcs`, whose
+/// pty here; the client can see the same thing through `QueryProcs`, whose
 /// context says so (`local_pty`). "Yes" when the daemon cannot be asked or
 /// cannot say — a build from before the context existed — because a wrong
 /// "no" costs a session, and a wrong "yes" costs a dialog.
+///
+/// Whether a pane is broken this cannot see. The daemon refuses the whole
+/// handoff for one, with every pane left as it was, so a "no" then costs a
+/// refused handoff, not a session.
 fn handoff_closes_panes() -> bool {
     let client = crate::client::PaneClient::local();
     let Ok(panes) = client.list() else {
@@ -1378,13 +1381,12 @@ fn handoff_closes_panes() -> bool {
 /// handoff that worked is the socket closing, and an actual message back means
 /// it did not happen.
 ///
-/// Callers that only want the daemon to be on the current build should treat a
-/// failure here as "fall back to [`restart`]": every reason this can fail — an
-/// older daemon that does not know the message, a platform with no `execve`, an
-/// exec that was refused — leaves the daemon exactly as it was, still serving.
-/// One of those is a daemon holding a broken pane, which names the pane: there
-/// closing that one pane lets the handoff go ahead, while `restart` ends every
-/// pane, that one's shell included.
+/// Every reason this can fail — an older daemon that does not know the
+/// message, a platform with no `execve`, an exec that was refused, a broken
+/// pane — leaves the daemon exactly as it was, still serving. Callers that only
+/// want the daemon to be on the current build can fall back to [`restart`],
+/// which ends every pane. For a broken pane, which the error names, closing
+/// that one pane lets the handoff go ahead instead.
 pub fn hand_off() -> anyhow::Result<()> {
     use std::io::Write as _;
 
