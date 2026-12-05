@@ -10,9 +10,10 @@
 //! `kill` and `timeout` did nothing to what ran there.
 //!
 //! The probe for a pane is this test binary, run as the pane's program (see
-//! [`signal_probe`]): it says which signals it started with blocked, and what
-//! it started with each one set to do, before anything else could change
-//! either. Then it sends itself SIGTERM, and says so if it is still there.
+//! [`signal_probe`]): it writes down which signals it started with blocked,
+//! and what it started with each one set to do, before anything else could
+//! change either. Then it sends itself SIGTERM, and writes down that it is
+//! still there if it is.
 
 #![cfg(unix)]
 
@@ -29,11 +30,20 @@ const STREAM_WITHIN: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const EXIT_WITHIN: Duration = Duration::from_secs(10);
 
-/// Set in the daemon's environment, and so in every pane's, to make
-/// [`signal_probe`] probe.
+/// Set in the daemon's environment, and so in every pane's, to the file
+/// [`signal_probe`] writes its report to.
+///
+/// A file, not the pane's screen: macOS throws away what a program printed
+/// to its pty if the program has ended, closing its side, before the other
+/// side read it. The probe ends straight after it reports, so the daemon only
+/// saw the report if its reader ran in between, and on a busy machine it
+/// sometimes did not: the report was lost whole.
 const PROBE: &str = "TTY7_TEST_SIGNAL_PROBE";
 
-/// What [`signal_probe`] prints if SIGTERM did not end it.
+/// The name of that file, in the daemon's directory.
+const REPORT: &str = "signal-report";
+
+/// What [`signal_probe`] writes down if SIGTERM did not end it.
 const SURVIVED_SIGTERM: &str = "SURVIVED_SIGTERM";
 
 struct Daemon {
@@ -60,7 +70,7 @@ impl Daemon {
             .arg(dir.path())
             .env("TTY7_DATA_DIR", dir.path())
             .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
-            .env(PROBE, "1")
+            .env(PROBE, dir.path().join(REPORT))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -218,16 +228,16 @@ fn collect_until(session: &mut PaneSession, marker: &[u8]) {
 }
 
 /// Not a test of its own: what a pane runs as its program, in a daemon
-/// started with [`PROBE`] set. Says what each signal was at when the program
-/// started — blocked or not, and its action — and then whether SIGTERM ends
-/// it. Elsewhere, it does nothing.
+/// started with [`PROBE`] set. Writes down what each signal was at when the
+/// program started — blocked or not, and its action — and then whether
+/// SIGTERM ends it. Elsewhere, it does nothing.
 #[test]
 fn signal_probe() {
     use std::io::Write as _;
 
-    if std::env::var_os(PROBE).is_none() {
+    let Some(report) = std::env::var_os(PROBE) else {
         return;
-    }
+    };
     fn state(signal: libc::c_int) -> String {
         let (blocked, action) = unsafe {
             let mut mask: libc::sigset_t = std::mem::zeroed();
@@ -243,22 +253,29 @@ fn signal_probe() {
         };
         format!("{},{action}", if blocked { "blocked" } else { "unblocked" })
     }
-    let mut out = std::io::stdout();
-    let _ = writeln!(
-        out,
+    let started = format!(
         "SIGNAL_STATE term={} usr2={} END",
         state(libc::SIGTERM),
         state(libc::SIGUSR2)
     );
-    let _ = out.flush();
+    // Unbuffered: each `writeln!` is in the file before the next step runs.
+    let mut out = std::fs::File::create(report).expect("create the probe's report");
+    let _ = writeln!(out, "{started}");
     unsafe { libc::raise(libc::SIGTERM) };
     let _ = writeln!(out, "{SURVIVED_SIGTERM}");
-    let _ = out.flush();
     std::process::exit(0);
 }
 
-/// Run [`signal_probe`] as the program of a new pane and say what it printed.
+/// Run [`signal_probe`] as the program of a new pane and, once it has ended,
+/// say what it wrote down.
 fn probe_a_pane(daemon: &Daemon) -> String {
+    // An earlier probe's report is not this one's answer.
+    let report = daemon.dir.path().join(REPORT);
+    match std::fs::remove_file(&report) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("clear an earlier probe's report: {e}"),
+    }
     let shell = ShellSpec {
         program: std::env::current_exe()
             .expect("this test binary")
@@ -276,15 +293,21 @@ fn probe_a_pane(daemon: &Daemon) -> String {
     session
         .set_recv_timeout(Some(STREAM_WITHIN))
         .expect("bound the stream reads");
-    String::from_utf8_lossy(&output_until_exit(&mut session)).into_owned()
+    let printed = output_until_exit(&mut session);
+    std::fs::read_to_string(&report).unwrap_or_else(|e| {
+        panic!(
+            "the probe wrote no report ({e}); the pane printed {:?}",
+            String::from_utf8_lossy(&printed)
+        )
+    })
 }
 
-fn assert_term_reaches_the_pane_and_usr2_stays_held(printed: &str) {
-    let state = printed
+fn assert_term_reaches_the_pane_and_usr2_stays_held(report: &str) {
+    let state = report
         .split("SIGNAL_STATE ")
         .nth(1)
         .and_then(|rest| rest.split(" END").next())
-        .unwrap_or_else(|| panic!("the probe did not report; it printed {printed:?}"));
+        .unwrap_or_else(|| panic!("the probe did not report; it wrote {report:?}"));
     assert!(
         state.contains("term=unblocked,default"),
         "a program in a pane must start with SIGTERM unblocked and at its default, or \
@@ -296,8 +319,8 @@ fn assert_term_reaches_the_pane_and_usr2_stays_held(printed: &str) {
          SIGTERM; the pane started with {state:?}"
     );
     assert!(
-        !printed.contains(SURVIVED_SIGTERM),
-        "SIGTERM did not end the program in the pane; it printed {printed:?}"
+        !report.contains(SURVIVED_SIGTERM),
+        "SIGTERM did not end the program in the pane; it wrote {report:?}"
     );
 }
 
