@@ -192,12 +192,13 @@ impl Instance {
             other => panic!("expected Spawned, got {other:?}"),
         };
 
-        // Everything the daemon replays sits in the socket ahead of whatever
-        // the new shell writes, so a bounded drain is enough: the replay is
-        // already queued by the time `Spawned` is read.
+        // The daemon stores the new pane's screen once `Spawned` is written,
+        // then replays, ahead of whatever the new shell writes. So the first
+        // read waits out the store, and two quiet seconds after the replay
+        // end the drain.
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("bound the drain");
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("wait for the replay");
         let mut replayed = Vec::new();
         while let Ok(msg) = DaemonMsg::read(&mut stream) {
             match msg {
@@ -206,6 +207,9 @@ impl Instance {
                 }
                 _ => {}
             }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("bound the drain");
         }
         (pane_id, replayed)
     }

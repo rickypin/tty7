@@ -19,6 +19,10 @@ use crate::daemon::transport::{self, Stream};
 /// half-changed. So should anything under the lock panic anyway, it has left
 /// the map whole, and [`Registry::map`] reads it through the poison rather
 /// than passing the panic on to every caller after it.
+///
+/// Nothing under the lock calls into the scrollback store either: a write or
+/// a sweep there asks the registry in its turn, so the turn is always taken
+/// first, and taking it under this lock would deadlock.
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
     next_id: AtomicU64,
@@ -513,8 +517,9 @@ fn restored_screen(
     })
 }
 
-/// Store a restored pane's screen at once, rather than at the keeper's next
-/// pass: once its window has its id, its tree soon names it in place of its
+/// Store a restored pane's screen at once, rather than waiting for the
+/// keeper's next pass (which, not knowing of this write, makes it again):
+/// once its window has its id, its tree soon names it in place of its
 /// predecessor, and a daemon dying before the keeper got to it would leave
 /// that name with nothing stored.
 ///
@@ -534,10 +539,12 @@ fn store_restored_screen(registry: &Registry, pane: &Arc<DaemonPane>) {
 }
 
 /// Whether a pane restored from `dead` takes its place, taking over its
-/// commands: when `dead` is no longer running, or is broken. A broken pane's
+/// commands: when `dead` has left the registry, or is broken. A broken pane's
 /// shell is out of reach (its input is refused and its output no longer read),
-/// and its window is asking for the pane that stands in for it. One still
-/// running and working only has its screen copied.
+/// and its window is asking for the pane that stands in for it. One still in
+/// the registry and working only has its screen copied, even if its shell has
+/// exited and it is about to be reaped: its commands go back to the shell's
+/// own history when it is dropped.
 fn takes_the_place_of(registry: &Registry, dead: u64) -> bool {
     registry.get(dead).is_none_or(|pane| pane.is_broken())
 }

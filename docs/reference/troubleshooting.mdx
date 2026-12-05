@@ -73,8 +73,11 @@ A crash, a `kill -9`, or a reboot takes the shells with it — that part is
 unavoidable. The *screens* should come back: tty7 keeps a capped tail of each
 pane's output (256 KiB) and hands it to the pane that reopens on that id.
 
-It is consumed once. If a pane was restored, then closed, then reopened, the
-second time there is nothing left to restore — that is by design, not a bug.
+A pane that comes back stores its own copy as soon as it runs. The copy it
+came back from stays until no window names the pane it belonged to, so asking
+again in that time shows the same screen. Closing a pane deletes its copy at
+once: once a pane has been closed there is nothing left to restore — that is
+by design, not a bug.
 
 ## "The background server is still running &lt;build&gt;"
 

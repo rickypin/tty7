@@ -199,10 +199,11 @@ fn turn() -> std::sync::MutexGuard<'static, BTreeMap<u64, u64>> {
 ///
 /// `None` when `wanted` said no. Otherwise whether this screen, or one taken
 /// after it, is what is stored now: a later one already stored is left in
-/// place. One taken at the same mark is written again, as before: a resize
-/// can change the screen without moving the mark, and the file may have gone
-/// from under it. A failure is the caller's to report and to try again:
-/// nothing stored before is touched by it.
+/// place. One taken at the same mark is written again, as before: the file
+/// may have gone from under it, and once a pane has its fill of segments, a
+/// resize merges the oldest without moving the mark (of two such screens, the
+/// one written last stays). A failure is the caller's to report and to try
+/// again: nothing stored before is touched by it.
 pub fn store(
     pane_id: u64,
     mark: u64,
@@ -302,11 +303,11 @@ pub fn forget(pane_id: u64) {
 /// workspace since deleted; either way nobody can ask to restore it, so
 /// keeping it is only a way to leave terminal output on disk indefinitely.
 ///
-/// `keep` is asked in this caller's turn, so it answers for every file stored
-/// before it: a pane started after the caller drew up its list, and stored
-/// since, is one it can still see. A restored pane stores its screen as soon
-/// as it runs, and its window's tree names it rather than its predecessor
-/// from then on.
+/// `keep` is asked in this caller's turn, after every write before it, so a
+/// caller that asks its registry there keeps a pane started since it drew up
+/// its list, and the screen that pane has stored. A restored pane stores its
+/// screen as soon as it runs, and its window's tree names it rather than its
+/// predecessor from then on.
 pub fn sweep(keep: impl Fn(u64) -> bool) {
     let mut stored = turn();
     stored.retain(|id, _| keep(*id));
@@ -471,7 +472,7 @@ mod tests {
         put(5, b"taken second");
         put(4, b"taken first");
         assert_eq!(on_disk(), Some(vec![seg(80, b"taken second")]));
-        // What a resize or an outside hand can do without the mark moving.
+        // What an outside hand can do without the mark moving.
         std::fs::remove_file(path_for(pane).expect("a config dir")).unwrap();
         put(5, b"the same mark, resized");
         assert_eq!(
