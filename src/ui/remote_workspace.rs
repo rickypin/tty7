@@ -5218,11 +5218,10 @@ mod tests {
                 "now"
             );
         });
-        use crate::daemon::install::InstallConfirm as _;
-        assert_eq!(
-            remote_connect::GuiInstallConfirm.confirm(&request),
-            InstallDecision::Approve,
-            "with the yes given"
+        // remote_connect's tests show the next attempt taking it.
+        assert!(
+            remote_connect::approved_late(&request),
+            "with the yes kept for it"
         );
     }
 
