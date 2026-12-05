@@ -863,8 +863,9 @@ fn is_msys_bash(program: &str) -> bool {
 /// memory. A handoff `exec`s the new build into the same pid and the count
 /// starts again at 0 there, while the panes carried across still use the
 /// directories the old image numbered from 0. Named by that count and made
-/// with `create_dir_all`, the next pane opened got one of those directories
-/// and wrote its rc files over the carried pane's, and whichever of the two
+/// with `create_dir_all`, the next pane opened with the same shell could get
+/// one of those directories and write its rc files over the carried pane's,
+/// and whichever of the two
 /// closed first deleted the directory the other was still using, from under
 /// a shell that could still be reading its startup files there. So the name
 /// ends in random bits, and the directory is made by `create_dir`, which
@@ -912,7 +913,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// On Windows the directory takes its access from the temp directory it is
-/// made in, which is the user's own.
+/// made in: the user's own, unless `TEMP` names somewhere shared.
 #[cfg(not(unix))]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir(dir)
@@ -3587,7 +3588,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             for dir in [&a, &b] {
                 let mode = std::fs::metadata(dir).unwrap().permissions().mode();
-                assert_eq!(mode & 0o777, 0o700, "{} is not private", dir.display());
+                assert_eq!(mode & 0o077, 0, "{} is not private", dir.display());
             }
         }
         let _ = std::fs::remove_dir_all(&a);
@@ -3600,21 +3601,32 @@ mod tests {
     /// a directory of its own, and closing it must leave theirs alone.
     #[test]
     fn a_pane_opened_after_a_handoff_never_gets_a_carried_pane_s_dir() {
+        /// Removed however the test ends: they sit in the shared temp dir.
+        struct Carried(Vec<PathBuf>);
+        impl Drop for Carried {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
         let prefix = "tty7-handoff-test-";
         let pid = std::process::id();
-        let carried: Vec<PathBuf> = (0..64)
-            .map(|seq| {
-                let dir = std::env::temp_dir().join(format!("{prefix}{pid}-{seq}"));
-                std::fs::create_dir_all(&dir).expect("carried dir");
-                std::fs::write(dir.join(".zshrc"), format!("carried {seq}\n")).expect("rc");
-                dir
-            })
-            .collect();
+        let carried = Carried(
+            (0..64)
+                .map(|seq| {
+                    let dir = std::env::temp_dir().join(format!("{prefix}{pid}-{seq}"));
+                    std::fs::create_dir_all(&dir).expect("carried dir");
+                    std::fs::write(dir.join(".zshrc"), format!("carried {seq}\n")).expect("rc");
+                    dir
+                })
+                .collect(),
+        );
 
         for _ in 0..8 {
             let dir = throwaway_dir(prefix).expect("a fresh dir");
             assert!(
-                !carried.contains(&dir),
+                !carried.0.contains(&dir),
                 "handed out {}, which a carried pane is using",
                 dir.display()
             );
@@ -3628,14 +3640,13 @@ mod tests {
             std::fs::remove_dir_all(&dir).expect("the new pane closes");
         }
 
-        for (seq, dir) in carried.iter().enumerate() {
+        for (seq, dir) in carried.0.iter().enumerate() {
             assert_eq!(
                 std::fs::read_to_string(dir.join(".zshrc")).ok(),
                 Some(format!("carried {seq}\n")),
                 "{} was overwritten or removed",
                 dir.display()
             );
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
