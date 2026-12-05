@@ -22,8 +22,8 @@
 //! - a pane writing numbered lines throughout replays them from the first,
 //!   repeats none, and loses only one short run at the handoff (see
 //!   [`lost_in_flight`]); each line carries its number twice, so the head of
-//!   a line the handoff cut, spliced to the tail of a later one, is not read
-//!   as a line;
+//!   a line the handoff cut, spliced to the tail of a later one, does not
+//!   read as a line that was never written;
 //! - a foreground job keeps its pid and its place in the pane's process tree,
 //!   and Ctrl-C still reaches it;
 //! - both endpoints, the pane one and the control one, answer again, and a
@@ -295,11 +295,12 @@ fn numbers_after(bytes: &[u8], prefix: &[u8]) -> Vec<u64> {
 const SEQ_PREFIX: &[u8] = b"tty7_seq_";
 
 /// The numbered lines in `bytes`, in order: [`SEQ_PREFIX`], the number twice,
-/// and a `\r`. The head of a line the handoff cut, spliced to the tail of a
-/// later one (the end of a ring, then the first bytes the new image read),
-/// has numbers that differ, or only one, and is not counted: read as one
-/// number, its halves would make a line that was never written. A line still
-/// being written, with no `\r` yet, is not counted either.
+/// and a `\r`. Where the handoff cut a line and spliced its head to the tail
+/// of a later one (the end of a ring, then the first bytes the new image
+/// read), either the two numbers differ, or there is only one, and the line is
+/// not counted; or they match, and the number is one of the two lines', both
+/// written. Read as one number, the halves could make a line that never was.
+/// A line still being written, with no `\r` yet, is not counted either.
 fn numbered_lines(bytes: &[u8]) -> Vec<u64> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -346,24 +347,36 @@ fn shell_pid(session: &mut PaneSession, tag: &str) -> u32 {
         .expect("the shell printed its pid") as u32
 }
 
-/// Whether `pid` has ended: gone, or a zombie not yet reaped. `ps` says
-/// either way, on Linux and macOS alike: nothing, or a state that starts
-/// with `Z`. A `ps` that complains has said nothing about `pid`, and is not
-/// taken to mean it is gone.
+/// Whether `pid` has ended: gone, or a zombie not yet reaped. Whether it is
+/// there at all is asked of `kill(pid, 0)`; whether it is a zombie, of `ps`,
+/// on Linux and macOS alike (a state that starts with `Z`). A `ps` that says
+/// nothing of a process that is still there fails the test rather than
+/// reading as the process gone.
 fn has_ended(pid: u32) -> bool {
+    let gone = || {
+        let sent = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        sent != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    if gone() {
+        return true;
+    }
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p"])
         .arg(pid.to_string())
         .output()
         .expect("ps runs");
-    assert!(
-        out.stderr.is_empty(),
-        "ps could not say whether {pid} has ended: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     let state = String::from_utf8_lossy(&out.stdout);
     let state = state.trim();
-    state.is_empty() || state.starts_with('Z')
+    if state.is_empty() {
+        // Gone since it was looked for, or `ps` failing.
+        assert!(
+            gone(),
+            "ps says nothing of {pid}, which is still there: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return true;
+    }
+    state.starts_with('Z')
 }
 
 /// At most this many numbered lines may go missing at the handoff: about
@@ -705,8 +718,8 @@ fn another_build_hands_every_pane_to_this_one() {
             "a shell started after the handoff has SIGTERM blocked"
         );
     }
-    // Asked of the shell itself, which macOS leaves as the only way to ask:
-    // its children start with the mask it was given (an interactive shell
+    // Asked of the shell itself, which works the same on both systems and
+    // from outside the daemon: its children start with the mask it was given (an interactive shell
     // ignores SIGTERM itself, a child it starts does not), and one that sends
     // itself SIGTERM dies of it unless SIGTERM is blocked.
     fresh

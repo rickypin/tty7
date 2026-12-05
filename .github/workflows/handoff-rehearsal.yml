@@ -37,11 +37,11 @@ jobs:
           - runner: macos-latest
             target: aarch64-apple-darwin
             asset: tty7-server-macos-aarch64
-            sha256: 8546c6d5dd38525fe0585d289e290f5a2f68444fd7ff14d0dd82ae753fa4754f
+            sha256: "8546c6d5dd38525fe0585d289e290f5a2f68444fd7ff14d0dd82ae753fa4754f"
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: tty7-server-linux-x86_64-musl
-            sha256: 1b6c1a32d0d3f3334300f5433041a5786c89b1d643a87a3151e578477444f8e3
+            sha256: "1b6c1a32d0d3f3334300f5433041a5786c89b1d643a87a3151e578477444f8e3"
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
