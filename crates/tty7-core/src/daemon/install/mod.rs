@@ -463,6 +463,20 @@ pub fn take_mismatched_remote_daemons() -> Vec<MismatchedRemoteDaemon> {
         .unwrap_or_default()
 }
 
+/// How [`InstallError::MissingBundled`] begins. Distinct wording on purpose:
+/// a caller that retries (the workspace supervisor reconnects on a clock) can
+/// tell a server this computer does not have, which no retry finds until
+/// someone puts one there, from a machine that could not be reached.
+pub const MISSING_SERVER: &str = "this build of tty7 downloads no tty7-server";
+
+/// Whether a failure is [`InstallError::MissingBundled`], seen from wherever
+/// it ended up: route ack, `io::Error`, and a localised wrapper around the
+/// outside. It asks whether the message carries the marker, as
+/// `ssh::is_auth_declined` and `control::is_dialect_refusal` do with theirs.
+pub fn is_missing_server(message: &str) -> bool {
+    message.contains(MISSING_SERVER)
+}
+
 #[derive(Debug)]
 pub enum InstallError {
     Probe(String),
@@ -515,7 +529,7 @@ impl std::fmt::Display for InstallError {
             Self::Checksum(e) => write!(f, "{e}"),
             Self::MissingBundled { asset, searched } => write!(
                 f,
-                "this build of tty7 downloads no tty7-server, and found no usable `{asset}` \
+                "{MISSING_SERVER}, and found no usable `{asset}` \
                  in {}; nothing was installed. Put a server built for that machine there \
                  under that name, or start tty7's server on this computer with {} naming a \
                  directory that holds one",
