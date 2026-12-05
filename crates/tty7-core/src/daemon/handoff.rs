@@ -30,6 +30,10 @@
 //!   in this process's memory. The socket descriptor would survive, but nothing
 //!   that knows how to speak on it would. They are hung up before the exec, so
 //!   the far end sees a clean disconnect rather than a stalled connection.
+//! - **Broken panes.** A pane whose state lock a panic poisoned may have its
+//!   screen half written, and its shell may still run, so it can neither
+//!   cross nor be closed unasked. While one is open the handoff is refused,
+//!   before any pane is closed, and the daemon goes on serving.
 //! - **Client connections.** A window is holding a socket to us; that socket
 //!   dies with the image. Clients reconnect and reattach by pane id, which is
 //!   the path they already use after any restart — except that this time the

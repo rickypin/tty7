@@ -769,18 +769,14 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
-    let (carried, closing) = match crossing(registry) {
+    // Held until this returns: see `Crossing`.
+    let Crossing {
+        carried,
+        pinned: _pinned,
+    } = match ready_crossing(registry) {
         Ok(crossing) => crossing,
         Err(why) => return anyhow::anyhow!("cannot hand off: {why}"),
     };
-    for id in closing {
-        // A native-SSH pane's session is cipher state in this process's
-        // memory; the socket would cross and nothing able to speak on it
-        // would. Hanging it up here means the far end sees a close rather
-        // than a connection that has stopped answering.
-        log::info!("pane {id} cannot cross a handoff; closing it");
-        kill_pane(registry, id);
-    }
 
     // The tree is what the window rebuilds itself from when it reconnects, and
     // the reconnect happens milliseconds from now.
@@ -803,23 +799,66 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     failed
 }
 
-/// What a handoff does with each pane: carry it across, or close it before
-/// the exec ([`DaemonPane::carry`]). Every pane is asked before any is closed,
-/// so a pane the handoff can do neither with (a broken one) refuses the whole
-/// handoff with nothing closed yet. Asked pane by pane before, a native-SSH
-/// pane listed ahead of a broken one was hung up, and the handoff then
-/// panicked on the broken one, leaving the daemon on its old build.
+/// What a handoff carries across: each pane's state, and the panes
+/// themselves, held until the exec. The blob names a pane's terminal and its
+/// shell by number; a pane closed in between would otherwise give both up,
+/// and the numbers could be handed to another terminal or process before
+/// the new image takes them for the pane's.
 #[cfg(unix)]
-fn crossing(registry: &Registry) -> Result<(Vec<crate::daemon::pane::Carried>, Vec<u64>), String> {
-    let mut carried = Vec::new();
+struct Crossing {
+    carried: Vec<crate::daemon::pane::Carried>,
+    pinned: Vec<Arc<DaemonPane>>,
+}
+
+/// Readies the panes for a handoff: carries each across, or closes it before
+/// the exec ([`DaemonPane::carry`]). Every pane is asked before any is closed,
+/// so a broken pane, which a handoff can neither carry nor close unasked,
+/// refuses the whole handoff with nothing closed yet; the refusal names every
+/// broken pane, and how to close them. Asked and closed pane by pane before, a
+/// native-SSH pane listed ahead of a broken one was hung up, and the handoff
+/// then panicked on the broken one, leaving the daemon on its old build.
+///
+/// The panes asked are those open when this starts: one opened after it is
+/// neither carried nor closed, and the exec ends it.
+#[cfg(unix)]
+fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
+    let mut crossing = Crossing {
+        carried: Vec::new(),
+        pinned: Vec::new(),
+    };
     let mut closing = Vec::new();
+    let mut broken = Vec::new();
     for pane in registry.all() {
-        match pane.carry()? {
-            Some(c) => carried.push(c),
-            None => closing.push(pane.id),
+        match pane.carry() {
+            Ok(Some(carried)) => {
+                crossing.carried.push(carried);
+                crossing.pinned.push(pane);
+            }
+            Ok(None) => closing.push(pane.id),
+            Err(why) => broken.push((pane.id, why)),
         }
     }
-    Ok((carried, closing))
+    if !broken.is_empty() {
+        broken.sort_unstable_by_key(|(id, _)| *id);
+        let them = if broken.len() == 1 { "it" } else { "them" };
+        let whys: Vec<&str> = broken.iter().map(|(_, why)| why.as_str()).collect();
+        let ids: Vec<String> = broken.iter().map(|(id, _)| format!("%{id}")).collect();
+        return Err(format!(
+            "{}, so a handoff cannot carry {them}; close {them} (tty7 pane close {}), \
+             then try again",
+            whys.join("; "),
+            ids.join(" ")
+        ));
+    }
+    for id in closing {
+        // A native-SSH pane's session is cipher state in this process's
+        // memory; the socket would cross and nothing able to speak on it
+        // would. Hanging it up here means the far end sees a close rather
+        // than a connection that has stopped answering.
+        log::info!("pane {id} cannot cross a handoff; closing it");
+        kill_pane(registry, id);
+    }
+    Ok(crossing)
 }
 
 #[cfg(not(unix))]
@@ -2264,59 +2303,106 @@ mod tests {
         }
     }
 
-    /// A handoff with a broken pane is refused before any pane is closed:
-    /// every pane is asked what the handoff does with it first. Before, the
-    /// handoff closed the native-SSH panes listed ahead of a broken pane, then
-    /// panicked on it. A pane whose terminal's lock a panic poisoned crosses,
-    /// where before it was taken for one that cannot cross and closed.
+    /// A handoff with broken panes is refused before any pane is closed, and
+    /// the refusal names every broken pane. Before, the handoff closed the
+    /// panes that cannot cross listed ahead of a broken pane, then panicked on
+    /// it. A pane whose terminal's lock a panic poisoned crosses, where before
+    /// it was taken for one that cannot cross and closed. Once the broken
+    /// panes are closed, the handoff goes ahead.
     #[cfg(unix)]
     #[test]
     fn a_broken_pane_refuses_a_handoff_before_anything_is_closed() {
-        let (broken_id, working_id) = (90_701, 90_702);
+        let (broken_id, bare_broken_id, poisoned_id) = (90_701, 90_702, 90_703);
         let reg = Registry::new();
         let broken = cat_pane(broken_id);
-        let working = cat_pane(working_id);
-        reg.insert(broken.clone());
-        reg.insert(working.clone());
-
-        let crossed = |reg: &Registry| {
-            let (carried, closing) = crossing(reg).expect("no pane is broken yet");
-            assert!(closing.is_empty());
-            let mut fds: Vec<(u64, i32)> = carried.iter().map(|c| (c.id, c.master_fd)).collect();
-            fds.sort_unstable();
-            fds
-        };
-        let before = crossed(&reg);
-        assert_eq!(
-            before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [broken_id, working_id]
-        );
-
-        working.break_terminal_for_test();
-        assert_eq!(
-            crossed(&reg),
-            before,
-            "a poisoned terminal lock still crosses"
-        );
-
-        broken.break_for_test();
-        let why = crossing(&reg)
-            .err()
-            .expect("a broken pane refuses the handoff");
-        assert!(
-            why.contains(&format!("pane {broken_id} is broken")),
-            "{why}"
-        );
-        let why = broken
+        let bare_broken = cat_pane(bare_broken_id);
+        let poisoned = cat_pane(poisoned_id);
+        for pane in [&broken, &bare_broken, &poisoned] {
+            reg.insert(pane.clone());
+        }
+        let poisoned_fd = poisoned
             .carry()
+            .expect("a whole pane")
+            .expect("a pty pane")
+            .master_fd;
+
+        // Panes a handoff closes, as it does native-SSH ones: added until one
+        // of them is listed ahead of both broken panes, which a handoff that
+        // closes as it asks would close, or until there are 16. The registry's
+        // order is a hash map's, so a broken pane may come first however many
+        // there are; the test holds either way.
+        let mut terminals = vec![bare_broken.uncarriable_for_test()];
+        let mut closable = Vec::new();
+        let ahead = |reg: &Registry, closable: &[u64]| {
+            reg.all()
+                .iter()
+                .map(|pane| pane.id)
+                .find(|id| *id == broken_id || *id == bare_broken_id || closable.contains(id))
+                .is_some_and(|id| closable.contains(&id))
+        };
+        while closable.len() < 16 && !ahead(&reg, &closable) {
+            let pane = cat_pane(90_710 + closable.len() as u64);
+            terminals.push(pane.uncarriable_for_test());
+            closable.push(pane.id);
+            reg.insert(pane);
+        }
+
+        poisoned.break_terminal_for_test();
+        broken.break_for_test();
+        // Broken without a terminal handle: refused all the same.
+        bare_broken.break_for_test();
+        let why = ready_crossing(&reg)
             .err()
-            .expect("a broken pane cannot be carried");
+            .expect("broken panes refuse the handoff");
         assert!(
-            why.contains(&format!("pane {broken_id} is broken")),
+            why.starts_with(&format!(
+                "pane {broken_id} is broken: a panic in one of its threads poisoned its state; \
+                 pane {bare_broken_id} is broken"
+            )),
             "{why}"
         );
-        assert!(reg.get(broken_id).is_some() && reg.get(working_id).is_some());
-        assert!(broken.alive() && working.alive());
+        assert!(
+            why.ends_with(&format!(
+                "so a handoff cannot carry them; close them (tty7 pane close %{broken_id} \
+                 %{bare_broken_id}), then try again"
+            )),
+            "{why}"
+        );
+        for id in [broken_id, bare_broken_id, poisoned_id]
+            .into_iter()
+            .chain(closable.iter().copied())
+        {
+            assert!(
+                reg.get(id).is_some(),
+                "pane {id} closed by a refused handoff"
+            );
+        }
+
+        kill_pane(&reg, broken_id);
+        kill_pane(&reg, bare_broken_id);
+        let crossing = ready_crossing(&reg)
+            .ok()
+            .expect("with the broken panes closed, the handoff goes ahead");
+        let carried: Vec<(u64, i32)> = crossing
+            .carried
+            .iter()
+            .map(|c| (c.id, c.master_fd))
+            .collect();
+        assert_eq!(
+            carried,
+            [(poisoned_id, poisoned_fd)],
+            "a poisoned terminal lock still crosses, with its own terminal"
+        );
+        let pinned: Vec<u64> = crossing.pinned.iter().map(|pane| pane.id).collect();
+        assert_eq!(pinned, [poisoned_id]);
+        for id in &closable {
+            assert!(
+                reg.get(*id).is_none(),
+                "pane {id} not closed by the handoff"
+            );
+        }
+        assert!(reg.get(poisoned_id).is_some());
+        drop(terminals);
     }
 
     /// An agent hook's report while a pane is broken. A shared Codex server's

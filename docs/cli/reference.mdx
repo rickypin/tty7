@@ -428,7 +428,7 @@ list a retry needs.
 | `server logs` | Tail the server log and print its path; info logging is enabled by default (`TTY7_LOG=off` disables it) |
 | `server start` | Bring up a server on this machine |
 | `server stop` | Stop it — **every pane on the machine dies** |
-| `server restart` | Restart in place: the server becomes the installed `tty7-server` without stopping, and sessions keep running. A pane whose pty is not on this machine (a native-SSH pane) is closed |
+| `server restart` | Restart in place: the server becomes the installed `tty7-server` without stopping, and sessions keep running. A pane whose pty is not on this machine (a native-SSH pane) is closed. Refused, with nothing closed, while a pane is broken (a panic in the server poisoned its state); the error names it, and `pane close` closes it |
 | `server restart --hard` | Stop, then start — **every pane on the machine dies** |
 
 A restart in place lists the running panes before the handoff and again once

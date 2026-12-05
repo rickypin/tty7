@@ -938,6 +938,9 @@ pub enum ClientMsg {
     /// keeps every pty, shell and pane id it is holding. The connection dies in
     /// the process — the new image has never heard of it — so this is the last
     /// thing a client can say on it, and the reply is the socket closing.
+    /// A daemon that does not hand off (a broken pane, a stop under way, a
+    /// path that is not a program) answers with an error saying why instead,
+    /// and goes on serving.
     ///
     /// Unix only. Elsewhere the daemon answers with an error and the caller
     /// falls back to stopping and starting it.
