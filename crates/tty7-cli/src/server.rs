@@ -461,7 +461,8 @@ fn restart_in_place(
     restart_in_place_within(client, old, lifecycle, START_TIMEOUT)
 }
 
-/// [`restart_in_place`], giving the new image up to `wait` to answer.
+/// [`restart_in_place`], asking the new image to answer until `wait` is
+/// over, and once more right after it.
 fn restart_in_place_within(
     client: &PaneClient,
     old: &DaemonVersion,
@@ -497,9 +498,10 @@ fn restart_in_place_within(
         }
     };
     if last_answer.is_ok() {
-        // The old instance, still answering (a new one is reported above):
-        // the handoff was accepted but the exec never landed. The daemon is
-        // intact, and so are its sessions.
+        // The last answer decides. The old instance, still answering (a new
+        // one is reported above): the handoff was accepted but the exec never
+        // landed. The daemon is intact, and so are its sessions. No answer at
+        // all goes to the seat below, whoever answered before it.
         bail!(
             "the server took the handoff but is still running its old image — \
              `tty7 server restart --hard` stops and starts it instead; sessions end"
