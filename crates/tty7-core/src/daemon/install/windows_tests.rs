@@ -56,7 +56,8 @@ struct FakeWindows {
     home: String,
     /// `None` is cmd.exe or PowerShell: no `uname` at all.
     uname: Option<String>,
-    /// `None`: PowerShell does not answer either (not Windows after all).
+    /// `None`: PowerShell does not answer (not Windows after all, or a Windows
+    /// whose PowerShell cannot be reached).
     arch: Option<String>,
     files: Mutex<HashMap<String, (Vec<u8>, bool)>>,
     speaks: Mutex<HashMap<String, RemoteProtocol>>,

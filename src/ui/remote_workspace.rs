@@ -3903,11 +3903,10 @@ mod tests {
         )
     }
 
-    /// What `connect_blocking` hands back for each way an install stops and
-    /// waits for the user, as the installer words it and the route ack
-    /// carries it: no server here for `machine`, none tty7's server here
-    /// speaks to, a machine no server runs on, and an install not confirmed.
-    /// Each stop as the route ack carries it, in the order of [`InstallStop`].
+    /// Each way an install stops and waits for the user, as the installer
+    /// words it and the route ack carries it, before any window wraps it: no
+    /// server here for `machine`, none tty7's server here speaks to, a
+    /// machine no server runs on, and an install not confirmed.
     fn install_errors(machine: &str) -> [String; 4] {
         use crate::daemon::install::{InstallError, RemoteProtocol, UnsupportedTarget};
         [
@@ -3979,6 +3978,11 @@ mod tests {
             for (error, stop) in install_errors("build-box").iter().zip(stops) {
                 let said = remote_connect::route_failure("build-box", error);
                 assert_eq!(InstallStop::of(&said), Some(stop), "{}: {said}", lang.code);
+                assert!(
+                    said.replacen(error.as_str(), "", 1).contains("build-box"),
+                    "{}: the wrapper names the machine: {said}",
+                    lang.code
+                );
                 assert_ne!(
                     said,
                     unreachable

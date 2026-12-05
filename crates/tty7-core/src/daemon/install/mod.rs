@@ -492,8 +492,8 @@ pub enum InstallStop {
     /// [`InstallError::MissingBundled`]: no server here for that machine.
     MissingServer,
     /// [`InstallError::DialectMismatch`]: a server here, of the wrong dialect,
-    /// or one that ran there and did not answer as a server at all. (One the
-    /// question never reached is a [`InstallError::Probe`].)
+    /// or one that ran there and did not answer as a server at all. (One whose
+    /// answer was never heard is an [`InstallError::Unanswered`].)
     MismatchedServer,
     /// [`InstallError::Unsupported`]: no server for that kind of machine (not
     /// an answer that names none).
@@ -542,6 +542,12 @@ pub enum InstallError {
         reason: String,
     },
     Launch {
+        reason: String,
+    },
+    /// The upload was asked which dialect it speaks and no answer was heard:
+    /// the command could not be run, did not finish in time, or was cut off
+    /// before its exit status. Asked again, it may well answer.
+    Unanswered {
         reason: String,
     },
     /// Asked to restart a server this machine does not have. Nothing was
@@ -593,6 +599,11 @@ impl std::fmt::Display for InstallError {
                 write!(f, "could not write {path} on the remote machine: {reason}")
             }
             Self::Launch { reason } => write!(f, "the remote tty7-server did not start: {reason}"),
+            Self::Unanswered { reason } => write!(
+                f,
+                "could not hear which dialect the uploaded tty7-server speaks: {reason}; \
+                 nothing was installed"
+            ),
             Self::NoServerToRestart { host, path } => write!(
                 f,
                 "{host} has no tty7-server at {path} to start, so nothing was stopped; install \
@@ -1011,9 +1022,10 @@ impl<'a> Installer<'a> {
         self.ask_protocol(platform, exe).ok().flatten()
     }
 
-    /// What `exe` says it speaks: `Err` when the question did not reach it
-    /// (the command could not be run over SSH), `Ok(None)` when it ran and did
-    /// not answer as a server of any dialect.
+    /// What `exe` says it speaks: `Err` when no answer was heard (the command
+    /// could not be run, did not finish in time, or was cut off before its
+    /// exit status: the connection dropped, a signal), `Ok(None)` when it
+    /// exited and did not answer as a server of any dialect.
     fn ask_protocol(
         &self,
         platform: RemotePlatform,
@@ -1024,10 +1036,11 @@ impl<'a> Installer<'a> {
             RemotePlatform::Windows => windows_host::protocol_command(exe),
         };
         let out = self.ops.run(&cmd)?;
-        if !out.success() {
-            return Ok(None);
+        match out.status {
+            None => Err(out.failure_reason()),
+            Some(0) => Ok(RemoteProtocol::parse(&out.stdout)),
+            Some(_) => Ok(None),
         }
-        Ok(RemoteProtocol::parse(&out.stdout))
     }
 
     /// The running server's image, in the same spelling as the paths the
@@ -1122,12 +1135,7 @@ impl<'a> Installer<'a> {
             asked => {
                 let _ = self.ops.remove_file(&temp);
                 return Err(match asked {
-                    // The question did not reach the upload: no answer, and
-                    // asked again it may well get one.
-                    Err(reason) => InstallError::Probe(format!(
-                        "could not ask the uploaded tty7-server which dialect it speaks: \
-                         {reason}"
-                    )),
+                    Err(reason) => InstallError::Unanswered { reason },
                     Ok(spoke) => InstallError::DialectMismatch {
                         origin: asset_origin,
                         wanted: self.dialect.clone(),

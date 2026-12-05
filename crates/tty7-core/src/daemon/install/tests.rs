@@ -55,9 +55,8 @@ struct FakeRemote {
     dies_with: Option<(String, String)>,
     speaks: Mutex<HashMap<String, RemoteProtocol>>,
     installed_speaks: Option<RemoteProtocol>,
-    /// Asking an upload which dialect it speaks fails before it runs: the SSH
-    /// channel closed under the command.
-    upload_unasked: bool,
+    /// Asking an upload which dialect it speaks hears no answer.
+    upload_unheard: Option<Unheard>,
     /// The stop command comes back as a failure and the daemon keeps serving —
     /// a login shell that could not read the script, which is the shape the
     /// no-`/proc` bug took on every Mac.
@@ -97,7 +96,7 @@ impl FakeRemote {
             dies_with: None,
             speaks: Mutex::new(HashMap::new()),
             installed_speaks: Some(ours()),
-            upload_unasked: false,
+            upload_unheard: None,
             stop_fails: false,
             terminate_misses: false,
             sftp_reads: Mutex::new(0),
@@ -154,8 +153,8 @@ impl FakeRemote {
         self
     }
 
-    fn losing_the_channel_to_the_upload(mut self) -> Self {
-        self.upload_unasked = true;
+    fn not_heard_from_the_upload(mut self, how: Unheard) -> Self {
+        self.upload_unheard = Some(how);
         self
     }
 
@@ -252,8 +251,18 @@ impl RemoteOps for FakeRemote {
         }
         if let Some(exe) = cmd.strip_suffix(&format!(" {PROTOCOL_FLAG}")) {
             let exe = exe.trim_matches('\'');
-            if self.upload_unasked && exe == temp() {
-                return Err("the SSH channel closed".into());
+            if exe == temp() {
+                match self.upload_unheard {
+                    Some(Unheard::NotRun) => return Err("could not open a command channel".into()),
+                    Some(Unheard::CutOff) => {
+                        return Ok(ExecOutput {
+                            status: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    None => {}
+                }
             }
             return match self.speaks.lock().unwrap().get(exe) {
                 Some(spoken) => ok(&serde_json::to_string(spoken).unwrap()),
@@ -2497,6 +2506,12 @@ fn each_install_stop_reads_as_itself_and_nothing_else_as_one() {
             None,
         ),
         (
+            InstallError::Unanswered {
+                reason: "the command was killed before it reported a status".into(),
+            },
+            None,
+        ),
+        (
             InstallError::NoServerToRestart {
                 host: "fresh-box".into(),
                 path: BINARY.into(),
@@ -3064,32 +3079,41 @@ fn an_upload_that_cannot_answer_is_not_published() {
     );
 }
 
-/// An upload the dialect question never reached has said nothing: not a
-/// mismatch, and not a stop, since asked again it may well answer.
+/// How an upload's answer can go unheard.
+#[derive(Debug, Clone, Copy)]
+enum Unheard {
+    /// The command never ran: no channel for it.
+    NotRun,
+    /// It ran and was cut off before its exit status: the connection
+    /// dropped under it, or a signal ended it.
+    CutOff,
+}
+
+/// An upload whose answer was never heard has said nothing: not a mismatch,
+/// and not a stop, since asked again it may well answer.
 #[test]
-fn an_upload_that_could_not_be_asked_is_not_published_and_is_tried_again() {
-    let remote = FakeRemote::new().losing_the_channel_to_the_upload();
-    let release = FakeRelease::new();
-    let user = FakeUser::approving();
+fn an_upload_not_heard_from_is_not_published_and_is_tried_again() {
+    for how in [Unheard::NotRun, Unheard::CutOff] {
+        let remote = FakeRemote::new().not_heard_from_the_upload(how);
+        let release = FakeRelease::new();
+        let user = FakeUser::approving();
 
-    let err = installer(&remote, &release, &user, "me@flaky-box:22")
-        .run()
-        .unwrap_err();
+        let err = installer(&remote, &release, &user, "me@flaky-box:22")
+            .run()
+            .unwrap_err();
 
-    match &err {
-        InstallError::Probe(reason) => assert!(
-            reason.contains("the SSH channel closed"),
-            "the reason is kept: {reason}"
-        ),
-        other => panic!("expected a probe that did not answer, got {other}"),
+        assert!(
+            matches!(err, InstallError::Unanswered { .. }),
+            "{how:?}: expected no answer heard, got {err}"
+        );
+        assert!(remote.file(BINARY).is_none(), "{how:?}");
+        assert!(
+            remote.file(&temp()).is_none(),
+            "{how:?}: and the staged file is cleaned up"
+        );
+        let carried = io::Error::from(err).to_string();
+        assert_eq!(InstallStop::of(&carried), None, "{how:?}: {carried}");
     }
-    assert!(remote.file(BINARY).is_none());
-    assert!(
-        remote.file(&temp()).is_none(),
-        "and the staged file is cleaned up"
-    );
-    let carried = io::Error::from(err).to_string();
-    assert_eq!(InstallStop::of(&carried), None, "{carried}");
 }
 
 #[test]
