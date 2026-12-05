@@ -469,12 +469,50 @@ pub fn take_mismatched_remote_daemons() -> Vec<MismatchedRemoteDaemon> {
 /// someone puts one there, from a machine that could not be reached.
 pub const MISSING_SERVER: &str = "this build of tty7 downloads no tty7-server";
 
-/// Whether a failure is [`InstallError::MissingBundled`], seen from wherever
-/// it ended up: route ack, `io::Error`, and a localised wrapper around the
-/// outside. It asks whether the message carries the marker, as
-/// `ssh::is_auth_declined` and `control::is_dialect_refusal` do with theirs.
-pub fn is_missing_server(message: &str) -> bool {
-    message.contains(MISSING_SERVER)
+/// How [`InstallError::DialectMismatch`] begins: a server on this computer for
+/// the machine, but not one tty7's server here can speak to.
+pub const MISMATCHED_SERVER: &str = "tty7's server on this computer needs a tty7-server speaking";
+
+/// How [`InstallError::Unsupported`] begins, whichever way the machine was
+/// refused.
+pub const UNSUPPORTED_MACHINE: &str = "cannot pick a tty7-server for this machine";
+
+/// How [`InstallError::Declined`] begins. It is also what an install prompt
+/// that nobody answered in time comes to, so it does not say anyone said no.
+pub const NOT_CONFIRMED: &str = "installing tty7-server was not confirmed";
+
+/// The ways an install stops that the same attempt, made again, stops the same
+/// way. What changes the answer is something done on this computer, or a
+/// person saying yes, so a caller that retries on a clock (the workspace
+/// supervisor) waits for the user instead, and says which it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStop {
+    /// [`InstallError::MissingBundled`]: no server here for that machine.
+    MissingServer,
+    /// [`InstallError::DialectMismatch`]: a server here, of the wrong dialect.
+    MismatchedServer,
+    /// [`InstallError::Unsupported`]: no server for that kind of machine.
+    UnsupportedMachine,
+    /// [`InstallError::Declined`]: the install prompt was not answered yes.
+    NotConfirmed,
+}
+
+impl InstallStop {
+    /// Which of them a failure is, seen from wherever it ended up: route ack,
+    /// `io::Error`, and a localised wrapper around the outside. It asks
+    /// whether the message carries the marker its error begins with, as
+    /// `ssh::is_auth_declined` and `control::is_dialect_refusal` do with
+    /// theirs.
+    pub fn of(message: &str) -> Option<Self> {
+        [
+            (MISSING_SERVER, Self::MissingServer),
+            (MISMATCHED_SERVER, Self::MismatchedServer),
+            (UNSUPPORTED_MACHINE, Self::UnsupportedMachine),
+            (NOT_CONFIRMED, Self::NotConfirmed),
+        ]
+        .into_iter()
+        .find_map(|(marker, stop)| message.contains(marker).then_some(stop))
+    }
 }
 
 #[derive(Debug)]
@@ -519,7 +557,7 @@ impl std::fmt::Display for InstallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Probe(reason) => write!(f, "could not identify the remote machine: {reason}"),
-            Self::Unsupported(target) => write!(f, "{target}"),
+            Self::Unsupported(target) => write!(f, "{UNSUPPORTED_MACHINE}: {target}"),
             Self::NoHome(reason) => {
                 write!(f, "could not resolve the remote home directory: {reason}")
             }
@@ -542,7 +580,7 @@ impl std::fmt::Display for InstallError {
             ),
             Self::Declined { host, path } => write!(
                 f,
-                "installing tty7-server at {path} on {host} was not confirmed; nothing was written"
+                "{NOT_CONFIRMED}, so nothing was written to {path} on {host}"
             ),
             Self::Write { path, reason } => {
                 write!(f, "could not write {path} on the remote machine: {reason}")
@@ -564,9 +602,9 @@ impl std::fmt::Display for InstallError {
                 };
                 write!(
                     f,
-                    "tty7's server on this computer needs a tty7-server speaking control v{} \
-                     and protocol v{}, but {origin} speaks {spoken}; nothing was installed. \
-                     Point {} at a directory holding a matching server binary.",
+                    "{MISMATCHED_SERVER} control v{} and protocol v{}, but {origin} speaks \
+                     {spoken}; nothing was installed. Point {} at a directory holding a \
+                     matching server binary.",
                     wanted.control,
                     wanted.protocol,
                     wsl::BUNDLED_DIR_ENV,

@@ -1418,8 +1418,8 @@ pub(crate) struct RemoteLinks {
     held_before: std::collections::HashSet<WorkspaceId>,
     /// Machines the pump leaves alone until a person asks for them again:
     /// disconnected from the switcher, an authentication the user closed the
-    /// sheet on rather than answered (#820), or no server on this computer to
-    /// install there (tty7-315).
+    /// sheet on rather than answered (#820), or an install that stopped short
+    /// of anything a retry gets past (tty7-315, tty7-91d.33).
     suspended: std::collections::HashSet<HostId>,
     instances: std::collections::HashMap<HostId, String>,
     #[allow(
@@ -2364,17 +2364,22 @@ fn finish_attempt(
             // Suspend the machine instead: the strip says why and offers
             // Retry, which is the user asking to be asked again.
             let declined = !parked && crate::daemon::ssh::is_auth_declined(&e);
-            // No server on this computer to install there. Every attempt
-            // finds the same until someone puts one where the message says,
-            // so it waits like a declined prompt, and Retry is that someone
-            // saying it is done. Each attempt it would make also probes the
-            // machine over SSH again.
-            let missing = !parked && !declined && crate::daemon::install::is_missing_server(&e);
-            // Both wait for the user rather than the clock.
-            let waits = declined || missing;
+            // The install stopped: no server on this computer to install
+            // there, or none tty7's server here speaks to, or a machine no
+            // server runs on, or an install nobody confirmed. Every attempt
+            // finds the same until someone changes something here or says
+            // yes, so it waits like a declined prompt, and Retry is that
+            // someone saying it is done. Each attempt it would make also
+            // probes the machine over SSH again — and with a server of the
+            // wrong dialect, uploads it there and deletes it again.
+            let stopped = (!parked && !declined)
+                .then(|| crate::daemon::install::InstallStop::of(&e))
+                .flatten();
+            // All of them wait for the user rather than the clock.
+            let waits = declined || stopped.is_some();
             if parked {
                 log::warn!("{label} is served by a build this one cannot speak to: {e}");
-            } else if missing {
+            } else if stopped.is_some() {
                 log::warn!("not reconnecting to {label} until asked: {e}");
             } else if declined {
                 log::info!("not reconnecting to {label}: {e}");
@@ -3897,28 +3902,53 @@ mod tests {
         )
     }
 
-    /// What `connect_blocking` hands back when this computer has no server to
-    /// install on the machine, as the installer words it.
-    fn a_missing_server() -> String {
-        let error = crate::daemon::install::InstallError::MissingBundled {
-            asset: "tty7-server-linux-x86_64-musl",
-            searched: vec!["/opt/tty7/server".into()],
-        };
-        remote_connect::route_failure("build-box", &std::io::Error::from(error).to_string())
+    /// What `connect_blocking` hands back for each way an install stops and
+    /// waits for the user, as the installer words it and the route ack
+    /// carries it: no server here for `machine`, none tty7's server here
+    /// speaks to, a machine no server runs on, and an install not confirmed.
+    fn install_stops(machine: &str) -> [String; 4] {
+        use crate::daemon::install::{InstallError, RemoteProtocol, UnsupportedTarget};
+        [
+            InstallError::MissingBundled {
+                asset: "tty7-server-linux-x86_64-musl",
+                searched: vec!["/opt/tty7/server".into()],
+            },
+            InstallError::DialectMismatch {
+                origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
+                wanted: RemoteProtocol::of_this_build(),
+                spoke: None,
+            },
+            InstallError::Unsupported(UnsupportedTarget::UnknownMachine {
+                raw: "Linux riscv64".into(),
+            }),
+            InstallError::Declined {
+                host: machine.into(),
+                path: "/home/me/.local/share/tty7/bin/tty7-server".into(),
+            },
+        ]
+        .map(|error| {
+            remote_connect::route_failure(machine, &std::io::Error::from(error).to_string())
+        })
     }
 
-    /// Not "could not reach": the machine answered, and what is missing is
-    /// here.
+    /// Not "could not reach": the machine answered, and what stopped the
+    /// install is here, or the kind of machine it is, or a prompt nobody said
+    /// yes to.
     #[test]
-    fn a_missing_server_here_is_not_a_machine_out_of_reach() {
-        let missing = a_missing_server();
+    fn an_install_that_stopped_is_not_a_machine_out_of_reach() {
+        let stops = install_stops("build-box");
+        for (said, opening) in stops.iter().zip([
+            "no tty7-server to install on build-box: ",
+            "no matching tty7-server to install on build-box: ",
+            "build-box is not supported: ",
+            "tty7-server not installed on build-box: ",
+        ]) {
+            assert!(said.starts_with(opening), "{said}");
+        }
         assert!(
-            missing.starts_with("no tty7-server to install on build-box: "),
-            "{missing}"
-        );
-        assert!(
-            missing.contains("/opt/tty7/server"),
-            "where it looked: {missing}"
+            stops[0].contains("/opt/tty7/server"),
+            "where it looked: {}",
+            stops[0]
         );
         assert!(
             remote_connect::route_failure("build-box", "connection refused")
@@ -3927,63 +3957,82 @@ mod tests {
         );
     }
 
-    /// tty7-315. With no server on this computer for the machine, every
+    /// tty7-315, tty7-91d.33. When the install stops — no server on this
+    /// computer for the machine, none of a dialect tty7's server here speaks,
+    /// a machine no server runs on, or an install nobody confirmed — every
     /// attempt fails the same way and probes the machine over SSH again, every
-    /// thirty seconds, until someone puts one there. It waits for Retry instead.
+    /// thirty seconds, until someone changes something. It waits for Retry
+    /// instead.
     #[gpui::test]
-    fn a_missing_server_here_stops_the_reconnect_clock(cx: &mut gpui::TestAppContext) {
+    fn an_install_that_stopped_stops_the_reconnect_clock(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::core::config::pin_test_config_dir();
             cx.set_global(crate::core::config::Config::default());
             crate::ui::windows::WindowRegistry::init(cx);
 
-            let (host, target) = resolvable_machine("build-box");
-            let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
-                target.clone(),
-                WorkspaceId::new(),
-            ));
-            entry.open = true;
-            let id = entry.id;
+            let mut views = Vec::new();
+            let mut machines = Vec::new();
+            for (i, name) in ["missing-box", "mismatched-box", "riscv-box", "fresh-box"]
+                .into_iter()
+                .enumerate()
+            {
+                let (host, target) = resolvable_machine(name);
+                let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
+                    target.clone(),
+                    WorkspaceId::new(),
+                ));
+                entry.open = true;
+                machines.push((host, target, entry.id, install_stops(name)[i].clone()));
+                views.push(entry);
+            }
             WorkspaceStore::install_for_test(
                 cx,
                 crate::core::session::WindowViews {
-                    views: vec![entry],
+                    views,
                     active: None,
                 },
             );
 
-            finish_attempt(cx, host, &target, Err(a_missing_server()));
-            let after = RemoteLinks::status_of(cx, id);
-            assert!(
-                matches!(&after, Some(RemoteStatus::Failed(e)) if *e == a_missing_server()),
-                "it says what is missing and waits: {after:?}"
-            );
+            for (host, target, id, error) in &machines {
+                finish_attempt(cx, *host, target, Err(error.clone()));
+                let after = RemoteLinks::status_of(cx, *id);
+                assert!(
+                    matches!(&after, Some(RemoteStatus::Failed(e)) if e == error),
+                    "it says why and waits: {after:?}"
+                );
+            }
             for _ in 0..4 {
                 pump_tick(cx);
             }
-            let link = cx.default_global::<RemoteLinks>().machines.get(&host);
-            let link = link.expect("the machine is still known");
-            assert!(
-                matches!(link.state, LinkState::Failed(_)),
-                "four ticks later it has not tried again"
-            );
-            assert!(!link.attempting, "and nothing is dialling behind it");
-            assert_eq!(link.backoff.attempt(), 0, "and no attempt was counted");
+            for (host, _, _, error) in &machines {
+                let link = cx.default_global::<RemoteLinks>().machines.get(host);
+                let link = link.expect("the machine is still known");
+                assert!(
+                    matches!(link.state, LinkState::Failed(_)),
+                    "four ticks later it has not tried again: {error}"
+                );
+                assert!(!link.attempting, "and nothing is dialling behind it");
+                assert_eq!(link.backoff.attempt(), 0, "and no attempt was counted");
+                assert_eq!(
+                    RemoteStatus::Failed(error.clone()).action_label(),
+                    Some(t(L10nKey::RemoteActionRetry)),
+                    "the strip offers Retry, for once it is seen to"
+                );
+            }
 
-            assert_eq!(
-                RemoteStatus::Failed(a_missing_server()).action_label(),
-                Some(t(L10nKey::RemoteActionRetry)),
-                "the strip offers Retry, for once the server is there"
-            );
-            RemoteLinks::retry_now(cx, id);
+            for (_, _, id, _) in &machines {
+                RemoteLinks::retry_now(cx, *id);
+            }
             pump_tick(cx);
-            assert!(
-                cx.default_global::<RemoteLinks>()
-                    .machines
-                    .get(&host)
-                    .is_some_and(|l| l.attempting),
-                "Retry dials again on the next tick"
-            );
+            for (host, _, _, error) in &machines {
+                assert!(
+                    cx.default_global::<RemoteLinks>()
+                        .machines
+                        .get(host)
+                        .is_some_and(|l| l.attempting),
+                    "Retry dials again on the next tick: {error}"
+                );
+            }
         });
     }
 

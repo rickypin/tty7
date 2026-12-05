@@ -1540,6 +1540,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::RemoteHostUnreachable => "无法连接到 {machine}：{error}",
         L10nKey::RemoteServerMissingHere => "没有可装到 {machine} 上的 tty7 server：{error}",
+        L10nKey::RemoteServerMismatchedHere => {
+            "没有可装到 {machine} 上的匹配的 tty7 server：{error}"
+        }
+        L10nKey::RemoteMachineUnsupported => "不支持 {machine}：{error}",
+        L10nKey::RemoteInstallNotConfirmed => "未在 {machine} 上安装 tty7 server：{error}",
         L10nKey::RemoteInstallTitle => "在“{machine}”上安装 tty7 server？",
         L10nKey::RemoteInstallDetail => {
             "tty7 会将其 server 二进制文件写入 {machine}，以便本机可以在那里托管\

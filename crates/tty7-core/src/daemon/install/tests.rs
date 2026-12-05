@@ -781,6 +781,12 @@ fn declining_installs_nothing() {
     );
     assert!(remote.writes().is_empty());
     assert!(remote.file(BINARY).is_none());
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::NotConfirmed),
+        "{carried}"
+    );
 }
 
 #[test]
@@ -887,6 +893,12 @@ fn an_unsupported_machine_is_refused_before_any_work() {
         assert!(err.to_string().contains(uname), "the refusal quotes itself");
         assert!(release.fetched().is_empty(), "nothing downloaded");
         assert!(remote.writes().is_empty(), "nothing written");
+        let carried = io::Error::from(err).to_string();
+        assert_eq!(
+            InstallStop::of(&carried),
+            Some(InstallStop::UnsupportedMachine),
+            "{carried}"
+        );
     }
 }
 
@@ -2221,36 +2233,96 @@ fn an_install_with_no_server_on_this_computer_stops_and_says_where_it_looked() {
     // How the window tells it from a machine it could not reach, after the
     // route ack and the `io::Error` it travels in.
     let carried = io::Error::from(err).to_string();
-    assert!(is_missing_server(&carried), "{carried}");
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::MissingServer),
+        "{carried}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only a server missing on this computer reads as one: the other ways an
-/// install stops are each something else to do.
+/// Each way an install stops that waits for the user reads as itself, and
+/// every other way an install fails as none of them: those are a machine to
+/// try again.
 #[test]
-fn only_a_missing_server_here_reads_as_one() {
-    for other in [
-        InstallError::Probe("connection reset".into()),
-        InstallError::NoHome("no HOME".into()),
-        InstallError::Declined {
-            host: "fresh-box".into(),
-            path: BINARY.into(),
+fn each_install_stop_reads_as_itself_and_nothing_else_as_one() {
+    let unsupported = [
+        UnsupportedTarget::UnsupportedSystem {
+            raw: "FreeBSD amd64".into(),
         },
-        InstallError::Launch {
-            reason: "it exited".into(),
+        UnsupportedTarget::UnknownMachine {
+            raw: "Linux riscv64".into(),
         },
-        InstallError::NoServerToRestart {
-            host: "fresh-box".into(),
-            path: BINARY.into(),
-        },
-        // The nearest wording: a server here, of the wrong dialect.
-        InstallError::DialectMismatch {
-            origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
-            wanted: RemoteProtocol::of_this_build(),
-            spoke: None,
-        },
-    ] {
-        assert!(!is_missing_server(&other.to_string()), "{other}");
+        UnsupportedTarget::UnknownWindowsMachine { raw: "x86".into() },
+        UnsupportedTarget::Unparseable { raw: String::new() },
+    ];
+    let cases = [
+        (
+            InstallError::MissingBundled {
+                asset: ASSET_LINUX_X86_64,
+                searched: vec!["/opt/tty7/server".into()],
+            },
+            Some(InstallStop::MissingServer),
+        ),
+        (
+            InstallError::DialectMismatch {
+                origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
+                wanted: RemoteProtocol::of_this_build(),
+                spoke: None,
+            },
+            Some(InstallStop::MismatchedServer),
+        ),
+        (
+            InstallError::DialectMismatch {
+                origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
+                wanted: RemoteProtocol::of_this_build(),
+                spoke: Some(RemoteProtocol {
+                    control: CONTROL - 1,
+                    ..ours()
+                }),
+            },
+            Some(InstallStop::MismatchedServer),
+        ),
+        (
+            InstallError::Declined {
+                host: "fresh-box".into(),
+                path: BINARY.into(),
+            },
+            Some(InstallStop::NotConfirmed),
+        ),
+        (InstallError::Probe("connection reset".into()), None),
+        (InstallError::NoHome("no HOME".into()), None),
+        (
+            InstallError::Write {
+                path: BINARY.into(),
+                reason: "disk full".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::Launch {
+                reason: "it exited".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::NoServerToRestart {
+                host: "fresh-box".into(),
+                path: BINARY.into(),
+            },
+            None,
+        ),
+    ]
+    .into_iter()
+    .chain(unsupported.into_iter().map(|target| {
+        (
+            InstallError::Unsupported(target),
+            Some(InstallStop::UnsupportedMachine),
+        )
+    }));
+    for (error, stop) in cases {
+        let carried = io::Error::from(error).to_string();
+        assert_eq!(InstallStop::of(&carried), stop, "{carried}");
     }
 }
 
@@ -2787,6 +2859,12 @@ fn an_upload_that_cannot_answer_is_not_published() {
     );
     assert!(remote.file(BINARY).is_none());
     names_the_server_here(&err);
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::MismatchedServer),
+        "{carried}"
+    );
 }
 
 #[test]

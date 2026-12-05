@@ -338,14 +338,19 @@ pub struct Connected {
 }
 
 /// What the strip says when the local daemon could not open a route to
-/// `label`. Mostly the machine could not be reached; but when it was, and
-/// what is missing is a server on this computer to install there, saying it
-/// could not be reached sends the user to look at the wrong machine.
+/// `label`. Mostly the machine could not be reached; but when it was, and the
+/// install stopped — no server on this computer for it, none that tty7's
+/// server here speaks to, a machine no server runs on, or an install nobody
+/// confirmed — saying it could not be reached sends the user to look at the
+/// wrong machine, or for the wrong thing.
 pub(crate) fn route_failure(label: &str, error: &str) -> String {
-    let key = if crate::daemon::install::is_missing_server(error) {
-        L10nKey::RemoteServerMissingHere
-    } else {
-        L10nKey::RemoteHostUnreachable
+    use crate::daemon::install::InstallStop;
+    let key = match InstallStop::of(error) {
+        Some(InstallStop::MissingServer) => L10nKey::RemoteServerMissingHere,
+        Some(InstallStop::MismatchedServer) => L10nKey::RemoteServerMismatchedHere,
+        Some(InstallStop::UnsupportedMachine) => L10nKey::RemoteMachineUnsupported,
+        Some(InstallStop::NotConfirmed) => L10nKey::RemoteInstallNotConfirmed,
+        None => L10nKey::RemoteHostUnreachable,
     };
     t_fmt(key, &[("machine", label), ("error", error)])
 }
