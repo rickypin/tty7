@@ -53,16 +53,20 @@ allow = [
 ]
 confidence-threshold = 0.8
 exceptions = [
-    # Zed's logging and tracing crates declare GPL-3.0-or-later, and gpui
-    # depends on them, as it does upstream: gpui -> sum_tree -> ztracing ->
-    # zlog. ztracing_macro is a proc macro and runs only at build time;
-    # ztracing calls into zlog only when built with `--cfg ztracing`, which
-    # its build script sets when ZTRACING or ZTRACING_WITH_MEMORY is in the
-    # build environment, as it is in none of tty7's builds. Whether any of
-    # their code ends up in a tty7 binary, and what that means for handing one
-    # to someone else, is to be settled before tty7 binaries are distributed.
-    # Pinned to the version reviewed, so a new one is looked at again. Not
-    # taken on for anything new.
+    # Zed's logging and tracing crates declare GPL-3.0-or-later at the zed
+    # revision gpui is pinned to, and gpui depends on them, as it does
+    # upstream: gpui -> sum_tree -> ztracing -> zlog. None of their code is
+    # in a tty7 binary. ztracing_macro is a proc macro: it runs only at build
+    # time, and hands back the item it is given. ztracing calls into zlog
+    # only when built with `--cfg ztracing`, which its build script sets when
+    # ZTRACING or ZTRACING_WITH_MEMORY is in the build environment, as it is
+    # in none of tty7's builds (a release build must keep them out); without
+    # it ztracing is an empty `Span` and an empty `init`, and a debug build of
+    # the app has no zlog or ztracing symbol in it. Zed has since relicensed
+    # all three under Apache-2.0 (zed-industries/zed#63573, which changed
+    # only their license fields and files), so these exceptions go when the
+    # zed revision moves past that change. Pinned to the version reviewed, so
+    # a new one is looked at again. Not taken on for anything new.
     { allow = ["GPL-3.0-or-later"], crate = "zlog@0.1.0" },
     { allow = ["GPL-3.0-or-later"], crate = "ztracing@0.1.0" },
     { allow = ["GPL-3.0-or-later"], crate = "ztracing_macro@0.1.0" },

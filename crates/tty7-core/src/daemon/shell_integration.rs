@@ -855,14 +855,68 @@ fn is_msys_bash(program: &str) -> bool {
     !(dir == system_root || dir.starts_with(&format!("{system_root}\\")))
 }
 
+/// A directory for one pane's startup files that no other pane is using,
+/// under the temp directory and named `{prefix}{pid}-{random}`. The pane
+/// removes it, contents and all, when it closes.
+///
+/// The pid does not tell panes apart, and neither does a count kept in
+/// memory. A handoff `exec`s the new build into the same pid and the count
+/// starts again at 0 there, while the panes carried across still use the
+/// directories the old image numbered from 0. Named by that count and made
+/// with `create_dir_all`, the next pane opened with the same shell could get
+/// one of those directories and write its rc files over the carried pane's,
+/// and whichever of the two
+/// closed first deleted the directory the other was still using, from under
+/// a shell that could still be reading its startup files there. So the name
+/// ends in random bits, and the directory is made by `create_dir`, which
+/// fails rather than hand out one that is already there; a name that is
+/// taken is drawn again.
+///
+/// Random, and on unix open to this user only, the directory is also one
+/// that another account sharing `/tmp` can neither make ahead of time nor
+/// write in.
 fn throwaway_dir(prefix: &str) -> Option<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut dir = std::env::temp_dir();
-    dir.push(format!("{prefix}{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    let pid = std::process::id();
+    fresh_dir_in(&std::env::temp_dir(), || {
+        format!("{prefix}{pid}-{}", uuid::Uuid::new_v4().simple())
+    })
+}
+
+/// Makes `parent/name()` and hands it back, asking for another name while
+/// the one drawn is already there. Only so many draws are made: random names
+/// that keep colliding mean something other than chance is choosing them,
+/// and the pane does without integration rather than wait on it.
+fn fresh_dir_in(parent: &Path, mut name: impl FnMut() -> String) -> Option<PathBuf> {
+    const DRAWS: usize = 8;
+    // A TMPDIR naming a directory that is not there is made first, so that
+    // the pane still gets its integration. The parent may be found already
+    // there; the pane's own directory never may.
+    let _ = std::fs::create_dir_all(parent);
+    for _ in 0..DRAWS {
+        let dir = parent.join(name());
+        match create_private_dir(&dir) {
+            Ok(()) => return Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// `create_dir`, with the directory open to this user only. Like
+/// `create_dir`, it fails with `AlreadyExists` on anything already at `dir`,
+/// a link included, rather than make do with it.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+/// On Windows the directory takes its access from the temp directory it is
+/// made in: the user's own, unless `TEMP` names somewhere shared.
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
 }
 
 fn setup_zsh() -> Option<Injection> {
@@ -3529,8 +3583,105 @@ mod tests {
                 .starts_with("tty7-test-")
         );
         assert!(a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for dir in [&a, &b] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{} is not private", dir.display());
+            }
+        }
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// The handoff case. The image before the `exec` named its panes'
+    /// directories by a count from 0 in this same pid, as upstream's builds
+    /// still do; here they are, rc files and all. A pane opened now must get
+    /// a directory of its own, and closing it must leave theirs alone.
+    #[test]
+    fn a_pane_opened_after_a_handoff_never_gets_a_carried_pane_s_dir() {
+        /// Removed however the test ends: they sit in the shared temp dir.
+        struct Carried(Vec<PathBuf>);
+        impl Drop for Carried {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let prefix = "tty7-handoff-test-";
+        let pid = std::process::id();
+        let carried = Carried(
+            (0..64)
+                .map(|seq| {
+                    let dir = std::env::temp_dir().join(format!("{prefix}{pid}-{seq}"));
+                    std::fs::create_dir_all(&dir).expect("carried dir");
+                    std::fs::write(dir.join(".zshrc"), format!("carried {seq}\n")).expect("rc");
+                    dir
+                })
+                .collect(),
+        );
+
+        for _ in 0..8 {
+            let dir = throwaway_dir(prefix).expect("a fresh dir");
+            assert!(
+                !carried.0.contains(&dir),
+                "handed out {}, which a carried pane is using",
+                dir.display()
+            );
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                0,
+                "{} was not made by this call",
+                dir.display()
+            );
+            std::fs::write(dir.join(".zshrc"), "new pane\n").expect("rc");
+            std::fs::remove_dir_all(&dir).expect("the new pane closes");
+        }
+
+        for (seq, dir) in carried.0.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(".zshrc")).ok(),
+                Some(format!("carried {seq}\n")),
+                "{} was overwritten or removed",
+                dir.display()
+            );
+        }
+    }
+
+    /// Whatever is already at a drawn name, a directory with someone's files
+    /// in it or a link to one, is passed over for the next name, and draws
+    /// that never stop colliding end in no directory rather than a shared one.
+    #[test]
+    fn fresh_dir_in_draws_again_rather_than_use_what_is_there() {
+        let parent = throwaway_dir("tty7-fresh-test-").expect("parent");
+        let taken = parent.join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("rc"), "theirs").unwrap();
+        let mut names = vec!["mine".to_string(), "taken".to_string()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&taken, parent.join("link")).unwrap();
+            names.push("link".to_string());
+        }
+
+        let mine = fresh_dir_in(&parent, || names.pop().unwrap()).expect("a fresh dir");
+        assert_eq!(mine, parent.join("mine"));
+        assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(taken.join("rc")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 1);
+
+        let mut draws = 0;
+        let none = fresh_dir_in(&parent, || {
+            draws += 1;
+            "taken".to_string()
+        });
+        assert_eq!(none, None);
+        assert!(draws > 1, "a taken name is drawn again");
+        assert_eq!(std::fs::read_to_string(taken.join("rc")).unwrap(), "theirs");
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
