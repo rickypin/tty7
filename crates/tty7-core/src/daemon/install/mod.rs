@@ -1418,22 +1418,40 @@ impl<'a> Installer<'a> {
 /// that is an exact argument in `cmdline`, and through `ps` the `args` of the
 /// process have to be its `comm` followed by `--daemon`.
 ///
+/// And only the daemon of the far end's own config directory: the one that has
+/// its `daemon.lock` open, as every daemon that took its seat does for as long
+/// as it serves (upstream's since 26.8.2 included). Another directory's daemon
+/// — a test server, a second install, an older dialect left running beside ours
+/// — is not the one this connection talks to. Taken for it, it raised the
+/// mismatch prompt again and again: accepting restarts the far end's own daemon
+/// with [`STOP_INSTANCE_FLAG`], which leaves the other one where it was
+/// (tty7-91d.16). The directory is the one the daemon resolves in the same
+/// environment, `$TTY7_CONFIG_DIR` or else `~/.config/tty7`. On Linux a
+/// daemon's open files are held up to the lock with `test -ef`, listed by `ls`
+/// rather than a glob: another user's `fd` directory cannot be read, a glob
+/// over it matches nothing, and zsh will not run past that. Without `/proc`,
+/// `lsof -t` names the processes that have the lock open, looked for in
+/// `/usr/sbin`, where macOS keeps it, as well as on the session's `PATH` (or
+/// the usual one, with none); where there is no `lsof`, the first daemon is
+/// taken, as before.
+///
 /// The `/proc` glob lives *inside* the `[ -d /proc ]` arm on purpose. The far
 /// end runs these through the user's login shell, and zsh — the default on
 /// macOS — aborts the whole command line when a glob matches nothing, so with
 /// the loop at top level the trailing `true` never ran and every one of these
 /// was a silent no-op on every Mac. That is what left `restart_daemon` waiting
 /// out its ten seconds for a daemon nobody had asked to stop.
-const RUNNING_EXE_COMMAND: &str = r#"if [ -d /proc ]; then for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon || continue; printf '%s' "${e% (deleted)}"; break;; esac; done; else ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) printf '%s' "$e"; break;; esac;; esac; done; fi; true"#;
+const RUNNING_EXE_COMMAND: &str = r#"if [ -d /proc ]; then l="${TTY7_CONFIG_DIR:-$HOME/.config/tty7}/daemon.lock"; for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon || continue; ls "$p/fd" 2>/dev/null | (while read -r n; do [ "$p/fd/$n" -ef "$l" ] && exit 0; done; exit 1) || continue; printf '%s' "${e% (deleted)}"; break;; esac; done; else l="${TTY7_CONFIG_DIR:-$HOME/.config/tty7}/daemon.lock"; h=; PATH="${PATH:-/usr/bin:/bin}:/usr/sbin"; if command -v lsof >/dev/null 2>&1; then h=" $(lsof -t -- "$l" 2>/dev/null | tr '\n' ' ') "; fi; ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) case "${h:- $pid }" in *" $pid "*) printf '%s' "$e"; break;; esac;; esac;; esac; done; fi; true"#;
 
 /// How a unix far end whose server predates [`STOP_INSTANCE_FLAG`] is
 /// stopped, as every restart before the flag stopped it
-/// ([`Installer::cycle_daemon`]): [`RUNNING_EXE_COMMAND`]'s twin, signalling
-/// instead of printing — and signalling *every* daemon it finds rather than
-/// stopping at the first, so that an older dialect's daemon left running
-/// beside ours is stopped too. Every daemon on the machine, that is, whatever
-/// config directory it serves; [`STOP_INSTANCE_FLAG`] is what stops only the
-/// far end's own.
+/// ([`Installer::cycle_daemon`]): the same walk as [`RUNNING_EXE_COMMAND`],
+/// signalling instead of printing — and signalling *every* daemon it finds
+/// rather than stopping at the first, so that an older dialect's daemon left
+/// running beside ours is stopped too. Every daemon on the machine, that is,
+/// whatever config directory it serves, where the probe looks, when it can
+/// tell, only for the far end's own; [`STOP_INSTANCE_FLAG`] is what stops only
+/// that one.
 const TERMINATE_RUNNING_COMMAND: &str = r#"if [ -d /proc ]; then for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon && kill -TERM "${p#/proc/}" 2>/dev/null;; esac; done; else ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) kill -TERM "$pid" 2>/dev/null;; esac;; esac; done; fi; true"#;
 
 /// Starts the line [`Installer::quick_prove`]'s script prints once the server
