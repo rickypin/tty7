@@ -93,10 +93,20 @@ someone else*. Reconnection is automatic, except after a password prompt was
 closed, or when an install stopped for a reason that trying again would not
 change: no server here to install, none here that matches, a machine no server
 is built for, or an install that was not confirmed. Those wait for **Retry**.
-Retry on a workspace that was reconnecting does not ask again whether to
-install: to be asked, choose **Connect** for that machine in the switcher. A
-workspace another client has claimed says so by name rather than fighting over
-it.
+
+A reconnect that has to install the server first (its folder on that machine
+was emptied, say) asks in a window with a workspace on that machine open, once
+that window has no other question up. It comes up unbidden, so there
+**Cancel** is the default: Return does not install. It waits three minutes for
+an answer, as the switcher's own prompt does, and then stops as not confirmed.
+With no such window open, it stops so without asking: **Connect** for that
+machine in the switcher asks. Saying **Install** to a prompt still on screen
+after the three minutes tries the machine again at once, as long as a workspace
+on it is still open or the switcher still shows the connect that asked, and
+that attempt installs without asking again.
+
+A workspace another client has claimed says so by name rather than fighting
+over it.
 
 ## Deleting a profile
 
