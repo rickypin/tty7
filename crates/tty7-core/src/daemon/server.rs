@@ -2275,7 +2275,10 @@ mod tests {
         reg.insert(broken.clone());
         reg.insert(starter.clone());
         broken.break_for_test();
-        assert!(broken.codex_candidate(CLIAgent::Codex).broken);
+        let read = broken.codex_candidate(CLIAgent::Codex);
+        assert!(read.broken && read.runs_codex, "{read:?}");
+        assert_eq!(read.session.as_deref(), Some("broken-session"));
+        assert_eq!(read.cwd.as_deref(), Some(std::path::Path::new("/")));
         assert!(!starter.codex_candidate(CLIAgent::Codex).broken);
         let report = |pane_id, pid, agent: &str, session: &str| ClientMsg::AgentEvent {
             pane_id,
