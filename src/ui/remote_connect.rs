@@ -630,35 +630,138 @@ pub fn human_bytes(n: u64) -> String {
 
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// An install waiting for someone to say whether to go ahead.
+///
+/// The attempt that asked waits [`CONSENT_TIMEOUT`] for the answer and then
+/// goes on as declined. The prompt it posted may still be on screen after
+/// that, and an answer given there has to know it came too late: see
+/// [`PendingInstall::answer`].
 pub struct PendingInstall {
     pub request: InstallRequest,
-    reply: std::sync::mpsc::SyncSender<InstallDecision>,
+    /// The machine the request is for, as the windows know it.
+    pub host: HostId,
+    slot: Arc<AnswerSlot>,
+}
+
+/// Where the answer goes. One lock for the answer and for the asker giving
+/// up, so an answer is either taken or known to be too late: never put down
+/// just as the asker leaves.
+#[derive(Default)]
+struct AnswerSlot {
+    state: Mutex<Answer>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Answer {
+    decision: Option<InstallDecision>,
+    /// The asker stopped waiting.
+    gone: bool,
 }
 
 impl PendingInstall {
-    pub fn answer(self, decision: InstallDecision) {
-        let _ = self.reply.send(decision);
+    fn new(request: InstallRequest, host: HostId) -> Self {
+        Self {
+            request,
+            host,
+            slot: Arc::default(),
+        }
+    }
+
+    /// Hands the attempt its answer: `false` when it had already stopped
+    /// waiting, and went on as declined.
+    pub fn answer(self, decision: InstallDecision) -> bool {
+        self.put(decision)
+    }
+
+    fn put(&self, decision: InstallDecision) -> bool {
+        let mut answer = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if answer.gone || answer.decision.is_some() {
+            return false;
+        }
+        answer.decision = Some(decision);
+        self.slot.ready.notify_all();
+        true
+    }
+
+    /// Nobody is waiting for this answer any more.
+    pub fn is_abandoned(&self) -> bool {
+        self.slot
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gone
+    }
+
+    /// Waits for the answer, at most `timeout`, and then stops waiting.
+    fn wait(slot: &AnswerSlot, timeout: Duration) -> InstallDecision {
+        let answer = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut answer, _) = slot
+            .ready
+            .wait_timeout_while(answer, timeout, |a| a.decision.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        answer.gone = true;
+        answer.decision.unwrap_or(InstallDecision::Decline)
+    }
+}
+
+/// A request dropped unanswered — its window closed under the prompt, say —
+/// is a no, now rather than when the wait runs out.
+impl Drop for PendingInstall {
+    fn drop(&mut self) {
+        self.put(InstallDecision::Decline);
     }
 }
 
 static MAILBOX: Mutex<Vec<PendingInstall>> = Mutex::new(Vec::new());
 
+/// Installs said yes to after the attempt that asked had stopped waiting,
+/// each with when. The next attempt at the same install takes its yes from
+/// here rather than asking again: the attempt it replaces asked the same
+/// question, and the answer to that one is yes.
+static APPROVED_LATE: Mutex<Vec<(InstallRequest, Instant)>> = Mutex::new(Vec::new());
+
+/// Keep a yes that came too late for the attempt that asked, for the next
+/// attempt at the same install: for three minutes from the answer, as long as
+/// an attempt waits for one.
+pub fn approve_late(request: InstallRequest) {
+    let mut approved = APPROVED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    approved.retain(|(_, at)| at.elapsed() < CONSENT_TIMEOUT);
+    approved.push((request, Instant::now()));
+}
+
+fn take_late_approval(request: &InstallRequest) -> bool {
+    let mut approved = APPROVED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    approved.retain(|(_, at)| at.elapsed() < CONSENT_TIMEOUT);
+    let Some(at) = approved.iter().position(|(r, _)| r == request) else {
+        return false;
+    };
+    approved.remove(at);
+    true
+}
+
+/// The machine an installer's `host` names, as the windows know it: the
+/// prompt is asked, and the progress drawn, in that machine's windows.
+fn machine_of(host: &str) -> HostId {
+    origin_host(host).unwrap_or_else(|| HostId::from_connection_key(host))
+}
+
 pub struct GuiInstallConfirm;
 
 impl InstallConfirm for GuiInstallConfirm {
     fn confirm(&self, request: &InstallRequest) -> InstallDecision {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if take_late_approval(request) {
+            return InstallDecision::Approve;
+        }
+        let pending = PendingInstall::new(request.clone(), machine_of(&request.host));
+        let slot = pending.slot.clone();
         {
             let Ok(mut mailbox) = MAILBOX.lock() else {
                 return InstallDecision::Decline;
             };
-            mailbox.push(PendingInstall {
-                request: request.clone(),
-                reply: tx,
-            });
+            mailbox.push(pending);
         }
-        rx.recv_timeout(CONSENT_TIMEOUT)
-            .unwrap_or(InstallDecision::Decline)
+        PendingInstall::wait(&slot, CONSENT_TIMEOUT)
     }
 }
 
@@ -668,7 +771,7 @@ pub struct GuiInstallProgress;
 
 impl InstallProgress for GuiInstallProgress {
     fn report(&self, host: &str, phase: InstallPhase) {
-        let id = origin_host(host).unwrap_or_else(|| HostId::from_connection_key(host));
+        let id = machine_of(host);
         let Ok(mut slots) = PROGRESS.lock() else {
             return;
         };
@@ -700,8 +803,81 @@ pub fn register(cx: &mut App) {
     let _ = HostLinks::len(cx);
 }
 
-pub fn take_pending_install() -> Option<PendingInstall> {
-    MAILBOX.lock().ok()?.pop()
+/// Every install waiting to be asked about, oldest first. Those whose
+/// attempt has stopped waiting are dropped here: shown, they would ask a
+/// question nobody is listening for the answer to.
+pub fn take_pending_installs() -> Vec<PendingInstall> {
+    let Ok(mut mailbox) = MAILBOX.lock() else {
+        return Vec::new();
+    };
+    let mut pending = std::mem::take(&mut *mailbox);
+    pending.retain(|p| !p.is_abandoned());
+    pending
+}
+
+#[cfg(test)]
+pub(crate) struct TestAsker(Arc<AnswerSlot>);
+
+#[cfg(test)]
+impl TestAsker {
+    /// Waits as the attempt does, for at most `timeout`, and then stops.
+    pub(crate) fn wait(&self, timeout: Duration) -> InstallDecision {
+        PendingInstall::wait(&self.0, timeout)
+    }
+}
+
+#[cfg(test)]
+impl PendingInstall {
+    pub(crate) fn for_test(request: InstallRequest, host: HostId) -> (Self, TestAsker) {
+        let pending = Self::new(request, host);
+        let asker = TestAsker(pending.slot.clone());
+        (pending, asker)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn post_pending_install(pending: PendingInstall) {
+    MAILBOX.lock().unwrap().push(pending);
+}
+
+/// Whether a late yes is kept for `request`, leaving it kept.
+#[cfg(test)]
+pub(crate) fn approved_late(request: &InstallRequest) -> bool {
+    APPROVED_LATE
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(r, _)| r == request)
+}
+
+/// Whether the mailbox holds a request for `host`.
+#[cfg(test)]
+pub(crate) fn install_waits_for(host: HostId) -> bool {
+    MAILBOX.lock().unwrap().iter().any(|p| p.host == host)
+}
+
+#[cfg(test)]
+pub(crate) fn install_request_for_test(host: &str) -> InstallRequest {
+    InstallRequest {
+        host: host.into(),
+        version: "0.9.1".into(),
+        asset: "tty7-server-linux-x86_64-musl",
+        source_url: "https://example.invalid/v0.9.1/tty7-server".into(),
+        remote_path: "/home/me/.local/share/tty7/bin/tty7-server-0.9.1".into(),
+        size_bytes: 9_437_184,
+        sha256: "abc123".into(),
+    }
+}
+
+/// Back in the mailbox, for a request no window could show yet.
+pub fn put_back_pending_installs(pending: Vec<PendingInstall>) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Ok(mut mailbox) = MAILBOX.lock() {
+        let newer = std::mem::replace(&mut *mailbox, pending);
+        mailbox.extend(newer);
+    }
 }
 
 pub struct PendingAuth {
@@ -994,15 +1170,7 @@ mod tests {
     }
 
     fn request() -> InstallRequest {
-        InstallRequest {
-            host: "me@build-box:22".into(),
-            version: "0.9.1".into(),
-            asset: "tty7-server-linux-x86_64-musl",
-            source_url: "https://example.invalid/v0.9.1/tty7-server".into(),
-            remote_path: "/home/me/.local/share/tty7/bin/tty7-server-0.9.1".into(),
-            size_bytes: 9_437_184,
-            sha256: "abc123".into(),
-        }
+        install_request_for_test("me@build-box:22")
     }
 
     fn refusal(peer: u32, ours: u32) -> String {
@@ -1156,42 +1324,124 @@ mod tests {
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
     }
 
+    /// A request dropped unanswered is a no at once, not when the wait runs
+    /// out.
     #[test]
     fn an_unanswered_install_request_declines() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let pending = PendingInstall {
-            request: request(),
-            reply: tx,
-        };
+        let (pending, asker) = PendingInstall::for_test(request(), HostId(1));
         drop(pending);
-        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        let started = Instant::now();
+        assert_eq!(
+            asker.wait(Duration::from_secs(30)),
+            InstallDecision::Decline
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn answering_an_install_request_delivers_the_decision() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        PendingInstall {
-            request: request(),
-            reply: tx,
-        }
-        .answer(InstallDecision::Approve);
-        assert_eq!(rx.recv().unwrap(), InstallDecision::Approve);
+        let (pending, asker) = PendingInstall::for_test(request(), HostId(1));
+        assert!(pending.answer(InstallDecision::Approve));
+        assert_eq!(
+            asker.wait(Duration::from_secs(30)),
+            InstallDecision::Approve
+        );
+    }
+
+    /// The prompt can outlast the wait. Its answer then has to know it came
+    /// too late, rather than go into a channel nobody reads.
+    #[test]
+    fn an_answer_after_the_wait_is_known_to_be_late() {
+        let (pending, asker) = PendingInstall::for_test(request(), HostId(1));
+        assert_eq!(
+            asker.wait(Duration::from_millis(1)),
+            InstallDecision::Decline
+        );
+        assert!(pending.is_abandoned());
+        assert!(!pending.answer(InstallDecision::Approve));
     }
 
     #[test]
     fn the_gui_handler_parks_the_request_for_the_ui_to_answer() {
-        while take_pending_install().is_some() {}
-        let handle = std::thread::spawn(|| GuiInstallConfirm.confirm(&request()));
+        let _turn = claim_mailbox();
+        drop(take_pending_installs());
+        // A machine no other test notes an origin for: the origins are
+        // shared by every test in this process.
+        let asked = install_request_for_test("me@park-box:22");
+        let handle = std::thread::spawn(move || GuiInstallConfirm.confirm(&asked));
         let pending = loop {
-            if let Some(p) = take_pending_install() {
+            let mut taken = take_pending_installs();
+            if let Some(p) = taken.pop() {
+                assert!(taken.is_empty());
                 break p;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(pending.request.host, "me@build-box:22");
-        assert!(take_pending_install().is_none(), "handed out twice");
-        pending.answer(InstallDecision::Approve);
+        assert_eq!(pending.request.host, "me@park-box:22");
+        assert_eq!(pending.host, HostId::from_connection_key("me@park-box:22"));
+        assert!(take_pending_installs().is_empty(), "handed out twice");
+        assert!(pending.answer(InstallDecision::Approve));
         assert_eq!(handle.join().unwrap(), InstallDecision::Approve);
+    }
+
+    /// tty7-91d.37: a request whose attempt has stopped waiting is not handed
+    /// out to be shown, and one still waited on is.
+    #[test]
+    fn a_request_nobody_waits_for_is_not_handed_out() {
+        let _turn = claim_mailbox();
+        drop(take_pending_installs());
+        let (stale, stale_asker) = PendingInstall::for_test(request(), HostId(0x9137));
+        let (live, _live_asker) = PendingInstall::for_test(request(), HostId(0x9137));
+        assert_eq!(
+            stale_asker.wait(Duration::from_millis(1)),
+            InstallDecision::Decline
+        );
+        post_pending_install(stale);
+        post_pending_install(live);
+        let taken = take_pending_installs();
+        assert_eq!(taken.len(), 1);
+        assert!(!taken[0].is_abandoned());
+    }
+
+    /// A request put back waits ahead of one that came in meanwhile.
+    #[test]
+    fn a_request_put_back_keeps_its_place() {
+        let _turn = claim_mailbox();
+        drop(take_pending_installs());
+        let (older, _older_asker) = PendingInstall::for_test(request(), HostId(0x0b1d));
+        post_pending_install(older);
+        let taken = take_pending_installs();
+        let (newer, _newer_asker) = PendingInstall::for_test(request(), HostId(0x0e0e));
+        post_pending_install(newer);
+        put_back_pending_installs(taken);
+        let order: Vec<HostId> = take_pending_installs().iter().map(|p| p.host).collect();
+        assert_eq!(order, [HostId(0x0b1d), HostId(0x0e0e)]);
+    }
+
+    /// A yes given after the wait is kept for the next attempt at the same
+    /// install, once, which then goes ahead without asking.
+    #[test]
+    fn a_late_yes_answers_the_next_attempt_once() {
+        let _turn = claim_mailbox();
+        drop(take_pending_installs());
+        let late = install_request_for_test("me@late-box:22");
+        approve_late(late.clone());
+        let mut other = late.clone();
+        other.sha256 = "another build".into();
+        assert!(!take_late_approval(&other), "only for the same install");
+        let asked = late.clone();
+        let attempt = std::thread::spawn(move || GuiInstallConfirm.confirm(&asked));
+        while !attempt.is_finished() {
+            // Asked again: say no, so the attempt does not wait its three
+            // minutes, and fail.
+            if let Some(again) = take_pending_installs().pop() {
+                drop(again);
+                panic!("the late yes was not taken; the install was asked again");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(attempt.join().unwrap(), InstallDecision::Approve);
+        assert!(!take_late_approval(&late), "once");
     }
 
     fn native_spec(user: &str, host: &str, port: u16) -> NativeSshSpec {
