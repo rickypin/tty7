@@ -688,11 +688,7 @@ impl Tty7App {
                 if !connecting {
                     return;
                 }
-                if let Some(pending) = remote_connect::take_pending_install() {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.prompt_install_consent(pending, window, cx)
-                    });
-                }
+                cx.update(pump_install_consent);
                 let reported = remote_connect::install_progress_for(host);
                 if reported != painted {
                     painted = reported;
@@ -871,29 +867,60 @@ impl Tty7App {
         RemoteLinks::supervise(cx, self.workspace);
     }
 
+    /// Asks whether to install. `asked`: this window is connecting to the
+    /// machine from the switcher, which is someone asking. Otherwise the prompt comes up
+    /// unbidden, over whatever the window was doing, and takes the keyboard:
+    /// Return there cancels, so a line being typed into a pane cannot say yes
+    /// to writing a server onto the machine.
     pub(crate) fn prompt_install_consent(
         &mut self,
         pending: remote_connect::PendingInstall,
+        asked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let title = remote_connect::install_title(&pending.request);
         let detail = remote_connect::install_detail(&pending.request);
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &title,
-            Some(&detail),
-            &crate::ui::confirm_answers(t(L10nKey::SettingsInstall), t(L10nKey::Cancel)),
-            cx,
-        );
-        cx.spawn(async move |_, _| {
+        let install = gpui::PromptButton::ok(t(L10nKey::SettingsInstall));
+        let cancel = gpui::PromptButton::cancel(t(L10nKey::Cancel));
+        let (answers, yes) = match asked {
+            true => ([install, cancel], 0),
+            false => ([cancel, install], 1),
+        };
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &answers, cx);
+        cx.spawn(async move |this, cx| {
             let decision = match answer.await {
-                Ok(0) => InstallDecision::Approve,
+                Ok(ix) if ix == yes => InstallDecision::Approve,
                 _ => InstallDecision::Decline,
             };
-            pending.answer(decision);
+            let (host, request) = (pending.host, pending.request.clone());
+            if pending.answer(decision) || decision == InstallDecision::Decline {
+                return;
+            }
+            // The attempt stopped waiting before the yes came, and went on as
+            // declined. Keep the yes for the same install and try again now,
+            // so that saying yes installs, rather than asking again.
+            remote_connect::approve_late(request);
+            let _ = this.update(cx, |this, cx| this.retry_install_on(host, cx));
         })
         .detach();
+    }
+
+    /// Try `host` again now, for an install said yes to late: the switcher's
+    /// connect again if this window's ended on it, the supervisor otherwise.
+    fn retry_install_on(&mut self, host: HostId, cx: &mut Context<Self>) {
+        match &self.connect {
+            Some(ConnectFlow::Failed { choice, .. }) if choice.target.host_id() == host => {
+                let choice = choice.clone();
+                self.connect_to_host(choice, cx);
+            }
+            _ => RemoteLinks::retry_machine_now(cx, host),
+        }
+    }
+
+    /// This window is connecting to `host` from the switcher.
+    pub(crate) fn connecting_to(&self, host: HostId) -> bool {
+        matches!(&self.connect, Some(ConnectFlow::Connecting { choice }) if choice.target.host_id() == host)
     }
 
     pub(crate) fn prompt_remote_daemon_mismatch(window: &mut Window, cx: &mut Context<Self>) {
@@ -1653,6 +1680,7 @@ impl RemoteLinks {
 fn pump_tick(cx: &mut gpui::App) -> bool {
     drain_events(cx);
     pump_auth_sheets(cx);
+    pump_install_consent(cx);
 
     let bound = bound_machines(cx);
     if bound.is_empty() {
@@ -2371,8 +2399,7 @@ fn finish_attempt(
             // yes, so it waits like a declined prompt, for Retry. Each attempt
             // it would make also probes the machine over SSH again — and with
             // a server of the wrong dialect, uploads it there and deletes it
-            // again. (Retry itself puts the install prompt to nobody: only a
-            // window connecting from the switcher shows it, tty7-91d.32.)
+            // again. Retry asks again whether to install.
             let stopped = (!parked && !declined)
                 .then(|| crate::daemon::install::InstallStop::of(&e))
                 .flatten();
@@ -2895,6 +2922,81 @@ fn raise_auth_sheet(cx: &mut gpui::App, pending: remote_connect::PendingAuth) ->
             app.update(cx, |app, cx| app.raise_routed_auth(pending, window, cx))
         })
         .unwrap_or(SheetOutcome::Lost)
+}
+
+/// Puts each install waiting to be confirmed to someone: in the window
+/// connecting to its machine from the switcher, or else one its machine's
+/// workspace is open in. One that has a prompt or a sheet up already, or no
+/// window at all, leaves the request where it was until the attempt behind
+/// it stops waiting.
+///
+/// A reconnect in the background asked with nobody to show its prompt (the
+/// watcher only ran while the switcher connected), so a first install there
+/// waited out its three minutes and went on as declined (tty7-91d.32); and
+/// the request it left behind came up the next time the switcher connected,
+/// to another machine perhaps, with nobody waiting for the answer
+/// (tty7-91d.37).
+pub(crate) fn pump_install_consent(cx: &mut gpui::App) {
+    #[cfg(test)]
+    let _turn = remote_connect::claim_mailbox();
+    let mut waiting = Vec::new();
+    for pending in remote_connect::take_pending_installs() {
+        if let Some(pending) = raise_install_consent(cx, pending) {
+            waiting.push(pending);
+        }
+    }
+    remote_connect::put_back_pending_installs(waiting);
+}
+
+/// Raises `pending`, or gives it back when it cannot be raised yet.
+fn raise_install_consent(
+    cx: &mut gpui::App,
+    pending: remote_connect::PendingInstall,
+) -> Option<remote_connect::PendingInstall> {
+    if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
+        return Some(pending);
+    }
+    let host = pending.host;
+    let connecting = crate::ui::windows::WindowRegistry::open_windows(cx)
+        .into_iter()
+        .find(|(_, app)| {
+            app.upgrade()
+                .is_some_and(|app| app.read(cx).connecting_to(host))
+        })
+        .map(|(workspace, _)| workspace);
+    let Some(workspace) = connecting.or_else(|| {
+        workspaces_on(cx, host)
+            .into_iter()
+            .map(|(workspace, _)| workspace)
+            .find(|workspace| {
+                crate::ui::windows::WindowRegistry::window_for(cx, *workspace).is_some()
+            })
+    }) else {
+        return Some(pending);
+    };
+    let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace) else {
+        return Some(pending);
+    };
+    let Some(app) =
+        crate::ui::windows::WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade())
+    else {
+        return Some(pending);
+    };
+    let mut pending = Some(pending);
+    let _ = handle.update(cx, |_, window, cx| {
+        // Not over a question already up: another prompt would be put away
+        // unanswered, and a sheet asking for a password would be covered.
+        if crate::ui::prompt::is_open_in(window, cx) || app.read(cx).ssh_sheet_is_up() {
+            return;
+        }
+        if let Some(pending) = pending.take() {
+            let asked = connecting.is_some();
+            app.update(cx, |app, cx| {
+                app.prompt_install_consent(pending, asked, window, cx)
+            });
+        }
+    });
+    pending
 }
 
 pub(crate) fn release_auth_sheet(host: HostId, cx: &mut gpui::App) {
@@ -4875,5 +4977,262 @@ mod tests {
             );
             assert!(!links.suspended.contains(&host));
         });
+    }
+
+    /// The app the windows below open in, with tty7's prompt cards when
+    /// `cards`, and gpui's test prompts otherwise.
+    fn consent_app(cx: &mut gpui::TestAppContext, cards: bool) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::core::config::pin_test_config_dir();
+            cx.set_global(crate::core::config::Config::default());
+            crate::ui::windows::WindowRegistry::init(cx);
+            if cards {
+                crate::ui::prompt::install(cx);
+            }
+        });
+    }
+
+    /// A window of the app, as the app opens one (its `Root` around a
+    /// `Tty7App`), registered as the window of `workspace` (its own when
+    /// `None`).
+    fn consent_window(
+        cx: &mut gpui::TestAppContext,
+        workspace: Option<WorkspaceId>,
+    ) -> (gpui::AnyWindowHandle, gpui::Entity<Tty7App>) {
+        use gpui::AppContext as _;
+        let window = cx.add_window(|window, cx| {
+            let app = cx.new(|cx| {
+                Tty7App::with_session(
+                    None,
+                    Some(crate::core::session::Session::default()),
+                    window,
+                    cx,
+                )
+            });
+            gpui_component::Root::new(app, window, cx)
+        });
+        let app = window
+            .update(cx, |root, _, _| {
+                root.view().clone().downcast::<Tty7App>().ok().unwrap()
+            })
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = window.into();
+        let weak = app.downgrade();
+        app.update(cx, |app, cx| {
+            let workspace = workspace.unwrap_or(app.workspace);
+            crate::ui::windows::WindowRegistry::register(cx, workspace, handle, weak);
+        });
+        cx.background_executor.run_until_parked();
+        (handle, app)
+    }
+
+    /// A remote workspace on `name`, open, for [`consent_window`] to show.
+    fn workspace_on(cx: &mut gpui::TestAppContext, name: &str) -> (HostId, WorkspaceId) {
+        let (host, target) = resolvable_machine(name);
+        let mut entry =
+            crate::core::session::WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
+        entry.open = true;
+        let id = entry.id;
+        cx.update(|cx| {
+            WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    views: vec![entry],
+                    active: None,
+                },
+            )
+        });
+        (host, id)
+    }
+
+    fn post_install(pending: remote_connect::PendingInstall) {
+        let _turn = remote_connect::claim_mailbox();
+        remote_connect::post_pending_install(pending);
+    }
+
+    fn install_waits_for(host: HostId) -> bool {
+        let _turn = remote_connect::claim_mailbox();
+        remote_connect::install_waits_for(host)
+    }
+
+    fn pump_installs(cx: &mut gpui::TestAppContext) {
+        cx.update(pump_install_consent);
+        cx.run_until_parked();
+    }
+
+    fn prompt_up(cx: &mut gpui::TestAppContext, window: gpui::AnyWindowHandle) -> bool {
+        window
+            .update(cx, |_, window, cx| {
+                crate::ui::prompt::is_open_in(window, cx)
+            })
+            .unwrap()
+    }
+
+    /// tty7-91d.32. The install the switcher's connect wants confirmed is
+    /// asked in the window that connects, ahead of a window the machine's
+    /// workspace is open in, and Return there says yes. A second request
+    /// waits behind the prompt on screen rather than taking its place, which
+    /// would answer the first with nothing.
+    #[gpui::test]
+    fn an_install_is_asked_in_the_window_connecting_to_its_machine(cx: &mut gpui::TestAppContext) {
+        consent_app(cx, true);
+        let (host, workspace) = workspace_on(cx, "consent-box");
+        let (on_the_machine, _) = consent_window(cx, Some(workspace));
+        let (connecting, connecting_app) = consent_window(cx, None);
+        let (_, target) = resolvable_machine("consent-box");
+        connecting_app.update(cx, |app, _| {
+            app.connect = Some(ConnectFlow::Connecting {
+                choice: remote_connect::HostChoice {
+                    target,
+                    label: "consent-box".into(),
+                    detail: String::new(),
+                },
+            });
+        });
+        let request = remote_connect::install_request_for_test("wsl:consent-box");
+        let (first, first_asker) = remote_connect::PendingInstall::for_test(request.clone(), host);
+        let (second, _second_asker) = remote_connect::PendingInstall::for_test(request, host);
+
+        post_install(first);
+        pump_installs(cx);
+        assert!(prompt_up(cx, connecting), "asked in the window connecting");
+        assert!(!prompt_up(cx, on_the_machine), "and only there");
+
+        post_install(second);
+        pump_installs(cx);
+        assert!(
+            install_waits_for(host),
+            "the second waits for the prompt on screen to go"
+        );
+
+        let mut vcx = gpui::VisualTestContext::from_window(connecting, cx);
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            first_asker.wait(Duration::from_secs(5)),
+            InstallDecision::Approve
+        );
+        let _turn = remote_connect::claim_mailbox();
+        drop(remote_connect::take_pending_installs());
+    }
+
+    /// tty7-91d.32. A reconnect's install is asked in a window its machine's
+    /// workspace is open in, unbidden, over whatever was being typed there:
+    /// Return cancels. It is not raised over a password sheet, which it would
+    /// cover.
+    #[gpui::test]
+    fn an_install_asked_unbidden_is_not_confirmed_by_return(cx: &mut gpui::TestAppContext) {
+        consent_app(cx, true);
+        let (host, workspace) = workspace_on(cx, "reconnect-box");
+        let (window, app) = consent_window(cx, Some(workspace));
+        let request = remote_connect::install_request_for_test("wsl:reconnect-box");
+        let (pending, asker) = remote_connect::PendingInstall::for_test(request, host);
+
+        let (sheet, _sheet_rx, sheet_asker) = remote_connect::PendingAuth::for_test(
+            host,
+            crate::daemon::protocol::AuthPromptKind::Password {
+                user: "me".into(),
+                host: "reconnect-box".into(),
+            },
+        );
+        window
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    assert!(matches!(
+                        app.raise_routed_auth(sheet, window, cx),
+                        SheetOutcome::Raised
+                    ));
+                })
+            })
+            .unwrap();
+        post_install(pending);
+        pump_installs(cx);
+        assert!(!prompt_up(cx, window), "not over the password sheet");
+        assert!(install_waits_for(host), "it waits for the sheet to go");
+
+        drop(sheet_asker);
+        window
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.retract_abandoned_routed_auth(window, cx))
+            })
+            .unwrap();
+        pump_installs(cx);
+        assert!(prompt_up(cx, window), "asked in the machine's window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(asker.wait(Duration::from_secs(5)), InstallDecision::Decline);
+    }
+
+    /// Answers the install prompt on screen once its attempt has stopped
+    /// waiting, with the machine waiting for Retry as the attempt's "not
+    /// confirmed" leaves it. The supervisor is marked running, so that trying
+    /// the machine again is seen without an attempt being made.
+    fn answer_late(
+        cx: &mut gpui::TestAppContext,
+        name: &str,
+        answer: &str,
+    ) -> (HostId, crate::daemon::install::InstallRequest) {
+        consent_app(cx, false);
+        let (host, workspace) = workspace_on(cx, name);
+        let _window = consent_window(cx, Some(workspace));
+        let request = remote_connect::install_request_for_test(&format!("wsl:{name}"));
+        let (pending, asker) = remote_connect::PendingInstall::for_test(request.clone(), host);
+
+        post_install(pending);
+        pump_installs(cx);
+        assert!(cx.has_pending_prompt(), "asked");
+
+        assert_eq!(
+            asker.wait(Duration::from_millis(1)),
+            InstallDecision::Decline,
+            "the attempt stops waiting first"
+        );
+        cx.update(|cx| {
+            let links = cx.default_global::<RemoteLinks>();
+            links.suspended.insert(host);
+            links.pumping = true;
+        });
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        (host, request)
+    }
+
+    /// tty7-91d.32. A yes that comes after the attempt stopped waiting is not
+    /// lost: the machine is tried again at once, and that attempt takes the
+    /// yes rather than asking again.
+    #[gpui::test]
+    fn a_late_yes_installs_without_asking_again(cx: &mut gpui::TestAppContext) {
+        let (host, request) = answer_late(cx, "late-box", t(L10nKey::SettingsInstall));
+        cx.update(|cx| {
+            let links = cx.default_global::<RemoteLinks>();
+            assert!(!links.suspended.contains(&host), "tried again");
+            assert!(
+                links
+                    .machines
+                    .get(&host)
+                    .is_some_and(|l| l.next_attempt.is_some()),
+                "now"
+            );
+        });
+        // remote_connect's tests show the next attempt taking it.
+        assert!(
+            remote_connect::approved_late(&request),
+            "with the yes kept for it"
+        );
+    }
+
+    /// A no that comes late changes nothing: the machine goes on waiting for
+    /// Retry, and the next attempt asks.
+    #[gpui::test]
+    fn a_late_no_is_not_kept(cx: &mut gpui::TestAppContext) {
+        let (host, request) = answer_late(cx, "late-no-box", t(L10nKey::Cancel));
+        cx.update(|cx| {
+            assert!(cx.default_global::<RemoteLinks>().suspended.contains(&host));
+        });
+        assert!(!remote_connect::approved_late(&request));
     }
 }
