@@ -41,7 +41,7 @@ fn build(
     window: &mut Window,
     cx: &mut App,
 ) -> RenderablePromptHandle {
-    let open = OpenPrompt::in_window(window);
+    let open = OpenPrompt::in_window(window, cx);
     let prompt = cx.new(|cx| {
         let mut prompt = TextPrompt::new(message, detail, answers, cx);
         prompt.open = Some(open);
@@ -50,33 +50,55 @@ fn build(
     handle.with_view(prompt, window, cx)
 }
 
-/// How many prompts each window has up: gpui keeps one per window, and a
-/// prompt raised over another takes its place and answers it with nothing.
-static OPEN: std::sync::Mutex<Vec<gpui::WindowId>> = std::sync::Mutex::new(Vec::new());
+/// The prompts up, one entry each, by app and window: gpui keeps one per
+/// window, and a prompt raised over another takes its place and answers it
+/// with nothing.
+static OPEN: std::sync::Mutex<Vec<(u64, gpui::WindowId)>> = std::sync::Mutex::new(Vec::new());
+
+/// Which `App` a window is in. A `WindowId` is only unique within one, and a
+/// test process runs many.
+struct AppMark(u64);
+
+impl Default for AppMark {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl gpui::Global for AppMark {}
 
 /// Whether `window` has a prompt up. A question raised there unasked — an
 /// install a reconnect wants confirmed — waits for it to go, rather than
 /// putting it away unanswered.
-pub(crate) fn is_open_in(window: &Window) -> bool {
-    let id = window.window_handle().window_id();
-    OPEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+pub(crate) fn is_open_in(window: &Window, cx: &App) -> bool {
+    let Some(app) = cx.try_global::<AppMark>() else {
+        return false;
+    };
+    let key = (app.0, window.window_handle().window_id());
+    OPEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
 }
 
 /// Counts a prompt as up in its window while it lives.
-struct OpenPrompt(gpui::WindowId);
+struct OpenPrompt((u64, gpui::WindowId));
 
 impl OpenPrompt {
-    fn in_window(window: &Window) -> Self {
-        let id = window.window_handle().window_id();
-        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-        Self(id)
+    fn in_window(window: &Window, cx: &mut App) -> Self {
+        let key = (
+            cx.default_global::<AppMark>().0,
+            window.window_handle().window_id(),
+        );
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+        Self(key)
     }
 }
 
 impl Drop for OpenPrompt {
     fn drop(&mut self) {
         let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = open.iter().position(|id| *id == self.0) {
+        if let Some(at) = open.iter().position(|key| *key == self.0) {
             open.swap_remove(at);
         }
     }

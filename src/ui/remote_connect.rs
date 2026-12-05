@@ -722,7 +722,8 @@ static MAILBOX: Mutex<Vec<PendingInstall>> = Mutex::new(Vec::new());
 static APPROVED_LATE: Mutex<Vec<(InstallRequest, Instant)>> = Mutex::new(Vec::new());
 
 /// Keep a yes that came too late for the attempt that asked, for the next
-/// attempt at the same install. It lasts as long as a prompt would have.
+/// attempt at the same install: for three minutes from the answer, as long as
+/// an attempt waits for one.
 pub fn approve_late(request: InstallRequest) {
     let mut approved = APPROVED_LATE.lock().unwrap_or_else(|e| e.into_inner());
     approved.retain(|(_, at)| at.elapsed() < CONSENT_TIMEOUT);
@@ -739,6 +740,12 @@ fn take_late_approval(request: &InstallRequest) -> bool {
     true
 }
 
+/// The machine an installer's `host` names, as the windows know it: the
+/// prompt is asked, and the progress drawn, in that machine's windows.
+fn machine_of(host: &str) -> HostId {
+    origin_host(host).unwrap_or_else(|| HostId::from_connection_key(host))
+}
+
 pub struct GuiInstallConfirm;
 
 impl InstallConfirm for GuiInstallConfirm {
@@ -746,9 +753,7 @@ impl InstallConfirm for GuiInstallConfirm {
         if take_late_approval(request) {
             return InstallDecision::Approve;
         }
-        let host = origin_host(&request.host)
-            .unwrap_or_else(|| HostId::from_connection_key(&request.host));
-        let pending = PendingInstall::new(request.clone(), host);
+        let pending = PendingInstall::new(request.clone(), machine_of(&request.host));
         let slot = pending.slot.clone();
         {
             let Ok(mut mailbox) = MAILBOX.lock() else {
@@ -766,7 +771,7 @@ pub struct GuiInstallProgress;
 
 impl InstallProgress for GuiInstallProgress {
     fn report(&self, host: &str, phase: InstallPhase) {
-        let id = origin_host(host).unwrap_or_else(|| HostId::from_connection_key(host));
+        let id = machine_of(host);
         let Ok(mut slots) = PROGRESS.lock() else {
             return;
         };
@@ -833,6 +838,16 @@ impl PendingInstall {
 #[cfg(test)]
 pub(crate) fn post_pending_install(pending: PendingInstall) {
     MAILBOX.lock().unwrap().push(pending);
+}
+
+/// Whether a late yes is kept for `request`, leaving it kept.
+#[cfg(test)]
+pub(crate) fn approved_late(request: &InstallRequest) -> bool {
+    APPROVED_LATE
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(r, _)| r == request)
 }
 
 /// Whether the mailbox holds a request for `host`.
@@ -1350,7 +1365,10 @@ mod tests {
     fn the_gui_handler_parks_the_request_for_the_ui_to_answer() {
         let _turn = claim_mailbox();
         drop(take_pending_installs());
-        let handle = std::thread::spawn(|| GuiInstallConfirm.confirm(&request()));
+        // A machine no other test notes an origin for: the origins are
+        // shared by every test in this process.
+        let asked = install_request_for_test("me@park-box:22");
+        let handle = std::thread::spawn(move || GuiInstallConfirm.confirm(&asked));
         let pending = loop {
             let mut taken = take_pending_installs();
             if let Some(p) = taken.pop() {
@@ -1359,8 +1377,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(pending.request.host, "me@build-box:22");
-        assert_eq!(pending.host, HostId::from_connection_key("me@build-box:22"));
+        assert_eq!(pending.request.host, "me@park-box:22");
+        assert_eq!(pending.host, HostId::from_connection_key("me@park-box:22"));
         assert!(take_pending_installs().is_empty(), "handed out twice");
         assert!(pending.answer(InstallDecision::Approve));
         assert_eq!(handle.join().unwrap(), InstallDecision::Approve);
@@ -1385,6 +1403,21 @@ mod tests {
         assert!(!taken[0].is_abandoned());
     }
 
+    /// A request put back waits ahead of one that came in meanwhile.
+    #[test]
+    fn a_request_put_back_keeps_its_place() {
+        let _turn = claim_mailbox();
+        drop(take_pending_installs());
+        let (older, _older_asker) = PendingInstall::for_test(request(), HostId(0x0b1d));
+        post_pending_install(older);
+        let taken = take_pending_installs();
+        let (newer, _newer_asker) = PendingInstall::for_test(request(), HostId(0x0e0e));
+        post_pending_install(newer);
+        put_back_pending_installs(taken);
+        let order: Vec<HostId> = take_pending_installs().iter().map(|p| p.host).collect();
+        assert_eq!(order, [HostId(0x0b1d), HostId(0x0e0e)]);
+    }
+
     /// A yes given after the wait is kept for the next attempt at the same
     /// install, once, which then goes ahead without asking.
     #[test]
@@ -1396,8 +1429,18 @@ mod tests {
         let mut other = late.clone();
         other.sha256 = "another build".into();
         assert!(!take_late_approval(&other), "only for the same install");
-        assert_eq!(GuiInstallConfirm.confirm(&late), InstallDecision::Approve);
-        assert!(take_pending_installs().is_empty(), "and nobody is asked");
+        let asked = late.clone();
+        let attempt = std::thread::spawn(move || GuiInstallConfirm.confirm(&asked));
+        while !attempt.is_finished() {
+            // Asked again: say no, so the attempt does not wait its three
+            // minutes, and fail.
+            if let Some(again) = take_pending_installs().pop() {
+                drop(again);
+                panic!("the late yes was not taken; the install was asked again");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(attempt.join().unwrap(), InstallDecision::Approve);
         assert!(!take_late_approval(&late), "once");
     }
 

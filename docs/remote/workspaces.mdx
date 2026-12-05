@@ -95,11 +95,14 @@ change: no server here to install, none here that matches, a machine no server
 is built for, or an install that was not confirmed. Those wait for **Retry**.
 
 A reconnect that has to install the server first (its folder on that machine
-was emptied, say) asks in a window open on that machine. It comes up unbidden,
-so there **Cancel** is the default: Return does not install. It waits three
-minutes for an answer, as the switcher's own prompt does, and then stops as not
-confirmed. Saying **Install** to a prompt still on screen after that tries the
-machine again at once, without asking again.
+was emptied, say) asks in a window with a workspace on that machine open, once
+that window has no other question up. It comes up unbidden, so there
+**Cancel** is the default: Return does not install. It waits three minutes for
+an answer, as the switcher's own prompt does, and then stops as not confirmed.
+With no such window open, it stops so without asking: **Connect** for that
+machine in the switcher asks. Saying **Install** to a prompt still on screen
+after the three minutes tries the machine again at once, and the same install
+goes ahead without asking again.
 
 A workspace another client has claimed says so by name rather than fighting
 over it.

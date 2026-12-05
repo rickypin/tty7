@@ -253,8 +253,9 @@ pub(crate) enum Tone {
     /// pointer. A bare word with no shape read as a link, not as the second
     /// answer to the question.
     Secondary,
-    /// The action a card warns about. Red, and only on the one site that has
-    /// earned it — overriding a changed host key.
+    /// The action a card warns about. Red: overriding a changed host key, and
+    /// the action of a prompt that puts Cancel first so Return cannot reach
+    /// it (see `TextPrompt::tone`).
     Danger,
 }
 
