@@ -1823,10 +1823,10 @@ fn the_ps_arm_is_a_ps_this_machine_accepts() {
     );
 }
 
-/// The `ps` arm asks `lsof` which processes hold the lock, and swallows its
-/// stderr as well: flags this machine's `lsof` refused would read as nobody
-/// holding it, and the probe would find no server. Where that arm runs, hold
-/// a file open and ask the same way.
+/// The `ps` arm asks `lsof` which processes have the lock open, and swallows
+/// its stderr as well: flags this machine's `lsof` refused would read as
+/// nobody having it open, and the probe would find no server. Where that arm
+/// runs, open a file and ask the same way.
 #[cfg(unix)]
 #[test]
 fn the_lock_question_is_one_this_machines_lsof_answers() {
@@ -1851,7 +1851,7 @@ fn the_lock_question_is_one_this_machines_lsof_answers() {
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .any(|pid| pid.trim() == me),
-        "lsof did not name this process as holding {}: {}\nstderr: {}",
+        "lsof did not name this process as having {} open: {}\nstderr: {}",
         held.path().display(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -1929,11 +1929,11 @@ enum ConfigDir {
 /// not exist (so the `ps` arm runs) otherwise. Under [`Arm::PsWithoutLsof`]
 /// the script asks for a command no machine has instead of `lsof`.
 ///
-/// Two config directories, and so two locks: `$HOME/.config/tty7`, whose
-/// lock [`FAKE_HOME_DAEMON`] holds, and another one, whose lock
-/// [`FAKE_DAEMON`] holds — and the bridge too, as though it did, so that only
-/// the `--daemon` test keeps it out. `TTY7_CONFIG_DIR` names the other one
-/// when `config_dir_env` is set, and nothing does otherwise.
+/// Three config directories, each with a lock: `$HOME/.config/tty7`, whose
+/// lock [`FAKE_HOME_DAEMON`] has open; a named one, whose lock [`FAKE_DAEMON`]
+/// has open — and the bridge too, as though it did, so that only the
+/// `--daemon` test keeps it out; and an unserved one, whose lock nobody has
+/// open. `config_dir` says which of them `TTY7_CONFIG_DIR` names, if any.
 #[cfg(unix)]
 fn run_against_fake_processes(
     cmd: &str,
@@ -2012,7 +2012,7 @@ fn run_against_fake_processes(
 
     // `ps` lists pid and `comm`, then answers `-p <pid> -wwo args=` per
     // process — and nothing else, so a change to either call shows up here.
-    // `lsof` answers `-t -- <file>` with the pids holding that file.
+    // `lsof` answers `-t -- <file>` with the pids that have that file open.
     let listing = dir.path().join("ps-list");
     let args_dir = dir.path().join("ps-args");
     std::fs::create_dir(&args_dir).unwrap();
