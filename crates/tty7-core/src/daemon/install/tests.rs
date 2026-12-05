@@ -3084,8 +3084,8 @@ fn an_upload_that_cannot_answer_is_not_published() {
 enum Unheard {
     /// The command never ran: no channel for it.
     NotRun,
-    /// It ran and was cut off before its exit status: the connection
-    /// dropped under it, or a signal ended it.
+    /// It ran and ended without an exit status: over SSH, the connection
+    /// dropped under it, or a signal ended the process the session ran.
     CutOff,
 }
 
@@ -3093,7 +3093,10 @@ enum Unheard {
 /// and not a stop, since asked again it may well answer.
 #[test]
 fn an_upload_not_heard_from_is_not_published_and_is_tried_again() {
-    for how in [Unheard::NotRun, Unheard::CutOff] {
+    for (how, why) in [
+        (Unheard::NotRun, "could not open a command channel"),
+        (Unheard::CutOff, "killed before it reported a status"),
+    ] {
         let remote = FakeRemote::new().not_heard_from_the_upload(how);
         let release = FakeRelease::new();
         let user = FakeUser::approving();
@@ -3112,6 +3115,7 @@ fn an_upload_not_heard_from_is_not_published_and_is_tried_again() {
             "{how:?}: and the staged file is cleaned up"
         );
         let carried = io::Error::from(err).to_string();
+        assert!(carried.contains(why), "{how:?}: says why: {carried}");
         assert_eq!(InstallStop::of(&carried), None, "{how:?}: {carried}");
     }
 }

@@ -1022,10 +1022,13 @@ impl<'a> Installer<'a> {
         self.ask_protocol(platform, exe).ok().flatten()
     }
 
-    /// What `exe` says it speaks: `Err` when no answer was heard (the command
-    /// could not be run, did not finish in time, or was cut off before its
-    /// exit status: the connection dropped, a signal), `Ok(None)` when it
-    /// exited and did not answer as a server of any dialect.
+    /// What `exe` says it speaks. `Err` when no answer was heard: the command
+    /// could not be run, did not finish in time, or ended without an exit
+    /// status (over SSH, the connection dropped under it, or the process the
+    /// session ran was ended by a signal). `Ok(None)` when it exited and did
+    /// not answer as a server of any dialect; a program a signal ended has
+    /// exited, for this, when the shell that ran it reports an exit status
+    /// for it (128 and the signal's number).
     fn ask_protocol(
         &self,
         platform: RemotePlatform,
