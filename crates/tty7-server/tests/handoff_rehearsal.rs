@@ -10,10 +10,10 @@
 //! They are `#[ignore]`d: they need the other build, named by
 //! `TTY7_HANDOFF_FROM` (a copy of the `tty7-server` the machine runs, say).
 //! `TTY7_HANDOFF_TO` names the build to hand over to, and the one the way back
-//! starts from, by default the one cargo built alongside this test. `scripts/test.sh --handoff-from <file>
-//! rehearsal` runs them in its sandbox. Naming a build of this same tree as
-//! the other one rehearses this build's own handoff: what goes missing then
-//! is this build's doing.
+//! starts from, by default the one cargo built alongside this test.
+//! `scripts/test.sh --handoff-from <file> rehearsal` runs them in its
+//! sandbox. Naming a build of this same tree as the other one rehearses this
+//! build's own handoff: what goes missing then is this build's doing.
 //!
 //! What is checked, pane by pane:
 //! - the panes keep their ids, the daemon its pid, and a new image answers;
@@ -28,14 +28,15 @@
 //!   client attached at the exec sees its connection end;
 //! - the new image's threads, and a pane opened afterwards, do not have
 //!   SIGTERM blocked. Whether the old image blocked it in its threads (as
-//!   upstream's builds do), and whether the shells it started still do, is
-//!   reported, not required: a build of this tree blocks it in none.
+//!   upstream's 26.10.0 does), and whether the shells it started still do,
+//!   is reported, not required: a build of this tree blocks it in none.
 //!
 //! Not covered: native-SSH panes (which an old image closes before the exec),
 //! panes opened or closed while the handoff runs, a new image that cannot
 //! take over a pane, and the windows of either build reconnecting. Nor a new
-//! image that drops the last few lines of a ring it was handed, or the first
-//! few it reads itself: from outside, that looks like lines in flight.
+//! image that drops a few lines from the end of a ring it was handed (past
+//! the last one the window had been sent), or the first few it reads itself:
+//! from outside, that looks like lines in flight.
 
 // Linux: it reads signal masks and thread lists from /proc, and the machines
 // it rehearses are Linux.
@@ -94,9 +95,11 @@ impl Daemon {
         std::fs::create_dir(&home).unwrap();
         let mut command = Command::new(binary);
         // Whatever this process was given, and whatever the other build
-        // passes on to the image it execs, the daemon and its shells find
-        // only the scratch directory: no configuration directory, home or
-        // control socket of a daemon that is running for real.
+        // passes on to the image it execs, the daemon and its shells get no
+        // `TTY7_` variable but these, which name the scratch directory, and a
+        // home inside it: no configuration directory, home or control socket
+        // of a daemon that is running for real. Other variables pass through;
+        // `scripts/test.sh` runs this with fresh ones.
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(|n| n.starts_with("TTY7_")) {
                 command.env_remove(name);
@@ -310,9 +313,11 @@ fn has_ended(pid: u32) -> bool {
 const IN_FLIGHT_LIMIT: u64 = 20;
 
 /// The numbers missing from `numbers`, which must otherwise count up one at
-/// a time: at most one run, of at most [`IN_FLIGHT_LIMIT`], that reaches
-/// `last_before`, the last number a window attached at the handoff read, and
-/// ends at most [`IN_FLIGHT_LIMIT`] past it.
+/// a time: at most one run, of at most [`IN_FLIGHT_LIMIT`], that ends no
+/// earlier than `last_before`, the last number a window attached at the
+/// handoff read, and at most [`IN_FLIGHT_LIMIT`] past it. That second bound
+/// covers the run and however far the window had fallen behind what the old
+/// image read, together.
 ///
 /// Those are the lines in flight: an image copies a pane's ring before its
 /// exec and goes on reading the pty until the exec, so what it read in
