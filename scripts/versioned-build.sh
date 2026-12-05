@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Build tty7-server and the tty7 CLI for this machine from a committed tree,
+# and keep them, read-only, in a directory of their own named for the version
+# and the commit, with their SHA-256 sums and a record of how they were built.
+#
+#   scripts/versioned-build.sh [--out DIR]
+#
+# Builds what is checked out (HEAD), in release, for the host's own target.
+# Refuses a tree with changes to tracked files, and refuses binaries that do
+# not report exactly HEAD's commit: a kept build is the commit it names.
+#
+# DIR defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/tty7-builds. The build
+# lands in DIR/<version>-<commit>/:
+#   tty7-server, tty7   the binaries
+#   SHA256SUMS          check with: cd <that dir> && sha256sum -c SHA256SUMS
+#   BUILD-INFO          commit, version, target, toolchain, lock file digest,
+#                       time, and what each binary says for --version
+# An existing directory of that name is never touched: a build is kept once,
+# and a running server may be executing from it. The directory is filled under
+# a temporary name and renamed into place, so it is either complete or absent.
+#
+# The CLI there finds the server next to it, so `<dir>/tty7 server restart`
+# hands a running server over to that build.
+#
+# The build uses CARGO_TARGET_DIR if set, else this tree's target/; do not
+# share one between worktrees. Nothing here starts or talks to a server:
+# the binaries are run only for --version, with an empty environment and a
+# scratch home and configuration directory.
+set -euo pipefail
+
+usage() {
+    sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+}
+
+out=${XDG_DATA_HOME:-$HOME/.local/share}/tty7-builds
+while [ $# -gt 0 ]; do
+    case $1 in
+        --out)
+            [ $# -ge 2 ] || { echo "--out needs a directory" >&2; exit 2; }
+            out=$2
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $1 (see --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "refusing: tracked files have changes; commit or stash them first" >&2
+    git status --short --untracked-files=no >&2
+    exit 1
+fi
+commit=$(git rev-parse HEAD)
+short=${commit:0:12}
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+[ -n "$host" ] || { echo "could not tell the host target from rustc -vV" >&2; exit 1; }
+target_dir=${CARGO_TARGET_DIR:-$root/target}
+
+cargo build --release --locked --target "$host" -p tty7-server -p tty7-cli
+bin_dir=$target_dir/$host/release
+for bin in tty7-server tty7; do
+    [ -x "$bin_dir/$bin" ] || { echo "no $bin in $bin_dir after the build" >&2; exit 1; }
+done
+
+# --version, run where nothing of a real tty7 can be reached.
+scratch=$(mktemp -d)
+tmp=
+cleanup() {
+    rm -rf -- "$scratch"
+    # A directory left half filled by a failure, never one renamed into place.
+    if [ -n "$tmp" ] && [ -d "$tmp" ]; then
+        chmod u+w "$tmp"
+        rm -rf -- "$tmp"
+    fi
+}
+trap cleanup EXIT
+mkdir -p "$scratch/home" "$scratch/config"
+version_of() {
+    env -i HOME="$scratch/home" TTY7_CONFIG_DIR="$scratch/config" PATH=/usr/bin:/bin \
+        "$bin_dir/$1" --version
+}
+server_says=$(version_of tty7-server)
+cli_says=$(version_of tty7)
+
+# Exactly `<name> <version> (<commit>)`: HEAD's commit, unmodified (a build
+# from changed sources says `(<commit>, modified)`; see
+# build-support/commit.rs), and a version that marks a build of this fork.
+version=${server_says#tty7-server }
+version=${version% (*}
+case $version in
+    *+rp.*) ;;
+    *)
+        echo "refusing: tty7-server reports '$server_says', not a version of this fork (+rp.N)" >&2
+        exit 1
+        ;;
+esac
+if [ "$server_says" != "tty7-server $version ($short)" ] ||
+    [ "$cli_says" != "tty7 $version ($short)" ]; then
+    echo "refusing: the binaries report '$server_says' and '$cli_says'," \
+        "not version $version at commit $short, unmodified" >&2
+    exit 1
+fi
+
+name=$version-$short
+dest=$out/$name
+if [ -e "$dest" ]; then
+    echo "already kept: $dest (left as it is)" >&2
+    exit 1
+fi
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.incoming-$name.XXXXXX")
+cp "$bin_dir/tty7-server" "$bin_dir/tty7" "$tmp/"
+(cd "$tmp" && sha256sum tty7-server tty7 > SHA256SUMS)
+{
+    echo "commit: $commit"
+    echo "version: $version"
+    echo "target: $host"
+    echo "profile: release"
+    echo "rustc: $(rustc -V)"
+    echo "cargo: $(cargo -V)"
+    echo "Cargo.lock sha256: $(sha256sum Cargo.lock | cut -d' ' -f1)"
+    echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "tty7-server --version: $server_says"
+    echo "tty7 --version: $cli_says"
+} > "$tmp/BUILD-INFO"
+chmod 0555 "$tmp/tty7-server" "$tmp/tty7"
+chmod 0444 "$tmp/SHA256SUMS" "$tmp/BUILD-INFO"
+chmod 0555 "$tmp"
+# Into place in one step, and never over or into a directory of that name
+# made since the check above: `-n` leaves `$tmp` where it is if `$dest`
+# exists by then, and `-T` keeps it from being moved inside it.
+mv -n -T "$tmp" "$dest"
+if [ -e "$tmp" ]; then
+    echo "already kept: $dest (left as it is)" >&2
+    exit 1
+fi
+
+echo "kept $dest"
+cat "$dest/SHA256SUMS"
