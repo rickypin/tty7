@@ -919,8 +919,9 @@ pub enum ClientMsg {
     /// daemon rather than written to the pane's tty, where the agent's own
     /// output can cut into it. `pid` is the hook's process, which has to be
     /// running under the pane for the report to count. Answered with
-    /// `InputAck` when applied and `Error` when not, so the hook knows to
-    /// fall back to the tty.
+    /// `InputAck` when taken (applied, or dropped because the pane it is
+    /// about is broken) and `Error` when refused, so the hook knows to fall
+    /// back to the tty.
     AgentEvent {
         pane_id: u64,
         pid: u32,
