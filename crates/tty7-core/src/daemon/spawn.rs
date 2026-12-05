@@ -697,7 +697,9 @@ impl ByDeadline<'_> {
     /// second read of a reply coming after the daemon had closed. Only
     /// Apple's systems are let off: elsewhere an `EINVAL` has no such
     /// meaning, and reading on would wait under the last timeout set, or
-    /// none.
+    /// none. A timeout that cannot be set ends the exchange as a reply that
+    /// did not come in time (`TimedOut`), not as a daemon that does not know
+    /// the question.
     fn time_left(&mut self) -> io::Result<()> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -711,7 +713,11 @@ impl ByDeadline<'_> {
             Err(e) if cfg!(target_vendor = "apple") && e.kind() == io::ErrorKind::InvalidInput => {
                 Ok(())
             }
-            set => set,
+            Err(e) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("could not bound the wait: {e}"),
+            )),
+            Ok(()) => Ok(()),
         }
     }
 }

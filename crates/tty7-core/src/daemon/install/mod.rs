@@ -871,8 +871,8 @@ impl<'a> Installer<'a> {
 
     /// How long [`Installer::cycle_daemon`] waits for the old server to go
     /// away. Its own knob rather than a third argument to `with_timeouts`,
-    /// because the only caller that shortens it is the test that watches a
-    /// stop fail, and every other caller wants the shipped ten seconds.
+    /// because only tests shorten it, to watch a stop fail or miss, and every
+    /// other caller wants the shipped ten seconds.
     pub fn with_shutdown_timeout(mut self, shutdown: Duration) -> Self {
         self.shutdown_timeout = shutdown;
         self
@@ -1394,8 +1394,10 @@ impl<'a> Installer<'a> {
     /// ([`TERMINATE_RUNNING_COMMAND`]). Not that server's own `--stop`: after
     /// its shutdown request it removes the directory's pidfile and endpoint,
     /// which a daemon another client started in the meantime may already
-    /// have made its own. The command always exits 0, so whether a daemon
-    /// still serves the directory afterwards is what decides.
+    /// have made its own. The command ends in `true`, so it fails only when
+    /// it cannot be run at all (no shell to read it, say), and whether a
+    /// daemon still serves the directory afterwards is what decides; why it
+    /// failed, if it did, goes with a daemon that outlasts the wait.
     fn cycle_daemon(
         &self,
         paths: &RemotePaths,
