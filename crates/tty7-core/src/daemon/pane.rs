@@ -2803,9 +2803,9 @@ impl DaemonPane {
 
     /// This pane as a report from `agent`'s shared server sees it, for
     /// [`codex_report_target`]. A broken pane is read as it last was and
-    /// stays a candidate, marked broken, so a report that is its own is
-    /// still told from one that is not, and dropped rather than given to
-    /// another pane.
+    /// stays a candidate, marked broken, so a report its session shows to be
+    /// its own is still told from one that is not, and dropped rather than
+    /// given to another pane.
     pub fn codex_candidate(&self, agent: crate::core::cli_agent::CLIAgent) -> CodexCandidate {
         let (st, broken) = match self.state.lock() {
             Ok(st) => (st, false),
@@ -4981,11 +4981,19 @@ mod tests {
             );
         }
         let alone = [broken, pane(10, true, "/work/e", Some("s-f"))];
-        assert_eq!(
-            codex_report_target(&alone, 10, Some("s-e"), Some(Path::new("/work/e")), false),
-            Some(8),
-            "a session only a broken pane has stays with it, whichever pane the hook names"
-        );
+        for named in [8, 10, 1] {
+            assert_eq!(
+                codex_report_target(
+                    &alone,
+                    named,
+                    Some("s-e"),
+                    Some(Path::new("/work/e")),
+                    false
+                ),
+                Some(8),
+                "a session only a broken pane has stays with it, whichever pane the hook names"
+            );
+        }
     }
 
     #[test]

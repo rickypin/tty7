@@ -2317,6 +2317,11 @@ mod tests {
             Some("broken-session"),
             "the report was applied to the broken pane"
         );
+        assert_eq!(
+            starters().session_id.as_deref(),
+            Some("starter-session"),
+            "the report the tie gave the broken pane went to the starter"
+        );
 
         let resumed = cat_pane(resumed_id);
         resumed.run_agent_for_test(CLIAgent::Codex, "broken-session");
