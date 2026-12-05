@@ -192,12 +192,13 @@ impl Instance {
             other => panic!("expected Spawned, got {other:?}"),
         };
 
-        // Everything the daemon replays sits in the socket ahead of whatever
-        // the new shell writes, so a bounded drain is enough: the replay is
-        // already queued by the time `Spawned` is read.
+        // The daemon stores the new pane's screen once `Spawned` is written,
+        // then replays, ahead of whatever the new shell writes. So the first
+        // read waits out the store, and two quiet seconds after the replay
+        // end the drain.
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("bound the drain");
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("wait for the replay");
         let mut replayed = Vec::new();
         while let Ok(msg) = DaemonMsg::read(&mut stream) {
             match msg {
@@ -206,6 +207,9 @@ impl Instance {
                 }
                 _ => {}
             }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("bound the drain");
         }
         (pane_id, replayed)
     }
@@ -400,5 +404,91 @@ fn a_screen_comes_back_when_the_tree_still_names_its_pane() {
         windows_contain(&replayed, MARKER),
         "a pane the tree still names came back blank; the client received {:?}",
         String::from_utf8_lossy(&replayed)
+    );
+}
+
+/// A restore whose shell cannot start leaves the dead pane's screen and
+/// commands where the next restore of it will look; one that starts takes
+/// them over and stores its own copy of the screen, and the dead pane's copy
+/// stays while a tree names that pane. Before, the screen was dropped as it
+/// was read and the commands moved to the new pane's id before its shell was
+/// started, so a spawn that failed lost the screen and left the commands under
+/// a pane that never ran.
+#[test]
+fn a_restore_that_cannot_start_leaves_the_screen_for_the_next() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let dead = pane_showing_the_marker(&instance);
+    instance.stop(running);
+    instance.record_tab_on(dead);
+    // A daemon that died without a shutdown leaves the pane's commands
+    // behind; the one above put them back where they came from.
+    let history = |pane: u64| instance.path().join("history").join(format!("pane-{pane}"));
+    std::fs::create_dir_all(instance.path().join("history")).unwrap();
+    std::fs::write(history(dead), b"echo the command before\n").unwrap();
+
+    let _restarted = instance.start();
+    let mut stream =
+        transport::connect_endpoint_at(&instance.endpoint()).expect("connect to spawn");
+    ClientMsg::Spawn {
+        cwd: None,
+        size: size(),
+        shell: Some(ShellSpec {
+            program: instance
+                .path()
+                .join("no-such-shell")
+                .to_string_lossy()
+                .into_owned(),
+            args: Vec::new(),
+            args_are_tty7_defaults: false,
+        }),
+        owner: None,
+        workspace: None,
+        restore: Some(RestoreFrom {
+            pane_id: dead,
+            banner: None,
+        }),
+        allow_remote_clipboard_write: false,
+    }
+    .encode(&mut stream)
+    .expect("send Spawn");
+    match DaemonMsg::read(&mut stream) {
+        Ok(DaemonMsg::Error(e)) if e.contains("no such shell") => {}
+        other => panic!("expected the spawn refused, got {other:?}"),
+    }
+    drop(stream);
+    assert!(
+        instance
+            .snapshot_of(dead)
+            .is_some_and(|stored| windows_contain(&stored, MARKER)),
+        "a restore that did not happen took the screen with it"
+    );
+    assert!(
+        history(dead).exists(),
+        "a restore that did not happen took the pane's commands with it"
+    );
+
+    let (new_pane, replayed) = instance.spawn_restoring(dead);
+    assert!(
+        windows_contain(&replayed, MARKER),
+        "the next restore came back blank; the client received {:?}",
+        String::from_utf8_lossy(&replayed)
+    );
+    assert!(
+        instance
+            .snapshot_of(new_pane)
+            .is_some_and(|stored| windows_contain(&stored, MARKER)),
+        "the new pane stores its copy of the screen as soon as it runs"
+    );
+    assert!(
+        instance
+            .snapshot_of(dead)
+            .is_some_and(|stored| windows_contain(&stored, MARKER)),
+        "the dead pane's copy stays while the tree names it: a window that \
+         asks again restores from it"
+    );
+    assert!(
+        !history(dead).exists() && history(new_pane).exists(),
+        "the commands went to the new pane"
     );
 }
