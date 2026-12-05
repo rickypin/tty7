@@ -824,6 +824,18 @@ fn lines_lost_well_after_the_last_line_shown_are_not_in_flight() {
     lost_in_flight(&numbers, 2);
 }
 
+/// The ring the old image handed over ends partway through line 999's first
+/// number, and the first bytes the new image read start partway through line
+/// 1001's: `tty7_seq_99` and `1_1001`. Read as one number, that line is 991,
+/// one that goes back; its two numbers differ, so it is not counted.
+#[test]
+fn a_line_spliced_at_the_seam_is_not_counted() {
+    let seen = b"tty7_seq_998_998\r\ntty7_seq_991_1001\r\ntty7_seq_1002_1002\r\n";
+    assert_eq!(numbered_lines(seen), vec![998, 1002]);
+    // Nor is a line still being written.
+    assert_eq!(numbered_lines(b"tty7_seq_5_5\r\ntty7_seq_6_"), vec![5]);
+}
+
 /// A window that had fallen behind the old image by more lines than the run
 /// is long still sees the run as in flight.
 #[test]
