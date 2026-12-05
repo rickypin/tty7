@@ -868,10 +868,10 @@ impl Tty7App {
     }
 
     /// Asks whether to install. `asked`: this window is connecting to the
-    /// machine from the switcher, which is someone asking. Otherwise the prompt comes up
-    /// unbidden, over whatever the window was doing, and takes the keyboard:
-    /// Return there cancels, so a line being typed into a pane cannot say yes
-    /// to writing a server onto the machine.
+    /// machine from the switcher, which is someone asking. Otherwise the
+    /// prompt comes up unbidden, over whatever the window was doing, and
+    /// takes the keyboard: Return there cancels, so a line being typed into
+    /// a pane cannot say yes to writing a server onto the machine.
     pub(crate) fn prompt_install_consent(
         &mut self,
         pending: remote_connect::PendingInstall,
@@ -5202,8 +5202,9 @@ mod tests {
     }
 
     /// tty7-91d.32. A yes that comes after the attempt stopped waiting is not
-    /// lost: the machine is tried again at once, and that attempt takes the
-    /// yes rather than asking again.
+    /// lost: it is kept for the same install, and the machine is tried again
+    /// at once. That the next attempt takes it rather than asking again is
+    /// shown by `remote_connect`'s tests.
     #[gpui::test]
     fn a_late_yes_installs_without_asking_again(cx: &mut gpui::TestAppContext) {
         let (host, request) = answer_late(cx, "late-box", t(L10nKey::SettingsInstall));

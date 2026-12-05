@@ -1504,6 +1504,40 @@ fn a_stop_from_before_the_flag_that_leaves_the_daemon_serving_launches_nothing()
     assert!(*remote.daemon_running.lock().unwrap());
 }
 
+/// A stop from before the flag that does fail (no shell to read it, say)
+/// still leaves the daemon serving to decide. When it outlasts the wait, the
+/// failure says why the stop failed, not only that the daemon did not stop.
+#[test]
+fn a_stop_from_before_the_flag_that_failed_keeps_its_reason() {
+    let remote = a_same_dialect_host_on_an_older_build()
+        .speaking(BINARY, ours_without_the_stop())
+        .refusing_to_stop();
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    let failed = installer(&remote, &release, &user, "me@stale-box:22")
+        .with_shutdown_timeout(Duration::from_millis(300))
+        .restart_daemon()
+        .expect_err("the daemon is still serving");
+
+    let InstallError::Launch { reason } = &failed else {
+        panic!("{failed:?}");
+    };
+    assert!(reason.contains("did not stop within"), "{reason}");
+    assert!(
+        reason.contains("the command asking it to stop failed")
+            && reason.contains("no shell over here would read that"),
+        "the stop's own reason is kept: {reason}"
+    );
+    assert!(remote.ran(&under_sh(TERMINATE_RUNNING_COMMAND)));
+    assert!(
+        !remote.journal().contains(&Journal::Launch),
+        "nothing is launched over a daemon still serving: {:?}",
+        remote.journal()
+    );
+    assert!(*remote.daemon_running.lock().unwrap());
+}
+
 /// A connection's install stops nothing, so a server without the flag still
 /// serves it.
 #[test]
