@@ -138,9 +138,10 @@ chmod 0444 "$tmp/SHA256SUMS" "$tmp/BUILD-INFO"
 chmod 0555 "$tmp"
 # Into place in one step, and never over or into a directory of that name
 # made since the check above: `-n` leaves `$tmp` where it is if `$dest`
-# exists by then, and `-T` keeps it from being moved inside it.
-mv -n -T "$tmp" "$dest"
-if [ -e "$tmp" ]; then
+# exists by then, and `-T` keeps it from being moved inside it. (GNU mv
+# skips with status 0 in some versions and 1 in others; `$tmp` still being
+# there is what tells.)
+if ! mv -n -T "$tmp" "$dest" 2>/dev/null || [ -e "$tmp" ]; then
     echo "already kept: $dest (left as it is)" >&2
     exit 1
 fi
