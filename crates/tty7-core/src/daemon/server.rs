@@ -2380,9 +2380,8 @@ mod tests {
 
         kill_pane(&reg, broken_id);
         kill_pane(&reg, bare_broken_id);
-        let crossing = ready_crossing(&reg)
-            .ok()
-            .expect("with the broken panes closed, the handoff goes ahead");
+        let crossing =
+            ready_crossing(&reg).expect("with the broken panes closed, the handoff goes ahead");
         let carried: Vec<(u64, i32)> = crossing
             .carried
             .iter()

@@ -2907,7 +2907,10 @@ impl DaemonPane {
                 Ok(())
             }
         }
-        *self.writer.lock().unwrap() = Box::new(Refusing);
+        let old = std::mem::replace(&mut *self.writer.lock().unwrap(), Box::new(Refusing));
+        // Dropped, a pty's writer types an end of file into the pane, which
+        // ends a shell reading it, and the pane with it.
+        std::mem::forget(old);
     }
 
     /// Poisons this pane's input lock, as a panic while writing would.
