@@ -246,14 +246,15 @@ gssapi = ["dep:libgssapi"]
 # An HTTPS client (`daemon::install::download`) that can fetch a `tty7-server`
 # release asset (`ReleaseDownload`), and the system proxy resolution it uses.
 # This fork's builds install no downloaded server (`install::server_source`);
-# the GUI's update check, the GitHub tab and the gateway's relay dial use the
-# client or the proxy resolution. Off by default so `tty7-server` — which is
+# the GUI (in every build: its proxy setting, its image client and its update
+# code), the GitHub tab and the gateway's relay dial use the client or the
+# proxy resolution. Off by default so `tty7-server` — which is
 # the thing being downloaded, and never the thing doing the downloading — links
 # no HTTP client. Without it, `daemon::install` still installs from bytes it is
 # handed and still launches/probes a remote daemon; only a fetch fails, with a
 # message saying so.
-# The platform proxy readers ride along: they exist only to configure the
-# downloader, and each is a no-op on the targets it is not written for.
+# The platform proxy readers ride along: they feed that proxy resolution, and
+# each is a no-op on the targets it is not written for.
 remote-install = [
     "dep:ureq",
     "dep:winreg",

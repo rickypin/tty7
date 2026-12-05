@@ -2923,8 +2923,9 @@ mod tests {
 
     /// The update promises no release, nor any version: the local daemon
     /// that carries it out picks the server, and it can be another build
-    /// than this app's, or another again by the time the user confirms. Nor
-    /// does it promise a WSL distribution a download, in any language.
+    /// than this app's, or another again by the time the user confirms. Over
+    /// SSH and in WSL alike, every language says nothing is downloaded, and
+    /// mentions a download nowhere else.
     #[test]
     fn the_update_prompt_promises_no_release_and_no_download() {
         let ssh = RemoteTarget::Alias {
@@ -2943,9 +2944,28 @@ mod tests {
                 .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
         };
 
+        // How each language says nothing is downloaded, and the stem any
+        // mention of a download there uses.
+        let no_download = |code: &str| match code {
+            "en" => ("othing is downloaded", "download"),
+            "zh-CN" => ("不会下载", "下载"),
+            "ja-JP" => ("ダウンロードはせず", "ダウンロード"),
+            "ru-RU" => ("ичего не скачивается", "скачива"),
+            other => panic!("no download wording known for {other}"),
+        };
+        let says_no_download_only = |code: &str, body: &str| {
+            let (says, stem) = no_download(code);
+            body.contains(says) && body.matches(stem).count() == 1
+        };
+
         for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
             crate::ui::i18n::set_locale(lang.code);
             let over_ssh = update_body(&ssh, "build-box");
+            assert!(
+                says_no_download_only(lang.code, &over_ssh),
+                "{}: says nothing is downloaded, and nothing else of a download: {over_ssh}",
+                lang.code
+            );
             assert!(
                 over_ssh.contains("build-box") && !over_ssh.contains("GitHub"),
                 "{}: {over_ssh}",
@@ -2965,6 +2985,11 @@ mod tests {
             );
 
             let distro = update_body(&wsl, "Ubuntu");
+            assert!(
+                says_no_download_only(lang.code, &distro),
+                "{}: says nothing is downloaded, and nothing else of a download: {distro}",
+                lang.code
+            );
             assert!(
                 distro.contains("Ubuntu") && !distro.contains("GitHub"),
                 "{}: {distro}",

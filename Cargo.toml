@@ -32,9 +32,10 @@ required-features = ["updater"]
 # client, added to *download* a `tty7-server` onto a remote machine (decision
 # D5). The server binary is the thing being downloaded, so it can never take
 # that path. This fork's builds no longer install a downloaded server
-# (`daemon::install::server_source`); the GUI keeps the client and its proxy
-# resolution for the update check of a build with `updater` and for the
-# GitHub tab.
+# (`daemon::install::server_source`), but every GUI build still needs the
+# feature: Settings checks a manual proxy, and the image client
+# (`update::install_image_client`) normalises it, with its proxy helpers, and
+# the update code, compiled in every build, refers to its client.
 #
 # `github` is the right panel's GitHub tab: the same HTTPS client, pointed at
 # api.github.com.
