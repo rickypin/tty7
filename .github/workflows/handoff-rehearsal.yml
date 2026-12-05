@@ -4,9 +4,10 @@ name: Handoff rehearsal
 # fork's, hands its panes over to this build, and this build hands them back
 # (crates/tty7-server/tests/handoff_rehearsal.rs). On macOS, the system whose
 # local daemon the fork's app takes over the first time it opens, and on
-# Linux, whose upstream server is the one zuan runs. It runs when the handoff,
-# the stop it gives way to, or the rehearsal changes, and on demand; other
-# pull requests pay nothing for it, and it gates nothing else.
+# Linux, with the static build of upstream's server that remote machines run.
+# It runs when the handoff, the stop it gives way to, or the rehearsal
+# changes, and on demand; other pull requests pay nothing for it, and it
+# gates nothing else.
 on:
   pull_request:
     paths:
