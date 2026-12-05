@@ -295,9 +295,12 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
 }
 
 fn anonymous_file() -> std::io::Result<std::fs::File> {
+    anonymous_file_in(&std::env::temp_dir())
+}
+
+fn anonymous_file_in(dir: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let dir = std::env::temp_dir();
     for attempt in 0..8 {
         let path = dir.join(format!("tty7-handoff-{}-{attempt}", std::process::id()));
         match std::fs::OpenOptions::new()
@@ -524,20 +527,38 @@ mod tests {
         );
     }
 
+    /// Listed in a directory of its own: the shared temp directory also holds
+    /// the files other test processes are between creating and unlinking.
     #[test]
     fn the_staged_file_has_no_name_to_read_it_by() {
-        let file = anonymous_file().expect("temp file");
-        let dir = std::env::temp_dir();
-        let leaked: Vec<_> = std::fs::read_dir(&dir)
-            .expect("read the temp directory")
+        let links = |file: &std::fs::File| {
+            std::os::unix::fs::MetadataExt::nlink(&file.metadata().expect("fstat"))
+        };
+        let staged = anonymous_file().expect("temp file");
+        assert_eq!(
+            links(&staged),
+            0,
+            "the staged file is still linked under some name"
+        );
+        drop(staged);
+
+        let dir = tempfile::tempdir().expect("a directory of its own");
+        let file = anonymous_file_in(dir.path()).expect("temp file");
+        assert_eq!(links(&file), 0, "the file is still linked under some name");
+        // The names it could have been made under. A filesystem that keeps a
+        // name of its own for an open, unlinked file (NFS) also leaves it a
+        // link, so the checks above already fail there.
+        let leaked: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read the directory")
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("tty7-handoff-"))
+            .map(|e| e.file_name())
+            .filter(|name| name.to_string_lossy().starts_with("tty7-handoff-"))
             .collect();
         assert!(
             leaked.is_empty(),
             "every pane's output is in this file; it must not be sitting in {} under a name \
-             anyone can open",
-            dir.display()
+             anyone can open: {leaked:?}",
+            dir.path().display()
         );
         drop(file);
     }

@@ -59,6 +59,10 @@ struct FakeRemote {
     /// a login shell that could not read the script, which is the shape the
     /// no-`/proc` bug took on every Mac.
     stop_fails: bool,
+    /// The machine-wide SIGTERM (the restart's stop for a server from before
+    /// `--stop-instance`) leaves the daemon serving, as one that does not
+    /// answer its SIGTERM would; the command reports success all the same.
+    terminate_misses: bool,
     /// SFTP metadata reads — the realpath behind `home_dir` and every `stat`.
     /// The journal carries commands and writes; these are the other half of
     /// what a probe spends on the wire, and #695 is a count of both.
@@ -91,6 +95,7 @@ impl FakeRemote {
             speaks: Mutex::new(HashMap::new()),
             installed_speaks: Some(ours()),
             stop_fails: false,
+            terminate_misses: false,
             sftp_reads: Mutex::new(0),
         }
     }
@@ -98,6 +103,17 @@ impl FakeRemote {
     fn refusing_to_stop(mut self) -> Self {
         self.stop_fails = true;
         self
+    }
+
+    fn with_a_terminate_that_misses(mut self) -> Self {
+        self.terminate_misses = true;
+        self
+    }
+
+    fn ran(&self, cmd: &str) -> bool {
+        self.journal()
+            .iter()
+            .any(|j| matches!(j, Journal::Exec(c) if c == cmd))
     }
 
     /// A daemon that starts, complains, and exits — the shape a machine whose
@@ -241,6 +257,21 @@ impl RemoteOps for FakeRemote {
             return ok(&exe);
         }
         if cmd == under_sh(TERMINATE_RUNNING_COMMAND) {
+            if self.stop_fails {
+                return Ok(ExecOutput {
+                    status: Some(127),
+                    stdout: String::new(),
+                    stderr: "no shell over here would read that".into(),
+                });
+            }
+            if !self.terminate_misses {
+                *self.daemon_running.lock().unwrap() = false;
+                *self.running_exe.lock().unwrap() = None;
+            }
+            // Success either way: the command ends in `true`.
+            return ok("");
+        }
+        if cmd == unix_stop_command(BINARY) {
             if self.stop_fails {
                 return Ok(ExecOutput {
                     status: Some(127),
@@ -711,6 +742,29 @@ fn the_confirmation_states_path_size_and_origin() {
     assert_eq!(request.version, VERSION);
 }
 
+/// The version the prompt gives is that of the server that is installed: a
+/// build with metadata downloads its release's server, which does not carry
+/// the metadata, and the prompt must not say it does.
+#[test]
+fn the_confirmation_gives_the_version_of_the_server_it_downloads() {
+    let remote = FakeRemote::new();
+    let release = FakeRelease::new();
+    let user = FakeUser::approving();
+    installer(&remote, &release, &user, "me@fresh-box:22")
+        .with_version(format!("{VERSION}+rp.1"))
+        .run()
+        .unwrap();
+
+    let asked = user.asked();
+    assert_eq!(asked.len(), 1, "asked exactly once");
+    assert_eq!(asked[0].version, VERSION);
+    assert!(
+        asked[0].source_url.contains(&format!("/v{VERSION}/")),
+        "{}",
+        asked[0].source_url
+    );
+}
+
 #[test]
 fn declining_installs_nothing() {
     let remote = FakeRemote::new();
@@ -1068,6 +1122,7 @@ fn an_older_running_daemon_is_kept_and_reported() {
             control: CONTROL - 1,
             protocol: PROTOCOL,
             build: "26.7.4".to_string(),
+            stop_instance: false,
         },
     );
     let release = FakeRelease::new();
@@ -1120,7 +1175,7 @@ fn restart_replaces_the_running_daemon() {
     let journal = remote.journal();
     let killed = journal
         .iter()
-        .position(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND)))
+        .position(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY)))
         .expect("the old daemon is asked to stop");
     let launched = journal.iter().position(|j| *j == Journal::Launch).unwrap();
     assert!(killed < launched, "stop before start — one socket, not two");
@@ -1151,7 +1206,7 @@ fn a_restart_with_nothing_to_start_leaves_the_running_daemon_alone() {
         !remote
             .journal()
             .iter()
-            .any(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND))),
+            .any(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))),
         "nothing was stopped: {:?}",
         remote.journal()
     );
@@ -1184,7 +1239,7 @@ fn replacing_installs_the_matching_server_and_then_restarts_into_it() {
     let journal = remote.journal();
     let killed = journal
         .iter()
-        .position(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND)))
+        .position(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY)))
         .expect("the old daemon is asked to stop");
     let written = journal
         .iter()
@@ -1272,7 +1327,7 @@ fn a_forced_replace_uploads_over_a_same_dialect_server_and_restarts_into_it() {
     );
     let killed = journal
         .iter()
-        .position(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND)))
+        .position(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY)))
         .expect("the old daemon is asked to stop");
     let launched = journal
         .iter()
@@ -1308,9 +1363,137 @@ fn a_forced_upload_that_speaks_the_wrong_dialect_leaves_the_running_server_alone
         !remote
             .journal()
             .iter()
-            .any(|j| matches!(j, Journal::Exec(c) if *c == under_sh(TERMINATE_RUNNING_COMMAND))),
+            .any(|j| matches!(j, Journal::Exec(c) if *c == unix_stop_command(BINARY))),
         "and nothing was stopped"
     );
+}
+
+/// A server of our dialect from before `--stop-instance`: what an update
+/// downloads when the only server this version has is upstream's release.
+fn ours_without_the_stop() -> RemoteProtocol {
+    RemoteProtocol {
+        stop_instance: false,
+        ..ours()
+    }
+}
+
+/// An update whose server predates `--stop-instance` is put in place, and
+/// the restart stops the far end's daemon as it did before the flag:
+/// upstream's release, which a build with no server of its own for the
+/// machine downloads, can be updated and restarted as on the base.
+#[test]
+fn an_update_to_a_server_without_the_flag_stops_as_before() {
+    let remote =
+        a_same_dialect_host_on_an_older_build().uploads_speaking(Some(ours_without_the_stop()));
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    installer(&remote, &release, &user, "me@stale-box:22")
+        .replace_forced()
+        .expect("put in place, and the daemon restarted");
+
+    assert_ne!(
+        remote.file(BINARY).unwrap().bytes,
+        b"last month's tty7-server".to_vec(),
+        "the old server's file was replaced"
+    );
+    assert!(
+        remote.ran(&under_sh(TERMINATE_RUNNING_COMMAND)),
+        "{:?}",
+        remote.journal()
+    );
+    assert!(
+        !remote.ran(&unix_stop_command(BINARY)),
+        "a server that does not know the flag is not asked with it: {:?}",
+        remote.journal()
+    );
+    assert!(
+        remote.journal().contains(&Journal::Launch),
+        "and the new daemon started: {:?}",
+        remote.journal()
+    );
+}
+
+/// A plain replace keeps a server of our dialect that predates the flag, as
+/// it keeps any server of our dialect, and restarts it as before the flag.
+#[test]
+fn a_plain_replace_keeps_a_same_dialect_server_without_the_flag() {
+    let remote = a_same_dialect_host_on_an_older_build().speaking(
+        BINARY,
+        RemoteProtocol {
+            build: OTHER_BUILD.to_string(),
+            ..ours_without_the_stop()
+        },
+    );
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    installer(&remote, &release, &user, "me@stale-box:22")
+        .replace()
+        .expect("restarted");
+
+    assert_eq!(
+        remote.file(BINARY).unwrap().bytes,
+        b"last month's tty7-server".to_vec(),
+        "the installed server was kept"
+    );
+    assert!(remote.ran(&under_sh(TERMINATE_RUNNING_COMMAND)));
+    assert!(!remote.ran(&unix_stop_command(BINARY)));
+    assert!(remote.journal().contains(&Journal::Launch));
+}
+
+/// That stop decides nothing by its exit status, which is always success.
+/// Whether a daemon still serves the far end's directory decides: one that
+/// outlasts the wait fails the restart, and nothing is launched over it.
+#[test]
+fn a_stop_from_before_the_flag_that_leaves_the_daemon_serving_launches_nothing() {
+    let remote = a_same_dialect_host_on_an_older_build()
+        .speaking(BINARY, ours_without_the_stop())
+        .with_a_terminate_that_misses();
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    let failed = installer(&remote, &release, &user, "me@stale-box:22")
+        .with_shutdown_timeout(Duration::from_millis(300))
+        .restart_daemon()
+        .expect_err("the daemon is still serving");
+
+    let InstallError::Launch { reason } = &failed else {
+        panic!("{failed:?}");
+    };
+    assert!(reason.contains("did not stop within"), "{reason}");
+    assert!(remote.ran(&under_sh(TERMINATE_RUNNING_COMMAND)));
+    assert!(
+        !remote.journal().contains(&Journal::Launch),
+        "nothing is launched over a daemon still serving: {:?}",
+        remote.journal()
+    );
+    assert!(*remote.daemon_running.lock().unwrap());
+}
+
+/// A connection's install stops nothing, so a server without the flag still
+/// serves it.
+#[test]
+fn a_first_install_takes_a_server_without_the_stop_by_config_directory() {
+    let remote = FakeRemote::new().uploads_speaking(Some(ours_without_the_stop()));
+    let release = FakeRelease::new();
+    let user = FakeUser::approving();
+
+    installer(&remote, &release, &user, "me@new-box:22")
+        .run()
+        .expect("installed and started");
+
+    assert!(remote.file(BINARY).is_some());
+}
+
+#[test]
+fn the_protocol_line_says_whether_the_server_stops_by_config_directory() {
+    let ours = RemoteProtocol::of_this_build();
+    assert_eq!(ours.stop_instance, cfg!(unix));
+    assert_eq!(RemoteProtocol::parse(&ours.to_line()), Some(ours));
+    let older = RemoteProtocol::parse(r#"{"control":2,"protocol":6,"build":"26.10.0"}"#)
+        .expect("a line from before the field still parses");
+    assert!(!older.stop_instance, "and says it cannot");
 }
 
 #[test]
@@ -1442,6 +1625,7 @@ fn quoted_words_survive_every_login_shell() {
         r"it's\".to_string(),
         launch_script(BINARY, &log, Some("sleep 1\n".to_string())),
         RUNNING_EXE_COMMAND.to_string(),
+        format!("{} --stop", shell_quote(r"/home/o'brien/a b\c/tty7-server")),
     ];
     for shell in login_shells() {
         for word in &words {
@@ -1464,18 +1648,20 @@ fn quoted_words_survive_every_login_shell() {
 /// that parses an SSH `exec` need not be POSIX. Bare, fish refused the launch
 /// on its first word and no daemon ever started. Under `sh -c` they reach sh
 /// whatever the login shell is — run here for real in every shell present,
-/// fish included, with the probe standing in for the stop (see
-/// `the_probe_runs_clean_in_every_shell_this_machine_has`).
+/// fish included (the stop in `the_stop_runs_the_binary_from_any_login_shell`).
 #[cfg(unix)]
 #[test]
 fn every_posix_script_reaches_sh_from_any_login_shell() {
     let log = StartupLog::for_binary(BINARY);
-    for script in [
-        launch_script(BINARY, &log, None),
-        TERMINATE_RUNNING_COMMAND.to_string(),
-    ] {
-        assert!(under_sh(&script).starts_with("sh -c '"), "{script}");
-    }
+    assert!(
+        under_sh(&launch_script(BINARY, &log, None)).starts_with("sh -c '"),
+        "the launch"
+    );
+    assert!(unix_stop_command(BINARY).starts_with("sh -c '"), "the stop");
+    assert!(
+        under_sh(TERMINATE_RUNNING_COMMAND).starts_with("sh -c '"),
+        "the stop from before --stop-instance"
+    );
     for shell in login_shells() {
         let out = std::process::Command::new(&shell)
             .arg("-c")
@@ -1762,7 +1948,8 @@ fn run_against_fake_processes(cmd: &str, with_proc: bool) -> Vec<(String, String
         .collect()
 }
 
-/// Restarting a remote daemon has to stop the daemon — every daemon, an older
+/// The stop from before `--stop-instance`, still what a server without the
+/// flag is stopped by, has to stop the daemon — every daemon, an older
 /// dialect's included — and nothing else. Every SSH pane link keeps a bridge
 /// of the same binary alive over there; signalling that instead left the
 /// daemon serving and the restart timing out after ten seconds (#1181).
@@ -1787,6 +1974,72 @@ fn stopping_the_remote_server_signals_every_daemon_and_no_bridge() {
     }
 }
 
+/// Restarting a remote server that knows `--stop-instance` asks it to stop
+/// through the binary about to replace it, which acts on the far end's own
+/// config directory and nothing else, rather than with SIGTERM to every
+/// `tty7-server-*` started with `--daemon` on the machine: another
+/// directory's server, a developer's test daemon, whatever shared the name.
+/// And it asks with `--stop-instance`, which fails when a daemon survives,
+/// not `--stop`, which an older build carries out by name and always reports
+/// as done.
+#[cfg(unix)]
+#[test]
+fn the_remote_stop_names_the_binary_and_signals_nobody() {
+    let binary = "/home/me/.local/share/tty7/bin/tty7-server-c9p9";
+    assert_eq!(
+        unix_stop_command(binary),
+        under_sh(&format!("{} --stop-instance", shell_quote(binary)))
+    );
+    assert!(
+        !unix_stop_command(binary).contains("kill"),
+        "{}",
+        unix_stop_command(binary)
+    );
+}
+
+/// The stop runs the binary it names, with `--stop-instance` and nothing else, from
+/// any login shell — fish included — and with any path, quotes and
+/// backslashes included. A stand-in binary records what it was given.
+#[cfg(unix)]
+#[test]
+fn the_stop_runs_the_binary_from_any_login_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let bin_dir = dir.path().join(r"o'brien \ x");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let binary = bin_dir.join("tty7-server-c9p9");
+    let record = dir.path().join("args");
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+            shell_quote(&record.to_string_lossy())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for shell in login_shells() {
+        let _ = std::fs::remove_file(&record);
+        let out = std::process::Command::new(&shell)
+            .arg("-c")
+            .arg(unix_stop_command(&binary.to_string_lossy()))
+            .output()
+            .unwrap_or_else(|e| panic!("{shell} would not run: {e}"));
+        assert!(
+            out.status.success(),
+            "{shell} did not run the stop\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap_or_default(),
+            "--stop-instance\n",
+            "{shell} ran the binary with something other than --stop-instance"
+        );
+    }
+}
+
 /// The running build is the daemon's, not whichever pane bridge happens to be
 /// listed first — a bridge can be another client's build entirely.
 #[cfg(unix)]
@@ -1805,12 +2058,16 @@ fn the_running_server_is_the_daemon_not_a_bridge() {
     }
 }
 
-/// A stop that never reached the far end has to say so. It used to be
-/// discarded outright, so the only thing anyone saw was the wait timing out —
-/// which reads as "the daemon refused to die" when the truth was that the
-/// command asking it to had fallen over before the `kill`.
+/// A stop that failed ends the restart there, saying why, with nothing
+/// launched. The stop is the only judge of whether the far end's daemon is
+/// gone: it fails when a daemon still holds the directory, when the installed
+/// build is too old to know `--stop-instance`, or when it never ran at all. A
+/// replacement launched over a survivor would only stand down against it, and
+/// a wait for it to go would blame the daemon for a stop nobody delivered.
+/// The failure used to be discarded outright, so the only thing anyone saw
+/// was the wait timing out.
 #[test]
-fn a_stop_that_failed_is_named_in_the_timeout() {
+fn a_stop_that_failed_ends_the_restart_with_its_reason() {
     let remote = FakeRemote::new()
         .with_previous_install()
         .refusing_to_stop()
@@ -1819,17 +2076,26 @@ fn a_stop_that_failed_is_named_in_the_timeout() {
     let release = FakeRelease::new();
     let user = FakeUser::declining();
 
+    let started = std::time::Instant::now();
     let failed = installer(&remote, &release, &user, "me@stubborn-box:22")
-        .with_shutdown_timeout(Duration::from_millis(30))
+        .with_shutdown_timeout(Duration::from_secs(60))
         .restart_daemon()
         .expect_err("nothing stopped, so the restart cannot claim to have worked");
 
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "a failed stop is the answer; there is no daemon going away to wait for"
+    );
     let InstallError::Launch { reason } = &failed else {
         panic!("{failed:?}");
     };
     assert!(
-        reason.contains("did not stop") && reason.contains("no shell over here"),
+        reason.contains("could not stop") && reason.contains("no shell over here"),
         "the reason has to carry why the stop failed, not just that it did: {reason}"
+    );
+    assert!(
+        !remote.journal.lock().unwrap().contains(&Journal::Launch),
+        "nothing is launched over a daemon that may still be there"
     );
     assert!(
         *remote.daemon_running.lock().unwrap(),
@@ -1871,9 +2137,19 @@ fn without_a_bundle_the_source_is_the_plain_download() {
         fallback_on_missing: false,
     };
     let loaded = source
-        .load("26.7.5", ASSET_LINUX_X86_64)
+        .load("26.7.5+rp.1", ASSET_LINUX_X86_64)
         .expect("downloads");
     assert_eq!(loaded.bytes, SERVER_BYTES);
+    assert_eq!(
+        loaded.version, "26.7.5",
+        "a downloaded server is its release's version, without the build metadata"
+    );
+    assert!(
+        release
+            .fetched()
+            .iter()
+            .all(|url| url.contains("/v26.7.5/"))
+    );
     assert_eq!(
         release.fetched().len(),
         2,
@@ -1895,9 +2171,13 @@ fn a_bundle_is_used_instead_of_downloading() {
         fallback_on_missing: false,
     };
     let loaded = source
-        .load("26.7.5", ASSET_LINUX_X86_64)
+        .load("26.7.5+rp.1", ASSET_LINUX_X86_64)
         .expect("loads locally");
     assert_eq!(loaded.bytes, b"\x7fELF local build");
+    assert_eq!(
+        loaded.version, "",
+        "a bundled server's version is not read from it, so none is claimed"
+    );
     assert!(
         release.fetched().is_empty(),
         "a local install must not touch the network"
@@ -2265,6 +2545,7 @@ fn ours() -> RemoteProtocol {
         control: CONTROL,
         protocol: PROTOCOL,
         build: VERSION.to_string(),
+        stop_instance: true,
     }
 }
 
@@ -2460,6 +2741,7 @@ fn an_upload_that_speaks_the_wrong_dialect_is_not_published() {
         control: CONTROL - 1,
         protocol: PROTOCOL,
         build: "26.7.4".to_string(),
+        stop_instance: false,
     }));
     let release = FakeRelease::new();
     let user = FakeUser::approving();
@@ -2602,6 +2884,7 @@ fn replacing_reuses_a_published_binary_that_already_serves_us() {
             control: CONTROL - 1,
             protocol: PROTOCOL,
             build: "26.7.4".to_string(),
+            stop_instance: false,
         },
     );
     let release = FakeRelease::new();
@@ -2643,6 +2926,7 @@ fn replacing_overwrites_a_published_binary_that_does_not_serve_us() {
             control: CONTROL - 1,
             protocol: PROTOCOL,
             build: "hand-placed".to_string(),
+            stop_instance: false,
         },
     );
     let release = FakeRelease::new();
@@ -2762,6 +3046,7 @@ mod proving_the_server_once_per_connection {
                 control: CONTROL - 1,
                 protocol: PROTOCOL,
                 build: "26.7.4".to_string(),
+                stop_instance: false,
             },
         );
         let user = FakeUser::approving();

@@ -2240,6 +2240,12 @@ impl RemoteTerminal {
         }
     }
 
+    /// Whether this machine's daemon answers `Version` right now: what tells
+    /// a list it could not give from there being no daemon to give one.
+    pub fn local_daemon_answers() -> bool {
+        local_daemon_answers()
+    }
+
     pub fn kill_pane(pane_id: u64) {
         Self::kill_pane_on(&PaneRoute::Local, pane_id)
     }
@@ -6902,7 +6908,8 @@ mod tests {
 
     /// A route whose daemon promised to echo every resize, over a socket pair
     /// the test plays the daemon on. The switch tests build the same route
-    /// against a real pane.
+    /// against a real pane. The daemon's end has no read timeout of its own:
+    /// read it through `resize_within`, which sets one.
     fn echoing_pair() -> (RemoteTerminal, UnixStream) {
         let (client_side, daemon_side) = UnixStream::pair().unwrap();
         let mut term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
@@ -6911,19 +6918,49 @@ mod tests {
             resize_echo: true,
             size_lease: false,
         };
-        daemon_side
-            .set_read_timeout(Some(std::time::Duration::from_millis(150)))
-            .unwrap();
         (term, daemon_side)
     }
 
-    /// The geometry of the next frame the pane sent, if it sent one at all.
+    /// The geometry of the next frame the pane sent. Frames go out on the
+    /// link's own sender thread, which a loaded machine can hold up for far
+    /// longer than `resize_sent_at_once` waits.
     fn next_resize(daemon_side: &mut UnixStream) -> Option<(u16, u16)> {
+        resize_within(daemon_side, std::time::Duration::from_secs(10))
+    }
+
+    /// The geometry of a frame the pane sent right away, if it sent one. A
+    /// frame the sender thread is late with is missed: under load this can
+    /// pass when it should fail, but it does not fail when it should pass.
+    /// Waits end on the read timeout this sets; any other read error fails.
+    fn resize_sent_at_once(daemon_side: &mut UnixStream) -> Option<(u16, u16)> {
+        resize_within(daemon_side, std::time::Duration::from_millis(150))
+    }
+
+    fn resize_within(
+        daemon_side: &mut UnixStream,
+        wait: std::time::Duration,
+    ) -> Option<(u16, u16)> {
+        daemon_side.set_read_timeout(Some(wait)).unwrap();
         match ClientMsg::read(daemon_side) {
             Ok(ClientMsg::Resize(ws)) => Some((ws.cols, ws.rows)),
             Ok(other) => panic!("expected a Resize, got {other:?}"),
-            Err(_) => None,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                None
+            }
+            Err(e) => panic!("the pane's end of the link failed: {e}"),
         }
+    }
+
+    /// Makes the last resize as recent as if it had just been sent. The
+    /// sender thread can take longer than the grace to put a frame on the
+    /// wire; a check of what happens inside the grace must not depend on it.
+    fn just_sent_a_resize(term: &mut RemoteTerminal) {
+        term.resize_sent_at = Some(std::time::Instant::now());
     }
 
     /// Makes the last resize old enough that an echo for it is no longer
@@ -6933,9 +6970,12 @@ mod tests {
             .checked_sub(RESIZE_ECHO_GRACE + std::time::Duration::from_millis(1));
     }
 
+    /// As long as `next_resize` waits: the echo is applied on the pane's
+    /// reader thread, which a loaded machine holds up as it does the sender.
     fn wait_for_columns(term: &RemoteTerminal, cols: usize) {
         use alacritty_terminal::grid::Dimensions as _;
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             if term.term.lock().columns() == cols {
                 return;
             }
@@ -6956,14 +6996,23 @@ mod tests {
         use alacritty_terminal::grid::Dimensions as _;
 
         let (mut term, mut daemon_side) = echoing_pair();
+        let before = std::time::Instant::now();
         term.resize(TermSize::new(120, 30), 8, 17);
+        // The grace runs from the send; `just_sent_a_resize` below stands in
+        // for how long ago that was, not for whether it was recorded.
+        assert!(
+            term.resize_sent_at
+                .is_some_and(|at| at >= before && at <= std::time::Instant::now()),
+            "resize() did not record the frame it just sent"
+        );
         assert_eq!(next_resize(&mut daemon_side), Some((120, 30)));
 
         // Every frame asks again. While the echo can still be on its way that
         // is not a reason to resend.
+        just_sent_a_resize(&mut term);
         term.resize(TermSize::new(120, 30), 8, 17);
         assert_eq!(
-            next_resize(&mut daemon_side),
+            resize_sent_at_once(&mut daemon_side),
             None,
             "an echo still in flight must not be chased with duplicates"
         );
@@ -6999,7 +7048,7 @@ mod tests {
         outlive_the_echo_grace(&mut term);
         term.resize(TermSize::new(120, 30), 8, 17);
         assert_eq!(
-            next_resize(&mut daemon_side),
+            resize_sent_at_once(&mut daemon_side),
             None,
             "a grid that reached the requested size must not be resized again"
         );

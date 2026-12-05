@@ -30,11 +30,11 @@
 # not match. They are stopped when the script exits, and reported; if the
 # scan itself fails, the run fails.
 #
-# Usage: scripts/test.sh [--target TRIPLE] [--threads N] [--profile P] [--keep] [STEP...]
+# Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
 #   --target  default: the host triple. CI passes its matrix target.
-#   --threads nextest's test threads; default: CPUs, at most 16 until the
-#             known flaky tests are fixed.
+#   --threads nextest's test threads; default: `num-cpus`, the CPUs this
+#             process may run on.
 #   --profile nextest profile from .config/nextest.toml; default: `default`.
 #   --keep    keep the sandbox directory even when everything passed.
 # Every requested step runs. The exit status is 1 if any failed, 2 on a usage
@@ -100,10 +100,9 @@ for tool in cargo rustup cargo-nextest; do
     case ":$tool_path:" in *":$dir:"*) ;; *) tool_path=${tool_path:+$tool_path:}$dir ;; esac
 done
 real_rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
-if [ -z "$threads" ]; then
-    threads=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
-    [ "$threads" -le 16 ] || threads=16
-fi
+# nextest counts them itself: unlike a count of online CPUs, on Linux its
+# count takes in the affinity mask and a container's CPU quota.
+[ -n "$threads" ] || threads=num-cpus
 # A terminal with `tostop` set stops a background process group the moment it
 # writes to it, and every step is one: the run would hang at its first line.
 if { [ -t 1 ] || [ -t 2 ]; } && modes=$(stty -a 2>/dev/null </dev/tty) &&

@@ -177,7 +177,21 @@ pub fn interned(name: &str) -> &'static str {
     }
 }
 
+/// `version` without its build metadata: the version of the release a
+/// server of `version` is downloaded from ([`release_tag`]). For a fixed
+/// tag that is the version of the server that comes down; the rolling
+/// `nightly` holds whatever was published last, whatever date `version`
+/// gives.
+pub fn release_version(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(base, _)| base)
+}
+
+/// The release a server of `version` is downloaded from. Build metadata
+/// (`+rp.N`, this fork's mark) names no release of its own: the release of
+/// the version it is attached to is the one this build branched from, and
+/// its server speaks the same dialect, which is all the install asks of it.
 pub fn release_tag(version: &str) -> String {
+    let version = release_version(version);
     if version.contains("-nightly.") {
         "nightly".to_string()
     } else {
@@ -456,6 +470,18 @@ mod tests {
         assert_eq!(release_tag("0.1.0"), "v0.1.0");
         assert_eq!(release_tag("26.7.6-nightly.20260727"), "nightly");
         assert_eq!(release_tag("26.8.0-rc.1"), "v26.8.0-rc.1");
+    }
+
+    /// A build of this fork downloads the release it branched from: the
+    /// fork's mark is build metadata, and no release is tagged with it.
+    #[test]
+    fn release_tag_leaves_build_metadata_out() {
+        assert_eq!(release_version("26.10.0+rp.1"), "26.10.0");
+        assert_eq!(release_version("26.10.0"), "26.10.0");
+        assert_eq!(release_tag("26.10.0+rp.1"), "v26.10.0");
+        assert_eq!(release_tag("26.8.0-rc.1+rp.12"), "v26.8.0-rc.1");
+        assert_eq!(release_tag("26.7.6-nightly.20260727+rp.3"), "nightly");
+        assert!(!release_tag(env!("CARGO_PKG_VERSION")).contains('+'));
     }
 
     #[test]

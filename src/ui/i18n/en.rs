@@ -1536,6 +1536,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::WindowDeleteUnreachable => {
             "Its machine could not be reached. Any shells still running there will be ended, and the layout forgotten."
         }
+        L10nKey::WindowStopUnlisted => {
+            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended."
+        }
+        L10nKey::WindowDeleteUnlisted => {
+            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended, and the layout forgotten."
+        }
         L10nKey::WindowStopShells => "{count} running shells will be ended.",
         L10nKey::WindowDeleteShells => {
             "{count} running shells will be ended and the layout forgotten."
@@ -1640,8 +1646,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteRestartFailedBody => {
             "{error}\n\
              \n\
-             Sessions still running there are on the older build. If they are \
-             gone, reconnecting starts this build's server."
+             Sessions still running there are on the server that was running \
+             before. If they are gone, reconnecting starts a server that speaks \
+             this client's protocol."
         }
         L10nKey::RemoteHostUnreachable => "could not reach {machine}: {error}",
         L10nKey::RemoteInstallTitle => "Install tty7's server on \"{machine}\"?",
@@ -1659,6 +1666,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::RemoteInstallPathLabel => "Path",
         L10nKey::RemoteInstallVersionLabel => "Version",
+        L10nKey::RemoteInstallVersionUnchecked => "unknown, not read from the file",
+        L10nKey::RemoteInstallVersionNamedBySource => {
+            "{version} ({asset}), as its source's address names it"
+        }
         L10nKey::RemoteInstallSizeLabel => "Size",
         L10nKey::RemoteInstallFromLabel => "From",
         L10nKey::RemoteInstallShaLabel => "SHA-256",
@@ -1666,13 +1677,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteInstallBytes => "bytes",
         L10nKey::RemoteMismatchTitle => "Update tty7's server on \"{machine}\"?",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} runs server {running}, which this client ({wanted}) cannot speak. A matching server is installed there, but your sessions are on the one already running.\n\n{replace_server}\u{2003}replaces it with {wanted} and ends every session it is hosting.\n{cancel}\u{2003}leaves {machine} exactly as it is. This window will not connect."
+            "{machine} runs server {running}, which this client ({wanted}) cannot speak. A matching server is installed there, but your sessions are on the one already running.\n\n{replace_server}\u{2003}replaces it with the one installed there, which speaks this client's protocol, and ends every session it is hosting.\n{cancel}\u{2003}leaves {machine} exactly as it is. This window will not connect."
         }
         L10nKey::RemoteMismatchReplaceServer => "Update Server",
         // Same button, opposite direction: the machine is ahead of this build,
-        // so putting our server there takes it back a version. Calling that an
-        // update would be a lie, and it is the kind that ends other people's
-        // sessions on the way through.
+        // so putting a server of our dialect there takes it back a version.
+        // Calling that an update would be a lie, and it is the kind that ends
+        // other people's sessions on the way through.
         L10nKey::RemoteMismatchDowngradeServer => "Replace Server",
         L10nKey::RemoteMismatchUnknownBuild => "an unknown build",
         L10nKey::RemoteMismatchUnknownBuildFromExe => "an unknown build (from {exe})",
@@ -2174,13 +2185,16 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdUpdateLocalServerSubtitle => "restarts it onto this app's build",
         L10nKey::CmdUpdateRemoteServer => "Update tty7 server on \"{machine}\"…",
         L10nKey::CmdUpdateRemoteServerSubtitle => {
-            "reinstalls this build's server there; ends every session on it"
+            "reinstalls the server there; ends every session on it"
         }
         L10nKey::AppLocalServerAlreadyCurrent => {
             "tty7 server on this computer is already running this build ({build})."
         }
         L10nKey::RemoteUpdateBody => {
-            "tty7 will install this build's server on {machine} — even over one that already speaks the same version — and restart it.\n\nEvery session running on {machine} ends, including any this window is not connected to."
+            "tty7 will reinstall the server on {machine} — even over one of the same version — and restart it. tty7's server on this computer, as it runs when you confirm, does the install: with a server for that machine that it finds on this computer or, if there is none and it can download, one it picks from GitHub. Either can be of another version than this app.\n\nEvery session running on {machine} ends, including any this window is not connected to."
+        }
+        L10nKey::RemoteUpdateBodyWsl => {
+            "tty7 will reinstall the server in {machine} — even over one of the same version — and restart it. The server is one for that distribution's architecture that tty7's server finds on this computer; nothing is downloaded, and without one nothing is changed.\n\nEvery session running in {machine} ends, including any this window is not connected to."
         }
         L10nKey::RemoteUpdateNeedsLocalServer => {
             "tty7 server on this computer is too old to update the one on {machine}. Update this computer's server first, then try again."

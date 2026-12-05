@@ -110,6 +110,35 @@ mod imp_unix {
         Ok(stream)
     }
 
+    /// [`connect`], failing at once instead of waiting when the daemon is
+    /// not taking connections. A listener whose daemon has stopped calling
+    /// `accept` completes connections out of its backlog until the backlog
+    /// is full, and past that a blocking connect waits, on Linux for as long
+    /// as the socket's send timeout, which is forever. A non-blocking one is
+    /// refused there (`EAGAIN`); macOS refuses either kind.
+    ///
+    /// For the stop, which must reach the reap of a daemon that has hung,
+    /// within the time its remote caller allows it.
+    pub fn connect_now() -> io::Result<Stream> {
+        let path = socket_path().ok_or_else(|| {
+            io::Error::other("could not resolve daemon socket path (no config dir)")
+        })?;
+        connect_endpoint_now(&path)
+    }
+
+    pub fn connect_endpoint_now(path: &Path) -> io::Result<Stream> {
+        use socket2::{Domain, SockAddr, Socket, Type};
+
+        // Close-on-exec, as `Socket::new` makes every socket.
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&SockAddr::unix(path)?)?;
+        socket.set_nonblocking(false)?;
+        let stream = UnixStream::from(std::os::fd::OwnedFd::from(socket));
+        tune(&stream);
+        Ok(stream)
+    }
+
     pub fn tune(stream: &Stream) {
         use std::os::unix::io::AsRawFd as _;
         let size: libc::c_int = 256 * 1024;
@@ -243,6 +272,46 @@ mod tests {
         drop(listener);
         remove_stale_endpoint();
         let _ = std::fs::remove_file(pidfile);
+    }
+
+    /// The stop has to reach a hung daemon's reap within its caller's time,
+    /// and a blocking connect to a listener nobody accepts on waits once the
+    /// backlog is full — on Linux, forever. `connect_now` is refused there
+    /// instead, and against a listener with room it hands back an ordinary
+    /// blocking stream.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connecting_now_is_refused_by_a_full_backlog_instead_of_waiting() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        use std::os::unix::io::AsRawFd as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("full.sock");
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        // A backlog of 0 takes one connection that nobody accepts, and no
+        // more: the daemon that stopped calling `accept`, cheaply.
+        listener.listen(0).unwrap();
+
+        let first = imp_unix::connect_endpoint_now(&path).expect("the backlog has room for one");
+        let flags = unsafe { libc::fcntl(first.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "the stream is handed back blocking, as every caller of `connect` expects"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let full = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(imp_unix::connect_endpoint_now(&full).map(|_| ()));
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a full backlog refuses at once; it must not park the caller");
+        let err = refused.expect_err("a full backlog takes nobody else");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        drop((first, listener));
     }
 
     /// A pid nothing on this machine is using.
@@ -450,6 +519,12 @@ mod imp_windows {
             .filter(|(p, _)| *p != 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no daemon port file"))?;
         connect_with_token(port, &token)
+    }
+
+    /// [`connect`]: a loopback connect to a listener that is not accepting
+    /// is refused, not parked.
+    pub fn connect_now() -> io::Result<Stream> {
+        connect()
     }
 
     pub fn authenticate(stream: &mut Stream) -> io::Result<()> {

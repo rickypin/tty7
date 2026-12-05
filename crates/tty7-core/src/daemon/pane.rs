@@ -2744,15 +2744,14 @@ impl DaemonPane {
         self.gate.clone()
     }
 
-    /// Write `bytes` to the pane's input, and say whether they got there. A
-    /// broken pane ([`Self::is_broken`]) takes nothing; a write the pty or
-    /// channel refuses is the error it gave.
+    /// Write `bytes` to the pane's input, and say whether the pty or channel
+    /// took them: an error is what it refused, or a lock the write needs that
+    /// a panic has poisoned (the state lock, which [`Self::is_broken`] reports,
+    /// or the writer's own). Empty input counts as written without asking
+    /// either.
     pub fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
-        }
-        if self.is_broken() {
-            return Err(self.broken_error());
         }
         let agent = self.state.lock().map_err(|_| self.broken_error())?.agent;
         if interrupts(agent, bytes) {
@@ -2763,43 +2762,41 @@ impl DaemonPane {
         writer.flush()
     }
 
-    /// Whether a panic in one of this pane's threads has poisoned a lock it
-    /// cannot work without: its state, its input, or its pty. Such a pane
-    /// cannot be shown, written to or carried across a handoff, and every
-    /// method that takes its state would panic in turn; the daemon keeps it
-    /// apart from the rest (`daemon::server`'s `each_pane`) and lists it as not
-    /// running. What it can still be is killed: the kill does not need the
-    /// state.
+    /// Whether a panic in one of this pane's threads has poisoned its state
+    /// lock. Every method that reads its state (its screen, its agent,
+    /// whether it runs) would panic in turn, so the daemon's loops over every
+    /// pane leave it out (`daemon::server`'s `Registry::working`). It can
+    /// still be killed: the kill does not read the state.
     pub fn is_broken(&self) -> bool {
         self.state.is_poisoned()
-            || self.writer.is_poisoned()
-            || matches!(&self.backend, PaneBackend::Pty(pty) if pty.master.is_poisoned())
     }
 
     fn broken_error(&self) -> std::io::Error {
-        std::io::Error::other(format!(
-            "pane {} is broken: a panic in one of its threads poisoned a lock it needs",
-            self.id
-        ))
-    }
-
-    /// What [`Self::info`] says of a broken pane: its id and owner, and that
-    /// it is not running. Nothing it would need its state to read.
-    pub fn broken_info(&self) -> PaneInfo {
-        PaneInfo {
-            pane_id: self.id,
-            cwd: None,
-            title: String::new(),
-            osc_title: None,
-            alive: false,
-            owner: self.owner.clone(),
-        }
+        std::io::Error::other(
+            "a panic in one of the pane's threads poisoned a lock its input needs",
+        )
     }
 
     /// The pid of the pane's shell, for tests outside this module.
     #[cfg(all(test, unix))]
     pub(crate) fn shell_pid_for_test(&self) -> Option<u32> {
         self.pty().and_then(|p| p.shell_pid)
+    }
+
+    /// Swaps this pane's input for one that refuses every write, as a pty
+    /// whose other end has gone does.
+    #[cfg(all(test, unix))]
+    pub(crate) fn refuse_input_for_test(&self) {
+        struct Refusing;
+        impl Write for Refusing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the pty refused the write"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        *self.writer.lock().unwrap() = Box::new(Refusing);
     }
 
     /// Poisons this pane's input lock, as a panic while writing would.
@@ -2811,7 +2808,15 @@ impl DaemonPane {
             panic!("a pane's input panicking with its lock held");
         })
         .join();
-        assert!(self.is_broken());
+        assert!(self.writer.is_poisoned());
+    }
+
+    /// Gives this pane an agent with a session, as a hook's report would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn start_agent_session_for_test(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.agent = Some(crate::core::cli_agent::CLIAgent::Claude);
+        st.agent_session = Some(Default::default());
     }
 
     /// Poisons this pane's state lock, as a panic in its reader would.
@@ -2824,6 +2829,13 @@ impl DaemonPane {
         })
         .join();
         assert!(self.is_broken());
+    }
+
+    /// Holds this pane's state lock until what it returns is dropped, as a
+    /// pane busy with its state would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hold_state_for_test(&self) -> impl Sized + '_ {
+        self.state.lock().unwrap()
     }
 
     pub fn procs(&self) -> crate::daemon::protocol::PaneProcs {
@@ -3871,8 +3883,12 @@ fn agent_from_shell_mark(
 ///
 /// [`AgentSessionState::apply_event`]: crate::core::cli_agent::AgentSessionState::apply_event
 fn arm_interrupt(state: &Arc<Mutex<PaneState>>) {
+    // A state a panic has poisoned arms nothing: the write that asked goes
+    // ahead, or fails, on its own.
     let generation = {
-        let mut st = state.lock().unwrap();
+        let Ok(mut st) = state.lock() else {
+            return;
+        };
         let armable = st
             .agent_session
             .as_ref()
@@ -3888,11 +3904,14 @@ fn arm_interrupt(state: &Arc<Mutex<PaneState>>) {
         .name("tty7-agent-interrupt".into())
         .spawn(move || {
             std::thread::sleep(INTERRUPT_SETTLE);
-            let mut st = waiter.lock().unwrap();
-            settle_interrupt(&mut st, generation);
+            if let Ok(mut st) = waiter.lock() {
+                settle_interrupt(&mut st, generation);
+            }
         });
-    if spawned.is_err() {
-        state.lock().unwrap().agent_clock.interrupt_pending = false;
+    if spawned.is_err()
+        && let Ok(mut st) = state.lock()
+    {
+        st.agent_clock.interrupt_pending = false;
     }
 }
 

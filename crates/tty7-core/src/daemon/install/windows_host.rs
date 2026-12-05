@@ -195,8 +195,10 @@ pub(crate) fn running_exe_command() -> String {
 /// the daemon would die without closing its ConPTYs and leave every pane's
 /// shell orphaned. `--stop` goes through the daemon's own endpoint instead —
 /// the graceful shutdown a local tty7 uses on Windows, with its reap as the
-/// fallback. Always exits 0, like the unix command ending in `true`: a daemon
-/// that was not running is not a failure to stop it.
+/// fallback. Always exits 0, as `--stop` does: a daemon that was not running
+/// is not a failure to stop it. A unix far end runs `--stop-instance`
+/// instead, which can tell the restart it failed; on Windows the seat cannot
+/// be asked who holds it (`singleton::seat`), so there is nothing to tell.
 pub(crate) fn stop_command(binary: &str) -> String {
     powershell("stop", &format!("& {} --stop\nexit 0\n", native(binary)))
 }

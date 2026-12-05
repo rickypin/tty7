@@ -161,7 +161,7 @@ fn agent_hook_without_arguments_still_succeeds() {
 fn version_and_help_report_on_stdout() {
     let v = Command::new(EXE).arg("--version").output().unwrap();
     assert!(v.status.success());
-    assert!(String::from_utf8_lossy(&v.stdout).starts_with("tty7-server "));
+    names_the_build(&String::from_utf8_lossy(&v.stdout));
 
     let h = Command::new(EXE).arg("--help").output().unwrap();
     assert!(h.status.success());
@@ -169,6 +169,26 @@ fn version_and_help_report_on_stdout() {
     for expected in ["--daemon", "--stdio", "agent-hook", "--control-sock"] {
         assert!(text.contains(expected), "help omits {expected}: {text}");
     }
+}
+
+/// `--version` names the build: `tty7-server <version> (<commit>)`, the
+/// commit its build script found (`TTY7_COMMIT`, which this test is built
+/// with too): its first 12 hex digits, with `, modified` after them for a
+/// build from a working tree with changes, or `commit unknown` where the
+/// build could not tell (`tty7_core::core::build_info`).
+fn names_the_build(stdout: &str) {
+    let commit = stdout
+        .trim_end()
+        .strip_prefix(&format!("tty7-server {} (", env!("CARGO_PKG_VERSION")))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("not `tty7-server <version> (<commit>)`: {stdout:?}"));
+    assert_eq!(commit, env!("TTY7_COMMIT"), "{stdout:?}");
+    let sha = commit.strip_suffix(", modified").unwrap_or(commit);
+    assert!(
+        commit == "commit unknown"
+            || (sha.len() == 12 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+        "the commit is 12 hex digits: {stdout:?}"
+    );
 }
 
 #[test]

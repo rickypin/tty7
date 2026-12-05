@@ -1616,6 +1616,11 @@ mod tests {
         let reg = SshForwardRegistry::default();
         let guard = push_listener(&reg, ForwardOwner::Pane(7), 3).await;
         let port = reg.list(7)[0].bind_port;
+        assert_eq!(
+            Arc::strong_count(&guard),
+            2,
+            "the forward is listening before it is switched off"
+        );
 
         let list = reg.set_enabled(7, None, 3, false).await.unwrap();
         assert_eq!(list.len(), 1, "the forward is still listed");
@@ -1627,10 +1632,11 @@ mod tests {
             ("127.0.0.1", 3000)
         );
         assert!(matches!(list[0].status, ForwardStatus::Error(_)));
+        // The guard goes with the task's future, and the listener with it:
+        // the port is closed. Binding it again would not show more, and can
+        // fail on its own: once freed, the port is anyone's, and another
+        // process's `bind(:0)` or outgoing connection may have it already.
         assert_eq!(Arc::strong_count(&guard), 1, "…and its listener is gone");
-        TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("the port is free for someone else");
 
         // Twice is the same as once, and a forward nobody has is an error.
         assert_eq!(reg.set_enabled(7, None, 3, false).await.unwrap(), list);

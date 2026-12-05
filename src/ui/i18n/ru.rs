@@ -1660,6 +1660,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::WindowDeleteUnreachable => {
             "Компьютер недоступен. Все работающие на нём оболочки будут завершены, расположение удалится."
         }
+        L10nKey::WindowStopUnlisted => {
+            "Локальный сервер tty7 ответил, но не смог перечислить оболочки, поэтому неизвестно, сколько их ещё работает. Оболочки из расположения этой рабочей области будут завершены."
+        }
+        L10nKey::WindowDeleteUnlisted => {
+            "Локальный сервер tty7 ответил, но не смог перечислить оболочки, поэтому неизвестно, сколько их ещё работает. Оболочки из расположения этой рабочей области будут завершены, расположение удалится."
+        }
         L10nKey::WindowStopShells => "Работающие оболочки ({count}) будут завершены.",
         L10nKey::WindowDeleteShells => {
             "Работающие оболочки ({count}) будут завершены, расположение удалится."
@@ -1879,7 +1885,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::RemoteRestartFailedTitle => "Сервер tty7 на «{machine}» не перезапущен",
         L10nKey::RemoteRestartFailedBody => {
-            "{error}\n\nОставшиеся сеансы используют старую сборку. Если сеансов уже нет, переподключение запустит сервер этой сборки."
+            "{error}\n\nОставшиеся сеансы работают на прежнем сервере. Если сеансов уже нет, переподключение запустит сервер, совместимый с этим клиентом."
         }
         L10nKey::RemoteHostUnreachable => "не удалось подключиться к {machine}: {error}",
         L10nKey::RemoteInstallTitle => "Установить сервер tty7 на «{machine}»?",
@@ -1888,6 +1894,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::RemoteInstallPathLabel => "Путь",
         L10nKey::RemoteInstallVersionLabel => "Версия",
+        L10nKey::RemoteInstallVersionUnchecked => "неизвестна, не прочитана из файла",
+        L10nKey::RemoteInstallVersionNamedBySource => {
+            "{version} ({asset}), как указано в адресе источника"
+        }
         L10nKey::RemoteInstallSizeLabel => "Размер",
         L10nKey::RemoteInstallFromLabel => "Источник",
         L10nKey::RemoteInstallShaLabel => "SHA-256",
@@ -1897,7 +1907,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "байт",
         L10nKey::RemoteMismatchTitle => "Обновить сервер tty7 на «{machine}»?",
         L10nKey::RemoteMismatchDetail => {
-            "На {machine} работает сервер {running}, несовместимый с клиентом {wanted}. Подходящий сервер уже установлен, но сеансы используют работающий.\n\n{replace_server} заменит его на {wanted} и завершит все его сеансы.\n{cancel} сохранит текущее состояние {machine}. Окно не подключится."
+            "На {machine} работает сервер {running}, несовместимый с клиентом {wanted}. Подходящий сервер уже установлен, но сеансы используют работающий.\n\n{replace_server} заменит его установленным там сервером, совместимым с этим клиентом, и завершит все его сеансы.\n{cancel} сохранит текущее состояние {machine}. Окно не подключится."
         }
         L10nKey::RemoteMismatchUnknownBuild => "неизвестная сборка",
         L10nKey::RemoteMismatchUnknownBuildFromExe => "неизвестная сборка (из {exe})",
@@ -2396,13 +2406,16 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdUpdateLocalServerSubtitle => "перезапустить с версией этого приложения",
         L10nKey::CmdUpdateRemoteServer => "Обновить сервер tty7 на «{machine}»…",
         L10nKey::CmdUpdateRemoteServerSubtitle => {
-            "переустановить эту сборку сервера и завершить все его сеансы"
+            "переустановить сервер и завершить все его сеансы"
         }
         L10nKey::AppLocalServerAlreadyCurrent => {
             "Сервер tty7 на этом компьютере уже использует эту сборку ({build})."
         }
         L10nKey::RemoteUpdateBody => {
-            "tty7 установит сервер этой сборки на {machine}, даже поверх совместимой версии, и перезапустит его.\n\nВсе сеансы на {machine} завершатся, включая не подключённые к этому окну."
+            "tty7 переустановит сервер на {machine}, даже поверх той же версии, и перезапустит его. Установку выполняет сервер tty7, работающий на этом компьютере в момент подтверждения: он берёт найденный им на этом компьютере сервер для этой машины, а если такого нет и он умеет скачивать — сервер, который он выберет на GitHub. Версия любого из них может отличаться от версии приложения.\n\nВсе сеансы на {machine} завершатся, включая не подключённые к этому окну."
+        }
+        L10nKey::RemoteUpdateBodyWsl => {
+            "tty7 переустановит сервер в {machine}, даже поверх той же версии, и перезапустит его. Это найденный сервером tty7 на этом компьютере сервер для архитектуры этого дистрибутива; ничего не скачивается, а если такого нет, ничего не меняется.\n\nВсе сеансы в {machine} завершатся, включая не подключённые к этому окну."
         }
         L10nKey::RemoteUpdateNeedsLocalServer => {
             "Локальный сервер tty7 слишком старый, чтобы обновить сервер на {machine}. Сначала обновите сервер на этом компьютере и повторите попытку."

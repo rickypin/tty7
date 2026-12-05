@@ -442,7 +442,8 @@ managed from the GUI's connection manager.
 | `server logs` | tail the server log; prints the path, and says so when logging was never enabled (`TTY7_LOG=info` before the server starts) |
 | `server start` | bring up a server on this machine |
 | `server stop` | stop it — **every pane on the machine dies** |
-| `server restart` | stop, then start — same consequence |
+| `server restart` | restart in place: sessions keep running, except a pane whose pty is not on this machine (a native-SSH pane); refused while sessions run on a server that cannot restart in place. The report names the panes kept and lost |
+| `server restart --hard` | stop, then start — **every pane on the machine dies** |
 
 Do not run `start`, `stop` or `restart` on your own initiative. They change or
 destroy what the user's GUI is attached to.
