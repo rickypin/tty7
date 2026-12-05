@@ -307,9 +307,10 @@ fn has_ended(pid: u32) -> bool {
     }
 }
 
-/// At most this many numbered lines may go missing at the handoff: forty
-/// milliseconds of them. Runs against upstream's build lost one, now and
-/// then.
+/// At most this many numbered lines may go missing at the handoff: about
+/// sixty milliseconds of them, as the pane writes one every three or so.
+/// Runs here lost one now and then, with upstream's build as the old one and
+/// with a build of this tree.
 const IN_FLIGHT_LIMIT: u64 = 20;
 
 /// The numbers missing from `numbers`, which must otherwise count up one at
@@ -551,9 +552,9 @@ fn another_build_hands_every_pane_to_this_one() {
 
     // From the first line to well past the handoff, each number is one more
     // than the last, except for the lines in flight at the exec (see
-    // `lost_in_flight`). Those are the old image's doing, which nothing here
-    // can change; they are reported, and must stay that few. Anything
-    // repeated, or lost anywhere else, fails.
+    // `lost_in_flight`). Those are the old image's doing (this tree's own,
+    // when a build of it is the old one); they are reported, and must stay
+    // that few. Anything repeated, or lost anywhere else, fails.
     let (read_before, ended) = reader.join().expect("the reading client");
     // Cut off by the exec, not given up on after a wait.
     assert!(

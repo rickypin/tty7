@@ -111,7 +111,8 @@ absolute_file() { # option, path
 }
 case " ${steps[*]} " in
 *" rehearsal "*)
-    # Elsewhere its tests compile to nothing, and nothing run reads as passed.
+    # Elsewhere its tests compile to nothing, and nextest would only say it
+    # found none to run.
     [ "$(uname -s)" = Linux ] || die "the rehearsal step runs on Linux only"
     [ -n "$handoff_from" ] || die "the rehearsal step needs --handoff-from FILE: a tty7-server of another build"
     handoff_from=$(absolute_file --handoff-from "$handoff_from")
