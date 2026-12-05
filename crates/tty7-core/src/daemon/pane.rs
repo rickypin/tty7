@@ -1185,8 +1185,9 @@ pub struct DaemonPane {
 /// lock ([`DaemonPane::is_broken`]), for the little that is still sound to
 /// do there: read plain values a panic can leave out of date but not torn
 /// (whether the shell runs, its cwd and titles, the remote it is in, the
-/// prompt marks and mode bits `QueryProcs` reports), let go of a
-/// connection's sender, and mark the shell dead. Nothing that walks the
+/// prompt marks and mode bits `QueryProcs` reports, which agent runs and the
+/// session it last reported, for telling whose a hook's report is), let go
+/// of a connection's sender, and mark the shell dead. Nothing that walks the
 /// screen, the parser or an agent's turn goes through here: those are what a
 /// panic is in the middle of.
 fn even_if_broken(state: &Mutex<PaneState>) -> std::sync::MutexGuard<'_, PaneState> {
@@ -2738,6 +2739,11 @@ impl DaemonPane {
     /// under this pane's shell. The pane id the hook named came from its
     /// environment, and a detached `tmux` server or the like carries that
     /// into processes this pane does not own.
+    ///
+    /// On a broken pane ([`Self::is_broken`]) only a hook under its shell
+    /// counts. Its report is dropped and answered as taken (see
+    /// [`Self::apply_reported_agent_event`]); one from anywhere else is
+    /// refused, as on a whole pane, and goes the hook's other way.
     pub fn report_agent_event(&self, pid: u32, body: &str) -> Result<(), String> {
         let shell = self
             .pty()
@@ -2745,10 +2751,14 @@ impl DaemonPane {
             .ok_or_else(|| format!("pane {} runs no local process", self.id))?;
         let event = crate::core::cli_agent::parse_agent_event_body(body.as_bytes())
             .ok_or_else(|| "not an agent event".to_string())?;
-        let running = self.state.lock().unwrap().agent;
-        if !crate::daemon::procinfo::descends_from(pid, shell)
-            && !owns_detached_report(event.agent, running)
-        {
+        let inside = crate::daemon::procinfo::descends_from(pid, shell);
+        let running = match self.state.lock() {
+            Ok(st) => st.agent,
+            // Which agent a broken pane runs is not asked: a detached report
+            // is taken on that alone, and this pane cannot take one anyway.
+            Err(_) => None,
+        };
+        if !inside && !owns_detached_report(event.agent, running) {
             return Err(format!("process {pid} does not run in pane {}", self.id));
         }
         self.apply_reported_agent_event(event)
@@ -2756,11 +2766,24 @@ impl DaemonPane {
 
     /// Apply a hook's report this pane was found to own some other way than
     /// by where the hook runs — see [`codex_report_target`].
+    ///
+    /// A broken pane ([`Self::is_broken`]) cannot take the report: applying
+    /// it is changing the agent's turn the panic may have been in the middle
+    /// of. It is dropped, and answered as taken. An error would send the
+    /// hook to its tty instead, which is no place for it: a shared Codex or
+    /// jcode server's tty is the pane that started it, so the report would be
+    /// read as that pane's, and a broken pane's own tty is one nobody reads.
     pub fn apply_reported_agent_event(
         &self,
         event: crate::core::cli_agent::AgentEvent,
     ) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
+        let Ok(mut st) = self.state.lock() else {
+            log::info!(
+                "pane {} is broken; dropping an agent's report about it",
+                self.id
+            );
+            return Ok(());
+        };
         if !st.alive {
             return Err(format!("pane {} is not running", self.id));
         }
@@ -2775,9 +2798,12 @@ impl DaemonPane {
     }
 
     /// This pane as a report from `agent`'s shared server sees it, for
-    /// [`codex_report_target`].
+    /// [`codex_report_target`]. A broken pane is read as it last was
+    /// ([`even_if_broken`]) and stays a candidate, so a report that is its
+    /// own is still told from one that is not, and dropped rather than given
+    /// to another pane.
     pub fn codex_candidate(&self, agent: crate::core::cli_agent::CLIAgent) -> CodexCandidate {
-        let st = self.state.lock().unwrap();
+        let st = even_if_broken(&self.state);
         CodexCandidate {
             pane: self.id,
             runs_codex: st.alive && st.agent == Some(agent),
@@ -2867,6 +2893,22 @@ impl DaemonPane {
         let mut st = self.state.lock().unwrap();
         st.agent = Some(crate::core::cli_agent::CLIAgent::Claude);
         st.agent_session = Some(Default::default());
+    }
+
+    /// Gives this pane `agent`, running `session`, as its hooks' reports
+    /// would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn run_agent_for_test(
+        &self,
+        agent: crate::core::cli_agent::CLIAgent,
+        session: &str,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        st.agent = Some(agent);
+        st.agent_session = Some(crate::core::cli_agent::AgentSessionState {
+            session_id: Some(session.to_string()),
+            ..Default::default()
+        });
     }
 
     /// Poisons this pane's state lock the way a panic in an attach would

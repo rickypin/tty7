@@ -193,6 +193,10 @@ const AGENT_STALE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// itself — where a hook runs says nothing for an agent that runs its hooks in
 /// a shared server (see [`crate::daemon::pane::codex_report_target`]). `None`
 /// for any other agent's report, which goes to the pane the hook named.
+///
+/// A broken pane is asked like any other (see
+/// [`DaemonPane::codex_candidate`]); a report found to be its own is dropped
+/// when it is applied ([`DaemonPane::apply_reported_agent_event`]).
 fn codex_report_pane(
     registry: &Registry,
     named: u64,
@@ -2237,6 +2241,67 @@ mod tests {
             kill_pane(&reg, id);
             await_not_running(shell);
         }
+    }
+
+    /// An agent hook's report while a pane is broken. A shared Codex server's
+    /// report about the broken pane's session is dropped and answered as
+    /// taken, not given to the pane the hook named (the one that started the
+    /// server); its report about that pane's own session still reaches it.
+    /// Any agent's report naming the broken pane is taken and dropped when its
+    /// hook runs under the pane's shell, and refused from anywhere else. Before,
+    /// each of these panicked on the broken pane, and the hook, finding no
+    /// answer, wrote the report to its tty: for the shared server, the tty of
+    /// the pane that started it, which then read it as its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_hooks_report_is_told_apart_from_a_broken_panes() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+
+        let (broken_id, starter_id) = (90_601, 90_602);
+        let reg = Arc::new(Registry::new());
+        let broken = cat_pane(broken_id);
+        let starter = cat_pane(starter_id);
+        broken.run_agent_for_test(CLIAgent::Codex, "broken-session");
+        starter.run_agent_for_test(CLIAgent::Codex, "starter-session");
+        reg.insert(broken.clone());
+        reg.insert(starter.clone());
+        broken.break_for_test();
+        let report = |pane_id, pid, agent: &str, session: &str| ClientMsg::AgentEvent {
+            pane_id,
+            pid,
+            event: format!(
+                r#"{{"v":1,"agent":"{agent}","event":"prompt-submit","session_id":"{session}"}}"#
+            ),
+        };
+        let starters = || starter.agent_state().expect("the starter runs Codex").state;
+
+        let shared = std::process::id();
+        assert!(matches!(
+            ask(&reg, report(starter_id, shared, "codex", "broken-session")),
+            Some(DaemonMsg::InputAck { .. })
+        ));
+        assert_eq!(
+            starters().session_id.as_deref(),
+            Some("starter-session"),
+            "the broken pane's report did not land on the starter"
+        );
+        assert_eq!(starters().status, AgentStatus::Idle);
+        assert!(matches!(
+            ask(&reg, report(starter_id, shared, "codex", "starter-session")),
+            Some(DaemonMsg::InputAck { .. })
+        ));
+        assert_eq!(starters().status, AgentStatus::Working);
+
+        let inside = broken.shell_pid_for_test().expect("a shell pid");
+        assert!(matches!(
+            ask(&reg, report(broken_id, inside, "claude", "c")),
+            Some(DaemonMsg::InputAck { .. })
+        ));
+        assert!(matches!(
+            ask(&reg, report(broken_id, shared, "claude", "c")),
+            Some(DaemonMsg::Error(_))
+        ));
+        assert!(broken.is_broken());
     }
 
     /// A broken pane's controller can still close panes, its own included,
