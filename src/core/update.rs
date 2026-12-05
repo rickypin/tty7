@@ -602,6 +602,8 @@ fn remind_later() {
 /// `parse_version` orders a release above the prerelease sharing its core
 /// version. Rolling back to an older build to honour the switch immediately
 /// would be a bigger surprise than arriving there one release later.
+///
+/// A build that does not update itself ([`SELF_UPDATE`]) does nothing here.
 pub fn switch_channel(cx: &mut App) {
     // Settings offers no channel in a build that does not update itself;
     // were it reached anyway, it would drop a package another build staged.

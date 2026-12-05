@@ -2950,7 +2950,7 @@ mod tests {
             "en" => ("othing is downloaded", "download"),
             "zh-CN" => ("不会下载", "下载"),
             "ja-JP" => ("ダウンロードはせず", "ダウンロード"),
-            "ru-RU" => ("ичего не скачивается", "скачива"),
+            "ru-RU" => ("ичего не скачивается", "скач"),
             other => panic!("no download wording known for {other}"),
         };
         let says_no_download_only = |code: &str, body: &str| {

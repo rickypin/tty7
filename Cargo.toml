@@ -35,7 +35,8 @@ required-features = ["updater"]
 # (`daemon::install::server_source`), but every GUI build still needs the
 # feature: Settings checks a manual proxy, and the image client
 # (`update::install_image_client`) normalises it, with its proxy helpers, and
-# the update code, compiled in every build, refers to its client.
+# the update code, compiled in every build, uses its HTTPS client
+# (`install::download::HttpsFetcher`).
 #
 # `github` is the right panel's GitHub tab: the same HTTPS client, pointed at
 # api.github.com.
