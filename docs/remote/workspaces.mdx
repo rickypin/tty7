@@ -72,8 +72,11 @@ the install, looks in the directory `TTY7_BUNDLED_SERVER_DIR` names in the
 environment it was started with, then around its own executable: in a `server`
 folder beside it, in its own folder, and in `../Resources/server` (in a macOS
 app bundle, `Contents/Resources/server`). With none, the install stops before
-anything on that machine is changed, and says where it looked. tty7 then stops
-trying that machine on its own: put the server there, then choose **Retry**.
+anything on that machine is changed, and says where it looked. One that does
+not speak the dialect of tty7's server here, or does not run on that machine at
+all, is taken off it again before it is put in place. Either way tty7 then
+stops trying that machine on its own: put a matching server on this computer,
+then choose **Retry**.
 
 On Windows, a WSL distribution is handed the Linux server the installer already
 shipped, so a WSL workspace needs no network access at all.
@@ -87,8 +90,13 @@ reattach from a different client entirely.
 A strip along the top of the window says what the connection is doing —
 *connecting*, *reconnecting (attempt 3)*, *disconnected*, or *taken over by
 someone else*. Reconnection is automatic, except after a password prompt was
-closed or with no server here to install, which wait for **Retry**; a workspace
-another client has claimed says so by name rather than fighting over it.
+closed, or when an install stopped for a reason that trying again would not
+change: no server here to install, none here that matches, a machine no server
+is built for, or an install that was not confirmed. Those wait for **Retry**.
+Retry on a workspace that was reconnecting does not ask again whether to
+install: to be asked, choose **Connect** for that machine in the switcher. A
+workspace another client has claimed says so by name rather than fighting over
+it.
 
 ## Deleting a profile
 

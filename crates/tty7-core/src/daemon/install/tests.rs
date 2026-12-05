@@ -55,6 +55,8 @@ struct FakeRemote {
     dies_with: Option<(String, String)>,
     speaks: Mutex<HashMap<String, RemoteProtocol>>,
     installed_speaks: Option<RemoteProtocol>,
+    /// Asking an upload which dialect it speaks hears no answer.
+    upload_unheard: Option<Unheard>,
     /// The stop command comes back as a failure and the daemon keeps serving —
     /// a login shell that could not read the script, which is the shape the
     /// no-`/proc` bug took on every Mac.
@@ -94,6 +96,7 @@ impl FakeRemote {
             dies_with: None,
             speaks: Mutex::new(HashMap::new()),
             installed_speaks: Some(ours()),
+            upload_unheard: None,
             stop_fails: false,
             terminate_misses: false,
             sftp_reads: Mutex::new(0),
@@ -147,6 +150,11 @@ impl FakeRemote {
 
     fn uploads_speaking(mut self, spoken: Option<RemoteProtocol>) -> Self {
         self.installed_speaks = spoken;
+        self
+    }
+
+    fn not_heard_from_the_upload(mut self, how: Unheard) -> Self {
+        self.upload_unheard = Some(how);
         self
     }
 
@@ -243,6 +251,19 @@ impl RemoteOps for FakeRemote {
         }
         if let Some(exe) = cmd.strip_suffix(&format!(" {PROTOCOL_FLAG}")) {
             let exe = exe.trim_matches('\'');
+            if exe == temp() {
+                match self.upload_unheard {
+                    Some(Unheard::NotRun) => return Err("could not open a command channel".into()),
+                    Some(Unheard::CutOff) => {
+                        return Ok(ExecOutput {
+                            status: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    None => {}
+                }
+            }
             return match self.speaks.lock().unwrap().get(exe) {
                 Some(spoken) => ok(&serde_json::to_string(spoken).unwrap()),
                 None => Ok(ExecOutput {
@@ -781,6 +802,12 @@ fn declining_installs_nothing() {
     );
     assert!(remote.writes().is_empty());
     assert!(remote.file(BINARY).is_none());
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::NotConfirmed),
+        "{carried}"
+    );
 }
 
 #[test]
@@ -887,6 +914,12 @@ fn an_unsupported_machine_is_refused_before_any_work() {
         assert!(err.to_string().contains(uname), "the refusal quotes itself");
         assert!(release.fetched().is_empty(), "nothing downloaded");
         assert!(remote.writes().is_empty(), "nothing written");
+        let carried = io::Error::from(err).to_string();
+        assert_eq!(
+            InstallStop::of(&carried),
+            Some(InstallStop::UnsupportedMachine),
+            "{carried}"
+        );
     }
 }
 
@@ -2380,36 +2413,122 @@ fn an_install_with_no_server_on_this_computer_stops_and_says_where_it_looked() {
     // How the window tells it from a machine it could not reach, after the
     // route ack and the `io::Error` it travels in.
     let carried = io::Error::from(err).to_string();
-    assert!(is_missing_server(&carried), "{carried}");
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::MissingServer),
+        "{carried}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only a server missing on this computer reads as one: the other ways an
-/// install stops are each something else to do.
+/// Each way an install stops that waits for the user reads as itself, and
+/// every other way an install fails as none of them: those are a machine to
+/// try again.
 #[test]
-fn only_a_missing_server_here_reads_as_one() {
-    for other in [
-        InstallError::Probe("connection reset".into()),
-        InstallError::NoHome("no HOME".into()),
-        InstallError::Declined {
-            host: "fresh-box".into(),
-            path: BINARY.into(),
+fn each_install_stop_reads_as_itself_and_nothing_else_as_one() {
+    let unsupported = [
+        UnsupportedTarget::UnsupportedSystem {
+            raw: "FreeBSD amd64".into(),
         },
-        InstallError::Launch {
-            reason: "it exited".into(),
+        UnsupportedTarget::UnknownMachine {
+            raw: "Linux riscv64".into(),
         },
-        InstallError::NoServerToRestart {
-            host: "fresh-box".into(),
-            path: BINARY.into(),
-        },
-        // The nearest wording: a server here, of the wrong dialect.
-        InstallError::DialectMismatch {
-            origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
-            wanted: RemoteProtocol::of_this_build(),
-            spoke: None,
-        },
-    ] {
-        assert!(!is_missing_server(&other.to_string()), "{other}");
+        UnsupportedTarget::UnknownWindowsMachine { raw: "x86".into() },
+    ];
+    let cases = [
+        (
+            InstallError::MissingBundled {
+                asset: ASSET_LINUX_X86_64,
+                searched: vec!["/opt/tty7/server".into()],
+            },
+            Some(InstallStop::MissingServer),
+        ),
+        (
+            InstallError::DialectMismatch {
+                origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
+                wanted: RemoteProtocol::of_this_build(),
+                spoke: None,
+            },
+            Some(InstallStop::MismatchedServer),
+        ),
+        (
+            InstallError::DialectMismatch {
+                origin: "/opt/tty7/server/tty7-server-linux-x86_64-musl".into(),
+                wanted: RemoteProtocol::of_this_build(),
+                spoke: Some(RemoteProtocol {
+                    control: CONTROL - 1,
+                    ..ours()
+                }),
+            },
+            Some(InstallStop::MismatchedServer),
+        ),
+        (
+            InstallError::Declined {
+                host: "fresh-box".into(),
+                path: BINARY.into(),
+            },
+            Some(InstallStop::NotConfirmed),
+        ),
+        (InstallError::Probe("connection reset".into()), None),
+        // A `uname` answer that names no machine, a login script's words in
+        // it, say: not a machine refused, so tried again like a probe.
+        (
+            InstallError::Unsupported(UnsupportedTarget::Unparseable {
+                raw: "Welcome to fresh-box".into(),
+            }),
+            None,
+        ),
+        (InstallError::NoHome("no HOME".into()), None),
+        (
+            InstallError::Download {
+                url: "https://example.invalid/tty7-server".into(),
+                reason: "timed out".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::Checksum(ChecksumError::Missing {
+                asset: ASSET_LINUX_X86_64.into(),
+            }),
+            None,
+        ),
+        (
+            InstallError::Write {
+                path: BINARY.into(),
+                reason: "disk full".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::Launch {
+                reason: "it exited".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::Unanswered {
+                reason: "the command was killed before it reported a status".into(),
+            },
+            None,
+        ),
+        (
+            InstallError::NoServerToRestart {
+                host: "fresh-box".into(),
+                path: BINARY.into(),
+            },
+            None,
+        ),
+    ]
+    .into_iter()
+    .chain(unsupported.into_iter().map(|target| {
+        (
+            InstallError::Unsupported(target),
+            Some(InstallStop::UnsupportedMachine),
+        )
+    }));
+    for (error, stop) in cases {
+        let carried = io::Error::from(error).to_string();
+        assert_eq!(InstallStop::of(&carried), stop, "{carried}");
     }
 }
 
@@ -2916,6 +3035,12 @@ fn an_upload_that_speaks_the_wrong_dialect_is_not_published() {
         "the message points at the one lever that fixes it: {err}"
     );
     names_the_server_here(&err);
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::MismatchedServer),
+        "{carried}"
+    );
 }
 
 /// The install runs in tty7's server on this computer, which need not be the
@@ -2946,6 +3071,53 @@ fn an_upload_that_cannot_answer_is_not_published() {
     );
     assert!(remote.file(BINARY).is_none());
     names_the_server_here(&err);
+    let carried = io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::MismatchedServer),
+        "{carried}"
+    );
+}
+
+/// How an upload's answer can go unheard.
+#[derive(Debug, Clone, Copy)]
+enum Unheard {
+    /// The command never ran: no channel for it.
+    NotRun,
+    /// It ran and ended without an exit status: over SSH, the connection
+    /// dropped under it, or a signal ended the process the session ran.
+    CutOff,
+}
+
+/// An upload whose answer was never heard has said nothing: not a mismatch,
+/// and not a stop, since asked again it may well answer.
+#[test]
+fn an_upload_not_heard_from_is_not_published_and_is_tried_again() {
+    for (how, why) in [
+        (Unheard::NotRun, "could not open a command channel"),
+        (Unheard::CutOff, "killed before it reported a status"),
+    ] {
+        let remote = FakeRemote::new().not_heard_from_the_upload(how);
+        let release = FakeRelease::new();
+        let user = FakeUser::approving();
+
+        let err = installer(&remote, &release, &user, "me@flaky-box:22")
+            .run()
+            .unwrap_err();
+
+        assert!(
+            matches!(err, InstallError::Unanswered { .. }),
+            "{how:?}: expected no answer heard, got {err}"
+        );
+        assert!(remote.file(BINARY).is_none(), "{how:?}");
+        assert!(
+            remote.file(&temp()).is_none(),
+            "{how:?}: and the staged file is cleaned up"
+        );
+        let carried = io::Error::from(err).to_string();
+        assert!(carried.contains(why), "{how:?}: says why: {carried}");
+        assert_eq!(InstallStop::of(&carried), None, "{how:?}: {carried}");
+    }
 }
 
 #[test]
