@@ -16,6 +16,21 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 const REPO: &str = "l0ng-ai/tty7";
 
+/// Whether this build updates itself: checks [`REPO`]'s releases, downloads
+/// a newer one, and has `tty7-updater` install it. Only a build with the
+/// `updater` feature, which also builds that helper, does. This fork's builds
+/// leave it off: those releases are upstream's builds, which would replace
+/// this one, and the fork publishes none of its own. Off, nothing here checks,
+/// downloads or installs, at launch or later, and Settings, the menus and the
+/// command palette offer no update. Nor does it rest on nothing reaching them:
+/// `spawn_check_inner`, `spawn_download`, `launch_pending` and
+/// `apply_pending_at_launch`, which every check, download and install goes
+/// through, return at once, whatever reached them, as does `switch_channel`,
+/// which would drop a package another build staged. What an updater left
+/// here is still tidied at launch, since another build may have run one
+/// ([`spawn_check`]).
+pub const SELF_UPDATE: bool = cfg!(feature = "updater");
+
 /// The rolling prerelease the Nightly channel follows. Force-moved to a new
 /// commit every night, which is exactly why it cannot double as a version.
 const NIGHTLY_TAG: &str = "nightly";
@@ -216,6 +231,11 @@ pub struct UpdateStatus {
 
 impl Global for UpdateStatus {}
 
+/// At every launch, in every build: tidies up after updaters that ran here
+/// (an interrupted portable replacement surfaces, a package that is finished
+/// business goes, so do staging and backups left behind), then, in a build
+/// that updates itself and with checking on, checks. None of the tidying uses
+/// the network; another build's updater may have left all of it.
 pub fn spawn_check(cx: &mut App) {
     // Before hydration and before the config gate: an interrupted portable
     // replacement has to surface whether or not checking is on, and it is
@@ -244,7 +264,7 @@ pub fn spawn_check(cx: &mut App) {
             sweep_orphaned_stages(keep)
         })
         .detach();
-    if !cx.global::<Config>().check_for_updates {
+    if !SELF_UPDATE || !cx.global::<Config>().check_for_updates {
         return;
     }
     spawn_check_inner(false, cx);
@@ -269,7 +289,16 @@ fn hydrate_from_disk(cx: &mut App) {
         state.save();
         let _ = std::fs::remove_dir_all(stage);
     }
-    let (ready, failure) = (state.pending.clone(), state.last_failure.clone());
+    // A build that does not update itself offers no package to install:
+    // another build staged it, and it is not this one's to install. A newer
+    // one stays on disk for that build, which may still run here; the rule
+    // above drops, in any build, one that is not newer than this build (a
+    // `+rp.N` suffix does not count, and a nightly of the same version is
+    // older) or whose plan or files this build cannot use. A failure is shown
+    // either way; for a build that does not update itself, About offers only
+    // to dismiss it.
+    let ready = state.pending.clone().filter(|_| SELF_UPDATE);
+    let failure = state.last_failure.clone();
     update_status(cx, |status| {
         status.ready = ready;
         status.failure = failure;
@@ -294,7 +323,7 @@ fn spawn_recheck_loop(cx: &mut App) {
 }
 
 fn spawn_check_inner(report_failure: bool, cx: &mut App) {
-    if is_busy(cx) {
+    if !SELF_UPDATE || is_busy(cx) {
         return;
     }
     update_status(cx, |status| status.phase = UpdatePhase::Checking);
@@ -573,7 +602,14 @@ fn remind_later() {
 /// `parse_version` orders a release above the prerelease sharing its core
 /// version. Rolling back to an older build to honour the switch immediately
 /// would be a bigger surprise than arriving there one release later.
+///
+/// A build that does not update itself ([`SELF_UPDATE`]) does nothing here.
 pub fn switch_channel(cx: &mut App) {
+    // Settings offers no channel in a build that does not update itself;
+    // were it reached anyway, it would drop a package another build staged.
+    if !SELF_UPDATE {
+        return;
+    }
     CHANNEL_GENERATION.fetch_add(1, Ordering::Relaxed);
     cancel_download(cx);
     discard_pending(cx);
@@ -698,6 +734,9 @@ pub fn dismiss_failure(cx: &mut App) {
 }
 
 fn spawn_download(update: AvailableUpdate, cx: &mut App) {
+    if !SELF_UPDATE {
+        return;
+    }
     if matches!(
         cx.try_global::<UpdateStatus>().map(|status| &status.phase),
         Some(UpdatePhase::Downloading { .. } | UpdatePhase::Verifying | UpdatePhase::Installing)
@@ -851,6 +890,9 @@ fn spawn_progress_pump(cx: &mut App) {
 }
 
 fn launch_pending(pending: PendingUpdate, cx: &mut App) {
+    if !SELF_UPDATE {
+        return;
+    }
     update_status(cx, |status| status.phase = UpdatePhase::Installing);
     #[cfg(target_os = "windows")]
     if pending.needs_elevation {
@@ -995,6 +1037,9 @@ pub fn open_url(url: &str) {
 /// Every failure path clears the plan and returns `false`. An update that
 /// cannot be applied must never become an app that will not start.
 pub fn apply_pending_at_launch() -> bool {
+    if !SELF_UPDATE {
+        return false;
+    }
     let mut state = UpdateState::load();
     let Some(pending) = state.pending.clone() else {
         return false;
@@ -4008,6 +4053,166 @@ mod tests {
             "the installed all-users path {} was not recognised",
             path.display()
         );
+    }
+
+    /// Every build tidies at launch (`spawn_check`), with checking on or off.
+    /// A package that is finished business goes, directory and all, whether
+    /// or not the build updates itself, and a recorded failure reaches About
+    /// either way; only a build that updates itself is offered a package to
+    /// install. A newer one it is not offered stays on disk for the build that
+    /// staged it. Checking is on here only in a build that does not update
+    /// itself, which then still starts no check. Which of these `main` runs
+    /// at launch is not covered.
+    #[gpui::test]
+    fn every_build_tidies_at_launch_and_only_one_that_updates_itself_offers_a_package(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _lock = UPDATE_STATE_LOCK.lock().unwrap();
+        crate::core::config::pin_test_config_dir();
+        // Checking on reaches no network only where it is gated off.
+        cx.update(|cx| {
+            cx.set_global(Config(crate::core::config::CoreConfig {
+                check_for_updates: !SELF_UPDATE,
+                ..Default::default()
+            }))
+        });
+        let root = tempfile::tempdir().unwrap();
+        let updater = root.path().join("tty7-updater");
+        std::fs::write(&updater, b"test updater").unwrap();
+        let plan = |version: &str, stage: PathBuf| {
+            std::fs::create_dir(&stage).unwrap();
+            PendingUpdate {
+                version: version.into(),
+                apply_on_launch: false,
+                plan_version: PLAN_VERSION,
+                updater: updater.clone(),
+                command: "install".into(),
+                rest: Vec::new(),
+                config_dir: None,
+                stage,
+                needs_elevation: false,
+                expected_sha256: None,
+            }
+        };
+        let failure = FailureRecord {
+            version: "27.0.0".into(),
+            detail: "a previous update was interrupted".into(),
+        };
+
+        let done = root.path().join("done");
+        UpdateState {
+            pending: Some(plan(current_version(), done.clone())),
+            last_failure: Some(failure.clone()),
+            ..Default::default()
+        }
+        .save();
+        cx.update(spawn_check);
+        assert!(!done.exists(), "a finished package's directory goes");
+        assert!(UpdateState::load().pending.is_none());
+        cx.read(|cx| {
+            let status = cx.global::<UpdateStatus>();
+            assert!(status.ready.is_none());
+            assert_eq!(status.failure, Some(failure.clone()));
+        });
+
+        let newer = root.path().join("newer");
+        UpdateState {
+            pending: Some(plan("9999.0.0", newer.clone())),
+            ..Default::default()
+        }
+        .save();
+        cx.update(spawn_check);
+        assert!(newer.is_dir(), "a package still to install stays on disk");
+        assert!(UpdateState::load().pending.is_some());
+        cx.read(|cx| {
+            assert_eq!(
+                cx.global::<UpdateStatus>().ready.is_some(),
+                SELF_UPDATE,
+                "offered to install exactly when this build updates itself"
+            );
+            assert_eq!(
+                cx.global::<UpdateStatus>().phase,
+                UpdatePhase::Idle,
+                "nothing is checked"
+            );
+        });
+        let _ = std::fs::remove_file(UpdateState::path().unwrap());
+    }
+
+    /// The guard is in what every check, download and install goes through,
+    /// not only in what offers them: handed a staged package marked for the
+    /// next launch, then a release, a build that does not update itself
+    /// installs, downloads and checks nothing, and switching channel leaves
+    /// the package where it is.
+    #[cfg(not(feature = "updater"))]
+    #[gpui::test]
+    fn a_build_that_does_not_update_itself_starts_nothing_it_is_handed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _lock = UPDATE_STATE_LOCK.lock().unwrap();
+        crate::core::config::pin_test_config_dir();
+        cx.update(|cx| cx.set_global(Config::default()));
+        let root = tempfile::tempdir().unwrap();
+        let updater = root.path().join("tty7-updater");
+        std::fs::write(&updater, b"test updater").unwrap();
+        let stage = root.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let pending = PendingUpdate {
+            version: "9999.0.0".into(),
+            apply_on_launch: true,
+            plan_version: PLAN_VERSION,
+            updater,
+            command: "install".into(),
+            rest: Vec::new(),
+            config_dir: None,
+            stage: stage.clone(),
+            needs_elevation: false,
+            expected_sha256: None,
+        };
+        assert!(pending.is_usable());
+        UpdateState {
+            pending: Some(pending.clone()),
+            ..Default::default()
+        }
+        .save();
+        assert!(!apply_pending_at_launch(), "nothing is applied at launch");
+        assert!(UpdateState::load().pending.is_some() && stage.is_dir());
+
+        let phase =
+            |cx: &mut gpui::TestAppContext| cx.read(|cx| cx.global::<UpdateStatus>().phase.clone());
+        cx.update(|cx| update_status(cx, |status| status.ready = Some(pending)));
+        cx.update(install_available);
+        assert_eq!(phase(cx), UpdatePhase::Idle, "nothing is installed");
+
+        cx.update(|cx| {
+            update_status(cx, |status| {
+                status.ready = None;
+                status.available = Some(AvailableUpdate {
+                    version: "9999.0.0".into(),
+                    installable: true,
+                    install_hint: None,
+                    #[cfg(target_os = "windows")]
+                    needs_elevation: false,
+                    asset: Some(ReleaseAsset {
+                        name: "tty7-9999.0.0-linux-x86_64.AppImage".into(),
+                        url: "https://example.invalid/tty7".into(),
+                        checksums_url: "https://example.invalid/checksums.txt".into(),
+                    }),
+                });
+            })
+        });
+        cx.update(install_available);
+        assert_eq!(phase(cx), UpdatePhase::Idle, "nothing is downloaded");
+        cx.update(spawn_check_forced);
+        assert_eq!(phase(cx), UpdatePhase::Idle, "nothing is checked");
+        cx.update(switch_channel);
+        assert!(
+            UpdateState::load().pending.is_some() && stage.is_dir(),
+            "switching channel drops no package"
+        );
+        // `install_available` arms this before `spawn_download` turns it away.
+        INSTALL_WHEN_READY.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_file(UpdateState::path().unwrap());
     }
 
     /// A plan persisted by a build from before the tail-argument protocol

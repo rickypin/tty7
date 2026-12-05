@@ -29,9 +29,14 @@ required-features = ["updater"]
 # `gssapi-with-mic` exactly as before.
 #
 # `remote-install` is off there for the same shape of reason: it pulls an HTTPS
-# client used only to *download* a `tty7-server` onto a remote machine
-# (decision D5). The server binary is the thing being downloaded, so it can
-# never take that path; the GUI, which is the client that pushes it, can.
+# client, added to *download* a `tty7-server` onto a remote machine (decision
+# D5). The server binary is the thing being downloaded, so it can never take
+# that path. This fork's builds no longer install a downloaded server
+# (`daemon::install::server_source`), but every GUI build still needs the
+# feature: Settings checks a manual proxy, and the image client
+# (`update::install_image_client`) normalises it, with its proxy helpers, and
+# the update code, compiled in every build, uses its HTTPS client
+# (`install::download::HttpsFetcher`).
 #
 # `github` is the right panel's GitHub tab: the same HTTPS client, pointed at
 # api.github.com.
@@ -293,6 +298,10 @@ workspace = true
 
 [features]
 default = []
+# Self-update: the app checks upstream's releases, downloads a newer one, and
+# has the `tty7-updater` helper, built only with this feature, install it
+# (`core::update::SELF_UPDATE`). Off by default: those releases are upstream's
+# builds, which would replace this fork's.
 updater = ["dep:async_zip"]
 
 # ---- Standalone workspace mirroring gpui-component's pins so the git/source

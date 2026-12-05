@@ -1520,6 +1520,7 @@ impl Tty7App {
         let ready = status
             .ready
             .clone()
+            .filter(|_| crate::core::update::SELF_UPDATE)
             .filter(crate::core::update::PendingUpdate::is_usable);
         // "You're running the latest version" above "27.0.0 is ready to
         // install" is a contradiction, and a reachable one; the staged package
@@ -1543,19 +1544,27 @@ impl Tty7App {
                     .on_click(cx.listener(|_, _, _w, cx| crate::core::update::cancel_download(cx))),
                 )
             })
-            .child(
-                kit::button(
-                    "check-update-now",
-                    if matches!(status.phase, UpdatePhase::Checking) {
-                        t(L10nKey::SettingsUpdateChecking)
-                    } else {
-                        t(L10nKey::SettingsUpdateCheckNow)
-                    },
-                    BtnKind::Secondary,
+            // A build that does not update itself (`update::SELF_UPDATE`) has
+            // nothing to check, and below, nothing to install and nowhere to
+            // download from: of the rows there it shows only a failure an
+            // updater recorded here, to dismiss.
+            .when(crate::core::update::SELF_UPDATE, |r| {
+                r.child(
+                    kit::button(
+                        "check-update-now",
+                        if matches!(status.phase, UpdatePhase::Checking) {
+                            t(L10nKey::SettingsUpdateChecking)
+                        } else {
+                            t(L10nKey::SettingsUpdateCheckNow)
+                        },
+                        BtnKind::Secondary,
+                    )
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|_, _, _w, cx| crate::core::update::spawn_check_forced(cx)),
+                    ),
                 )
-                .disabled(busy)
-                .on_click(cx.listener(|_, _, _w, cx| crate::core::update::spawn_check_forced(cx))),
-            )
+            })
             .into_any_element();
         let mut rows = vec![
             self.settings_row(t(L10nKey::SettingsVersion), version_desc, check, cx)
@@ -1574,28 +1583,30 @@ impl Tty7App {
                     )
                     .on_click(cx.listener(|_, _, _w, cx| crate::core::update::dismiss_failure(cx))),
                 )
-                .child(
-                    kit::button(
-                        "update-manual",
-                        t(L10nKey::SettingsUpdateDownloadManually),
-                        BtnKind::Link,
+                .when(crate::core::update::SELF_UPDATE, |r| {
+                    r.child(
+                        kit::button(
+                            "update-manual",
+                            t(L10nKey::SettingsUpdateDownloadManually),
+                            BtnKind::Link,
+                        )
+                        .on_click(
+                            cx.listener(|_, _, _w, _cx| crate::core::update::open_releases_page()),
+                        ),
                     )
-                    .on_click(
-                        cx.listener(|_, _, _w, _cx| crate::core::update::open_releases_page()),
-                    ),
-                )
-                .child(
-                    kit::button(
-                        "update-retry",
-                        t(L10nKey::SettingsUpdateRetry),
-                        BtnKind::Secondary,
+                    .child(
+                        kit::button(
+                            "update-retry",
+                            t(L10nKey::SettingsUpdateRetry),
+                            BtnKind::Secondary,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|_, _, _w, cx| {
+                            crate::core::update::dismiss_failure(cx);
+                            crate::core::update::install_available(cx);
+                        })),
                     )
-                    .disabled(busy)
-                    .on_click(cx.listener(|_, _, _w, cx| {
-                        crate::core::update::dismiss_failure(cx);
-                        crate::core::update::install_available(cx);
-                    })),
-                )
+                })
                 .into_any_element();
             rows.push(
                 self.settings_row(
@@ -1655,7 +1666,11 @@ impl Tty7App {
         // Where the package cannot be installed for the user, the release page
         // is the whole update path; that cannot live only in a dialog that has
         // already been dismissed.
-        if let Some(upd) = status.available.clone().filter(|_| ready.is_none()) {
+        if let Some(upd) = status
+            .available
+            .clone()
+            .filter(|_| crate::core::update::SELF_UPDATE && ready.is_none())
+        {
             let action = if upd.installable {
                 t(L10nKey::SettingsUpdateAndRelaunch)
             } else {
@@ -1797,37 +1812,43 @@ impl Tty7App {
             ),
             None => t(L10nKey::SettingsServerDesc).to_string(),
         };
+        // The first three only in a build that updates itself
+        // (`update::SELF_UPDATE`).
+        let updates = [
+            self.settings_row(
+                t(L10nKey::SettingsAutoDownload),
+                t(L10nKey::SettingsAutoDownloadDesc),
+                auto,
+                cx,
+            ),
+            self.settings_row(
+                t(L10nKey::SettingsCheckUpdatesOnLaunch),
+                t(L10nKey::SettingsCheckUpdatesDesc),
+                check,
+                cx,
+            ),
+            self.settings_row(
+                t(L10nKey::SettingsUpdateChannel),
+                t(L10nKey::SettingsUpdateChannelDesc),
+                channel,
+                cx,
+            ),
+        ]
+        .into_iter()
+        .filter(|_| crate::core::update::SELF_UPDATE);
+        let rest = [
+            self.settings_row(
+                t(L10nKey::SettingsAppHttpProxy),
+                t(L10nKey::SettingsAppHttpProxyDesc),
+                http_proxy,
+                cx,
+            ),
+            self.settings_row(t(L10nKey::SettingsServer), server_desc, restart, cx),
+        ];
         self.settings_group(
             Some(t(L10nKey::SettingsUpdates)),
             None,
-            [
-                self.settings_row(
-                    t(L10nKey::SettingsAutoDownload),
-                    t(L10nKey::SettingsAutoDownloadDesc),
-                    auto,
-                    cx,
-                ),
-                self.settings_row(
-                    t(L10nKey::SettingsCheckUpdatesOnLaunch),
-                    t(L10nKey::SettingsCheckUpdatesDesc),
-                    check,
-                    cx,
-                ),
-                self.settings_row(
-                    t(L10nKey::SettingsUpdateChannel),
-                    t(L10nKey::SettingsUpdateChannelDesc),
-                    channel,
-                    cx,
-                ),
-                self.settings_row(
-                    t(L10nKey::SettingsAppHttpProxy),
-                    t(L10nKey::SettingsAppHttpProxyDesc),
-                    http_proxy,
-                    cx,
-                ),
-                self.settings_row(t(L10nKey::SettingsServer), server_desc, restart, cx),
-            ]
-            .map(IntoElement::into_any_element),
+            updates.chain(rest).map(IntoElement::into_any_element),
             cx,
         )
     }

@@ -44,8 +44,8 @@ manual grant in **System Settings → Privacy & Security → Full Disk Access**.
 
 | | |
 |---|---|
-| **Update checks** | A request to the GitHub releases API every six hours, plus the download when you accept one. Turn it off with `check_for_updates: false`. |
-| **Remote server installs** | Downloading a `tty7-server` binary for a machine you connected to — or, for WSL, copying the one already bundled with your install. |
+| **Update checks** | None from this fork's builds, which do not update themselves ([Updates](/reference/updates)). Upstream's builds make a request to the GitHub releases API every six hours, plus the download when you accept one; turn it off with `check_for_updates: false`. |
+| **Remote server installs** | Copying a `tty7-server` binary from this machine to one you connected to, or into a WSL distribution. Upstream's builds download one from GitHub for an SSH machine; this fork's download none ([What gets installed](/remote/workspaces#what-gets-installed)). |
 | **The GitHub tab** | Only while you use it: requests to `api.github.com` for the issues, pull requests, comments and changed files of the repository the focused pane is in. They go out from this machine, even for a repository in a remote workspace, and carry the GitHub CLI's token when you are signed in with `gh`. |
 | **Everything else** | Nothing. There is no telemetry, no analytics, and no account. |
 

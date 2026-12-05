@@ -405,6 +405,11 @@ fn per_platform(mac: &'static str, other: &'static str) -> &'static str {
 
 pub(crate) fn default_bindings() -> Vec<(&'static str, &'static str)> {
     let mut bindings = shipped_bindings();
+    // Nothing to check in a build that does not update itself, so nothing to
+    // offer a key for.
+    if !crate::core::update::SELF_UPDATE {
+        bindings.retain(|(action, _)| *action != "CheckForUpdates");
+    }
     // One slot per agent, unbound: the palette's `Agent: …` rows are what these
     // run, and each takes a key the same way any other action does. Right
     // after the other agent actions, so the Keybindings page keeps them together.
