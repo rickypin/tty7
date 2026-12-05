@@ -1430,8 +1430,9 @@ impl<'a> Installer<'a> {
 /// daemon's open files are held up to the lock with `test -ef`, listed by `ls`
 /// rather than a glob: another user's `fd` directory cannot be read, a glob
 /// over it matches nothing, and zsh will not run past that. Without `/proc`,
-/// `lsof -t` names the processes holding the lock; where there is no `lsof`,
-/// the first daemon is taken, as before.
+/// `lsof -t` names the processes holding the lock, looked for in `/usr/sbin`,
+/// where macOS keeps it, as well as on the session's `PATH`; where there is
+/// no `lsof`, the first daemon is taken, as before.
 ///
 /// The `/proc` glob lives *inside* the `[ -d /proc ]` arm on purpose. The far
 /// end runs these through the user's login shell, and zsh — the default on
@@ -1439,7 +1440,7 @@ impl<'a> Installer<'a> {
 /// the loop at top level the trailing `true` never ran and every one of these
 /// was a silent no-op on every Mac. That is what left `restart_daemon` waiting
 /// out its ten seconds for a daemon nobody had asked to stop.
-const RUNNING_EXE_COMMAND: &str = r#"if [ -d /proc ]; then l="${TTY7_CONFIG_DIR:-$HOME/.config/tty7}/daemon.lock"; for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon || continue; ls "$p/fd" 2>/dev/null | (while read -r n; do [ "$p/fd/$n" -ef "$l" ] && exit 0; done; exit 1) || continue; printf '%s' "${e% (deleted)}"; break;; esac; done; else l="${TTY7_CONFIG_DIR:-$HOME/.config/tty7}/daemon.lock"; h=; if command -v lsof >/dev/null 2>&1; then h=" $(lsof -t -- "$l" 2>/dev/null | tr '\n' ' ') "; fi; ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) case "${h:- $pid }" in *" $pid "*) printf '%s' "$e"; break;; esac;; esac;; esac; done; fi; true"#;
+const RUNNING_EXE_COMMAND: &str = r#"if [ -d /proc ]; then l="${TTY7_CONFIG_DIR:-$HOME/.config/tty7}/daemon.lock"; for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue; case "$e" in */tty7-server-*) tr '\000' '\n' 2>/dev/null <"$p/cmdline" | grep -qx -e --daemon || continue; ls "$p/fd" 2>/dev/null | (while read -r n; do [ "$p/fd/$n" -ef "$l" ] && exit 0; done; exit 1) || continue; printf '%s' "${e% (deleted)}"; break;; esac; done; else l="${TTY7_CONFIG_DIR:-$HOME/.config/tty7}/daemon.lock"; h=; PATH="$PATH:/usr/sbin"; if command -v lsof >/dev/null 2>&1; then h=" $(lsof -t -- "$l" 2>/dev/null | tr '\n' ' ') "; fi; ps -xwwo pid=,comm= 2>/dev/null | while read -r pid e; do case "$e" in */tty7-server-*) case "$(ps -p "$pid" -wwo args= 2>/dev/null)" in "$e --daemon"|"$e --daemon "*) case "${h:- $pid }" in *" $pid "*) printf '%s' "$e"; break;; esac;; esac;; esac; done; fi; true"#;
 
 /// How a unix far end whose server predates [`STOP_INSTANCE_FLAG`] is
 /// stopped, as every restart before the flag stopped it
