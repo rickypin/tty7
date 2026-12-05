@@ -175,7 +175,7 @@ pub(crate) fn control_probe_command(binary: &str) -> String {
 /// Only a `--daemon`: the `--stdio` bridges every connected client keeps
 /// running are `tty7-server-*` processes too, and one of them is not the
 /// server. Only this account's: an administrator can see every user's
-/// processes, and another user's daemon is not the one this client talks to.
+/// processes, and another user's daemon is not the one this daemon talks to.
 pub(crate) fn running_exe_command() -> String {
     powershell(
         "running-exe",

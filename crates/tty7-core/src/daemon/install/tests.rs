@@ -2756,6 +2756,19 @@ fn an_upload_that_speaks_the_wrong_dialect_is_not_published() {
         err.to_string().contains(wsl::BUNDLED_DIR_ENV),
         "the message points at the one lever that fixes it: {err}"
     );
+    names_the_server_here(&err);
+}
+
+/// The install runs in tty7's server on this computer, which need not be the
+/// build of the window that shows the error: the message says so, and does
+/// not call it this build or this client.
+fn names_the_server_here(err: &InstallError) {
+    let text = err.to_string();
+    assert!(text.contains("tty7's server on this computer"), "{text}");
+    assert!(
+        !text.contains("client") && !text.contains("this build"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -2773,6 +2786,7 @@ fn an_upload_that_cannot_answer_is_not_published() {
         "got {err}"
     );
     assert!(remote.file(BINARY).is_none());
+    names_the_server_here(&err);
 }
 
 #[test]

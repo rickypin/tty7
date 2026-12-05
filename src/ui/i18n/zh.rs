@@ -1536,7 +1536,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteRestartFailedBody => {
             "{error}\n\
              \n\
-             那里仍在运行的会话还在原来的 server 上。如果它们已经结束，重新连接就会启动一个与此客户端协议匹配的 server。"
+             那里仍在运行的会话还在那里原本运行的 server 上。如果那里已经没有在运行的 server，重新连接时会启动一个。"
         }
         L10nKey::RemoteHostUnreachable => "无法连接到 {machine}：{error}",
         L10nKey::RemoteServerMissingHere => "没有可装到 {machine} 上的 tty7 server：{error}",
@@ -1564,7 +1564,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteInstallBytes => "字节",
         L10nKey::RemoteMismatchTitle => "更新“{machine}”上的 tty7 server？",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} 上正在运行的 server（{running}）与此客户端（{wanted}）的协议不兼容。匹配的 server 已经安装，但你的会话仍在当前运行的 server 上。\n\n{replace_server}\u{2003}换成那里已安装的、与此客户端协议匹配的 server，并结束它托管的所有会话。\n{cancel}\u{2003}保持 {machine} 现状。此窗口不会连接。"
+            "{machine} 上正在运行的 server（{running}）与本机的 tty7 server（{wanted}）协议不兼容。那里已经装有本机能连接的 server，但你的会话仍在当前运行的 server 上。\n\n{replace_server}\u{2003}把正在运行的 server 换成那里已安装的 server，并结束它托管的所有会话。\n{cancel}\u{2003}保持 {machine} 现状。此窗口不会连接。"
         }
         L10nKey::RemoteMismatchReplaceServer => "更新 server",
         L10nKey::RemoteMismatchDowngradeServer => "替换 server",

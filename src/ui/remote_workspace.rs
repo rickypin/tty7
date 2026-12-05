@@ -139,7 +139,7 @@ impl RemoteStatus {
             RemoteStatus::Failed(_) => Some(t(L10nKey::RemoteActionRetry)),
             // Not "retry" — retrying is what the strip used to offer here, and
             // it can only fail the same way. The only move that changes the
-            // answer is installing the server this build speaks to.
+            // answer is installing a server tty7's server here speaks to.
             RemoteStatus::ServerMismatch(e) => Some(t(mismatch_action_key(e))),
             // A retry on a dead route fails deterministically; the switcher
             // row carries the honest actions (forget the entry, or dismiss).
@@ -796,7 +796,7 @@ impl Tty7App {
         None
     }
 
-    /// The far end was just cycled into a server this build speaks to — the
+    /// The far end was just cycled into a server tty7's server here speaks to — the
     /// answer a create refused for the dialect has been waiting on. Reconnects
     /// whatever the restart cut, and connects at the machine again if a create
     /// is still parked on it, so the workspace the user asked for finally
@@ -2984,13 +2984,30 @@ mod tests {
             "ru-RU" => ("ичего не скачивается", "скач"),
             other => panic!("no download wording known for {other}"),
         };
+        // Any case: "Download" at the start of a sentence is still one.
+        let downloads = |code: &str, text: &str| {
+            let (_, stem) = no_download(code);
+            text.to_lowercase().matches(&stem.to_lowercase()).count()
+        };
         let says_no_download_only = |code: &str, body: &str| {
-            let (says, stem) = no_download(code);
-            body.contains(says) && body.matches(stem).count() == 1
+            let (says, _) = no_download(code);
+            body.contains(says) && downloads(code, body) == 1
         };
 
         for lang in crate::ui::i18n::SUPPORTED_LANGUAGES {
             crate::ui::i18n::set_locale(lang.code);
+            // The rest of the same dialog: its title and its button.
+            let title = t_fmt(L10nKey::RemoteMismatchTitle, &[("machine", "build-box")]);
+            let button = t(L10nKey::RemoteMismatchReplaceServer);
+            for text in [title.as_str(), button] {
+                assert!(
+                    downloads(lang.code, text) == 0
+                        && !text.contains("GitHub")
+                        && !names_a_version(text),
+                    "{}: the dialog promises no download or version anywhere: {text}",
+                    lang.code
+                );
+            }
             let over_ssh = update_body(&ssh, "build-box");
             assert!(
                 says_no_download_only(lang.code, &over_ssh),
