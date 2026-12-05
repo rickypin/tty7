@@ -5,7 +5,8 @@
 #
 #   scripts/versioned-build.sh [--out DIR]
 #
-# Builds what is checked out (HEAD), in release, for the host's own target.
+# Builds the tree this script is in, as checked out (HEAD), wherever it is
+# run from, in release, for the host's own target.
 # Refuses a tree with changes to tracked files, before the build or after it,
 # and binaries that do not report exactly HEAD's commit, unmodified, and a
 # version of this fork (+rp.N): a kept build is the commit it names. A second
@@ -64,7 +65,7 @@ done
 
 # Before changing directory, so a relative DIR is where it was run from.
 out=$(realpath -m -- "$out")
-root=$(git rev-parse --show-toplevel)
+root=$(git -C "$(dirname -- "$(realpath -- "$0")")" rev-parse --show-toplevel)
 cd "$root"
 
 # A failed `git status` stops the script (set -e sees an assignment's
