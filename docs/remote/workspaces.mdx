@@ -72,7 +72,9 @@ the install, looks in the directory `TTY7_BUNDLED_SERVER_DIR` names in the
 environment it was started with, then around its own executable: in a `server`
 folder beside it, in its own folder, and in `../Resources/server` (in a macOS
 app bundle, `Contents/Resources/server`). With none, the install stops before
-anything on that machine is changed, and says where it looked.
+anything on that machine is changed, and says where it looked. The window does
+not try that machine again on its own: put the server there, then choose
+**Retry**.
 
 On Windows, a WSL distribution is handed the Linux server the installer already
 shipped, so a WSL workspace needs no network access at all.

@@ -2218,7 +2218,34 @@ fn an_install_with_no_server_on_this_computer_stops_and_says_where_it_looked() {
         "nothing is written: {:?}",
         remote.writes()
     );
+    // How the window tells it from a machine it could not reach, after the
+    // route ack and the `io::Error` it travels in.
+    let carried = io::Error::from(err).to_string();
+    assert!(is_missing_server(&carried), "{carried}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only a server missing on this computer reads as one: the other ways an
+/// install stops are each something else to do.
+#[test]
+fn only_a_missing_server_here_reads_as_one() {
+    for other in [
+        InstallError::Probe("connection reset".into()),
+        InstallError::NoHome("no HOME".into()),
+        InstallError::Declined {
+            host: "fresh-box".into(),
+            path: BINARY.into(),
+        },
+        InstallError::Launch {
+            reason: "it exited".into(),
+        },
+        InstallError::NoServerToRestart {
+            host: "fresh-box".into(),
+            path: BINARY.into(),
+        },
+    ] {
+        assert!(!is_missing_server(&other.to_string()), "{other}");
+    }
 }
 
 #[test]

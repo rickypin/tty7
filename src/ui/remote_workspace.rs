@@ -2351,8 +2351,18 @@ fn finish_attempt(
             // Suspend the machine instead: the strip says why and offers
             // Retry, which is the user asking to be asked again.
             let declined = !parked && crate::daemon::ssh::is_auth_declined(&e);
+            // No server on this computer to install there. Every attempt
+            // finds the same until someone puts one where the message says,
+            // so it waits like a declined prompt, and Retry is that someone
+            // saying it is done. Each attempt it would make also probes the
+            // machine over SSH again.
+            let missing = !parked && !declined && crate::daemon::install::is_missing_server(&e);
+            // Both wait for the user rather than the clock.
+            let waits = declined || missing;
             if parked {
                 log::warn!("{label} is served by a build this one cannot speak to: {e}");
+            } else if missing {
+                log::warn!("not reconnecting to {label} until asked: {e}");
             } else if declined {
                 log::info!("not reconnecting to {label}: {e}");
             } else {
@@ -2362,12 +2372,12 @@ fn finish_attempt(
                 link.attempting = false;
                 link.state = if parked {
                     LinkState::Mismatched(e.clone())
-                } else if declined {
+                } else if waits {
                     LinkState::Failed(e.clone())
                 } else {
                     LinkState::Reconnecting
                 };
-                if !parked && !declined {
+                if !parked && !waits {
                     // The counter is the number of attempts that came back
                     // wrong. It moves here, not when the pump schedules one:
                     // a first try still in flight is attempt 1 on the strip,
@@ -2381,7 +2391,7 @@ fn finish_attempt(
             // state but `Mismatched` back to `Reconnecting` on its next tick.
             // This is what actually stops the clock, and `retry_now` and the
             // switcher's own connect are what start it again.
-            if declined {
+            if waits {
                 cx.default_global::<RemoteLinks>().suspended.insert(host);
             }
         }
@@ -3847,6 +3857,96 @@ mod tests {
                 ("error", crate::daemon::ssh::AUTH_DECLINED),
             ],
         )
+    }
+
+    /// What `connect_blocking` hands back when this computer has no server to
+    /// install on the machine, as the installer words it.
+    fn a_missing_server() -> String {
+        let error = crate::daemon::install::InstallError::MissingBundled {
+            asset: "tty7-server-linux-x86_64-musl",
+            searched: vec!["/opt/tty7/server".into()],
+        };
+        remote_connect::route_failure("build-box", &std::io::Error::from(error).to_string())
+    }
+
+    /// Not "could not reach": the machine answered, and what is missing is
+    /// here.
+    #[test]
+    fn a_missing_server_here_is_not_a_machine_out_of_reach() {
+        let missing = a_missing_server();
+        assert!(
+            missing.starts_with("no tty7-server to install on build-box: "),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("/opt/tty7/server"),
+            "where it looked: {missing}"
+        );
+        assert!(
+            remote_connect::route_failure("build-box", "connection refused")
+                .starts_with("could not reach build-box: "),
+            "everything else still reads as before"
+        );
+    }
+
+    /// tty7-315. With no server on this computer for the machine, every
+    /// attempt fails the same way and probes the machine over SSH again, every
+    /// thirty seconds, until someone puts one there. It waits for Retry instead.
+    #[gpui::test]
+    fn a_missing_server_here_stops_the_reconnect_clock(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::core::config::pin_test_config_dir();
+            cx.set_global(crate::core::config::Config::default());
+            crate::ui::windows::WindowRegistry::init(cx);
+
+            let (host, target) = resolvable_machine("build-box");
+            let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
+                target.clone(),
+                WorkspaceId::new(),
+            ));
+            entry.open = true;
+            let id = entry.id;
+            WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    views: vec![entry],
+                    active: None,
+                },
+            );
+
+            finish_attempt(cx, host, &target, Err(a_missing_server()));
+            let after = RemoteLinks::status_of(cx, id);
+            assert!(
+                matches!(&after, Some(RemoteStatus::Failed(e)) if *e == a_missing_server()),
+                "it says what is missing and waits: {after:?}"
+            );
+            for _ in 0..4 {
+                pump_tick(cx);
+            }
+            let link = cx.default_global::<RemoteLinks>().machines.get(&host);
+            let link = link.expect("the machine is still known");
+            assert!(
+                matches!(link.state, LinkState::Failed(_)),
+                "four ticks later it has not tried again"
+            );
+            assert!(!link.attempting, "and nothing is dialling behind it");
+            assert_eq!(link.backoff.attempt(), 0, "and no attempt was counted");
+
+            assert_eq!(
+                RemoteStatus::Failed(a_missing_server()).action_label(),
+                Some(t(L10nKey::RemoteActionRetry)),
+                "the strip offers Retry, for once the server is there"
+            );
+            RemoteLinks::retry_now(cx, id);
+            pump_tick(cx);
+            assert!(
+                cx.default_global::<RemoteLinks>()
+                    .machines
+                    .get(&host)
+                    .is_some_and(|l| l.attempting || l.state == LinkState::Reconnecting),
+                "Retry tries again"
+            );
+        });
     }
 
     /// #820. A reconnect that kept asking while nobody was at the keyboard

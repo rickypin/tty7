@@ -337,6 +337,19 @@ pub struct Connected {
     pub rows: Vec<RemoteWorkspaceRow>,
 }
 
+/// What the strip says when the local daemon could not open a route to
+/// `label`. Mostly the machine could not be reached; but when it was, and
+/// what is missing is a server on this computer to install there, saying it
+/// could not be reached sends the user to look at the wrong machine.
+pub(crate) fn route_failure(label: &str, error: &str) -> String {
+    let key = if crate::daemon::install::is_missing_server(error) {
+        L10nKey::RemoteServerMissingHere
+    } else {
+        L10nKey::RemoteHostUnreachable
+    };
+    t_fmt(key, &[("machine", label), ("error", error)])
+}
+
 pub fn connect_blocking(
     target: &RemoteTarget,
     header: RouteHeader,
@@ -358,12 +371,8 @@ pub fn connect_blocking(
     })?;
 
     let mut stream = stream;
-    crate::daemon::router::negotiate(&mut stream, &header).map_err(|e| {
-        t_fmt(
-            L10nKey::RemoteHostUnreachable,
-            &[("machine", label), ("error", &e.to_string())],
-        )
-    })?;
+    crate::daemon::router::negotiate(&mut stream, &header)
+        .map_err(|e| route_failure(label, &e.to_string()))?;
 
     let hello = ControlHello::host_rpc(new_session_token(), client_hostname());
     let host = handshake(stream, &target.connection_key(), &hello).map_err(|e| {
