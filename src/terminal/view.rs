@@ -1694,6 +1694,26 @@ fn apply_fallback_chain(
 }
 
 impl TerminalView {
+    /// Attaches to pane `id` on `workspace`'s machine, or fails: unlike
+    /// [`Self::spawn_shell_terminal_in`], nothing new is started in its
+    /// place.
+    pub fn attach_shell_terminal_in(
+        workspace: Option<crate::terminal::PaneWorkspace>,
+        id: u64,
+        owner: Option<crate::core::session::WorkspaceId>,
+    ) -> anyhow::Result<ShellParts> {
+        let route = crate::terminal::PaneRoute::for_workspace(workspace.as_ref());
+        let terminal = RemoteTerminal::attach_on(&route, TermSize::new(80, 24), 8, 17, id)?;
+        Ok(ShellParts {
+            terminal,
+            pane_id: id,
+            shell_spec: None,
+            workspace,
+            restored: true,
+            owner,
+        })
+    }
+
     pub fn spawn_shell_terminal_in(
         workspace: Option<crate::terminal::PaneWorkspace>,
         working_directory: Option<std::path::PathBuf>,
@@ -1713,7 +1733,7 @@ impl TerminalView {
                     None
                 }
                 Err(e) if crate::terminal::attach_refused(&e) => {
-                    log::info!("pane {id} is gone on its machine ({e:#}); spawning fresh");
+                    log::info!("pane {id} was refused on its machine ({e:#}); spawning fresh");
                     None
                 }
                 // The daemon never got to say either way: the link to its
@@ -2576,8 +2596,8 @@ impl TerminalView {
     }
 
     /// Records that this pane's machine refused to give the pane back — it is
-    /// gone at the far end — so the link supervisor stops asking. The pane
-    /// keeps its disconnected face; only the retrying stops.
+    /// gone at the far end, or broken there — so the link supervisor stops
+    /// asking. The pane keeps its disconnected face; only the retrying stops.
     pub fn abandon_relink(&mut self) {
         self.relink_abandoned = true;
         self.relink_inflight = false;

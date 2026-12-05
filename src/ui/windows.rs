@@ -581,7 +581,7 @@ pub fn live_pane_count(q: &PaneCountQuery) -> LiveShells {
 /// read as none of them running. That reading is wrong while a server hands
 /// over to a new build (it holds the panes before it listens again) or takes
 /// longer than a second to answer. A server that answers but could not list
-/// (one of its panes is broken, say) still runs the shells it holds, and still
+/// (an older one holding a broken pane, say) still runs the shells it holds, and still
 /// ends them when asked, so stopping them is confirmed, saying why there is no
 /// count.
 fn count_live(

@@ -2717,7 +2717,7 @@ fn relink_dead_panes(
                 }
                 Err(e) if crate::terminal::attach_refused(&e) => {
                     view.update(cx, |view, _| view.abandon_relink());
-                    log::warn!("pane {pane_id} is gone on its machine ({e}); not asking again");
+                    log::warn!("pane {pane_id} was refused on its machine ({e}); not asking again");
                 }
                 Err(e) => {
                     misses += 1;

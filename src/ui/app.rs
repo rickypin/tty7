@@ -10933,12 +10933,16 @@ fn redial_native_ssh(layout: &SessionPane) -> SessionPane {
     }
 }
 
-/// Whether a native SSH pane can be attached to by its old id: only when the
-/// server lists it. A failed attach falls through to a fresh *local* shell,
-/// and after a server restart that put the user's own machine behind a tab
-/// that had been — and still looked like — a session on another one. Without
-/// a listing the host is dialled again: a second connection is recoverable,
-/// typing into the wrong machine is not.
+/// Whether a native SSH pane is worth attaching to by its old id: only when
+/// the server lists it. Without a listing the host is dialled again: a second
+/// connection is recoverable, typing into the wrong machine is not. A listing
+/// is not a promise, though: the pane can end before the attach, and a broken
+/// pane (one whose state a panic in the server poisoned) is listed but
+/// refused. So an attach that fails dials the host again too
+/// ([`session_to_pane`]) rather than falling through, as a pty pane's does,
+/// to a fresh *local* shell: after a server restart that put the user's own
+/// machine behind a tab that had been, and still looked like, a session on
+/// another one.
 fn native_ssh_pane_alive(
     alive: Option<&std::collections::HashMap<u64, Option<String>>>,
     id: u64,
@@ -10981,6 +10985,32 @@ fn session_to_pane(
                         && pane_free_for(alive, *id, owner)
                         && (ssh_spec.is_none() || native_ssh_pane_alive(alive, *id))
                 }),
+            };
+            // A native SSH leaf is attached to, or its host dialled again;
+            // never stood in for by the fresh local shell a failed attach falls
+            // through to below (see `native_ssh_pane_alive`).
+            let restore = match (restore, ssh_spec) {
+                (Some(id), Some(_)) => {
+                    match TerminalView::attach_shell_terminal_in(
+                        workspace.cloned(),
+                        id,
+                        Some(owner),
+                    ) {
+                        Ok(parts) => {
+                            return Some(Pane::leaf(PaneSlot::Ready(build_terminal_view(
+                                parts, font_size, window, cx,
+                            ))));
+                        }
+                        Err(e) => {
+                            log::info!(
+                                "native SSH pane {id} could not be attached to ({e:#}); \
+                                 dialling its host again"
+                            );
+                            None
+                        }
+                    }
+                }
+                (restore, _) => restore,
             };
             if restore.is_none() {
                 if let Some(spec) = ssh_spec.clone() {

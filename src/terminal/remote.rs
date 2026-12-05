@@ -2763,7 +2763,9 @@ pub fn attach_unanswered(err: &anyhow::Error) -> bool {
 }
 
 /// An `Attach` the daemon answered with an `Error` frame — it heard us and
-/// said no, which for a relink means the pane is gone on its machine. Typed so
+/// said no: the pane is gone on its machine, or there but broken (its state
+/// poisoned by a panic in the daemon, so it cannot be shown). Either way it
+/// will not be attached to again. Typed so
 /// a retry loop can tell this apart from the failures worth retrying: silence
 /// and transport trouble pass, a refusal repeats identically forever.
 #[derive(Debug)]
