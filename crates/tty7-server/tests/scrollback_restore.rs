@@ -405,10 +405,11 @@ fn a_screen_comes_back_when_the_tree_still_names_its_pane() {
 
 /// A restore whose shell cannot start leaves the dead pane's screen and
 /// commands where the next restore of it will look; one that starts takes
-/// them over, and the dead pane's copies go only once the new pane has its
-/// own. Before, the screen was dropped as it was read and the commands moved
-/// to the new pane's id before its shell was started, so a spawn that failed
-/// lost the screen and left the commands under a pane that never ran.
+/// them over and stores its own copy of the screen, and the dead pane's copy
+/// stays while a tree names that pane. Before, the screen was dropped as it
+/// was read and the commands moved to the new pane's id before its shell was
+/// started, so a spawn that failed lost the screen and left the commands under
+/// a pane that never ran.
 #[test]
 fn a_restore_that_cannot_start_leaves_the_screen_for_the_next() {
     let instance = Instance::new();
@@ -473,11 +474,14 @@ fn a_restore_that_cannot_start_leaves_the_screen_for_the_next() {
         instance
             .snapshot_of(new_pane)
             .is_some_and(|stored| windows_contain(&stored, MARKER)),
-        "the new pane's copy of the screen is stored before it is announced"
+        "the new pane stores its copy of the screen as soon as it runs"
     );
     assert!(
-        instance.snapshot_of(dead).is_none(),
-        "and the dead pane's copy is dropped once it is"
+        instance
+            .snapshot_of(dead)
+            .is_some_and(|stored| windows_contain(&stored, MARKER)),
+        "the dead pane's copy stays while the tree names it: a window that \
+         asks again restores from it"
     );
     assert!(
         !history(dead).exists() && history(new_pane).exists(),

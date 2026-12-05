@@ -354,7 +354,13 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
                     }
                 }
                 let restorable = restorable_pane_ids(&registry);
-                crate::daemon::scrollback::sweep(&restorable);
+                // The registry asked again in the sweep's turn: a pane started
+                // since the list was drawn up may have stored its screen
+                // already, and a restored one is about to be what its
+                // window's tree names.
+                crate::daemon::scrollback::sweep(|id| {
+                    restorable.contains(&id) || registry.get(id).is_some()
+                });
                 crate::daemon::history::sweep(&restorable);
                 kept.forget_closed(&registry);
             }
@@ -367,18 +373,21 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
 /// Store `pane`'s screen as it is now, if `wanted` still says so once it is
 /// this writer's turn ([`scrollback::store`](crate::daemon::scrollback::store)).
 ///
-/// `None` when nothing was written: the pane's state cannot be read (see
-/// [`each_pane`]), or `wanted` said no, and whatever it stored before stays.
-/// Otherwise the mark the screen was taken at, and whether it, or a screen
-/// taken after it, is what is stored now.
+/// `None` when nothing was written: the pane's state cannot be read, or
+/// storing it panicked (see [`each_pane`]), or `wanted` said no, and whatever
+/// it stored before stays. Otherwise the mark the screen was taken at, and
+/// whether it, or a screen taken after it, is what is stored now.
 fn store_screen(
     pane: &Arc<DaemonPane>,
     wanted: impl FnOnce() -> bool,
 ) -> Option<(u64, io::Result<()>)> {
-    let (segments, title, mark) = each_pane(pane, "save its screen", |p| p.scrollback_snapshot())?;
-    let stored =
-        crate::daemon::scrollback::store(pane.id, mark, &segments, title.as_deref(), wanted)?;
-    Some((mark, stored))
+    each_pane(pane, "save its screen", |pane| {
+        let (segments, title, mark) = pane.scrollback_snapshot();
+        let stored =
+            crate::daemon::scrollback::store(pane.id, mark, &segments, title.as_deref(), wanted)?;
+        Some((mark, stored))
+    })
+    .flatten()
 }
 
 /// Write every pane's screen one last time, on the way out of a shutdown this
@@ -484,9 +493,8 @@ fn save_changed_screens_with(
 
 /// Turn a client's restore request into the screen its new pane opens with.
 ///
-/// Only read: the file stays until the new pane is running and its own copy
-/// is stored ([`retire_predecessor`]). Until then it is the one copy there
-/// is, and the pane it belongs to is the one the window's tree still names.
+/// Only read: the file stays for the sweep, which drops it once nothing names
+/// the pane it belongs to ([`store_restored_screen`]).
 fn restored_screen(
     request: crate::daemon::protocol::RestoreFrom,
 ) -> Option<crate::daemon::pane::Restore> {
@@ -505,32 +513,33 @@ fn restored_screen(
     })
 }
 
-/// Drop what a restored pane's predecessor left on disk, now that `pane`
-/// stands in for it: its screen, once `pane`'s own copy of it is stored.
+/// Store a restored pane's screen at once, rather than at the keeper's next
+/// pass: once its window has its id, its tree soon names it in place of its
+/// predecessor, and a daemon dying before the keeper got to it would leave
+/// that name with nothing stored.
 ///
-/// This is the one request that will ever be made about the predecessor, so
-/// nothing is served by keeping its file past it, and a copy left behind
-/// could only restore the same screen into a second pane. But a daemon dying
-/// before `pane`'s copy is written would lose the screen with it, so the
-/// copy is written here rather than at the next pass, and should it fail,
-/// the predecessor's file stays for the sweeps to drop once no tree names
-/// it. A predecessor whose screen was not restored (none stored, or nothing
-/// on it) has its file dropped at once.
-fn retire_predecessor(pane: &Arc<DaemonPane>, dead: u64, screen_restored: bool) {
-    if screen_restored {
-        match store_screen(pane, || true) {
-            Some((_, Ok(()))) => {}
-            Some((_, Err(e))) => {
-                log::warn!(
-                    "pane {}'s restored screen is not stored ({e}); pane {dead}'s copy is kept",
-                    pane.id
-                );
-                return;
-            }
-            None => return,
-        }
+/// Called once the spawn is answered, so a slow disk does not hold the answer
+/// up past the window's wait. The predecessor's file is not dropped here:
+/// until the window's tree names the new pane, the old name is the one a
+/// restore asks for — after a daemon that died meanwhile, or from a window
+/// that gave up waiting and asks again. The sweep drops it once nothing names
+/// that pane; until then a second restore of it shows the same screen again.
+fn store_restored_screen(registry: &Registry, pane: &Arc<DaemonPane>) {
+    if let Some((_, Err(e))) = store_if_open(registry, pane) {
+        log::warn!(
+            "pane {}'s restored screen is not stored yet ({e}); the keeper tries again",
+            pane.id
+        );
     }
-    crate::daemon::scrollback::forget(dead);
+}
+
+/// Whether a pane restored from `dead` takes its place, taking over its
+/// commands: when `dead` is no longer running, or is broken. A broken pane's
+/// shell is out of reach (its input is refused and its output no longer read),
+/// and its window is asking for the pane that stands in for it. One still
+/// running and working only has its screen copied.
+fn takes_the_place_of(registry: &Registry, dead: u64) -> bool {
+    registry.get(dead).is_none_or(|pane| pane.is_broken())
 }
 
 /// Close a pane for good: stop it, drop it from the registry, and drop the copy
@@ -1192,9 +1201,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         } => {
             let id = registry.alloc_id();
             let predecessor = restore.as_ref().map(|r| r.pane_id);
-            // A pane still running is no predecessor: its screen is only
-            // copied, and its commands and its stored screen stay its own.
-            let replaced = predecessor.filter(|dead| registry.get(*dead).is_none());
+            let replaced = predecessor.filter(|dead| takes_the_place_of(&registry, *dead));
             if let Some(dead) = replaced {
                 // Before the spawn, because the spawn is what hands the shell
                 // the name of its history file — and this is what puts the
@@ -1249,13 +1256,12 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             };
             log::info!("pane {id} spawned");
             registry.insert(pane.clone());
-            if let Some(dead) = replaced {
-                retire_predecessor(&pane, dead, screen_restored);
-            }
-
             {
                 let mut w = &write_stream;
                 DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
+            }
+            if screen_restored {
+                store_restored_screen(&registry, &pane);
             }
             stream_pane(
                 pane,
@@ -2276,6 +2282,11 @@ mod tests {
         );
         let restorable = restorable_pane_ids(&reg);
         assert!(restorable.contains(&broken_id) && restorable.contains(&working_id));
+        // A restore of the broken one takes its place, commands and all; one
+        // of the working one only copies its screen.
+        assert!(takes_the_place_of(&reg, broken_id));
+        assert!(!takes_the_place_of(&reg, working_id));
+        assert!(takes_the_place_of(&reg, 90_299), "a pane no longer running");
 
         assert!(broken.write_input(b"lost\n").is_err());
         working

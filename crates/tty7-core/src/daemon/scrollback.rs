@@ -36,7 +36,7 @@
 //!   by relevance, not by calendar: a snapshot of a pane nobody will reopen is
 //!   not worth keeping for a month, or for an hour.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -199,8 +199,10 @@ fn turn() -> std::sync::MutexGuard<'static, BTreeMap<u64, u64>> {
 ///
 /// `None` when `wanted` said no. Otherwise whether this screen, or one taken
 /// after it, is what is stored now: a later one already stored is left in
-/// place, and the same one is not written twice. A failure is the caller's
-/// to report and to try again: nothing stored before is touched by it.
+/// place. One taken at the same mark is written again, as before: a resize
+/// can change the screen without moving the mark, and the file may have gone
+/// from under it. A failure is the caller's to report and to try again:
+/// nothing stored before is touched by it.
 pub fn store(
     pane_id: u64,
     mark: u64,
@@ -212,7 +214,7 @@ pub fn store(
     if !wanted() {
         return None;
     }
-    if stored.get(&pane_id).is_some_and(|&newest| newest >= mark) {
+    if stored.get(&pane_id).is_some_and(|&newest| newest > mark) {
         return Some(Ok(()));
     }
     let written = match dir() {
@@ -295,20 +297,26 @@ pub fn forget(pane_id: u64) {
 
 /// Drop snapshots for panes that nothing refers to any more.
 ///
-/// Called with the set of pane ids the machine tree still names. A file outside
-/// it belongs to a pane that was closed, or that lived in a workspace since
-/// deleted; either way nobody can ask to restore it, so keeping it is only a
-/// way to leave terminal output on disk indefinitely.
-pub fn sweep(keep: &HashSet<u64>) {
+/// Called with whether a pane id is one something can still ask to see again.
+/// A file outside it belongs to a pane that was closed, or that lived in a
+/// workspace since deleted; either way nobody can ask to restore it, so
+/// keeping it is only a way to leave terminal output on disk indefinitely.
+///
+/// `keep` is asked in this caller's turn, so it answers for every file stored
+/// before it: a pane started after the caller drew up its list, and stored
+/// since, is one it can still see. A restored pane stores its screen as soon
+/// as it runs, and its window's tree names it rather than its predecessor
+/// from then on.
+pub fn sweep(keep: impl Fn(u64) -> bool) {
     let mut stored = turn();
-    stored.retain(|id, _| keep.contains(id));
+    stored.retain(|id, _| keep(*id));
     let Some(dir) = dir() else {
         return;
     };
     sweep_in(&dir, keep);
 }
 
-fn sweep_in(dir: &Path, keep: &HashSet<u64>) {
+fn sweep_in(dir: &Path, keep: impl Fn(u64) -> bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -321,7 +329,7 @@ fn sweep_in(dir: &Path, keep: &HashSet<u64>) {
         else {
             continue;
         };
-        if !keep.contains(&id) {
+        if !keep(id) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -448,7 +456,7 @@ mod tests {
     }
 
     /// A screen taken before another does not replace it, whichever is
-    /// written last, and the same screen is not written twice. A forget
+    /// written last. One taken at the same mark is written again. A forget
     /// starts the pane over.
     #[test]
     fn an_older_screen_does_not_replace_a_newer_one() {
@@ -463,15 +471,45 @@ mod tests {
         put(5, b"taken second");
         put(4, b"taken first");
         assert_eq!(on_disk(), Some(vec![seg(80, b"taken second")]));
-        put(5, b"the same screen");
+        // What a resize or an outside hand can do without the mark moving.
+        std::fs::remove_file(path_for(pane).expect("a config dir")).unwrap();
+        put(5, b"the same mark, resized");
         assert_eq!(
             on_disk(),
-            Some(vec![seg(80, b"taken second")]),
-            "not written again"
+            Some(vec![seg(80, b"the same mark, resized")]),
+            "written again"
         );
         forget(pane);
         put(1, b"a pane by that id again");
         assert_eq!(on_disk(), Some(vec![seg(80, b"a pane by that id again")]));
+        forget(pane);
+    }
+
+    /// A screen that could not be stored says so, and does not count as
+    /// stored: one taken before it is still written after it.
+    #[test]
+    fn a_screen_not_stored_is_not_counted_as_stored() {
+        pin_config_dir();
+        let pane = 90_010;
+        let path = path_for(pane).expect("a config dir");
+        // Where the snapshot would go, a directory.
+        std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+        let err = store(pane, 7, &[seg(80, b"taken second")], None, || true)
+            .expect("wanted")
+            .expect_err("a file does not replace a directory");
+        assert!(
+            err.to_string().starts_with("could not put it in place: "),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+        store(pane, 6, &[seg(80, b"taken first")], None, || true)
+            .expect("wanted")
+            .expect("stored");
+        assert_eq!(
+            load(pane).map(|(s, _)| s),
+            Some(vec![seg(80, b"taken first")]),
+            "the failed write left nothing that outranks it"
+        );
         forget(pane);
     }
 
@@ -558,7 +596,7 @@ mod tests {
             )
             .unwrap();
         }
-        sweep_in(&dir, &HashSet::from([kept]));
+        sweep_in(&dir, |id| id == kept);
         let left = |id: u64| dir.join(format!("{id}.bin")).exists();
         assert!(left(kept), "a pane a tree still names is restorable");
         assert!(
