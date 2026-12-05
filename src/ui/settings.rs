@@ -786,16 +786,21 @@ fn settings_search_entries() -> &'static [SearchEntry] {
             title: SettingsAppHttpProxy,
             keywords: SettingsSearchAppHttpProxyKeywords,
         },
+        // The update rows are shown only in a build that updates itself
+        // (`update::SELF_UPDATE`).
+        #[cfg(feature = "updater")]
         SearchEntry {
             section: About,
             title: SettingsUpdateChannel,
             keywords: SettingsSearchUpdateChannelKeywords,
         },
+        #[cfg(feature = "updater")]
         SearchEntry {
             section: About,
             title: SettingsCheckUpdatesOnLaunch,
             keywords: SettingsSearchCheckUpdatesOnLaunchKeywords,
         },
+        #[cfg(feature = "updater")]
         SearchEntry {
             section: About,
             title: SettingsAutoDownload,
@@ -3466,9 +3471,13 @@ mod tests {
             // group, and Smooth scrolling between two rows that were both
             // findable.
             ("smooth", Terminal),
+            #[cfg(feature = "updater")]
             ("nightly", About),
+            #[cfg(feature = "updater")]
             ("channel", About),
+            #[cfg(feature = "updater")]
             ("metered", About),
+            #[cfg(feature = "updater")]
             ("automatic", About),
             // A headline feature the index had never heard of: "background
             // image" matched nothing, and typing it walked the page to About

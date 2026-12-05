@@ -2191,7 +2191,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "tty7 server on this computer is already running this build ({build})."
         }
         L10nKey::RemoteUpdateBody => {
-            "tty7 will reinstall the server on {machine} — even over one of the same version — and restart it. tty7's server on this computer, as it runs when you confirm, does the install: with a server for that machine that it finds on this computer or, if there is none and it can download, one it picks from GitHub. Either can be of another version than this app.\n\nEvery session running on {machine} ends, including any this window is not connected to."
+            "tty7 will reinstall the server on {machine} — even over one of the same version — and restart it. tty7's server on this computer, as it runs when you confirm, does the install, with a server for that machine that it finds on this computer, which can be of another version than this app. Nothing is downloaded, and without one nothing is changed.\n\nEvery session running on {machine} ends, including any this window is not connected to."
         }
         L10nKey::RemoteUpdateBodyWsl => {
             "tty7 will reinstall the server in {machine} — even over one of the same version — and restart it. The server is one for that distribution's architecture that tty7's server finds on this computer; nothing is downloaded, and without one nothing is changed.\n\nEvery session running in {machine} ends, including any this window is not connected to."

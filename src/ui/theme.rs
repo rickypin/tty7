@@ -54,6 +54,8 @@ pub(crate) fn set_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("tty7").items([
             MenuItem::action(t(L10nKey::AppMenuAbout), About),
+            // Only in a build that updates itself (`update::SELF_UPDATE`).
+            #[cfg(feature = "updater")]
             MenuItem::action(t(L10nKey::AppMenuCheckForUpdates), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(t(L10nKey::AppMenuSettings), OpenSettings),

@@ -269,7 +269,9 @@ pub(crate) fn menu_spec(snap: &TraySnapshot) -> Vec<SpecItem> {
         ],
     });
     items.push(item("settings", t(L10nKey::AppMenuSettings)));
-    items.push(item("updates", t(L10nKey::AppMenuCheckForUpdates)));
+    if crate::core::update::SELF_UPDATE {
+        items.push(item("updates", t(L10nKey::AppMenuCheckForUpdates)));
+    }
     items.push(SpecItem::Separator);
     // One exit path with one meaning: quit the app and stop the server. The
     // window-close button is the keep-everything exit — it retires to the tray.
@@ -455,6 +457,7 @@ mod tests {
                 t(L10nKey::TrayShowTty7),
                 t(L10nKey::TrayNotifications),
                 t(L10nKey::AppMenuSettings),
+                #[cfg(feature = "updater")]
                 t(L10nKey::AppMenuCheckForUpdates),
                 t(L10nKey::AppMenuQuit),
             ]

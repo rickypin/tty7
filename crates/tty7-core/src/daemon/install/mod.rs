@@ -138,67 +138,23 @@ pub trait ServerBinarySource: Send + Sync {
     }
 }
 
-pub struct BundledOrRelease<'a> {
-    pub fetch: &'a dyn AssetFetcher,
-    pub bundled: Option<wsl::BundledServerBinary>,
-    /// When a bundled directory is configured but the requested asset is absent,
-    /// fall back to the release download instead of failing with `MissingBundled`.
-    pub fallback_on_missing: bool,
+/// Where a server to install over SSH comes from: a server binary on this
+/// computer, found where [`wsl::BundledServerBinary::discover`] looks, and
+/// nowhere else. With none there, or none readable, an install stops with
+/// [`InstallError::MissingBundled`], naming where it looked, before anything
+/// on the far end is changed.
+///
+/// Never the release download ([`ReleaseDownload`]), which an install used to
+/// fall back to: its releases ([`asset::RELEASE_BASE`]) are upstream's, so
+/// what it installed would be another project's build, and this fork
+/// publishes no releases of its own.
+fn server_source() -> wsl::BundledServerBinary {
+    wsl::BundledServerBinary::discover()
 }
 
-impl<'a> BundledOrRelease<'a> {
-    pub fn from_env(fetch: &'a dyn AssetFetcher) -> Self {
-        Self {
-            fetch,
-            bundled: wsl::BundledServerBinary::from_env_only(),
-            fallback_on_missing: false,
-        }
-    }
-
-    /// Prefer a server binary shipped next to the client executable (see
-    /// `wsl::BundledServerBinary::discover`), falling back to the GitHub release
-    /// download when no matching bundled asset is present.
-    pub fn discover(fetch: &'a dyn AssetFetcher) -> Self {
-        Self {
-            fetch,
-            bundled: Some(wsl::BundledServerBinary::discover()),
-            fallback_on_missing: true,
-        }
-    }
-}
-
-impl ServerBinarySource for BundledOrRelease<'_> {
-    fn load(&self, version: &str, asset: &'static str) -> Result<LoadedBinary, InstallError> {
-        self.load_with_progress(version, asset, &|_, _| {})
-    }
-
-    fn load_with_progress(
-        &self,
-        version: &str,
-        asset: &'static str,
-        on_progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<LoadedBinary, InstallError> {
-        match &self.bundled {
-            Some(bundled) => match bundled.load(version, asset) {
-                Ok(binary) => Ok(binary),
-                Err(InstallError::MissingBundled { .. }) if self.fallback_on_missing => {
-                    ReleaseDownload { fetch: self.fetch }.load_with_progress(
-                        version,
-                        asset,
-                        on_progress,
-                    )
-                }
-                Err(e) => Err(e),
-            },
-            None => ReleaseDownload { fetch: self.fetch }.load_with_progress(
-                version,
-                asset,
-                on_progress,
-            ),
-        }
-    }
-}
-
+/// A server from a published release, checked against the release's
+/// `checksums.txt`. Nothing in this build installs from one any more (see
+/// `server_source`); the installer's tests use it.
 pub struct ReleaseDownload<'a> {
     pub fetch: &'a dyn AssetFetcher,
 }
@@ -559,13 +515,16 @@ impl std::fmt::Display for InstallError {
             Self::Checksum(e) => write!(f, "{e}"),
             Self::MissingBundled { asset, searched } => write!(
                 f,
-                "this build of tty7 does not ship a Linux server binary, so it cannot \
-                 install one into a WSL distribution: `{asset}` was not found in {}",
+                "this build of tty7 downloads no tty7-server, and found no usable `{asset}` \
+                 in {}; nothing was installed. Put a server built for that machine there \
+                 under that name, or start tty7's server on this computer with {} naming a \
+                 directory that holds one",
                 if searched.is_empty() {
                     "any known location".to_string()
                 } else {
                     searched.join(", ")
-                }
+                },
+                wsl::BUNDLED_DIR_ENV,
             ),
             Self::Declined { host, path } => write!(
                 f,
@@ -1821,9 +1780,8 @@ pub fn ensure_remote_server_labeled(conn: &Arc<SshConnection>, host: &str) -> io
     }
     proved_or_prove(&mut slot, || {
         let ops = ssh_ops::SshRemoteOps::new(conn.clone());
-        let fetch = default_fetcher();
         let confirm = install_confirm();
-        let source = BundledOrRelease::discover(fetch.as_ref());
+        let source = server_source();
         let installer = Installer::with_source(&ops, &source, confirm.as_ref(), host);
         if let Some(proved) = installer.quick_prove() {
             log::info!(
@@ -1904,10 +1862,11 @@ fn while_changing_the_server(
 pub fn restart_remote_daemon(conn: &Arc<SshConnection>) -> io::Result<()> {
     let host = connection_label(conn);
     let ops = ssh_ops::SshRemoteOps::new(conn.clone());
-    let fetch = default_fetcher();
     let confirm = install_confirm();
+    // A restart installs nothing, but an installer needs a source.
+    let source = server_source();
     while_changing_the_server(conn, || {
-        Installer::new(&ops, fetch.as_ref(), confirm.as_ref(), host).restart_daemon()?;
+        Installer::with_source(&ops, &source, confirm.as_ref(), host).restart_daemon()?;
         Ok(())
     })
 }
@@ -1917,9 +1876,9 @@ pub fn replace_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
 }
 
 /// Install a server over the one already there, even when that one speaks our
-/// dialect, and restart it: one found on this computer or, with none, the
-/// release download ([`BundledOrRelease`]), either of which can be another
-/// build than this one. See [`Installer::replace_forced`].
+/// dialect, and restart it: one found on this computer (`server_source`),
+/// which can be another build than this one; with none, nothing is changed.
+/// See [`Installer::replace_forced`].
 pub fn update_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
     put_server_on_remote(conn, true)
 }
@@ -1927,9 +1886,8 @@ pub fn update_remote_server(conn: &Arc<SshConnection>) -> io::Result<()> {
 fn put_server_on_remote(conn: &Arc<SshConnection>, force: bool) -> io::Result<()> {
     let host = connection_label(conn);
     let ops = ssh_ops::SshRemoteOps::new(conn.clone());
-    let fetch = default_fetcher();
     let confirm = install_confirm();
-    let source = BundledOrRelease::discover(fetch.as_ref());
+    let source = server_source();
     while_changing_the_server(conn, || {
         let installer = Installer::with_source(&ops, &source, confirm.as_ref(), host);
         if force {
@@ -1939,29 +1897,6 @@ fn put_server_on_remote(conn: &Arc<SshConnection>, force: bool) -> io::Result<()
         }
         Ok(())
     })
-}
-
-#[cfg(feature = "remote-install")]
-fn default_fetcher() -> Arc<dyn AssetFetcher> {
-    // Re-read rather than cache: the GUI writes `config.json` whenever the
-    // proxy setting changes, and installs are rare enough for a file read.
-    let manual = crate::core::config::Config::load().http_proxy;
-    Arc::new(download::HttpsFetcher::new(manual.as_deref()))
-}
-
-#[cfg(not(feature = "remote-install"))]
-fn default_fetcher() -> Arc<dyn AssetFetcher> {
-    struct NoFetcher;
-    impl AssetFetcher for NoFetcher {
-        fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
-            Err(
-                "this build has no HTTP client (the `remote-install` feature is off), \
-                 so it cannot download a server binary"
-                    .to_string(),
-            )
-        }
-    }
-    Arc::new(NoFetcher)
 }
 
 #[cfg(test)]
