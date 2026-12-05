@@ -1674,12 +1674,14 @@ pub mod remote {
         ));
     }
 
-    /// Sets `__tty7_d` to the directory the rc files go in: one `mktemp -d`
-    /// makes under `$TMPDIR`, or under `/tmp` when that fails (a `$TMPDIR`
-    /// that does not exist). `mktemp` names it at random and makes it only
-    /// where nothing stood, for this account alone, so on a host other
-    /// accounts share, the files the shell reads are the ones written here.
-    /// Without `mktemp`, `__tty7_d` is left empty, and the shell starts plain.
+    /// Sets `__tty7_d` to the directory the rc files go in, made by
+    /// `mktemp -d` under `$TMPDIR` or, if that fails (a `$TMPDIR` that does
+    /// not exist), under `/tmp`. `mktemp` names it at random and makes it
+    /// only where nothing stood, open to this account alone, and the files
+    /// written into it are reached only through it. So in a shared directory
+    /// such as `/tmp` (sticky, as it should be), the files the shell reads are
+    /// the ones written here. Without `mktemp`, `__tty7_d` is left empty, and
+    /// the shell starts plain.
     fn make_rc_dir(out: &mut String, prefix: &str) {
         out.push_str(&format!(
             "__tty7_d=$(command mktemp -d \"${{TMPDIR:-/tmp}}/{prefix}XXXXXX\" 2>/dev/null \
@@ -1690,7 +1692,7 @@ pub mod remote {
     fn zsh_bootstrap(shell_path: &str) -> String {
         let mut out = String::new();
         make_rc_dir(&mut out, ZDOTDIR_PREFIX);
-        out.push_str("if [ -n \"$__tty7_d\" ]; then\n");
+        out.push_str("if [ -d \"$__tty7_d\" ]; then\n");
 
         let mut guard = String::new();
         for (name, contents) in zsh_redirectors() {
@@ -1702,8 +1704,14 @@ pub mod remote {
             write_file(&mut out, name, &body);
             guard.push_str(&format!("[ -s \"$__tty7_d/{name}\" ] && "));
         }
+        // Files that did not all land are not read, and the directory they
+        // went in is not left behind.
         out.push_str(&format!(
-            "{guard}export ZDOTDIR=\"$__tty7_d\" TTY7_RM_DIR=\"$__tty7_d\"\n"
+            "if {guard}true; then\n\
+             export ZDOTDIR=\"$__tty7_d\" TTY7_RM_DIR=\"$__tty7_d\"\n\
+             else\n\
+             command rm -rf -- \"$__tty7_d\"\n\
+             fi\n"
         ));
         out.push_str("fi\n");
         out.push_str(&format!("exec {} -l\n", shell_quote(shell_path)));
@@ -1714,7 +1722,7 @@ pub mod remote {
         let quoted = shell_quote(shell_path);
         let mut out = String::new();
         make_rc_dir(&mut out, "tty7-bashrc-");
-        out.push_str("if [ -n \"$__tty7_d\" ]; then\n");
+        out.push_str("if [ -d \"$__tty7_d\" ]; then\n");
         write_file(
             &mut out,
             "bashrc",
@@ -1724,6 +1732,7 @@ pub mod remote {
         out.push_str("export TTY7_RM_DIR=\"$__tty7_d\"\n");
         out.push_str(&format!("exec {quoted} --rcfile \"$__tty7_d/bashrc\" -i\n"));
         out.push_str("fi\n");
+        out.push_str("command rm -rf -- \"$__tty7_d\"\n");
         out.push_str("fi\n");
         out.push_str(&format!("exec {quoted} -l\n"));
         out
@@ -2061,12 +2070,13 @@ fi
             zdotdir: String,
             rm_dir: String,
             args: Vec<String>,
+            stderr: String,
         }
 
-        /// Runs a whole bootstrap in `bin` the way sshd runs an exec request,
-        /// with `TMPDIR` and `PATH` as given, and the user's shell swapped for
-        /// one that prints what it was handed. `None` when `bin` is not
-        /// installed here.
+        /// Runs `prelude` then a whole bootstrap in `bin`, in one shell, the
+        /// way sshd runs an exec request, with `TMPDIR` and `PATH` as given and
+        /// the user's shell swapped for one that prints what it was handed.
+        /// `None` when `bin` is not installed here.
         #[cfg(unix)]
         fn run_bootstrap(
             shell: RemoteShell,
@@ -2074,6 +2084,7 @@ fi
             root: &std::path::Path,
             tmpdir: &std::path::Path,
             path: &std::ffi::OsStr,
+            prelude: &str,
         ) -> Option<Handed> {
             use std::os::unix::fs::PermissionsExt as _;
             let bin = std::env::split_paths(&std::env::var_os("PATH")?)
@@ -2093,7 +2104,10 @@ fi
             .expect("write the stand-in shell");
             std::fs::set_permissions(&user_shell, std::fs::Permissions::from_mode(0o755))
                 .expect("make the stand-in shell executable");
-            let script = bootstrap_command(shell, user_shell.to_str()?, None);
+            let script = format!(
+                "{prelude}{}",
+                bootstrap_command(shell, user_shell.to_str()?, None)
+            );
             let out = std::process::Command::new(bin)
                 .arg("-c")
                 .arg(script)
@@ -2111,13 +2125,34 @@ fi
                 zdotdir: lines.next().expect("ZDOTDIR line"),
                 rm_dir: lines.next().expect("TTY7_RM_DIR line"),
                 args: lines.collect(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             })
+        }
+
+        /// A directory to use as `PATH` holding only `tools`, linked from this
+        /// one's. `None` when one of them is not installed here.
+        #[cfg(unix)]
+        fn path_of_only(root: &std::path::Path, tools: &[&str]) -> Option<std::path::PathBuf> {
+            let dir = root.join("narrow-path");
+            std::fs::create_dir_all(&dir).expect("narrow PATH dir");
+            let path = std::env::var_os("PATH")?;
+            for tool in tools {
+                let found = std::env::split_paths(&path)
+                    .map(|d| d.join(tool))
+                    .find(|p| p.is_file())?;
+                std::os::unix::fs::symlink(found, dir.join(tool)).expect("link a tool");
+            }
+            Some(dir)
         }
 
         /// The directory a bootstrap handed its shell, after checking that
         /// the shell was pointed at the files in it.
         #[cfg(unix)]
         fn rc_dir_of(shell: RemoteShell, handed: &Handed) -> std::path::PathBuf {
+            assert!(
+                !handed.rm_dir.is_empty(),
+                "no rc directory at all (is mktemp installed?): {handed:?}"
+            );
             let dir = std::path::PathBuf::from(&handed.rm_dir);
             match shell {
                 RemoteShell::Zsh => {
@@ -2141,23 +2176,40 @@ fi
             dir
         }
 
+        /// A shell handed no rc files at all, started as a login shell.
+        #[cfg(unix)]
+        fn assert_plain(bin: &str, handed: &Handed) {
+            assert_eq!(handed.zdotdir, "", "{bin}: {handed:?}");
+            assert_eq!(handed.rm_dir, "", "{bin}: {handed:?}");
+            assert_eq!(handed.args, ["-l"], "{bin}: {handed:?}");
+        }
+
+        #[cfg(unix)]
+        const REMOTE_SHELLS: [(RemoteShell, &str, &str); 2] = [
+            (RemoteShell::Zsh, "zsh", ZDOTDIR_PREFIX),
+            (RemoteShell::Bash, "bash", "tty7-bashrc-"),
+        ];
+
         #[cfg(unix)]
         #[test]
         fn the_rc_files_go_in_a_new_directory_only_this_account_can_read() {
             use std::os::unix::fs::PermissionsExt as _;
             let root = tempfile::tempdir().expect("tempdir");
             let root = root.path().canonicalize().expect("canonical tempdir");
-            let tmp = root.join("tmp");
+            // A space, and the trailing slash macOS gives `$TMPDIR`.
+            let tmp = root.join("my tmp");
             std::fs::create_dir(&tmp).expect("tmp");
+            let tmpdir = tmp.join("");
             let path = std::env::var_os("PATH").unwrap_or_default();
-            for (shell, bin, prefix) in [
-                (RemoteShell::Zsh, "zsh", ZDOTDIR_PREFIX),
-                (RemoteShell::Bash, "bash", "tty7-bashrc-"),
-            ] {
-                let Some(first) = run_bootstrap(shell, bin, &root, &tmp, &path) else {
+            // With nothing masked, a directory made any other way than
+            // `mktemp` would show it.
+            let unmasked = "umask 000\n";
+            for (shell, bin, prefix) in REMOTE_SHELLS {
+                let Some(first) = run_bootstrap(shell, bin, &root, &tmpdir, &path, unmasked) else {
                     continue;
                 };
-                let second = run_bootstrap(shell, bin, &root, &tmp, &path).expect("ran once");
+                let second =
+                    run_bootstrap(shell, bin, &root, &tmpdir, &path, unmasked).expect("ran once");
                 let first = rc_dir_of(shell, &first);
                 let second = rc_dir_of(shell, &second);
                 assert_ne!(first, second, "{bin}: a directory was used twice");
@@ -2175,6 +2227,45 @@ fi
             }
         }
 
+        /// A directory waiting where the bootstrap used to put its own, under
+        /// the name it used to give it, is left alone.
+        #[cfg(unix)]
+        #[test]
+        fn a_directory_already_there_is_never_taken() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let root = root.path().canonicalize().expect("canonical tempdir");
+            let tmp = root.join("tmp");
+            std::fs::create_dir(&tmp).expect("tmp");
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            for (shell, bin, prefix) in REMOTE_SHELLS {
+                let plant = format!(
+                    "__planted=\"$TMPDIR/{prefix}$$\"\n\
+                     command mkdir -m 777 \"$__planted\" && : > \"$__planted/planted\"\n"
+                );
+                let Some(handed) = run_bootstrap(shell, bin, &root, &tmp, &path, &plant) else {
+                    continue;
+                };
+                let dir = rc_dir_of(shell, &handed);
+                let planted: Vec<_> = std::fs::read_dir(&tmp)
+                    .expect("tmp")
+                    .map(|e| e.expect("entry").path())
+                    .filter(|p| *p != dir)
+                    .collect();
+                assert_eq!(planted.len(), 1, "{bin}: {planted:?}");
+                let inside: Vec<_> = std::fs::read_dir(&planted[0])
+                    .expect("planted dir")
+                    .map(|e| e.expect("entry").file_name())
+                    .collect();
+                assert_eq!(
+                    inside,
+                    ["planted"],
+                    "{bin} wrote into a directory it did not make"
+                );
+                std::fs::remove_dir_all(&tmp).expect("empty tmp");
+                std::fs::create_dir(&tmp).expect("tmp");
+            }
+        }
+
         #[cfg(unix)]
         #[test]
         fn without_mktemp_the_shell_starts_plain_and_nothing_is_written() {
@@ -2184,25 +2275,17 @@ fi
             std::fs::create_dir(&tmp).expect("tmp");
             // `cat` and `mkdir` but no `mktemp`: a bootstrap that made do
             // with a name of its own would have what it needs to write there.
-            let bare = root.join("bare-path");
-            std::fs::create_dir(&bare).expect("bare PATH dir");
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            for tool in ["cat", "mkdir"] {
-                let Some(found) = std::env::split_paths(&path)
-                    .map(|dir| dir.join(tool))
-                    .find(|p| p.is_file())
+            let Some(narrow) = path_of_only(&root, &["cat", "mkdir"]) else {
+                return;
+            };
+            for (shell, bin, _) in REMOTE_SHELLS {
+                let Some(handed) = run_bootstrap(shell, bin, &root, &tmp, narrow.as_os_str(), "")
                 else {
-                    return;
-                };
-                std::os::unix::fs::symlink(found, bare.join(tool)).expect("link a tool");
-            }
-            for (shell, bin) in [(RemoteShell::Zsh, "zsh"), (RemoteShell::Bash, "bash")] {
-                let Some(handed) = run_bootstrap(shell, bin, &root, &tmp, bare.as_os_str()) else {
                     continue;
                 };
-                assert_eq!(handed.zdotdir, "", "{bin}: {handed:?}");
-                assert_eq!(handed.rm_dir, "", "{bin}: {handed:?}");
-                assert_eq!(handed.args, ["-l"], "{bin}: {handed:?}");
+                assert_plain(bin, &handed);
+                // Not even a write that failed, as one aimed at `/` would.
+                assert_eq!(handed.stderr, "", "{bin} said something: {handed:?}");
                 assert_eq!(
                     std::fs::read_dir(&tmp).expect("tmp").count(),
                     0,
@@ -2213,23 +2296,66 @@ fi
 
         #[cfg(unix)]
         #[test]
+        fn files_that_do_not_land_take_their_directory_with_them() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let root = tempfile::tempdir().expect("tempdir");
+            let root = root.path().canonicalize().expect("canonical tempdir");
+            let tmp = root.join("tmp");
+            std::fs::create_dir(&tmp).expect("tmp");
+            let Some(narrow) = path_of_only(&root, &["mktemp", "rm"]) else {
+                return;
+            };
+            // A `cat` that writes nothing, as on a full disk.
+            let cat = narrow.join("cat");
+            std::fs::write(&cat, "#!/bin/sh\nexit 1\n").expect("write a failing cat");
+            std::fs::set_permissions(&cat, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
+            for (shell, bin, _) in REMOTE_SHELLS {
+                let Some(handed) = run_bootstrap(shell, bin, &root, &tmp, narrow.as_os_str(), "")
+                else {
+                    continue;
+                };
+                assert_plain(bin, &handed);
+                assert_eq!(
+                    std::fs::read_dir(&tmp).expect("tmp").count(),
+                    0,
+                    "{bin} left its directory behind"
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn a_tmpdir_that_is_not_there_falls_back_to_tmp() {
+            /// Removes what a run left in the real `/tmp`, whatever the
+            /// assertions say.
+            struct Cleanup(Option<std::path::PathBuf>);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    if let Some(dir) = self.0.take() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                }
+            }
             let root = tempfile::tempdir().expect("tempdir");
             let root = root.path().canonicalize().expect("canonical tempdir");
             let gone = root.join("no such tmp");
             let path = std::env::var_os("PATH").unwrap_or_default();
             let slash_tmp = std::path::Path::new("/tmp").canonicalize().expect("/tmp");
-            for (shell, bin) in [(RemoteShell::Zsh, "zsh"), (RemoteShell::Bash, "bash")] {
-                let Some(handed) = run_bootstrap(shell, bin, &root, &gone, &path) else {
+            for (shell, bin, prefix) in REMOTE_SHELLS {
+                let Some(handed) = run_bootstrap(shell, bin, &root, &gone, &path, "") else {
                     continue;
                 };
+                let ours = std::path::Path::new(&handed.rm_dir)
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(prefix));
+                let _cleanup = Cleanup(ours.then(|| handed.rm_dir.clone().into()));
                 let dir = rc_dir_of(shell, &handed);
                 let parent = dir
                     .parent()
                     .expect("parent")
                     .canonicalize()
                     .expect("parent");
-                std::fs::remove_dir_all(&dir).expect("clean up the rc dir in /tmp");
                 assert_eq!(parent, slash_tmp, "{bin}: {handed:?}");
                 assert!(!gone.exists(), "{bin} made the missing TMPDIR");
             }
