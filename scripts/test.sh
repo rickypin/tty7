@@ -33,8 +33,8 @@
 # Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep]
 #                        [--handoff-from FILE [--handoff-to FILE]] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
-#             Also `rehearsal`, never by default: hands a daemon of another
-#             build over to this one and back
+#             Also `rehearsal`, never by default and on Linux only: hands a
+#             daemon of another build over to this one and back
 #             (crates/tty7-server/tests/handoff_rehearsal.rs).
 #   --target  default: the host triple. CI passes its matrix target.
 #   --threads nextest's test threads; default: `num-cpus`, the CPUs this
@@ -43,8 +43,9 @@
 #   --keep    keep the sandbox directory even when everything passed.
 #   --handoff-from  for `rehearsal`: the tty7-server of the other build, such
 #             as a copy of the one a machine runs. Required by that step.
-#   --handoff-to    for `rehearsal`: the build to hand over to; default: the
-#             tty7-server cargo builds for the test.
+#   --handoff-to    for `rehearsal`: the build to hand over to, and the one
+#             the way back starts from; default: the tty7-server cargo builds
+#             for the test.
 # Every requested step runs. The exit status is 1 if any failed, 2 on a usage
 # or setup error, or when leftover processes could not be looked for.
 #
@@ -110,6 +111,8 @@ absolute_file() { # option, path
 }
 case " ${steps[*]} " in
 *" rehearsal "*)
+    # Elsewhere its tests compile to nothing, and nothing run reads as passed.
+    [ "$(uname -s)" = Linux ] || die "the rehearsal step runs on Linux only"
     [ -n "$handoff_from" ] || die "the rehearsal step needs --handoff-from FILE: a tty7-server of another build"
     handoff_from=$(absolute_file --handoff-from "$handoff_from")
     [ -z "$handoff_to" ] || handoff_to=$(absolute_file --handoff-to "$handoff_to")

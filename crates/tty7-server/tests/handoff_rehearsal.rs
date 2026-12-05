@@ -9,27 +9,33 @@
 //!
 //! They are `#[ignore]`d: they need the other build, named by
 //! `TTY7_HANDOFF_FROM` (a copy of the `tty7-server` the machine runs, say).
-//! `TTY7_HANDOFF_TO` names the build to hand over to, by default the one cargo
-//! built alongside this test. `scripts/test.sh --handoff-from <file>
+//! `TTY7_HANDOFF_TO` names the build to hand over to, and the one the way back
+//! starts from, by default the one cargo built alongside this test. `scripts/test.sh --handoff-from <file>
 //! rehearsal` runs them in its sandbox. Naming a build of this same tree as
 //! the other one rehearses this build's own handoff: what goes missing then
 //! is this build's doing.
 //!
 //! What is checked, pane by pane:
 //! - the panes keep their ids, the daemon its pid, and a new image answers;
-//! - a value only a pane's shell holds is still there;
-//! - a pane writing numbered lines throughout repeats none of them, and loses
-//!   none but what was in flight at the exec (see [`lost_in_flight`]);
+//! - a value only a pane's shell holds is still there, and what the shell
+//!   printed before the handoff is in the pane's replay after it;
+//! - a pane writing numbered lines throughout replays them from the first,
+//!   repeats none, and loses only one short run at the handoff (see
+//!   [`lost_in_flight`]);
 //! - a foreground job keeps its pid and its place in the pane's process tree,
 //!   and Ctrl-C still reaches it;
-//! - both endpoints, the pane one and the control one, answer again;
+//! - both endpoints, the pane one and the control one, answer again, and a
+//!   client attached at the exec sees its connection end;
 //! - the new image's threads, and a pane opened afterwards, do not have
-//!   SIGTERM blocked, though the old image blocked it in its own threads and
-//!   the shells it started keep that.
+//!   SIGTERM blocked. Whether the old image blocked it in its threads (as
+//!   upstream's builds do), and whether the shells it started still do, is
+//!   reported, not required: a build of this tree blocks it in none.
 //!
 //! Not covered: native-SSH panes (which an old image closes before the exec),
 //! panes opened or closed while the handoff runs, a new image that cannot
-//! take over a pane, and the windows of either build reconnecting.
+//! take over a pane, and the windows of either build reconnecting. Nor a new
+//! image that drops the last few lines of a ring it was handed, or the first
+//! few it reads itself: from outside, that looks like lines in flight.
 
 // Linux: it reads signal masks and thread lists from /proc, and the machines
 // it rehearses are Linux.
@@ -84,12 +90,26 @@ struct Daemon {
 impl Daemon {
     fn start(binary: &Path) -> Daemon {
         let dir = tempfile::TempDir::new().unwrap();
-        let child = Command::new(binary)
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let mut command = Command::new(binary);
+        // Whatever this process was given, and whatever the other build
+        // passes on to the image it execs, the daemon and its shells find
+        // only the scratch directory: no configuration directory, home or
+        // control socket of a daemon that is running for real.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(|n| n.starts_with("TTY7_")) {
+                command.env_remove(name);
+            }
+        }
+        let child = command
             .arg("--daemon")
             .arg("--config-dir")
             .arg(dir.path())
+            .env("TTY7_CONFIG_DIR", dir.path())
             .env("TTY7_DATA_DIR", dir.path())
             .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
+            .env("HOME", &home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -284,14 +304,23 @@ fn has_ended(pid: u32) -> bool {
     }
 }
 
-/// At most this many numbered lines may go missing at the handoff.
-const IN_FLIGHT_LIMIT: u64 = 50;
+/// At most this many numbered lines may go missing at the handoff: forty
+/// milliseconds of them. Runs against upstream's build lost one, now and
+/// then.
+const IN_FLIGHT_LIMIT: u64 = 20;
 
 /// The numbers missing from `numbers`, which must otherwise count up one at
-/// a time: one run of at most [`IN_FLIGHT_LIMIT`] that ends with
-/// `last_before`, the last number a window attached at the handoff read.
-/// Those were shown before the exec and are in no ring; a line no window was
-/// shown must never go missing. Panics on anything else.
+/// a time: at most one run, of at most [`IN_FLIGHT_LIMIT`], that reaches
+/// `last_before`, the last number a window attached at the handoff read, and
+/// ends at most [`IN_FLIGHT_LIMIT`] past it.
+///
+/// Those are the lines in flight: an image copies a pane's ring before its
+/// exec and goes on reading the pty until the exec, so what it read in
+/// between is in neither ring. It was sent to the windows attached then,
+/// though the last of it may still have been on its way when the exec closed
+/// their connections, so the run can end past `last_before`. It cannot end
+/// before it: the window read the lines after such a run from the old image,
+/// so the replay has a hole. Panics on anything else.
 fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
     let mut lost = Vec::new();
     let mut runs = 0;
@@ -314,9 +343,15 @@ fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
          run(s) (the attached client last read {last_before})"
     );
     assert!(
-        lost.last().is_none_or(|&n| n == last_before),
-        "numbered lines no window was shown before the handoff are missing: {lost:?} (the \
+        lost.last().is_none_or(|&n| n >= last_before),
+        "numbered lines are missing between lines a window was shown: {lost:?} (the \
          attached client last read {last_before})"
+    );
+    assert!(
+        lost.last()
+            .is_none_or(|&n| n - last_before <= IN_FLIGHT_LIMIT),
+        "numbered lines are missing well after the last one a window was shown: {lost:?} \
+         (the attached client last read {last_before})"
     );
     lost
 }
@@ -393,13 +428,19 @@ fn pane_with_a_secret(panes: &PaneClient, secret: &str) -> u64 {
 }
 
 /// Only the shell that ran [`pane_with_a_secret`] can expand it again; the
-/// command line echoes back unexpanded.
+/// command line echoes back unexpanded. What it printed then can only have
+/// come back in the pane's replay.
 fn assert_secret_kept(panes: &PaneClient, pane_id: u64, secret: &str) {
     let mut session = attach(panes, pane_id);
     session
         .input(b"echo tty7_after_$tty7_secret\r")
         .expect("the shell still takes input");
-    collect_until(&mut session, format!("tty7_after_{secret}").as_bytes());
+    let seen = collect_until(&mut session, format!("tty7_after_{secret}").as_bytes());
+    assert!(
+        contains(&seen, format!("tty7_before_{secret}").as_bytes()),
+        "pane {pane_id}'s replay lacks what its shell printed before the handoff: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
 }
 
 /// The first live upgrade: the build a machine runs today hands every pane to
@@ -436,12 +477,15 @@ fn another_build_hands_every_pane_to_this_one() {
     collect_until(&mut counting, b"tty7_seq_50\r");
     let reader = std::thread::spawn(move || {
         let mut seen = Vec::new();
-        while let Ok(msg) = counting.recv() {
-            if let DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) = msg {
-                seen.extend_from_slice(&bytes);
+        loop {
+            match counting.recv() {
+                Ok(DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes)) => {
+                    seen.extend_from_slice(&bytes)
+                }
+                Ok(_) => {}
+                Err(e) => return (seen, e),
             }
         }
-        seen
     });
     // And a client attached to it that reads nothing at all.
     let slow = panes
@@ -474,7 +518,7 @@ fn another_build_hands_every_pane_to_this_one() {
         if blocked_signals(shell) & SIGTERM_BIT != 0 {
             "blocks it"
         } else {
-            "does not"
+            "does not block it"
         }
     );
 
@@ -488,8 +532,9 @@ fn another_build_hands_every_pane_to_this_one() {
         pid,
         "the daemon was stopped and started, not replaced in place"
     );
-    // The old image blocked SIGTERM in its threads, and `exec` keeps the mask
-    // of the thread that calls it; the new image takes the block off.
+    // An old image that blocked SIGTERM in its threads hands that mask on:
+    // `exec` keeps the mask of the thread that calls it. The new image takes
+    // the block off.
     let (blocking, threads) = threads_blocking_sigterm(pid);
     assert_eq!(
         blocking, 0,
@@ -499,14 +544,20 @@ fn another_build_hands_every_pane_to_this_one() {
     assert_eq!(alive_ids(&panes), ids_before, "the panes did not all cross");
     assert_secret_kept(&panes, quiet, &secret);
 
-    // From the first whole line of the replay to well past the handoff, each
-    // number is one more than the last, except at the handoff itself: an
-    // image copies a pane's ring before its exec and goes on reading the pty
-    // until the exec, so what it read in between was shown to the windows
-    // attached then and is in neither ring. That is the old image's code,
-    // which nothing here can change; it is reported, and must stay that
-    // small. Anything repeated, or lost anywhere else, fails.
-    let read_before = reader.join().expect("the reading client");
+    // From the first line to well past the handoff, each number is one more
+    // than the last, except for the lines in flight at the exec (see
+    // `lost_in_flight`). Those are the old image's doing, which nothing here
+    // can change; they are reported, and must stay that few. Anything
+    // repeated, or lost anywhere else, fails.
+    let (read_before, ended) = reader.join().expect("the reading client");
+    // Cut off by the exec, not given up on after a wait.
+    assert!(
+        matches!(
+            ended.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "the client attached at the exec was not cut off: {ended}"
+    );
     let last_before = *numbers_after(&read_before, b"tty7_seq_")
         .last()
         .expect("the attached client read numbered lines");
@@ -520,10 +571,13 @@ fn another_build_hands_every_pane_to_this_one() {
             "lost in flight at the handoff: {lost:?} (the attached client last read {last_before})"
         );
     }
-    assert!(
-        numbers.first().is_some_and(|&n| n <= last_before),
-        "the replay starts at {:?}, after the last line read before the handoff ({last_before})",
-        numbers.first()
+    // The pane has written far less than a ring holds, so the replay keeps
+    // every line from the first.
+    assert_eq!(
+        numbers.first(),
+        Some(&1),
+        "the replay does not start at the first line (the attached client last read \
+         {last_before})"
     );
     counting.input(b"\x03").expect("interrupt the counter");
     drop(slow);
@@ -641,12 +695,22 @@ fn lines_in_flight_are_one_short_run_beside_the_handoff() {
     assert_eq!(lost_in_flight(&[1, 2, 3, 4], 3), Vec::<u64>::new());
     assert_eq!(lost_in_flight(&[1, 2, 3, 5, 6], 4), vec![4]);
     assert_eq!(lost_in_flight(&[7, 8, 12, 13], 11), vec![9, 10, 11]);
+    // The last of them never reached the window.
+    assert_eq!(lost_in_flight(&[1, 2, 3, 5, 6], 3), vec![4]);
+    assert_eq!(lost_in_flight(&[1, 2, 3, 7, 8], 2), vec![4, 5, 6]);
 }
 
 #[test]
-#[should_panic(expected = "no window was shown")]
-fn a_line_no_window_was_shown_is_not_in_flight() {
-    lost_in_flight(&[1, 2, 3, 5, 6], 3);
+#[should_panic(expected = "between lines a window was shown")]
+fn a_hole_before_the_last_line_shown_is_not_in_flight() {
+    lost_in_flight(&[1, 2, 4, 5, 6], 5);
+}
+
+#[test]
+#[should_panic(expected = "well after the last one a window was shown")]
+fn lines_lost_well_after_the_last_line_shown_are_not_in_flight() {
+    let numbers: Vec<u64> = (1..=30).chain([35, 36]).collect();
+    lost_in_flight(&numbers, 2);
 }
 
 #[test]
