@@ -1646,9 +1646,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteRestartFailedBody => {
             "{error}\n\
              \n\
-             Sessions still running there are on the server that was running \
-             before. If they are gone, reconnecting starts a server that speaks \
-             this client's protocol."
+             Sessions still running there are on the server already running \
+             there. If no server is running there any more, reconnecting starts \
+             one."
         }
         L10nKey::RemoteHostUnreachable => "could not reach {machine}: {error}",
         L10nKey::RemoteServerMissingHere => "no tty7-server to install on {machine}: {error}",
@@ -1678,7 +1678,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteInstallBytes => "bytes",
         L10nKey::RemoteMismatchTitle => "Update tty7's server on \"{machine}\"?",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} runs server {running}, which this client ({wanted}) cannot speak. A matching server is installed there, but your sessions are on the one already running.\n\n{replace_server}\u{2003}replaces it with the one installed there, which speaks this client's protocol, and ends every session it is hosting.\n{cancel}\u{2003}leaves {machine} exactly as it is. This window will not connect."
+            "{machine} runs server {running}, which tty7's server on this computer ({wanted}) cannot speak to. tty7's server here can speak to the one installed there, but your sessions are on the one already running.\n\n{replace_server}\u{2003}replaces the running server with the one installed there, and ends every session it is hosting.\n{cancel}\u{2003}leaves {machine} exactly as it is. This window will not connect."
         }
         L10nKey::RemoteMismatchReplaceServer => "Update Server",
         // Same button, opposite direction: the machine is ahead of this build,

@@ -693,8 +693,9 @@ pub fn replace_wsl_server(distro: &str) -> io::Result<()> {
 }
 
 /// Copy the server found on this computer in over the one already there, even
-/// when that one speaks our dialect, and restart it. The copy can be any build:
-/// whatever the bundled directories hold. See [`Installer::replace_forced`].
+/// when that one speaks our dialect, and restart it. The copy can be any build
+/// that speaks our dialect: whatever the bundled directories hold (one that
+/// does not is refused). See [`Installer::replace_forced`].
 pub fn update_wsl_server(distro: &str) -> io::Result<()> {
     put_server_in_distro(distro, true)
 }

@@ -550,8 +550,8 @@ impl std::fmt::Display for InstallError {
             Self::Launch { reason } => write!(f, "the remote tty7-server did not start: {reason}"),
             Self::NoServerToRestart { host, path } => write!(
                 f,
-                "{host} has no tty7-server at {path} for this build to start, so nothing was \
-                 stopped; install the matching server there and it will be started as part of that"
+                "{host} has no tty7-server at {path} to start, so nothing was stopped; install \
+                 the matching server there and it will be started as part of that"
             ),
             Self::DialectMismatch {
                 origin,
@@ -560,12 +560,12 @@ impl std::fmt::Display for InstallError {
             } => {
                 let spoken = match spoke {
                     Some(s) => format!("control v{}, protocol v{}", s.control, s.protocol),
-                    None => "nothing this client understands".to_string(),
+                    None => "nothing it understands".to_string(),
                 };
                 write!(
                     f,
-                    "this build needs a tty7-server speaking control v{} and protocol v{}, \
-                     but {origin} speaks {spoken}; nothing was installed. \
+                    "tty7's server on this computer needs a tty7-server speaking control v{} \
+                     and protocol v{}, but {origin} speaks {spoken}; nothing was installed. \
                      Point {} at a directory holding a matching server binary.",
                     wanted.control,
                     wanted.protocol,
@@ -846,13 +846,12 @@ impl<'a> Installer<'a> {
             match self.adoptable_running_server(platform)? {
                 Some((exe, spoken)) => {
                     log::info!(
-                        "remote {}: adopting the running {} (control {}, protocol {}) \
-                         instead of installing {} — same dialects",
+                        "remote {}: adopting the running {} (control {}, protocol {}), \
+                         which speaks this daemon's dialects, instead of installing a server",
                         self.host,
                         spoken.build,
                         spoken.control,
                         spoken.protocol,
-                        self.version,
                     );
                     report.paths = asset::remote_paths_for_binary_on(
                         platform,
@@ -1242,7 +1241,7 @@ impl<'a> Installer<'a> {
         let spoken = self.probe_protocol(paths.platform, exe);
         if spoken.as_ref().is_some_and(|s| s.serves(&self.dialect)) {
             log::info!(
-                "remote {} is served by {exe}, a different build this client speaks to anyway",
+                "remote {} is served by {exe}, a different build this daemon speaks to anyway",
                 self.host,
             );
             return None;
@@ -1254,7 +1253,8 @@ impl<'a> Installer<'a> {
             wanted_version: self.version.clone(),
         };
         log::warn!(
-            "remote {} is served by {} but this client is {}; keeping it and deferring to the user",
+            "remote {} is served by {}, which this daemon ({}) cannot speak to; keeping it and \
+             deferring to the user",
             entry.host,
             entry.running_exe.as_deref().unwrap_or("an unknown build"),
             entry.wanted_version,
@@ -1292,7 +1292,7 @@ impl<'a> Installer<'a> {
     /// The restart itself, for callers that have just put the binary there and
     /// do not need to be told again that it is there.
     ///
-    /// The stop is run by the server this build is about to launch, whose
+    /// The stop is run by the server about to be launched (`paths.binary`), whose
     /// `--protocol` the caller has read (`spoken`), against the far end's
     /// config directory. On unix, from a server that knows it, it is
     /// `<binary> --stop-instance` ([`STOP_INSTANCE_FLAG`]): it asks the daemon
@@ -1474,9 +1474,9 @@ pub(crate) const STARTUP_EXIT_SUFFIX: &str = ".startup.exit";
 /// Where a launched daemon's output and exit status land on the far end.
 ///
 /// One pair of files per binary, truncated at each launch rather than named
-/// uniquely per attempt: these exist to be read seconds later by the client
-/// that wrote them, and a unique name per launch would leave a file behind on
-/// every reconnect for nobody to ever delete.
+/// uniquely per attempt: these exist to be read seconds later by the daemon
+/// that launched it, and a unique name per launch would leave a file behind
+/// on every reconnect for nobody to ever delete.
 ///
 /// What makes the fixed name safe is the nonce. A restart tells the old daemon
 /// to stop and the new one to start, and the old one's wrapper records its
@@ -1495,7 +1495,7 @@ pub(crate) struct StartupLog {
 const TAIL_BYTES: usize = 4096;
 
 /// How much of it reaches the error string. The whole tail goes to this
-/// client's log; a status strip gets the last few lines, which is where the
+/// daemon's log; a status strip gets the last few lines, which is where the
 /// reason always is.
 const TAIL_LINES: usize = 4;
 
@@ -1537,7 +1537,7 @@ impl StartupLog {
 
     /// Why the daemon never answered, in a sentence a status strip can show.
     ///
-    /// The full tail goes to this client's log; the message keeps the last few
+    /// The full tail goes to this daemon's log; the message keeps the last few
     /// lines of it, because the interesting one is always the last thing the
     /// server managed to say before it gave up.
     fn explain(
