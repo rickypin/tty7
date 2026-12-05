@@ -728,6 +728,14 @@ impl Tty7App {
                     },
                 );
                 remote_connect::HostLinks::insert(cx, connected.host, home.clone());
+                // A reconnect that was already out when this connect began
+                // can have come back since and parked the machine (no server
+                // to install, a sheet nobody answered). This link is up, and
+                // the pump passes over a parked machine before it looks for
+                // one, so the park goes with it.
+                cx.default_global::<RemoteLinks>()
+                    .suspended
+                    .remove(&choice.target.host_id());
                 // The listing outlives the link: mirrored into the store so
                 // the switcher still knows this machine's workspaces after a
                 // restart, without a connection.
@@ -2401,7 +2409,9 @@ fn finish_attempt(
             // the switcher's own connect, once the server was put in place.
             // The pump passes over a suspended machine before it looks for a
             // live link, so parking it now would leave the strip saying it is
-            // not connected over a link that is up.
+            // not connected over a link that is up. (A connect that lands
+            // after this attempt came back lifts the park itself, in
+            // `finish_connect`.)
             if waits && !link_is_live(cx, host) {
                 cx.default_global::<RemoteLinks>().suspended.insert(host);
             }
@@ -4066,8 +4076,8 @@ mod tests {
                 cx.default_global::<RemoteLinks>()
                     .machines
                     .get(&host)
-                    .is_some_and(|l| l.attempting || l.state == LinkState::Reconnecting),
-                "and the pump picks it up again"
+                    .is_some_and(|l| l.attempting),
+                "and the pump dials it again on the next tick"
             );
         });
     }
