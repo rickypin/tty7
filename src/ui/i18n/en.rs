@@ -1677,7 +1677,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteInstallBytes => "bytes",
         L10nKey::RemoteMismatchTitle => "Update tty7's server on \"{machine}\"?",
         L10nKey::RemoteMismatchDetail => {
-            "{machine} runs server {running}, which tty7's server on this computer ({wanted}) cannot speak to. A server it can speak to is installed there, but your sessions are on the one already running.\n\n{replace_server}\u{2003}replaces the running server with the one installed there, and ends every session it is hosting.\n{cancel}\u{2003}leaves {machine} exactly as it is. This window will not connect."
+            "{machine} runs server {running}, which tty7's server on this computer ({wanted}) cannot speak to. tty7's server here can speak to the one installed there, but your sessions are on the one already running.\n\n{replace_server}\u{2003}replaces the running server with the one installed there, and ends every session it is hosting.\n{cancel}\u{2003}leaves {machine} exactly as it is. This window will not connect."
         }
         L10nKey::RemoteMismatchReplaceServer => "Update Server",
         // Same button, opposite direction: the machine is ahead of this build,

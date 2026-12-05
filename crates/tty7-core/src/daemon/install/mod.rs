@@ -546,12 +546,12 @@ impl std::fmt::Display for InstallError {
             } => {
                 let spoken = match spoke {
                     Some(s) => format!("control v{}, protocol v{}", s.control, s.protocol),
-                    None => "nothing this client understands".to_string(),
+                    None => "nothing it understands".to_string(),
                 };
                 write!(
                     f,
-                    "this build needs a tty7-server speaking control v{} and protocol v{}, \
-                     but {origin} speaks {spoken}; nothing was installed. \
+                    "tty7's server on this computer needs a tty7-server speaking control v{} \
+                     and protocol v{}, but {origin} speaks {spoken}; nothing was installed. \
                      Point {} at a directory holding a matching server binary.",
                     wanted.control,
                     wanted.protocol,
@@ -1505,7 +1505,7 @@ impl StartupLog {
 
     /// Why the daemon never answered, in a sentence a status strip can show.
     ///
-    /// The full tail goes to this client's log; the message keeps the last few
+    /// The full tail goes to this daemon's log; the message keeps the last few
     /// lines of it, because the interesting one is always the last thing the
     /// server managed to say before it gave up.
     fn explain(
