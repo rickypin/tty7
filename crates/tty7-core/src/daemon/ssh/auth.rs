@@ -137,9 +137,9 @@ pub const AUTH_DECLINED: &str = "authentication cancelled";
 /// Whether a failure is the one above, seen from wherever it ended up.
 ///
 /// The reason travels a long way — route ack, `io::Error`, and a localised
-/// "could not reach {machine}: {error}" around the outside — so this asks
-/// whether the message *carries* the refusal rather than whether it is one,
-/// exactly as `control::is_dialect_refusal` does with its own marker.
+/// wrapper around the outside ("could not reach {machine}: {error}", say) —
+/// so this asks whether the message *carries* the refusal rather than whether
+/// it is one.
 pub fn is_auth_declined(message: &str) -> bool {
     message.contains(AUTH_DECLINED)
 }

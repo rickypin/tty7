@@ -469,12 +469,54 @@ pub fn take_mismatched_remote_daemons() -> Vec<MismatchedRemoteDaemon> {
 /// someone puts one there, from a machine that could not be reached.
 pub const MISSING_SERVER: &str = "this build of tty7 downloads no tty7-server";
 
-/// Whether a failure is [`InstallError::MissingBundled`], seen from wherever
-/// it ended up: route ack, `io::Error`, and a localised wrapper around the
-/// outside. It asks whether the message carries the marker, as
-/// `ssh::is_auth_declined` and `control::is_dialect_refusal` do with theirs.
-pub fn is_missing_server(message: &str) -> bool {
-    message.contains(MISSING_SERVER)
+/// How [`InstallError::DialectMismatch`] begins: a server on this computer for
+/// the machine, but not one tty7's server here can speak to.
+pub const MISMATCHED_SERVER: &str = "tty7's server on this computer needs a tty7-server speaking";
+
+/// How [`InstallError::Unsupported`] begins when the machine said what it is
+/// and no server is built for that. An answer that names no system and
+/// machine ([`UnsupportedTarget::Unparseable`]) does not carry it: like a
+/// probe that failed, it is tried again.
+pub const UNSUPPORTED_MACHINE: &str = "cannot pick a tty7-server for this machine";
+
+/// How [`InstallError::Declined`] begins. It is also what an install prompt
+/// that nobody answered in time comes to, so it does not say anyone said no.
+pub const NOT_CONFIRMED: &str = "installing tty7-server was not confirmed";
+
+/// The ways an install stops that the same attempt, made again, stops the same
+/// way. What changes the answer is something done on this computer, or a
+/// person saying yes, so a caller that retries on a clock (the workspace
+/// supervisor) waits for the user instead, and says which it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStop {
+    /// [`InstallError::MissingBundled`]: no server here for that machine.
+    MissingServer,
+    /// [`InstallError::DialectMismatch`]: a server here, of the wrong dialect,
+    /// or one that ran there and did not answer as a server at all. (One whose
+    /// answer was never heard is an [`InstallError::Unanswered`].)
+    MismatchedServer,
+    /// [`InstallError::Unsupported`]: no server for that kind of machine (not
+    /// an answer that names none).
+    UnsupportedMachine,
+    /// [`InstallError::Declined`]: the install prompt was not answered yes.
+    NotConfirmed,
+}
+
+impl InstallStop {
+    /// Which of them a failure is, seen from wherever it ended up: route ack,
+    /// `io::Error`, and a localised wrapper around the outside. It asks
+    /// whether the message carries the marker its error begins with, as
+    /// `ssh::is_auth_declined` does with its own.
+    pub fn of(message: &str) -> Option<Self> {
+        [
+            (MISSING_SERVER, Self::MissingServer),
+            (MISMATCHED_SERVER, Self::MismatchedServer),
+            (UNSUPPORTED_MACHINE, Self::UnsupportedMachine),
+            (NOT_CONFIRMED, Self::NotConfirmed),
+        ]
+        .into_iter()
+        .find_map(|(marker, stop)| message.contains(marker).then_some(stop))
+    }
 }
 
 #[derive(Debug)]
@@ -502,6 +544,12 @@ pub enum InstallError {
     Launch {
         reason: String,
     },
+    /// The upload was asked which dialect it speaks and no answer was heard:
+    /// the command could not be run, did not finish in time, or was cut off
+    /// before its exit status. Asked again, it may well answer.
+    Unanswered {
+        reason: String,
+    },
     /// Asked to restart a server this machine does not have. Nothing was
     /// stopped — see [`Installer::restart_daemon`].
     NoServerToRestart {
@@ -519,7 +567,10 @@ impl std::fmt::Display for InstallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Probe(reason) => write!(f, "could not identify the remote machine: {reason}"),
-            Self::Unsupported(target) => write!(f, "{target}"),
+            Self::Unsupported(target @ UnsupportedTarget::Unparseable { .. }) => {
+                write!(f, "{target}")
+            }
+            Self::Unsupported(target) => write!(f, "{UNSUPPORTED_MACHINE}: {target}"),
             Self::NoHome(reason) => {
                 write!(f, "could not resolve the remote home directory: {reason}")
             }
@@ -542,12 +593,17 @@ impl std::fmt::Display for InstallError {
             ),
             Self::Declined { host, path } => write!(
                 f,
-                "installing tty7-server at {path} on {host} was not confirmed; nothing was written"
+                "{NOT_CONFIRMED}, so nothing was written to {path} on {host}"
             ),
             Self::Write { path, reason } => {
                 write!(f, "could not write {path} on the remote machine: {reason}")
             }
             Self::Launch { reason } => write!(f, "the remote tty7-server did not start: {reason}"),
+            Self::Unanswered { reason } => write!(
+                f,
+                "could not hear which dialect the uploaded tty7-server speaks: {reason}; \
+                 nothing was installed"
+            ),
             Self::NoServerToRestart { host, path } => write!(
                 f,
                 "{host} has no tty7-server at {path} to start, so nothing was stopped; install \
@@ -564,9 +620,9 @@ impl std::fmt::Display for InstallError {
                 };
                 write!(
                     f,
-                    "tty7's server on this computer needs a tty7-server speaking control v{} \
-                     and protocol v{}, but {origin} speaks {spoken}; nothing was installed. \
-                     Point {} at a directory holding a matching server binary.",
+                    "{MISMATCHED_SERVER} control v{} and protocol v{}, but {origin} speaks \
+                     {spoken}; nothing was installed. Point {} at a directory holding a \
+                     matching server binary.",
                     wanted.control,
                     wanted.protocol,
                     wsl::BUNDLED_DIR_ENV,
@@ -682,13 +738,19 @@ impl<'a> Installer<'a> {
     /// `uname` — or answers from a POSIX layer on Windows (Git for Windows,
     /// MSYS2, Cygwin) is the Windows probe tried. And if that does not answer
     /// either, the error is `uname`'s: on a machine that is neither, it is the
-    /// more useful of the two to read.
+    /// more useful of the two to read. After a POSIX layer's answer it is that
+    /// the machine could not be identified, not that it was refused: Windows
+    /// has a server, and only the Windows probe can say which.
     fn detect_target(&self) -> Result<(RemotePlatform, &'static str), InstallError> {
         let unix_error = match self.ops.run("uname -sm") {
             Ok(out) if out.success() => match asset::asset_for_uname(&out.stdout) {
                 Ok(asset) => return Ok((RemotePlatform::Unix, asset)),
                 Err(target) if asset::uname_reports_windows(&out.stdout) => {
-                    InstallError::Unsupported(target)
+                    InstallError::Probe(format!(
+                        "`uname -sm` answers {:?}, from a POSIX layer on Windows, and the \
+                         Windows probe did not answer",
+                        target.raw()
+                    ))
                 }
                 Err(target) => return Err(InstallError::Unsupported(target)),
             },
@@ -957,15 +1019,31 @@ impl<'a> Installer<'a> {
     }
 
     fn probe_protocol(&self, platform: RemotePlatform, exe: &str) -> Option<RemoteProtocol> {
+        self.ask_protocol(platform, exe).ok().flatten()
+    }
+
+    /// What `exe` says it speaks. `Err` when no answer was heard: the command
+    /// could not be run, did not finish in time, or ended without an exit
+    /// status (over SSH, the connection dropped under it, or the process the
+    /// session ran was ended by a signal). `Ok(None)` when it exited and did
+    /// not answer as a server of any dialect; a program a signal ended has
+    /// exited, for this, when the shell that ran it reports an exit status
+    /// for it (128 and the signal's number).
+    fn ask_protocol(
+        &self,
+        platform: RemotePlatform,
+        exe: &str,
+    ) -> Result<Option<RemoteProtocol>, String> {
         let cmd = match platform {
             RemotePlatform::Unix => format!("{} {PROTOCOL_FLAG}", shell_quote(exe)),
             RemotePlatform::Windows => windows_host::protocol_command(exe),
         };
-        let out = self.ops.run(&cmd).ok()?;
-        if !out.success() {
-            return None;
+        let out = self.ops.run(&cmd)?;
+        match out.status {
+            None => Err(out.failure_reason()),
+            Some(0) => Ok(RemoteProtocol::parse(&out.stdout)),
+            Some(_) => Ok(None),
         }
-        RemoteProtocol::parse(&out.stdout)
     }
 
     /// The running server's image, in the same spelling as the paths the
@@ -1055,14 +1133,17 @@ impl<'a> Installer<'a> {
                 })?;
         }
 
-        let spoke = match self.probe_protocol(paths.platform, &temp) {
-            Some(spoke) if spoke.serves(&self.dialect) => spoke,
-            spoke => {
+        let spoke = match self.ask_protocol(paths.platform, &temp) {
+            Ok(Some(spoke)) if spoke.serves(&self.dialect) => spoke,
+            asked => {
                 let _ = self.ops.remove_file(&temp);
-                return Err(InstallError::DialectMismatch {
-                    origin: asset_origin,
-                    wanted: self.dialect.clone(),
-                    spoke,
+                return Err(match asked {
+                    Err(reason) => InstallError::Unanswered { reason },
+                    Ok(spoke) => InstallError::DialectMismatch {
+                        origin: asset_origin,
+                        wanted: self.dialect.clone(),
+                        spoke,
+                    },
                 });
             }
         };

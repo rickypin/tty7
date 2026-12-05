@@ -56,7 +56,8 @@ struct FakeWindows {
     home: String,
     /// `None` is cmd.exe or PowerShell: no `uname` at all.
     uname: Option<String>,
-    /// `None`: PowerShell does not answer either (not Windows after all).
+    /// `None`: PowerShell does not answer (not Windows after all, or a Windows
+    /// whose PowerShell cannot be reached).
     arch: Option<String>,
     files: Mutex<HashMap<String, (Vec<u8>, bool)>>,
     speaks: Mutex<HashMap<String, RemoteProtocol>>,
@@ -485,6 +486,35 @@ fn a_32_bit_windows_is_refused_before_anything_is_written() {
     assert!(err.to_string().contains("\"x86\""), "{err}");
     assert!(release.fetched.lock().unwrap().is_empty());
     assert!(!host.has(BIN_DIR));
+    let carried = std::io::Error::from(err).to_string();
+    assert_eq!(
+        InstallStop::of(&carried),
+        Some(InstallStop::UnsupportedMachine),
+        "{carried}"
+    );
+}
+
+/// Git for Windows answering `uname` says the machine is Windows, which has a
+/// server; with PowerShell not answering, which one is not known yet. That is
+/// a machine not identified, tried again, rather than one refused.
+#[test]
+fn git_for_windows_without_an_answer_from_powershell_is_not_refused() {
+    let host = FakeWindows::new("AMD64")
+        .with_uname("MINGW64_NT-10.0-26100 x86_64\n")
+        .not_answering_powershell();
+    let release = Release::new();
+    let user = Approve(Mutex::new(Vec::new()));
+    let err = installer(&host, &release, &user).run().unwrap_err();
+    match &err {
+        InstallError::Probe(reason) => {
+            assert!(reason.contains("MINGW64_NT-10.0-26100"), "{reason}")
+        }
+        other => panic!("expected a machine not identified, got {other:?}"),
+    }
+    assert!(release.fetched.lock().unwrap().is_empty());
+    assert!(!host.has(BIN_DIR));
+    let carried = std::io::Error::from(err).to_string();
+    assert_eq!(InstallStop::of(&carried), None, "{carried}");
 }
 
 #[test]
