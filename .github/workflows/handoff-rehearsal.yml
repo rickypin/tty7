@@ -5,9 +5,10 @@ name: Handoff rehearsal
 # (crates/tty7-server/tests/handoff_rehearsal.rs). On macOS, the system whose
 # local daemon the fork's app takes over the first time it opens, and on
 # Linux, with the static build of upstream's server that remote machines run.
-# It runs when the handoff, the stop it gives way to, or the rehearsal
-# changes, and on demand; other pull requests pay nothing for it, and it
-# gates nothing else.
+# It runs when daemon/handoff.rs, ending.rs or sigterm.rs, the rehearsal or
+# scripts/test.sh changes, and on demand. A change to the handoff made
+# elsewhere (server.rs, pane.rs, scrollback.rs, the protocol) does not start
+# it. Other pull requests pay nothing for it, and it gates nothing else.
 on:
   pull_request:
     paths:
@@ -48,8 +49,8 @@ jobs:
       # a release replaced in place is refused rather than rehearsed.
       UPSTREAM: l0ng-ai/tty7
       UPSTREAM_RELEASE: v26.10.0
-    # Backstop under test.sh's own 15-minute limit for the step.
-    timeout-minutes: 30
+    # Backstop over test.sh's own limits: 30 minutes to build, 15 to rehearse.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -78,10 +79,17 @@ jobs:
           dir=$RUNNER_TEMP/upstream
           mkdir -p "$dir"
           gh release download "$UPSTREAM_RELEASE" -R "$UPSTREAM" -p "$ASSET" -D "$dir"
-          echo "$SHA256  $dir/$ASSET" | shasum -a 256 -c -
+          if command -v sha256sum >/dev/null; then
+            echo "$SHA256  $dir/$ASSET" | sha256sum -c -
+          else
+            echo "$SHA256  $dir/$ASSET" | shasum -a 256 -c -
+          fi
           chmod +x "$dir/$ASSET"
           echo "UPSTREAM_SERVER=$dir/$ASSET" >> "$GITHUB_ENV"
 
+      # One rehearsal at a time: each runs a daemon and shells of its own,
+      # and how many lines go missing at the handoff depends on how quickly
+      # they are read.
       - name: Rehearse
-        timeout-minutes: 20
-        run: bash scripts/test.sh --target ${{ matrix.target }} --handoff-from "$UPSTREAM_SERVER" rehearsal
+        timeout-minutes: 50
+        run: bash scripts/test.sh --target ${{ matrix.target }} --threads 1 --handoff-from "$UPSTREAM_SERVER" rehearsal

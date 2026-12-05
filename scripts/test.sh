@@ -502,7 +502,12 @@ for s in "${steps[@]}"; do
     e2e) step e2e 300 cargo test "${cargo_args[@]}" -p tty7-cli --test cli_e2e ;;
     doc) step doc 300 cargo test "${cargo_args[@]}" --doc ;;
     updater) step updater 420 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" --features updater --bin tty7-updater ;;
-    rehearsal) step rehearsal 900 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" -p tty7-server --test handoff_rehearsal --run-ignored only ;;
+    # Built first, under the build's limit: on a cold cache compiling is most
+    # of the run, and the rehearsal's own limit is for the handoffs.
+    rehearsal)
+        step rehearsal-build 1800 cargo nextest run "${cargo_args[@]}" --profile "$profile" -p tty7-server --test handoff_rehearsal --no-run
+        step rehearsal 900 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" -p tty7-server --test handoff_rehearsal --run-ignored only
+        ;;
     esac
 done
 

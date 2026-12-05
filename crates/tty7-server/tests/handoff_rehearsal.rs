@@ -21,8 +21,9 @@
 //!   printed before the handoff is in the pane's replay after it;
 //! - a pane writing numbered lines throughout replays them from the first,
 //!   repeats none, and loses only one short run at the handoff (see
-//!   [`lost_in_flight`]); each line carries its number twice, so a line the
-//!   handoff cut and spliced to the tail of another is not read as one;
+//!   [`lost_in_flight`]); each line carries its number twice, so the head of
+//!   a line the handoff cut, spliced to the tail of a later one, is not read
+//!   as a line;
 //! - a foreground job keeps its pid and its place in the pane's process tree,
 //!   and Ctrl-C still reaches it;
 //! - both endpoints, the pane one and the control one, answer again, and a
@@ -60,6 +61,7 @@ use tty7_core::daemon::protocol::{DaemonMsg, DaemonVersion, FEATURE_HANDOFF, She
 const FROM_ENV: &str = "TTY7_HANDOFF_FROM";
 const TO_ENV: &str = "TTY7_HANDOFF_TO";
 const READY_WITHIN: Duration = Duration::from_secs(30);
+const STOP_WITHIN: Duration = Duration::from_secs(30);
 const STREAM_WITHIN: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const SIGTERM_BIT: u64 = 1 << (15 - 1);
@@ -293,11 +295,11 @@ fn numbers_after(bytes: &[u8], prefix: &[u8]) -> Vec<u64> {
 const SEQ_PREFIX: &[u8] = b"tty7_seq_";
 
 /// The numbered lines in `bytes`, in order: [`SEQ_PREFIX`], the number twice,
-/// and a `\r`. A line whose start the handoff cut off and spliced to the
-/// start of another (the end of a ring and the first bytes the new image
-/// read) has numbers that differ, or only one, and is not counted: read as
-/// one number, its halves would make a line that was never written. A line
-/// still being written, with no `\r` yet, is not counted either.
+/// and a `\r`. The head of a line the handoff cut, spliced to the tail of a
+/// later one (the end of a ring, then the first bytes the new image read),
+/// has numbers that differ, or only one, and is not counted: read as one
+/// number, its halves would make a line that was never written. A line still
+/// being written, with no `\r` yet, is not counted either.
 fn numbered_lines(bytes: &[u8]) -> Vec<u64> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -346,13 +348,19 @@ fn shell_pid(session: &mut PaneSession, tag: &str) -> u32 {
 
 /// Whether `pid` has ended: gone, or a zombie not yet reaped. `ps` says
 /// either way, on Linux and macOS alike: nothing, or a state that starts
-/// with `Z`.
+/// with `Z`. A `ps` that complains has said nothing about `pid`, and is not
+/// taken to mean it is gone.
 fn has_ended(pid: u32) -> bool {
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p"])
         .arg(pid.to_string())
         .output()
         .expect("ps runs");
+    assert!(
+        out.stderr.is_empty(),
+        "ps could not say whether {pid} has ended: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let state = String::from_utf8_lossy(&out.stdout);
     let state = state.trim();
     state.is_empty() || state.starts_with('Z')
@@ -658,6 +666,10 @@ fn another_build_hands_every_pane_to_this_one() {
         tree_before,
         "the busy pane's processes changed"
     );
+    assert!(
+        !has_ended(std::process::id()),
+        "ps does not see this test running, so it cannot say when the job ends"
+    );
     let mut busy = attach(&panes, job_pane);
     busy.input(b"\x03").expect("interrupt the job");
     let deadline = Instant::now() + READY_WITHIN;
@@ -714,7 +726,8 @@ fn another_build_hands_every_pane_to_this_one() {
         let _ = panes.kill(id);
     }
 
-    // And the daemon stops when sent SIGTERM: one of its threads takes it.
+    // And the daemon stops when sent SIGTERM: one of its threads takes it,
+    // and its handler, not the default action, is what ends it.
     let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     assert_eq!(
         sent,
@@ -722,19 +735,23 @@ fn another_build_hands_every_pane_to_this_one() {
         "SIGTERM could not be sent to {pid}: {}",
         std::io::Error::last_os_error()
     );
-    let deadline = Instant::now() + READY_WITHIN;
-    while daemon
-        .child
-        .try_wait()
-        .expect("wait for the daemon")
-        .is_none()
-    {
+    let deadline = Instant::now() + STOP_WITHIN;
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().expect("wait for the daemon") {
+            break status;
+        }
         assert!(
             Instant::now() < deadline,
-            "the daemon did not stop within {READY_WITHIN:?} of SIGTERM after the handoff"
+            "the daemon did not stop within {STOP_WITHIN:?} of SIGTERM after the handoff"
         );
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(
+        (status.code(), status.signal()),
+        (Some(0), None),
+        "SIGTERM ended the daemon by its default action, not its handler: {status}"
+    );
 }
 
 /// A handoff the other build cannot carry out leaves it serving every pane.
