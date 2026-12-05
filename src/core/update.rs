@@ -4069,9 +4069,10 @@ mod tests {
         crate::core::config::pin_test_config_dir();
         // Checking on reaches no network only where it is gated off.
         cx.update(|cx| {
-            let mut config = Config::default();
-            config.check_for_updates = !SELF_UPDATE;
-            cx.set_global(config);
+            cx.set_global(Config(crate::core::config::CoreConfig {
+                check_for_updates: !SELF_UPDATE,
+                ..Default::default()
+            }))
         });
         let root = tempfile::tempdir().unwrap();
         let updater = root.path().join("tty7-updater");
