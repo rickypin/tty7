@@ -1,0 +1,652 @@
+//! A rehearsal of handing a running daemon over from another build: the one a
+//! machine runs today to this one, and back.
+//!
+//! `handoff.rs` hands this build over to itself. What a first live upgrade
+//! does is different: the old image is a build of its own, with its own idea
+//! of what crosses and how, and only its side of the exec runs its code. So
+//! these run a real daemon of that build, put real shells in real ptys, hand
+//! over to this build, and ask the shells.
+//!
+//! They are `#[ignore]`d: they need the other build, named by
+//! `TTY7_HANDOFF_FROM` (a copy of the `tty7-server` the machine runs, say).
+//! `TTY7_HANDOFF_TO` names the build to hand over to, by default the one cargo
+//! built alongside this test. `scripts/test.sh --handoff-from <file>
+//! rehearsal` runs them in its sandbox.
+//!
+//! What is checked, pane by pane:
+//! - the panes keep their ids, the daemon its pid, and a new image answers;
+//! - a value only a pane's shell holds is still there;
+//! - a pane writing numbered lines throughout repeats none of them, and loses
+//!   none but what was in flight at the exec (see [`lost_in_flight`]);
+//! - a foreground job keeps its pid and its place in the pane's process tree,
+//!   and Ctrl-C still reaches it;
+//! - both endpoints, the pane one and the control one, answer again;
+//! - the new image's threads, and a pane opened afterwards, do not have
+//!   SIGTERM blocked, though the old image blocked it in its own threads and
+//!   the shells it started keep that.
+//!
+//! Not covered: native-SSH panes (which an old image closes before the exec),
+//! panes opened or closed while the handoff runs, a new image that cannot
+//! take over a pane, and the windows of either build reconnecting.
+
+#![cfg(unix)]
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tty7_core::client::{ControlClient, PaneClient, PaneSession};
+use tty7_core::daemon::control::ControlHello;
+use tty7_core::daemon::protocol::{DaemonMsg, DaemonVersion, FEATURE_HANDOFF, ShellSpec, WinSize};
+
+const FROM_ENV: &str = "TTY7_HANDOFF_FROM";
+const TO_ENV: &str = "TTY7_HANDOFF_TO";
+const READY_WITHIN: Duration = Duration::from_secs(30);
+const STREAM_WITHIN: Duration = Duration::from_secs(30);
+const SIGTERM_BIT: u64 = 1 << (15 - 1);
+
+/// The other build, which the test cannot build itself.
+fn older_build() -> PathBuf {
+    let path = std::env::var_os(FROM_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "{FROM_ENV} names no build to hand over from: point it at a tty7-server \
+             of another build, such as a copy of the one a machine runs"
+            )
+        });
+    assert!(
+        path.is_file(),
+        "{FROM_ENV}={} is not a file",
+        path.display()
+    );
+    path
+}
+
+/// The build to hand over to: `TTY7_HANDOFF_TO`, or this test's own.
+fn this_build() -> PathBuf {
+    std::env::var_os(TO_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_tty7-server")))
+}
+
+struct Daemon {
+    child: Child,
+    dir: tempfile::TempDir,
+}
+
+impl Daemon {
+    fn start(binary: &Path) -> Daemon {
+        let dir = tempfile::TempDir::new().unwrap();
+        let child = Command::new(binary)
+            .arg("--daemon")
+            .arg("--config-dir")
+            .arg(dir.path())
+            .env("TTY7_DATA_DIR", dir.path())
+            .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("start {} --daemon: {e}", binary.display()));
+        let daemon = Daemon { child, dir };
+        daemon.await_ready();
+        daemon
+    }
+
+    fn panes(&self) -> PaneClient {
+        PaneClient::at(self.dir.path().join("daemon.sock"))
+    }
+
+    fn control(&self) -> std::io::Result<ControlClient> {
+        ControlClient::connect_at(
+            &self.dir.path().join("control.sock"),
+            &ControlHello::host_rpc("rehearsal", "rehearsal"),
+        )
+    }
+
+    /// The pid the daemon records for itself. An `exec` keeps it.
+    fn recorded_pid(&self) -> u32 {
+        std::fs::read_to_string(self.dir.path().join("daemon.pid"))
+            .expect("the daemon records its pid")
+            .trim()
+            .parse()
+            .expect("a pid")
+    }
+
+    fn version(&self) -> DaemonVersion {
+        self.panes()
+            .version()
+            .expect("the daemon answers its version")
+    }
+
+    fn await_ready(&self) {
+        let deadline = Instant::now() + READY_WITHIN;
+        while self.panes().version().is_err() || self.control().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon did not open both endpoints within {READY_WITHIN:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits for an image other than `instance` to answer on both endpoints.
+    fn await_new_image(&self, instance: &str) -> DaemonVersion {
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if let Ok(version) = self.panes().version()
+                && version.instance != instance
+                && self.control().is_ok()
+            {
+                return version;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no new image answered on both endpoints within {READY_WITHIN:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn size() -> WinSize {
+    WinSize {
+        cols: 100,
+        rows: 30,
+        cell_w: 8,
+        cell_h: 16,
+    }
+}
+
+/// bash, as on the machines this rehearses: dash clears the signal mask it
+/// starts with, and would hide one its daemon handed it.
+fn interactive_shell() -> ShellSpec {
+    ShellSpec {
+        program: "/bin/bash".into(),
+        args: vec!["--noprofile".into(), "--norc".into()],
+        args_are_tty7_defaults: false,
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Reads the pane until `marker` has appeared, and returns all it read.
+fn collect_until(session: &mut PaneSession, marker: &[u8]) -> Vec<u8> {
+    let mut seen: Vec<u8> = Vec::new();
+    loop {
+        match session.recv() {
+            Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
+                seen.extend_from_slice(&bytes);
+                if contains(&seen, marker) {
+                    return seen;
+                }
+            }
+            Ok(DaemonMsg::Exited { code }) => panic!(
+                "the pane exited ({code:?}) before {:?} appeared; saw {:?}",
+                String::from_utf8_lossy(marker),
+                String::from_utf8_lossy(&seen)
+            ),
+            Ok(_) => {}
+            Err(e) => panic!(
+                "the pane stream ended before {:?} appeared: {e}; saw {:?}",
+                String::from_utf8_lossy(marker),
+                String::from_utf8_lossy(&tail(&seen))
+            ),
+        }
+    }
+}
+
+fn tail(bytes: &[u8]) -> Vec<u8> {
+    bytes[bytes.len().saturating_sub(2000)..].to_vec()
+}
+
+fn spawn_shell(panes: &PaneClient) -> PaneSession {
+    let session = panes
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn an interactive pane");
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    session
+}
+
+fn attach(panes: &PaneClient, pane_id: u64) -> PaneSession {
+    let session = panes
+        .attach(pane_id, size())
+        .unwrap_or_else(|e| panic!("pane {pane_id} cannot be attached to: {e}"));
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    session
+}
+
+/// Every number that follows `prefix` in `bytes`, in order. Only whole ones:
+/// a number at the very end may still be being written.
+fn numbers_after(bytes: &[u8], prefix: &[u8]) -> Vec<u64> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = bytes[at..].windows(prefix.len()).position(|w| w == prefix) {
+        let start = at + offset + prefix.len();
+        let digits = bytes[start..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let end = start + digits;
+        if digits > 0
+            && end < bytes.len()
+            && let Ok(n) = std::str::from_utf8(&bytes[start..end]).unwrap().parse()
+        {
+            found.push(n);
+        }
+        at = end.max(start);
+    }
+    found
+}
+
+/// The shell's pid, as the shell itself says it. Every marker waited for is
+/// one only the shell can expand: the terminal echoes the command line back
+/// as typed, `$$` and `$((6*7))` and all.
+fn shell_pid(session: &mut PaneSession, tag: &str) -> u32 {
+    let prefix = format!("tty7_{tag}_pid_");
+    session
+        .input(format!("echo {prefix}$$ tty7_{tag}_done_$((6*7))\r").as_bytes())
+        .expect("the shell takes input");
+    let seen = collect_until(session, format!("tty7_{tag}_done_42").as_bytes());
+    numbers_after(&seen, prefix.as_bytes())
+        .last()
+        .copied()
+        .expect("the shell printed its pid") as u32
+}
+
+/// Whether `pid` has ended: gone, or a zombie not yet reaped.
+fn has_ended(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+    }
+}
+
+/// At most this many numbered lines may go missing at the handoff.
+const IN_FLIGHT_LIMIT: u64 = 50;
+
+/// The numbers missing from `numbers`, which must otherwise count up one at
+/// a time: one run of at most [`IN_FLIGHT_LIMIT`], beside the last number a
+/// client read before the handoff, `last_before`. Panics on anything else.
+fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
+    let mut lost = Vec::new();
+    let mut runs = 0;
+    for w in numbers.windows(2) {
+        assert!(
+            w[1] > w[0],
+            "the numbered lines repeat or go back at {} -> {} (the attached client last \
+             read {last_before})",
+            w[0],
+            w[1]
+        );
+        if w[1] != w[0] + 1 {
+            runs += 1;
+            lost.extend(w[0] + 1..w[1]);
+        }
+    }
+    let near = last_before.saturating_sub(IN_FLIGHT_LIMIT)..=last_before + IN_FLIGHT_LIMIT;
+    assert!(
+        runs <= 1 && lost.len() as u64 <= IN_FLIGHT_LIMIT && lost.iter().all(|n| near.contains(n)),
+        "numbered lines are missing away from the handoff or too many: {lost:?} in {runs} \
+         run(s) (the attached client last read {last_before})"
+    );
+    lost
+}
+
+/// Signals `pid` blocks, from `/proc/<pid>/status`.
+fn blocked_signals(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_else(|e| panic!("read /proc/{pid}/status: {e}"));
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .expect("a SigBlk line")
+        .trim();
+    u64::from_str_radix(mask, 16).expect("a hex mask")
+}
+
+/// How many of `pid`'s threads block SIGTERM, of how many.
+fn threads_blocking_sigterm(pid: u32) -> (usize, usize) {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).expect("list the daemon's threads");
+    let masks: Vec<u64> = tasks
+        .filter_map(|t| t.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|tid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).ok()?;
+            let mask = status
+                .lines()
+                .find_map(|l| l.strip_prefix("SigBlk:"))?
+                .trim()
+                .to_owned();
+            u64::from_str_radix(&mask, 16).ok()
+        })
+        .collect();
+    (
+        masks.iter().filter(|m| *m & SIGTERM_BIT != 0).count(),
+        masks.len(),
+    )
+}
+
+fn alive_ids(panes: &PaneClient) -> BTreeSet<u64> {
+    panes
+        .list()
+        .expect("the daemon lists its panes")
+        .into_iter()
+        .filter(|p| p.alive)
+        .map(|p| p.pane_id)
+        .collect()
+}
+
+fn proc_pids(panes: &PaneClient, pane_id: u64) -> BTreeSet<u32> {
+    panes
+        .procs(pane_id)
+        .expect("the daemon lists the pane's processes")
+        .procs
+        .into_iter()
+        .map(|p| p.pid)
+        .collect()
+}
+
+fn nonce() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!("{}x{nanos}", std::process::id())
+}
+
+/// Puts a value in a new pane's shell that exists nowhere else.
+fn pane_with_a_secret(panes: &PaneClient, secret: &str) -> u64 {
+    let mut session = spawn_shell(panes);
+    session
+        .input(format!("tty7_secret={secret}; echo tty7_before_$tty7_secret\r").as_bytes())
+        .expect("the shell takes input");
+    collect_until(&mut session, format!("tty7_before_{secret}").as_bytes());
+    session.pane_id()
+}
+
+/// Only the shell that ran [`pane_with_a_secret`] can expand it again; the
+/// command line echoes back unexpanded.
+fn assert_secret_kept(panes: &PaneClient, pane_id: u64, secret: &str) {
+    let mut session = attach(panes, pane_id);
+    session
+        .input(b"echo tty7_after_$tty7_secret\r")
+        .expect("the shell still takes input");
+    collect_until(&mut session, format!("tty7_after_{secret}").as_bytes());
+}
+
+/// The first live upgrade: the build a machine runs today hands every pane to
+/// this one.
+#[test]
+#[ignore = "needs TTY7_HANDOFF_FROM: another build of tty7-server to hand over from"]
+fn another_build_hands_every_pane_to_this_one() {
+    let from = older_build();
+    let to = this_build();
+    let daemon = Daemon::start(&from);
+    let panes = daemon.panes();
+    let before = daemon.version();
+    assert!(
+        before.features.iter().any(|f| f == FEATURE_HANDOFF),
+        "{} does not offer a handoff (features {:?})",
+        from.display(),
+        before.features
+    );
+    let pid = daemon.recorded_pid();
+
+    // A value only one shell holds.
+    let secret = nonce();
+    let quiet = pane_with_a_secret(&panes, &secret);
+
+    // Numbered lines, written throughout the handoff, read throughout by a
+    // client that is attached when the exec happens.
+    let mut counting = spawn_shell(&panes);
+    let counter = counting.pane_id();
+    counting
+        .input(
+            b"i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo tty7_seq_$i; sleep 0.002; done\r",
+        )
+        .expect("the shell takes input");
+    collect_until(&mut counting, b"tty7_seq_50\r");
+    let reader = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        while let Ok(msg) = counting.recv() {
+            if let DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) = msg {
+                seen.extend_from_slice(&bytes);
+            }
+        }
+        seen
+    });
+    // And a client attached to it that reads nothing at all.
+    let slow = panes
+        .observe(counter, size())
+        .expect("observe the counting pane");
+
+    // A foreground job, its pid as it says it.
+    let mut busy = spawn_shell(&panes);
+    let job_pane = busy.pane_id();
+    let shell = shell_pid(&mut busy, "busy");
+    busy.input(b"sh -c 'echo tty7_job_$$ tty7_job_done_$((6*7)); exec sleep 600'\r")
+        .expect("the shell takes input");
+    let seen = collect_until(&mut busy, b"tty7_job_done_42");
+    let job = *numbers_after(&seen, b"tty7_job_")
+        .last()
+        .expect("the job printed its pid") as u32;
+    drop(busy);
+    let tree_before = proc_pids(&panes, job_pane);
+    assert!(
+        tree_before.contains(&shell) && tree_before.contains(&job),
+        "the pane's tree {tree_before:?} lacks its shell {shell} or its job {job}"
+    );
+
+    let ids_before = alive_ids(&panes);
+    assert_eq!(ids_before, BTreeSet::from([quiet, counter, job_pane]));
+    let (blocking, threads) = threads_blocking_sigterm(pid);
+    eprintln!(
+        "before: {blocking} of the daemon's {threads} threads block SIGTERM; \
+         the busy pane's shell {}",
+        if blocked_signals(shell) & SIGTERM_BIT != 0 {
+            "blocks it"
+        } else {
+            "does not"
+        }
+    );
+
+    panes
+        .hand_off(&to)
+        .unwrap_or_else(|e| panic!("{} refused to hand over: {e}", from.display()));
+    let after = daemon.await_new_image(&before.instance);
+    eprintln!("handed over: {:?} -> {:?}", before.build, after.build);
+    assert_eq!(
+        daemon.recorded_pid(),
+        pid,
+        "the daemon was stopped and started, not replaced in place"
+    );
+    // The old image blocked SIGTERM in its threads, and `exec` keeps the mask
+    // of the thread that calls it; the new image takes the block off.
+    let (blocking, threads) = threads_blocking_sigterm(pid);
+    assert_eq!(
+        blocking, 0,
+        "after the handoff {blocking} of the daemon's {threads} threads block SIGTERM"
+    );
+
+    assert_eq!(alive_ids(&panes), ids_before, "the panes did not all cross");
+    assert_secret_kept(&panes, quiet, &secret);
+
+    // From the first whole line of the replay to well past the handoff, each
+    // number is one more than the last, except at the handoff itself: an
+    // image copies a pane's ring before its exec and goes on reading the pty
+    // until the exec, so what it read in between was shown to the windows
+    // attached then and is in neither ring. That is the old image's code,
+    // which nothing here can change; it is reported, and must stay that
+    // small. Anything repeated, or lost anywhere else, fails.
+    let read_before = reader.join().expect("the reading client");
+    let last_before = *numbers_after(&read_before, b"tty7_seq_")
+        .last()
+        .expect("the attached client read numbered lines");
+    let mut counting = attach(&panes, counter);
+    let past = format!("tty7_seq_{}\r", last_before + 500);
+    let seen = collect_until(&mut counting, past.as_bytes());
+    let numbers = numbers_after(&seen, b"tty7_seq_");
+    let lost = lost_in_flight(&numbers, last_before);
+    if !lost.is_empty() {
+        eprintln!(
+            "lost in flight at the handoff: {lost:?} (the attached client last read {last_before})"
+        );
+    }
+    assert!(
+        numbers.first().is_some_and(|&n| n <= last_before),
+        "the replay starts at {:?}, after the last line read before the handoff ({last_before})",
+        numbers.first()
+    );
+    counting.input(b"\x03").expect("interrupt the counter");
+    drop(slow);
+
+    // The job: the same process, in the same tree, and Ctrl-C still reaches it.
+    assert_eq!(
+        proc_pids(&panes, job_pane),
+        tree_before,
+        "the busy pane's processes changed"
+    );
+    let mut busy = attach(&panes, job_pane);
+    busy.input(b"\x03").expect("interrupt the job");
+    let deadline = Instant::now() + READY_WITHIN;
+    while !has_ended(job) {
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl-C did not end the foreground job {job}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    busy.input(b"echo tty7_back_$((6*7))\r")
+        .expect("the shell takes input");
+    collect_until(&mut busy, b"tty7_back_42");
+
+    // A pane opened now is this build's, and starts with SIGTERM unblocked.
+    // The shells that crossed keep the mask their old image gave them.
+    let mut fresh = spawn_shell(&panes);
+    assert!(
+        fresh.pane_id() > *ids_before.last().unwrap(),
+        "pane ids went back after the handoff"
+    );
+    let fresh_shell = shell_pid(&mut fresh, "fresh");
+    eprintln!(
+        "SIGTERM blocked: in a shell that crossed {}, in a new one {}",
+        blocked_signals(shell) & SIGTERM_BIT != 0,
+        blocked_signals(fresh_shell) & SIGTERM_BIT != 0
+    );
+    assert_eq!(
+        blocked_signals(fresh_shell) & SIGTERM_BIT,
+        0,
+        "a shell started after the handoff has SIGTERM blocked"
+    );
+
+    for id in alive_ids(&panes) {
+        let _ = panes.kill(id);
+    }
+}
+
+/// A handoff the other build cannot carry out leaves it serving every pane.
+#[test]
+#[ignore = "needs TTY7_HANDOFF_FROM: another build of tty7-server to hand over from"]
+fn another_build_that_cannot_exec_keeps_serving() {
+    let from = older_build();
+    let daemon = Daemon::start(&from);
+    let panes = daemon.panes();
+    let before = daemon.version();
+    let secret = nonce();
+    let pane = pane_with_a_secret(&panes, &secret);
+
+    // Refused before anything is given up: not there at all.
+    let missing = daemon.dir.path().join("no-such-server");
+    assert!(
+        panes.hand_off(&missing).is_err(),
+        "a missing file was taken"
+    );
+
+    // Refused by the exec itself: an executable file whose interpreter is not
+    // there, so `execve` fails after the panes were made ready to cross.
+    let broken = daemon.dir.path().join("broken-server");
+    std::fs::write(&broken, "#!/nonexistent/interpreter\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        panes.hand_off(&broken).is_err(),
+        "a failed exec was reported as done"
+    );
+
+    daemon.await_ready();
+    assert_eq!(
+        daemon.version().instance,
+        before.instance,
+        "another image answers"
+    );
+    assert_eq!(alive_ids(&panes), BTreeSet::from([pane]));
+    assert_secret_kept(&panes, pane, &secret);
+    let _ = panes.kill(pane);
+}
+
+/// Back again: this build hands its panes to the other one, the way back if
+/// this build has to be given up.
+#[test]
+#[ignore = "needs TTY7_HANDOFF_FROM: another build of tty7-server to hand over from"]
+fn this_build_hands_every_pane_back_to_another() {
+    let other = older_build();
+    let daemon = Daemon::start(&this_build());
+    let panes = daemon.panes();
+    let before = daemon.version();
+    let pid = daemon.recorded_pid();
+    let secret = nonce();
+    let pane = pane_with_a_secret(&panes, &secret);
+
+    panes
+        .hand_off(&other)
+        .expect("this build hands over to the other");
+    let after = daemon.await_new_image(&before.instance);
+    eprintln!("handed back: {:?} -> {:?}", before.build, after.build);
+    assert_eq!(daemon.recorded_pid(), pid);
+    assert_eq!(alive_ids(&panes), BTreeSet::from([pane]));
+    assert_secret_kept(&panes, pane, &secret);
+    let _ = panes.kill(pane);
+}
+
+#[test]
+fn lines_in_flight_are_one_short_run_beside_the_handoff() {
+    assert_eq!(lost_in_flight(&[1, 2, 3, 4], 3), Vec::<u64>::new());
+    assert_eq!(lost_in_flight(&[1, 2, 3, 5, 6], 4), vec![4]);
+    assert_eq!(lost_in_flight(&[7, 8, 12, 13], 9), vec![9, 10, 11]);
+}
+
+#[test]
+#[should_panic(expected = "repeat or go back")]
+fn a_repeated_line_is_not_in_flight() {
+    lost_in_flight(&[1, 2, 3, 3, 4], 3);
+}
+
+#[test]
+#[should_panic(expected = "missing away from the handoff")]
+fn a_second_run_of_lost_lines_is_not_in_flight() {
+    lost_in_flight(&[1, 3, 4, 6], 3);
+}
+
+#[test]
+#[should_panic(expected = "missing away from the handoff")]
+fn lines_lost_far_from_the_handoff_are_not_in_flight() {
+    lost_in_flight(&[1, 2, 500, 501], 900);
+}

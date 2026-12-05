@@ -30,13 +30,21 @@
 # not match. They are stopped when the script exits, and reported; if the
 # scan itself fails, the run fails.
 #
-# Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep] [STEP...]
+# Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep]
+#                        [--handoff-from FILE [--handoff-to FILE]] [STEP...]
 #   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
+#             Also `rehearsal`, never by default: hands a daemon of another
+#             build over to this one and back
+#             (crates/tty7-server/tests/handoff_rehearsal.rs).
 #   --target  default: the host triple. CI passes its matrix target.
 #   --threads nextest's test threads; default: `num-cpus`, the CPUs this
 #             process may run on.
 #   --profile nextest profile from .config/nextest.toml; default: `default`.
 #   --keep    keep the sandbox directory even when everything passed.
+#   --handoff-from  for `rehearsal`: the tty7-server of the other build, such
+#             as a copy of the one a machine runs. Required by that step.
+#   --handoff-to    for `rehearsal`: the build to hand over to; default: the
+#             tty7-server cargo builds for the test.
 # Every requested step runs. The exit status is 1 if any failed, 2 on a usage
 # or setup error, or when leftover processes could not be looked for.
 #
@@ -62,6 +70,8 @@ if [ -z "$script" ]; then
     echo "test.sh: cannot tell where this script is" >&2
     exit 2
 fi
+# Paths given on the command line are taken from where it was run.
+invoked_from=$PWD
 cd "$(dirname "$script")/.."
 
 die() {
@@ -73,6 +83,8 @@ target=
 threads=
 profile=default
 keep=false
+handoff_from=
+handoff_to=
 steps=()
 while [ $# -gt 0 ]; do
     case $1 in
@@ -80,12 +92,32 @@ while [ $# -gt 0 ]; do
     --threads) threads=${2:?--threads needs a value}; shift 2 ;;
     --profile) profile=${2:?--profile needs a value}; shift 2 ;;
     --keep) keep=true; shift ;;
-    build | nextest | e2e | doc | updater) steps+=("$1"); shift ;;
+    --handoff-from) handoff_from=${2:?--handoff-from needs a file}; shift 2 ;;
+    --handoff-to) handoff_to=${2:?--handoff-to needs a file}; shift 2 ;;
+    build | nextest | e2e | doc | updater | rehearsal) steps+=("$1"); shift ;;
     -h | --help) sed -n '3,/^$/s/^# \{0,1\}//p' "$script"; exit 0 ;;
     *) die "unknown argument '$1' (see --help)" ;;
     esac
 done
 [ ${#steps[@]} -gt 0 ] || steps=(build nextest e2e doc updater)
+
+# The rehearsal's builds, as absolute paths: the sandbox starts elsewhere.
+absolute_file() { # option, path
+    local path=$2
+    case $path in /*) ;; *) path=$invoked_from/$path ;; esac
+    [ -f "$path" ] || die "$1 $2: no such file"
+    printf '%s\n' "$path"
+}
+case " ${steps[*]} " in
+*" rehearsal "*)
+    [ -n "$handoff_from" ] || die "the rehearsal step needs --handoff-from FILE: a tty7-server of another build"
+    handoff_from=$(absolute_file --handoff-from "$handoff_from")
+    [ -z "$handoff_to" ] || handoff_to=$(absolute_file --handoff-to "$handoff_to")
+    ;;
+*)
+    [ -z "$handoff_from$handoff_to" ] || die "--handoff-from and --handoff-to are for the rehearsal step only"
+    ;;
+esac
 
 command -v perl >/dev/null || die "perl is required"
 command -v cargo >/dev/null || die "cargo is required"
@@ -201,6 +233,8 @@ sandbox_env=(
     RUSTUP_HOME="$real_rustup_home"
 )
 [ "$(uname -s)" != Linux ] || [ -n "${LIBGSSAPI_IMPL:-}" ] || sandbox_env+=(LIBGSSAPI_IMPL=mit)
+[ -z "$handoff_from" ] || sandbox_env+=("TTY7_HANDOFF_FROM=$handoff_from")
+[ -z "$handoff_to" ] || sandbox_env+=("TTY7_HANDOFF_TO=$handoff_to")
 # Settings that change how things are built, never what runs or what a test
 # touches, pass through, by name (CARGO_TARGET_*_LINKER names a linker).
 # Everything else stays out, notably: the RUSTFLAGS family, which would
@@ -417,7 +451,7 @@ fi
 # setup error here rather than every step failing.
 in_sandbox 60 cargo --version >/dev/null || die "cargo does not run inside the sandbox (PATH=$tool_path:...)"
 case " ${steps[*]} " in
-*" nextest "* | *" updater "*)
+*" nextest "* | *" updater "* | *" rehearsal "*)
     in_sandbox 60 cargo nextest --version >/dev/null 2>&1 ||
         die "cargo-nextest does not run inside the sandbox; install it: cargo install cargo-nextest --locked"
     ;;
@@ -461,6 +495,7 @@ for s in "${steps[@]}"; do
     e2e) step e2e 300 cargo test "${cargo_args[@]}" -p tty7-cli --test cli_e2e ;;
     doc) step doc 300 cargo test "${cargo_args[@]}" --doc ;;
     updater) step updater 420 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" --features updater --bin tty7-updater ;;
+    rehearsal) step rehearsal 900 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" -p tty7-server --test handoff_rehearsal --run-ignored only ;;
     esac
 done
 
