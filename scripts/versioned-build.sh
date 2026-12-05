@@ -6,26 +6,30 @@
 #   scripts/versioned-build.sh [--out DIR]
 #
 # Builds what is checked out (HEAD), in release, for the host's own target.
-# Refuses a tree with changes to tracked files, and refuses binaries that do
-# not report exactly HEAD's commit: a kept build is the commit it names.
+# Refuses a tree with changes to tracked files, and binaries that do not
+# report exactly HEAD's commit, unmodified, and a version of this fork
+# (+rp.N): a kept build is the commit it names.
 #
 # DIR defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/tty7-builds. The build
 # lands in DIR/<version>-<commit>/:
 #   tty7-server, tty7   the binaries
 #   SHA256SUMS          check with: cd <that dir> && sha256sum -c SHA256SUMS
-#   BUILD-INFO          commit, version, target, toolchain, lock file digest,
-#                       time, and what each binary says for --version
+#   BUILD-INFO          commit, version, target, toolchain, RUSTFLAGS, lock
+#                       file digest, time, and what each binary says for
+#                       --version
 # An existing directory of that name is never touched: a build is kept once,
 # and a running server may be executing from it. The directory is filled under
 # a temporary name and renamed into place, so it is either complete or absent.
 #
 # The CLI there finds the server next to it, so `<dir>/tty7 server restart`
-# hands a running server over to that build.
+# hands a running server over to that build (unless TTY7_SERVER_EXE names
+# another).
 #
 # The build uses CARGO_TARGET_DIR if set, else this tree's target/; do not
 # share one between worktrees. Nothing here starts or talks to a server:
-# the binaries are run only for --version, with an empty environment and a
-# scratch home and configuration directory.
+# the binaries are run only for --version, which answers without reaching
+# one, and all the same with an empty environment and a scratch home and
+# configuration directory.
 set -euo pipefail
 
 usage() {
@@ -72,7 +76,6 @@ for bin in tty7-server tty7; do
     [ -x "$bin_dir/$bin" ] || { echo "no $bin in $bin_dir after the build" >&2; exit 1; }
 done
 
-# --version, run where nothing of a real tty7 can be reached.
 scratch=$(mktemp -d)
 tmp=
 cleanup() {
@@ -84,10 +87,17 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+
+# Copied first, and everything below is checked on the copies: the target
+# directory can be built over meanwhile.
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.incoming.XXXXXX")
+cp "$bin_dir/tty7-server" "$bin_dir/tty7" "$tmp/"
+
 mkdir -p "$scratch/home" "$scratch/config"
 version_of() {
     env -i HOME="$scratch/home" TTY7_CONFIG_DIR="$scratch/config" PATH=/usr/bin:/bin \
-        "$bin_dir/$1" --version
+        "$tmp/$1" --version
 }
 server_says=$(version_of tty7-server)
 cli_says=$(version_of tty7)
@@ -117,9 +127,6 @@ if [ -e "$dest" ]; then
     echo "already kept: $dest (left as it is)" >&2
     exit 1
 fi
-mkdir -p "$out"
-tmp=$(mktemp -d "$out/.incoming-$name.XXXXXX")
-cp "$bin_dir/tty7-server" "$bin_dir/tty7" "$tmp/"
 (cd "$tmp" && sha256sum tty7-server tty7 > SHA256SUMS)
 {
     echo "commit: $commit"
@@ -128,6 +135,8 @@ cp "$bin_dir/tty7-server" "$bin_dir/tty7" "$tmp/"
     echo "profile: release"
     echo "rustc: $(rustc -V)"
     echo "cargo: $(cargo -V)"
+    echo "RUSTFLAGS: ${RUSTFLAGS-(unset)}"
+    echo "CARGO_ENCODED_RUSTFLAGS: ${CARGO_ENCODED_RUSTFLAGS-(unset)}"
     echo "Cargo.lock sha256: $(sha256sum Cargo.lock | cut -d' ' -f1)"
     echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "tty7-server --version: $server_says"
