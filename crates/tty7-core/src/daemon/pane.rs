@@ -8437,7 +8437,7 @@ mod tests {
         // held back at all.
         let (first_tx, _first_rx) = mpsc::channel();
         pane.attach_with_permissions(first_tx, false, false);
-        let (tx, _rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let (_, gate) = pane.attach_with_permissions(tx, false, false);
 
         let full = std::time::Instant::now() + Duration::from_secs(30);
@@ -8453,11 +8453,22 @@ mod tests {
         let later = gate.queued_bytes();
         pane.kill();
 
+        // A pane that did not slow down would have run on to the limit and
+        // let the controller go, which empties its gate: still counting, and
+        // never told it fell behind, is what slowing down looks like.
+        assert!(
+            later >= at_high_water,
+            "the controller is still in control: {at_high_water} then {later}"
+        );
         assert!(
             later - at_high_water < 4 * 1024 * 1024,
-            "and then slowed down: {at_high_water} then {later} four seconds on"
+            "and the pane slowed down: {at_high_water} then {later} four seconds on"
         );
-        assert!(later < CONTROLLER_LIMIT);
+        assert!(
+            !rx.try_iter()
+                .any(|m| matches!(m, DaemonMsg::Error(e) if e == CONTROLLER_BEHIND)),
+            "and it was never let go"
+        );
     }
 
     /// Every message an observer is sent counts against its budget: status,
@@ -8465,13 +8476,21 @@ mod tests {
     #[test]
     fn whatever_an_observer_is_sent_counts_against_its_budget() {
         type Send = fn(&mut PaneState, u64);
-        let sends: [(&str, Send); 4] = [
+        let sends: [(&str, Send); 5] = [
             ("a status report", |st, _| {
                 notify(st, DaemonMsg::Cwd(PathBuf::from("/tmp")))
             }),
             ("a size", |st, _| resize_state(st, ws(100, 30))),
             ("its lease", |st, id| {
                 lease_take(st, id, ws(40, 20), "phone".into());
+            }),
+            ("the size another observer leases", |st, id| {
+                let (other_tx, other_rx) = mpsc::channel();
+                std::mem::forget(other_rx);
+                let other = observe_subscriber(st, other_tx, Arc::new(OutputGate::new()), false);
+                assert_ne!(other, id);
+                lease_take(st, other, ws(40, 20), "tablet".into());
+                st.observers.retain(|obs| obs.id != other);
             }),
             ("a refusal", |st, id| {
                 tell_observer(st, id, DaemonMsg::Error("read-only".into()));
