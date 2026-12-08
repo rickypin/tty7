@@ -406,11 +406,14 @@ pub struct TerminalView {
     pub(super) default_title: String,
     /// The link supervisor asked this pane's machine for a relink and was
     /// refused — the pane is gone at the far end, and asking again can only
-    /// repeat the answer. Cleared when a relink is adopted anyway (the manual
-    /// reconnect path), which is the one thing that changes the question.
+    /// repeat the answer — or, for a local pane, the daemon serving panes is
+    /// no longer the process the pane came from. Cleared when a relink is
+    /// adopted anyway (the manual reconnect path), which is the one thing that
+    /// changes the question.
     relink_abandoned: bool,
-    /// A relink for this pane is already on the wire. Both askers set it —
-    /// the machine-level reconnect and the pump's own sweep — because the
+    /// A relink for this pane is already on the wire. Every asker sets it —
+    /// the machine-level reconnect, the remote pump's sweep and the local
+    /// link's — because the
     /// daemon keeps exactly one subscriber per pane and a second `Attach`
     /// kicks the first. Without this the pump would join a dial still in
     /// flight every 250 ms, and a dial can sit for fifteen seconds waiting
@@ -2623,8 +2626,10 @@ impl TerminalView {
     }
 
     /// Records that this pane's machine refused to give the pane back — it is
-    /// gone at the far end, or broken there — so the link supervisor stops
-    /// asking. The pane keeps its disconnected face; only the retrying stops.
+    /// gone at the far end, or broken there — or, for a local pane, that the
+    /// daemon is no longer the process it came from, so the link supervisor
+    /// stops asking. The pane keeps its disconnected face; only the retrying
+    /// stops.
     pub fn abandon_relink(&mut self) {
         self.relink_abandoned = true;
         self.relink_inflight = false;

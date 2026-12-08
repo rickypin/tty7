@@ -730,13 +730,14 @@ fn local_event_sink(event: tty7_core::daemon::control::ControlEvent) {
 // Local pane relinks
 //
 // A local pane's link to the daemon can drop while the shell in it runs on:
-// the daemon gives up on a client that stopped reading, or a read fails. A
-// remote workspace's panes have always asked for their pane back when that
-// happens (`remote_workspace::pump_pane_relinks`); a local pane sat there
-// reading "process exited" over a shell that was still alive. The rules here
-// are the same ones, plus the one only this machine needs: a daemon that was
-// replaced numbers its panes from one again, so a pane id is only asked for
-// on the daemon it came from.
+// the daemon closes it, or a read fails. A remote workspace's panes have
+// always asked for their pane back when that happens
+// (`remote_workspace::pump_pane_relinks`); a local pane sat there reading
+// "process exited" over a shell that was still alive. The rules here are the
+// same ones, plus the one only this machine needs: a pane id is only good on
+// the daemon process that gave it out — a daemon that replaced it may have
+// given the id to another pane — so a pane is only asked for on the daemon it
+// came from.
 // ---------------------------------------------------------------------------
 
 /// How long a dropped link waits before its first ask. The other ways a local
@@ -746,8 +747,8 @@ fn local_event_sink(event: tty7_core::daemon::control::ControlEvent) {
 const RELINK_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a pane that came back has to keep its link before a drop counts
-/// as a new one. A daemon that keeps dropping the same pane — it keeps falling
-/// behind on it — would otherwise be asked for it, and replay its whole ring,
+/// as a new one. A pane whose link the daemon keeps dropping right after it
+/// comes back would otherwise be asked for, and have its whole ring replayed,
 /// once a second for ever; inside this window each drop waits out the next
 /// step of the backoff instead.
 const RELINK_STEADY: std::time::Duration = std::time::Duration::from_secs(30);
@@ -944,9 +945,9 @@ fn pane_daemon_replaced(err: &anyhow::Error) -> bool {
 }
 
 /// Whether the pane daemon answering now is the one `expected` names. Not
-/// knowing either side is no evidence of a change: a daemon too old to name
-/// itself, or one that did not answer the question (the `Attach` behind it
-/// then fails on its own).
+/// knowing either side is no evidence of a change — a daemon too old to name
+/// itself, or one that did not answer the question in time — so the `Attach`
+/// goes ahead and stands or fails on its own.
 fn same_pane_daemon(expected: Option<&str>, now: Option<&str>) -> bool {
     match (expected, now) {
         (Some(expected), Some(now)) => expected == now,
@@ -978,6 +979,37 @@ fn pump_local_relinks(cx: &mut App) {
     pump_local_relinks_with(cx, &dial_local_daemon(expected));
 }
 
+/// Whether the pump leaves `ws`'s panes alone for now. Taken over: the panes
+/// are someone else's, and asking for them back would take them. A claim on
+/// the wire settles that first. And a window whose layout is being pulled may
+/// be rebuilt from the tree, panes and all; a rebuild attaches what it puts up.
+fn relinks_paused(cx: &mut App, ws: WorkspaceId) -> bool {
+    let claimed_elsewhere = {
+        let claims = &cx.default_global::<LocalLink>().claims;
+        claims.preempted.contains_key(&ws)
+            || claims.reclaiming.contains_key(&ws)
+            || claims.attaching.contains(&ws)
+    };
+    claimed_elsewhere || crate::ui::tree_sync::layout_is_pending(cx, ws)
+}
+
+/// Whether `view` is still a pane of a local workspace some window here shows
+/// and the pump is not leaving alone: what an answer to a relink is checked
+/// against before it is adopted, since the workspace can be taken over, or the
+/// pane closed, put to sleep or rebuilt, while the ask is out.
+fn relink_still_wanted(
+    cx: &mut App,
+    view: &gpui::Entity<crate::terminal::view::TerminalView>,
+) -> bool {
+    let id = view.entity_id();
+    open_local_workspaces(cx).into_iter().any(|ws| {
+        !relinks_paused(cx, ws)
+            && crate::ui::remote_workspace::panes_of(cx, ws)
+                .iter()
+                .any(|v| v.entity_id() == id)
+    })
+}
+
 fn pump_local_relinks_with(cx: &mut App, dial: &RelinkDialer) {
     let open = open_local_workspaces(cx);
     let link = link_now(cx);
@@ -985,19 +1017,7 @@ fn pump_local_relinks_with(cx: &mut App, dial: &RelinkDialer) {
     let mut dead = HashSet::new();
     let mut due = Vec::new();
     for ws in open {
-        // Taken over: the panes are someone else's, and asking for them back
-        // would take them. A claim on the wire settles that first. And a
-        // window whose layout is being pulled is about to be rebuilt from the
-        // tree, panes and all; the rebuild attaches what it puts up.
-        let paused = {
-            let claims = &cx.default_global::<LocalLink>().claims;
-            claims.preempted.contains_key(&ws)
-                || claims.reclaiming.contains_key(&ws)
-                || claims.attaching.contains(&ws)
-        } || crate::ui::tree_sync::layout_is_pending(cx, ws);
-        if paused {
-            continue;
-        }
+        let paused = relinks_paused(cx, ws);
         for view in crate::ui::remote_workspace::panes_of(cx, ws) {
             let died_at = {
                 let v = view.read(cx);
@@ -1011,6 +1031,11 @@ fn pump_local_relinks_with(cx: &mut App, dial: &RelinkDialer) {
             };
             let key = view.entity_id();
             dead.insert(key);
+            // Kept on the books while paused, so a pause does not reset the
+            // backoff of a pane that keeps dropping.
+            if paused {
+                continue;
+            }
             let sighting = cx
                 .default_global::<LocalLink>()
                 .dead_panes
@@ -1068,7 +1093,8 @@ fn relink_local_pane(
             // The pane id is only good on the daemon it was asked of. A link
             // that came back on another connection may be talking to another
             // daemon by now, so an answer from before that is not adopted.
-            let still = link_now(cx).is_some_and(|now| now == asked_on);
+            let still =
+                link_now(cx).is_some_and(|now| now == asked_on) && relink_still_wanted(cx, &view);
             let outcome = match opened {
                 Ok((stream, buffered)) if still => {
                     let adopted = view.update(cx, |view, cx| {
@@ -1097,8 +1123,8 @@ fn relink_local_pane(
                 Ok(_) => {
                     view.update(cx, |view, _| view.relink_settled());
                     log::info!(
-                        "pane {pane_id} answered after the control link changed; \
-                         dropping the answer"
+                        "pane {pane_id} answered after the control link changed, or after \
+                         its workspace stopped wanting it here; dropping the answer"
                     );
                     RelinkOutcome::Stale
                 }
@@ -1504,7 +1530,7 @@ mod relink_tests {
         assert_eq!(
             dead.sight(7, died, replaced, died + Duration::from_secs(5)),
             Sighting::Abandon,
-            "a new daemon numbers its panes from one; this id names another pane there"
+            "the id was given out by another daemon process; here it may name another pane"
         );
         assert!(dead.panes.is_empty());
     }
@@ -1649,7 +1675,7 @@ mod relink_tests {
         );
         assert!(
             same_pane_daemon(Some("a"), None),
-            "no answer is no evidence: the Attach fails on its own"
+            "no answer is no evidence: the Attach goes ahead and stands or fails on its own"
         );
         let e = anyhow::Error::new(PaneDaemonReplaced {
             was: "a".into(),
@@ -1876,6 +1902,65 @@ mod relink_gpui_tests {
         assert_eq!(fake.count(), 2);
     }
 
+    /// Taken over while the ask was out: the answer is not adopted, so the
+    /// client that took the workspace keeps its panes.
+    #[gpui::test]
+    fn an_answer_for_a_workspace_taken_over_meanwhile_is_dropped(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+
+        vcx.update(|_, cx| {
+            pump_local_relinks_with(cx, &dial);
+            let ws = app.read(cx).workspace;
+            cx.default_global::<LocalLink>()
+                .claims
+                .preempt(ws, "another-machine".into());
+        });
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 1);
+        vcx.update(|_, cx| assert!(view.read(cx).terminal.exited, "not adopted"));
+    }
+
+    /// A pause leaves a pane's backoff where it was: a window whose layout is
+    /// pulled again and again must not hand a flapping pane a fresh clock.
+    #[gpui::test]
+    fn a_pause_keeps_the_backoff(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let failing: RelinkDialer =
+            Arc::new(|_, _, _, _| Err(anyhow::anyhow!("connect to daemon: refused")));
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &failing));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                cx.default_global::<LocalLink>()
+                    .dead_panes
+                    .misses(view.entity_id()),
+                1
+            );
+            let ws = app.read(cx).workspace;
+            crate::ui::tree_sync::mark_pulling_for_test(cx, ws);
+            pump_local_relinks_with(cx, &failing);
+            assert_eq!(
+                cx.default_global::<LocalLink>()
+                    .dead_panes
+                    .misses(view.entity_id()),
+                1,
+                "still on the books while paused"
+            );
+        });
+    }
+
     /// The daemon says the pane is gone: asked once, never again.
     #[gpui::test]
     fn a_refused_pane_is_not_asked_for_again(cx: &mut TestAppContext) {
@@ -1960,8 +2045,8 @@ mod relink_gpui_tests {
         vcx.update(|_, cx| assert!(!view.read(cx).wants_local_relink()));
     }
 
-    /// A window whose layout is being pulled is about to be rebuilt, panes
-    /// and all; the rebuild attaches what it puts up.
+    /// A window whose layout is being pulled may be rebuilt, panes and all;
+    /// a rebuild attaches what it puts up.
     #[gpui::test]
     fn a_window_being_rebuilt_is_left_to_the_rebuild(cx: &mut TestAppContext) {
         let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
