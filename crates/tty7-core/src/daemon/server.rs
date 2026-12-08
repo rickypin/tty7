@@ -2064,27 +2064,30 @@ mod tests {
         .expect("spawn pane")
     }
 
+    /// Whether `pid` is running, or a zombie nobody has reaped yet.
+    #[cfg(unix)]
+    fn process_running(pid: u32) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
     /// Waits up to five seconds for `pid` to be gone, or a zombie nobody has
     /// reaped yet: either way not running.
     #[cfg(unix)]
     fn await_not_running(pid: u32) {
-        let running = |pid: u32| {
-            let out = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .expect("ps");
-            let stat = String::from_utf8_lossy(&out.stdout);
-            let stat = stat.trim();
-            !stat.is_empty() && !stat.starts_with('Z')
-        };
         // An empty answer reads as gone: `ps` must give one for a process
         // that is running, or the wait below proves nothing.
         assert!(
-            running(std::process::id()),
+            process_running(std::process::id()),
             "ps -o stat= -p does not see this process"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while running(pid) {
+        while process_running(pid) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "process {pid} outlived the close"
@@ -3256,5 +3259,183 @@ mod tests {
             writer.join().unwrap();
             drop(client);
         }
+    }
+
+    /// A pane that prints a kitty graphics query and a numbered tick every
+    /// round and never reads its input, in the shared directory the scrollback
+    /// tests pin. See [`crate::daemon::pane::a_pane_printing_queries_that_never_reads`].
+    #[cfg(unix)]
+    fn querying_pane(id: u64) -> Arc<DaemonPane> {
+        let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::core::config::set_config_dir(dir);
+        crate::daemon::pane::a_pane_printing_queries_that_never_reads(
+            id,
+            crate::daemon::pane::KITTY_PROBE,
+        )
+    }
+
+    /// Whether `ready` says yes before `wait` runs out.
+    #[cfg(unix)]
+    fn holds_within(wait: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if ready() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A `SendInput` on a pane that cannot take it is still answered, and
+    /// the answer is that its input did not all go in.
+    ///
+    /// `tty7 send` is a one-shot connection: the client asks once, waits for
+    /// one reply, and has no way to say "forget it". Whether the pane took the
+    /// bytes or refused them is the answer it needs, so a write that has to
+    /// wait for the pane's program to read its input cannot be allowed to hold
+    /// the reply open — otherwise the sender sits until the pane dies, and the
+    /// one thing it wanted to know (was my input taken?) is the one thing it
+    /// never learns. Nor can the answer be a success: most of a 1 MiB input
+    /// never reached a program that reads none of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_send_input_is_answered_while_the_pane_cannot_take_it() {
+        use std::io::Read as _;
+        let id = 90_901;
+        let reg = Arc::new(Registry::new());
+        let pane = querying_pane(id);
+        reg.insert(pane.clone());
+        assert!(
+            crate::daemon::pane::ring_is_filling(&pane, std::time::Duration::from_secs(10)),
+            "PRECONDITION: the pane printed nothing, so it is not a pane waiting to \
+             be answered — its program never started, or ended"
+        );
+
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        // Not joined: a reply that never comes parks this thread on the write,
+        // and the test's answer is in what the client was told, not here.
+        {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let _ = handle_conn(server, reg);
+            });
+        }
+        ClientMsg::SendInput {
+            pane_id: id,
+            bytes: vec![b'x'; crate::daemon::pane::FLOOD],
+        }
+        .encode(&mut client)
+        .unwrap();
+        let reply = DaemonMsg::read(&mut client);
+        // Let go of the write the pane could not take before judging it.
+        pane.kill();
+
+        let flood = crate::daemon::pane::FLOOD;
+        match reply {
+            Ok(DaemonMsg::Error(m))
+                if m.contains("writing its input failed")
+                    && m.contains(&format!("of {flood} bytes went in"))
+                    && m.contains("were dropped") => {}
+            Ok(DaemonMsg::InputAck { .. }) => panic!(
+                "SendInput of {flood} bytes to a pane that reads none of its input was \
+                 acknowledged as written"
+            ),
+            Ok(other) => panic!(
+                "SendInput of {flood} bytes to a pane that reads none of its input was \
+                 answered with {other:?}, not with how much went in and that the rest \
+                 was dropped"
+            ),
+            Err(e) => panic!(
+                "SendInput of {flood} bytes to a pane that is not reading its input went \
+                 unanswered within 30s ({e}); the client is still waiting on a reply, \
+                 and cannot tell its input was refused from the pane having stopped"
+            ),
+        }
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+    }
+
+    /// A controller's own connection still does the messages behind an input
+    /// the pane has not taken.
+    ///
+    /// Everything one client does to a pane rides a single connection, in the
+    /// order it sent it: input, then a resize, then a detach, then a close. So
+    /// an input the pane cannot take yet must not put the rest of that
+    /// connection to sleep — a client watching its pane stop producing output
+    /// is exactly the client that needs `Kill` to be done, and it has no other
+    /// way to stop a pane that has stopped reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_controller_closes_its_pane_while_a_large_input_waits() {
+        let id = 90_902;
+        let reg = Arc::new(Registry::new());
+        let pane = querying_pane(id);
+        let shell = pane.shell_pid_for_test().expect("a shell pid");
+        reg.insert(pane.clone());
+
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let _ = handle_conn(server, reg);
+            });
+        }
+        ClientMsg::Attach {
+            pane_id: id,
+            size: crate::daemon::protocol::WinSize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 17,
+            },
+            allow_remote_clipboard_write: false,
+        }
+        .encode(&mut client)
+        .unwrap();
+        DaemonMsg::read(&mut client).expect("the replay's first frame");
+        assert!(
+            pane.alive() && process_running(shell),
+            "PRECONDITION: the pane its controller attached to is not running"
+        );
+
+        // Both messages from a thread that does not care whether the daemon is
+        // still reading the socket: a client whose pane stopped being served
+        // could otherwise be stuck in the write of the very input to be judged.
+        {
+            let mut wire = client.try_clone().unwrap();
+            std::thread::spawn(move || {
+                ClientMsg::Input(vec![b'x'; crate::daemon::pane::FLOOD])
+                    .encode(&mut wire)
+                    .ok();
+                ClientMsg::Kill { pane_id: id }.encode(&mut wire).ok();
+            });
+        }
+
+        // The pane's own program going away is the end of a pane. The registry
+        // losing its entry is not: a connection ending for any reason at all
+        // lets go of one pane's row without closing the pane.
+        let closing = holds_within(std::time::Duration::from_secs(10), || {
+            !process_running(shell)
+        });
+        pane.kill();
+
+        assert!(
+            closing,
+            "the pane outlived the Kill its own controller sent right behind an input it \
+             could not take: the connection serves one message at a time, and the input \
+             ahead of the Kill never finished, so the client could not close the pane it \
+             had just watched stop producing output"
+        );
+        await_not_running(shell);
     }
 }
