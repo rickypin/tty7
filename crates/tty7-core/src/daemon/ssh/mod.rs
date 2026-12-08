@@ -12,6 +12,9 @@ mod handler;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(test)]
+mod host_key_trust_tests;
+
 pub use connect::ProcessStream;
 
 pub use auth::{AUTH_DECLINED, is_auth_declined};
@@ -727,6 +730,7 @@ impl SshManager {
                 .map(|v| Duration::from_secs(u64::from(v)))
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
             let remote_forwards = RemoteForwardTable::default();
+            let host_key_rejection = Arc::new(Mutex::new(None));
             let handler = ClientHandler {
                 host: spec.host.clone(),
                 port: spec.port,
@@ -734,6 +738,7 @@ impl SshManager {
                 skip_banner: spec.skip_banner,
                 broker: broker.clone(),
                 remote_forwards: remote_forwards.clone(),
+                host_key_rejection: Arc::clone(&host_key_rejection),
             };
             // Set once the transport is up, so a timeout can say whether the
             // host never answered or answered and then stalled mid-handshake
@@ -748,7 +753,12 @@ impl SshManager {
                 let config = connect::build_config(spec);
                 let handle = russh::client::connect_stream(config, transport, handler)
                     .await
-                    .map_err(|e| anyhow::anyhow!("ssh handshake failed: {e}"))?;
+                    .map_err(
+                        |e| match host_key_rejection.lock().ok().and_then(|r| r.clone()) {
+                            Some(reason) => anyhow::anyhow!(reason),
+                            None => anyhow::anyhow!("ssh handshake failed: {e}"),
+                        },
+                    )?;
                 cut.keep();
                 Ok::<_, anyhow::Error>(handle)
             };

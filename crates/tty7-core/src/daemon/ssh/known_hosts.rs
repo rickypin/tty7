@@ -23,10 +23,39 @@ pub enum HostKeyStatus {
         known_algorithm: String,
     },
     Revoked,
+    /// The user's known_hosts is there but could not be read.
+    Unreadable {
+        path: PathBuf,
+        error: String,
+    },
 }
 
 pub fn default_path() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh").join("known_hosts"))
+}
+
+/// The system-wide known_hosts files of this platform, whether or not they
+/// exist.
+pub fn system_paths() -> Vec<PathBuf> {
+    system_paths_impl()
+}
+
+#[cfg(unix)]
+fn system_paths_impl() -> Vec<PathBuf> {
+    vec![PathBuf::from("/etc/ssh/ssh_known_hosts")]
+}
+
+#[cfg(windows)]
+fn system_paths_impl() -> Vec<PathBuf> {
+    std::env::var_os("PROGRAMDATA")
+        .filter(|data| !data.is_empty())
+        .map(|data| vec![Path::new(&data).join("ssh").join("ssh_known_hosts")])
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn system_paths_impl() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 #[cfg(unix)]
@@ -52,33 +81,86 @@ pub fn host_token(host: &str, port: u16) -> String {
 }
 
 pub fn check(host: &str, port: u16, key: &PublicKey) -> HostKeyStatus {
-    match default_path() {
-        Some(path) => check_in_file(&path, host, port, key),
-        None => HostKeyStatus::Unknown,
+    check_with(default_path().as_deref(), &system_paths(), host, port, key)
+}
+
+/// `check`, with the files given: `user` is the user's known_hosts (None: no
+/// home directory).
+///
+/// The user's file is read first, so it wins ties: its old fingerprint is the
+/// one reported for a changed key. A system file that cannot be read is
+/// skipped; the user's is not.
+pub fn check_with(
+    user: Option<&Path>,
+    system: &[PathBuf],
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> HostKeyStatus {
+    let mut sources = Vec::with_capacity(1 + system.len());
+    if let Some(path) = user {
+        match read_known_hosts(path) {
+            Ok(contents) => sources.push(contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return HostKeyStatus::Unreadable {
+                    path: path.to_path_buf(),
+                    error: e.to_string(),
+                };
+            }
+        }
     }
+    for path in system {
+        match read_known_hosts(path) {
+            Ok(contents) => sources.push(contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "ignoring system known_hosts {} that could not be read: {e}",
+                path.display()
+            ),
+        }
+    }
+    let contents: Vec<&str> = sources.iter().map(String::as_str).collect();
+    check_strs(&contents, host, port, key)
+}
+
+fn read_known_hosts(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn check_in_file(path: &Path, host: &str, port: u16, key: &PublicKey) -> HostKeyStatus {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return HostKeyStatus::Unknown,
-    };
-    check_in_str(&contents, host, port, key)
+    match read_known_hosts(path) {
+        Ok(contents) => check_in_str(&contents, host, port, key),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostKeyStatus::Unknown,
+        Err(e) => HostKeyStatus::Unreadable {
+            path: path.to_path_buf(),
+            error: e.to_string(),
+        },
+    }
 }
 
 pub fn check_in_str(contents: &str, host: &str, port: u16, key: &PublicKey) -> HostKeyStatus {
+    check_strs(&[contents], host, port, key)
+}
+
+fn check_strs(contents: &[&str], host: &str, port: u16, key: &PublicKey) -> HostKeyStatus {
     let token = host_token(host, port);
     let our_alg = key.algorithm();
 
-    for line in contents.lines() {
-        let Some(entry) = KnownHostsLine::parse(line) else {
-            continue;
-        };
-        if entry.marker != Some(Marker::Revoked) || !entry.matches_host(&token) {
-            continue;
-        }
-        if let Some(stored) = entry.key() {
-            if &stored == key {
+    // Revocation is a standing refusal from any file, and beats trust in any
+    // other file, even when both name the same key.
+    for text in contents {
+        for line in text.lines() {
+            let Some(entry) = KnownHostsLine::parse(line) else {
+                continue;
+            };
+            if entry.marker != Some(Marker::Revoked) || !entry.matches_host(&token) {
+                continue;
+            }
+            if let Some(stored) = entry.key()
+                && &stored == key
+            {
                 return HostKeyStatus::Revoked;
             }
         }
@@ -86,31 +168,35 @@ pub fn check_in_str(contents: &str, host: &str, port: u16, key: &PublicKey) -> H
 
     let mut changed: Option<String> = None;
     let mut changed_other_alg: Option<(String, String)> = None;
-    for line in contents.lines() {
-        let Some(entry) = KnownHostsLine::parse(line) else {
-            continue;
-        };
-        if !entry.matches_host(&token) {
-            continue;
-        }
-        match entry.marker {
-            Some(Marker::CertAuthority) => continue,
-            Some(Marker::Revoked) => continue,
-            None => {
-                let Some(stored) = entry.key() else { continue };
-                let stored_alg = stored.algorithm();
-                if stored_alg != our_alg {
-                    if changed_other_alg.is_none() {
-                        changed_other_alg =
-                            Some((fingerprint_sha256(&stored), stored_alg.as_str().to_string()));
+    for text in contents {
+        for line in text.lines() {
+            let Some(entry) = KnownHostsLine::parse(line) else {
+                continue;
+            };
+            if !entry.matches_host(&token) {
+                continue;
+            }
+            match entry.marker {
+                Some(Marker::CertAuthority) => continue,
+                Some(Marker::Revoked) => continue,
+                None => {
+                    let Some(stored) = entry.key() else { continue };
+                    let stored_alg = stored.algorithm();
+                    if stored_alg != our_alg {
+                        if changed_other_alg.is_none() {
+                            changed_other_alg = Some((
+                                fingerprint_sha256(&stored),
+                                stored_alg.as_str().to_string(),
+                            ));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if &stored == key {
-                    return HostKeyStatus::Known;
-                }
-                if changed.is_none() {
-                    changed = Some(fingerprint_sha256(&stored));
+                    if &stored == key {
+                        return HostKeyStatus::Known;
+                    }
+                    if changed.is_none() {
+                        changed = Some(fingerprint_sha256(&stored));
+                    }
                 }
             }
         }
@@ -140,33 +226,69 @@ pub fn check_in_str(contents: &str, host: &str, port: u16, key: &PublicKey) -> H
 /// names the authority's key rather than the host's, and a `@revoked` one names
 /// a key that would be refused, so neither predicts what the host will present.
 pub fn known_algorithms(host: &str, port: u16) -> Vec<Algorithm> {
-    match default_path() {
-        Some(path) => known_algorithms_in_file(&path, host, port),
-        None => Vec::new(),
+    known_algorithms_with(default_path().as_deref(), &system_paths(), host, port)
+}
+
+/// `known_algorithms`, with the files given. The user's file comes first, then
+/// the system ones; each algorithm appears once.
+pub fn known_algorithms_with(
+    user: Option<&Path>,
+    system: &[PathBuf],
+    host: &str,
+    port: u16,
+) -> Vec<Algorithm> {
+    let mut sources = Vec::with_capacity(1 + system.len());
+    if let Some(path) = user {
+        match read_known_hosts(path) {
+            Ok(contents) => sources.push(contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "ignoring known_hosts {} that could not be read: {e}",
+                path.display()
+            ),
+        }
     }
+    for path in system {
+        match read_known_hosts(path) {
+            Ok(contents) => sources.push(contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "ignoring system known_hosts {} that could not be read: {e}",
+                path.display()
+            ),
+        }
+    }
+    let contents: Vec<&str> = sources.iter().map(String::as_str).collect();
+    known_algorithms_in_strs(&contents, host, port)
 }
 
 pub fn known_algorithms_in_file(path: &Path, host: &str, port: u16) -> Vec<Algorithm> {
-    match std::fs::read_to_string(path) {
+    match read_known_hosts(path) {
         Ok(contents) => known_algorithms_in_str(&contents, host, port),
         Err(_) => Vec::new(),
     }
 }
 
 pub fn known_algorithms_in_str(contents: &str, host: &str, port: u16) -> Vec<Algorithm> {
+    known_algorithms_in_strs(&[contents], host, port)
+}
+
+fn known_algorithms_in_strs(contents: &[&str], host: &str, port: u16) -> Vec<Algorithm> {
     let token = host_token(host, port);
     let mut out: Vec<Algorithm> = Vec::new();
-    for line in contents.lines() {
-        let Some(entry) = KnownHostsLine::parse(line) else {
-            continue;
-        };
-        if entry.marker.is_some() || !entry.matches_host(&token) {
-            continue;
-        }
-        let Some(stored) = entry.key() else { continue };
-        let alg = stored.algorithm();
-        if !out.contains(&alg) {
-            out.push(alg);
+    for text in contents {
+        for line in text.lines() {
+            let Some(entry) = KnownHostsLine::parse(line) else {
+                continue;
+            };
+            if entry.marker.is_some() || !entry.matches_host(&token) {
+                continue;
+            }
+            let Some(stored) = entry.key() else { continue };
+            let alg = stored.algorithm();
+            if !out.contains(&alg) {
+                out.push(alg);
+            }
         }
     }
     out
@@ -230,7 +352,7 @@ pub use crate::daemon::protocol::{KnownHostEntry, KnownHostId};
 
 pub fn list() -> Vec<KnownHostEntry> {
     match default_path() {
-        Some(path) => match std::fs::read_to_string(&path) {
+        Some(path) => match read_known_hosts(&path) {
             Ok(contents) => list_in_str(&contents),
             Err(_) => Vec::new(),
         },
@@ -274,17 +396,21 @@ pub fn delete(id: &KnownHostId) -> std::io::Result<()> {
 }
 
 pub fn delete_in_file(path: &Path, id: &KnownHostId) -> std::io::Result<()> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let (new_contents, removed) = delete_in_str(&contents, id);
+    let (new_contents, removed) = delete_in_bytes(&contents, id);
     if !removed {
         return Ok(());
     }
+    write_atomic(path, &new_contents)
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tty7-tmp");
-    std::fs::write(&tmp, new_contents)?;
+    std::fs::write(&tmp, contents)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -296,22 +422,29 @@ pub fn delete_in_file(path: &Path, id: &KnownHostId) -> std::io::Result<()> {
 }
 
 pub fn delete_in_str(contents: &str, id: &KnownHostId) -> (String, bool) {
-    let mut out = String::with_capacity(contents.len());
+    let (out, removed) = delete_in_bytes(contents.as_bytes(), id);
+    // Only whole lines are dropped, so the remainder is still valid UTF-8.
+    let out = String::from_utf8(out).expect("removing whole lines from UTF-8 leaves UTF-8");
+    (out, removed)
+}
+
+fn delete_in_bytes(contents: &[u8], id: &KnownHostId) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(contents.len());
     let mut removed = false;
-    for segment in split_keep_terminators(contents) {
+    for segment in split_bytes_keep_terminators(contents) {
         if !removed {
-            let line = segment.trim_end_matches(['\n', '\r']);
-            if let Some(entry) = KnownHostsLine::parse(line) {
-                if entry.hosts == id.host
-                    && entry.keytype == id.key_type
-                    && entry.keyblob == id.keyblob
-                {
-                    removed = true;
-                    continue;
-                }
+            let line = trim_line_terminator(segment);
+            let line = String::from_utf8_lossy(line);
+            if let Some(entry) = KnownHostsLine::parse(&line)
+                && entry.hosts == id.host
+                && entry.keytype == id.key_type
+                && entry.keyblob == id.keyblob
+            {
+                removed = true;
+                continue;
             }
         }
-        out.push_str(segment);
+        out.extend_from_slice(segment);
     }
     (out, removed)
 }
@@ -340,11 +473,12 @@ pub fn forget_superseded_in_file(
     port: u16,
     key: &PublicKey,
 ) -> std::io::Result<()> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let contents = String::from_utf8_lossy(&contents);
     for id in superseded_ids_in_str(&contents, host, port, key) {
         delete_in_file(path, &id)?;
     }
@@ -385,11 +519,10 @@ pub fn superseded_ids_in_str(
     out
 }
 
-fn split_keep_terminators(text: &str) -> Vec<&str> {
+fn split_bytes_keep_terminators(text: &[u8]) -> Vec<&[u8]> {
     let mut segments = Vec::new();
     let mut start = 0;
-    let bytes = text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in text.iter().enumerate() {
         if b == b'\n' {
             segments.push(&text[start..=i]);
             start = i + 1;
@@ -399,6 +532,14 @@ fn split_keep_terminators(text: &str) -> Vec<&str> {
         segments.push(&text[start..]);
     }
     segments
+}
+
+fn trim_line_terminator(segment: &[u8]) -> &[u8] {
+    let mut end = segment.len();
+    while end > 0 && matches!(segment[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &segment[..end]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1036,6 +1177,99 @@ mod tests {
         assert!(!glob_match(b"a*c", b"abbb"));
         assert!(glob_match(b"a?c", b"abc"));
         assert!(!glob_match(b"a?c", b"ac"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_unreadable_not_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::create_dir(&path).unwrap();
+
+        let direct = check_in_file(&path, "example.com", 22, &key(KEY_A));
+        let merged = check_with(Some(&path), &[], "example.com", 22, &key(KEY_A));
+        for got in [direct, merged] {
+            match got {
+                HostKeyStatus::Unreadable {
+                    path: reported,
+                    error,
+                } => {
+                    assert_eq!(reported, path);
+                    assert!(!error.is_empty());
+                }
+                other => panic!("a directory cannot be read as known_hosts: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_in_any_file_wins_over_a_contradiction_in_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("known_hosts");
+        let system = dir.path().join("ssh_known_hosts");
+        std::fs::write(&user, format!("example.com {KEY_B}\n")).unwrap();
+        std::fs::write(&system, format!("example.com {KEY_A}\n")).unwrap();
+
+        assert_eq!(
+            check_with(Some(&user), &[system], "example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[test]
+    fn non_utf8_bytes_survive_deleting_and_superseding_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let before = [
+            b"# caf\xe9\n".as_slice(),
+            format!("example.com {KEY_A}\n").as_bytes(),
+            b"x\xff.example.com ".as_slice(),
+            format!("{KEY_B}\nother.com {KEY_B}").as_bytes(),
+        ]
+        .concat();
+        std::fs::write(&path, &before).unwrap();
+
+        assert_eq!(
+            check_in_file(&path, "example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check_in_file(&path, "other.com", 22, &key(KEY_B)),
+            HostKeyStatus::Known
+        );
+
+        delete_in_file(
+            &path,
+            &KnownHostId {
+                host: "example.com".into(),
+                key_type: "ssh-ed25519".into(),
+                keyblob: KEY_A.split_whitespace().nth(1).unwrap().to_string(),
+            },
+        )
+        .unwrap();
+        let expected = [
+            b"# caf\xe9\n".as_slice(),
+            b"x\xff.example.com ".as_slice(),
+            format!("{KEY_B}\nother.com {KEY_B}").as_bytes(),
+        ]
+        .concat();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        let before = [
+            b"# caf\xe9\n".as_slice(),
+            format!("example.com {KEY_B}\n").as_bytes(),
+            b"\xfe\xff junk\n".as_slice(),
+            format!("other.com {KEY_B}\n").as_bytes(),
+        ]
+        .concat();
+        std::fs::write(&path, &before).unwrap();
+        forget_superseded_in_file(&path, "example.com", 22, &key(KEY_A)).unwrap();
+        let expected = [
+            b"# caf\xe9\n".as_slice(),
+            b"\xfe\xff junk\n".as_slice(),
+            format!("other.com {KEY_B}\n").as_bytes(),
+        ]
+        .concat();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
 
     fn hex(bytes: &[u8]) -> String {
