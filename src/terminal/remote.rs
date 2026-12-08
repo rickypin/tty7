@@ -343,15 +343,23 @@ struct InputLoss {
     said: Arc<AtomicBool>,
     reader_quit: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    /// See [`RemoteTerminal::link_death`].
+    link_death: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     proxy: EventProxy,
 }
 
 impl InputLoss {
-    fn new(reader_quit: Arc<AtomicBool>, exited: Arc<AtomicBool>, proxy: EventProxy) -> InputLoss {
+    fn new(
+        reader_quit: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+        link_death: Arc<Mutex<Option<(std::time::Instant, String)>>>,
+        proxy: EventProxy,
+    ) -> InputLoss {
         InputLoss {
             said: Arc::new(AtomicBool::new(false)),
             reader_quit,
             exited,
+            link_death,
             proxy,
         }
     }
@@ -364,6 +372,8 @@ impl InputLoss {
     /// input into it that nothing will ever read. The reader still raises its
     /// own `Exit` when it finds the same socket closed; the handler is
     /// idempotent, so a link that is genuinely gone may be reported twice.
+    /// Why it died is kept as the reader keeps it, so a local pane reads
+    /// "disconnected" and is asked for back whichever side noticed first.
     ///
     /// This is hardening for a *closed* link, not the cure for #673: a socket
     /// some process holds open and never reads accepts writes into its send
@@ -377,6 +387,14 @@ impl InputLoss {
         log::warn!("the daemon link stopped taking this pane's input: {err}");
         if self.reader_quit.load(Ordering::SeqCst) {
             return;
+        }
+        if let Ok(mut death) = self.link_death.lock() {
+            death.get_or_insert_with(|| {
+                (
+                    std::time::Instant::now(),
+                    format!("writing its input failed: {err}"),
+                )
+            });
         }
         self.exited.store(true, Ordering::SeqCst);
         self.proxy.send_event(AlacEvent::Wakeup);
@@ -958,6 +976,20 @@ impl RemoteTerminal {
         self.clipboard_write_busy.store(false, Ordering::Release);
 
         let read_half = stream.try_clone()?;
+        // Everything that can fail happens before the pane stops looking dead:
+        // a relink that fails here leaves it asking for its link back, not
+        // looking alive with no way to send. The sender reports a refusal
+        // against the reader this link is about to get.
+        let quit = Arc::new(AtomicBool::new(false));
+        let link = LinkWriter::new(
+            stream,
+            InputLoss::new(
+                quit.clone(),
+                self.exited_flag.clone(),
+                self.link_death.clone(),
+                self.proxy.clone(),
+            ),
+        )?;
 
         // A relink keeps the view, and the view keeps the status it last saw
         // before the link dropped. That is already a baseline, and the better
@@ -985,7 +1017,6 @@ impl RemoteTerminal {
         // browser redraws on its next transmit (see issue #213's reattach note).
         self.images.clear();
 
-        let quit = Arc::new(AtomicBool::new(false));
         self.replay_settled = Arc::new(AtomicBool::new(false));
         let reader = Self::spawn_reader(
             self.term.clone(),
@@ -1027,10 +1058,9 @@ impl RemoteTerminal {
         );
         self.reader_thread = Some(reader);
         self.reader_quit = quit;
-        // Installed after `reader_quit`, so the sender reports a refusal
-        // against the reader this link actually has. Assigning retires the old
-        // `LinkWriter` through its `Drop`, which is what closes the old socket.
-        self.link = LinkWriter::new(stream, self.input_loss())?;
+        // Assigning retires the old `LinkWriter` through its `Drop`, which is
+        // what closes the old socket.
+        self.link = link;
         self.route = route.clone();
         // The new link has told us nothing yet; the daemon repeats a lease
         // that still stands when we ask again.
@@ -1162,7 +1192,12 @@ impl RemoteTerminal {
 
         let link = LinkWriter::new(
             write_half,
-            InputLoss::new(reader_quit.clone(), exited_flag.clone(), proxy.clone()),
+            InputLoss::new(
+                reader_quit.clone(),
+                exited_flag.clone(),
+                link_death.clone(),
+                proxy.clone(),
+            ),
         )?;
 
         Ok(Self {
@@ -1206,17 +1241,6 @@ impl RemoteTerminal {
             color_scheme_updates,
             replay_settled,
         })
-    }
-
-    /// The signals the sender thread raises a refused frame through, bundled
-    /// for the `LinkWriter` about to be installed. Read after `reader_quit` has
-    /// been swapped, so a relink's new sender answers to the new reader.
-    fn input_loss(&self) -> InputLoss {
-        InputLoss::new(
-            self.reader_quit.clone(),
-            self.exited_flag.clone(),
-            self.proxy.clone(),
-        )
     }
 
     pub fn detach_link(&mut self) {
@@ -6631,6 +6655,13 @@ mod tests {
             exits += usize::from(matches!(ev, AlacEvent::Exit));
         }
         assert_eq!(exits, 1, "said once, not once per keystroke");
+        let (_, why) = term
+            .link_death()
+            .expect("why it died is kept, as the reader keeps it");
+        assert!(
+            why.starts_with("writing its input failed"),
+            "a local pane asks for its link back whichever side noticed: {why}"
+        );
         drop(daemon_side);
     }
 

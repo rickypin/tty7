@@ -2205,13 +2205,18 @@ impl TerminalView {
 
     /// `name` with the suffix that says how this pane ended.
     fn ended_title(&self, name: &str) -> String {
-        let link_dropped = self.workspace().is_some() || self.local_link_dropped();
-        let key = if link_dropped && !self.terminal.child_exited() {
+        let key = if self.ended_by_its_link() {
             L10nKey::PaneTitleDisconnected
         } else {
             L10nKey::PaneTitleProcessExited
         };
         t_fmt(key, &[("title", name)])
+    }
+
+    /// Whether an ended pane lost its link rather than its shell: a workspace
+    /// pane whose child did not exit, or a local pane whose link died.
+    fn ended_by_its_link(&self) -> bool {
+        (self.workspace().is_some() || self.local_link_dropped()) && !self.terminal.child_exited()
     }
 
     /// Sets how opaque the pane wants this terminal painted; the pane leaf
@@ -2569,8 +2574,15 @@ impl TerminalView {
         self.terminal.ssh_phase()
     }
 
+    /// A native SSH pane whose session is over as far as this window can
+    /// tell: what offers Reconnect, which starts a new session in its place.
+    /// Not while a dropped local link is still being asked for — the session
+    /// runs on in the daemon, and a new one would orphan it moments before it
+    /// comes back.
     pub fn ssh_disconnected(&self) -> bool {
-        self.ssh_spec.is_some() && self.terminal.exited
+        self.ssh_spec.is_some()
+            && self.terminal.exited
+            && !(self.local_link_dropped() && !self.relink_abandoned)
     }
 
     /// Whether this pane is a workspace pane whose link died under it — the
@@ -5147,7 +5159,11 @@ impl TerminalView {
             return Some("the inline prompt editor is turned off");
         }
         if self.terminal.exited {
-            return Some("the shell has exited");
+            return Some(if self.ended_by_its_link() {
+                "the pane's link to its session is down"
+            } else {
+                "the shell has exited"
+            });
         }
         if self.search_focused {
             return Some("the search field holds the keyboard");
@@ -17638,6 +17654,39 @@ mod gpui_tests {
                 assert!(view.wants_local_relink());
                 view.abandon_relink();
                 assert!(!view.wants_local_relink(), "refused is final");
+            })
+            .unwrap();
+    }
+
+    /// Reconnect starts a new SSH session in the pane's place: not offered
+    /// while the one in the daemon is being asked for back.
+    #[gpui::test]
+    fn a_native_ssh_pane_being_asked_for_back_does_not_offer_reconnect(cx: &mut TestAppContext) {
+        let (window, daemon) = harness(cx);
+        window
+            .update(cx, |view, _, _| {
+                view.ssh_spec = Some(Box::new(
+                    serde_json::from_str(
+                        r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#,
+                    )
+                    .unwrap(),
+                ));
+            })
+            .unwrap();
+        drop(daemon);
+        wait_until_exited(&window, cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.wants_local_relink());
+                assert!(!view.ssh_disconnected(), "about to come back on its own");
+                view.mark_relinking();
+                assert!(!view.ssh_disconnected(), "being asked for");
+                view.relink_settled();
+                view.abandon_relink();
+                assert!(
+                    view.ssh_disconnected(),
+                    "refused: Reconnect is the way back"
+                );
             })
             .unwrap();
     }
