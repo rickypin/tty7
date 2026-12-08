@@ -45,6 +45,35 @@ pub fn clear_endpoint_before_bind(alone: bool) -> anyhow::Result<()> {
     }
 }
 
+/// How long a write to a client may take nothing in before the daemon gives
+/// the client up. A client that stopped reading would otherwise hold the
+/// thread writing to it, and with it what that thread holds: a pane's queued
+/// output, or the control connection other connections write notices to.
+///
+/// A write that takes some of what it was given is not a timeout, however
+/// little it takes, so a slow client is not given up for being slow.
+pub const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Has writes to `stream` give up after [`CLIENT_WRITE_TIMEOUT`] without
+/// taking anything in, or, for a client that said it may stall, never. Every
+/// handle cloned from the stream shares the setting: it belongs to the
+/// socket.
+pub fn limit_write_waits(stream: &Stream, may_stall: bool) {
+    let limit = (!may_stall).then_some(CLIENT_WRITE_TIMEOUT);
+    if let Err(e) = stream.set_write_timeout(limit) {
+        log::warn!("could not set how long a write to a client may wait: {e}");
+    }
+}
+
+/// Whether a write failed for taking nothing in within its timeout: Unix
+/// reports that as `EAGAIN`, Windows as `WSAETIMEDOUT`.
+pub fn write_timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 #[cfg(unix)]
 mod imp_unix {
     use super::*;

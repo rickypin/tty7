@@ -899,6 +899,14 @@ pub enum ClientMsg {
         workspace: Option<String>,
         restore: Option<RestoreFrom>,
         allow_remote_clipboard_write: bool,
+        /// The client may stop reading what the pane prints for as long as
+        /// it likes: `tty7 run` with its output piped into a pager someone
+        /// stopped paging. The daemon does not let it go for falling behind
+        /// or for a write that takes nothing in, as it does any other client,
+        /// and only slows the pane's output down while it waits.
+        ///
+        /// Old daemons do not know the field and ignore it.
+        may_stall: bool,
     },
     Attach {
         pane_id: u64,
@@ -1256,6 +1264,8 @@ struct OwnedSpawn {
     restore: Option<RestoreFrom>,
     #[serde(default)]
     allow_remote_clipboard_write: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    may_stall: bool,
 }
 
 /// "This pane replaces one that died with the daemon."
@@ -1290,6 +1300,7 @@ impl ClientMsg {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             } => write_frame(w, kind::SPAWN, &to_json(&(cwd, size))?),
             ClientMsg::Spawn {
                 cwd,
@@ -1299,6 +1310,7 @@ impl ClientMsg {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             } => write_frame(w, kind::SPAWN_SHELL, &to_json(&(cwd, size, shell))?),
             ClientMsg::Spawn {
                 cwd,
@@ -1308,6 +1320,7 @@ impl ClientMsg {
                 workspace,
                 restore,
                 allow_remote_clipboard_write,
+                may_stall,
             } => write_frame(
                 w,
                 kind::SPAWN_OWNED,
@@ -1319,6 +1332,7 @@ impl ClientMsg {
                     workspace: workspace.clone(),
                     restore: restore.clone(),
                     allow_remote_clipboard_write: *allow_remote_clipboard_write,
+                    may_stall: *may_stall,
                 })?,
             ),
             ClientMsg::Attach {
@@ -1418,6 +1432,7 @@ impl ClientMsg {
                     workspace: None,
                     restore: None,
                     allow_remote_clipboard_write: false,
+                    may_stall: false,
                 }
             }
             kind::SPAWN_SHELL => {
@@ -1430,6 +1445,7 @@ impl ClientMsg {
                     workspace: None,
                     restore: None,
                     allow_remote_clipboard_write: false,
+                    may_stall: false,
                 }
             }
             kind::SPAWN_OWNED => {
@@ -1441,6 +1457,7 @@ impl ClientMsg {
                     workspace,
                     restore,
                     allow_remote_clipboard_write,
+                    may_stall,
                 } = from_json(&payload)?;
                 ClientMsg::Spawn {
                     cwd,
@@ -1450,6 +1467,7 @@ impl ClientMsg {
                     workspace,
                     restore,
                     allow_remote_clipboard_write,
+                    may_stall,
                 }
             }
             kind::ATTACH => {
@@ -1714,6 +1732,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             },
             ClientMsg::Resize(SIZE),
             ClientMsg::Input(vec![b'l', b's', b'\r']),
@@ -1778,6 +1797,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             },
             ClientMsg::Spawn {
                 cwd: None,
@@ -1787,6 +1807,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             },
             ClientMsg::Spawn {
                 cwd: Some(PathBuf::from("/tmp/x")),
@@ -1800,6 +1821,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             },
             ClientMsg::Spawn {
                 cwd: Some(PathBuf::from("/tmp/x")),
@@ -1809,6 +1831,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             },
             ClientMsg::Spawn {
                 cwd: Some(PathBuf::from("/tmp/x")),
@@ -1818,6 +1841,7 @@ mod tests {
                 workspace: Some("ws-main".into()),
                 restore: None,
                 allow_remote_clipboard_write: true,
+                may_stall: false,
             },
             ClientMsg::Observe {
                 pane_id: 42,
@@ -2169,6 +2193,7 @@ mod tests {
             workspace: None,
             restore: None,
             allow_remote_clipboard_write: false,
+            may_stall: false,
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2190,6 +2215,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             }
         );
     }
@@ -2209,6 +2235,7 @@ mod tests {
             workspace: None,
             restore: None,
             allow_remote_clipboard_write: false,
+            may_stall: false,
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2225,6 +2252,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             }
         );
     }
@@ -2243,12 +2271,58 @@ mod tests {
             workspace: Some("ws-7".into()),
             restore: None,
             allow_remote_clipboard_write: true,
+            may_stall: false,
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
         let (k, payload) = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
         assert_eq!(k, kind::SPAWN_OWNED);
         assert_eq!(ClientMsg::from_frame(k, payload).unwrap(), msg);
+    }
+
+    #[test]
+    fn a_spawn_that_may_stall_says_so_and_one_that_does_not_is_sent_as_before() {
+        let stalls = ClientMsg::Spawn {
+            cwd: None,
+            size: SIZE,
+            shell: Some(ShellSpec {
+                program: "seq".into(),
+                args: vec!["100000".into()],
+                args_are_tty7_defaults: false,
+            }),
+            owner: None,
+            workspace: None,
+            restore: None,
+            allow_remote_clipboard_write: false,
+            may_stall: true,
+        };
+        let mut buf = Vec::new();
+        stalls.encode(&mut buf).unwrap();
+        let (k, payload) = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
+        // The one kind whose payload has room for it, and that old daemons
+        // decode with the field ignored.
+        assert_eq!(k, kind::SPAWN_OWNED);
+        assert_eq!(ClientMsg::from_frame(k, payload).unwrap(), stalls);
+
+        // Without it, an owned spawn's payload is byte for byte what it was.
+        let owned = ClientMsg::Spawn {
+            cwd: None,
+            size: SIZE,
+            shell: None,
+            owner: Some("bda10e44-02de-44a0-8412-ec1cda2b5f5b".into()),
+            workspace: None,
+            restore: None,
+            allow_remote_clipboard_write: false,
+            may_stall: false,
+        };
+        let mut buf = Vec::new();
+        owned.encode(&mut buf).unwrap();
+        let (k, payload) = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
+        assert_eq!(k, kind::SPAWN_OWNED);
+        assert!(
+            !String::from_utf8_lossy(&payload).contains("may_stall"),
+            "an owned spawn that does not stall must not grow a field"
+        );
     }
 
     #[test]
@@ -2274,6 +2348,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                may_stall: false,
             }
         );
     }
@@ -2288,6 +2363,7 @@ mod tests {
             workspace: Some("ws-main".into()),
             restore: None,
             allow_remote_clipboard_write: true,
+            may_stall: false,
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();

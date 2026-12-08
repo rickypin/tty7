@@ -178,6 +178,32 @@ impl PaneClient {
             shell,
             owner,
             workspace,
+            false,
+            OPEN_REPLY_WAIT,
+        )
+    }
+
+    /// [`Self::spawn`] for a caller that may stop reading the session for as
+    /// long as it likes, such as one whose output is piped into a pager. The
+    /// daemon then never lets the session go for falling behind or for a
+    /// write that takes nothing in; it slows the pane's output down instead.
+    /// A daemon too old to know this lets it go as it would any client.
+    pub fn spawn_may_stall(
+        &self,
+        cwd: Option<PathBuf>,
+        size: WinSize,
+        shell: Option<ShellSpec>,
+        owner: Option<String>,
+        workspace: Option<String>,
+    ) -> io::Result<PaneSession> {
+        PaneSession::spawn_over(
+            self.open()?,
+            cwd,
+            size,
+            shell,
+            owner,
+            workspace,
+            true,
             OPEN_REPLY_WAIT,
         )
     }
@@ -205,6 +231,7 @@ impl PaneSession {
         shell: Option<ShellSpec>,
         owner: Option<String>,
         workspace: Option<String>,
+        may_stall: bool,
         reply_wait: Duration,
     ) -> io::Result<PaneSession> {
         ClientMsg::Spawn {
@@ -218,6 +245,7 @@ impl PaneSession {
             // scripts panes through this library has a screen to put back.
             restore: None,
             allow_remote_clipboard_write: false,
+            may_stall,
         }
         .encode(&mut stream)?;
         let mut session = PaneSession::over(stream, 0)?;
@@ -529,6 +557,7 @@ mod tests {
             None,
             Some("unit".into()),
             None,
+            false,
             REPLY_WAIT,
         )
         .expect("spawn");

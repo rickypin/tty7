@@ -1197,6 +1197,18 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
     }
 
     let first = ClientMsg::from_frame(first_kind, first_payload)?;
+    // Routed connections are left as they are: the router drives them
+    // without blocking, where a write timeout has no effect.
+    transport::limit_write_waits(
+        &read_stream,
+        matches!(
+            first,
+            ClientMsg::Spawn {
+                may_stall: true,
+                ..
+            }
+        ),
+    );
     match first {
         ClientMsg::Spawn {
             cwd,
@@ -1206,6 +1218,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             workspace,
             restore,
             allow_remote_clipboard_write,
+            may_stall,
         } => {
             let id = registry.alloc_id();
             let predecessor = restore.as_ref().map(|r| r.pane_id);
@@ -1278,6 +1291,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 write_stream,
                 registry,
                 allow_remote_clipboard_write,
+                may_stall,
             )
         }
 
@@ -1325,6 +1339,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 write_stream,
                 registry,
                 allow_remote_clipboard_write,
+                false,
             )
         }
 
@@ -1334,13 +1349,14 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             allow_remote_clipboard_write,
         } => match registry.get(pane_id) {
             Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
-            Some(pane) => stream_pane_with_attach(
+            Some(pane) => stream_pane(
                 pane,
                 pane_id,
                 read_stream,
                 write_stream,
                 registry,
                 allow_remote_clipboard_write,
+                false,
             ),
             None => {
                 let mut w = write_stream;
@@ -1694,19 +1710,6 @@ fn forward_pane_connection(
         .ok_or_else(|| "pane is not a ready native-ssh session".to_string())
 }
 
-fn stream_pane_with_attach(
-    pane: Arc<DaemonPane>,
-    id: u64,
-    read_stream: Stream,
-    write_stream: Stream,
-    registry: Arc<Registry>,
-    allow_remote_clipboard_write: bool,
-) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_permissions(tx, allow_remote_clipboard_write);
-    run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
-}
-
 fn stream_pane(
     pane: Arc<DaemonPane>,
     id: u64,
@@ -1714,10 +1717,20 @@ fn stream_pane(
     write_stream: Stream,
     registry: Arc<Registry>,
     allow_remote_clipboard_write: bool,
+    may_stall: bool,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_permissions(tx, allow_remote_clipboard_write);
-    run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
+    let (epoch, gate) = pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall);
+    run_stream(
+        pane,
+        id,
+        epoch,
+        gate,
+        rx,
+        read_stream,
+        write_stream,
+        registry,
+    )
 }
 
 fn stream_observer(
@@ -1732,7 +1745,7 @@ fn stream_observer(
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let gate = Arc::new(crate::daemon::pane::OutputGate::new());
     let observer_id = pane.observe(tx, gate.clone());
-    let writer = spawn_writer(rx, write_stream, gate);
+    let writer = spawn_writer(pane.id, rx, write_stream, gate);
 
     observe_loop(
         &mut read_stream,
@@ -1780,10 +1793,12 @@ fn observe_loop<R: std::io::Read>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stream(
     pane: Arc<DaemonPane>,
     id: u64,
     epoch: u64,
+    gate: Arc<crate::daemon::pane::OutputGate>,
     rx: Receiver<DaemonMsg>,
     mut read_stream: Stream,
     write_stream: Stream,
@@ -1794,7 +1809,7 @@ fn run_stream(
     // Blocking reads: when this controller is displaced its writer's channel
     // closes, and the writer shuts our read side down on its way out (see
     // spawn_writer), so the read below returns instead of hanging.
-    let writer = spawn_writer(rx, write_stream, pane.gate());
+    let writer = spawn_writer(id, rx, write_stream, gate);
 
     let mut killed = false;
     // Set while the pane refuses this controller's input, so the log says so
@@ -1906,6 +1921,7 @@ fn run_stream(
 const OUTPUT_COALESCE_CAP: usize = 256 * 1024;
 
 pub(crate) fn spawn_writer(
+    pane_id: u64,
     rx: Receiver<DaemonMsg>,
     mut write_stream: Stream,
     gate: Arc<crate::daemon::pane::OutputGate>,
@@ -1939,11 +1955,20 @@ pub(crate) fn spawn_writer(
                     msg
                 };
                 let drained = crate::daemon::pane::gated_len(&msg);
-                let write_ok = msg.encode(&mut write_stream).is_ok();
-                if drained > 0 {
-                    gate.sub(drained);
-                }
-                if !write_ok {
+                let written = msg.encode(&mut write_stream);
+                gate.sub(drained);
+                if let Err(e) = written {
+                    // Part of a frame may have gone out, so nothing more can
+                    // follow it on this stream.
+                    if transport::write_timed_out(&e) {
+                        log::warn!(
+                            "pane {pane_id}: a client took nothing written to it for {}s; \
+                             letting it go",
+                            transport::CLIENT_WRITE_TIMEOUT.as_secs()
+                        );
+                    } else {
+                        log::debug!("pane {pane_id}: a write to a client failed: {e}");
+                    }
                     break;
                 }
                 let _ = write_stream.flush();
@@ -3098,7 +3123,12 @@ mod tests {
         fn spawn_writer_frames_messages_then_exits_on_channel_close() {
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                0,
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+            );
 
             tx.send(DaemonMsg::Output(b"hi".to_vec())).unwrap();
             tx.send(DaemonMsg::Exited { code: Some(0) }).unwrap();
@@ -3124,7 +3154,12 @@ mod tests {
             drop(tx);
 
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                0,
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+            );
 
             assert_eq!(
                 DaemonMsg::read(&mut client).unwrap(),
@@ -3148,7 +3183,12 @@ mod tests {
             drop(tx);
 
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                0,
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+            );
 
             let mut frames: Vec<Vec<u8>> = Vec::new();
             loop {
@@ -3184,7 +3224,12 @@ mod tests {
             drop(tx);
 
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                0,
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+            );
 
             assert_eq!(
                 DaemonMsg::read(&mut client).unwrap(),
@@ -3204,11 +3249,111 @@ mod tests {
             writer.join().unwrap();
         }
 
+        /// A client that takes nothing for its write timeout is let go: the
+        /// writer gives up, and with it what was queued for the client, and
+        /// the read the connection's loop is parked in is woken. The pane has
+        /// not let go of the stream; the write alone gave up.
+        #[test]
+        fn a_client_that_takes_nothing_for_the_write_timeout_is_let_go() {
+            use std::io::Read as _;
+            let (client, server) = UnixStream::pair().unwrap();
+            server
+                .set_write_timeout(Some(std::time::Duration::from_millis(200)))
+                .unwrap();
+            let mut reader = server.try_clone().expect("clone the read half");
+            let (tx, rx) = mpsc::channel::<DaemonMsg>();
+            let gate = Arc::new(crate::daemon::pane::OutputGate::new());
+            let writer = spawn_writer(7, rx, server, gate);
+            // Far more than the socket holds, to a client that never reads.
+            for _ in 0..32 {
+                tx.send(DaemonMsg::Output(vec![b'x'; 256 * 1024])).unwrap();
+            }
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !writer.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                writer.is_finished(),
+                "a write that took nothing for its timeout must end the writer"
+            );
+            writer.join().unwrap();
+            assert_eq!(
+                reader.read(&mut [0u8; 8]).unwrap(),
+                0,
+                "and the connection's read side is woken"
+            );
+            drop((tx, client));
+        }
+
+        /// Every pane connection has its writes give up after the write
+        /// timeout, except one whose spawn said it may stall.
+        #[test]
+        fn a_connections_writes_give_up_unless_its_spawn_may_stall() {
+            fn write_timeout_after(first: ClientMsg) -> Option<std::time::Duration> {
+                let (mut client, server) = UnixStream::pair().unwrap();
+                let probe = server.try_clone().unwrap();
+                // Something the daemon must change, either way.
+                probe
+                    .set_write_timeout(Some(std::time::Duration::from_secs(7)))
+                    .unwrap();
+                let reg = Arc::new(Registry::new());
+                let h = thread::spawn(move || {
+                    let _ = handle_conn(server, reg);
+                });
+                first.encode(&mut client).unwrap();
+                // The pane list, or the spawn's refusal.
+                let answer = DaemonMsg::read(&mut client);
+                assert!(
+                    matches!(answer, Ok(DaemonMsg::PaneList(_)) | Ok(DaemonMsg::Error(_))),
+                    "{answer:?}"
+                );
+                drop(client);
+                h.join().unwrap();
+                probe.write_timeout().unwrap()
+            }
+            let spawn = |may_stall| ClientMsg::Spawn {
+                cwd: None,
+                size: crate::daemon::protocol::WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 16,
+                },
+                // Refused before anything runs, once the timeout is set.
+                shell: Some(crate::daemon::protocol::ShellSpec {
+                    program: "/nonexistent/tty7-test-no-such-shell".into(),
+                    args: Vec::new(),
+                    args_are_tty7_defaults: false,
+                }),
+                owner: None,
+                workspace: None,
+                restore: None,
+                allow_remote_clipboard_write: false,
+                may_stall,
+            };
+
+            assert_eq!(
+                write_timeout_after(ClientMsg::List),
+                Some(crate::daemon::transport::CLIENT_WRITE_TIMEOUT)
+            );
+            assert_eq!(
+                write_timeout_after(spawn(false)),
+                Some(crate::daemon::transport::CLIENT_WRITE_TIMEOUT)
+            );
+            assert_eq!(write_timeout_after(spawn(true)), None);
+        }
+
         #[test]
         fn spawn_writer_exits_on_write_failure_while_sender_is_alive() {
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
             let (client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                0,
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+            );
 
             drop(client);
 
@@ -3230,7 +3375,12 @@ mod tests {
             let (client, server) = UnixStream::pair().unwrap();
             let mut reader = server.try_clone().expect("clone the read half");
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                0,
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+            );
 
             // Exactly where run_stream sits between frames.
             let parked = thread::spawn(move || {

@@ -842,6 +842,7 @@ impl RemoteTerminal {
             workspace,
             restore,
             allow_remote_clipboard_write: route.allow_remote_clipboard_write(),
+            may_stall: false,
         }
         .encode(&mut stream)?;
         let pane_id = match spawn_reply(&mut stream, attach_reply_wait(route), "Spawn")? {
@@ -4475,9 +4476,9 @@ mod replay_tests {
     // produce more, attach again — and read the grid the second client ends up
     // with.
 
-    /// A client hung off `pane`, the way `stream_pane_with_attach` hangs one
-    /// off it: subscribe, forward every queued message onto the wire, and read
-    /// the client's own frames back the way `run_stream` does — epoch guard
+    /// A client hung off `pane`, the way `stream_pane` hangs one off it:
+    /// subscribe, forward every queued message onto the wire, and read the
+    /// client's own frames back the way `run_stream` does — epoch guard
     /// included, so a displaced client's resize is dropped here exactly as the
     /// daemon drops it.
     ///
@@ -4489,18 +4490,12 @@ mod replay_tests {
         let (client_side, daemon_side) = socket_pair();
         let mut daemon_write = daemon_side.try_clone().expect("clone the daemon half");
         let (tx, rx) = std::sync::mpsc::channel::<DaemonMsg>();
-        let epoch = pane.attach(tx);
-        let gate = pane.gate();
+        let (epoch, gate) = pane.attach_with_permissions(tx, false, false);
         let forward = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
-                let drained = match &msg {
-                    DaemonMsg::Output(b) | DaemonMsg::Image(b) => b.len(),
-                    _ => 0,
-                };
+                let drained = tty7_core::daemon::pane::gated_len(&msg);
                 let ok = msg.encode(&mut daemon_write).is_ok();
-                if drained > 0 {
-                    gate.sub(drained);
-                }
+                gate.sub(drained);
                 if !ok {
                     break;
                 }

@@ -728,16 +728,36 @@ pub(crate) const OBSERVER_BUDGET: i64 = 2 * RING_CAP as i64;
 pub(crate) const OBSERVER_BEHIND: &str =
     "fell behind this pane's output; open it again to catch up";
 
+/// What a controller may have queued and not yet written before it is let
+/// go: four times the high water at which its pane's output already slows
+/// down. Output crawls long before this, so only a client that keeps taking a
+/// little, more slowly than the pane prints, gets here. One that takes
+/// nothing at all is let go sooner, by its connection's write timeout.
+pub(crate) const CONTROLLER_LIMIT: i64 = 4 * OutputGate::HIGH_WATER;
+
+/// What a controller let go at [`CONTROLLER_LIMIT`] is told, last on its
+/// stream.
+pub(crate) const CONTROLLER_BEHIND: &str =
+    "fell behind this pane's output; attach again to catch up";
+
+/// What a message that carries no output is charged: a status report, a
+/// size, a lease, an error. Not sized one by one: what matters is that a
+/// client which stopped taking them cannot be sent them without end, and
+/// these are small next to any budget.
+const STATUS_CHARGE: usize = 256;
+
 /// The bytes a message counts against its stream's [`OutputGate`]: charged
 /// when it is queued, credited back by the writer once it is on the wire. The
 /// two sides must use this one measure, or a gate drifts until it throttles a
-/// stream or drops an observer that has nothing queued.
-pub(crate) fn gated_len(msg: &DaemonMsg) -> usize {
+/// stream or drops a client that has nothing queued. Every message counts:
+/// one charged nothing could be queued without end to a client that stopped
+/// reading.
+pub fn gated_len(msg: &DaemonMsg) -> usize {
     match msg {
         DaemonMsg::Output(b) | DaemonMsg::Snapshot(b) => b.len(),
         // Lifted from the same PTY read as the output around them.
         DaemonMsg::Image(b) | DaemonMsg::ClipboardWrite(b) => b.len(),
-        _ => 0,
+        _ => STATUS_CHARGE,
     }
 }
 
@@ -769,10 +789,25 @@ struct SizeLease {
     desk: WinSize,
 }
 
+/// The client in control of a pane: its stream's sender, and the gate that
+/// counts what the stream has queued and not yet written.
+///
+/// The gate is the controller's own, not the pane's. A displaced controller's
+/// writer goes on putting out what it had queued, and were that credited to
+/// one count the successor shares, the successor could queue as much again
+/// past its limit.
+struct Controller {
+    tx: Sender<DaemonMsg>,
+    gate: Arc<OutputGate>,
+    /// Asked for by a client that may stop reading for as long as it likes
+    /// (`ClientMsg::Spawn`'s `may_stall`): never let go for falling behind.
+    may_stall: bool,
+}
+
 struct PaneState {
     id: u64,
     ring: ReplayRing,
-    subscriber: Option<Sender<DaemonMsg>>,
+    subscriber: Option<Controller>,
     subscriber_epoch: u64,
     allow_remote_clipboard_write: bool,
     /// A native ssh pane's answer belongs to the profile that dialled the
@@ -920,21 +955,55 @@ fn interrupt_key(bytes: &[u8]) -> Option<InterruptKey> {
 }
 
 fn notify(st: &mut PaneState, msg: DaemonMsg) {
-    if let Some(sub) = &st.subscriber {
-        let _ = sub.send(msg.clone());
+    tell_controller(st, msg.clone());
+    // Status traffic is charged like output (`gated_len`). These messages are
+    // small, but an agent pane emits AgentStatus often enough that a client
+    // which stopped draining would otherwise queue them without bound.
+    st.observers.retain(|obs| send_to_observer(obs, &msg));
+}
+
+/// One message to the controller, if there is one, charged to its gate.
+///
+/// One that would go past [`CONTROLLER_LIMIT`] is told why and let go
+/// instead, unless it said it may stall. Its stream then ends once its writer
+/// has put out what it had queued, and the client asks for the pane again,
+/// which replays it. Until then the pane runs on with no controller, and
+/// answers its program's queries itself.
+fn tell_controller(st: &mut PaneState, msg: DaemonMsg) -> bool {
+    let Some(ctl) = &st.subscriber else {
+        return false;
+    };
+    let len = gated_len(&msg);
+    if !ctl.may_stall && ctl.gate.queued_bytes() + len as i64 > CONTROLLER_LIMIT {
+        let Some(ctl) = st.subscriber.take() else {
+            return false;
+        };
+        let queued = ctl.gate.queued_bytes();
+        let _ = ctl.tx.send(DaemonMsg::Error(CONTROLLER_BEHIND.to_string()));
+        // Nothing counts on this gate any more; a reader parked on it waits
+        // for the next controller's, or for none.
+        ctl.gate.reset();
+        set_clipboard_permission(st, false);
+        log::warn!(
+            "pane {}: its controller has {queued} bytes queued that it has not taken; \
+             letting it go",
+            st.id
+        );
+        return false;
     }
-    // Status traffic is charged the same budget as output. These messages are
-    // small, but an agent pane emits AgentStatus often enough that an observer
-    // which stopped draining would still queue without bound. Being over the
-    // line already disqualifies it; the message is not sized individually.
-    st.observers.retain(|obs| send_to_observer(obs, &msg, 0));
+    if ctl.tx.send(msg).is_err() {
+        return false;
+    }
+    ctl.gate.add(len);
+    true
 }
 
 /// One message to an observer, within its budget. One past it is told why and
 /// let go. Its sender was the stream's last, so the stream then ends, and the
 /// client opens the pane again for a fresh replay instead of watching a
 /// screen that will never move again.
-fn send_to_observer(obs: &Observer, msg: &DaemonMsg, len: usize) -> bool {
+fn send_to_observer(obs: &Observer, msg: &DaemonMsg) -> bool {
+    let len = gated_len(msg);
     if obs.gate.queued_bytes() + len as i64 > OBSERVER_BUDGET {
         let _ = obs.tx.send(DaemonMsg::Error(OBSERVER_BEHIND.to_string()));
         return false;
@@ -969,26 +1038,30 @@ fn send_to_observer(obs: &Observer, msg: &DaemonMsg, len: usize) -> bool {
 /// resize. The echo exists to close the 16 MiB window, not that one.
 fn resize_state(st: &mut PaneState, size: WinSize) {
     st.ring.resize(size);
-    if let Some(sub) = &st.subscriber {
-        let _ = sub.send(DaemonMsg::Size(size));
-    }
+    tell_controller(st, DaemonMsg::Size(size));
     st.observers
-        .retain(|obs| obs.tx.send(DaemonMsg::Size(size)).is_ok());
+        .retain(|obs| send_to_observer(obs, &DaemonMsg::Size(size)));
 }
 
-fn tell_observer(st: &mut PaneState, observer: u64, msg: DaemonMsg) {
-    if let Some(obs) = st.observers.iter().find(|obs| obs.id == observer) {
-        let _ = obs.tx.send(msg);
+/// One message to one observer, within its budget like any other. False once
+/// the pane has let it go, now or before.
+fn tell_observer(st: &mut PaneState, observer: u64, msg: DaemonMsg) -> bool {
+    let Some(at) = st.observers.iter().position(|obs| obs.id == observer) else {
+        return false;
+    };
+    if send_to_observer(&st.observers[at], &msg) {
+        return true;
     }
+    st.observers.remove(at);
+    false
 }
 
-fn tell_controller_lease(st: &PaneState) {
+fn tell_controller_lease(st: &mut PaneState) {
     if !st.lease_watch {
         return;
     }
-    if let Some(sub) = &st.subscriber {
-        let _ = sub.send(DaemonMsg::Lease(st.lease.as_ref().map(|l| l.by.clone())));
-    }
+    let lease = DaemonMsg::Lease(st.lease.as_ref().map(|l| l.by.clone()));
+    tell_controller(st, lease);
 }
 
 /// An observer takes the pane at `size`, or changes the size it holds it at.
@@ -1022,7 +1095,7 @@ fn lease_take(st: &mut PaneState, observer: u64, size: WinSize, by: String) -> O
     // window, and the two would take turns.
     st.ring.resize(size);
     st.observers
-        .retain(|obs| obs.tx.send(DaemonMsg::Size(size)).is_ok());
+        .retain(|obs| send_to_observer(obs, &DaemonMsg::Size(size)));
     tell_observer(st, observer, DaemonMsg::Lease(Some(by)));
     Some(size)
 }
@@ -1052,9 +1125,7 @@ fn lease_release(st: &mut PaneState, observer: u64) -> Option<WinSize> {
 fn controller_resize(st: &mut PaneState, size: WinSize) -> Option<WinSize> {
     if let Some(lease) = &mut st.lease {
         lease.desk = size;
-        if let Some(sub) = &st.subscriber {
-            let _ = sub.send(DaemonMsg::Size(size));
-        }
+        tell_controller(st, DaemonMsg::Size(size));
         return None;
     }
     resize_state(st, size);
@@ -1064,17 +1135,13 @@ fn controller_resize(st: &mut PaneState, size: WinSize) -> Option<WinSize> {
 /// One gated message to the controller and to every observer.
 ///
 /// A send error just means that client is gone; ignore it and let the next
-/// attach install a new sender. Successful sends are counted against the
-/// pane gate, and the connection's writer thread credits them back. Observers
-/// each carry their own gate and their own budget: one that has stopped
-/// draining is dropped rather than allowed to hold the pane's output forever.
-fn fan_out_one(st: &mut PaneState, msg: DaemonMsg, len: usize, gate: &OutputGate) {
-    if let Some(sub) = &st.subscriber {
-        if sub.send(msg.clone()).is_ok() {
-            gate.add(len);
-        }
-    }
-    st.observers.retain(|obs| send_to_observer(obs, &msg, len));
+/// attach install a new sender. Each client's stream has its own gate, which
+/// a send is charged to and the connection's writer thread credits back, and
+/// its own limit: one that has stopped draining is let go rather than allowed
+/// to hold the pane's output without end.
+fn fan_out_one(st: &mut PaneState, msg: DaemonMsg) {
+    tell_controller(st, msg.clone());
+    st.observers.retain(|obs| send_to_observer(obs, &msg));
 }
 
 /// Fan one PTY read out to the controller and every observer.
@@ -1085,10 +1152,10 @@ fn fan_out_one(st: &mut PaneState, msg: DaemonMsg, len: usize, gate: &OutputGate
 /// the sender drew it at. Each `Output` is gated on its own length; an image
 /// frame is gated too (it rode the same PTY read); a delete is tiny and
 /// ungated, matching the drain accounting in `server.rs`.
-fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>, gate: &OutputGate) {
+fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>) {
     if frames.is_empty() {
         if !bytes.is_empty() {
-            fan_out_one(st, DaemonMsg::Output(bytes.to_vec()), bytes.len(), gate);
+            fan_out_one(st, DaemonMsg::Output(bytes.to_vec()));
         }
         return;
     }
@@ -1096,26 +1163,19 @@ fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>, 
         match frame {
             GraphicsFrame::Output(b) => {
                 if !b.is_empty() {
-                    let len = b.len();
-                    fan_out_one(st, DaemonMsg::Output(b), len, gate);
+                    fan_out_one(st, DaemonMsg::Output(b));
                 }
             }
             GraphicsFrame::Image(frame) => {
-                let len = frame.len();
-                fan_out_one(st, DaemonMsg::Image(frame), len, gate);
+                fan_out_one(st, DaemonMsg::Image(frame));
             }
-            // Ungated, and `notify` already holds observers to their budget.
+            // Charged like any status message, through `notify`.
             GraphicsFrame::Delete(sel) => notify(st, DaemonMsg::DeleteImage(sel)),
             // Clipboard writes are side effects for the controlling GUI only.
             // Observers must never overwrite their own machine's clipboard just
             // because they are watching this pane.
             GraphicsFrame::ClipboardWrite(frame) => {
-                let len = frame.len();
-                if let Some(sub) = &st.subscriber
-                    && sub.send(DaemonMsg::ClipboardWrite(frame)).is_ok()
-                {
-                    gate.add(len);
-                }
+                tell_controller(st, DaemonMsg::ClipboardWrite(frame));
             }
         }
     }
@@ -1178,7 +1238,6 @@ pub struct DaemonPane {
     input: PaneInput,
     /// Set during teardown so the reader doesn't emit a spurious exit.
     shutting_down: Arc<AtomicBool>,
-    gate: Arc<OutputGate>,
     state: Arc<Mutex<PaneState>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     broker: Option<Arc<crate::daemon::ssh::PromptBroker>>,
@@ -1948,7 +2007,6 @@ impl DaemonPane {
         let id = state.id;
         let state = Arc::new(Mutex::new(state));
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(OutputGate::new());
         let master = Arc::new(Mutex::new(Some(master)));
         let input = start_input(writer, &state);
 
@@ -1963,7 +2021,6 @@ impl DaemonPane {
             }),
             input: input.clone(),
             shutting_down: shutting_down.clone(),
-            gate: gate.clone(),
             state: state.clone(),
             reader: Mutex::new(None),
             broker: None,
@@ -2013,7 +2070,6 @@ impl DaemonPane {
         let reader = Self::spawn_reader(
             state,
             shutting_down,
-            gate,
             reader_handle,
             input,
             move || foreground_command_running(&fg_master, shell_pid),
@@ -2247,7 +2303,6 @@ impl DaemonPane {
             last_redraw_nudge: None,
         }));
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(OutputGate::new());
         let input = start_input(writer, &state);
 
         let broker = {
@@ -2257,10 +2312,7 @@ impl DaemonPane {
                 if let DaemonMsg::SshStatus { phase } = &msg {
                     st.ssh_phase = Some(phase.clone());
                 }
-                match &st.subscriber {
-                    Some(sub) => sub.send(msg).is_ok(),
-                    None => false,
-                }
+                tell_controller(&mut st, msg)
             }))
         };
 
@@ -2273,7 +2325,6 @@ impl DaemonPane {
             }),
             input: input.clone(),
             shutting_down: shutting_down.clone(),
-            gate: gate.clone(),
             state: state.clone(),
             reader: Mutex::new(None),
             broker: Some(broker.clone()),
@@ -2284,7 +2335,6 @@ impl DaemonPane {
         let reader = Self::spawn_reader(
             state,
             shutting_down,
-            gate,
             reader_handle,
             input,
             || false,
@@ -2329,7 +2379,6 @@ impl DaemonPane {
     fn spawn_reader(
         state: Arc<Mutex<PaneState>>,
         shutting_down: Arc<AtomicBool>,
-        gate: Arc<OutputGate>,
         mut reader: Box<dyn Read + Send>,
         // The pane's input side, where the reader queues the answers it owes
         // the program (kitty-graphics query replies, OSC 5522 replies, the
@@ -2398,7 +2447,16 @@ impl DaemonPane {
                         tr_read_t = std::time::Duration::ZERO;
                         tr_disp_t = std::time::Duration::ZERO;
                     }
-                    gate.wait_below_high_water();
+                    // The gate of whoever controls the pane now, looked up
+                    // before each read: a controller that took over, or was
+                    // let go, while the last read went out changes whose
+                    // backlog this read waits on.
+                    let gate = state.lock().ok().and_then(|st| {
+                        st.subscriber.as_ref().map(|ctl| Arc::clone(&ctl.gate))
+                    });
+                    if let Some(gate) = gate {
+                        gate.wait_below_high_water();
+                    }
                     let tr0 = trace.then(std::time::Instant::now);
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -2503,7 +2561,7 @@ impl DaemonPane {
                             let mut st = state.lock().unwrap();
                             let facts_before = may_change_facts.then(|| observed_facts(&st));
                             record_output(&mut st, bytes);
-                            fan_out_output(&mut st, bytes, frames, &gate);
+                            fan_out_output(&mut st, bytes, frames);
                             let owed = detached_queries(&mut st);
                             apply_signals(&mut st, signals);
                             if let Some(remote) = remote {
@@ -2545,23 +2603,27 @@ impl DaemonPane {
     }
 
     pub fn attach(&self, subscriber: Sender<DaemonMsg>) -> u64 {
-        self.attach_with_permissions(subscriber, false)
+        self.attach_with_permissions(subscriber, false, false).0
     }
 
+    /// Makes `subscriber` the pane's controller, replaying the pane to it
+    /// first. Returns the controller's epoch and the gate its stream's
+    /// writer credits what it puts out back to.
     pub fn attach_with_permissions(
         &self,
         subscriber: Sender<DaemonMsg>,
         allow_remote_clipboard_write: bool,
-    ) -> u64 {
+        may_stall: bool,
+    ) -> (u64, Arc<OutputGate>) {
         // Asked before the state lock, not under it: the probe takes the pty
         // master's lock, and every other caller that holds both takes them in
         // this order.
         let foreground_command = self.has_foreground_command();
         let mut st = self.state.lock().unwrap();
-        let epoch = attach_subscriber_with_permissions(
+        let attached = attach_subscriber_with_permissions(
             &mut st,
             subscriber,
-            &self.gate,
+            may_stall,
             allow_remote_clipboard_write,
             foreground_command,
         );
@@ -2574,7 +2636,7 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        epoch
+        attached
     }
 
     /// Whether a program other than the shell is in the foreground, for
@@ -2650,9 +2712,11 @@ impl DaemonPane {
             Err(poisoned) => (poisoned.into_inner(), true),
         };
         if broken || st.subscriber_epoch == epoch {
-            st.subscriber = None;
+            // Its gate is let go of too, waking a reader parked on it.
+            if let Some(ctl) = st.subscriber.take() {
+                ctl.gate.reset();
+            }
             set_clipboard_permission(&mut st, false);
-            self.gate.reset();
         }
         !st.alive && st.subscriber.is_none()
     }
@@ -2676,11 +2740,7 @@ impl DaemonPane {
     /// A message for one observer alone, such as a refusal of what it sent.
     /// False once the pane has let it go.
     pub fn tell_observer(&self, observer_id: u64, msg: DaemonMsg) -> bool {
-        let st = self.state.lock().unwrap();
-        st.observers
-            .iter()
-            .find(|obs| obs.id == observer_id)
-            .is_some_and(|obs| obs.tx.send(msg).is_ok())
+        tell_observer(&mut self.state.lock().unwrap(), observer_id, msg)
     }
 
     pub fn unobserve(&self, observer_id: u64) {
@@ -2727,7 +2787,7 @@ impl DaemonPane {
                 LeaseRequest::Watch => {
                     st.lease_watch = true;
                     if st.lease.is_some() {
-                        tell_controller_lease(&st);
+                        tell_controller_lease(&mut st);
                     }
                     None
                 }
@@ -2838,10 +2898,6 @@ impl DaemonPane {
             session: st.agent_session.as_ref().and_then(|s| s.session_id.clone()),
             broken,
         }
-    }
-
-    pub fn gate(&self) -> Arc<OutputGate> {
-        self.gate.clone()
     }
 
     /// Write `bytes` to the pane's input and wait until the pty or channel
@@ -3888,7 +3944,7 @@ fn run_redraw_nudge(
 
 #[cfg(test)]
 fn attach_subscriber(st: &mut PaneState, subscriber: Sender<DaemonMsg>) -> u64 {
-    attach_subscriber_with_permissions(st, subscriber, &OutputGate::new(), false, false)
+    attach_subscriber_with_permissions(st, subscriber, false, false, false).0
 }
 
 /// The one place a pane's clipboard permission is decided. A pane that carries
@@ -3898,23 +3954,31 @@ fn set_clipboard_permission(st: &mut PaneState, controller_says: bool) {
     st.allow_remote_clipboard_write = st.clipboard_write_from_spec.unwrap_or(controller_says);
 }
 
-/// The new controller's gate starts from what its replay queued, under the
-/// state lock: output fanned out after the lock is released is the new
-/// stream's, and a reset done later would wipe its charge.
+/// The new controller's gate is a new one, and starts from what its replay
+/// queued, under the state lock: output fanned out after the lock is released
+/// is the new stream's. The controller it displaces keeps its own gate, which
+/// is let go of here, waking a reader parked on it.
 fn attach_subscriber_with_permissions(
     st: &mut PaneState,
     subscriber: Sender<DaemonMsg>,
-    gate: &OutputGate,
+    may_stall: bool,
     allow_remote_clipboard_write: bool,
     foreground_command: bool,
-) -> u64 {
+) -> (u64, Arc<OutputGate>) {
     st.subscriber_epoch += 1;
     st.lease_watch = false;
     set_clipboard_permission(st, allow_remote_clipboard_write);
-    gate.reset();
+    let gate = Arc::new(OutputGate::new());
     gate.add(replay_state(st, &subscriber, foreground_command));
-    st.subscriber = Some(subscriber);
-    st.subscriber_epoch
+    let displaced = st.subscriber.replace(Controller {
+        tx: subscriber,
+        gate: Arc::clone(&gate),
+        may_stall,
+    });
+    if let Some(displaced) = displaced {
+        displaced.gate.reset();
+    }
+    (st.subscriber_epoch, gate)
 }
 
 fn observe_subscriber(
@@ -7199,7 +7263,6 @@ mod tests {
             DaemonPane::spawn_reader(
                 Arc::new(Mutex::new(state)),
                 Arc::new(AtomicBool::new(shutting_down)),
-                Arc::new(OutputGate::new()),
                 Box::new(std::io::Cursor::new(b"\x1b]133;D;0\x07".to_vec())),
                 null_writer(),
                 || false,
@@ -7261,7 +7324,6 @@ mod tests {
             DaemonPane::spawn_reader(
                 Arc::new(Mutex::new(state)),
                 Arc::new(AtomicBool::new(false)),
-                Arc::new(OutputGate::new()),
                 Box::new(std::io::Cursor::new(output.to_vec())),
                 null_writer(),
                 || false,
@@ -7330,7 +7392,7 @@ mod tests {
         );
 
         let (tx, _rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
         assert!(
             read(&mut st, b"\x1b[c\x1b[?996n").is_empty(),
             "the client answers"
@@ -7344,7 +7406,7 @@ mod tests {
         );
         assert!(read(&mut st, b"\x1b[").is_empty());
         let (tx, _rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
         assert!(
             read(&mut st, b"c").is_empty(),
             "split across an attach, the client's"
@@ -7367,7 +7429,7 @@ mod tests {
 
         let mut st = test_state(true);
         let (tx, rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
 
         let mut sniffer = OscSniffer::new();
         let stream = concat!(
@@ -7566,7 +7628,7 @@ mod tests {
         let mut st = test_state(true);
         st.cwd = Some(PathBuf::from("/Users/alice"));
         let (tx, rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
 
         apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
 
@@ -7589,7 +7651,7 @@ mod tests {
         let mut st = test_state(true);
         st.cwd = Some(link.clone());
         let (tx, rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
 
         apply_probed_cwd(&mut st, Some(real.canonicalize().unwrap()));
 
@@ -7604,7 +7666,7 @@ mod tests {
         let mut st = test_state(true);
         st.cwd = Some(PathBuf::from("/Users/alice/dev/tty7"));
         let (tx, rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
 
         apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
 
@@ -7622,7 +7684,7 @@ mod tests {
         });
         st.cwd = None;
         let (tx, rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
 
         apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
 
@@ -7635,7 +7697,7 @@ mod tests {
         let mut st = test_state(true);
         st.cwd = Some(PathBuf::from("/work"));
         let (tx, rx) = mpsc::channel();
-        st.subscriber = Some(tx);
+        st.subscriber = Some(controller(tx));
 
         apply_probed_cwd(&mut st, None);
 
@@ -7692,7 +7754,7 @@ mod tests {
         st.ring.append(b"\x1b[?1049h\x1b[2Jthe agent's screen");
 
         let (tx, rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), false, true);
+        attach_subscriber_with_permissions(&mut st, tx, false, false, true);
 
         let replayed = drain(&rx);
         let prompt = replayed
@@ -7733,7 +7795,7 @@ mod tests {
         st.ring.append(b"\x1b[?1049hstranded alt screen");
 
         let (tx, rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), false, false);
+        attach_subscriber_with_permissions(&mut st, tx, false, false, false);
 
         assert!(
             drain(&rx).iter().any(|msg| matches!(
@@ -7919,6 +7981,21 @@ mod tests {
             rx.try_recv(),
             Ok(DaemonMsg::Exited { code: None })
         ));
+    }
+
+    /// A controller as an attach would put it in, for a test that sets the
+    /// state up by hand.
+    fn controller(tx: mpsc::Sender<DaemonMsg>) -> Controller {
+        Controller {
+            tx,
+            gate: Arc::new(OutputGate::new()),
+            may_stall: false,
+        }
+    }
+
+    /// The gate of the pane's controller, as its writer would credit it.
+    fn controller_gate(st: &PaneState) -> Arc<OutputGate> {
+        Arc::clone(&st.subscriber.as_ref().expect("a controller").gate)
     }
 
     fn drain(rx: &mpsc::Receiver<DaemonMsg>) -> Vec<DaemonMsg> {
@@ -8165,12 +8242,12 @@ mod tests {
         observe_subscriber(&mut st, observer_tx, Arc::new(OutputGate::new()), false);
         drain(&observer_rx);
 
-        let pane_gate = OutputGate::new();
+        let controller = controller_gate(&st);
         let chunk = vec![b'x'; 1024 * 1024];
         let sends = (OBSERVER_BUDGET / chunk.len() as i64) as usize + 2;
         for _ in 0..sends {
-            fan_out_output(&mut st, &chunk, Vec::new(), &pane_gate);
-            pane_gate.sub(chunk.len());
+            fan_out_output(&mut st, &chunk, Vec::new());
+            controller.sub(chunk.len());
         }
 
         assert!(
@@ -8208,7 +8285,7 @@ mod tests {
         let (observer_tx, observer_rx) = mpsc::channel();
         observe_subscriber(&mut st, observer_tx, Arc::new(OutputGate::new()), false);
 
-        fan_out_output(&mut st, b"tick", Vec::new(), &OutputGate::new());
+        fan_out_output(&mut st, b"tick", Vec::new());
         assert_eq!(st.observers.len(), 1, "the observer is still subscribed");
         assert!(
             observer_rx
@@ -8228,7 +8305,7 @@ mod tests {
 
         let chunk = vec![b'x'; 1024 * 1024];
         while !st.observers.is_empty() {
-            fan_out_output(&mut st, &chunk, Vec::new(), &OutputGate::new());
+            fan_out_output(&mut st, &chunk, Vec::new());
         }
         let last = observer_rx.try_iter().last();
         assert!(matches!(last, Some(DaemonMsg::Error(m)) if m == OBSERVER_BEHIND));
@@ -8236,6 +8313,257 @@ mod tests {
             observer_rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    /// A controller that stopped taking its stream is told why and let go at
+    /// its limit, rather than queueing the pane's output without end. Its
+    /// channel then closes, which is what ends its stream.
+    #[test]
+    fn a_controller_past_its_limit_is_told_and_let_go() {
+        let mut st = test_state(true);
+        let (tx, rx) = mpsc::channel();
+        attach_subscriber_with_permissions(&mut st, tx, false, true, false);
+        drain(&rx);
+        // Its writer has put nothing out; most of the limit is queued already.
+        let gate = controller_gate(&st);
+        gate.add((CONTROLLER_LIMIT - gate.queued_bytes()) as usize - 1024);
+
+        fan_out_output(&mut st, &[b'x'; 512], Vec::new());
+        assert!(st.subscriber.is_some(), "under the limit it stays");
+        fan_out_output(&mut st, &[b'y'; 1024], Vec::new());
+
+        assert!(st.subscriber.is_none(), "past its limit it is let go");
+        assert!(
+            !st.allow_remote_clipboard_write,
+            "with no controller, nobody may write the clipboard"
+        );
+        let got = drain(&rx);
+        assert!(
+            matches!(got.last(), Some(DaemonMsg::Error(m)) if m == CONTROLLER_BEHIND),
+            "it is told why, last: {got:?}"
+        );
+        assert!(
+            !got.iter()
+                .any(|m| matches!(m, DaemonMsg::Output(b) if b.starts_with(b"y"))),
+            "and the output that went past is not queued: {got:?}"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(
+            gate.queued_bytes() <= 0,
+            "its gate is let go of, so a reader parked on it moves on"
+        );
+        // With nobody attached the pane answers its program's queries itself.
+        st.modes.feed(b"\x1b[c");
+        assert_eq!(detached_queries(&mut st), vec![Query::DeviceAttributes]);
+    }
+
+    /// A status message is charged like output, so a controller that takes
+    /// nothing cannot be sent agent reports without end either.
+    #[test]
+    fn a_status_message_counts_against_a_controllers_limit() {
+        let mut st = test_state(true);
+        let (tx, rx) = mpsc::channel();
+        attach_subscriber(&mut st, tx);
+        drain(&rx);
+        let gate = controller_gate(&st);
+        gate.add((CONTROLLER_LIMIT - gate.queued_bytes()) as usize - 1);
+
+        notify(&mut st, DaemonMsg::Cwd(PathBuf::from("/tmp")));
+
+        assert!(st.subscriber.is_none());
+        assert!(matches!(
+            drain(&rx).last(),
+            Some(DaemonMsg::Error(m)) if m == CONTROLLER_BEHIND
+        ));
+    }
+
+    /// `tty7 run` piped into a pager someone stopped paging: never let go,
+    /// however far behind.
+    #[test]
+    fn a_controller_that_may_stall_is_never_let_go() {
+        let mut st = test_state(true);
+        let (tx, rx) = mpsc::channel();
+        attach_subscriber_with_permissions(&mut st, tx, true, false, false);
+        drain(&rx);
+        controller_gate(&st).add(CONTROLLER_LIMIT as usize * 2);
+
+        fan_out_output(&mut st, b"more", Vec::new());
+        notify(&mut st, DaemonMsg::Cwd(PathBuf::from("/tmp")));
+
+        assert!(st.subscriber.is_some());
+        let got = drain(&rx);
+        assert!(
+            got.contains(&DaemonMsg::Output(b"more".to_vec())),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|m| matches!(m, DaemonMsg::Error(_))),
+            "{got:?}"
+        );
+    }
+
+    /// A controller that takes nothing slows its pane's output down. The
+    /// reader waits on the backlog of whoever controls the pane now, not of a
+    /// controller that was displaced, so the backlog stays near the high
+    /// water rather than racing on to the limit, where the controller would
+    /// be let go.
+    #[cfg(unix)]
+    #[test]
+    fn a_controller_that_takes_nothing_slows_its_pane_down() {
+        let pane = DaemonPane::spawn(
+            91_201,
+            Some(PathBuf::from("/")),
+            flooded_pane_size(),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "stty -echo 2>/dev/null; exec yes 0123456789abcdef0123456789abcdef".into(),
+                ],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        // Displaced at once, and never drained either: a reader still
+        // waiting on its gate, which the displacement emptied, would not be
+        // held back at all.
+        let (first_tx, _first_rx) = mpsc::channel();
+        pane.attach_with_permissions(first_tx, false, false);
+        let (tx, _rx) = mpsc::channel();
+        let (_, gate) = pane.attach_with_permissions(tx, false, false);
+
+        let full = std::time::Instant::now() + Duration::from_secs(30);
+        while gate.queued_bytes() < OutputGate::HIGH_WATER && std::time::Instant::now() < full {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let at_high_water = gate.queued_bytes();
+        assert!(
+            at_high_water >= OutputGate::HIGH_WATER,
+            "the pane printed up to the high water: {at_high_water}"
+        );
+        std::thread::sleep(Duration::from_secs(4));
+        let later = gate.queued_bytes();
+        pane.kill();
+
+        assert!(
+            later - at_high_water < 4 * 1024 * 1024,
+            "and then slowed down: {at_high_water} then {later} four seconds on"
+        );
+        assert!(later < CONTROLLER_LIMIT);
+    }
+
+    /// Every message an observer is sent counts against its budget: status,
+    /// sizes and leases too, not output alone.
+    #[test]
+    fn whatever_an_observer_is_sent_counts_against_its_budget() {
+        type Send = fn(&mut PaneState, u64);
+        let sends: [(&str, Send); 4] = [
+            ("a status report", |st, _| {
+                notify(st, DaemonMsg::Cwd(PathBuf::from("/tmp")))
+            }),
+            ("a size", |st, _| resize_state(st, ws(100, 30))),
+            ("its lease", |st, id| {
+                lease_take(st, id, ws(40, 20), "phone".into());
+            }),
+            ("a refusal", |st, id| {
+                tell_observer(st, id, DaemonMsg::Error("read-only".into()));
+            }),
+        ];
+        for (what, send) in sends {
+            let mut st = test_state(true);
+            let (observer_tx, observer_rx) = mpsc::channel();
+            let gate = Arc::new(OutputGate::new());
+            let id = observe_subscriber(&mut st, observer_tx, gate.clone(), false);
+            drain(&observer_rx);
+            gate.add((OBSERVER_BUDGET - gate.queued_bytes()) as usize - 1);
+
+            send(&mut st, id);
+
+            assert!(
+                st.observers.is_empty(),
+                "{what} past the budget must let the observer go"
+            );
+            assert!(
+                matches!(observer_rx.try_iter().last(), Some(DaemonMsg::Error(m)) if m == OBSERVER_BEHIND),
+                "and it is told why, after {what}"
+            );
+        }
+    }
+
+    /// The controller a new attach displaces goes on crediting its own gate
+    /// as its writer puts out what it had queued; none of that is credited to
+    /// the new controller, whose count starts at its replay.
+    #[test]
+    fn a_displaced_controllers_backlog_is_not_credited_to_its_successor() {
+        let mut st = test_state(true);
+        let (first_tx, first_rx) = mpsc::channel();
+        let (_, first) = attach_subscriber_with_permissions(&mut st, first_tx, false, false, false);
+        fan_out_output(&mut st, &[b'o'; 4096], Vec::new());
+
+        let (next_tx, next_rx) = mpsc::channel();
+        let (_, next) = attach_subscriber_with_permissions(&mut st, next_tx, false, false, false);
+        let replay: i64 = drain(&next_rx).iter().map(|m| gated_len(m) as i64).sum();
+        assert_eq!(next.queued_bytes(), replay);
+
+        // The displaced writer drains its backlog.
+        for msg in drain(&first_rx) {
+            first.sub(gated_len(&msg));
+        }
+        assert_eq!(
+            next.queued_bytes(),
+            replay,
+            "what the displaced controller put out is not its successor's"
+        );
+        assert!(!Arc::ptr_eq(&first, &next));
+    }
+
+    /// A reader parked on a controller's gate moves on as soon as that
+    /// controller is displaced or let go, rather than waiting out the gate's
+    /// whole wait for a backlog nobody will drain.
+    #[test]
+    fn a_reader_parked_on_a_controllers_gate_moves_on_when_it_goes() {
+        type End = fn(&mut PaneState);
+        let ends: [(&str, End); 2] = [
+            ("displaced", |st| {
+                let (tx, rx) = mpsc::channel();
+                std::mem::forget(rx);
+                attach_subscriber(st, tx);
+            }),
+            ("let go at its limit", |st| {
+                let gate = controller_gate(st);
+                gate.add(CONTROLLER_LIMIT as usize);
+                fan_out_output(st, b"one more", Vec::new());
+            }),
+        ];
+        for (how, end) in ends {
+            let mut st = test_state(true);
+            let (tx, _rx) = mpsc::channel();
+            let (_, gate) = attach_subscriber_with_permissions(&mut st, tx, false, false, false);
+            gate.add(OutputGate::HIGH_WATER as usize);
+            let parked = {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    let t0 = std::time::Instant::now();
+                    gate.wait_below_high_water();
+                    t0.elapsed()
+                })
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            end(&mut st);
+            let waited = parked.join().unwrap();
+            assert!(
+                waited < OutputGate::MAX_WAIT - Duration::from_millis(500),
+                "a reader parked on a controller that was {how} waited {waited:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -8251,7 +8579,7 @@ mod tests {
         // The daemon's own writer puts the replay on the wire, as for a phone.
         let (mut client, server) = UnixStream::pair().unwrap();
         let writer =
-            crate::daemon::server::spawn_writer(observer_rx, server, observer_gate.clone());
+            crate::daemon::server::spawn_writer(0, observer_rx, server, observer_gate.clone());
         let mut replayed = 0;
         while replayed < RING_CAP {
             if let DaemonMsg::Snapshot(b) = DaemonMsg::read(&mut client).unwrap() {
@@ -8264,8 +8592,7 @@ mod tests {
         }
         assert_eq!(observer_gate.queued_bytes(), 0, "the replay is paid off");
 
-        let pane_gate = OutputGate::new();
-        fan_out_output(&mut st, b"live", Vec::new(), &pane_gate);
+        fan_out_output(&mut st, b"live", Vec::new());
         assert_eq!(st.observers.len(), 1, "the observer is still subscribed");
         assert_eq!(
             DaemonMsg::read(&mut client).unwrap(),
@@ -8281,11 +8608,9 @@ mod tests {
     fn a_controller_gate_is_charged_for_its_replay() {
         let mut st = test_state(true);
         st.ring.append(b"screen");
-        let gate = OutputGate::new();
-        gate.add(123);
         let (tx, rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &gate, false, false);
-        assert_eq!(gate.queued_bytes(), b"screen".len() as i64);
+        let (_, gate) = attach_subscriber_with_permissions(&mut st, tx, false, false, false);
+        assert!(gate.queued_bytes() >= b"screen".len() as i64);
         while let Ok(msg) = rx.try_recv() {
             gate.sub(gated_len(&msg));
         }
@@ -8300,13 +8625,11 @@ mod tests {
         observe_subscriber(&mut st, observer_tx, observer_gate.clone(), false);
         drain(&observer_rx);
 
-        let pane_gate = OutputGate::new();
         let chunk = vec![b'y'; 1024 * 1024];
         let sends = (OBSERVER_BUDGET / chunk.len() as i64) as usize * 3;
         let mut got = 0usize;
         for _ in 0..sends {
-            fan_out_output(&mut st, &chunk, Vec::new(), &pane_gate);
-            pane_gate.sub(chunk.len());
+            fan_out_output(&mut st, &chunk, Vec::new());
             while let Ok(DaemonMsg::Output(b)) = observer_rx.try_recv() {
                 observer_gate.sub(b.len());
                 got += b.len();
@@ -8327,10 +8650,9 @@ mod tests {
         attach_subscriber(&mut st, controller_tx);
         drain(&controller_rx);
 
-        let pane_gate = OutputGate::new();
-        fan_out_output(&mut st, b"old-width bytes", Vec::new(), &pane_gate);
+        fan_out_output(&mut st, b"old-width bytes", Vec::new());
         resize_state(&mut st, ws(120, 30));
-        fan_out_output(&mut st, b"new-width bytes", Vec::new(), &pane_gate);
+        fan_out_output(&mut st, b"new-width bytes", Vec::new());
 
         match controller_rx.try_recv().unwrap() {
             DaemonMsg::Output(b) => assert_eq!(b, b"old-width bytes"),
@@ -8572,7 +8894,7 @@ mod tests {
 
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
 
         let probes_taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let taken = probes_taken.clone();
@@ -8588,7 +8910,6 @@ mod tests {
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(Chunks(
                 [
                     b"\x1b]133;C;ssh box\x07".to_vec(),
@@ -8636,14 +8957,13 @@ mod tests {
     fn reader_eof_with_subscriber_sends_exited_not_on_dead() {
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
         let dead = Arc::new(AtomicBool::new(false));
         let dead_flag = dead.clone();
 
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(b"tail".to_vec())),
             null_writer(),
             || false,
@@ -8739,12 +9059,11 @@ mod tests {
             })));
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
 
         let reader = DaemonPane::spawn_reader(
             state,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(DelayedTailReader {
                 released,
                 tail: std::io::Cursor::new(b"final output".to_vec()),
@@ -8812,7 +9131,7 @@ mod tests {
     ) {
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
         (
             Arc::new(Mutex::new(Some(
                 Box::new(InertMaster) as Box<dyn MasterPty + Send>
@@ -8846,7 +9165,6 @@ mod tests {
         let _reader = DaemonPane::spawn_reader(
             state.clone(),
             shutting_down.clone(),
-            Arc::new(OutputGate::new()),
             Box::new(NeverEofReader),
             null_writer(),
             || false,
@@ -8884,7 +9202,6 @@ mod tests {
         let reader = DaemonPane::spawn_reader(
             state.clone(),
             shutting_down.clone(),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::empty()),
             null_writer(),
             || false,
@@ -8926,7 +9243,7 @@ mod tests {
 
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
 
         // A writer we can read back, to prove the query reply reached the PTY.
         #[derive(Clone)]
@@ -8954,7 +9271,6 @@ mod tests {
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(stream.into_bytes())),
             writer.clone(),
             || false,
@@ -9002,7 +9318,7 @@ mod tests {
         let mut st = test_state(true);
         st.clipboard_write_from_spec = Some(true);
         let (tx, _rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), false, false);
+        attach_subscriber_with_permissions(&mut st, tx, false, false, false);
         assert!(st.allow_remote_clipboard_write);
 
         // And a profile that says no is not something an attaching client can
@@ -9010,17 +9326,17 @@ mod tests {
         let mut st = test_state(true);
         st.clipboard_write_from_spec = Some(false);
         let (tx, _rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), true, false);
+        attach_subscriber_with_permissions(&mut st, tx, false, true, false);
         assert!(!st.allow_remote_clipboard_write);
 
         // A pane with no spec of its own — everything on a remote
         // `tty7-server` — is exactly as permitted as its controller says.
         let mut st = test_state(true);
         let (tx, _rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), true, false);
+        attach_subscriber_with_permissions(&mut st, tx, false, true, false);
         assert!(st.allow_remote_clipboard_write);
         let (tx, _rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), false, false);
+        attach_subscriber_with_permissions(&mut st, tx, false, false, false);
         assert!(!st.allow_remote_clipboard_write);
     }
 
@@ -9033,13 +9349,7 @@ mod tests {
         let (observer_tx, observer_rx) = mpsc::channel();
         {
             let mut st = state.lock().unwrap();
-            attach_subscriber_with_permissions(
-                &mut st,
-                controller_tx,
-                &OutputGate::new(),
-                true,
-                false,
-            );
+            attach_subscriber_with_permissions(&mut st, controller_tx, false, true, false);
             observe_subscriber(&mut st, observer_tx, Arc::new(OutputGate::new()), false);
         }
         drain(&controller_rx);
@@ -9055,7 +9365,6 @@ mod tests {
         DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(stream.into_bytes())),
             null_writer(),
             || false,
@@ -9136,7 +9445,6 @@ mod tests {
         DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(stream.into_bytes())),
             writer.clone(),
             || false,
@@ -9170,12 +9478,11 @@ mod tests {
     fn reader_forwards_graphics_deletes() {
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
 
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(b"x\x1b_Ga=d,d=A\x1b\\y".to_vec())),
             null_writer(),
             || false,
@@ -9221,13 +9528,12 @@ mod tests {
         {
             let mut st = state.lock().unwrap();
             st.cwd = Some(PathBuf::from("/Users/alice"));
-            st.subscriber = Some(sub_tx);
+            st.subscriber = Some(controller(sub_tx));
         }
 
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(b"alice@host ~ % ".to_vec())),
             null_writer(),
             || false,
@@ -9259,7 +9565,6 @@ mod tests {
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(Vec::new())),
             null_writer(),
             || false,
@@ -9286,7 +9591,6 @@ mod tests {
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(true)),
-            Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(Vec::new())),
             null_writer(),
             || false,
@@ -9310,7 +9614,7 @@ mod tests {
     fn death_reporter_notifies_once_across_racing_callers() {
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
-        state.lock().unwrap().subscriber = Some(sub_tx);
+        state.lock().unwrap().subscriber = Some(controller(sub_tx));
         let shutting_down = AtomicBool::new(false);
         let calls = Arc::new(AtomicBool::new(false));
         let calls_flag = calls.clone();
@@ -9886,7 +10190,6 @@ mod tests {
             let handle = DaemonPane::spawn_reader(
                 state,
                 Arc::new(AtomicBool::new(false)),
-                Arc::new(OutputGate::new()),
                 // Plain output, no prompt marks: only the interval or the
                 // group can trigger a probe.
                 Box::new(Chunks(
@@ -9958,7 +10261,7 @@ mod tests {
     fn a_reattach_after_the_first_paint_left_the_ring_makes_the_program_repaint() {
         let mut st = state_running_a_long_lived_program();
         let (tx, _rx) = mpsc::channel();
-        attach_subscriber_with_permissions(&mut st, tx, &OutputGate::new(), false, true);
+        attach_subscriber_with_permissions(&mut st, tx, false, false, true);
 
         let transient = redraw_nudge(&mut st, true, std::time::Instant::now())
             .expect("the screen the program painted is gone from the ring");
@@ -10242,7 +10545,7 @@ mod tests {
     fn output_keeps_flowing_while_a_large_input_waits_and_a_clipboard_query_is_owed() {
         let pane = a_pane_printing_queries_that_never_reads(91_102, CLIPBOARD_READ);
         let (tx, rx) = mpsc::channel();
-        pane.attach_with_permissions(tx, true);
+        pane.attach_with_permissions(tx, true, false);
 
         let before = ticks_in(&output_until(&rx, STILL_PRINTING, Duration::from_secs(10)));
         assert!(
