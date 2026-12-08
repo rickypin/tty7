@@ -16,6 +16,7 @@ mod history;
 mod hold;
 pub(crate) mod images;
 pub mod input;
+mod link_hunt;
 mod link_probe;
 pub(crate) mod link_url;
 mod local_fs;
