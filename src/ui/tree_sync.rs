@@ -2272,7 +2272,7 @@ pub(crate) fn park_ssh_while_pulling(
 
 /// Whether this window's layout is still on its way: a pull is out, one is
 /// owed a retry, or tabs are already waiting on one.
-fn layout_is_pending(cx: &mut App, client_ws: WorkspaceId) -> bool {
+pub(crate) fn layout_is_pending(cx: &mut App, client_ws: WorkspaceId) -> bool {
     cx.default_global::<TreeSync>()
         .windows
         .get(&client_ws)

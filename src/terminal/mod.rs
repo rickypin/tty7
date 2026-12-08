@@ -32,6 +32,8 @@ mod smart_select;
 mod typeahead;
 pub mod view;
 
+#[cfg(test)]
+pub(crate) use remote::attach_refusal_for_test;
 pub(crate) use remote::notify_desktop;
 #[cfg(target_os = "windows")]
 pub(crate) use remote::toast_activated;

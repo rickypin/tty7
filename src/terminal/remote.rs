@@ -112,6 +112,8 @@ struct ReaderSignals {
     osc_notes: OscNotes,
     clipboard_write_busy: Arc<AtomicBool>,
     lease: Arc<Mutex<Option<String>>>,
+    /// See [`RemoteTerminal::link_death`].
+    link_death: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     /// Whether this pane's pty is one a conhost renders into, and so whether
     /// the reader puts back the cursor a repaint parked. Decided per pane from
     /// its [`PtySource`], and shared rather than copied because the reader can
@@ -654,6 +656,8 @@ pub struct RemoteTerminal {
     /// Who runs this pane at their own size — a phone, by the name it paired
     /// under — while the daemon says so. See [`Self::take_back`].
     lease: Arc<Mutex<Option<String>>>,
+    /// See [`Self::link_death`].
+    link_death: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     route: PaneRoute,
     proxy: EventProxy,
     reader_thread: Option<JoinHandle<()>>,
@@ -968,6 +972,9 @@ impl RemoteTerminal {
 
         self.exited_flag.store(false, Ordering::SeqCst);
         self.exited = false;
+        if let Ok(mut death) = self.link_death.lock() {
+            *death = None;
+        }
         {
             use alacritty_terminal::vte::ansi::Handler as _;
             let mut term = self.term.lock();
@@ -1008,6 +1015,7 @@ impl RemoteTerminal {
                 osc_notes: self.osc_notes.clone(),
                 clipboard_write_busy: self.clipboard_write_busy.clone(),
                 lease: self.lease.clone(),
+                link_death: self.link_death.clone(),
                 // Deliberately the pane's existing answer rather than one
                 // rebuilt from `route`: the pty on the far side is the same pty
                 // it was before the link dropped, and only this value still
@@ -1119,6 +1127,7 @@ impl RemoteTerminal {
         let local_conpty = Arc::new(AtomicBool::new(pty == PtySource::LocalConpty));
         let color_scheme_updates = Arc::new(AtomicBool::new(false));
         let replay_settled = Arc::new(AtomicBool::new(false));
+        let link_death = Arc::new(Mutex::new(None));
         let reader_thread = Self::spawn_reader(
             term.clone(),
             proxy.clone(),
@@ -1144,6 +1153,7 @@ impl RemoteTerminal {
                 osc_notes: osc_notes.clone(),
                 clipboard_write_busy: clipboard_write_busy.clone(),
                 lease: lease.clone(),
+                link_death: link_death.clone(),
                 local_conpty: local_conpty.clone(),
                 color_scheme_updates: color_scheme_updates.clone(),
                 replay_settled: replay_settled.clone(),
@@ -1187,6 +1197,7 @@ impl RemoteTerminal {
             note_budget: Mutex::default(),
             clipboard_write_busy,
             lease,
+            link_death,
             route: PaneRoute::Local,
             proxy,
             reader_thread: Some(reader_thread),
@@ -1266,6 +1277,7 @@ impl RemoteTerminal {
                     osc_notes,
                     clipboard_write_busy,
                     lease,
+                    link_death,
                     local_conpty,
                     color_scheme_updates,
                     replay_settled,
@@ -1342,6 +1354,9 @@ impl RemoteTerminal {
                     // and this line is the only record of which way it was.
                     if let Some(reason) = reason {
                         log::warn!("a pane's link died: {reason}");
+                        if let Ok(mut death) = link_death.lock() {
+                            *death = Some((std::time::Instant::now(), reason.to_string()));
+                        }
                     }
                     term.lock().exit();
                     exited_flag.store(true, Ordering::SeqCst);
@@ -1350,6 +1365,11 @@ impl RemoteTerminal {
                 };
 
                 let mut out_batch: Vec<u8> = Vec::new();
+                // The last complaint the daemon sent on this link, and when.
+                // A daemon that gives up on a client says why in an `Error`
+                // frame and then closes the link, so the EOF that follows is
+                // reported with it rather than as a bare "closed".
+                let mut last_word: Option<(std::time::Instant, String)> = None;
 
                 // Whether this chunk ends with the title the pane is showing
                 // belonging to a command that has finished. The emulator has
@@ -1861,6 +1881,11 @@ impl RemoteTerminal {
                                 teardown(None);
                                 break 'main;
                             }
+                            DaemonMsg::Error(m) => {
+                                flush_batch!();
+                                log::warn!("a pane's daemon reported: {m}");
+                                last_word = Some((std::time::Instant::now(), m));
+                            }
                             _ => {}
                         }
                     }
@@ -1911,7 +1936,10 @@ impl RemoteTerminal {
                     let tr0 = trace.then(std::time::Instant::now);
                     match stream.read(&mut scratch) {
                         Ok(0) => {
-                            teardown(Some("the far end closed it (EOF)"));
+                            teardown(Some(&with_last_word(
+                                "the far end closed it (EOF)",
+                                last_word.take(),
+                            )));
                             break;
                         }
                         Ok(n) => {
@@ -1935,7 +1963,13 @@ impl RemoteTerminal {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(e) => {
-                            teardown(Some(&format!("read failed: {e}")));
+                            // A daemon that closes a link with input of ours
+                            // still unread resets it rather than ending it,
+                            // after what it said last has been read here.
+                            teardown(Some(&with_last_word(
+                                &format!("read failed: {e}"),
+                                last_word.take(),
+                            )));
                             break;
                         }
                     }
@@ -1952,6 +1986,22 @@ impl RemoteTerminal {
 
     pub fn child_exited(&self) -> bool {
         self.child_exited.load(Ordering::SeqCst)
+    }
+
+    /// Whether this pane's link goes straight to the local daemon (not
+    /// through a remote host's tunnel).
+    pub fn is_local_link(&self) -> bool {
+        self.route.is_local()
+    }
+
+    /// When and why the current link died, when it died for a reason other
+    /// than the child exiting: a read error, an undecodable frame, or the
+    /// daemon closing it — with what the daemon said last, when it said
+    /// anything. `None` while the link is up, after the child exited, after
+    /// this side let go of the link on purpose, and once a relink adopts a new
+    /// link.
+    pub fn link_death(&self) -> Option<(std::time::Instant, String)> {
+        self.link_death.lock().ok().and_then(|d| d.clone())
     }
 
     /// Whether the current link's replay is over: the reader has read past
@@ -2781,6 +2831,15 @@ impl std::fmt::Display for AttachRefused {
 
 impl std::error::Error for AttachRefused {}
 
+/// The error a refused `Attach` comes back as, for a test standing in for the
+/// daemon.
+#[cfg(test)]
+pub(crate) fn attach_refusal_for_test(message: &str) -> anyhow::Error {
+    anyhow::Error::new(AttachRefused {
+        message: message.to_string(),
+    })
+}
+
 /// Whether `err` is an `Attach` the daemon explicitly refused. Retrying one of
 /// these can only produce the same refusal.
 pub fn attach_refused(err: &anyhow::Error) -> bool {
@@ -3609,6 +3668,17 @@ fn local_daemon_answers() -> bool {
         return false;
     }
     matches!(DaemonMsg::read(&mut stream), Ok(DaemonMsg::Version(_)))
+}
+
+/// How a link died, with what the daemon said on it last, if it said anything.
+fn with_last_word(how: &str, last_word: Option<(std::time::Instant, String)>) -> String {
+    match last_word {
+        Some((at, said)) => format!(
+            "{how} {:.1}s after saying: {said}",
+            at.elapsed().as_secs_f64()
+        ),
+        None => how.to_string(),
+    }
 }
 
 fn connect_routed(route: &PaneRoute) -> anyhow::Result<Stream> {
