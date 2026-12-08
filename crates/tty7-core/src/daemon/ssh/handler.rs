@@ -18,8 +18,9 @@ pub struct ClientHandler {
     pub skip_banner: bool,
     pub broker: Arc<PromptBroker>,
     pub remote_forwards: RemoteForwardTable,
-    /// Why the last `check_server_key` refused the key, for the caller to put
-    /// at the top of the handshake error instead of russh's `unknown key`.
+    /// Why `check_server_key` refused the key (the first reason, should there be
+    /// more), for the caller to put at the top of the handshake error instead
+    /// of russh's `Unknown server key`.
     pub host_key_rejection: Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -113,7 +114,7 @@ impl ClientHandler {
     fn unreadable_reason(&self, path: &std::path::Path, error: &str) -> String {
         format!(
             "host key check for {}:{} stopped: the known_hosts file {} could not be read: {error}. \
-             Make that file readable and connect again.",
+             Check that this path is a file you can read, then connect again.",
             self.host,
             self.port,
             path.display()
@@ -122,7 +123,7 @@ impl ClientHandler {
 
     fn revoked_reason(&self) -> String {
         format!(
-            "host key check for {}:{} refused the server's key: it is marked @revoked in known_hosts",
+            "host key check for {}:{} refused the server's key: it is marked @revoked in a known_hosts file",
             self.host, self.port
         )
     }

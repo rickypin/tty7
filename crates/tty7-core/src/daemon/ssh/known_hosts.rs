@@ -23,7 +23,8 @@ pub enum HostKeyStatus {
         known_algorithm: String,
     },
     Revoked,
-    /// The user's known_hosts is there but could not be read.
+    /// The user's known_hosts could not be read, for a reason other than its
+    /// not being there.
     Unreadable {
         path: PathBuf,
         error: String,

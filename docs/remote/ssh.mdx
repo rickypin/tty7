@@ -198,9 +198,10 @@ a **Remember (keychain)** option where it makes sense.
 
 Host keys are verified against `known_hosts` by default. The system-wide
 `/etc/ssh/ssh_known_hosts` (`%PROGRAMDATA%\ssh\ssh_known_hosts` on Windows) is
-read too, with the user's file first, and is never written to. If the user's
-`known_hosts` exists but cannot be read, the connection stops and says which
-file it could not read and why. A first connection asks
+read too, after the user's file, and is never written to: a key either file
+lists is trusted, and one either file marks `@revoked` is refused. While host
+keys are verified, a user's `known_hosts` that exists but cannot be read stops
+the connection, and the error says which file and why. A first connection asks
 you to confirm the fingerprint; a **changed** key is a much louder prompt that
 makes you type `yes` to override, because that is what a changed key deserves.
 

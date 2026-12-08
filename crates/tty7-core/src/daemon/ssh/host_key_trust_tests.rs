@@ -2,9 +2,10 @@
 //! or badly encoded one does, and what the user is told when a host key is
 //! refused.
 //!
-//! The end-to-end checks point `HOME` at a fresh directory for the length of a
-//! test and hold [`HOME_LOCK`] meanwhile, so two of them in one process (plain
-//! `cargo test`) take turns; nextest runs each test in its own process anyway.
+//! The end-to-end checks point the home directory at a fresh one for the
+//! length of a test and hold [`HOME_LOCK`] meanwhile, so two of them in one
+//! process (plain `cargo test`) take turns; nextest runs each test in its own
+//! process anyway.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -172,6 +173,22 @@ fn a_directory_where_the_users_file_should_be_is_unreadable() {
 }
 
 #[test]
+fn an_unreadable_users_file_is_not_outvoted_by_the_system_file() {
+    let f = Files::new();
+    let user = f.dir_named("known_hosts");
+    let system = f.write(
+        "ssh_known_hosts",
+        format!("example.com {KEY_A}\n").as_bytes(),
+    );
+    match status(Some(&user), &[system], "example.com", 22, KEY_A) {
+        HostKeyStatus::Unreadable { path, .. } => assert_eq!(path, user),
+        other => panic!(
+            "the user's file might revoke or contradict what the system file trusts: got {other:?}"
+        ),
+    }
+}
+
+#[test]
 fn unreadable_is_refused_only_when_verification_is_on() {
     let unreadable = HostKeyStatus::Unreadable {
         path: PathBuf::from("/home/u/.ssh/known_hosts"),
@@ -266,6 +283,27 @@ fn a_key_that_contradicts_the_system_file_is_a_changed_key() {
         HostKeyStatus::Changed {
             old_fingerprint_sha256: known_hosts::fingerprint_sha256(&key(KEY_B)),
         }
+    );
+}
+
+#[test]
+fn a_key_both_files_contradict_is_reported_against_the_users_entry() {
+    let third = PrivateKey::from(Ed25519Keypair::from_seed(&[3; 32]))
+        .public_key()
+        .to_openssh()
+        .expect("encode a third key");
+    let f = Files::new();
+    let user = f.write("known_hosts", format!("example.com {KEY_B}\n").as_bytes());
+    let system = f.write(
+        "ssh_known_hosts",
+        format!("example.com {third}\n").as_bytes(),
+    );
+    assert_eq!(
+        status(Some(&user), &[system], "example.com", 22, KEY_A),
+        HostKeyStatus::Changed {
+            old_fingerprint_sha256: known_hosts::fingerprint_sha256(&key(KEY_B)),
+        },
+        "the user's file is read first, so its entry is the one the prompt shows"
     );
 }
 
@@ -463,10 +501,15 @@ fn overriding_a_changed_key_keeps_every_other_byte() {
 
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
-/// `HOME` pointed at a fresh directory with an empty `.ssh`, until drop.
+/// The variables `known_hosts::default_path` reads the home directory from:
+/// `HOME` on Unix, `USERPROFILE` elsewhere. Both are set, so the tests below
+/// read the scratch file on either.
+const HOME_VARS: [&str; 2] = ["HOME", "USERPROFILE"];
+
+/// The home directory pointed at a fresh one with an empty `.ssh`, until drop.
 struct Home {
     dir: tempfile::TempDir,
-    old: Option<OsString>,
+    old: [Option<OsString>; 2],
     _turn: MutexGuard<'static, ()>,
 }
 
@@ -475,10 +518,14 @@ impl Home {
         let turn = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("scratch home");
         std::fs::create_dir(dir.path().join(".ssh")).expect("make .ssh");
-        let old = std::env::var_os("HOME");
-        // SAFETY: HOME_LOCK keeps the other tests in this file from touching
-        // the environment meanwhile, and nextest gives each test a process.
-        unsafe { std::env::set_var("HOME", dir.path()) };
+        let old = HOME_VARS.map(std::env::var_os);
+        // SAFETY: nextest, which scripts/test.sh and CI use, runs each test in
+        // a process of its own. Under a plain `cargo test`, HOME_LOCK keeps
+        // only this file's tests apart: another test reading the environment
+        // at the same moment is a data race, and may see the scratch home.
+        for var in HOME_VARS {
+            unsafe { std::env::set_var(var, dir.path()) };
+        }
         Home {
             dir,
             old,
@@ -494,10 +541,12 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         // SAFETY: as in `Home::new`; the lock is still held here.
-        unsafe {
-            match &self.old {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
+        for (var, old) in HOME_VARS.iter().zip(&self.old) {
+            unsafe {
+                match old {
+                    Some(v) => std::env::set_var(var, v),
+                    None => std::env::remove_var(var),
+                }
             }
         }
     }
