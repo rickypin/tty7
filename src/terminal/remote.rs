@@ -2296,6 +2296,13 @@ impl RemoteTerminal {
         local_daemon_answers()
     }
 
+    /// Which daemon process serves panes on this machine right now, by the
+    /// instance id its pane socket answers `Version` with. `None` when nothing
+    /// answers within a second, or the daemon predates the field.
+    pub fn local_pane_daemon_instance() -> Option<String> {
+        local_pane_daemon_instance()
+    }
+
     pub fn kill_pane(pane_id: u64) {
         Self::kill_pane_on(&PaneRoute::Local, pane_id)
     }
@@ -3668,6 +3675,19 @@ fn local_daemon_answers() -> bool {
         return false;
     }
     matches!(DaemonMsg::read(&mut stream), Ok(DaemonMsg::Version(_)))
+}
+
+fn local_pane_daemon_instance() -> Option<String> {
+    use std::io::Write as _;
+
+    let mut stream = transport::connect().ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    ClientMsg::Version.encode(&mut stream).ok()?;
+    stream.flush().ok()?;
+    match DaemonMsg::read(&mut stream) {
+        Ok(DaemonMsg::Version(version)) if !version.instance.is_empty() => Some(version.instance),
+        _ => None,
+    }
 }
 
 /// How a link died, with what the daemon said on it last, if it said anything.

@@ -20,6 +20,11 @@ pub struct LocalLink {
     /// talking to the daemon it talks to now. A pane link that died before it
     /// died with an earlier daemon, whose pane ids name nothing here.
     instance_since: Option<std::time::Instant>,
+    /// The daemon process serving panes, by the instance its pane socket
+    /// answered with when the control link last came up. Normally the same
+    /// process as the control link's; `TTY7_CONTROL_SOCK` can point the two at
+    /// different daemons, and then only this says the pane daemon was replaced.
+    pane_instance: Option<String>,
     backoff: Backoff,
     next_attempt: Option<std::time::Instant>,
     attempting: bool,
@@ -124,13 +129,18 @@ impl LocalLink {
         cx.spawn(async move |cx| {
             let connected = cx
                 .background_executor()
-                .spawn(async move { connect_blocking() })
+                .spawn(async move {
+                    connect_blocking().map(|client| {
+                        let panes = crate::terminal::RemoteTerminal::local_pane_daemon_instance();
+                        (client, panes)
+                    })
+                })
                 .await;
             cx.update(|cx| {
                 let link = cx.default_global::<LocalLink>();
                 link.attempting = false;
                 match connected {
-                    Ok(client) => {
+                    Ok((client, pane_instance)) => {
                         log::info!("control link to the local daemon is up");
                         // A daemon that died and came back is a *new process*
                         // whose registry knows nothing about the panes this
@@ -163,6 +173,7 @@ impl LocalLink {
                         };
                         let link = cx.default_global::<LocalLink>();
                         link.client = Some(client);
+                        link.pane_instance = pane_instance;
                         link.backoff.reset();
                         link.next_attempt = None;
                         // Whatever this process held went down with the old
@@ -907,8 +918,51 @@ type RelinkDialer = std::sync::Arc<
         + Sync,
 >;
 
-fn dial_local_daemon() -> RelinkDialer {
-    std::sync::Arc::new(|pane_id, size, cell_w, cell_h| {
+/// A relink found another daemon process serving panes than the one this
+/// process last saw: the pane id names nothing, or another pane, there.
+#[derive(Debug)]
+struct PaneDaemonReplaced {
+    was: String,
+    now: String,
+}
+
+impl std::fmt::Display for PaneDaemonReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the local pane daemon is another process now ({} → {})",
+            self.was, self.now
+        )
+    }
+}
+
+impl std::error::Error for PaneDaemonReplaced {}
+
+fn pane_daemon_replaced(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<PaneDaemonReplaced>().is_some())
+}
+
+/// Whether the pane daemon answering now is the one `expected` names. Not
+/// knowing either side is no evidence of a change: a daemon too old to name
+/// itself, or one that did not answer the question (the `Attach` behind it
+/// then fails on its own).
+fn same_pane_daemon(expected: Option<&str>, now: Option<&str>) -> bool {
+    match (expected, now) {
+        (Some(expected), Some(now)) => expected == now,
+        _ => true,
+    }
+}
+
+fn dial_local_daemon(expected: Option<String>) -> RelinkDialer {
+    std::sync::Arc::new(move |pane_id, size, cell_w, cell_h| {
+        let now = crate::terminal::RemoteTerminal::local_pane_daemon_instance();
+        if !same_pane_daemon(expected.as_deref(), now.as_deref()) {
+            return Err(anyhow::Error::new(PaneDaemonReplaced {
+                was: expected.clone().unwrap_or_default(),
+                now: now.unwrap_or_default(),
+            }));
+        }
         crate::terminal::RemoteTerminal::open_relink(
             &crate::terminal::PaneRoute::Local,
             pane_id,
@@ -920,7 +974,8 @@ fn dial_local_daemon() -> RelinkDialer {
 }
 
 fn pump_local_relinks(cx: &mut App) {
-    pump_local_relinks_with(cx, &dial_local_daemon());
+    let expected = cx.default_global::<LocalLink>().pane_instance.clone();
+    pump_local_relinks_with(cx, &dial_local_daemon(expected));
 }
 
 fn pump_local_relinks_with(cx: &mut App, dial: &RelinkDialer) {
@@ -1046,6 +1101,11 @@ fn relink_local_pane(
                          dropping the answer"
                     );
                     RelinkOutcome::Stale
+                }
+                Err(e) if pane_daemon_replaced(&e) => {
+                    view.update(cx, |view, _| view.abandon_relink());
+                    log::warn!("not asking for pane {pane_id} back: {e}");
+                    RelinkOutcome::Refused
                 }
                 Err(e) if crate::terminal::attach_refused(&e) => {
                     view.update(cx, |view, _| view.abandon_relink());
@@ -1580,6 +1640,29 @@ mod relink_tests {
     }
 
     #[test]
+    fn only_a_pane_daemon_known_to_differ_counts_as_replaced() {
+        assert!(same_pane_daemon(Some("a"), Some("a")));
+        assert!(!same_pane_daemon(Some("a"), Some("b")));
+        assert!(
+            same_pane_daemon(None, Some("b")),
+            "nothing recorded is no evidence"
+        );
+        assert!(
+            same_pane_daemon(Some("a"), None),
+            "no answer is no evidence: the Attach fails on its own"
+        );
+        let e = anyhow::Error::new(PaneDaemonReplaced {
+            was: "a".into(),
+            now: "b".into(),
+        })
+        .context("relink pane 3");
+        assert!(pane_daemon_replaced(&e));
+        assert!(!pane_daemon_replaced(&anyhow::anyhow!(
+            "connection refused"
+        )));
+    }
+
+    #[test]
     fn panes_are_kept_apart() {
         let (mut dead, died, l) = setup();
         let t = died + RELINK_GRACE;
@@ -1845,6 +1928,55 @@ mod relink_gpui_tests {
         vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
         vcx.run_until_parked();
         assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// The pane socket answers for another daemon process than the one this
+    /// process saw: the pane is given up on, not asked for by an id that
+    /// names nothing — or somebody else's shell — there.
+    #[gpui::test]
+    fn a_pane_daemon_that_was_replaced_is_not_asked(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let asked = Arc::new(Mutex::new(0usize));
+        let counted = asked.clone();
+        let dial: RelinkDialer = Arc::new(move |_, _, _, _| {
+            *counted.lock().unwrap() += 1;
+            Err(anyhow::Error::new(PaneDaemonReplaced {
+                was: "a".into(),
+                now: "b".into(),
+            }))
+        });
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        for _ in 0..3 {
+            vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+            vcx.run_until_parked();
+        }
+        assert_eq!(*asked.lock().unwrap(), 1);
+        vcx.update(|_, cx| assert!(!view.read(cx).wants_local_relink()));
+    }
+
+    /// A window whose layout is being pulled is about to be rebuilt, panes
+    /// and all; the rebuild attaches what it puts up.
+    #[gpui::test]
+    fn a_window_being_rebuilt_is_left_to_the_rebuild(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        vcx.update(|_, cx| {
+            let ws = app.read(cx).workspace;
+            crate::ui::tree_sync::mark_pulling_for_test(cx, ws);
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0);
     }
 
     /// Exited is the end of a pane, not a dropped link: nothing asks for it.
