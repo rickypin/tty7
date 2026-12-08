@@ -5063,6 +5063,35 @@ mod tests {
         }
     }
 
+    /// Input sent to a pane that was killed is refused at once, rather than
+    /// handed to a writer whose program is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_pane_refuses_input_at_once() {
+        let pane = DaemonPane::spawn(
+            1,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec sleep 60".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        pane.kill();
+        let started = std::time::Instant::now();
+        let err = pane.write_input(b"after\n").expect_err("refused");
+        assert!(err.to_string().contains("the pane has ended"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(pane.queue_input(b"more").is_err());
+    }
+
     #[test]
     fn a_hook_report_counts_only_from_inside_the_pane() {
         let (tx, rx) = mpsc::channel();

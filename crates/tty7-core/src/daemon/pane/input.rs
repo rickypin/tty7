@@ -753,4 +753,23 @@ mod tests {
         input.close();
         pipe.give(usize::MAX / 2);
     }
+
+    #[test]
+    fn input_given_up_on_no_longer_counts_against_the_limit() {
+        let pipe = Pipe::new(0);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        input.queue(&vec![b'a'; CHUNK], false).unwrap();
+        let err = input
+            .write(&vec![b'b'; MAX_PENDING - CHUNK], false, SHORT)
+            .expect_err("stalled behind the first");
+        assert!(err.to_string().contains("0 of"), "{err}");
+        input
+            .queue(&vec![b'c'; 2 * CHUNK], false)
+            .expect("the input given up on is out of the queue");
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        let taken = pipe.taken();
+        assert_eq!(taken.len(), 3 * CHUNK);
+        assert!(!taken.contains(&b'b'));
+    }
 }
