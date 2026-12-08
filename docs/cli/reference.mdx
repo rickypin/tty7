@@ -128,6 +128,15 @@ and `C-C` are the same byte). Each keystroke is delivered as its own event,
 200 ms apart, so a
 raw-mode TUI reads a sequence as a sequence rather than as a paste.
 
+`send` returns once the pane has taken what it was given. A program that is
+not reading its input stops taking it once the terminal's buffer is full, and
+`send` waits. Text goes in 4 KiB at a time; if the pane takes less than that
+in five seconds, `send` fails (exit `1`) and says how much of the text went
+in, as a range when a piece was only partly taken. That piece still goes in
+when the program reads again, and so does the end of a `--paste`, so the
+program does not take what is typed next as more of the paste; the rest is
+dropped, not typed later.
+
 JSON: `{"pane","sent","enter","keys"}`.
 
 ### `tty7 capture [%PANE] [--plain] [--scrollback] [--tail N]`
