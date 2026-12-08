@@ -22,6 +22,10 @@ use crate::daemon::protocol::{
 };
 use crate::daemon::shell_integration;
 
+mod input;
+
+use input::PaneInput;
+
 #[cfg(windows)]
 fn default_prog() -> CommandBuilder {
     CommandBuilder::new(crate::core::shells::windows_default_shell())
@@ -1155,7 +1159,7 @@ struct PtyParts {
     shell_pid: Option<u32>,
     integration_dir: Option<PathBuf>,
     reader_handle: Box<dyn Read + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: Box<dyn Write + Send>,
 }
 
 struct NativeSshBackend {
@@ -1167,12 +1171,11 @@ pub struct DaemonPane {
     pub id: u64,
     owner: Option<String>,
     backend: PaneBackend,
-    /// The input side (keyboard input / pasted text): the PTY writer, or the
-    /// native-SSH channel writer. Behind a `Mutex` because writes can arrive from
-    /// different connection threads. `Arc`-shared so the reader thread can write
-    /// kitty-graphics query replies (`\x1b_G…;OK\x1b\\`) back to the PTY inline
-    /// with the sniff, without routing through `write_input`.
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// The input side (keyboard input, pasted text, and the answers the
+    /// reader owes the program): one thread that owns the PTY writer, or the
+    /// native-SSH channel writer, and writes what everyone else queues. See
+    /// [`input`].
+    input: PaneInput,
     /// Set during teardown so the reader doesn't emit a spurious exit.
     shutting_down: Arc<AtomicBool>,
     gate: Arc<OutputGate>,
@@ -1354,7 +1357,7 @@ fn process_graphics_output(
     ordered: bool,
     pass: &mut Vec<u8>,
     frames: &mut Vec<GraphicsFrame>,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    input: &PaneInput,
 ) {
     match sniffed {
         Sniffed::Plain(bytes) => {
@@ -1370,12 +1373,7 @@ fn process_graphics_output(
                         pass.extend_from_slice(&bytes);
                         frames.push(GraphicsFrame::Output(bytes));
                     }
-                    Segment::Query(reply) => {
-                        if let Ok(mut writer) = writer.lock() {
-                            let _ = writer.write_all(&reply);
-                            let _ = writer.flush();
-                        }
-                    }
+                    Segment::Query(reply) => input.reply(&reply),
                     Segment::Image(image) => {
                         push_image_frame(frames, image.encode_frame());
                     }
@@ -1409,7 +1407,7 @@ fn lift_out_of_band<'a>(
     clipboard: &mut ClipboardSniffer,
     graphics: &mut GraphicsSniffer,
     has_controller: bool,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    input: &PaneInput,
     frames: &mut Vec<GraphicsFrame>,
 ) -> std::borrow::Cow<'a, [u8]> {
     match clipboard.sniff(raw) {
@@ -1417,7 +1415,7 @@ fn lift_out_of_band<'a>(
             Sniffed::Plain(b) => std::borrow::Cow::Borrowed(b),
             sniffed @ Sniffed::Segments(_) => {
                 let mut pass = Vec::new();
-                process_graphics_output(sniffed, false, &mut pass, frames, writer);
+                process_graphics_output(sniffed, false, &mut pass, frames, input);
                 std::borrow::Cow::Owned(pass)
             }
         },
@@ -1427,22 +1425,17 @@ fn lift_out_of_band<'a>(
                 match seg {
                     ClipboardSegment::Output(b) => {
                         let sniffed = graphics.sniff(&b);
-                        process_graphics_output(sniffed, true, &mut pass, frames, writer);
+                        process_graphics_output(sniffed, true, &mut pass, frames, input);
                     }
-                    ClipboardSegment::Event(ClipboardEvent::Reply(reply)) => {
-                        if let Ok(mut w) = writer.lock() {
-                            let _ = w.write_all(&reply);
-                            let _ = w.flush();
-                        }
-                    }
+                    ClipboardSegment::Event(ClipboardEvent::Reply(reply)) => input.reply(&reply),
                     ClipboardSegment::Event(ClipboardEvent::Write(write)) => {
                         if has_controller {
                             frames.push(GraphicsFrame::ClipboardWrite(write.encode_frame()));
-                        } else if let Ok(mut w) = writer.lock() {
-                            let reply =
-                                crate::core::clipboard::response(write.id.as_deref(), "EBUSY");
-                            let _ = w.write_all(&reply);
-                            let _ = w.flush();
+                        } else {
+                            input.reply(&crate::core::clipboard::response(
+                                write.id.as_deref(),
+                                "EBUSY",
+                            ));
                         }
                     }
                 }
@@ -1875,7 +1868,7 @@ impl DaemonPane {
         drop(pair.slave);
 
         let reader_handle = pair.master.try_clone_reader()?;
-        let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let writer = pair.master.take_writer()?;
 
         let (ring, restored_title) = match restore {
             Some(restore) => {
@@ -1957,6 +1950,7 @@ impl DaemonPane {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(OutputGate::new());
         let master = Arc::new(Mutex::new(Some(master)));
+        let input = start_input(writer, &state);
 
         let pane = Arc::new(Self {
             id,
@@ -1967,7 +1961,7 @@ impl DaemonPane {
                 shell_pid,
                 integration_dir,
             }),
-            writer: writer.clone(),
+            input: input.clone(),
             shutting_down: shutting_down.clone(),
             gate: gate.clone(),
             state: state.clone(),
@@ -2021,7 +2015,7 @@ impl DaemonPane {
             shutting_down,
             gate,
             reader_handle,
-            writer.clone(),
+            input,
             move || foreground_command_running(&fg_master, shell_pid),
             ForegroundProbes {
                 group: Box::new(move || pty_foreground_pgid(&group_master)),
@@ -2118,7 +2112,7 @@ impl DaemonPane {
     ) -> anyhow::Result<Arc<Self>> {
         let master = AdoptedMaster::from_fd(carried.master_fd)?;
         let reader_handle = master.try_clone_reader()?;
-        let writer = Arc::new(Mutex::new(master.take_writer()?));
+        let writer = master.take_writer()?;
         let shell_pid = carried.child_pid;
         // The size the pty is actually at is the kernel's to answer, and it is
         // the truth: nobody resized it while we were not running. The carried
@@ -2208,8 +2202,7 @@ impl DaemonPane {
         let allow_remote_clipboard_write = spec.remote_clipboard_write;
         let bridge = crate::daemon::ssh::session::make_bridge();
         let reader_handle: Box<dyn Read + Send> = Box::new(bridge.reader);
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(Box::new(bridge.writer)));
+        let writer: Box<dyn Write + Send> = Box::new(bridge.writer);
         // The connect task fills this once authenticated; the pane exposes it to
         // WS4/WS5 via `ssh_connection()`.
         let connection: crate::daemon::ssh::SharedConnection = Arc::new(Mutex::new(Weak::new()));
@@ -2255,6 +2248,7 @@ impl DaemonPane {
         }));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(OutputGate::new());
+        let input = start_input(writer, &state);
 
         let broker = {
             let state = state.clone();
@@ -2277,7 +2271,7 @@ impl DaemonPane {
                 handle: bridge.handle,
                 connection: connection.clone(),
             }),
-            writer: writer.clone(),
+            input: input.clone(),
             shutting_down: shutting_down.clone(),
             gate: gate.clone(),
             state: state.clone(),
@@ -2292,7 +2286,7 @@ impl DaemonPane {
             shutting_down,
             gate,
             reader_handle,
-            writer.clone(),
+            input,
             || false,
             ForegroundProbes {
                 group: Box::new(|| None),
@@ -2337,10 +2331,12 @@ impl DaemonPane {
         shutting_down: Arc<AtomicBool>,
         gate: Arc<OutputGate>,
         mut reader: Box<dyn Read + Send>,
-        // The pane's input side, shared so the reader can write kitty-graphics
-        // query replies (`\x1b_G…;OK\x1b\\`) straight back to the PTY — see the
-        // graphics sniff in the loop below.
-        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        // The pane's input side, where the reader queues the answers it owes
+        // the program (kitty-graphics query replies, OSC 5522 replies, the
+        // stand-in answers to DA and color queries). Queued, never written
+        // here: a program that is not reading its input would otherwise stop
+        // this thread, and its own output with it.
+        input: PaneInput,
         foreground_running: impl Fn() -> bool + Send + 'static,
         probes: ForegroundProbes,
         death: Arc<DeathReporter>,
@@ -2429,7 +2425,7 @@ impl DaemonPane {
                                 &mut clipboard,
                                 &mut graphics,
                                 controller.is_some(),
-                                &writer,
+                                &input,
                                 &mut frames,
                             );
                             let bytes: &[u8] = &passthrough;
@@ -2530,7 +2526,7 @@ impl DaemonPane {
                             let alive = st.alive;
                             let facts_after = may_change_facts.then(|| observed_facts(&st));
                             drop(st);
-                            answer_queries(&writer, &owed);
+                            answer_queries(&input, &owed);
                             if !shutting_down.load(Ordering::SeqCst)
                                 && let (Some(before), Some(after)) = (facts_before, facts_after)
                                 && facts_changed(&before, &after)
@@ -2848,22 +2844,38 @@ impl DaemonPane {
         self.gate.clone()
     }
 
-    /// Write `bytes` to the pane's input, and say whether the pty or channel
-    /// took them: an error is what it refused, or a lock the write needs that
-    /// a panic has poisoned (the state lock, which [`Self::is_broken`] reports,
-    /// or the writer's own). Empty input counts as written without asking
-    /// either.
+    /// Write `bytes` to the pane's input and wait until the pty or channel
+    /// has taken them. An error is input not taken in full, and says how much
+    /// of it went in: the pty refused it, a lock the write needs was poisoned
+    /// by a panic (the state lock, which [`Self::is_broken`] reports, or the
+    /// writer's own), the pane ended, too much earlier input is still waiting,
+    /// or the pane took nothing at all for [`input::STALL`], in which case the
+    /// rest is dropped rather than typed later. Empty input counts as written
+    /// without asking any of them.
     pub fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let agent = self.state.lock().map_err(|_| self.broken_error())?.agent;
-        if interrupts(agent, bytes) {
-            arm_interrupt(&self.state);
+        let interrupt = self.is_interrupt(bytes)?;
+        self.input.write(bytes, interrupt, input::STALL)
+    }
+
+    /// Queue `bytes` for the pane's input and return without waiting, for the
+    /// controller's keystrokes: its connection goes on reading resizes and
+    /// kills while a paste goes in. An error is input refused outright, as
+    /// [`Self::write_input`] refuses it before writing anything.
+    pub fn queue_input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
         }
-        let mut writer = self.writer.lock().map_err(|_| self.broken_error())?;
-        writer.write_all(bytes)?;
-        writer.flush()
+        let interrupt = self.is_interrupt(bytes)?;
+        self.input.queue(bytes, interrupt)
+    }
+
+    /// Whether `bytes` may interrupt the pane's agent once written.
+    fn is_interrupt(&self, bytes: &[u8]) -> std::io::Result<bool> {
+        let agent = self.state.lock().map_err(|_| self.broken_error())?.agent;
+        Ok(interrupts(agent, bytes))
     }
 
     /// Whether a panic in one of this pane's threads has poisoned its state
@@ -2907,22 +2919,13 @@ impl DaemonPane {
                 Ok(())
             }
         }
-        let old = std::mem::replace(&mut *self.writer.lock().unwrap(), Box::new(Refusing));
-        // Dropped, a pty's writer types an end of file into the pane, which
-        // ends a shell reading it, and the pane with it.
-        std::mem::forget(old);
+        self.input.replace_writer_for_test(Box::new(Refusing));
     }
 
     /// Poisons this pane's input lock, as a panic while writing would.
     #[cfg(all(test, unix))]
     pub(crate) fn break_input_for_test(&self) {
-        let writer = self.writer.clone();
-        let _ = std::thread::spawn(move || {
-            let _held = writer.lock();
-            panic!("a pane's input panicking with its lock held");
-        })
-        .join();
-        assert!(self.writer.is_poisoned());
+        self.input.poison_for_test();
     }
 
     /// Gives this pane an agent with a session, as a hook's report would.
@@ -3133,6 +3136,8 @@ impl DaemonPane {
 
     fn hangup(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        // Nothing more goes in, and input still waiting is answered as dropped.
+        self.input.close();
         match &self.backend {
             PaneBackend::Pty(p) => {
                 #[cfg(unix)]
@@ -3670,17 +3675,27 @@ fn detached_reply(query: Query, dark: bool) -> &'static [u8] {
     }
 }
 
-fn answer_queries(writer: &Mutex<Box<dyn Write + Send>>, owed: &[Query]) {
+fn answer_queries(input: &PaneInput, owed: &[Query]) {
     if owed.is_empty() {
         return;
     }
     let dark = owed.contains(&Query::ColorScheme) && crate::core::machine::appearance().dark;
-    if let Ok(mut writer) = writer.lock() {
-        for &query in owed {
-            let _ = writer.write_all(detached_reply(query, dark));
+    let replies: Vec<u8> = owed
+        .iter()
+        .flat_map(|&query| detached_reply(query, dark).iter().copied())
+        .collect();
+    input.reply(&replies);
+}
+
+/// The input thread of a pane whose state is `state`: once an interrupt key has
+/// gone in, it waits out whether the agent's turn ended ([`arm_interrupt`]).
+fn start_input(writer: Box<dyn Write + Send>, state: &Arc<Mutex<PaneState>>) -> PaneInput {
+    let state = Arc::downgrade(state);
+    PaneInput::start(writer, move || {
+        if let Some(state) = state.upgrade() {
+            arm_interrupt(&state);
         }
-        let _ = writer.flush();
-    }
+    })
 }
 
 /// Everything a client needs to rebuild the pane's screen and status, in the
@@ -5560,8 +5575,7 @@ mod tests {
         let frame = "\x1b[?2026h\x1b[2A\r\x1b[2K## 资源\r\n\x1b[2K\
                      \x1b]133;B\x07\x1b]133;C\x07下一步。\x1b[?2026l"
             .as_bytes();
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(Box::new(std::io::sink())));
+        let writer = PaneInput::start(Box::new(std::io::sink()), || {});
         let run = |chunks: &[&[u8]]| {
             let mut clipboard = ClipboardSniffer::default();
             clipboard.set_controller(Some(1), true);
@@ -6690,10 +6704,10 @@ mod tests {
         assert_eq!(d.shell.last().unwrap().last_exit_code, Some(-1));
     }
 
-    /// A discard writer for `spawn_reader` tests that don't inspect the PTY
+    /// A discarding input for `spawn_reader` tests that don't inspect the PTY
     /// write-back path (graphics query replies).
-    fn null_writer() -> Arc<Mutex<Box<dyn Write + Send>>> {
-        Arc::new(Mutex::new(Box::new(std::io::sink())))
+    fn null_writer() -> PaneInput {
+        PaneInput::start(Box::new(std::io::sink()), || {})
     }
 
     fn test_state(alive: bool) -> PaneState {
@@ -7155,12 +7169,13 @@ mod tests {
             }
         }
         let sink = Sink::default();
-        let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(sink.clone()));
+        let writer = PaneInput::start(Box::new(sink.clone()), || {});
         let mut st = test_state(true);
         let da1 = detached_reply(Query::DeviceAttributes, false);
         let read = |st: &mut PaneState, bytes: &[u8]| {
             record_output(st, bytes);
             answer_queries(&writer, &detached_queries(st));
+            assert!(writer.settle(Duration::from_secs(5)), "replies written");
             std::mem::take(&mut *sink.0.lock().unwrap())
         };
 
@@ -8787,8 +8802,7 @@ mod tests {
             }
         }
         let sink = Arc::new(Mutex::new(Vec::new()));
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(Box::new(SharedBuf(sink.clone()))));
+        let writer = PaneInput::start(Box::new(SharedBuf(sink.clone())), || {});
 
         // One 1x1 opaque-red RGBA pixel, transmitted-and-displayed inline.
         let pixel = [0xffu8, 0x00, 0x00, 0xff];
@@ -8803,7 +8817,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(stream.into_bytes())),
-            writer,
+            writer.clone(),
             || false,
             ForegroundProbes {
                 group: Box::new(|| None),
@@ -8814,6 +8828,7 @@ mod tests {
             Arc::new(DeathReporter::new(|| {})),
         );
         handle.join().unwrap();
+        assert!(writer.settle(Duration::from_secs(5)), "reply written");
 
         // (1) The ring holds the text, none of the graphics bytes.
         assert_eq!(state.lock().unwrap().ring.flatten(), b"beforemidafter");
@@ -8971,8 +8986,7 @@ mod tests {
             }
         }
         let sink = Arc::new(Mutex::new(Vec::new()));
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(Box::new(SharedBuf(sink.clone()))));
+        let writer = PaneInput::start(Box::new(SharedBuf(sink.clone())), || {});
         let mime = base64::engine::general_purpose::STANDARD.encode("image/png");
         let data = base64::engine::general_purpose::STANDARD.encode(b"png-data");
         let stream = format!(
@@ -8985,7 +8999,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(OutputGate::new()),
             Box::new(std::io::Cursor::new(stream.into_bytes())),
-            writer,
+            writer.clone(),
             || false,
             ForegroundProbes {
                 group: Box::new(|| None),
@@ -8997,6 +9011,7 @@ mod tests {
         )
         .join()
         .unwrap();
+        assert!(writer.settle(Duration::from_secs(5)), "reply written");
 
         assert!(state.lock().unwrap().ring.flatten().is_empty());
         assert!(

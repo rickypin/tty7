@@ -1831,10 +1831,13 @@ fn run_stream(
                     if !pane.controls(epoch) {
                         break 'conn;
                     }
-                    if let Err(e) = pane.write_input(&bytes) {
+                    // Queued, not written here: a program that is not
+                    // reading would otherwise hold this loop, and with it the
+                    // resizes and the kill that come after the input.
+                    if let Err(e) = pane.queue_input(&bytes) {
                         // A shell that has just exited shows up through the
                         // reader as the pane ending.
-                        log::debug!("pane {}: writing its input failed: {e}", pane.id);
+                        log::warn!("pane {}: its input was refused: {e}", pane.id);
                     }
                 }
                 ClientMsg::Resize(size) => {
