@@ -134,7 +134,7 @@ impl Backend for FakeMachine {
     }
 
     fn send_input(&self, _machine: Option<&str>, _pane_id: u64, bytes: &[u8]) -> io::Result<()> {
-        if bytes == b"refuse" {
+        if bytes.starts_with(b"refuse") {
             return Err(io::Error::other("the daemon hung up"));
         }
         let typed = self.typed.lock().unwrap();
@@ -604,15 +604,34 @@ async fn typing_that_fails_is_reported_not_dropped() {
     };
     assert!(message.contains("the daemon hung up"), "{message}");
 
-    // Keys after it go nowhere, but the stream stays up: its end would say
-    // the pane closed, which it did not.
+    // A second failure in a row is not said again.
+    keys.input(b"refuse again").await.unwrap();
+    // The stream stays up, its end would say the pane closed, and keys that
+    // can get through still do: the daemon gives up on keys a pane takes
+    // nothing of for a while, and the pane can take the next ones.
     keys.input(b"ls\r").await.unwrap();
+    let seen = screen_until(
+        &mut screen,
+        |item| matches!(item, PaneItem::Output(bytes) if bytes.windows(2).any(|w| w == b"ls")),
+    )
+    .await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), screen.next())
-            .await
-            .is_err(),
-        "nothing more arrives"
+        !seen
+            .iter()
+            .any(|item| matches!(item, PaneItem::Event(PaneEvent::Error { .. }))),
+        "the second failure was said again: {seen:?}"
     );
+
+    // Once keys have gone through, a new failure is said.
+    keys.input(b"refuse").await.unwrap();
+    let seen = screen_until(&mut screen, |item| {
+        matches!(item, PaneItem::Event(PaneEvent::Error { .. }))
+    })
+    .await;
+    let Some(PaneItem::Event(PaneEvent::Error { message })) = seen.last() else {
+        unreachable!()
+    };
+    assert!(message.contains("the daemon hung up"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

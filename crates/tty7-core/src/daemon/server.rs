@@ -1797,6 +1797,9 @@ fn run_stream(
     let writer = spawn_writer(rx, write_stream, pane.gate());
 
     let mut killed = false;
+    // Set while the pane refuses this controller's input, so the log says so
+    // once per run of refusals rather than once per keystroke.
+    let mut refused = false;
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 65536];
     'conn: loop {
@@ -1834,10 +1837,16 @@ fn run_stream(
                     // Queued, not written here: a program that is not
                     // reading would otherwise hold this loop, and with it the
                     // resizes and the kill that come after the input.
-                    if let Err(e) = pane.queue_input(&bytes) {
-                        // A shell that has just exited shows up through the
-                        // reader as the pane ending.
-                        log::warn!("pane {}: its input was refused: {e}", pane.id);
+                    match pane.queue_input(&bytes) {
+                        Ok(()) => refused = false,
+                        // A pane that has ended shows up through the reader;
+                        // input refused because too much is waiting is lost,
+                        // and only this says so.
+                        Err(e) if !refused => {
+                            refused = true;
+                            log::warn!("pane {}: its input was refused: {e}", pane.id);
+                        }
+                        Err(e) => log::debug!("pane {}: its input was refused: {e}", pane.id),
                     }
                 }
                 ClientMsg::Resize(size) => {

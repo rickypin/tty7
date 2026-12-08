@@ -2845,13 +2845,16 @@ impl DaemonPane {
     }
 
     /// Write `bytes` to the pane's input and wait until the pty or channel
-    /// has taken them. An error is input not taken in full, and says how much
-    /// of it went in: the pty refused it, a lock the write needs was poisoned
-    /// by a panic (the state lock, which [`Self::is_broken`] reports, or the
-    /// writer's own), the pane ended, too much earlier input is still waiting,
-    /// or the pane took nothing at all for [`input::STALL`], in which case the
-    /// rest is dropped rather than typed later. Empty input counts as written
-    /// without asking any of them.
+    /// has taken them. An error is input not taken in full. Input refused
+    /// before any of it was written says why: a lock the write needs was
+    /// poisoned by a panic (the state lock, which [`Self::is_broken`]
+    /// reports), the pane ended, or too much earlier input is still waiting.
+    /// Input that was being written says how much of it went in as well: the
+    /// pty refused it, the writer's lock was poisoned, or no write finished
+    /// for [`input::STALL`], in which case the rest is dropped rather than
+    /// typed later: only the write in progress, and the end of a bracketed
+    /// paste, still go in. Empty input counts as written without asking any
+    /// of them.
     pub fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -3652,9 +3655,8 @@ fn record_output(st: &mut PaneState, bytes: &[u8]) {
 ///
 /// Returns the queries the daemon owes an answer to. With a client attached
 /// the client answers, so none are owed. Read under the state lock; the
-/// answers are written by [`answer_queries`] after it is released, because a
-/// pty whose program is not reading its input blocks the write, and nothing
-/// else that needs this pane's state should wait on that.
+/// answers are queued by [`answer_queries`] after it is released, for the
+/// pane's input thread to write between two inputs.
 fn detached_queries(st: &mut PaneState) -> Vec<Query> {
     let asked = st.modes.take_queries();
     if st.subscriber.is_some() {

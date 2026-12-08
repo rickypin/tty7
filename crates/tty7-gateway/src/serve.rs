@@ -639,20 +639,26 @@ async fn pane_stream(
                     let _ = down.blocking_send(Down::Event(event));
                 }
             };
-            let mut typing = true;
+            // Set while keys are failing, so the phone is told once rather
+            // than once per key. A failure does not end the stream, which
+            // would read as the pane closing, and it does not stop later keys
+            // either: one can be passing, as when the pane took nothing for a
+            // while and the daemon gave up on the keys sent meanwhile.
+            let mut failing = false;
             for up in input_rx {
                 match up {
-                    // Once typing has failed, the phone has been told; later
-                    // keys are dropped rather than ending the stream, which
-                    // would read as the pane closing.
-                    Up::Keys(_) if !typing => {}
                     Up::Keys(bytes) => {
-                        if let Err(e) = backend.send_input(machine.as_deref(), pane_id, &bytes) {
-                            log::debug!("mobile gateway: input to pane {pane_id}: {e}");
-                            typing = false;
-                            tell(PaneEvent::Error {
-                                message: format!("typing didn't reach the pane: {e}"),
-                            });
+                        match backend.send_input(machine.as_deref(), pane_id, &bytes) {
+                            Ok(()) => failing = false,
+                            Err(e) => {
+                                log::debug!("mobile gateway: input to pane {pane_id}: {e}");
+                                if !failing {
+                                    failing = true;
+                                    tell(PaneEvent::Error {
+                                        message: format!("typing didn't reach the pane: {e}"),
+                                    });
+                                }
+                            }
                         }
                     }
                     Up::Lease(request) => {

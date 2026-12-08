@@ -17,8 +17,10 @@
 //! - an answer the reader owes the program is a reply, written between two
 //!   jobs, never inside one, so it cannot land in the middle of a paste;
 //! - a client that wants to know how its input went waits on its job, and gives
-//!   up when the pane has taken nothing at all for a while ([`STALL`]): the
-//!   rest of its input is dropped and the error says how much went in.
+//!   up when no write of any input has finished for a while ([`STALL`]): the
+//!   rest of its input is dropped and the error says how much went in. A
+//!   bracketed paste cut short this way is still closed, so the program does
+//!   not take what is typed next as more of the paste.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -31,23 +33,31 @@ use std::time::{Duration, Instant};
 /// how far a failed write's report can be off.
 pub(super) const CHUNK: usize = 4096;
 
-/// How long the pane may take nothing at all before a waiting client is told
-/// its input is not going in. Measured on the pane, not the job: input queued
-/// behind a large paste that the program is reading is not stalled.
+/// How long a waiting client waits for a write of any input to finish before
+/// it is told its input is not going in. A write finishes once the pane has
+/// taken all of its [`CHUNK`], so a pane that takes less than that in this
+/// time counts as stalled, even if it takes a little. Measured on the pane,
+/// not the job: input queued behind a large paste that the program is reading
+/// is not stalled.
 pub(super) const STALL: Duration = Duration::from_secs(5);
 
 /// Input queued and not yet written, across every job. A job that would go
-/// past it is refused, unless nothing else is waiting: one input larger than
-/// this is still taken on its own.
+/// past it is refused, unless no other input is waiting or being written: one
+/// input larger than this is still taken on its own.
 pub(super) const MAX_PENDING: usize = 16 << 20;
 
-/// Replies queued and not yet written. A program that keeps asking without
-/// reading the answers gets nothing useful from more of them.
+/// Replies queued and not yet written, the batch being written included. A
+/// program that keeps asking without reading the answers gets nothing useful
+/// from more of them.
 pub(super) const MAX_REPLIES: usize = 64 << 10;
 
 /// How often a waiting client looks at the pane's progress when its own job
 /// has not moved.
 const WAIT_TICK: Duration = Duration::from_millis(250);
+
+/// The brackets a bracketed paste is sent in.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// A handle on a pane's input. Clones share the one writer thread, which ends
 /// once the last handle is dropped or [`Self::close`] is called.
@@ -65,8 +75,8 @@ impl Drop for Handle {
 }
 
 struct Shared {
-    /// Locked only by the writer thread while it writes, and by the test
-    /// hooks that swap or poison it.
+    /// Locked by the writer thread whenever it writes or flushes, and by the
+    /// test hooks that swap or poison it.
     writer: Mutex<Box<dyn Write + Send>>,
     queue: Mutex<Queue>,
     /// Work was queued, or the input was closed.
@@ -83,15 +93,43 @@ struct Shared {
 struct Queue {
     jobs: VecDeque<Arc<Job>>,
     replies: VecDeque<Vec<u8>>,
+    /// Bytes of the replies queued and of the batch being written.
     reply_bytes: usize,
-    /// Replies dropped since the queue last had room, for one log line per
+    /// Replies dropped since a batch was last written, for one log line per
     /// episode rather than one per reply.
     replies_dropped: usize,
     /// Bytes of input queued and not yet finished, the job being written
     /// included.
     pending: usize,
-    closed: bool,
+    closed: Option<Shut>,
     busy: bool,
+}
+
+/// Why a pane's input takes nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shut {
+    /// The pane ended.
+    Ended,
+    /// The writer thread could not be started, or stopped on a panic.
+    NoWriter,
+}
+
+impl Shut {
+    /// What input offered afterwards is told.
+    fn refusal(self) -> &'static str {
+        match self {
+            Shut::Ended => "the pane has ended",
+            Shut::NoWriter => "the pane's input thread is not running",
+        }
+    }
+
+    /// What input that was still waiting is told.
+    fn dropped(self) -> &'static str {
+        match self {
+            Shut::Ended => "the pane ended first",
+            Shut::NoWriter => "the pane's input thread stopped",
+        }
+    }
 }
 
 struct Job {
@@ -137,15 +175,18 @@ impl PaneInput {
             idle: Condvar::new(),
             typed: AtomicU64::new(0),
         });
-        let thread = shared.clone();
+        let thread = StopOnPanic(shared.clone());
         let spawned = std::thread::Builder::new()
             .name("tty7-daemon-pane-writer".to_string())
-            .spawn(move || thread.run(on_interrupt));
+            .spawn(move || {
+                crate::core::threads::promote_to_user_interactive();
+                thread.0.run(on_interrupt)
+            });
         if let Err(e) = spawned {
             // Nothing will write: say so to everyone who asks, rather than
             // queueing input that never goes anywhere.
             log::warn!("could not start a pane's input thread: {e}");
-            shared.close();
+            shared.shut(Shut::NoWriter);
         }
         PaneInput(Arc::new(Handle { shared }))
     }
@@ -156,9 +197,9 @@ impl PaneInput {
         self.0.shared.enqueue(bytes, interrupt).map(|_| ())
     }
 
-    /// Queue `bytes` and wait until they are written. Gives up once the pane
-    /// has taken nothing at all for `stall`; the rest of the input is then
-    /// dropped, and the error says how much of it went in.
+    /// Queue `bytes` and wait until they are written. Gives up once no write
+    /// of any input has finished for `stall` (see [`STALL`]); the rest of the
+    /// input is then dropped, and the error says how much of it went in.
     pub(super) fn write(
         &self,
         bytes: &[u8],
@@ -197,17 +238,35 @@ impl PaneInput {
                 seen = typed;
                 moved = Instant::now();
             }
+            // A writer thread that stopped on a panic will never finish this.
+            if lock(&shared.queue).closed == Some(Shut::NoWriter) {
+                return Err(std::io::Error::other(went_in(
+                    progress.written,
+                    progress.in_flight,
+                    total,
+                    Shut::NoWriter.dropped(),
+                )));
+            }
             let still = moved.elapsed();
             if still >= stall {
                 progress.cancelled = true;
                 let (written, in_flight) = (progress.written, progress.in_flight);
                 drop(progress);
                 shared.withdraw(&job);
+                // What the writer thread still writes: the end of a paste it
+                // has started, so the paste is closed (see `write_job`).
+                let gone = written + in_flight;
+                let end = job.paste_end();
+                let closing = if end > 0 && gone > 0 {
+                    total - gone.max(total - end)
+                } else {
+                    0
+                };
                 return Err(std::io::Error::other(went_in(
                     written,
                     in_flight,
                     total,
-                    &stalled(stall, total - written - in_flight),
+                    &stalled(stall, total - gone - closing, closing > 0),
                 )));
             }
             let wait = (stall - still).min(WAIT_TICK);
@@ -281,14 +340,23 @@ impl PaneInput {
 }
 
 /// Why a client stopped waiting, and what became of the input it gave up on:
-/// `rest` bytes, past what was written or being written, are never written.
-fn stalled(stall: Duration, rest: usize) -> String {
-    let took = format!("the pane took nothing for {} s", stall.as_secs_f32());
-    if rest == 0 {
-        took
-    } else {
-        format!("{took}, so the last {rest} were dropped")
+/// `dropped` bytes, past what was written or being written, are never written.
+/// When the input was a paste the writer had started, the bytes that end it
+/// still go in, and are not among them.
+fn stalled(stall: Duration, dropped: usize, closes_paste: bool) -> String {
+    let mut why = format!(
+        "the pane took less than {} KiB in {} s",
+        CHUNK / 1024,
+        stall.as_secs_f32()
+    );
+    if dropped > 0 && closes_paste {
+        why.push_str(&format!(
+            ", so the {dropped} before the end of the paste were dropped"
+        ));
+    } else if dropped > 0 {
+        why.push_str(&format!(", so the last {dropped} were dropped"));
     }
+    why
 }
 
 /// What went in of an input that did not go in whole, and why.
@@ -311,6 +379,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     fn enqueue(&self, bytes: &[u8], interrupt: bool) -> std::io::Result<Arc<Job>> {
+        // Asked before the copy too, so input refused is not copied first.
+        Self::admit(&lock(&self.queue), bytes.len())?;
         let job = Arc::new(Job {
             bytes: bytes.to_vec(),
             interrupt,
@@ -318,20 +388,26 @@ impl Shared {
             changed: Condvar::new(),
         });
         let mut q = lock(&self.queue);
-        if q.closed {
-            return Err(std::io::Error::other("the pane has ended"));
-        }
-        if q.pending > 0 && q.pending.saturating_add(bytes.len()) > MAX_PENDING {
-            return Err(std::io::Error::other(format!(
-                "{} bytes of earlier input are still waiting to go in",
-                q.pending
-            )));
-        }
+        Self::admit(&q, bytes.len())?;
         q.pending += bytes.len();
         q.jobs.push_back(job.clone());
         drop(q);
         self.work.notify_one();
         Ok(job)
+    }
+
+    /// Whether `len` more bytes of input may be queued.
+    fn admit(q: &Queue, len: usize) -> std::io::Result<()> {
+        if let Some(shut) = q.closed {
+            return Err(std::io::Error::other(shut.refusal()));
+        }
+        if q.pending > 0 && q.pending.saturating_add(len) > MAX_PENDING {
+            return Err(std::io::Error::other(format!(
+                "{} bytes of earlier input are still waiting to go in",
+                q.pending
+            )));
+        }
+        Ok(())
     }
 
     /// Take a job its client gave up on out of the queue, if the writer has
@@ -350,17 +426,21 @@ impl Shared {
             return;
         }
         let mut q = lock(&self.queue);
-        if q.closed {
+        if q.closed.is_some() {
             return;
         }
         if q.reply_bytes + bytes.len() > MAX_REPLIES {
-            if q.replies_dropped == 0 {
+            q.replies_dropped += 1;
+            let first = q.replies_dropped == 1;
+            // Logged with the queue unlocked: a log that is slow to write
+            // must not hold up the pane's input.
+            drop(q);
+            if first {
                 log::warn!(
                     "a pane's program is not reading the answers to its queries; \
                      dropping answers until it does"
                 );
             }
-            q.replies_dropped += 1;
             return;
         }
         q.reply_bytes += bytes.len();
@@ -370,14 +450,21 @@ impl Shared {
     }
 
     fn close(&self) {
+        self.shut(Shut::Ended);
+    }
+
+    /// Take no more input, and answer what is queued as dropped.
+    fn shut(&self, shut: Shut) {
         let dropped: Vec<Arc<Job>> = {
             let mut q = lock(&self.queue);
-            if q.closed {
+            if q.closed.is_some() {
                 return;
             }
-            q.closed = true;
-            q.replies.clear();
-            q.reply_bytes = 0;
+            q.closed = Some(shut);
+            // A batch being written keeps its count until it is: the writer
+            // thread takes it off then.
+            let cleared: usize = q.replies.drain(..).map(|r| r.len()).sum();
+            q.reply_bytes -= cleared;
             let jobs: Vec<_> = q.jobs.drain(..).collect();
             for job in &jobs {
                 q.pending -= job.bytes.len();
@@ -387,7 +474,7 @@ impl Shared {
         self.work.notify_all();
         self.idle.notify_all();
         for job in dropped {
-            job.finish(End::Dropped("the pane ended first".to_string()));
+            job.finish(End::Dropped(shut.dropped().to_string()));
         }
     }
 
@@ -396,20 +483,21 @@ impl Shared {
             Replies(Vec<Vec<u8>>),
             Job(Arc<Job>),
         }
+        // Whether the last work was replies: input waiting then goes next, so
+        // a program that keeps asking cannot hold its input up for good.
+        let mut answered = false;
         loop {
             let work = {
                 let mut q = lock(&self.queue);
                 loop {
-                    if q.closed {
+                    if q.closed.is_some() {
                         q.busy = false;
                         drop(q);
                         self.idle.notify_all();
                         return;
                     }
-                    if !q.replies.is_empty() {
+                    if !q.replies.is_empty() && (!answered || q.jobs.is_empty()) {
                         q.busy = true;
-                        q.reply_bytes = 0;
-                        q.replies_dropped = 0;
                         break Work::Replies(q.replies.drain(..).collect());
                     }
                     if let Some(job) = q.jobs.pop_front() {
@@ -423,6 +511,8 @@ impl Shared {
             };
             match work {
                 Work::Replies(replies) => {
+                    answered = true;
+                    let bytes: usize = replies.iter().map(|r| r.len()).sum();
                     if let Ok(mut writer) = self.writer.lock() {
                         for reply in replies {
                             if writer.write_all(&reply).is_err() {
@@ -431,8 +521,12 @@ impl Shared {
                         }
                         let _ = writer.flush();
                     }
+                    let mut q = lock(&self.queue);
+                    q.reply_bytes -= bytes;
+                    q.replies_dropped = 0;
                 }
                 Work::Job(job) => {
+                    answered = false;
                     let end = self.write_job(&job);
                     lock(&self.queue).pending -= job.bytes.len();
                     if let End::Failed(e) = &end {
@@ -456,13 +550,20 @@ impl Shared {
             let chunk = {
                 let mut progress = lock(&job.progress);
                 if progress.cancelled {
+                    drop(progress);
+                    // A paste already started is closed, or the program would
+                    // take everything typed after it as more of the paste.
+                    let end = job.paste_end();
+                    if end > 0 && offset > 0 {
+                        self.write_rest(job, offset.max(total - end));
+                    }
                     return End::Dropped("its client gave up waiting".to_string());
                 }
                 if offset == total {
                     break;
                 }
-                if lock(&self.queue).closed {
-                    return End::Dropped("the pane ended first".to_string());
+                if lock(&self.queue).closed.is_some() {
+                    return End::Dropped(Shut::Ended.dropped().to_string());
                 }
                 let chunk = (total - offset).min(CHUNK);
                 progress.in_flight = chunk;
@@ -470,9 +571,7 @@ impl Shared {
             };
             let wrote = match self.writer.lock() {
                 Ok(mut writer) => writer.write(&job.bytes[offset..offset + chunk]),
-                Err(_) => Err(std::io::Error::other(
-                    "a panic in one of the pane's threads poisoned a lock its input needs",
-                )),
+                Err(_) => Err(std::io::Error::other(POISONED)),
             };
             let mut progress = lock(&job.progress);
             progress.in_flight = 0;
@@ -494,12 +593,57 @@ impl Shared {
                 Ok(()) => End::Written,
                 Err(e) => End::Failed(e.to_string()),
             },
-            Err(_) => End::Written,
+            Err(_) => End::Failed(POISONED.to_string()),
+        }
+    }
+
+    /// Write `job`'s bytes from `from` to its end, unless the pane has ended.
+    fn write_rest(&self, job: &Job, from: usize) {
+        if lock(&self.queue).closed.is_some() {
+            return;
+        }
+        let Ok(mut writer) = self.writer.lock() else {
+            return;
+        };
+        if writer.write_all(&job.bytes[from..]).is_ok() {
+            let _ = writer.flush();
+            self.typed
+                .fetch_add((job.bytes.len() - from) as u64, Ordering::SeqCst);
+        }
+    }
+}
+
+const POISONED: &str = "a panic in one of the pane's threads poisoned a lock its input needs";
+
+/// Held by the writer thread: should it panic, the input is shut, so input is
+/// refused and waiting clients are answered rather than left queueing for
+/// nothing.
+struct StopOnPanic(Arc<Shared>);
+
+impl Drop for StopOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            log::error!("a pane's input thread stopped on a panic");
+            self.0.shut(Shut::NoWriter);
         }
     }
 }
 
 impl Job {
+    /// How many bytes at its end close this input, if it is a bracketed
+    /// paste; else 0.
+    fn paste_end(&self) -> usize {
+        let b = &self.bytes;
+        if b.len() >= PASTE_START.len() + PASTE_END.len()
+            && b.starts_with(PASTE_START)
+            && b.ends_with(PASTE_END)
+        {
+            PASTE_END.len()
+        } else {
+            0
+        }
+    }
+
     fn finish(&self, end: End) {
         let mut progress = lock(&self.progress);
         if progress.end.is_none() {
@@ -605,7 +749,7 @@ mod tests {
             )),
             "{msg}"
         );
-        assert!(msg.contains("took nothing"), "{msg}");
+        assert!(msg.contains("took less than 4 KiB in"), "{msg}");
         assert!(
             msg.contains(&format!("the last {} were dropped", 7 * CHUNK)),
             "{msg}"
@@ -615,6 +759,131 @@ mod tests {
         pipe.give(1 << 20);
         assert!(input.settle(Duration::from_secs(5)));
         assert_eq!(pipe.taken().len(), 3 * CHUNK);
+    }
+
+    #[test]
+    fn a_paste_given_up_on_is_still_closed() {
+        let pipe = Pipe::new(2 * CHUNK);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        let mut paste = PASTE_START.to_vec();
+        paste.extend(vec![b'x'; 10 * CHUNK]);
+        paste.extend_from_slice(PASTE_END);
+        let total = paste.len();
+        let msg = input
+            .write(&paste, false, SHORT)
+            .expect_err("stalled")
+            .to_string();
+        let dropped = total - 3 * CHUNK - PASTE_END.len();
+        assert!(
+            msg.contains(&format!(
+                "{} to {} of {total} bytes went in",
+                2 * CHUNK,
+                3 * CHUNK
+            )),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "the {dropped} before the end of the paste were dropped"
+            )),
+            "{msg}"
+        );
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        let taken = pipe.taken();
+        assert_eq!(taken.len(), 3 * CHUNK + PASTE_END.len());
+        assert!(taken.ends_with(PASTE_END), "the paste is closed");
+    }
+
+    #[test]
+    fn a_paste_given_up_on_before_it_started_is_not_closed() {
+        let pipe = Pipe::new(0);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        input.queue(&vec![b'a'; CHUNK], false).unwrap();
+        let mut paste = PASTE_START.to_vec();
+        paste.extend_from_slice(b"text");
+        paste.extend_from_slice(PASTE_END);
+        let msg = input
+            .write(&paste, false, SHORT)
+            .expect_err("stalled behind the first")
+            .to_string();
+        assert!(msg.contains("so the last 16 were dropped"), "{msg}");
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        assert_eq!(pipe.taken(), vec![b'a'; CHUNK]);
+    }
+
+    #[test]
+    fn input_waiting_goes_ahead_of_answers_asked_for_meanwhile() {
+        let pipe = Pipe::new(0);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        input.reply(b"<1>");
+        // The writer has taken the first answer and is stuck writing it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&input.0.shared.queue).replies.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the writer never took the answer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        input.queue(b"input", false).unwrap();
+        input.reply(b"<2>");
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        assert_eq!(pipe.taken(), b"<1>input<2>");
+    }
+
+    #[test]
+    fn answers_being_written_count_against_the_limit() {
+        let pipe = Pipe::new(0);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        input.reply(&vec![b'r'; MAX_REPLIES]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&input.0.shared.queue).replies.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the writer never took the answer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        input.reply(b"more");
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        assert_eq!(
+            pipe.taken().len(),
+            MAX_REPLIES,
+            "the second answer was dropped"
+        );
+        // Once written, there is room again.
+        input.reply(b"later");
+        assert!(input.settle(Duration::from_secs(5)));
+        assert!(pipe.taken().ends_with(b"later"));
+    }
+
+    #[test]
+    fn a_writer_thread_that_panics_answers_and_refuses_input() {
+        struct Panicking;
+        impl Write for Panicking {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                panic!("a writer that panics");
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let input = PaneInput::start(Box::new(Panicking), || {});
+        let started = Instant::now();
+        let err = input
+            .write(b"x", false, Duration::from_secs(30))
+            .expect_err("the writer stopped");
+        assert!(err.to_string().contains("input thread stopped"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let err = input.queue(b"y", false).expect_err("refused");
+        assert!(
+            err.to_string().contains("input thread is not running"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -731,7 +1000,12 @@ mod tests {
             let input = input.clone();
             std::thread::spawn(move || input.write(b"queued", false, Duration::from_secs(30)))
         };
-        std::thread::sleep(Duration::from_millis(50));
+        // Both inputs are in: the first being written, the second queued.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&input.0.shared.queue).pending < CHUNK + 6 {
+            assert!(Instant::now() < deadline, "the second input never queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         input.close();
         let err = waiter.join().unwrap().expect_err("dropped");
         assert!(err.to_string().contains("the pane ended first"), "{err}");
