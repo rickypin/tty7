@@ -1711,9 +1711,11 @@ mod relink_gpui_tests {
         let weak = app.downgrade();
         vcx.update(|window, cx| {
             let ws = app.read(cx).workspace;
-            let mut entry = crate::core::session::WindowView::default();
-            entry.id = ws;
-            entry.open = true;
+            let entry = crate::core::session::WindowView {
+                id: ws,
+                open: true,
+                ..Default::default()
+            };
             WorkspaceStore::install_for_test(
                 cx,
                 crate::core::session::WindowViews {
