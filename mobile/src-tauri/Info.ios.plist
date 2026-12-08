@@ -30,7 +30,7 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>dev.tty7.mobile.pair</string>
+			<string>io.github.rickypin.tty7.pair</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>tty7pair</string>

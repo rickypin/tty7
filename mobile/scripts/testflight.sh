@@ -6,7 +6,8 @@
 #   --no-upload       export a signed .ipa into build/testflight/ instead
 #
 # Signs in one of two ways:
-# - Xcode signed in (Settings → Accounts) to an account on team 78SZC3DQ7B.
+# - Xcode signed in (Settings → Accounts) to an account on the team that
+#   src-tauri/tauri.ios.conf.json names.
 # - An App Store Connect API key, as CI does: ASC_KEY_ID and ASC_ISSUER_ID set,
 #   and the key at ASC_KEY_PATH (default
 #   ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8). Xcode then signs
@@ -35,7 +36,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-TEAM=78SZC3DQ7B
+TEAM="${TTY7_IOS_TEAM:-$(node -p "require('./src-tauri/tauri.ios.conf.json').bundle.iOS.developmentTeam")}"
 PROJECT=src-tauri/gen/apple/tty7-mobile.xcodeproj/project.pbxproj
 ARCHIVE=src-tauri/gen/apple/build/tty7-mobile_iOS.xcarchive
 OUT=build/testflight

@@ -119,7 +119,20 @@ Both platforms ship at one version, apart from the desktop's:
    derives from the version, is higher.
 2. Tag that commit `mobile-v<version>` and push the tag.
 
-`.github/workflows/mobile.yml` then:
+This fork publishes from a Mac instead: `.github/workflows/mobile.yml` is turned off, so no
+tag is pushed and nothing runs on GitHub. The iPhone build's signing team and bundle id are
+set in `src-tauri/tauri.ios.conf.json`, which Tauri merges over `tauri.conf.json` for iOS
+only (Android keeps the ones in `tauri.conf.json`), and `scripts/testflight.sh` reads the
+team from there. Build and upload with:
+
+```sh
+scripts/testflight.sh              # archive, sign, upload to TestFlight
+```
+
+That uploads to TestFlight internal testing, which needs no Beta App Review; a build expires
+after 90 days, so upload again before then.
+
+`.github/workflows/mobile.yml`, if it were enabled, would:
 
 - **Android:** builds a signed arm64 APK and attaches it to a draft release, which you
   publish. The release is never marked latest, because the desktop updater reads
