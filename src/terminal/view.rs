@@ -2580,9 +2580,13 @@ impl TerminalView {
     /// runs on in the daemon, and a new one would orphan it moments before it
     /// comes back.
     pub fn ssh_disconnected(&self) -> bool {
-        self.ssh_spec.is_some()
-            && self.terminal.exited
-            && !(self.local_link_dropped() && !self.relink_abandoned)
+        self.ssh_spec.is_some() && self.terminal.exited && !self.local_link_coming_back()
+    }
+
+    /// A local pane whose link dropped and that is being asked for back, or
+    /// about to be: everything short of the daemon refusing it.
+    fn local_link_coming_back(&self) -> bool {
+        self.local_link_dropped() && !self.relink_abandoned
     }
 
     /// Whether this pane is a workspace pane whose link died under it — the
