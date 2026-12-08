@@ -124,24 +124,13 @@ impl RealBackend {
 }
 
 /// What `run` ends with when its stream is lost before the command ended:
-/// the daemon let it go, or went away. The command may still be running, so
-/// one that was not to be kept is hung up as its end would have hung it up,
-/// by `hang_up` over a connection of its own.
-fn stream_lost(
-    e: std::io::Error,
-    pane: u64,
-    keep: bool,
-    hang_up: impl FnOnce() -> Result<()>,
-) -> anyhow::Error {
-    let stopped = if keep { Ok(()) } else { hang_up() };
-    let what = match stopped {
-        Ok(()) => "streaming the command's output".to_string(),
-        Err(kill) => format!(
-            "streaming the command's output (pane %{pane} may still be running: \
-             hanging it up failed too: {kill:#})"
-        ),
-    };
-    anyhow!(e).context(what)
+/// a link that dropped, a server that restarted, another client that took
+/// the pane. The pane is left as an interrupted `run` leaves it: the
+/// command may still be running there, and the error names the pane.
+fn stream_lost(e: std::io::Error, pane: u64) -> anyhow::Error {
+    anyhow!(e).context(format!(
+        "streaming the command's output (pane %{pane} may still be running)"
+    ))
 }
 
 impl Backend for RealBackend {
@@ -298,13 +287,7 @@ impl Backend for RealBackend {
                 }
                 Ok(DaemonMsg::Exited { code }) => break code,
                 Ok(_) => {}
-                Err(e) => {
-                    let pane = session.pane_id();
-                    drop(session);
-                    return Err(stream_lost(e, pane, keep, || {
-                        Ok(self.pane_client()?.kill(pane)?)
-                    }));
-                }
+                Err(e) => return Err(stream_lost(e, session.pane_id())),
             }
         };
         if keep {
@@ -703,36 +686,16 @@ mod tests {
         assert!(err.contains("jump/proxy chain"), "{err}");
     }
 
-    /// A run whose stream is lost before its command ended hangs the pane up,
-    /// as the command's end would have, unless it was to be kept; and a hang
-    /// up that fails too says the pane may still be running.
+    /// A run whose stream is lost before its command ended leaves the pane
+    /// alone, and says which pane may still be running.
     #[test]
-    fn a_run_that_loses_its_stream_hangs_its_pane_up_unless_kept() {
-        let lost = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed");
-
-        let mut hung_up = false;
-        let err = stream_lost(lost(), 5, false, || {
-            hung_up = true;
-            Ok(())
-        });
-        assert!(hung_up, "a run not kept hangs its pane up");
-        let said = format!("{err:#}");
-        assert!(said.starts_with("streaming the command's output"), "{said}");
-        assert!(!said.contains("may still be running"), "{said}");
-
-        let mut hung_up = false;
-        let err = stream_lost(lost(), 5, true, || {
-            hung_up = true;
-            Ok(())
-        });
-        assert!(!hung_up, "a kept run leaves its pane alone");
-        assert!(!format!("{err:#}").contains("may still be running"));
-
-        let err = stream_lost(lost(), 5, false, || Err(anyhow!("no daemon")));
-        let said = format!("{err:#}");
+    fn a_run_that_loses_its_stream_names_its_pane() {
+        let lost = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed");
+        let said = format!("{:#}", stream_lost(lost, 5));
         assert!(
-            said.contains("pane %5 may still be running") && said.contains("no daemon"),
+            said.starts_with("streaming the command's output (pane %5 may still be running)"),
             "{said}"
         );
+        assert!(said.contains("closed"), "{said}");
     }
 }

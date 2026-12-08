@@ -730,20 +730,22 @@ pub(crate) const OBSERVER_BEHIND: &str =
 
 /// What a controller may have queued and not yet written before it is let
 /// go: four times the high water at which its pane's output already slows
-/// down. Output crawls long before this, so only a client that keeps taking a
-/// little, more slowly than the pane prints, gets here. One that takes
-/// nothing at all is let go sooner, by its connection's write timeout.
-pub(crate) const CONTROLLER_LIMIT: i64 = 4 * OutputGate::HIGH_WATER;
+/// down, and room on top for one message as large as a frame may be. Output
+/// crawls long before this, so only a client that keeps taking a little,
+/// more slowly than the pane prints, gets here; one that keeps up is not let
+/// go for an image as large as any. One that takes nothing at all is let go
+/// sooner, by its connection's write timeout.
+pub(crate) const CONTROLLER_LIMIT: i64 = 4 * OutputGate::HIGH_WATER + MAX_FRAME as i64;
 
 /// What a controller let go at [`CONTROLLER_LIMIT`] is told, last on its
 /// stream.
 pub(crate) const CONTROLLER_BEHIND: &str =
     "fell behind this pane's output; attach again to catch up";
 
-/// What a message that carries no output is charged: a status report, a
-/// size, a lease, an error. Not sized one by one: what matters is that a
-/// client which stopped taking them cannot be sent them without end, and
-/// these are small next to any budget.
+/// The least a message that carries no output is charged: a status report,
+/// a size, a lease, an error. Each is charged what it takes on the wire, but
+/// no less than this, so that a client which stopped taking them cannot be
+/// sent even the smallest without end.
 const STATUS_CHARGE: usize = 256;
 
 /// The bytes a message counts against its stream's [`OutputGate`]: charged
@@ -751,14 +753,33 @@ const STATUS_CHARGE: usize = 256;
 /// two sides must use this one measure, or a gate drifts until it throttles a
 /// stream or drops a client that has nothing queued. Every message counts:
 /// one charged nothing could be queued without end to a client that stopped
-/// reading.
+/// reading. A status message is sized by encoding it, since some carry text a
+/// client or an agent chose, such as who holds a lease.
 pub fn gated_len(msg: &DaemonMsg) -> usize {
     match msg {
         DaemonMsg::Output(b) | DaemonMsg::Snapshot(b) => b.len(),
         // Lifted from the same PTY read as the output around them.
         DaemonMsg::Image(b) | DaemonMsg::ClipboardWrite(b) => b.len(),
-        _ => STATUS_CHARGE,
+        _ => encoded_len(msg).max(STATUS_CHARGE),
     }
+}
+
+/// The length of `msg` as a frame. One too large to encode counts as
+/// nothing here; the writer then fails to send it too.
+fn encoded_len(msg: &DaemonMsg) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = msg.encode(&mut count);
+    count.0
 }
 
 /// How long the death path will chase a child's exit status before giving up
@@ -955,7 +976,9 @@ fn interrupt_key(bytes: &[u8]) -> Option<InterruptKey> {
 }
 
 fn notify(st: &mut PaneState, msg: DaemonMsg) {
-    tell_controller(st, msg.clone());
+    if st.subscriber.is_some() {
+        tell_controller(st, msg.clone());
+    }
     // Status traffic is charged like output (`gated_len`). These messages are
     // small, but an agent pane emits AgentStatus often enough that a client
     // which stopped draining would otherwise queue them without bound.
@@ -968,13 +991,20 @@ fn notify(st: &mut PaneState, msg: DaemonMsg) {
 /// instead, unless it said it may stall. Its stream then ends once its writer
 /// has put out what it had queued, and the client asks for the pane again,
 /// which replays it. Until then the pane runs on with no controller, and
-/// answers its program's queries itself.
+/// answers its program's queries itself. The client is not told until it
+/// has taken what was queued ahead of the reason, so its epoch is kept and
+/// what it types, and its size, still reach the pane until its stream ends,
+/// rather than being dropped unseen.
+///
+/// A pane that has exited lets nobody go: it prints nothing more, so what
+/// is left to send is a few last reports, and its controller hears how its
+/// program ended.
 fn tell_controller(st: &mut PaneState, msg: DaemonMsg) -> bool {
     let Some(ctl) = &st.subscriber else {
         return false;
     };
     let len = gated_len(&msg);
-    if !ctl.may_stall && ctl.gate.queued_bytes() + len as i64 > CONTROLLER_LIMIT {
+    if !ctl.may_stall && st.alive && ctl.gate.queued_bytes() + len as i64 > CONTROLLER_LIMIT {
         let Some(ctl) = st.subscriber.take() else {
             return false;
         };
@@ -1024,9 +1054,9 @@ fn send_to_observer(obs: &Observer, msg: &DaemonMsg) -> bool {
 /// emits once it is actually resized (which happens after the lock is
 /// released). A client that speaks `FEATURE_RESIZE_ECHO` defers its grid
 /// reflow to this marker instead of reflowing the moment its window changed:
-/// the channel can hold megabytes of old-width output (the pane gate allows
-/// 16 MiB), and reflowing ahead of it parsed old-width bytes into a new-width
-/// grid, garbling the pane on maximize during a burst of output.
+/// the channel can hold megabytes of old-width output (a controller may have
+/// 128 MiB queued), and reflowing ahead of it parsed old-width bytes into a
+/// new-width grid, garbling the pane on maximize during a burst of output.
 ///
 /// The marker is deliberately not airtight. Old-width bytes the reader thread
 /// has read but not yet fanned out — and bytes still sitting in the kernel
@@ -1140,7 +1170,9 @@ fn controller_resize(st: &mut PaneState, size: WinSize) -> Option<WinSize> {
 /// its own limit: one that has stopped draining is let go rather than allowed
 /// to hold the pane's output without end.
 fn fan_out_one(st: &mut PaneState, msg: DaemonMsg) {
-    tell_controller(st, msg.clone());
+    if st.subscriber.is_some() {
+        tell_controller(st, msg.clone());
+    }
     st.observers.retain(|obs| send_to_observer(obs, &msg));
 }
 
@@ -1150,8 +1182,8 @@ fn fan_out_one(st: &mut PaneState, msg: DaemonMsg) {
 /// goes as a single `Output`. When a chunk carried graphics the frames are
 /// forwarded in stream order instead, so an image lands at the same cursor cell
 /// the sender drew it at. Each `Output` is gated on its own length; an image
-/// frame is gated too (it rode the same PTY read); a delete is tiny and
-/// ungated, matching the drain accounting in `server.rs`.
+/// frame is gated too (it rode the same PTY read); a delete counts as a
+/// status message does. The writer in `server.rs` credits each the same.
 fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>) {
     if frames.is_empty() {
         if !bytes.is_empty() {
@@ -8360,6 +8392,81 @@ mod tests {
         assert_eq!(detached_queries(&mut st), vec![Query::DeviceAttributes]);
     }
 
+    /// A pane's death reaches a controller at its limit: the pane prints
+    /// nothing more, so the controller hears how its program ended, and stays
+    /// the one whose detach reaps the pane.
+    #[test]
+    fn a_controller_at_its_limit_still_hears_its_pane_die() {
+        use crate::core::cli_agent::{AgentPrompt, AgentPromptKind, AgentSessionState};
+
+        let state = Arc::new(Mutex::new(test_state(true)));
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut st = state.lock().unwrap();
+            attach_subscriber(&mut st, tx);
+            st.agent_session = Some(AgentSessionState {
+                prompt: Some(AgentPrompt {
+                    id: "toolu_1".into(),
+                    kind: AgentPromptKind::Permission {
+                        tool: "Bash".into(),
+                        summary: "ls".into(),
+                        detail: None,
+                    },
+                }),
+                ..Default::default()
+            });
+            let gate = controller_gate(&st);
+            gate.add((CONTROLLER_LIMIT - gate.queued_bytes()) as usize);
+        }
+        drain(&rx);
+        let (dead_tx, dead_rx) = mpsc::channel();
+        DeathReporter::new(move || dead_tx.send(()).unwrap())
+            .report(&state, &AtomicBool::new(false));
+
+        let got = drain(&rx);
+        assert!(
+            matches!(
+                got.as_slice(),
+                [DaemonMsg::AgentStatus(_), DaemonMsg::Exited { code: None }]
+            ),
+            "the controller hears the prompt dropped and the death, and is not let go: {got:?}"
+        );
+        assert!(state.lock().unwrap().subscriber.is_some());
+        assert!(
+            dead_rx.try_recv().is_err(),
+            "its controller still defers the reap"
+        );
+    }
+
+    /// A controller that keeps up is not let go for one image, however large:
+    /// its pane may print one as large as a frame may be while output is
+    /// queued up to the high water.
+    #[test]
+    fn a_controller_that_keeps_up_takes_an_image_as_large_as_any() {
+        let mut st = test_state(true);
+        let (tx, rx) = mpsc::channel();
+        attach_subscriber(&mut st, tx);
+        drain(&rx);
+        let gate = controller_gate(&st);
+        gate.add((OutputGate::HIGH_WATER - gate.queued_bytes()) as usize);
+
+        fan_out_output(
+            &mut st,
+            &[],
+            vec![
+                GraphicsFrame::Image(vec![0; MAX_FRAME]),
+                GraphicsFrame::Output(b"after".to_vec()),
+            ],
+        );
+
+        assert!(st.subscriber.is_some(), "it is not let go");
+        let got = drain(&rx);
+        assert!(
+            matches!(got.as_slice(), [DaemonMsg::Image(f), DaemonMsg::Output(b)] if f.len() == MAX_FRAME && b == b"after"),
+            "it is sent the image and what came after it"
+        );
+    }
+
     /// A status message is charged like output, so a controller that takes
     /// nothing cannot be sent agent reports without end either.
     #[test]
@@ -8374,6 +8481,40 @@ mod tests {
         notify(&mut st, DaemonMsg::Cwd(PathBuf::from("/tmp")));
 
         assert!(st.subscriber.is_none());
+        assert!(matches!(
+            drain(&rx).last(),
+            Some(DaemonMsg::Error(m)) if m == CONTROLLER_BEHIND
+        ));
+    }
+
+    /// A status message weighs what it takes on the wire, so text a client
+    /// or an agent chose, such as who holds a lease, cannot ride under the
+    /// small charge.
+    #[test]
+    fn a_status_message_is_charged_its_size() {
+        let by = "x".repeat(1 << 20);
+        let lease = DaemonMsg::Lease(Some(by.clone()));
+        assert!(gated_len(&lease) > by.len(), "{}", gated_len(&lease));
+        let mut wire = Vec::new();
+        lease.encode(&mut wire).unwrap();
+        assert_eq!(gated_len(&lease), wire.len());
+        assert_eq!(
+            gated_len(&DaemonMsg::Cwd(PathBuf::from("/tmp"))),
+            STATUS_CHARGE,
+            "a small one is charged the least"
+        );
+
+        let mut st = test_state(true);
+        let (tx, rx) = mpsc::channel();
+        attach_subscriber(&mut st, tx);
+        drain(&rx);
+        let gate = controller_gate(&st);
+        gate.add((CONTROLLER_LIMIT - gate.queued_bytes()) as usize - by.len());
+        notify(&mut st, lease);
+        assert!(
+            st.subscriber.is_none(),
+            "a large one can take a controller past its limit"
+        );
         assert!(matches!(
             drain(&rx).last(),
             Some(DaemonMsg::Error(m)) if m == CONTROLLER_BEHIND

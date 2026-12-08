@@ -1366,8 +1366,10 @@ struct Sink {
     out: Mutex<Option<Box<dyn Write + Send>>>,
     /// Closes the connection once a write to it has failed. Part of a frame
     /// may have gone out, so nothing can follow it, and a peer still reading
-    /// would wait for the rest of that frame for good. Closing also ends this
-    /// side's read loop, which lets go of what the connection held.
+    /// would wait for the rest of that frame for good. On a socket, closing
+    /// also ends this side's read loop, which lets go of what the connection
+    /// held; over stdio only the output is closed, and the loop ends when the
+    /// peer closes its end.
     link: Option<Arc<dyn LinkShutdown>>,
 }
 
@@ -2533,8 +2535,8 @@ mod tests {
     use std::time::Instant;
 
     /// A write that fails may have left part of a frame on the wire, so the
-    /// connection is closed, which ends its read loop too, and nothing more
-    /// is written to it: a write timeout is not waited out again per message.
+    /// connection is closed, and nothing more is written to it: a write
+    /// timeout is not waited out again per message.
     #[test]
     fn a_failed_write_closes_the_control_connection() {
         struct Full(Arc<AtomicUsize>);

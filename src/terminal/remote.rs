@@ -1392,9 +1392,9 @@ impl RemoteTerminal {
                 let mut out_batch: Vec<u8> = Vec::new();
                 // The last complaint the daemon sent on this link, and when.
                 // A daemon that gives up on a link can say why in an `Error`
-                // frame before it closes it (it does for an observer that fell
-                // behind), so the end that follows is reported with it rather
-                // than as a bare "closed".
+                // frame before it closes it (it does for an observer or a
+                // controller that fell behind), so the end that follows is
+                // reported with it rather than as a bare "closed".
                 let mut last_word: Option<(std::time::Instant, String)> = None;
 
                 // Whether this chunk ends with the title the pane is showing

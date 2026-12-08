@@ -1200,7 +1200,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
     // Routed connections are left as they are: the router drives them
     // without blocking, where a write timeout has no effect.
     transport::limit_write_waits(
-        &read_stream,
+        &write_stream,
         matches!(
             first,
             ClientMsg::Spawn {

@@ -187,7 +187,8 @@ impl PaneClient {
     /// long as it likes, such as one whose output is piped into a pager. The
     /// daemon then never lets the session go for falling behind or for a
     /// write that takes nothing in; it slows the pane's output down instead.
-    /// A daemon too old to know this lets it go as it would any client.
+    /// A daemon too old to know this ignores it: such a daemon lets no client
+    /// go for either.
     pub fn spawn_may_stall(
         &self,
         cwd: Option<PathBuf>,
