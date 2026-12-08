@@ -259,6 +259,7 @@ impl FakeSshd {
             skip_banner: true,
             broker: PromptBroker::new(Box::new(|_| true)),
             remote_forwards: remote_forwards.clone(),
+            host_key_rejection: Arc::new(std::sync::Mutex::new(None)),
         };
         let mut handle =
             russh::client::connect(Arc::new(russh::client::Config::default()), addr, handler)
@@ -454,6 +455,7 @@ impl PasswordFake {
             skip_banner: true,
             broker: PromptBroker::new(Box::new(|_| true)),
             remote_forwards: RemoteForwardTable::default(),
+            host_key_rejection: Arc::new(std::sync::Mutex::new(None)),
         };
         let handle =
             russh::client::connect(Arc::new(russh::client::Config::default()), addr, handler)

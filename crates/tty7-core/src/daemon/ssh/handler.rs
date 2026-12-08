@@ -18,6 +18,10 @@ pub struct ClientHandler {
     pub skip_banner: bool,
     pub broker: Arc<PromptBroker>,
     pub remote_forwards: RemoteForwardTable,
+    /// Why `check_server_key` refused the key (the first reason, should there be
+    /// more), for the caller to put at the top of the handshake error instead
+    /// of russh's `Unknown server key`.
+    pub host_key_rejection: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// What a host-key status calls for, before anything is asked or written.
@@ -54,6 +58,7 @@ pub(super) fn host_key_action(
     match status {
         HostKeyStatus::Known => HostKeyAction::Accept,
         HostKeyStatus::Revoked => HostKeyAction::Reject,
+        HostKeyStatus::Unreadable { .. } => HostKeyAction::Reject,
         HostKeyStatus::Unknown => HostKeyAction::Ask(Box::new(AuthPromptKind::HostKeyUnknown {
             host: host.to_string(),
             port,
@@ -100,6 +105,37 @@ pub(super) fn accepted_and_remembered(resp: &AuthResponse) -> (bool, bool) {
 }
 
 impl ClientHandler {
+    fn record_rejection(&self, reason: String) {
+        if let Ok(mut slot) = self.host_key_rejection.lock() {
+            slot.get_or_insert(reason);
+        }
+    }
+
+    fn unreadable_reason(&self, path: &std::path::Path, error: &str) -> String {
+        format!(
+            "host key check for {}:{} stopped: the known_hosts file {} could not be read: {error}. \
+             Check that this path is a file you can read, then connect again.",
+            self.host,
+            self.port,
+            path.display()
+        )
+    }
+
+    fn revoked_reason(&self) -> String {
+        format!(
+            "host key check for {}:{} refused the server's key: it is marked @revoked in a known_hosts file",
+            self.host, self.port
+        )
+    }
+
+    fn not_accepted_reason(&self) -> String {
+        format!(
+            "host key check for {}:{} stopped: the server's host key was not accepted, \
+             so the connection was not made",
+            self.host, self.port
+        )
+    }
+
     fn apply_decision(&self, resp: AuthResponse, key: &PublicKey) -> bool {
         let (accept, remember) = accepted_and_remembered(&resp);
         if !accept {
@@ -135,6 +171,13 @@ impl russh::client::Handler for ClientHandler {
         server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
         let status = known_hosts::check(&self.host, self.port, server_public_key);
+        let mut rejection = match &status {
+            HostKeyStatus::Unreadable { path, error } if self.verify_host_keys => {
+                Some(self.unreadable_reason(path, error))
+            }
+            HostKeyStatus::Revoked => Some(self.revoked_reason()),
+            _ => None,
+        };
         if !self.verify_host_keys && matches!(status, HostKeyStatus::Revoked) {
             log::warn!(
                 "rejecting revoked host key for {}:{} despite verify_host_keys=false",
@@ -142,7 +185,7 @@ impl russh::client::Handler for ClientHandler {
                 self.port
             );
         }
-        match host_key_action(
+        let accepted = match host_key_action(
             status,
             self.verify_host_keys,
             &self.host,
@@ -150,13 +193,20 @@ impl russh::client::Handler for ClientHandler {
             server_public_key.algorithm().as_str().to_string(),
             known_hosts::fingerprint_sha256(server_public_key),
         ) {
-            HostKeyAction::Accept => Ok(true),
-            HostKeyAction::Reject => Ok(false),
+            HostKeyAction::Accept => true,
+            HostKeyAction::Reject => false,
             HostKeyAction::Ask(prompt) => {
                 let resp = self.broker.prompt(*prompt).await;
-                Ok(self.apply_decision(resp, server_public_key))
+                self.apply_decision(resp, server_public_key)
             }
+        };
+        if !accepted && rejection.is_none() {
+            rejection = Some(self.not_accepted_reason());
         }
+        if let Some(reason) = rejection {
+            self.record_rejection(reason);
+        }
+        Ok(accepted)
     }
 
     async fn auth_banner(
