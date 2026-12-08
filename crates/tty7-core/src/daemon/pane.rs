@@ -2848,10 +2848,11 @@ impl DaemonPane {
     /// has taken them. An error is input not taken in full. Input refused
     /// before any of it was written says why: a lock the write needs was
     /// poisoned by a panic (the state lock, which [`Self::is_broken`]
-    /// reports), the pane ended, or too much earlier input is still waiting.
-    /// Input that was being written says how much of it went in as well: the
-    /// pty refused it, the writer's lock was poisoned, or no write finished
-    /// for [`input::STALL`], in which case the rest is dropped rather than
+    /// reports), the pane ended, the pane's input thread is not running, or
+    /// too much earlier input is still waiting. Input that was being written
+    /// says how much of it went in as well: the pty refused it, the writer's
+    /// lock was poisoned, the input thread stopped, or no write finished for
+    /// [`input::STALL`], in which case the rest is dropped rather than
     /// typed later: only the write in progress, and the end of a bracketed
     /// paste, still go in. Empty input counts as written without asking any
     /// of them.

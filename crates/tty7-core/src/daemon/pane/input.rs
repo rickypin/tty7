@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::core::paste::{END as PASTE_END, START as PASTE_START};
+
 /// How much one `write` is handed. A pty write blocks until all of it is in,
 /// and how much of a blocked write went in is not reported, so this is also
 /// how far a failed write's report can be off.
@@ -54,10 +56,6 @@ pub(super) const MAX_REPLIES: usize = 64 << 10;
 /// How often a waiting client looks at the pane's progress when its own job
 /// has not moved.
 const WAIT_TICK: Duration = Duration::from_millis(250);
-
-/// The brackets a bracketed paste is sent in.
-const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// A handle on a pane's input. Clones share the one writer thread, which ends
 /// once the last handle is dropped or [`Self::close`] is called.
@@ -192,7 +190,8 @@ impl PaneInput {
     }
 
     /// Queue `bytes` and return. An error is input refused outright: the pane
-    /// has ended, or too much earlier input is still waiting.
+    /// has ended, its input thread is not running, or too much earlier input
+    /// is still waiting.
     pub(super) fn queue(&self, bytes: &[u8], interrupt: bool) -> std::io::Result<()> {
         self.0.shared.enqueue(bytes, interrupt).map(|_| ())
     }
