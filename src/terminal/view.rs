@@ -2576,17 +2576,13 @@ impl TerminalView {
 
     /// A native SSH pane whose session is over as far as this window can
     /// tell: what offers Reconnect, which starts a new session in its place.
-    /// Not while a dropped local link is still being asked for — the session
-    /// runs on in the daemon, and a new one would orphan it moments before it
-    /// comes back.
+    /// Not while a relink for it is out — the session runs on in the daemon,
+    /// and a new one would orphan it just as it comes back. Only then: a pane
+    /// nothing is asking for (one in a remote workspace's window, which the
+    /// local relinks do not walk, or one waiting out a backoff) keeps Reconnect
+    /// as its way back.
     pub fn ssh_disconnected(&self) -> bool {
-        self.ssh_spec.is_some() && self.terminal.exited && !self.local_link_coming_back()
-    }
-
-    /// A local pane whose link dropped and that is being asked for back, or
-    /// about to be: everything short of the daemon refusing it.
-    fn local_link_coming_back(&self) -> bool {
-        self.local_link_dropped() && !self.relink_abandoned
+        self.ssh_spec.is_some() && self.terminal.exited && !self.relink_inflight
     }
 
     /// Whether this pane is a workspace pane whose link died under it — the
@@ -2602,9 +2598,9 @@ impl TerminalView {
     }
 
     /// Whether this is a pane of a local workspace whose link to the local
-    /// daemon died under it, for a reason the reader recorded — the daemon
-    /// closed it, a read failed, a frame did not decode — while the child had
-    /// not exited. A link this window let go of on purpose (taken over,
+    /// daemon died under it, for a reason the link recorded — the daemon
+    /// closed it, a read or a write failed, a frame did not decode — while the
+    /// child had not exited. A link this window let go of on purpose (taken over,
     /// released, relinked) dies without a reason, so it is not one of these.
     fn local_link_dropped(&self) -> bool {
         self.workspace.is_none()
@@ -5163,11 +5159,7 @@ impl TerminalView {
             return Some("the inline prompt editor is turned off");
         }
         if self.terminal.exited {
-            return Some(if self.ended_by_its_link() {
-                "the pane's link to its session is down"
-            } else {
-                "the shell has exited"
-            });
+            return Some("the shell has exited");
         }
         if self.search_focused {
             return Some("the search field holds the keyboard");
@@ -17663,9 +17655,12 @@ mod gpui_tests {
     }
 
     /// Reconnect starts a new SSH session in the pane's place: not offered
-    /// while the one in the daemon is being asked for back.
+    /// while a relink for the one in the daemon is out, and offered otherwise
+    /// — a pane nothing is asking for has no other way back.
     #[gpui::test]
-    fn a_native_ssh_pane_being_asked_for_back_does_not_offer_reconnect(cx: &mut TestAppContext) {
+    fn a_native_ssh_pane_holds_back_reconnect_only_while_it_is_being_asked_for(
+        cx: &mut TestAppContext,
+    ) {
         let (window, daemon) = harness(cx);
         window
             .update(cx, |view, _, _| {
@@ -17682,15 +17677,13 @@ mod gpui_tests {
         window
             .update(cx, |view, _, _| {
                 assert!(view.wants_local_relink());
-                assert!(!view.ssh_disconnected(), "about to come back on its own");
+                assert!(view.ssh_disconnected(), "nothing is asking for it yet");
                 view.mark_relinking();
                 assert!(!view.ssh_disconnected(), "being asked for");
                 view.relink_settled();
+                assert!(view.ssh_disconnected(), "the ask missed");
                 view.abandon_relink();
-                assert!(
-                    view.ssh_disconnected(),
-                    "refused: Reconnect is the way back"
-                );
+                assert!(view.ssh_disconnected(), "refused");
             })
             .unwrap();
     }

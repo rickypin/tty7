@@ -719,7 +719,8 @@ fn local_event_sink(event: tty7_core::daemon::control::ControlEvent) {
 // Local pane relinks
 //
 // A local pane's link to the daemon can drop while the shell in it runs on:
-// the daemon closes it, or a read fails. A remote workspace's panes have
+// the daemon closes it, or a read or a write on it fails. A remote
+// workspace's panes have
 // always asked for their pane back when that happens
 // (`remote_workspace::pump_pane_relinks`); a local pane sat there reading
 // "process exited" over a shell that was still alive. The rules here follow
@@ -944,6 +945,11 @@ impl LocalLink {
     /// which could be a new process on every connect. The panes can live on
     /// another daemon than the control link's (`TTY7_CONTROL_SOCK`), replaced
     /// while that one was not.
+    ///
+    /// A restart whose pane socket did not answer forgets the pane daemon
+    /// instead of keeping it: the usual pane daemon is the control link's
+    /// own, so the record is most likely of the process that just went away,
+    /// and keeping it would give up on the first pane of the new one to drop.
     fn note_daemons(
         &mut self,
         control: &str,
@@ -951,7 +957,12 @@ impl LocalLink {
         now: std::time::Instant,
     ) -> bool {
         let restarted = crate::ui::tree_sync::note_instance(&mut self.instance, control);
-        let panes_replaced = note_pane_instance(&mut self.pane_instance, answered);
+        let panes_replaced = if restarted && answered.is_none() {
+            self.pane_instance = None;
+            false
+        } else {
+            note_pane_instance(&mut self.pane_instance, answered)
+        };
         if restarted || panes_replaced || self.instance_since.is_none() || control.is_empty() {
             self.instance_since = Some(now);
         }
@@ -1835,10 +1846,16 @@ mod relink_tests {
         assert!(link.note_daemons("c2", Some("p2".into()), at(4)));
         assert_eq!(link.instance_since, Some(at(4)), "a restart");
 
-        assert!(!link.note_daemons("", None, at(5)));
+        assert!(link.note_daemons("c3", None, at(5)));
+        assert_eq!(
+            link.pane_instance, None,
+            "a restart whose pane socket did not answer: p2 most likely went with c2"
+        );
+
+        assert!(!link.note_daemons("", None, at(6)));
         assert_eq!(
             link.instance_since,
-            Some(at(5)),
+            Some(at(6)),
             "a daemon too old to name itself may be new on every connect"
         );
     }

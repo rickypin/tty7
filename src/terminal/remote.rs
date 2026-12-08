@@ -2020,8 +2020,8 @@ impl RemoteTerminal {
     }
 
     /// When and why the current link died, when it died for a reason other
-    /// than the child exiting: a read error, an undecodable frame, or the
-    /// daemon closing it — with what the daemon said last, when it said
+    /// than the child exiting: a read or write error, an undecodable frame, or
+    /// the daemon closing it — with what the daemon said last, when it said
     /// anything. `None` while the link is up, after the child exited, after
     /// this side let go of the link on purpose, and once a relink adopts a new
     /// link.
