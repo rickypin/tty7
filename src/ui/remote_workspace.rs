@@ -3025,7 +3025,7 @@ fn panes_front_first_of(
     app.read(cx).panes_front_first()
 }
 
-fn panes_of(
+pub(crate) fn panes_of(
     cx: &mut gpui::App,
     workspace: WorkspaceId,
 ) -> Vec<gpui::Entity<crate::terminal::view::TerminalView>> {

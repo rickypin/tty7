@@ -16,6 +16,17 @@ pub struct LocalLink {
     /// reconnect a first sighting, and a daemon that came back as a
     /// *different* process would never be noticed (#553).
     instance: String,
+    /// When `instance` was first seen: the moment this process learned it was
+    /// talking to the daemon it talks to now. A pane link that died before it
+    /// died with an earlier daemon, whose pane ids name nothing here.
+    instance_since: Option<std::time::Instant>,
+    /// The daemon process serving panes, by the instance its pane socket last
+    /// answered with: asked when the control link comes up, and learned again
+    /// when a relink finds another process there. Normally the same process as
+    /// the control link's; `TTY7_CONTROL_SOCK` can point the two at different
+    /// daemons, and then only this says the pane daemon was replaced. A
+    /// question that went unanswered leaves it as it was.
+    pane_instance: Option<String>,
     backoff: Backoff,
     next_attempt: Option<std::time::Instant>,
     attempting: bool,
@@ -23,6 +34,8 @@ pub struct LocalLink {
     /// Which of this computer's workspaces the windows here are driving, as far
     /// as the daemon is concerned — see [`Claims`].
     claims: Claims,
+    /// Local panes whose link to the daemon dropped — see [`DeadPanes`].
+    dead_panes: DeadPanes<gpui::EntityId>,
 }
 
 impl Global for LocalLink {}
@@ -41,6 +54,7 @@ impl LocalLink {
                     Self::tick(cx);
                     crate::ui::remote_workspace::drain_events(cx);
                     pump_claims(cx);
+                    pump_local_relinks(cx);
                 });
                 cx.background_executor()
                     .timer(crate::ui::remote_workspace::PUMP_TICK)
@@ -117,13 +131,18 @@ impl LocalLink {
         cx.spawn(async move |cx| {
             let connected = cx
                 .background_executor()
-                .spawn(async move { connect_blocking() })
+                .spawn(async move {
+                    connect_blocking().map(|client| {
+                        let panes = crate::terminal::RemoteTerminal::local_pane_daemon_instance();
+                        (client, panes)
+                    })
+                })
                 .await;
             cx.update(|cx| {
                 let link = cx.default_global::<LocalLink>();
                 link.attempting = false;
                 match connected {
-                    Ok(client) => {
+                    Ok((client, pane_instance)) => {
                         log::info!("control link to the local daemon is up");
                         // A daemon that died and came back is a *new process*
                         // whose registry knows nothing about the panes this
@@ -137,13 +156,11 @@ impl LocalLink {
                         // from "new daemon": compare before syncing, or
                         // `on_link_up` would push the window of dead panes up
                         // as the new daemon's truth (#553).
-                        let restarted = {
-                            let link = cx.default_global::<LocalLink>();
-                            crate::ui::tree_sync::note_instance(
-                                &mut link.instance,
-                                &client.hello().instance,
-                            )
-                        };
+                        let restarted = cx.default_global::<LocalLink>().note_daemons(
+                            &client.hello().instance,
+                            pane_instance,
+                            std::time::Instant::now(),
+                        );
                         let link = cx.default_global::<LocalLink>();
                         link.client = Some(client);
                         link.backoff.reset();
@@ -698,6 +715,517 @@ fn local_event_sink(event: tty7_core::daemon::control::ControlEvent) {
     tty7_core::daemon::control::observe_event(tty7_core::host::HostId::LOCAL, event);
 }
 
+// ---------------------------------------------------------------------------
+// Local pane relinks
+//
+// A local pane's link to the daemon can drop while the shell in it runs on:
+// the daemon closes it, or a read or a write on it fails. A remote
+// workspace's panes have
+// always asked for their pane back when that happens
+// (`remote_workspace::pump_pane_relinks`); a local pane sat there reading
+// "process exited" over a shell that was still alive. The rules here follow
+// those — a grace, one ask at a time, a backoff, a refusal is final — except
+// that every dead pane is asked for in the same tick rather than the one on
+// screen first: a replay comes over a local socket. And one rule only this
+// machine needs: a pane id is only good on the daemon process that gave it
+// out — a daemon that replaced it may have given the id to another pane — so
+// a pane is only asked for on the daemon it came from.
+// ---------------------------------------------------------------------------
+
+/// How long a dropped link waits before its first ask. The other ways a local
+/// pane's link ends on purpose — another client taking the workspace over,
+/// the daemon being replaced — are announced on the control link, and this is
+/// the time that announcement has to land before the pump acts on the drop.
+const RELINK_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a pane that came back has to keep its link before a drop counts
+/// as a new one. A pane whose link the daemon keeps dropping right after it
+/// comes back would otherwise be asked for, and have its whole ring replayed,
+/// once a second for ever; inside this window each drop waits out the next
+/// step of the backoff instead.
+const RELINK_STEADY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The control link as a relink needs to know it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinkNow {
+    /// [`Claims::generation`]: which connection this is.
+    generation: u64,
+    /// [`LocalLink::instance_since`].
+    since: std::time::Instant,
+}
+
+/// What the pump should do about one dead pane this tick.
+#[derive(Debug, PartialEq, Eq)]
+enum Sighting {
+    Wait,
+    /// Ask for it now. The pane is marked in flight until [`DeadPanes::finish`].
+    Dial,
+    /// Its link died with an earlier daemon: its id names nothing on this one.
+    /// Stop asking; the resync after a restart rebuilds the window.
+    Abandon,
+}
+
+/// How one ask for a pane came back.
+#[derive(Debug, PartialEq, Eq)]
+enum RelinkOutcome {
+    /// The pane has its link again.
+    Back,
+    /// The daemon said the pane is gone. Final, like a remote refusal.
+    Refused,
+    /// Anything else that failed: try again after the backoff.
+    Missed,
+    /// The answer came back after the daemon it was asked of stopped being
+    /// the one this process talks to, and was dropped unused.
+    Stale,
+}
+
+struct DeadPane {
+    next_attempt: std::time::Instant,
+    backoff: Backoff,
+    inflight: bool,
+    /// When the pane last came back, while it has not held for
+    /// [`RELINK_STEADY`] yet.
+    back_since: Option<std::time::Instant>,
+}
+
+/// The local panes whose link dropped, and when each may be asked for next.
+///
+/// Pure state, keyed by anything — the app keys it by the pane's view — so
+/// the rules are testable without a window, a daemon or a clock.
+struct DeadPanes<K> {
+    panes: HashMap<K, DeadPane>,
+}
+
+impl<K> Default for DeadPanes<K> {
+    fn default() -> Self {
+        DeadPanes {
+            panes: HashMap::new(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy> DeadPanes<K> {
+    /// One look at a pane whose link is down, which died at `died_at`. `link`
+    /// is the control link, `None` while it is down — and while it is down
+    /// nothing is asked: the daemon may be on its way out, or out already,
+    /// and only the link coming back says which.
+    fn sight(
+        &mut self,
+        pane: K,
+        died_at: std::time::Instant,
+        link: Option<LinkNow>,
+        now: std::time::Instant,
+    ) -> Sighting {
+        let Some(link) = link else {
+            return Sighting::Wait;
+        };
+        if self.panes.get(&pane).is_some_and(|p| p.inflight) {
+            return Sighting::Wait;
+        }
+        if died_at < link.since {
+            self.panes.remove(&pane);
+            return Sighting::Abandon;
+        }
+        let entry = self.panes.entry(pane).or_insert_with(|| DeadPane {
+            next_attempt: died_at + RELINK_GRACE,
+            backoff: Backoff::default(),
+            inflight: false,
+            back_since: None,
+        });
+        if entry.back_since.take().is_some() {
+            entry.next_attempt = died_at + RELINK_GRACE.max(entry.backoff.advance());
+        }
+        if entry.next_attempt > now {
+            return Sighting::Wait;
+        }
+        entry.inflight = true;
+        Sighting::Dial
+    }
+
+    /// How many asks for `pane` have missed, or come back only to drop again,
+    /// so far.
+    fn misses(&self, pane: K) -> u32 {
+        self.panes.get(&pane).map_or(0, |p| p.backoff.attempt())
+    }
+
+    fn finish(&mut self, pane: K, outcome: RelinkOutcome, now: std::time::Instant) {
+        match outcome {
+            RelinkOutcome::Back => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.inflight = false;
+                    p.back_since = Some(now);
+                }
+            }
+            RelinkOutcome::Refused => {
+                self.panes.remove(&pane);
+            }
+            RelinkOutcome::Missed => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.inflight = false;
+                    p.next_attempt = now + p.backoff.advance();
+                }
+            }
+            // The next sighting compares the pane against the daemon this
+            // process talks to by then, which is the question to ask again.
+            RelinkOutcome::Stale => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.inflight = false;
+                }
+            }
+        }
+    }
+
+    /// Forgets the panes that are no longer dead and not being asked for —
+    /// they came back some other way, were closed, or were let go of — except
+    /// one that came back and has not held for [`RELINK_STEADY`] yet.
+    fn prune(&mut self, dead: &HashSet<K>, now: std::time::Instant) {
+        self.panes.retain(|k, p| {
+            p.inflight
+                || dead.contains(k)
+                || p.back_since
+                    .is_some_and(|t| now.saturating_duration_since(t) < RELINK_STEADY)
+        });
+    }
+}
+
+fn link_now(cx: &mut App) -> Option<LinkNow> {
+    LocalLink::client(cx)?;
+    let link = cx.default_global::<LocalLink>();
+    Some(LinkNow {
+        generation: link.claims.generation,
+        since: link.instance_since?,
+    })
+}
+
+/// How a relink reaches the daemon: dials it and sends the `Attach`, handing
+/// back the link and whatever came in behind the answer. A seam so a test can
+/// answer in the daemon's place.
+type RelinkDialer = std::sync::Arc<
+    dyn Fn(
+            u64,
+            crate::terminal::TermSize,
+            u16,
+            u16,
+        ) -> anyhow::Result<(crate::daemon::transport::Stream, Vec<u8>)>
+        + Send
+        + Sync,
+>;
+
+/// A relink found another daemon process serving panes than the one this
+/// process last saw: the pane id names nothing, or another pane, there.
+#[derive(Debug)]
+struct PaneDaemonReplaced {
+    was: String,
+    now: String,
+}
+
+impl std::fmt::Display for PaneDaemonReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the local pane daemon is another process now ({} → {})",
+            self.was, self.now
+        )
+    }
+}
+
+impl std::error::Error for PaneDaemonReplaced {}
+
+fn pane_daemon_replaced(err: &anyhow::Error) -> Option<&PaneDaemonReplaced> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<PaneDaemonReplaced>())
+}
+
+impl LocalLink {
+    /// Record which daemon processes a control link that just came up talks
+    /// to: the control link's own, by its hello `control`, and the pane
+    /// socket's, by what it `answered`. Whether the control daemon is a new
+    /// process. Either one being new starts the clock
+    /// [`Self::instance_since`] again, as does a daemon too old to name itself,
+    /// which could be a new process on every connect. The panes can live on
+    /// another daemon than the control link's (`TTY7_CONTROL_SOCK`), replaced
+    /// while that one was not.
+    ///
+    /// A restart whose pane socket did not answer forgets the pane daemon
+    /// instead of keeping it: the usual pane daemon is the control link's
+    /// own, so the record is most likely of the process that just went away,
+    /// and keeping it would give up on the first pane of the new one to drop.
+    fn note_daemons(
+        &mut self,
+        control: &str,
+        answered: Option<String>,
+        now: std::time::Instant,
+    ) -> bool {
+        let restarted = crate::ui::tree_sync::note_instance(&mut self.instance, control);
+        let panes_replaced = if restarted && answered.is_none() {
+            self.pane_instance = None;
+            false
+        } else {
+            note_pane_instance(&mut self.pane_instance, answered)
+        };
+        if restarted || panes_replaced || self.instance_since.is_none() || control.is_empty() {
+            self.instance_since = Some(now);
+        }
+        restarted
+    }
+}
+
+/// Record the instance the pane socket answered with as the control link came
+/// up; whether it names another process than the one recorded. No answer
+/// keeps the record: forgetting a known daemon would let the next relink ask
+/// whichever one is there.
+fn note_pane_instance(recorded: &mut Option<String>, answered: Option<String>) -> bool {
+    let Some(now) = answered else {
+        return false;
+    };
+    let replaced = recorded.as_deref().is_some_and(|was| was != now);
+    *recorded = Some(now);
+    replaced
+}
+
+/// Ask the pane daemon which process it is, then `open` the relink only if
+/// that is the one `expected` names. A daemon that does not answer is asked
+/// again later rather than trusted: an `Attach` on a replaced daemon does not
+/// fail by itself when that daemon has given the id to another pane. Knowing
+/// nothing to expect — a daemon too old to name itself, or one that did not
+/// answer when the control link came up — leaves the `Attach` to stand or
+/// fail on its own, with [`LocalLink::instance_since`] as the guard.
+///
+/// The question and the `Attach` go out on two connections, so a daemon
+/// replaced in the moment between them is not caught here.
+fn dial_on_pane_daemon<T>(
+    expected: Option<&str>,
+    ask: impl FnOnce() -> Option<String>,
+    open: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match (expected, ask()) {
+        (Some(was), Some(now)) if was != now => Err(anyhow::Error::new(PaneDaemonReplaced {
+            was: was.to_owned(),
+            now,
+        })),
+        (Some(_), None) => Err(anyhow::anyhow!(
+            "the local pane daemon did not say which process it is"
+        )),
+        _ => open(),
+    }
+}
+
+/// A relink found the pane daemon replaced: learn the new process, or every
+/// later drop would be given up on the same way, the panes it gave out
+/// included. A pane that died before now may have died with the old one, so
+/// the clock starts again, as it does for a restart. A record that moved on
+/// while the ask was out is left alone.
+fn learn_pane_daemon(cx: &mut App, replaced: &PaneDaemonReplaced) {
+    let link = cx.default_global::<LocalLink>();
+    if link.pane_instance.as_deref() == Some(replaced.was.as_str()) {
+        link.pane_instance = Some(replaced.now.clone());
+        link.instance_since = Some(std::time::Instant::now());
+    }
+}
+
+fn dial_local_daemon(expected: Option<String>) -> RelinkDialer {
+    std::sync::Arc::new(move |pane_id, size, cell_w, cell_h| {
+        dial_on_pane_daemon(
+            expected.as_deref(),
+            crate::terminal::RemoteTerminal::local_pane_daemon_instance,
+            || {
+                crate::terminal::RemoteTerminal::open_relink(
+                    &crate::terminal::PaneRoute::Local,
+                    pane_id,
+                    size,
+                    cell_w,
+                    cell_h,
+                )
+            },
+        )
+    })
+}
+
+fn pump_local_relinks(cx: &mut App) {
+    let expected = cx.default_global::<LocalLink>().pane_instance.clone();
+    pump_local_relinks_with(cx, &dial_local_daemon(expected));
+}
+
+/// Whether the pump leaves `ws`'s panes alone for now. Taken over: the panes
+/// are someone else's, and asking for them back would take them. A claim on
+/// the wire settles that first. And a window whose layout is being pulled may
+/// be rebuilt from the tree, panes and all; a rebuild attaches what it puts up.
+fn relinks_paused(cx: &mut App, ws: WorkspaceId) -> bool {
+    let claimed_elsewhere = {
+        let claims = &cx.default_global::<LocalLink>().claims;
+        claims.preempted.contains_key(&ws)
+            || claims.reclaiming.contains_key(&ws)
+            || claims.attaching.contains(&ws)
+    };
+    claimed_elsewhere || crate::ui::tree_sync::layout_is_pending(cx, ws)
+}
+
+/// Whether `view` is still a pane of a local workspace some window here shows
+/// and the pump is not leaving alone: what an answer to a relink is checked
+/// against before it is adopted, since the workspace can be taken over, or the
+/// pane closed, put to sleep or rebuilt, while the ask is out.
+fn relink_still_wanted(
+    cx: &mut App,
+    view: &gpui::Entity<crate::terminal::view::TerminalView>,
+) -> bool {
+    let id = view.entity_id();
+    open_local_workspaces(cx).into_iter().any(|ws| {
+        !relinks_paused(cx, ws)
+            && crate::ui::remote_workspace::panes_of(cx, ws)
+                .iter()
+                .any(|v| v.entity_id() == id)
+    })
+}
+
+fn pump_local_relinks_with(cx: &mut App, dial: &RelinkDialer) {
+    let open = open_local_workspaces(cx);
+    let link = link_now(cx);
+    let now = std::time::Instant::now();
+    let mut dead = HashSet::new();
+    let mut due = Vec::new();
+    for ws in open {
+        let paused = relinks_paused(cx, ws);
+        for view in crate::ui::remote_workspace::panes_of(cx, ws) {
+            let died_at = {
+                let v = view.read(cx);
+                if !v.wants_local_relink() {
+                    continue;
+                }
+                match v.link_death() {
+                    Some((at, _)) => at,
+                    None => continue,
+                }
+            };
+            let key = view.entity_id();
+            dead.insert(key);
+            // Kept on the books while paused, so a pause does not reset the
+            // backoff of a pane that keeps dropping.
+            if paused {
+                continue;
+            }
+            let sighting = cx
+                .default_global::<LocalLink>()
+                .dead_panes
+                .sight(key, died_at, link, now);
+            match sighting {
+                Sighting::Wait => {}
+                Sighting::Dial => due.push(view),
+                Sighting::Abandon => {
+                    let pane_id = view.update(cx, |view, _| {
+                        view.abandon_relink();
+                        view.relink_plan().0
+                    });
+                    log::info!(
+                        "pane {pane_id}'s link died with an earlier local daemon; \
+                         not asking this one for it"
+                    );
+                }
+            }
+        }
+    }
+    cx.default_global::<LocalLink>()
+        .dead_panes
+        .prune(&dead, now);
+    if let Some(link) = link {
+        for view in due {
+            relink_local_pane(cx, view, link, dial.clone());
+        }
+    }
+}
+
+fn relink_local_pane(
+    cx: &mut App,
+    view: gpui::Entity<crate::terminal::view::TerminalView>,
+    asked_on: LinkNow,
+    dial: RelinkDialer,
+) {
+    let key = view.entity_id();
+    let (plan, death) = view.update(cx, |view, _| {
+        view.mark_relinking();
+        (view.relink_plan(), view.link_death())
+    });
+    let (pane_id, size, cell_w, cell_h) = plan;
+    let misses = cx.default_global::<LocalLink>().dead_panes.misses(key);
+    let why = death.map(|(_, why)| why).unwrap_or_default();
+    log::info!(
+        "asking the local daemon for pane {pane_id} back (attempt {}); its link died: {why}",
+        misses + 1
+    );
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .background_executor()
+            .spawn(async move { dial(pane_id, size, cell_w, cell_h) })
+            .await;
+        cx.update(|cx| {
+            // The pane id is only good on the daemon it was asked of. A link
+            // that came back on another connection may be talking to another
+            // daemon by now, so an answer from before that is not adopted.
+            let still =
+                link_now(cx).is_some_and(|now| now == asked_on) && relink_still_wanted(cx, &view);
+            let outcome = match opened {
+                Ok((stream, buffered)) if still => {
+                    let adopted = view.update(cx, |view, cx| {
+                        view.adopt_relink(
+                            stream,
+                            buffered,
+                            &crate::terminal::PaneRoute::Local,
+                            size,
+                            cell_w,
+                            cell_h,
+                            cx,
+                        )
+                    });
+                    match adopted {
+                        Ok(()) => {
+                            log::info!("pane {pane_id} came back on its own");
+                            RelinkOutcome::Back
+                        }
+                        Err(e) => {
+                            view.update(cx, |view, _| view.relink_settled());
+                            log::warn!("pane {pane_id} re-attached but could not be adopted: {e}");
+                            RelinkOutcome::Missed
+                        }
+                    }
+                }
+                Ok(_) => {
+                    view.update(cx, |view, _| view.relink_settled());
+                    log::info!(
+                        "pane {pane_id} answered after the control link changed, or after \
+                         its workspace stopped wanting it here; dropping the answer"
+                    );
+                    RelinkOutcome::Stale
+                }
+                Err(e) if pane_daemon_replaced(&e).is_some() => {
+                    view.update(cx, |view, _| view.abandon_relink());
+                    log::warn!("not asking for pane {pane_id} back: {e}");
+                    if let Some(replaced) = pane_daemon_replaced(&e) {
+                        learn_pane_daemon(cx, replaced);
+                    }
+                    RelinkOutcome::Refused
+                }
+                Err(e) if crate::terminal::attach_refused(&e) => {
+                    view.update(cx, |view, _| view.abandon_relink());
+                    log::warn!(
+                        "pane {pane_id} was refused by the local daemon ({e}); not asking again"
+                    );
+                    RelinkOutcome::Refused
+                }
+                Err(e) => {
+                    view.update(cx, |view, _| view.relink_settled());
+                    log::warn!("could not relink pane {pane_id}: {e}");
+                    RelinkOutcome::Missed
+                }
+            };
+            cx.default_global::<LocalLink>().dead_panes.finish(
+                key,
+                outcome,
+                std::time::Instant::now(),
+            );
+        });
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
@@ -1008,5 +1536,799 @@ mod claims_tests {
                 "tree sync may run again once the Take Back is out"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn link(generation: u64, since: Instant) -> Option<LinkNow> {
+        Some(LinkNow { generation, since })
+    }
+
+    /// A pane that died at `died`, on a daemon this process has known since
+    /// well before then.
+    fn setup() -> (DeadPanes<u32>, Instant, Option<LinkNow>) {
+        let since = Instant::now();
+        let died = since + Duration::from_secs(60);
+        (DeadPanes::default(), died, link(1, since))
+    }
+
+    #[test]
+    fn a_dropped_link_waits_out_the_grace_before_the_first_ask() {
+        let (mut dead, died, l) = setup();
+        assert_eq!(dead.sight(7, died, l, died), Sighting::Wait);
+        assert_eq!(
+            dead.sight(7, died, l, died + RELINK_GRACE - MS),
+            Sighting::Wait,
+            "a takeover announced on the control link gets the grace to land"
+        );
+        assert_eq!(dead.sight(7, died, l, died + RELINK_GRACE), Sighting::Dial);
+        assert_eq!(
+            dead.sight(7, died, l, died + RELINK_GRACE * 5),
+            Sighting::Wait,
+            "one ask at a time: a second Attach would kick the first"
+        );
+    }
+
+    #[test]
+    fn a_pane_first_seen_late_is_asked_for_at_once() {
+        let (mut dead, died, l) = setup();
+        assert_eq!(
+            dead.sight(7, died, l, died + Duration::from_secs(10)),
+            Sighting::Dial,
+            "the grace runs from the drop, not from when the pump noticed it"
+        );
+    }
+
+    #[test]
+    fn nothing_is_asked_while_the_control_link_is_down() {
+        let (mut dead, died, l) = setup();
+        let late = died + Duration::from_secs(10);
+        assert_eq!(dead.sight(7, died, None, late), Sighting::Wait);
+        assert_eq!(dead.sight(7, died, l, late), Sighting::Dial);
+    }
+
+    #[test]
+    fn a_pane_that_died_with_an_earlier_daemon_is_abandoned() {
+        let (mut dead, died, _) = setup();
+        let replaced = link(2, died + Duration::from_secs(3));
+        assert_eq!(
+            dead.sight(7, died, replaced, died + Duration::from_secs(5)),
+            Sighting::Abandon,
+            "the id was given out by another daemon process; here it may name another pane"
+        );
+        assert!(dead.panes.is_empty());
+    }
+
+    #[test]
+    fn a_pane_seen_before_the_daemon_was_replaced_is_abandoned_too() {
+        let (mut dead, died, l) = setup();
+        assert_eq!(dead.sight(7, died, l, died), Sighting::Wait);
+        let replaced = link(2, died + Duration::from_secs(3));
+        assert_eq!(
+            dead.sight(7, died, replaced, died + Duration::from_secs(5)),
+            Sighting::Abandon
+        );
+    }
+
+    #[test]
+    fn a_control_link_that_reconnected_to_the_same_daemon_changes_nothing() {
+        let (mut dead, died, l) = setup();
+        let since = l.unwrap().since;
+        assert_eq!(dead.sight(7, died, l, died), Sighting::Wait);
+        assert_eq!(
+            dead.sight(7, died, link(2, since), died + RELINK_GRACE),
+            Sighting::Dial
+        );
+    }
+
+    #[test]
+    fn misses_back_off() {
+        let (mut dead, died, l) = setup();
+        let t1 = died + RELINK_GRACE;
+        assert_eq!(dead.sight(7, died, l, t1), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Missed, t1);
+        assert_eq!(dead.misses(7), 1);
+        assert_eq!(
+            dead.sight(7, died, l, t1 + Duration::from_secs(1) - MS),
+            Sighting::Wait
+        );
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(dead.sight(7, died, l, t2), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Missed, t2);
+        assert_eq!(
+            dead.sight(7, died, l, t2 + Duration::from_secs(2) - MS),
+            Sighting::Wait
+        );
+        assert_eq!(
+            dead.sight(7, died, l, t2 + Duration::from_secs(2)),
+            Sighting::Dial
+        );
+    }
+
+    #[test]
+    fn a_refusal_forgets_the_pane() {
+        let (mut dead, died, l) = setup();
+        assert_eq!(dead.sight(7, died, l, died + RELINK_GRACE), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Refused, died + RELINK_GRACE);
+        assert!(dead.panes.is_empty());
+    }
+
+    #[test]
+    fn a_stale_answer_is_asked_again_against_the_link_there_is_now() {
+        let (mut dead, died, l) = setup();
+        let t = died + RELINK_GRACE;
+        assert_eq!(dead.sight(7, died, l, t), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Stale, t);
+        assert_eq!(dead.misses(7), 0, "a dropped answer is not a miss");
+        let since = l.unwrap().since;
+        assert_eq!(dead.sight(7, died, link(2, since), t), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Stale, t);
+        assert_eq!(
+            dead.sight(7, died, link(3, died + MS), t + MS),
+            Sighting::Abandon
+        );
+    }
+
+    /// A daemon that keeps dropping one pane must not be asked for it, and
+    /// replay its whole ring, once a second for ever.
+    #[test]
+    fn a_pane_that_keeps_dropping_right_after_coming_back_backs_off() {
+        let (mut dead, mut died, l) = setup();
+        let mut now = died + RELINK_GRACE;
+        assert_eq!(dead.sight(7, died, l, now), Sighting::Dial);
+        for wait in [1u64, 2, 4, 8] {
+            dead.finish(7, RelinkOutcome::Back, now);
+            dead.prune(&HashSet::new(), now + MS);
+            died = now + Duration::from_millis(100);
+            let due = died + Duration::from_secs(wait);
+            assert_eq!(
+                dead.sight(7, died, l, due - MS),
+                Sighting::Wait,
+                "wait {wait}s"
+            );
+            assert_eq!(dead.sight(7, died, l, due), Sighting::Dial, "wait {wait}s");
+            now = due;
+        }
+    }
+
+    #[test]
+    fn a_pane_that_held_starts_over() {
+        let (mut dead, died, l) = setup();
+        let t = died + RELINK_GRACE;
+        assert_eq!(dead.sight(7, died, l, t), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Missed, t);
+        assert_eq!(
+            dead.sight(7, died, l, t + Duration::from_secs(1)),
+            Sighting::Dial
+        );
+        let back = t + Duration::from_secs(1);
+        dead.finish(7, RelinkOutcome::Back, back);
+        dead.prune(&HashSet::new(), back + RELINK_STEADY - MS);
+        assert_eq!(dead.panes.len(), 1, "not steady yet");
+        dead.prune(&HashSet::new(), back + RELINK_STEADY);
+        assert!(dead.panes.is_empty());
+
+        let again = back + Duration::from_secs(120);
+        assert_eq!(dead.sight(7, again, l, again), Sighting::Wait);
+        assert_eq!(dead.misses(7), 0);
+        assert_eq!(
+            dead.sight(7, again, l, again + RELINK_GRACE),
+            Sighting::Dial
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_pane_being_asked_for() {
+        let (mut dead, died, l) = setup();
+        let t = died + RELINK_GRACE;
+        assert_eq!(dead.sight(7, died, l, t), Sighting::Dial);
+        dead.prune(&HashSet::new(), t);
+        assert_eq!(dead.panes.len(), 1, "its answer still has to land");
+        dead.finish(7, RelinkOutcome::Missed, t);
+        dead.prune(&HashSet::new(), t);
+        assert!(dead.panes.is_empty(), "closed while it was dead");
+    }
+
+    /// Runs [`dial_on_pane_daemon`] with the pane socket answering `answer`;
+    /// what came of it, and whether the `Attach` went out.
+    fn dial_checked(expected: Option<&str>, answer: Option<&str>) -> (anyhow::Result<()>, bool) {
+        let opened = std::cell::Cell::new(false);
+        let result = dial_on_pane_daemon(
+            expected,
+            || answer.map(str::to_owned),
+            || {
+                opened.set(true);
+                Ok(())
+            },
+        );
+        (result, opened.get())
+    }
+
+    #[test]
+    fn the_same_pane_daemon_is_asked() {
+        let (result, opened) = dial_checked(Some("a"), Some("a"));
+        assert!(result.is_ok() && opened);
+    }
+
+    #[test]
+    fn another_pane_daemon_is_not_asked() {
+        let (result, opened) = dial_checked(Some("a"), Some("b"));
+        assert!(!opened, "its pane 3 may be someone else's shell");
+        let e = result.expect_err("replaced");
+        let replaced = pane_daemon_replaced(&e).expect("says it was replaced");
+        assert_eq!((replaced.was.as_str(), replaced.now.as_str()), ("a", "b"));
+    }
+
+    #[test]
+    fn a_pane_daemon_that_does_not_say_who_it_is_is_asked_again_later() {
+        let (result, opened) = dial_checked(Some("a"), None);
+        assert!(
+            !opened,
+            "an Attach on a replaced daemon would not fail by itself"
+        );
+        let e = result.expect_err("no answer");
+        assert!(
+            pane_daemon_replaced(&e).is_none() && !crate::terminal::attach_refused(&e),
+            "a miss, tried again after the backoff, not given up on: {e:#}"
+        );
+    }
+
+    #[test]
+    fn with_nothing_recorded_the_attach_stands_on_its_own() {
+        assert!(dial_checked(None, Some("b")).1);
+        assert!(
+            dial_checked(None, None).1,
+            "a daemon too old to name itself"
+        );
+    }
+
+    #[test]
+    fn a_replacement_is_found_in_any_cause() {
+        let e = anyhow::Error::new(PaneDaemonReplaced {
+            was: "a".into(),
+            now: "b".into(),
+        })
+        .context("relink pane 3");
+        assert!(pane_daemon_replaced(&e).is_some());
+        assert!(pane_daemon_replaced(&anyhow::anyhow!("connection refused")).is_none());
+    }
+
+    #[test]
+    fn the_pane_daemon_is_recorded_as_the_control_link_comes_up() {
+        let mut recorded = None;
+        assert!(
+            !note_pane_instance(&mut recorded, Some("a".into())),
+            "the first one seen replaced nothing"
+        );
+        assert_eq!(recorded.as_deref(), Some("a"));
+        assert!(!note_pane_instance(&mut recorded, Some("a".into())));
+        assert!(
+            !note_pane_instance(&mut recorded, None),
+            "no answer is no news"
+        );
+        assert_eq!(recorded.as_deref(), Some("a"), "and forgets nothing");
+        assert!(note_pane_instance(&mut recorded, Some("b".into())));
+        assert_eq!(recorded.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_control_link_coming_up_starts_the_clock_only_for_a_new_process() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut link = LocalLink::default();
+        assert!(!link.note_daemons("c1", Some("p1".into()), at(0)));
+        assert_eq!(link.instance_since, Some(at(0)), "the first one seen");
+
+        assert!(!link.note_daemons("c1", Some("p1".into()), at(1)));
+        assert_eq!(link.instance_since, Some(at(0)), "a hiccup changes nothing");
+
+        assert!(!link.note_daemons("c1", None, at(2)));
+        assert_eq!(
+            link.instance_since,
+            Some(at(0)),
+            "nor does a question unanswered"
+        );
+        assert_eq!(link.pane_instance.as_deref(), Some("p1"));
+
+        assert!(!link.note_daemons("c1", Some("p2".into()), at(3)));
+        assert_eq!(
+            link.instance_since,
+            Some(at(3)),
+            "the pane daemon was replaced under a control daemon that was not"
+        );
+
+        assert!(link.note_daemons("c2", Some("p2".into()), at(4)));
+        assert_eq!(link.instance_since, Some(at(4)), "a restart");
+
+        assert!(link.note_daemons("c3", None, at(5)));
+        assert_eq!(
+            link.pane_instance, None,
+            "a restart whose pane socket did not answer: p2 most likely went with c2"
+        );
+
+        assert!(!link.note_daemons("", None, at(6)));
+        assert_eq!(
+            link.instance_since,
+            Some(at(6)),
+            "a daemon too old to name itself may be new on every connect"
+        );
+    }
+
+    #[test]
+    fn panes_are_kept_apart() {
+        let (mut dead, died, l) = setup();
+        let t = died + RELINK_GRACE;
+        assert_eq!(dead.sight(7, died, l, t), Sighting::Dial);
+        assert_eq!(dead.sight(8, died, l, t), Sighting::Dial);
+        dead.finish(7, RelinkOutcome::Missed, t);
+        assert_eq!(dead.misses(8), 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod relink_gpui_tests {
+    use super::*;
+    use crate::daemon::protocol::{ClientMsg, DaemonMsg};
+    use crate::daemon::transport::Stream;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A control link that is up, to a server in this process.
+    fn connected_control_client() -> Arc<ControlClient> {
+        use tty7_core::daemon::control::ControlHello;
+        use tty7_core::host::local::LocalHost;
+        use tty7_core::host::server::{Services, serve_with};
+
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_with(server, LocalHost::new(), Services::none());
+        });
+        let hello = ControlHello::gui("relink-test", "relink-test-host");
+        Arc::new(ControlClient::over_unix(client, &hello, Box::new(|_| {})).unwrap())
+    }
+
+    /// A window on a local workspace showing one pane, registered and linked
+    /// the way a running app has it, with the daemon's end of that pane's link.
+    fn window_with_a_local_pane(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<crate::ui::app::Tty7App>,
+        VisualTestContext,
+        Stream,
+        Entity<crate::terminal::view::TerminalView>,
+    ) {
+        let (app, mut vcx, daemon) = crate::ui::app::test_window::harness_with_pane(cx);
+        let view = app.update(&mut vcx, |app, _| app.panes()[0].clone());
+        let weak = app.downgrade();
+        vcx.update(|window, cx| {
+            let ws = app.read(cx).workspace;
+            let entry = crate::core::session::WindowView {
+                id: ws,
+                open: true,
+                ..Default::default()
+            };
+            WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    views: vec![entry],
+                    active: Some(ws),
+                },
+            );
+            crate::ui::windows::WindowRegistry::init(cx);
+            crate::ui::windows::WindowRegistry::register(cx, ws, window.window_handle(), weak);
+            let link = cx.default_global::<LocalLink>();
+            link.client = Some(connected_control_client());
+            link.instance_since = Some(Instant::now());
+        });
+        (app, vcx, daemon, view)
+    }
+
+    fn wait_for(vcx: &mut VisualTestContext, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            vcx.run_until_parked();
+            if vcx.update(|_, cx| done(cx)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The daemon's side of a dialer: each dial gets a fresh link whose far
+    /// end is kept here, and is counted.
+    #[derive(Clone, Default)]
+    struct FakeDaemon {
+        dials: Arc<Mutex<Vec<(u64, Stream)>>>,
+    }
+
+    impl FakeDaemon {
+        fn dialer(&self) -> RelinkDialer {
+            let dials = self.dials.clone();
+            Arc::new(move |pane_id, _size, _w, _h| {
+                let (client, daemon) = crate::terminal::view::test_stream_pair();
+                dials.lock().unwrap().push((pane_id, daemon));
+                Ok((client, Vec::new()))
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.dials.lock().unwrap().len()
+        }
+    }
+
+    fn row(view: &Entity<crate::terminal::view::TerminalView>, cx: &App, len: usize) -> String {
+        use alacritty_terminal::index::{Column, Line};
+        let term = view.read(cx).terminal.term.clone();
+        let term = term.lock();
+        let grid = term.grid();
+        (0..len).map(|c| grid[Line(0)][Column(c)].c).collect()
+    }
+
+    /// The whole point: the daemon closes a local pane's link while its shell
+    /// runs on, and the window asks for the pane back on its own — after the
+    /// grace, once — adopts the new link, shows what the daemon replays on it,
+    /// and sends the user's typing down it.
+    #[gpui::test]
+    fn a_local_pane_whose_link_the_daemon_closed_comes_back_by_itself(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+
+        DaemonMsg::Error("this client fell behind".into())
+            .encode(&mut { daemon })
+            .unwrap();
+        wait_for(&mut vcx, "the pane to notice its link died", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        let died = Instant::now();
+
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0, "nothing is asked inside the grace");
+
+        while died.elapsed() < RELINK_GRACE + Duration::from_millis(50) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        wait_for(&mut vcx, "the relinked pane to be adopted", |cx| {
+            !view.read(cx).terminal.exited
+        });
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 1, "one ask, and none once it is back");
+
+        let (pane_id, mut new_daemon) = fake.dials.lock().unwrap().pop().unwrap();
+        assert_eq!(pane_id, 1, "the pane is asked for by its own id");
+        vcx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.title, "tty7");
+            assert!(view.link_death().is_none());
+        });
+
+        DaemonMsg::Output(b"replayed".to_vec())
+            .encode(&mut new_daemon)
+            .unwrap();
+        wait_for(&mut vcx, "the replay to reach the grid", |cx| {
+            row(&view, cx, 8) == "replayed"
+        });
+
+        vcx.update(|_, cx| {
+            view.read(cx).terminal.write(b"ls\r".to_vec());
+        });
+        new_daemon
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        loop {
+            match ClientMsg::read(&mut new_daemon).expect("the pane writes to its new link") {
+                ClientMsg::Input(bytes) => {
+                    assert_eq!(bytes, b"ls\r".to_vec());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// An answer that lands after the control link changed may come from
+    /// another daemon than the one asked: it is dropped, and the pane asked
+    /// for again over the link there is now.
+    #[gpui::test]
+    fn an_answer_over_a_link_that_changed_meanwhile_is_dropped(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+
+        vcx.update(|_, cx| {
+            pump_local_relinks_with(cx, &dial);
+            // The control link reconnects while the ask is out.
+            cx.default_global::<LocalLink>().claims.new_link();
+        });
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 1);
+        vcx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.terminal.exited, "the answer was not adopted");
+            assert!(
+                view.wants_local_relink(),
+                "and the pane is up for asking again"
+            );
+        });
+
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        wait_for(&mut vcx, "the second ask to be adopted", |cx| {
+            !view.read(cx).terminal.exited
+        });
+        assert_eq!(fake.count(), 2);
+    }
+
+    /// Taken over while the ask was out: the answer is not adopted, so the
+    /// client that took the workspace keeps its panes.
+    #[gpui::test]
+    fn an_answer_for_a_workspace_taken_over_meanwhile_is_dropped(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+
+        vcx.update(|_, cx| {
+            pump_local_relinks_with(cx, &dial);
+            let ws = app.read(cx).workspace;
+            cx.default_global::<LocalLink>()
+                .claims
+                .preempt(ws, "another-machine".into());
+        });
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 1);
+        vcx.update(|_, cx| assert!(view.read(cx).terminal.exited, "not adopted"));
+    }
+
+    /// A pause leaves a pane's backoff where it was: a window whose layout is
+    /// pulled again and again must not hand a flapping pane a fresh clock.
+    #[gpui::test]
+    fn a_pause_keeps_the_backoff(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let failing: RelinkDialer =
+            Arc::new(|_, _, _, _| Err(anyhow::anyhow!("connect to daemon: refused")));
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &failing));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                cx.default_global::<LocalLink>()
+                    .dead_panes
+                    .misses(view.entity_id()),
+                1
+            );
+            let ws = app.read(cx).workspace;
+            crate::ui::tree_sync::mark_pulling_for_test(cx, ws);
+            pump_local_relinks_with(cx, &failing);
+            assert_eq!(
+                cx.default_global::<LocalLink>()
+                    .dead_panes
+                    .misses(view.entity_id()),
+                1,
+                "still on the books while paused"
+            );
+        });
+    }
+
+    /// The daemon says the pane is gone: asked once, never again.
+    #[gpui::test]
+    fn a_refused_pane_is_not_asked_for_again(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let asked = Arc::new(Mutex::new(0usize));
+        let counted = asked.clone();
+        let dial: RelinkDialer = Arc::new(move |pane_id, _, _, _| {
+            *counted.lock().unwrap() += 1;
+            Err(crate::terminal::attach_refusal_for_test(&format!(
+                "no such pane {pane_id}"
+            )))
+        });
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        for _ in 0..3 {
+            vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+            vcx.run_until_parked();
+        }
+        assert_eq!(*asked.lock().unwrap(), 1);
+        vcx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(!view.wants_local_relink());
+            assert_eq!(view.title, "tty7 — disconnected", "it keeps its face");
+        });
+    }
+
+    /// Any other failure is tried again, after the backoff.
+    #[gpui::test]
+    fn a_failed_ask_is_tried_again_after_the_backoff(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let asked = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let counted = asked.clone();
+        let dial: RelinkDialer = Arc::new(move |_, _, _, _| {
+            counted.lock().unwrap().push(Instant::now());
+            Err(anyhow::anyhow!("connect to daemon: connection refused"))
+        });
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(asked.lock().unwrap().len(), 1, "not before the backoff");
+        vcx.update(|_, cx| assert!(view.read(cx).wants_local_relink()));
+        std::thread::sleep(Duration::from_millis(1050));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// The pane socket answers for another daemon process than the one this
+    /// process saw: the pane is given up on, not asked for by an id that
+    /// names nothing — or somebody else's shell — there.
+    #[gpui::test]
+    fn a_pane_daemon_that_was_replaced_is_not_asked(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let asked = Arc::new(Mutex::new(0usize));
+        let counted = asked.clone();
+        let dial: RelinkDialer = Arc::new(move |_, _, _, _| {
+            *counted.lock().unwrap() += 1;
+            Err(anyhow::Error::new(PaneDaemonReplaced {
+                was: "a".into(),
+                now: "b".into(),
+            }))
+        });
+        let since = vcx.update(|_, cx| {
+            let link = cx.default_global::<LocalLink>();
+            link.pane_instance = Some("a".into());
+            link.instance_since
+        });
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        for _ in 0..3 {
+            vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+            vcx.run_until_parked();
+        }
+        assert_eq!(*asked.lock().unwrap(), 1);
+        vcx.update(|_, cx| {
+            assert!(!view.read(cx).wants_local_relink());
+            let link = cx.default_global::<LocalLink>();
+            assert_eq!(
+                link.pane_instance.as_deref(),
+                Some("b"),
+                "the new process is learned, so the panes it gives out can come back"
+            );
+            assert!(
+                link.instance_since > since,
+                "and what died before now is given up on, as after a restart"
+            );
+        });
+    }
+
+    /// A window whose layout is being pulled may be rebuilt, panes and all;
+    /// a rebuild attaches what it puts up.
+    #[gpui::test]
+    fn a_window_being_rebuilt_is_left_to_the_rebuild(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        vcx.update(|_, cx| {
+            let ws = app.read(cx).workspace;
+            crate::ui::tree_sync::mark_pulling_for_test(cx, ws);
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0);
+    }
+
+    /// Exited is the end of a pane, not a dropped link: nothing asks for it.
+    #[gpui::test]
+    fn a_local_pane_whose_child_exited_is_left_alone(cx: &mut TestAppContext) {
+        let (_app, mut vcx, mut daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut daemon)
+            .unwrap();
+        wait_for(&mut vcx, "the exit", |cx| view.read(cx).terminal.exited);
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0);
+    }
+
+    /// Taken over by another client: the panes are theirs now.
+    #[gpui::test]
+    fn a_taken_over_workspace_is_not_asked_for(cx: &mut TestAppContext) {
+        let (app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        vcx.update(|_, cx| {
+            let ws = app.read(cx).workspace;
+            cx.default_global::<LocalLink>()
+                .claims
+                .preempt(ws, "another-machine".into());
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0);
+    }
+
+    /// With the control link down, the daemon may be gone or replaced; the
+    /// pump waits for the link to say which.
+    #[gpui::test]
+    fn nothing_is_asked_while_the_control_link_is_down(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        vcx.update(|_, cx| cx.default_global::<LocalLink>().client = None);
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0);
+    }
+
+    /// The daemon came back as another process: the pane id names another
+    /// pane there, so the pane is given up on rather than asked for.
+    #[gpui::test]
+    fn a_pane_that_died_with_the_previous_daemon_is_given_up_on(cx: &mut TestAppContext) {
+        let (_app, mut vcx, daemon, view) = window_with_a_local_pane(cx);
+        let fake = FakeDaemon::default();
+        let dial = fake.dialer();
+        drop(daemon);
+        wait_for(&mut vcx, "the drop", |cx| {
+            view.read(cx).wants_local_relink()
+        });
+        vcx.update(|_, cx| {
+            cx.default_global::<LocalLink>().instance_since = Some(Instant::now());
+        });
+        std::thread::sleep(RELINK_GRACE + Duration::from_millis(50));
+        vcx.update(|_, cx| pump_local_relinks_with(cx, &dial));
+        vcx.run_until_parked();
+        assert_eq!(fake.count(), 0);
+        vcx.update(|_, cx| assert!(!view.read(cx).wants_local_relink()));
     }
 }

@@ -2270,9 +2270,22 @@ pub(crate) fn park_ssh_while_pulling(
     true
 }
 
+/// Puts `client_ws` in the state a pull that is out leaves it in.
+#[cfg(test)]
+pub(crate) fn mark_pulling_for_test(cx: &mut App, client_ws: WorkspaceId) {
+    cx.default_global::<TreeSync>()
+        .windows
+        .entry(client_ws)
+        .or_default()
+        .sync = SyncPhase::Unprimed {
+        dirty: false,
+        priming: true,
+    };
+}
+
 /// Whether this window's layout is still on its way: a pull is out, one is
 /// owed a retry, or tabs are already waiting on one.
-fn layout_is_pending(cx: &mut App, client_ws: WorkspaceId) -> bool {
+pub(crate) fn layout_is_pending(cx: &mut App, client_ws: WorkspaceId) -> bool {
     cx.default_global::<TreeSync>()
         .windows
         .get(&client_ws)

@@ -406,11 +406,14 @@ pub struct TerminalView {
     pub(super) default_title: String,
     /// The link supervisor asked this pane's machine for a relink and was
     /// refused — the pane is gone at the far end, and asking again can only
-    /// repeat the answer. Cleared when a relink is adopted anyway (the manual
-    /// reconnect path), which is the one thing that changes the question.
+    /// repeat the answer — or, for a local pane, the daemon serving panes is
+    /// no longer the process the pane came from. Cleared when a relink is
+    /// adopted anyway (the manual reconnect path), which is the one thing that
+    /// changes the question.
     relink_abandoned: bool,
-    /// A relink for this pane is already on the wire. Both askers set it —
-    /// the machine-level reconnect and the pump's own sweep — because the
+    /// A relink for this pane is already on the wire. Every asker sets it —
+    /// the machine-level reconnect, the remote pump's sweep and the local
+    /// link's — because the
     /// daemon keeps exactly one subscriber per pane and a second `Attach`
     /// kicks the first. Without this the pump would join a dial still in
     /// flight every 250 ms, and a dial can sit for fifteen seconds waiting
@@ -2202,12 +2205,18 @@ impl TerminalView {
 
     /// `name` with the suffix that says how this pane ended.
     fn ended_title(&self, name: &str) -> String {
-        let key = if self.workspace().is_some() && !self.terminal.child_exited() {
+        let key = if self.ended_by_its_link() {
             L10nKey::PaneTitleDisconnected
         } else {
             L10nKey::PaneTitleProcessExited
         };
         t_fmt(key, &[("title", name)])
+    }
+
+    /// Whether an ended pane lost its link rather than its shell: a workspace
+    /// pane whose child did not exit, or a local pane whose link died.
+    fn ended_by_its_link(&self) -> bool {
+        (self.workspace().is_some() || self.local_link_dropped()) && !self.terminal.child_exited()
     }
 
     /// Sets how opaque the pane wants this terminal painted; the pane leaf
@@ -2565,8 +2574,15 @@ impl TerminalView {
         self.terminal.ssh_phase()
     }
 
+    /// A native SSH pane whose session is over as far as this window can
+    /// tell: what offers Reconnect, which starts a new session in its place.
+    /// Not while a relink for it is out — the session runs on in the daemon,
+    /// and a new one would orphan it just as it comes back. Only then: a pane
+    /// nothing is asking for (one in a remote workspace's window, which the
+    /// local relinks do not walk, or one waiting out a backoff) keeps Reconnect
+    /// as its way back.
     pub fn ssh_disconnected(&self) -> bool {
-        self.ssh_spec.is_some() && self.terminal.exited
+        self.ssh_spec.is_some() && self.terminal.exited && !self.relink_inflight
     }
 
     /// Whether this pane is a workspace pane whose link died under it — the
@@ -2579,6 +2595,32 @@ impl TerminalView {
             && !self.terminal.child_exited()
             && !self.relink_abandoned
             && !self.relink_inflight
+    }
+
+    /// Whether this is a pane of a local workspace whose link to the local
+    /// daemon died under it, for a reason the link recorded — the daemon
+    /// closed it, a read or a write failed, a frame did not decode — while the
+    /// child had not exited. A link this window let go of on purpose (taken over,
+    /// released, relinked) dies without a reason, so it is not one of these.
+    fn local_link_dropped(&self) -> bool {
+        self.workspace.is_none()
+            && self.terminal.is_local_link()
+            && self.terminal.exited
+            && !self.terminal.child_exited()
+            && self.terminal.link_death().is_some()
+    }
+
+    /// [`Self::wants_relink`] for a local workspace's pane: its link to the
+    /// local daemon dropped, the shell in it should still be running, and
+    /// nobody is asking for it back yet nor was refused.
+    pub fn wants_local_relink(&self) -> bool {
+        self.local_link_dropped() && !self.relink_abandoned && !self.relink_inflight
+    }
+
+    /// Why this pane's link died, as the reader recorded it. See
+    /// [`RemoteTerminal::link_death`](crate::terminal::RemoteTerminal::link_death).
+    pub fn link_death(&self) -> Option<(std::time::Instant, String)> {
+        self.terminal.link_death()
     }
 
     /// Claims this pane for one relink attempt. Every path that dials for a
@@ -2596,8 +2638,10 @@ impl TerminalView {
     }
 
     /// Records that this pane's machine refused to give the pane back — it is
-    /// gone at the far end, or broken there — so the link supervisor stops
-    /// asking. The pane keeps its disconnected face; only the retrying stops.
+    /// gone at the far end, or broken there — or, for a local pane, that the
+    /// daemon is no longer the process it came from, so the link supervisor
+    /// stops asking. The pane keeps its disconnected face; only the retrying
+    /// stops.
     pub fn abandon_relink(&mut self) {
         self.relink_abandoned = true;
         self.relink_inflight = false;
@@ -17557,6 +17601,196 @@ mod gpui_tests {
         drop(daemon);
         wait_exited(&window, cx);
         assert!(!got.get(), "a daemon disconnect must not emit ChildExited");
+    }
+
+    /// Waits until the view has taken its link's end in.
+    fn wait_until_exited(window: &gpui::WindowHandle<TerminalView>, cx: &mut TestAppContext) {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            let exited = window
+                .update(cx, |view, _, _| view.terminal.exited)
+                .unwrap();
+            if exited {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the view never noticed the link end");
+    }
+
+    /// A local pane whose daemon gave up on it — said why, then closed the
+    /// link — is a pane whose shell runs on. It reads as disconnected, not as
+    /// a process that exited, keeps what the daemon said, and is up for the
+    /// local link's relink.
+    #[gpui::test]
+    fn a_local_pane_the_daemon_hung_up_on_is_disconnected_and_wants_its_link_back(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Error("this client fell 64 MiB behind".into())
+            .encode(&mut daemon)
+            .unwrap();
+        drop(daemon);
+        wait_until_exited(&window, cx);
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.title, "tty7 — disconnected");
+                assert!(view.wants_local_relink());
+                let (_, why) = view
+                    .link_death()
+                    .expect("the reader kept why the link died");
+                assert!(
+                    why.contains("this client fell 64 MiB behind"),
+                    "the end is reported with what the daemon said before it: {why}"
+                );
+
+                view.mark_relinking();
+                assert!(!view.wants_local_relink(), "one ask at a time");
+                view.relink_settled();
+                assert!(view.wants_local_relink());
+                view.abandon_relink();
+                assert!(!view.wants_local_relink(), "refused is final");
+            })
+            .unwrap();
+    }
+
+    /// Reconnect starts a new SSH session in the pane's place: not offered
+    /// while a relink for the one in the daemon is out, and offered otherwise
+    /// — a pane nothing is asking for has no other way back.
+    #[gpui::test]
+    fn a_native_ssh_pane_holds_back_reconnect_only_while_it_is_being_asked_for(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, daemon) = harness(cx);
+        window
+            .update(cx, |view, _, _| {
+                view.ssh_spec = Some(Box::new(
+                    serde_json::from_str(
+                        r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#,
+                    )
+                    .unwrap(),
+                ));
+            })
+            .unwrap();
+        drop(daemon);
+        wait_until_exited(&window, cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.wants_local_relink());
+                assert!(view.ssh_disconnected(), "nothing is asking for it yet");
+                view.mark_relinking();
+                assert!(!view.ssh_disconnected(), "being asked for");
+                view.relink_settled();
+                assert!(view.ssh_disconnected(), "the ask missed");
+                view.abandon_relink();
+                assert!(view.ssh_disconnected(), "refused");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_local_pane_whose_link_just_closed_wants_it_back_too(cx: &mut TestAppContext) {
+        let (window, daemon) = harness(cx);
+        drop(daemon);
+        wait_until_exited(&window, cx);
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.title, "tty7 — disconnected");
+                assert!(view.wants_local_relink());
+                // An end (EOF) or a reset, by whether the view's own
+                // greeting was still unread when the far end closed.
+                let (_, why) = view.link_death().unwrap();
+                assert!(
+                    why == "the far end closed it (EOF)" || why.starts_with("read failed: "),
+                    "{why}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_local_pane_whose_child_exited_is_not_relinked(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut daemon)
+            .unwrap();
+        wait_until_exited(&window, cx);
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.title, "tty7 — process exited");
+                assert!(!view.wants_local_relink());
+                assert!(view.link_death().is_none());
+            })
+            .unwrap();
+    }
+
+    /// Let go of on purpose — taken over, put to sleep — the link ends
+    /// without a reason, and nothing asks for it back.
+    #[gpui::test]
+    fn a_local_pane_this_side_let_go_of_is_not_relinked(cx: &mut TestAppContext) {
+        let (window, _daemon) = harness(cx);
+        window
+            .update(cx, |view, _, cx| view.detach_link(cx))
+            .unwrap();
+        for _ in 0..40 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.link_death().is_none());
+                assert!(!view.wants_local_relink());
+            })
+            .unwrap();
+    }
+
+    /// A relinked pane starts with a clean slate: the death it came back from
+    /// is not reported against the new link.
+    #[gpui::test]
+    fn a_relink_clears_the_recorded_death(cx: &mut TestAppContext) {
+        let (window, daemon) = harness(cx);
+        drop(daemon);
+        wait_until_exited(&window, cx);
+        let (new_client, _new_daemon) = super::test_stream_pair();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.link_death().is_some());
+                let (_, size, cell_w, cell_h) = view.relink_plan();
+                view.adopt_relink(
+                    new_client,
+                    Vec::new(),
+                    &crate::terminal::PaneRoute::Local,
+                    size,
+                    cell_w,
+                    cell_h,
+                    cx,
+                )
+                .unwrap();
+                assert!(view.link_death().is_none());
+                assert!(!view.wants_local_relink());
+                assert_eq!(view.title, "tty7");
+            })
+            .unwrap();
+    }
+
+    /// A remote workspace's pane has its own relink, through its machine's
+    /// tunnel; the local one leaves it alone.
+    #[gpui::test]
+    fn a_remote_workspace_pane_is_not_the_local_relinks_to_ask_for(cx: &mut TestAppContext) {
+        let (window, daemon) = harness(cx);
+        window
+            .update(cx, |view, _, cx| {
+                bind_to_a_disconnected_remote_workspace(view, cx);
+            })
+            .unwrap();
+        drop(daemon);
+        wait_until_exited(&window, cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.wants_relink());
+                assert!(!view.wants_local_relink());
+            })
+            .unwrap();
     }
 
     #[gpui::test]
