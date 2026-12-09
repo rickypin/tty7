@@ -72,6 +72,12 @@ its code. The command must come after `--`.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — see
   `pane ls --all`.
+- Output stdout is not taking, say piped into a pager nobody is paging, slows
+  the command down; it does not end the run. (The server lets go of any other
+  client that takes nothing for 30 seconds.)
+- If the stream from the server is lost before the command ends, say because
+  the server restarted, `run` exits 1 and names the pane. The command may
+  still be running there, as after an interrupted `run`.
 
 JSON: `{"pane","exit","exit_code_known","kept"}`, printed **after** the streamed
 output. The combined stream is not valid JSON — read the last line.
@@ -273,6 +279,9 @@ for and never resolved.
 Streams server events until interrupted, one per line — pane exits, agent status
 changes, workspace preemption, layout deltas. `--json` makes it NDJSON. Blocks
 forever; run it with a timeout or in the background.
+
+A reader that takes nothing for 30 seconds while events are waiting is let go,
+and the stream ends as it does when the server goes away.
 
 ### `tty7 status`
 

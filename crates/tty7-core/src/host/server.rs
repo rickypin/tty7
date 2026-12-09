@@ -269,7 +269,7 @@ where
     R: Read,
     W: Write + Send + 'static,
 {
-    let sink = Arc::new(Sink::new(w));
+    let sink = Arc::new(Sink::closing(w, Arc::clone(&shutdown)));
 
     let hello = match handshake(&mut r, &sink, &*host, &services) {
         Ok(Some(hello)) => hello,
@@ -1364,12 +1364,28 @@ enum StreamStop {
 
 struct Sink {
     out: Mutex<Option<Box<dyn Write + Send>>>,
+    /// Closes the connection once a write to it has failed. Part of a frame
+    /// may have gone out, so nothing can follow it, and a peer still reading
+    /// would wait for the rest of that frame for good. On a socket, closing
+    /// also ends this side's read loop, which lets go of what the connection
+    /// held; over stdio only the output is closed, and the loop ends when the
+    /// peer closes its end.
+    link: Option<Arc<dyn LinkShutdown>>,
 }
 
 impl Sink {
+    #[cfg(test)]
     fn new<W: Write + Send + 'static>(w: W) -> Sink {
         Sink {
             out: Mutex::new(Some(Box::new(w))),
+            link: None,
+        }
+    }
+
+    fn closing<W: Write + Send + 'static>(w: W, link: Arc<dyn LinkShutdown>) -> Sink {
+        Sink {
+            out: Mutex::new(Some(Box::new(w))),
+            link: Some(link),
         }
     }
 
@@ -1383,7 +1399,23 @@ impl Sink {
         let w = slot.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "control connection is closed")
         })?;
-        crate::daemon::protocol::write_frame(&mut *w, k, payload).and_then(|()| w.flush())
+        let written =
+            crate::daemon::protocol::write_frame(&mut *w, k, payload).and_then(|()| w.flush());
+        if let Err(e) = &written {
+            *slot = None;
+            if crate::daemon::transport::write_timed_out(e) {
+                log::warn!(
+                    "a control client took nothing written to it for {}s; closing its connection",
+                    crate::daemon::transport::CLIENT_WRITE_TIMEOUT.as_secs()
+                );
+            } else {
+                log::debug!("a write to a control client failed, closing its connection: {e}");
+            }
+            if let Some(link) = &self.link {
+                let _ = link.shutdown_link();
+            }
+        }
+        written
     }
 
     fn retire(&self) {
@@ -1646,6 +1678,7 @@ mod sock {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    crate::daemon::transport::limit_write_waits(&stream, false);
                     let host = Arc::clone(&host);
                     let services = services.clone();
                     let spawned = std::thread::Builder::new()
@@ -1768,6 +1801,7 @@ mod wsock {
             match stream {
                 Ok(mut stream) => {
                     transport::tune(&stream);
+                    transport::limit_write_waits(&stream, false);
                     let host = Arc::clone(&host);
                     let services = services.clone();
                     let spawned = std::thread::Builder::new()
@@ -2499,6 +2533,47 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
+
+    /// A write that fails may have left part of a frame on the wire, so the
+    /// connection is closed, and nothing more is written to it: a write
+    /// timeout is not waited out again per message.
+    #[test]
+    fn a_failed_write_closes_the_control_connection() {
+        struct Full(Arc<AtomicUsize>);
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "took nothing"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Closes(Arc<std::sync::atomic::AtomicBool>);
+        impl LinkShutdown for Closes {
+            fn shutdown_link(&self) -> io::Result<()> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let writes = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Sink::closing(
+            Full(Arc::clone(&writes)),
+            Arc::new(Closes(Arc::clone(&closed))),
+        );
+
+        assert!(sink.send_frame(1, b"a notice").is_err());
+        assert!(closed.load(Ordering::SeqCst), "the connection is closed");
+        let tried = writes.load(Ordering::SeqCst);
+        let again = sink.send_frame(1, b"another").unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            tried,
+            "nothing more is written to it"
+        );
+    }
 
     struct Pair {
         host: Arc<RemoteHost>,

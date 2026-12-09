@@ -123,6 +123,16 @@ impl RealBackend {
     }
 }
 
+/// What `run` ends with when its stream is lost before the command ended:
+/// a link that dropped, a server that restarted, another client that took
+/// the pane. The pane is left as an interrupted `run` leaves it: the
+/// command may still be running there, and the error names the pane.
+fn stream_lost(e: std::io::Error, pane: u64) -> anyhow::Error {
+    anyhow!(e).context(format!(
+        "streaming the command's output (pane %{pane} may still be running)"
+    ))
+}
+
 impl Backend for RealBackend {
     fn control(&mut self, req: ControlRequest) -> Result<ReplyOk> {
         let reply = self.control_client()?.request(req)?;
@@ -241,9 +251,12 @@ impl Backend for RealBackend {
         // rather than stamped: an owner names the workspace that may attach to
         // it, and there is none until `--keep` files it into a tab.
         let workspace = spec.workspace.map(|ws| ws.to_string());
+        // Its output goes wherever the caller sent ours, a pager someone
+        // stopped paging included, so the daemon is asked to wait for it
+        // rather than let it go.
         let session = self
             .pane_client()?
-            .spawn(
+            .spawn_may_stall(
                 spec.cwd.map(PathBuf::from),
                 SESSION_SIZE,
                 Some(shell),
@@ -274,7 +287,7 @@ impl Backend for RealBackend {
                 }
                 Ok(DaemonMsg::Exited { code }) => break code,
                 Ok(_) => {}
-                Err(e) => return Err(anyhow!(e).context("streaming the command's output")),
+                Err(e) => return Err(stream_lost(e, session.pane_id())),
             }
         };
         if keep {
@@ -671,5 +684,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("jump/proxy chain"), "{err}");
+    }
+
+    /// A run whose stream is lost before its command ended leaves the pane
+    /// alone, and says which pane may still be running.
+    #[test]
+    fn a_run_that_loses_its_stream_names_its_pane() {
+        let lost = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed");
+        let said = format!("{:#}", stream_lost(lost, 5));
+        assert!(
+            said.starts_with("streaming the command's output (pane %5 may still be running)"),
+            "{said}"
+        );
+        assert!(said.contains("closed"), "{said}");
     }
 }

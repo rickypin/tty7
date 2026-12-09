@@ -183,6 +183,7 @@ impl Instance {
                 banner: Some("the shell below is new".to_string()),
             }),
             allow_remote_clipboard_write: false,
+            may_stall: false,
         }
         .encode(&mut stream)
         .expect("send Spawn");
@@ -449,6 +450,7 @@ fn a_restore_that_cannot_start_leaves_the_screen_for_the_next() {
             banner: None,
         }),
         allow_remote_clipboard_write: false,
+        may_stall: false,
     }
     .encode(&mut stream)
     .expect("send Spawn");
