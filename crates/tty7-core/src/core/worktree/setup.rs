@@ -228,6 +228,22 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_pi_worktree_does_not_resend_its_task() {
+        // The line the pane runs, split the way the daemon records it.
+        let line = agent_line(CLIAgent::Pi, "fix the bug", &HashMap::new());
+        let argv = crate::core::cli_agent::command_argv(&line);
+        assert_eq!(
+            CLIAgent::Pi.resume_command("abc", Some(&argv)).as_deref(),
+            Some("pi --session abc")
+        );
+        assert_eq!(
+            CLIAgent::Pi.launch_argv_for_default(&argv),
+            Some(vec!["pi".to_string()])
+        );
+    }
+
     #[test]
     fn env_refuses_relative_paths() {
         let h = crate::host::local::LocalHost::new();
