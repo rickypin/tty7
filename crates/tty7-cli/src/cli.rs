@@ -617,7 +617,7 @@ pub enum WorktreeCmd {
             long,
             value_name = "TEXT",
             requires = "agent",
-            help = "The agent's first message (claude, codex and gemini take one)"
+            help = "The agent's first message (claude, codex, gemini and pi take one)"
         )]
         task: Option<String>,
         #[arg(long, help = "Do not run .tty7/setup")]

@@ -264,7 +264,9 @@ impl CLIAgent {
             }
             _ => &[],
         };
-        argv.iter().any(|t| ephemeral.contains(&t.as_str()))
+        argv.iter()
+            .take_while(|t| t.as_str() != "--")
+            .any(|t| ephemeral.contains(&t.as_str()))
     }
 
     pub fn fork_command(self, session_id: &str, launch_argv: Option<&[String]>) -> Option<String> {
@@ -464,6 +466,11 @@ impl CLIAgent {
         let argv = &argv[argv.iter().take_while(|t| is_env_assignment(t)).count()..];
         let named = argv.iter().position(|t| names_self(t))?;
         let mut tail: Vec<&str> = argv[named + 1..].iter().map(String::as_str).collect();
+        // `--` ends option parsing. Everything from it on is positional, so
+        // none of it belongs to a later launch.
+        if let Some(end) = tail.iter().position(|t| *t == "--") {
+            tail.truncate(end);
+        }
 
         if matches!(self, CLIAgent::Codex | CLIAgent::TraeCode | CLIAgent::Muse)
             && matches!(tail.first(), Some(&"resume") | Some(&"fork"))
@@ -791,6 +798,17 @@ impl CLIAgent {
         match self {
             CLIAgent::Claude | CLIAgent::Codex => Some(vec![prompt.to_string()]),
             CLIAgent::Gemini => Some(vec!["-i".to_string(), prompt.to_string()]),
+            // `--` keeps a task that starts with `-` from being read as a flag.
+            // It does not stop `@` from naming a file, so a task that starts
+            // with one gets a leading space and stays the message.
+            CLIAgent::Pi => Some(vec![
+                "--".to_string(),
+                if prompt.starts_with('@') {
+                    format!(" {prompt}")
+                } else {
+                    prompt.to_string()
+                },
+            ]),
             _ => None,
         }
     }
@@ -2405,6 +2423,42 @@ mod tests {
     }
 
     #[test]
+    fn pi_opens_on_the_prompt_after_a_double_dash() {
+        assert_eq!(
+            CLIAgent::Pi.prompt_args("go"),
+            Some(vec!["--".to_string(), "go".to_string()])
+        );
+        assert_eq!(
+            CLIAgent::Pi.prompt_args("-v"),
+            Some(vec!["--".to_string(), "-v".to_string()])
+        );
+        assert_eq!(
+            CLIAgent::Pi.prompt_args("@notes.txt summarize"),
+            Some(vec!["--".to_string(), " @notes.txt summarize".to_string()])
+        );
+        assert_eq!(
+            CLIAgent::Pi.prompt_args(""),
+            Some(vec!["--".to_string(), String::new()])
+        );
+        // The other agents keep their own prompt forms, and the ones without
+        // one still have none.
+        assert_eq!(
+            CLIAgent::Claude.prompt_args("go"),
+            Some(vec!["go".to_string()])
+        );
+        assert_eq!(
+            CLIAgent::Codex.prompt_args("go"),
+            Some(vec!["go".to_string()])
+        );
+        assert_eq!(
+            CLIAgent::Gemini.prompt_args("go"),
+            Some(vec!["-i".to_string(), "go".to_string()])
+        );
+        assert_eq!(CLIAgent::OhMyPi.prompt_args("go"), None);
+        assert_eq!(CLIAgent::Aider.prompt_args("go"), None);
+    }
+
+    #[test]
     fn resume_commands_are_shell_safe() {
         assert_eq!(
             CLIAgent::Claude.resume_command("abc-123", None).as_deref(),
@@ -3380,6 +3434,54 @@ mod tests {
             Some(argv(&["cc", "--fast", "x"]))
         );
         assert_eq!(CLIAgent::Claude.launch_argv_for_default(&[]), None);
+    }
+
+    #[test]
+    fn a_double_dash_ends_the_options_a_launch_replays() {
+        // Pi's worktree task follows `--`; it is a message, not a flag value.
+        assert_eq!(
+            CLIAgent::Pi.resume_command("abc", Some(&argv(&["pi", "--", "go"]))),
+            CLIAgent::Pi.resume_command("abc", Some(&argv(&["pi"])))
+        );
+        assert_eq!(
+            CLIAgent::Pi
+                .resume_command("abc", Some(&argv(&["pi", "--model", "x", "--", "go"])))
+                .as_deref(),
+            Some("pi --model x --session abc")
+        );
+        assert_eq!(
+            CLIAgent::Pi.launch_argv_for_default(&argv(&["pi", "--", "go"])),
+            Some(argv(&["pi"]))
+        );
+        assert_eq!(
+            CLIAgent::Pi.launch_argv_for_default(&argv(&[
+                "pi",
+                "--model",
+                "x",
+                "--",
+                "fix the bug",
+            ])),
+            Some(argv(&["pi", "--model", "x"]))
+        );
+        assert!(!CLIAgent::Pi.opts_out_of_sessions(&argv(&["pi", "--", "--no-session"])));
+        // A real flag before `--` still opts out.
+        assert!(CLIAgent::Pi.opts_out_of_sessions(&argv(&["pi", "--no-session", "--", "go"])));
+        // The truncation is in the shared tail, so it applies to every agent.
+        assert_eq!(
+            CLIAgent::Claude
+                .resume_command("abc", Some(&argv(&["claude", "--", "go"])))
+                .as_deref(),
+            Some("claude --resume abc")
+        );
+        assert_eq!(
+            CLIAgent::Claude
+                .resume_command(
+                    "abc",
+                    Some(&argv(&["claude", "--model", "opus", "--", "go"]))
+                )
+                .as_deref(),
+            Some("claude --model opus --resume abc")
+        );
     }
 
     #[test]
