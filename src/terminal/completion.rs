@@ -208,6 +208,7 @@ pub fn complete(
         cursor,
         cwd,
         cwd.is_some(),
+        shell,
         crate::core::shell_quote::quoting_for(shell),
     )
 }
@@ -222,7 +223,7 @@ pub fn complete(
 pub fn complete_foreign(line: &str, cursor: usize, cwd: &Path) -> Option<Completion> {
     // A WSL pane runs a Linux shell over Linux paths, so a backslash is an
     // escape there whatever this machine happens to be.
-    complete_inner(line, cursor, Some(cwd), false, Quoting::Posix)
+    complete_inner(line, cursor, Some(cwd), false, None, Quoting::Posix)
 }
 
 fn complete_inner(
@@ -230,6 +231,7 @@ fn complete_inner(
     cursor: usize,
     cwd: Option<&Path>,
     this_machine: bool,
+    shell: Option<&str>,
     quoting: Quoting,
 ) -> Option<Completion> {
     let chars: Vec<char> = line.chars().collect();
@@ -240,17 +242,10 @@ fn complete_inner(
     let path_cwd = path_cwd(&word, cwd, this_machine, quoting);
     let is_command = at_command_position(&chars, word_start);
     let (word_cands, pending) = if is_command && !word.contains('/') {
-        (complete_command(&word, this_machine), Vec::new())
+        (complete_command(&word, this_machine, shell), Vec::new())
     } else {
-        match complete_signature(&chars, word_start, &word, path_cwd, quoting) {
-            Some(sig) => (
-                sig.cands,
-                if this_machine {
-                    sig.pending
-                } else {
-                    Vec::new()
-                },
-            ),
+        match complete_signature(&chars, word_start, &word, path_cwd, this_machine, quoting) {
+            Some(sig) => (sig.cands, sig.pending),
             None => match path_cwd {
                 None => (Vec::new(), Vec::new()),
                 Some(cwd) => {
@@ -317,7 +312,48 @@ fn shell_word_start(chars: &[char], cursor: usize) -> usize {
     start
 }
 
-fn complete_command(word: &str, local: bool) -> Vec<WordCand> {
+fn shell_commands_filename(shell: Option<&str>) -> Option<&'static str> {
+    let fallback;
+    let program = match shell.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => {
+            fallback = crate::core::shells::login_shell();
+            fallback.as_str()
+        }
+    };
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let base = match base.len().checked_sub(4).and_then(|cut| base.get(cut..)) {
+        Some(tail) if tail.eq_ignore_ascii_case(".exe") => &base[..base.len() - 4],
+        _ => base,
+    };
+    if base.eq_ignore_ascii_case("zsh") {
+        Some("shell-commands-zsh")
+    } else if base.eq_ignore_ascii_case("bash") {
+        Some("shell-commands-bash")
+    } else {
+        None
+    }
+}
+
+fn read_shell_commands_from(path: &Path, word: &str, set: &mut BTreeSet<String>) {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in contents.lines() {
+        if set.len() >= MAX_CANDIDATES {
+            break;
+        }
+        let name = line.trim();
+        if name.is_empty() || name.starts_with('_') || name.chars().any(char::is_whitespace) {
+            continue;
+        }
+        if name.starts_with(word) {
+            set.insert(name.to_string());
+        }
+    }
+}
+
+fn complete_command(word: &str, local: bool, shell: Option<&str>) -> Vec<WordCand> {
     if word.is_empty() {
         return Vec::new();
     }
@@ -327,8 +363,17 @@ fn complete_command(word: &str, local: bool) -> Vec<WordCand> {
             set.insert((*b).to_string());
         }
     }
+    if local
+        && let Some(path) =
+            shell_commands_filename(shell).and_then(crate::core::config::config_path)
+    {
+        read_shell_commands_from(&path, word, &mut set);
+    }
     if let Some(path) = std::env::var_os("PATH").filter(|_| local) {
         for dir in std::env::split_paths(&path) {
+            if set.len() >= MAX_CANDIDATES {
+                break;
+            }
             let Some(_reading) = local_fs::read(&dir) else {
                 continue;
             };
@@ -435,8 +480,22 @@ pub fn remote_path_request(
     })
 }
 
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    let mut t = text.chars().flat_map(char::to_lowercase);
+    let mut p = prefix.chars().flat_map(char::to_lowercase);
+    loop {
+        match (p.next(), t.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(pc), Some(tc)) if pc == tc => {}
+            (Some(_), Some(_)) => return false,
+        }
+    }
+}
+
 pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = Vec::new();
+    let mut exact: Vec<Candidate> = Vec::new();
+    let mut folded: Vec<Candidate> = Vec::new();
     for entry in entries {
         let name = entry.name.as_str();
         if name == "." || name == ".." {
@@ -445,13 +504,10 @@ pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) 
         if name.starts_with('.') && !req.prefix.starts_with('.') {
             continue;
         }
-        if !name.starts_with(&req.prefix) {
-            continue;
-        }
         if req.dirs_only && !entry.is_dir {
             continue;
         }
-        out.push(Candidate {
+        let make_cand = || Candidate {
             text: format!("{}{name}", req.dir_part),
             kind: if entry.is_dir {
                 CandidateKind::Dir
@@ -462,9 +518,34 @@ pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) 
             end: req.cursor,
             description: None,
             icon: None,
-        });
-        if out.len() >= MAX_CANDIDATES {
+        };
+        if name.starts_with(&req.prefix) {
+            if exact.len() < MAX_CANDIDATES {
+                exact.push(make_cand());
+            }
+        } else if exact.is_empty()
+            && !req.prefix.is_empty()
+            && folded.len() < MAX_CANDIDATES
+            && starts_with_ignore_case(name, &req.prefix)
+        {
+            folded.push(make_cand());
+        }
+        if exact.len() >= MAX_CANDIDATES {
             break;
+        }
+    }
+    let mut out = if !exact.is_empty() { exact } else { folded };
+    if req.prefix == ".." && !entries.is_empty() && out.len() < MAX_CANDIDATES {
+        let parent = format!("{}..", req.dir_part);
+        if !out.iter().any(|c| c.text == parent) {
+            out.push(Candidate {
+                text: parent,
+                kind: CandidateKind::Dir,
+                start: req.word_start,
+                end: req.cursor,
+                description: None,
+                icon: None,
+            });
         }
     }
     sort_candidates_by_closeness(&mut out);
@@ -491,6 +572,9 @@ fn path_cwd<'a>(
 }
 
 fn complete_path(word: &str, cwd: &Path, dirs_only: bool, quoting: Quoting) -> Vec<WordCand> {
+    if word == "~" && home_dir().is_some() {
+        return vec![WordCand::plain("~".to_string(), CandidateKind::Dir)];
+    }
     // Candidates are emitted unquoted and quoted at insertion time. Undo the
     // corresponding quoting for lookup, so a second Tab after inserting
     // `'My Documents'/` still enters the real directory.
@@ -507,13 +591,14 @@ fn complete_path(word: &str, cwd: &Path, dirs_only: bool, quoting: Quoting) -> V
     let Ok(rd) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
-    let mut out: Vec<WordCand> = Vec::new();
+    let mut exact: Vec<WordCand> = Vec::new();
+    let mut folded: Vec<WordCand> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') && !prefix.starts_with('.') {
             continue;
         }
-        if !name.starts_with(prefix) {
+        if !starts_with_ignore_case(&name, prefix) {
             continue;
         }
         let is_dir = entry.file_type().is_ok_and(|t| {
@@ -532,9 +617,26 @@ fn complete_path(word: &str, cwd: &Path, dirs_only: bool, quoting: Quoting) -> V
         } else {
             CandidateKind::File
         };
-        out.push(WordCand::plain(format!("{dir_part}{name}"), kind));
-        if out.len() >= MAX_CANDIDATES {
+        if name.starts_with(prefix) {
+            if exact.len() < MAX_CANDIDATES {
+                exact.push(WordCand::plain(format!("{dir_part}{name}"), kind));
+            }
+        } else if exact.is_empty()
+            && !prefix.is_empty()
+            && folded.len() < MAX_CANDIDATES
+            && starts_with_ignore_case(&name, prefix)
+        {
+            folded.push(WordCand::plain(format!("{dir_part}{name}"), kind));
+        }
+        if exact.len() >= MAX_CANDIDATES {
             break;
+        }
+    }
+    let mut out = if !exact.is_empty() { exact } else { folded };
+    if prefix == ".." && out.len() < MAX_CANDIDATES {
+        let parent = format!("{dir_part}..");
+        if !out.iter().any(|c| c.text == parent) {
+            out.push(WordCand::plain(parent, CandidateKind::Dir));
         }
     }
     out.sort_by(|a, b| {
@@ -557,6 +659,7 @@ fn complete_signature(
     word_start: usize,
     word: &str,
     cwd: Option<&Path>,
+    this_machine: bool,
     quoting: Quoting,
 ) -> Option<SigResult> {
     let prefix: String = chars[..word_start].iter().collect();
@@ -567,6 +670,9 @@ fn complete_signature(
     let sig = signature::signature(cmd)?;
 
     let (node, pending_value) = walk_signature(&sig, &tokens[1..]);
+    // Generators ask this machine. A word they are for on a pane of another
+    // one is not theirs to claim, and gets the files, as it does over SSH.
+    let generators_in = cwd.filter(|_| this_machine);
 
     if word.starts_with('-') {
         let mut out = Vec::new();
@@ -594,16 +700,17 @@ fn complete_signature(
     if let Some(arg) = pending_value {
         let mut out = Vec::new();
         push_arg_suggestions(&mut out, arg, word);
-        if let Some(cwd) = cwd {
-            if arg.wants_paths() {
-                out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
-            }
+        if let Some(cwd) = cwd
+            && arg.wants_paths()
+        {
+            out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
         }
-        let pending = match cwd {
+        let pending = match generators_in {
             Some(cwd) => collect_generators(arg, cwd),
             None => Vec::new(),
         };
-        if out.is_empty() && !(cwd.is_some() && generates(arg)) && arg.suggestions.is_empty() {
+        let generated = generators_in.is_some() && generates(arg);
+        if out.is_empty() && !generated && arg.suggestions.is_empty() {
             return None;
         }
         return Some(SigResult {
@@ -632,15 +739,15 @@ fn complete_signature(
     let mut claims_slot = false;
     if let Some(arg) = node.args().first() {
         push_arg_suggestions(&mut out, arg, word);
-        if let Some(cwd) = cwd {
-            if arg.wants_paths() {
-                out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
-            }
+        if let Some(cwd) = cwd
+            && arg.wants_paths()
+        {
+            out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
         }
-        if let Some(cwd) = cwd {
+        if let Some(cwd) = generators_in {
             pending = collect_generators(arg, cwd);
         }
-        claims_slot = !arg.suggestions.is_empty() || (cwd.is_some() && generates(arg));
+        claims_slot = !arg.suggestions.is_empty() || (generators_in.is_some() && generates(arg));
     }
     if out.is_empty() && !claims_slot {
         None
@@ -835,13 +942,20 @@ impl CompletionSession {
     }
 
     pub(super) fn refilter(&mut self, word: &str) -> bool {
-        if !word.starts_with(self.open_word.as_str()) {
+        if !starts_with_ignore_case(word, self.open_word.as_str()) {
             return false;
         }
         let selected_all = self.index.and_then(|i| self.filtered.get(i)).copied();
-        self.filtered = (0..self.all.len())
+        let exact: Vec<usize> = (0..self.all.len())
             .filter(|&i| self.all[i].text.starts_with(word))
             .collect();
+        self.filtered = if !exact.is_empty() {
+            exact
+        } else {
+            (0..self.all.len())
+                .filter(|&i| starts_with_ignore_case(&self.all[i].text, word))
+                .collect()
+        };
         if self.filtered.is_empty() {
             return false;
         }
@@ -1635,5 +1749,239 @@ mod tests {
             assert_eq!(resolve_dir("~/", cwd), home.clone());
             assert_eq!(resolve_dir("~/dev/", cwd), home.join("dev/"));
         }
+    }
+
+    #[test]
+    fn path_completion_falls_back_to_case_insensitive_when_no_exact_match() {
+        let dir = temp_tree(
+            "case-fallback",
+            &[
+                ("README.md", false),
+                ("README.zh-CN.md", false),
+                ("Documents", true),
+                ("docs.txt", false),
+                (".Env", false),
+            ],
+        );
+        let c = complete("cat readme", 10, Some(dir.as_path()), Some("zsh"))
+            .expect("case-insensitive fallback should match README*");
+        let names: Vec<&str> = c.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(names, vec!["README.md", "README.zh-CN.md"]);
+
+        let cd = complete("cd doc", 6, Some(dir.as_path()), Some("zsh"))
+            .expect("cd should match Documents case-insensitively");
+        let cd_names: Vec<&str> = cd.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(cd_names, vec!["Documents"]);
+
+        assert!(
+            complete("cat e", 5, Some(dir.as_path()), Some("zsh")).is_none(),
+            "hidden .Env must stay hidden without a leading dot"
+        );
+        let dot = complete("cat .e", 6, Some(dir.as_path()), Some("zsh"))
+            .expect("leading dot should match .Env case-insensitively");
+        assert_eq!(dot.candidates[0].text, ".Env");
+
+        let mixed = temp_tree(
+            "case-exact-wins",
+            &[("readme.txt", false), ("README.md", false)],
+        );
+        let exact = complete("cat readme", 10, Some(mixed.as_path()), Some("zsh"))
+            .expect("exact case match should succeed");
+        let exact_names: Vec<&str> = exact.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(exact_names, vec!["readme.txt"]);
+    }
+
+    #[test]
+    fn path_completion_completes_parent_dir_and_bare_tilde() {
+        let dir = temp_tree("parent-tilde", &[("sub", true)]);
+        let parent = complete("cd ..", 5, Some(dir.as_path()), Some("zsh"))
+            .expect("cd .. should offer parent dir candidate");
+        assert_eq!(parent.candidates.len(), 1);
+        assert_eq!(parent.candidates[0].text, "..");
+        assert!(parent.candidates[0].is_dir());
+
+        let nested = complete("cd sub/..", 9, Some(dir.as_path()), Some("zsh"))
+            .expect("cd sub/.. should offer sub/..");
+        assert_eq!(nested.candidates.len(), 1);
+        assert_eq!(nested.candidates[0].text, "sub/..");
+        assert!(nested.candidates[0].is_dir());
+
+        assert!(
+            complete("cd nonexistent/..", 17, Some(dir.as_path()), Some("zsh")).is_none(),
+            "nonexistent parent dir must not produce a candidate"
+        );
+
+        if home_dir().is_some() {
+            let tilde = complete("cd ~", 4, Some(dir.as_path()), Some("zsh"))
+                .expect("cd ~ should offer ~ dir candidate");
+            assert_eq!(tilde.candidates.len(), 1);
+            assert_eq!(tilde.candidates[0].text, "~");
+            assert!(tilde.candidates[0].is_dir());
+
+            assert!(
+                complete(r"cat \~", 6, Some(dir.as_path()), Some("zsh")).is_none(),
+                "escaped tilde is literal, not home"
+            );
+            assert!(
+                complete("cat '~'", 7, Some(dir.as_path()), Some("zsh")).is_none(),
+                "quoted tilde is literal, not home"
+            );
+            assert!(
+                complete_foreign("cd ~", 4, dir.as_path()).is_none(),
+                "foreign pane must not expand local home for bare ~"
+            );
+            assert!(
+                complete_foreign("nvim ~/a", 8, dir.as_path()).is_none(),
+                "foreign pane must not expand local home inside signature path args"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_path_candidates_supports_case_insensitive_fallback_and_parent_dir() {
+        let entries = |names: &[(&str, bool)]| -> Vec<RemoteEntry> {
+            names
+                .iter()
+                .map(|(n, d)| RemoteEntry {
+                    name: (*n).to_string(),
+                    is_dir: *d,
+                })
+                .collect()
+        };
+        let all = entries(&[
+            (".", true),
+            ("..", true),
+            (".Env", false),
+            ("README.md", false),
+            ("README.zh-CN.md", false),
+        ]);
+        let req = remote_path_request("cat readme", 10, "/home/me").unwrap();
+        let got: Vec<String> = remote_path_candidates(&req, &all)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(got, vec!["README.md", "README.zh-CN.md"]);
+
+        let hidden_req = remote_path_request("cat e", 5, "/home/me").unwrap();
+        assert!(remote_path_candidates(&hidden_req, &all).is_empty());
+
+        let exact_all = entries(&[("readme.txt", false), ("README.md", false)]);
+        let exact_got: Vec<String> = remote_path_candidates(&req, &exact_all)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(exact_got, vec!["readme.txt"]);
+
+        let parent_req = remote_path_request("cd ..", 5, "/home/me").unwrap();
+        let parent_got = remote_path_candidates(&parent_req, &all);
+        assert_eq!(parent_got.len(), 1);
+        assert_eq!(parent_got[0].text, "..");
+        assert!(parent_got[0].is_dir());
+
+        assert!(
+            remote_path_candidates(&parent_req, &[]).is_empty(),
+            "empty entries (e.g. failed SFTP listing) must not synthesize .."
+        );
+    }
+
+    #[test]
+    fn refilter_preserves_case_insensitive_session_with_and_without_lcp() {
+        let mut s = CompletionSession::new(
+            4,
+            "readme".into(),
+            vec![
+                cand("README.md", CandidateKind::File, 4, 10),
+                cand("README.zh-CN.md", CandidateKind::File, 4, 10),
+            ],
+            0,
+        );
+        assert!(s.refilter("README.m"));
+        assert_eq!(s.filtered.len(), 1);
+        assert_eq!(s.selected().unwrap().text, "README.md");
+        assert!(!s.refilter("read"));
+
+        let mut no_lcp = CompletionSession::new(
+            4,
+            "read".into(),
+            vec![
+                cand("README.md", CandidateKind::File, 4, 8),
+                cand("ReadOnly.txt", CandidateKind::File, 4, 8),
+            ],
+            0,
+        );
+        assert!(no_lcp.refilter("readm"));
+        assert_eq!(no_lcp.filtered.len(), 1);
+        assert_eq!(no_lcp.selected().unwrap().text, "README.md");
+    }
+
+    #[test]
+    fn shell_commands_filename_maps_zsh_and_bash_variants() {
+        assert_eq!(
+            shell_commands_filename(Some("/bin/zsh")),
+            Some("shell-commands-zsh")
+        );
+        assert_eq!(
+            shell_commands_filename(Some("zsh")),
+            Some("shell-commands-zsh")
+        );
+        assert_eq!(
+            shell_commands_filename(Some("/opt/homebrew/bin/bash")),
+            Some("shell-commands-bash")
+        );
+        assert_eq!(
+            shell_commands_filename(Some("bash.exe")),
+            Some("shell-commands-bash")
+        );
+        assert_eq!(shell_commands_filename(Some("fish")), None);
+    }
+
+    #[test]
+    fn read_shell_commands_from_matches_prefix_and_filters_internal_names() {
+        let dir = temp_tree("shell-cmds", &[]);
+        let file = dir.join("shell-commands-zsh");
+        std::fs::write(&file, "gst\ngco\nll\n_internal\n__tty7_precmd\nbad name\n").unwrap();
+
+        let mut set = BTreeSet::new();
+        read_shell_commands_from(&file, "g", &mut set);
+        let got: Vec<String> = set.into_iter().collect();
+        assert_eq!(got, vec!["gco", "gst"]);
+
+        let mut underscore = BTreeSet::new();
+        read_shell_commands_from(&file, "_", &mut underscore);
+        assert!(underscore.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_completion_reads_reported_shell_commands_for_local_panes_only() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        crate::core::config::pin_test_config_dir();
+        let path = crate::core::config::config_path("shell-commands-zsh")
+            .expect("pinned config dir resolves shell-commands-zsh");
+        let _cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, "tty7testalias\n").unwrap();
+
+        let local = complete("tty7testa", 9, Some(Path::new("/")), Some("/bin/zsh"))
+            .expect("local pane should complete reported shell alias");
+        assert!(
+            local
+                .candidates
+                .iter()
+                .any(|c| c.text == "tty7testalias" && c.kind == CandidateKind::Command),
+            "expected tty7testalias command candidate, got {:?}",
+            local.candidates
+        );
+
+        assert!(
+            complete("tty7testa", 9, None, Some("/bin/zsh")).is_none(),
+            "remote pane must not read local shell-commands-zsh"
+        );
     }
 }

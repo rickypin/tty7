@@ -193,7 +193,6 @@ fn every_generator_has_to_answer_before_the_shell_gets_the_tab(cx: &mut TestAppC
                 let tab = TabPress {
                     line: view.cmd.text(),
                     cursor: view.cmd.cursor(),
-                    forward: true,
                     prompt: view.terminal.prompt_cycle(),
                     dirs: view.tab_dirs(),
                 };
