@@ -138,7 +138,7 @@ src/terminal/history.rs|p.is_file()
 # kind comes from its `FileType`, and a symlink's from following it in the same
 # directory.
 src/terminal/completion.rs:2|std::fs::read_dir
-src/terminal/completion.rs|std::fs::read_to_string
+src/terminal/completion.rs|std::fs::File::open(path)
 src/terminal/completion.rs|.is_absolute()
 src/terminal/completion.rs|t.is_dir() || (t.is_symlink() && entry.path().is_dir())
 # Completion generators run in the pane's cwd only when the pane's paths are
