@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::agent_session::{
+    AgentSessionId, AgentSessionSummary, MAX_AGENT_SESSIONS_PER_DAEMON,
+    MAX_AGENT_SESSIONS_PER_WORKSPACE,
+};
 use crate::core::cli_agent::CLIAgent;
 use crate::core::group_key::{AutoKey, GroupId, WorkspaceGroups};
 use crate::core::session::WorkspaceId;
@@ -153,6 +157,11 @@ pub struct Workspace {
     /// the workspace draws the same groups in the same order.
     #[serde(default, skip_serializing_if = "WorkspaceGroups::is_empty")]
     pub groups: WorkspaceGroups,
+    /// Virtual agent-session summaries in this workspace, kept sorted by
+    /// `(created_at, id)` ascending. Only the summary allowlist lives here:
+    /// event logs stay in the owning daemon's memory ring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_sessions: Vec<AgentSessionSummary>,
     /// Tabs closed from this workspace that ⌘⇧T can still put back, oldest
     /// first (#1021).
     ///
@@ -219,8 +228,96 @@ impl Default for Workspace {
             active_tab: None,
             attachment: None,
             groups: WorkspaceGroups::default(),
+            agent_sessions: Vec::new(),
             closed: Vec::new(),
         }
+    }
+}
+
+impl Workspace {
+    /// Keep `agent_sessions` in its documented deterministic order.
+    pub fn sort_agent_sessions(&mut self) {
+        self.agent_sessions
+            .sort_by_key(|summary| (summary.created_at, summary.id));
+    }
+
+    pub fn agent_session(&self, id: AgentSessionId) -> Option<&AgentSessionSummary> {
+        self.agent_sessions.iter().find(|summary| summary.id == id)
+    }
+
+    /// Insert or replace one summary in this workspace, checking that its
+    /// workspace matches and that a new entry fits the per-workspace bound.
+    /// Replacing an existing id is always allowed at the bound. Answers whether
+    /// the summary was inserted as new.
+    pub fn upsert_agent_session(&mut self, summary: AgentSessionSummary) -> io::Result<bool> {
+        if summary.workspace != self.id {
+            return Err(refuse(format!(
+                "agent session {} belongs to workspace {}, not workspace {}",
+                summary.id, summary.workspace, self.id
+            )));
+        }
+        if let Some(index) = self
+            .agent_sessions
+            .iter()
+            .position(|existing| existing.id == summary.id)
+        {
+            self.agent_sessions[index] = summary;
+            self.sort_agent_sessions();
+            return Ok(false);
+        }
+        if self.agent_sessions.len() >= MAX_AGENT_SESSIONS_PER_WORKSPACE {
+            return Err(agent_session_limit(
+                AgentSessionLimitScope::Workspace(self.id),
+                MAX_AGENT_SESSIONS_PER_WORKSPACE,
+            ));
+        }
+        self.agent_sessions.push(summary);
+        self.sort_agent_sessions();
+        Ok(true)
+    }
+
+    pub fn remove_agent_session(&mut self, id: AgentSessionId) -> Option<AgentSessionSummary> {
+        let index = self
+            .agent_sessions
+            .iter()
+            .position(|summary| summary.id == id)?;
+        Some(self.agent_sessions.remove(index))
+    }
+}
+
+impl Machine {
+    /// All retained virtual-session summaries on this machine, active and
+    /// inactive together.
+    pub fn agent_session_count(&self) -> usize {
+        self.workspaces
+            .iter()
+            .map(|workspace| workspace.agent_sessions.len())
+            .sum()
+    }
+
+    pub fn agent_session(&self, id: AgentSessionId) -> Option<&AgentSessionSummary> {
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agent_sessions.iter())
+            .find(|summary| summary.id == id)
+    }
+
+    /// Retained summaries in one workspace and across the whole machine.
+    pub fn agent_session_counts(&self, workspace: WorkspaceId) -> io::Result<(usize, usize)> {
+        let ws = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == workspace)
+            .ok_or_else(|| not_found(format!("no workspace {workspace} on this machine")))?;
+        Ok((ws.agent_sessions.len(), self.agent_session_count()))
+    }
+
+    /// Whether a new summary id could be inserted in `workspace` right now.
+    /// Existing-id updates are allowed regardless of capacity.
+    pub fn agent_session_capacity_available(&self, workspace: WorkspaceId) -> io::Result<bool> {
+        let (workspace_retained, daemon_retained) = self.agent_session_counts(workspace)?;
+        Ok(workspace_retained < MAX_AGENT_SESSIONS_PER_WORKSPACE
+            && daemon_retained < MAX_AGENT_SESSIONS_PER_DAEMON)
     }
 }
 
@@ -549,6 +646,12 @@ pub enum LayoutDelta {
     PaneFacts {
         pane: PaneRecord,
     },
+    AgentSessionChanged {
+        session: AgentSessionSummary,
+    },
+    AgentSessionRemoved {
+        id: AgentSessionId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -598,6 +701,56 @@ fn refuse(msg: impl Into<String>) -> io::Error {
 
 fn not_found(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, msg.into())
+}
+
+/// Which retained-summary bound rejected an agent-session upsert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentSessionLimitScope {
+    Workspace(WorkspaceId),
+    Daemon,
+}
+
+/// Payload carried by the `InvalidInput` error raised when a new summary would
+/// exceed a retained-summary bound. Phase 1c maps this to `LimitExceeded` for
+/// the new control requests only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSessionLimitError {
+    pub scope: AgentSessionLimitScope,
+    pub limit: usize,
+}
+
+impl AgentSessionLimitError {
+    pub fn from_io(error: &io::Error) -> Option<&Self> {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<AgentSessionLimitError>())
+    }
+}
+
+impl std::fmt::Display for AgentSessionLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.scope {
+            AgentSessionLimitScope::Workspace(id) => write!(
+                f,
+                "workspace {id} already holds the maximum of {} retained agent sessions",
+                self.limit
+            ),
+            AgentSessionLimitScope::Daemon => write!(
+                f,
+                "daemon already holds the maximum of {} retained agent sessions",
+                self.limit
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AgentSessionLimitError {}
+
+fn agent_session_limit(scope: AgentSessionLimitScope, limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        AgentSessionLimitError { scope, limit },
+    )
 }
 
 impl MachineStore {
@@ -1344,6 +1497,175 @@ impl MachineStore {
         }
     }
 
+    pub fn agent_session(&self, id: AgentSessionId) -> Option<AgentSessionSummary> {
+        self.locked().agent_session(id).cloned()
+    }
+
+    pub fn agent_session_count(&self) -> usize {
+        self.locked().agent_session_count()
+    }
+
+    pub fn agent_session_counts(&self, workspace: WorkspaceId) -> io::Result<(usize, usize)> {
+        self.locked().agent_session_counts(workspace)
+    }
+
+    pub fn agent_session_capacity_available(&self, workspace: WorkspaceId) -> io::Result<bool> {
+        self.locked().agent_session_capacity_available(workspace)
+    }
+
+    /// Insert or replace one virtual-session summary in `workspace`.
+    ///
+    /// Capacity counts all retained summaries (active, ended, and lost) per
+    /// workspace and per daemon. Replacing an existing id is always allowed;
+    /// a new id is rejected with an `InvalidInput` carrying
+    /// [`AgentSessionLimitError`] when either bound is full. The in-memory
+    /// change and its `AgentSessionChanged` delta are immediate, while the
+    /// whole-file write is coalesced by the existing flusher.
+    pub fn agent_session_upsert(
+        self: &Arc<Self>,
+        workspace: WorkspaceId,
+        summary: AgentSessionSummary,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<AgentSessionSummary> {
+        self.ensure_flusher();
+        self.mutate_with(origin, Persist::Soon, |m| {
+            find_workspace(m, workspace)?;
+            if summary.workspace != workspace {
+                return Err(refuse(format!(
+                    "agent session {} workspace {} does not match workspace {}",
+                    summary.id, summary.workspace, workspace
+                )));
+            }
+            if let Some(owner) = m.workspaces.iter().find(|w| {
+                w.id != workspace
+                    && w.agent_sessions
+                        .iter()
+                        .any(|existing| existing.id == summary.id)
+            }) {
+                return Err(refuse(format!(
+                    "agent session {} already belongs to workspace {}",
+                    summary.id, owner.id
+                )));
+            }
+            let target_exists = m
+                .workspaces
+                .iter()
+                .find(|w| w.id == workspace)
+                .is_some_and(|w| {
+                    w.agent_sessions
+                        .iter()
+                        .any(|existing| existing.id == summary.id)
+                });
+            if !target_exists {
+                let workspace_retained = m
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == workspace)
+                    .map(|w| w.agent_sessions.len())
+                    .unwrap_or(0);
+                if workspace_retained >= MAX_AGENT_SESSIONS_PER_WORKSPACE {
+                    return Err(agent_session_limit(
+                        AgentSessionLimitScope::Workspace(workspace),
+                        MAX_AGENT_SESSIONS_PER_WORKSPACE,
+                    ));
+                }
+                if m.agent_session_count() >= MAX_AGENT_SESSIONS_PER_DAEMON {
+                    return Err(agent_session_limit(
+                        AgentSessionLimitScope::Daemon,
+                        MAX_AGENT_SESSIONS_PER_DAEMON,
+                    ));
+                }
+            }
+            let ws = find_workspace(m, workspace)?;
+            ws.upsert_agent_session(summary.clone())?;
+            let stored = ws
+                .agent_sessions
+                .iter()
+                .find(|existing| existing.id == summary.id)
+                .cloned()
+                .expect("upserted summary is present");
+            Ok((
+                stored.clone(),
+                vec![(
+                    workspace,
+                    LayoutDelta::AgentSessionChanged { session: stored },
+                )],
+            ))
+        })
+    }
+
+    /// Insert or replace by the summary's own workspace.
+    pub fn upsert_agent_session(
+        self: &Arc<Self>,
+        summary: AgentSessionSummary,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<AgentSessionSummary> {
+        self.agent_session_upsert(summary.workspace, summary, origin)
+    }
+
+    pub fn workspace_agent_session_upsert(
+        self: &Arc<Self>,
+        workspace: WorkspaceId,
+        summary: AgentSessionSummary,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<AgentSessionSummary> {
+        self.agent_session_upsert(workspace, summary, origin)
+    }
+
+    /// Remove one summary from `workspace`, emitting `AgentSessionRemoved`.
+    /// An unknown workspace or id is `NotFound`.
+    pub fn agent_session_remove(
+        self: &Arc<Self>,
+        workspace: WorkspaceId,
+        id: AgentSessionId,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<AgentSessionSummary> {
+        self.ensure_flusher();
+        self.mutate_with(origin, Persist::Soon, |m| {
+            let ws = find_workspace(m, workspace)?;
+            let removed = ws
+                .remove_agent_session(id)
+                .ok_or_else(|| not_found(format!("no such agent session {id}")))?;
+            Ok((
+                removed,
+                vec![(workspace, LayoutDelta::AgentSessionRemoved { id })],
+            ))
+        })
+    }
+
+    /// Remove one summary by id, finding the workspace that holds it.
+    pub fn remove_agent_session(
+        self: &Arc<Self>,
+        id: AgentSessionId,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<AgentSessionSummary> {
+        self.ensure_flusher();
+        self.mutate_with(origin, Persist::Soon, |m| {
+            let mut found = None;
+            for ws in &mut m.workspaces {
+                if let Some(removed) = ws.remove_agent_session(id) {
+                    found = Some((ws.id, removed));
+                    break;
+                }
+            }
+            let (workspace, removed) =
+                found.ok_or_else(|| not_found(format!("no such agent session {id}")))?;
+            Ok((
+                removed,
+                vec![(workspace, LayoutDelta::AgentSessionRemoved { id })],
+            ))
+        })
+    }
+
+    pub fn workspace_agent_session_remove(
+        self: &Arc<Self>,
+        workspace: WorkspaceId,
+        id: AgentSessionId,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<AgentSessionSummary> {
+        self.agent_session_remove(workspace, id, origin)
+    }
+
     pub fn attach(&self, workspace: WorkspaceId, who: Attachment) -> Option<Attachment> {
         let mut m = self.locked();
         let ws = m.workspaces.iter_mut().find(|w| w.id == workspace)?;
@@ -1649,6 +1971,9 @@ fn parse_machine(text: &str) -> serde_json::Result<Machine> {
     let mut machine = serde_json::from_str::<Machine>(crate::core::config::strip_bom(text))?;
     for pane in &mut machine.panes {
         pane.live = false;
+    }
+    for workspace in &mut machine.workspaces {
+        workspace.sort_agent_sessions();
     }
     Ok(machine)
 }
@@ -3589,5 +3914,458 @@ mod tests {
         let stampless: ClosedTab =
             serde_json::from_str(r#"{"tab":{"root":{"Leaf":{"pane":3}}}}"#).unwrap();
         assert_eq!(stampless.closed_at, 0);
+    }
+
+    fn agent_session_id(n: u128) -> AgentSessionId {
+        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+
+    fn agent_summary(
+        workspace: WorkspaceId,
+        created_at: u64,
+        id: AgentSessionId,
+    ) -> AgentSessionSummary {
+        use crate::core::agent_session::{ReportedBy, SessionCapabilities, SessionPhase};
+        use crate::core::cli_agent::AgentStatus;
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "pi".into(),
+            title: format!("session {created_at}"),
+            cwd: Some("/work".into()),
+            project_root: Some("/work".into()),
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at,
+            started_at: Some(created_at),
+            last_activity_at: created_at,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn agent_session_upsert_inserts_replaces_sorts_and_broadcasts() {
+        let (store, _dir, ws, tab) = store_with_tab();
+        let other = store
+            .workspace_create(None, Some("other".into()), None)
+            .unwrap();
+        let (_sub, heard) = recorded(&store);
+
+        let late = agent_summary(ws, 30, agent_session_id(3));
+        let early_b = agent_summary(ws, 10, agent_session_id(2));
+        let early_a = agent_summary(ws, 10, agent_session_id(1));
+        store.agent_session_upsert(ws, late.clone(), None).unwrap();
+        store
+            .agent_session_upsert(ws, early_b.clone(), None)
+            .unwrap();
+        store
+            .agent_session_upsert(ws, early_a.clone(), None)
+            .unwrap();
+
+        let back = store.workspace(ws).unwrap();
+        assert_eq!(
+            back.agent_sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![early_a.id, early_b.id, late.id],
+            "sorted by (created_at, id)"
+        );
+        assert_eq!(
+            back.tabs,
+            vec![tab.clone()],
+            "virtual sessions stay out of tabs"
+        );
+        assert_eq!(back.active_tab, Some(tab.id));
+        assert!(store.machine().panes.iter().all(|p| p.id == 1));
+
+        let mut updated = early_b.clone();
+        updated.title = "updated".into();
+        updated.revision = 2;
+        store
+            .agent_session_upsert(ws, updated.clone(), None)
+            .unwrap();
+        let back = store.workspace(ws).unwrap();
+        assert_eq!(back.agent_sessions.len(), 3);
+        assert_eq!(
+            back.agent_sessions
+                .iter()
+                .find(|s| s.id == early_b.id)
+                .unwrap(),
+            &updated
+        );
+
+        let wrong_workspace = agent_summary(other.id, 40, agent_session_id(9));
+        let refused = store
+            .agent_session_upsert(ws, wrong_workspace, None)
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+        let mut moved = late.clone();
+        moved.workspace = other.id;
+        let refused = store
+            .agent_session_upsert(other.id, moved, None)
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(store.workspace(other.id).unwrap().agent_sessions.is_empty());
+
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 4);
+        assert!(
+            heard.iter().all(|(key, _)| key == &ws.to_string()),
+            "every delta names its workspace"
+        );
+        match &heard[3].1 {
+            LayoutDelta::AgentSessionChanged { session } => assert_eq!(session, &updated),
+            other => panic!("expected AgentSessionChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_session_remove_broadcasts_and_unknown_is_not_found() {
+        let (store, _dir, ws, _tab) = store_with_tab();
+        let one = agent_summary(ws, 1, agent_session_id(1));
+        let two = agent_summary(ws, 2, agent_session_id(2));
+        store.agent_session_upsert(ws, one.clone(), None).unwrap();
+        store.agent_session_upsert(ws, two.clone(), None).unwrap();
+        let (_sub, heard) = recorded(&store);
+
+        let removed = store.agent_session_remove(ws, one.id, None).unwrap();
+        assert_eq!(removed, one);
+        assert_eq!(
+            store.workspace(ws).unwrap().agent_sessions,
+            vec![two.clone()]
+        );
+        assert_eq!(store.agent_session_count(), 1);
+        assert_eq!(
+            store.machine().agent_session(two.id),
+            Some(&two),
+            "lookup finds the remaining summary"
+        );
+
+        let missing = store.agent_session_remove(ws, one.id, None).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        let missing_by_id = store.remove_agent_session(one.id, None).unwrap_err();
+        assert_eq!(missing_by_id.kind(), io::ErrorKind::NotFound);
+
+        let removed = store.remove_agent_session(two.id, None).unwrap();
+        assert_eq!(removed, two);
+        assert!(store.workspace(ws).unwrap().agent_sessions.is_empty());
+
+        let heard = heard.lock().unwrap();
+        let removed_ids: Vec<AgentSessionId> = heard
+            .iter()
+            .map(|(_, delta)| match delta {
+                LayoutDelta::AgentSessionRemoved { id } => *id,
+                other => panic!("expected AgentSessionRemoved, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(removed_ids, vec![one.id, two.id]);
+    }
+
+    #[test]
+    fn agent_session_capacity_counts_retained_summaries_per_workspace_and_daemon() {
+        let (store, _dir) = store();
+        let full = store
+            .workspace_create(None, Some("full".into()), None)
+            .unwrap();
+        for i in 0..MAX_AGENT_SESSIONS_PER_WORKSPACE {
+            let mut summary = agent_summary(full.id, i as u64, agent_session_id(i as u128 + 1));
+            match i % 3 {
+                0 => {
+                    summary.phase = crate::core::agent_session::SessionPhase::Ended;
+                    summary.status = crate::core::cli_agent::AgentStatus::Done;
+                    summary.outcome = Some(crate::core::agent_session::SessionOutcome::Succeeded);
+                    summary.ended_at = Some(i as u64);
+                }
+                1 => {
+                    summary.phase = crate::core::agent_session::SessionPhase::Lost;
+                    summary.status = crate::core::cli_agent::AgentStatus::Idle;
+                    summary.lost_at = Some(i as u64);
+                }
+                _ => {}
+            }
+            store.agent_session_upsert(full.id, summary, None).unwrap();
+        }
+        assert_eq!(
+            store.agent_session_counts(full.id).unwrap(),
+            (
+                MAX_AGENT_SESSIONS_PER_WORKSPACE,
+                MAX_AGENT_SESSIONS_PER_WORKSPACE
+            )
+        );
+        assert!(!store.agent_session_capacity_available(full.id).unwrap());
+
+        let refused = store
+            .agent_session_upsert(
+                full.id,
+                agent_summary(full.id, 999, agent_session_id(1000)),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        let message = refused.to_string();
+        assert!(
+            message.contains("workspace")
+                && message.contains(&MAX_AGENT_SESSIONS_PER_WORKSPACE.to_string()),
+            "{message}"
+        );
+        assert!(AgentSessionLimitError::from_io(&refused).is_some());
+        assert_eq!(
+            store.workspace(full.id).unwrap().agent_sessions.len(),
+            MAX_AGENT_SESSIONS_PER_WORKSPACE,
+            "a refused insert changes nothing"
+        );
+
+        let mut updated = agent_summary(full.id, 0, agent_session_id(1));
+        updated.title = "updated at cap".into();
+        updated.revision = 2;
+        store
+            .agent_session_upsert(full.id, updated.clone(), None)
+            .unwrap();
+        assert_eq!(
+            store
+                .workspace(full.id)
+                .unwrap()
+                .agent_session(updated.id)
+                .unwrap(),
+            &updated,
+            "existing-id updates are allowed at the bound"
+        );
+
+        store
+            .agent_session_remove(full.id, agent_session_id(1), None)
+            .unwrap();
+        store
+            .agent_session_upsert(
+                full.id,
+                agent_summary(full.id, 1_000, agent_session_id(1_000)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.workspace(full.id).unwrap().agent_sessions.len(),
+            MAX_AGENT_SESSIONS_PER_WORKSPACE
+        );
+
+        for round in 0..3u128 {
+            let other = store
+                .workspace_create(None, Some(format!("other-{round}")), None)
+                .unwrap();
+            for i in 0..MAX_AGENT_SESSIONS_PER_WORKSPACE as u128 {
+                store
+                    .agent_session_upsert(
+                        other.id,
+                        agent_summary(
+                            other.id,
+                            i as u64,
+                            agent_session_id(10_000 + round * 100 + i),
+                        ),
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.agent_session_count(), MAX_AGENT_SESSIONS_PER_DAEMON);
+
+        let room = store
+            .workspace_create(None, Some("room".into()), None)
+            .unwrap();
+        let refused = store
+            .agent_session_upsert(
+                room.id,
+                agent_summary(room.id, 1, agent_session_id(99_999)),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        let message = refused.to_string();
+        assert!(
+            message.contains("daemon")
+                && message.contains(&MAX_AGENT_SESSIONS_PER_DAEMON.to_string()),
+            "{message}"
+        );
+        assert!(store.workspace(room.id).unwrap().agent_sessions.is_empty());
+        assert_eq!(store.agent_session_count(), MAX_AGENT_SESSIONS_PER_DAEMON);
+
+        let mut updated = agent_summary(full.id, 0, agent_session_id(2));
+        updated.revision = 3;
+        store.agent_session_upsert(full.id, updated, None).unwrap();
+        assert_eq!(store.agent_session_count(), MAX_AGENT_SESSIONS_PER_DAEMON);
+    }
+
+    #[test]
+    fn agent_sessions_persist_throttled_and_omit_empty_and_unknown_fields_are_ignored() {
+        let (store, dir, ws, _tab) = store_with_tab();
+        let path = dir.path().join(MACHINE_FILE);
+        let (_sub, heard) = recorded(&store);
+        let later = agent_summary(ws, 20, agent_session_id(2));
+        let earlier = agent_summary(ws, 10, agent_session_id(1));
+        store.agent_session_upsert(ws, later.clone(), None).unwrap();
+        store
+            .agent_session_upsert(ws, earlier.clone(), None)
+            .unwrap();
+        assert_eq!(heard.lock().unwrap().len(), 2, "deltas are immediate");
+        let before_flush = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !before_flush.contains("agent_sessions"),
+            "summary writes ride the flusher instead of rewriting per event"
+        );
+
+        store.flush();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let list = doc["workspaces"][0]["agent_sessions"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["id"], serde_json::json!(earlier.id.to_string()));
+        assert_eq!(list[1]["id"], serde_json::json!(later.id.to_string()));
+        for forbidden in ["\"entries\"", "\"seq\"", "\"at_ms\"", "\"event\""] {
+            assert!(!text.contains(forbidden), "machine tree leaked {forbidden}");
+        }
+
+        drop(store);
+        let reopened = MachineStore::open(&path);
+        assert_eq!(
+            reopened.workspace(ws).unwrap().agent_sessions,
+            vec![earlier.clone(), later.clone()]
+        );
+
+        reopened.agent_session_remove(ws, earlier.id, None).unwrap();
+        reopened.agent_session_remove(ws, later.id, None).unwrap();
+        reopened.flush();
+        let empty = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !empty.contains("agent_sessions"),
+            "an empty list leaves the old document shape: {empty}"
+        );
+        let again = MachineStore::open(&path);
+        assert!(again.workspace(ws).unwrap().agent_sessions.is_empty());
+    }
+
+    #[test]
+    fn old_workspace_json_loads_and_a_new_reader_ignores_unknown_fields() {
+        #[derive(serde::Deserialize)]
+        struct OldWorkspace {
+            id: WorkspaceId,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            tabs: Vec<Tab>,
+            #[serde(default)]
+            active_tab: Option<TabId>,
+        }
+
+        let old = r#"{"workspaces":[{"id":"6f1c0c0e-3b1a-4a8e-9d57-3c2b7c1f0a11","tabs":[]}],"panes":[]}"#;
+        let machine = parse_machine(old).unwrap();
+        assert!(machine.workspaces[0].agent_sessions.is_empty());
+
+        let json = serde_json::to_string(&Workspace::default()).unwrap();
+        assert!(!json.contains("agent_sessions"), "{json}");
+
+        let id = WorkspaceId::default();
+        let later = agent_summary(id, 20, agent_session_id(2));
+        let earlier = agent_summary(id, 10, agent_session_id(1));
+        let unsorted = serde_json::json!({
+            "workspaces": [{
+                "id": id,
+                "name": "api",
+                "tabs": [],
+                "agent_sessions": [later, earlier],
+                "unknown_future_field": 42
+            }],
+            "panes": []
+        });
+        let parsed = parse_machine(&unsorted.to_string()).unwrap();
+        let ws = &parsed.workspaces[0];
+        assert_eq!(ws.agent_sessions, vec![earlier.clone(), later.clone()]);
+
+        let old_reader: OldWorkspace =
+            serde_json::from_str(&serde_json::to_string(ws).unwrap()).unwrap();
+        assert_eq!(old_reader.id, id);
+        assert_eq!(old_reader.name.as_deref(), Some("api"));
+        assert!(old_reader.tabs.is_empty());
+        assert_eq!(old_reader.active_tab, None);
+    }
+
+    #[test]
+    fn agent_session_layout_deltas_round_trip_and_feature_name_is_frozen() {
+        use crate::daemon::control::{ControlEvent, ReplyOk, feature};
+        let workspace = WorkspaceId::default();
+        let session = agent_summary(workspace, 1, agent_session_id(1));
+        let changed = LayoutDelta::AgentSessionChanged {
+            session: session.clone(),
+        };
+        let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(
+            value["agent_session_changed"]["session"]["id"],
+            serde_json::json!(session.id.to_string())
+        );
+        let back: LayoutDelta = serde_json::from_value(value).unwrap();
+        assert_eq!(back, changed);
+
+        let removed = LayoutDelta::AgentSessionRemoved { id: session.id };
+        let value = serde_json::to_value(&removed).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "agent_session_removed": { "id": session.id.to_string() }
+            })
+        );
+        let back: LayoutDelta = serde_json::from_value(value).unwrap();
+        assert_eq!(back, removed);
+
+        for delta in [changed.clone(), removed.clone()] {
+            let event = ControlEvent::Layout {
+                workspace: workspace.to_string(),
+                delta,
+            };
+            let json = serde_json::to_string(&event).unwrap();
+            let back: ControlEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, event);
+        }
+
+        let ws = Workspace {
+            id: workspace,
+            agent_sessions: vec![session.clone()],
+            ..Workspace::default()
+        };
+        let reply = ReplyOk::WorkspaceTree(Box::new(ws.clone()));
+        let json = serde_json::to_string(&reply).unwrap();
+        let back: ReplyOk = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, reply);
+
+        let old = LayoutDelta::WorkspaceDeleted;
+        let json = serde_json::to_string(&old).unwrap();
+        let back: LayoutDelta = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, old);
+
+        assert_eq!(feature::AGENT_SESSIONS, "agent-sessions");
+    }
+
+    #[test]
+    fn deleting_a_workspace_removes_its_agent_sessions_with_it() {
+        let (store, dir) = store();
+        let ws = store
+            .workspace_create(None, Some("api".into()), None)
+            .unwrap();
+        store
+            .agent_session_upsert(ws.id, agent_summary(ws.id, 1, agent_session_id(1)), None)
+            .unwrap();
+        store.flush();
+        store.workspace_delete(ws.id, None).unwrap();
+        assert_eq!(store.agent_session_count(), 0);
+        drop(store);
+        let reopened = MachineStore::open(dir.path().join(MACHINE_FILE));
+        assert_eq!(reopened.agent_session_count(), 0);
     }
 }

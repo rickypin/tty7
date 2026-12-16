@@ -431,6 +431,20 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
                 _ => false,
             }
         }
+        LayoutDelta::AgentSessionChanged { session } => {
+            if session.workspace != ws.id {
+                return false;
+            }
+            ws.agent_sessions.retain(|s| s.id != session.id);
+            ws.agent_sessions.push(session.clone());
+            ws.agent_sessions.sort_by_key(|s| (s.created_at, s.id));
+            true
+        }
+        LayoutDelta::AgentSessionRemoved { id } => {
+            let before = ws.agent_sessions.len();
+            ws.agent_sessions.retain(|s| s.id != *id);
+            ws.agent_sessions.len() != before
+        }
     }
 }
 

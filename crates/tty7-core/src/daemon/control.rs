@@ -165,6 +165,9 @@ pub mod feature {
     /// Without it a client closes and reopens tabs the way it always did, from
     /// a list of its own that ends with the window.
     pub const CLOSED_TABS: &str = "closed-tabs";
+    /// The peer supports virtual agent sessions: summaries in the machine
+    /// tree and the `AgentSessionChanged`/`AgentSessionRemoved` layout deltas.
+    pub const AGENT_SESSIONS: &str = "agent-sessions";
 }
 
 pub use crate::host::{

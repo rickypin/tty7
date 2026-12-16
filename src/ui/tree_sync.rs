@@ -3073,7 +3073,9 @@ fn apply_to_mirror(mirror: &mut WsMirror, delta: &LayoutDelta) -> bool {
         | LayoutDelta::WorkspaceRenamed { .. }
         | LayoutDelta::WorkspaceTouched { .. }
         | LayoutDelta::WorkspaceDeleted
-        | LayoutDelta::PaneFacts { .. } => true,
+        | LayoutDelta::PaneFacts { .. }
+        | LayoutDelta::AgentSessionChanged { .. }
+        | LayoutDelta::AgentSessionRemoved { .. } => true,
         LayoutDelta::ActiveTabChanged { tab } => {
             mirror.active = Some(*tab);
             true
@@ -3230,7 +3232,9 @@ impl Tty7App {
             LayoutDelta::WorkspaceCreated { .. }
             | LayoutDelta::WorkspaceTouched { .. }
             | LayoutDelta::WorkspaceRenamed { .. }
-            | LayoutDelta::PaneFacts { .. } => true,
+            | LayoutDelta::PaneFacts { .. }
+            | LayoutDelta::AgentSessionChanged { .. }
+            | LayoutDelta::AgentSessionRemoved { .. } => true,
             // Unreachable: `on_layout_delta` hands a deletion to
             // `on_workspace_deleted` and returns before any window is asked. A
             // deletion is about whether this workspace still exists here at

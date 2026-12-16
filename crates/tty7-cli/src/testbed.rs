@@ -32,6 +32,7 @@ pub fn two_workspace_machine() -> Machine {
         active_tab: None,
         attachment: None,
         groups: Default::default(),
+        agent_sessions: Vec::new(),
         closed: Vec::new(),
     };
     let web = Workspace {
@@ -49,6 +50,7 @@ pub fn two_workspace_machine() -> Machine {
         active_tab: None,
         attachment: None,
         groups: Default::default(),
+        agent_sessions: Vec::new(),
         closed: Vec::new(),
     };
     let record = |id: u64, cwd: &str| PaneRecord {
