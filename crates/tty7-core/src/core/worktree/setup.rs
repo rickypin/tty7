@@ -206,6 +206,44 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agent_line_puts_pi_tasks_after_a_double_dash() {
+        let none = HashMap::new();
+        assert_eq!(agent_line(CLIAgent::Pi, "go", &none), "pi -- go");
+        assert_eq!(agent_line(CLIAgent::Pi, "-v", &none), "pi -- -v");
+        assert_eq!(
+            agent_line(CLIAgent::Pi, "@notes.txt", &none),
+            "pi -- ' @notes.txt'"
+        );
+        assert_eq!(
+            agent_line(CLIAgent::Pi, "it's done", &none),
+            r"pi -- 'it'\''s done'"
+        );
+        assert_eq!(agent_line(CLIAgent::Pi, "  ", &none), "pi");
+        let flags = HashMap::from([("pi".to_string(), "pi --model opus".to_string())]);
+        assert_eq!(
+            agent_line(CLIAgent::Pi, "go", &flags),
+            "pi --model opus -- go"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_pi_worktree_does_not_resend_its_task() {
+        // The line the pane runs, split the way the daemon records it.
+        let line = agent_line(CLIAgent::Pi, "fix the bug", &HashMap::new());
+        let argv = crate::core::cli_agent::command_argv(&line);
+        assert_eq!(
+            CLIAgent::Pi.resume_command("abc", Some(&argv)).as_deref(),
+            Some("pi --session abc")
+        );
+        assert_eq!(
+            CLIAgent::Pi.launch_argv_for_default(&argv),
+            Some(vec!["pi".to_string()])
+        );
+    }
+
     #[test]
     fn env_refuses_relative_paths() {
         let h = crate::host::local::LocalHost::new();
