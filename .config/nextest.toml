@@ -15,7 +15,7 @@ fail-fast = false
 # A hang is then one named failure, not a job that sits to its step timeout.
 # The slowest test takes well under 60s on CI.
 slow-timeout = { period = "60s", terminate-after = 3 }
-# `cli_e2e` (harness = false) runs its cases against one shared daemon and
-# does not speak libtest's `--list` protocol, so nextest cannot list or run it.
-# `scripts/test.sh` runs it with `cargo test` instead.
+# `cli_e2e` (harness = false) is a custom main that starts an isolated daemon
+# per case and does not speak libtest's `--list` protocol, so nextest cannot
+# list or run it. `scripts/test.sh` runs it with `cargo test` instead.
 default-filter = "not binary(cli_e2e)"

@@ -32,8 +32,9 @@
 #
 # Usage: scripts/test.sh [--target TRIPLE] [--threads N|num-cpus] [--profile P] [--keep]
 #                        [--handoff-from FILE [--handoff-to FILE]] [STEP...]
-#   STEP      build | nextest | e2e | doc | updater; default: all, in that order.
-#             Also `rehearsal`, never by default and on Linux and macOS
+#   STEP      build | nextest | e2e | doc | updater | clippy; default: build,
+#             nextest, e2e, doc, updater (clippy is explicit; CI runs it as a
+#             job). Also `rehearsal`, never by default and on Linux and macOS
 #             only: hands a daemon of another build over to this one and
 #             back (crates/tty7-server/tests/handoff_rehearsal.rs).
 #   --target  default: the host triple. CI passes its matrix target.
@@ -95,7 +96,7 @@ while [ $# -gt 0 ]; do
     --keep) keep=true; shift ;;
     --handoff-from) handoff_from=${2:?--handoff-from needs a file}; shift 2 ;;
     --handoff-to) handoff_to=${2:?--handoff-to needs a file}; shift 2 ;;
-    build | nextest | e2e | doc | updater | rehearsal) steps+=("$1"); shift ;;
+    build | nextest | e2e | doc | updater | clippy | rehearsal) steps+=("$1"); shift ;;
     -h | --help) sed -n '3,/^$/s/^# \{0,1\}//p' "$script"; exit 0 ;;
     *) die "unknown argument '$1' (see --help)" ;;
     esac
@@ -497,11 +498,15 @@ for s in "${steps[@]}"; do
     case $s in
     # Time limits sit inside CI's step limits (ci.yml), so a hang is reported
     # here, step by step, before Actions kills the job.
-    build) step build 1800 cargo build "${cargo_args[@]}" ;;
-    nextest) step nextest 1200 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" ;;
+    build) step build 1800 cargo build "${cargo_args[@]}" --workspace ;;
+    nextest) step nextest 1200 cargo nextest run "${cargo_args[@]}" --workspace --profile "$profile" --test-threads "$threads" ;;
     e2e) step e2e 300 cargo test "${cargo_args[@]}" -p tty7-cli --test cli_e2e ;;
-    doc) step doc 300 cargo test "${cargo_args[@]}" --doc ;;
+    doc) step doc 300 cargo test "${cargo_args[@]}" --workspace --doc ;;
     updater) step updater 420 cargo nextest run "${cargo_args[@]}" --profile "$profile" --test-threads "$threads" --features updater --bin tty7-updater ;;
+    # Clippy has a large historical warning baseline. Enforce the workspace's
+    # declared deny lints now without turning the whole baseline into a gate;
+    # the rest can be ratcheted later.
+    clippy) step clippy 900 cargo clippy "${cargo_args[@]}" --workspace --all-targets -- -A clippy::all -D clippy::dbg_macro -D clippy::todo ;;
     # Built first, under the build's limit: on a cold cache compiling is most
     # of the run, and the rehearsal's own limit is for the handoffs.
     rehearsal)

@@ -42,6 +42,39 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       - run: cargo fmt --check
 
+  # Clippy has a large historical warning baseline, so this job enforces the
+  # workspace's declared deny lints (Cargo.toml [workspace.lints.clippy])
+  # through scripts/test.sh's sandbox without turning the whole baseline red.
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake clang libxkbcommon-dev \
+            libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libx11-dev libxcb1-dev libzstd-dev libssl-dev \
+            libkrb5-dev
+          echo "LIBGSSAPI_IMPL=mit" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+      - run: bash scripts/test.sh --target x86_64-unknown-linux-gnu clippy
+
+  # Documentation links, navigation and assets; cheap, no toolchain, and it
+  # runs for docs-only pull requests too (Rust jobs skip those).
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/doc-lint.sh
+
   # `ui::` and `terminal::` must not reach the filesystem or git
   # directly, because once a workspace can be remote those calls answer for the
   # wrong machine. The allowlist of genuinely-local paths lives in the
@@ -87,7 +120,8 @@ jobs:
   # Docs-only PRs skip the Rust jobs: no markdown or docs/ file is compiled in.
   # Workflow-level `paths-ignore` would leave the required checks pending
   # forever, and a matrix job skipped by a job-level `if` reports under an
-  # unexpanded name, so `build` runs and skips its steps instead.
+  # unexpanded name, so `build` runs and skips its steps instead. The `docs`
+  # job above still checks those changes.
   changes:
     name: changes
     runs-on: ubuntu-latest
