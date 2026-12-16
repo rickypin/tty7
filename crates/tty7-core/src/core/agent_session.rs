@@ -18,6 +18,15 @@ use crate::core::cli_agent::{AgentStatus, CLIAgent};
 use crate::core::group_key::GroupId;
 use crate::core::session::WorkspaceId;
 
+// Re-export the Phase 2a stream adapters beside the model so callers working
+// with the virtual-session types can import the whole vocabulary from one
+// module.
+pub use crate::core::agent_stream::{
+    AgentStreamAdapter, AgentStreamAdapterKind, AgentStreamEvent, AgentStreamExit,
+    AgentStreamMetadata, AgentStreamTarget, LineFramer, MAX_AGENT_STREAM_LINE_BYTES,
+    outcome_from_exit_code, outcome_from_exit_status,
+};
+
 /// Per-session log ring entry cap.
 pub const MAX_AGENT_SESSION_LOG_ENTRIES: usize = 200;
 /// Per-session log ring byte cap: the sum of serialized retained entries.

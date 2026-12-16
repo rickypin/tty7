@@ -1,0 +1,15 @@
+{"type":"thread.started","thread_id":"thread-001"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item-1","type":"command_execution","command":["bash","-lc","cargo test"],"status":"in_progress"}}
+{"type":"item.updated","item":{"id":"item-1","type":"command_execution","command":["bash","-lc","cargo test"],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item-1","type":"command_execution","command":["bash","-lc","cargo test"],"exit_code":0,"status":"completed","aggregated_output":"test result: ok. 3 passed"}}
+{"type":"item.started","item":{"id":"item-2","type":"file_change","changes":[{"path":"/workspace/demo/src/lib.rs","kind":"update"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item-2","type":"file_change","changes":[{"path":"/workspace/demo/src/lib.rs","kind":"update"}],"status":"completed"}}
+{"type":"item.started","item":{"id":"item-3","type":"mcp_tool_call","tool":"search","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item-3","type":"mcp_tool_call","tool":"search","status":"completed","result":{"content":[{"type":"text","text":"found 2 matches"}]}}}
+{"type":"item.started","item":{"id":"item-4","type":"command_execution","command":"false","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item-4","type":"command_execution","command":"false","exit_code":1,"status":"failed","aggregated_output":"command failed"}}
+{"type":"item.completed","item":{"id":"item-5","type":"reasoning","text":"not stored"}}
+{"type":"item.completed","item":{"id":"item-6","type":"agent_message","text":"Everything is done."}}
+{"type":"turn.completed","usage":{"input_tokens":99}}
+{"type":"future.record","ignored":true}
