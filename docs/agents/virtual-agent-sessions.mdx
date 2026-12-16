@@ -260,7 +260,9 @@ pub struct WaitingSummary {
 }
 ```
 
-- `kind`: `permission`, `question`, `input`, or `other`.
+- `kind`: `permission`, `question`, `input`, or `other`. Unlike the `Waiting`
+  event variant's `waiting_kind` wire field, this field is not inside a tagged
+  enum and keeps the wire name `kind`.
 - `summary`: optional, max 512 UTF-8 bytes, single line, sanitized; never raw
   tool input.
 - `request_id`: optional opaque id, max 128 chars, used to distinguish repeated
@@ -357,6 +359,7 @@ pub enum AgentSessionEventKind {
         summary: String,
     },
     Waiting {
+        #[serde(rename = "waiting_kind")]
         kind: WaitingKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
@@ -370,6 +373,11 @@ pub enum AgentSessionEventKind {
 }
 ```
 
+Because `AgentSessionEventKind` is internally tagged with `kind`, the `Waiting`
+variant's waiting kind is carried on the wire as `waiting_kind` (the Rust field
+stays `kind`). `WaitingSummary.kind` is not inside a tagged enum and keeps the
+wire field name `kind`.
+
 Exact JSON shapes:
 
 ```json
@@ -377,7 +385,7 @@ Exact JSON shapes:
 {"kind":"prompt","text":"add tests for the parser"}
 {"kind":"activity","phase":"start","tool":"Bash","summary":"cargo test"}
 {"kind":"activity","phase":"end","tool":"Bash","summary":"exit 0"}
-{"kind":"waiting","kind":"permission","summary":"Bash: rm -rf target","request_id":"toolu_1"}
+{"kind":"waiting","waiting_kind":"permission","summary":"Bash: rm -rf target","request_id":"toolu_1"}
 {"kind":"reply","text":"Added three tests."}
 {"kind":"turn_done"}
 {"kind":"error","message":"tool failed"}
