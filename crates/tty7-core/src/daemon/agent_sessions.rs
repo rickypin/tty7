@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::core::agent_hook_route::{HookChildRoute, HookSessionPlan};
 use crate::core::agent_session::{
     AgentSessionDedupKey, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
     AgentSessionLogEntry, AgentSessionSummary, MAX_AGENT_SESSION_LOG_ENTRIES, ParentRef,
@@ -439,6 +440,118 @@ impl AgentSessionRegistry {
         };
         self.notify_activity(&notifications);
         Ok(result)
+    }
+
+    /// Look up an existing virtual session by its normalized identity tuple.
+    pub fn find_by_identity(&self, identity: &AgentSessionIdentity) -> Option<AgentSessionId> {
+        let normalized = identity.normalize().ok()?;
+        let key = normalized.dedup_key();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.dedup.get(&key).copied()
+    }
+
+    /// Find the main virtual session a Claude subagent belongs under: a row
+    /// whose external_id is the subagent's session_id and which is not itself a
+    /// subagent row. Active rows win over ended/lost ones, then the newest.
+    pub fn find_parent_session(&self, external_id: &str) -> Option<AgentSessionId> {
+        let needle = external_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let machine = self.store.machine();
+        let mut candidates: Vec<&AgentSessionSummary> = machine
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agent_sessions.iter())
+            .filter(|summary| {
+                summary.external_sub_id.is_none()
+                    && summary
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|id| id.trim() == needle)
+            })
+            .collect();
+        candidates.sort_by_key(|summary| {
+            (
+                matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost),
+                std::cmp::Reverse(summary.last_activity_at),
+                summary.id,
+            )
+        });
+        candidates.first().map(|summary| summary.id)
+    }
+
+    /// Apply a confirmed child hook plan. Identity merging and the reducer's
+    /// idempotence are the same ones the control path uses, so a trace row and
+    /// a hook report about one identity resolve to one summary.
+    pub fn apply_hook_child(
+        &self,
+        child: &HookChildRoute,
+        plan: &HookSessionPlan,
+        host: &dyn Host,
+    ) -> Result<(), AgentSessionError> {
+        let identity = child
+            .normalized_identity()
+            .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
+        let start_report = |title: Option<String>| AgentSessionReport::Start {
+            id: None,
+            identity: identity.clone(),
+            title,
+            cwd: child.cwd.clone(),
+            project_root: None,
+            group: None,
+            workspace: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Hook,
+        };
+        let existing = self.find_by_identity(&identity);
+        match plan {
+            HookSessionPlan::Ignore => Ok(()),
+            HookSessionPlan::Start { title } => {
+                self.report(start_report(title.clone()), host)?;
+                Ok(())
+            }
+            HookSessionPlan::Events {
+                events,
+                create_if_missing,
+            } => {
+                let id = match existing {
+                    Some(id) => Some(id),
+                    None if *create_if_missing => {
+                        Some(self.report(start_report(child.title.clone()), host)?.id)
+                    }
+                    None => None,
+                };
+                if let Some(id) = id {
+                    for event in events {
+                        self.report(
+                            AgentSessionReport::Event {
+                                id,
+                                event: event.clone(),
+                                reported_by: Some(ReportedBy::Hook),
+                            },
+                            host,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            HookSessionPlan::End { outcome } => {
+                if let Some(id) = existing {
+                    self.report(
+                        AgentSessionReport::End {
+                            id,
+                            outcome: *outcome,
+                            message: None,
+                            reported_by: Some(ReportedBy::Hook),
+                        },
+                        host,
+                    )?;
+                }
+                Ok(())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -105,18 +105,40 @@ fn effective_agent(agent: &str, ran_by_grok: bool) -> &str {
 use crate::core::pending_prompt::QUESTION_TOOLS;
 
 fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<&'a str> {
+    let event = match event {
+        "tool_execution_start" => "tool-start",
+        "tool_execution_end" => "tool-end",
+        "agent_settled" => "stop",
+        _ => event,
+    };
     // `tool-start` is not an event of its own for Claude/Codex: it fires
     // before every tool call, and only the ones that ask the user something
     // change the status. Pi reports tool activity through it for virtual
     // sessions, leaving the pane status alone.
     if event == "tool-start" {
-        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(stdin_json)
-            && let Some(tool) = payload.get("tool_name").and_then(|t| t.as_str())
+        let payload = serde_json::from_str::<serde_json::Value>(stdin_json).ok();
+        if let Some(tool) = payload
+            .as_ref()
+            .and_then(|payload| payload.get("tool_name"))
+            .and_then(|t| t.as_str())
             && QUESTION_TOOLS.contains(&tool)
         {
             return Some("question-asked");
         }
-        if matches!(agent, "pi" | "omp" | "prime-agent") {
+        let claude_child = agent == "claude"
+            && payload.as_ref().is_some_and(|payload| {
+                payload
+                    .get("agent_id")
+                    .or_else(|| payload.get("agentId"))
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| !id.trim().is_empty())
+                    || payload
+                        .get("is_sidechain")
+                        .or_else(|| payload.get("isSidechain"))
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false)
+            });
+        if matches!(agent, "pi" | "omp" | "prime-agent") || claude_child {
             return Some("tool-start");
         }
         return None;
@@ -158,6 +180,31 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
             // future non-blocking one from being read as a block.
             || (agent == "gemini" && stdin_json.contains("ToolPermission"));
         return blocks.then_some("permission-request");
+    }
+    // Phase 2c/2d hook sentinels. The Pi bridge normally emits the mapped
+    // sentinel itself, but direct `agent-hook pi ...` invocations and older
+    // bridge builds can pass the SDK event names; map them before building the
+    // body so the daemon never sees an unknown event and drops to the tty.
+    if event == "session_shutdown" {
+        return Some("session-end");
+    }
+    if matches!(agent, "pi" | "omp" | "prime-agent") && event == "before_agent_start" {
+        return Some("prompt-submit");
+    }
+    if event == "ui_prompt_start"
+        && let Ok(payload) = serde_json::from_str::<serde_json::Value>(stdin_json)
+    {
+        let confirm = payload
+            .get("kind")
+            .and_then(|value| value.as_str())
+            .is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("confirm") || kind.eq_ignore_ascii_case("permission")
+            });
+        return Some(if confirm {
+            "permission-request"
+        } else {
+            "question-asked"
+        });
     }
     Some(event)
 }
@@ -273,8 +320,8 @@ fn add_hook_child_fields(
     body: &mut serde_json::Value,
 ) {
     use crate::core::agent_session::{
-        MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES, MAX_AGENT_SESSION_SUMMARY_BYTES,
-        normalize_activity_summary, normalize_prompt, normalize_tool_name, sanitize_single_line,
+        MAX_AGENT_SESSION_SUMMARY_BYTES, normalize_activity_summary, normalize_prompt,
+        normalize_tool_name, sanitize_single_line,
     };
 
     if let Some(mode) = payload_str(payload, &["mode"]) {
@@ -287,7 +334,11 @@ fn add_hook_child_fields(
         body["agent_pid"] = serde_json::json!(pid);
     }
     if let Some(agent_id) = payload_str(payload, &["agent_id", "agentId"]) {
-        let agent_id = sanitize_single_line(agent_id, MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES);
+        // Identity fields are never clipped: clipping two distinct overlong
+        // ids together would collide their virtual sessions. The daemon
+        // rejects an overlong agent_id at parse time and acknowledges the
+        // report without falling back to the tty.
+        let agent_id = sanitize_single_line(agent_id, usize::MAX);
         if !agent_id.is_empty() {
             body["agent_id"] = serde_json::Value::String(agent_id);
         }
@@ -3517,6 +3568,22 @@ mod tests {
             ),
             Some(6161)
         );
+
+        let overlong = build_hook_body(
+            "claude",
+            "subagent-start",
+            &serde_json::json!({
+                "session_id": "s-1",
+                "agent_id": "x".repeat(300),
+            })
+            .to_string(),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&overlong).unwrap();
+        assert_eq!(
+            parsed["agent_id"].as_str().unwrap().len(),
+            300,
+            "the hook bridge must not clip an identity field"
+        );
     }
 
     #[test]
@@ -3691,6 +3758,45 @@ mod tests {
     }
 
     #[test]
+    fn raw_sdk_hook_names_map_to_the_sentinel_vocabulary() {
+        use crate::core::cli_agent::{AgentEventKind, parse_agent_event_body};
+
+        assert_eq!(
+            effective_event("pi", "agent_settled", r#"{"last_reply":"done"}"#),
+            Some("stop")
+        );
+        assert_eq!(
+            effective_event("pi", "tool_execution_start", r#"{"toolName":"Run"}"#),
+            Some("tool-start")
+        );
+        assert_eq!(
+            effective_event("pi", "tool_execution_end", r#"{"toolName":"Run"}"#),
+            Some("tool-end")
+        );
+        let body = build_hook_body("pi", "stop", r#"{"last_reply":"done"}"#);
+        let event = parse_agent_event_body(body.as_bytes()).unwrap();
+        assert_eq!(event.kind, AgentEventKind::Stop);
+        assert_eq!(
+            parse_agent_event_body(br#"{"event":"agent_settled","agent":"pi"}"#)
+                .unwrap()
+                .kind,
+            AgentEventKind::Stop
+        );
+        assert_eq!(
+            parse_agent_event_body(br#"{"event":"tool_execution_start","agent":"pi"}"#)
+                .unwrap()
+                .kind,
+            AgentEventKind::ToolStart
+        );
+        assert_eq!(
+            parse_agent_event_body(br#"{"event":"tool_execution_end","agent":"pi"}"#)
+                .unwrap()
+                .kind,
+            AgentEventKind::ToolEnd
+        );
+    }
+
+    #[test]
     fn tool_start_only_speaks_for_question_tools() {
         for (agent, tool) in [
             ("claude", "AskUserQuestion"),
@@ -3832,11 +3938,9 @@ mod tests {
             .chain(CURSOR_HOOK_EVENTS)
             .map(|(_, e)| *e)
             .chain(GROK_HOOK_EVENTS.iter().map(|(_, e, _)| *e))
-            // Never sent as itself: `effective_event` turns it into a real
-            // kind or drops it (`tool_start_only_speaks_for_question_tools`).
-            // Claude's new subagent events are routed in Phase 2d; the pane
-            // parser does not know them yet.
-            .filter(|e| !matches!(*e, "tool-start" | "subagent-start" | "subagent-stop"))
+            // Never sent as itself for some agents: `effective_event` turns
+            // tool-start into a question or keeps it for Pi, but the parser
+            // accepts the sentinel itself as well for additive routing.
             .collect();
         events.extend([
             "prompt-submit",
@@ -3844,6 +3948,10 @@ mod tests {
             "stop",
             "session-end",
             "session-start",
+            "tool-start",
+            "tool-end",
+            "subagent-start",
+            "subagent-stop",
         ]);
         for event in events {
             let seq = build_hook_sequence("codex", event, "{}");

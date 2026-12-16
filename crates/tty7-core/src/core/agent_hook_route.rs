@@ -1,0 +1,1115 @@
+//! Phase 2d hook ownership routing.
+//!
+//! The decision whether a hook report belongs to the pane's own agent or to a
+//! virtual child is a pure function of pane facts and the report fields. The
+//! daemon fills `PaneHookFacts` from its foreground process cache and from the
+//! registry, and calls [`route_hook`] regardless of the host platform so the
+//! non-Linux/macOS fallback path is exercised by ordinary unit tests too.
+
+use serde_json::Value;
+
+use crate::core::agent_session::{
+    ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionInputError,
+    MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES, ParentRef, SessionOutcome, WaitingKind,
+    normalize_activity_summary, normalize_agent_key, normalize_prompt, normalize_request_id,
+    normalize_title, normalize_tool_name,
+};
+use crate::core::cli_agent::{AgentPrompt, AgentPromptKind, AgentReadout, CLIAgent};
+
+/// Caps agreed for the hook fields that were not frozen by Phase 0.
+pub const HOOK_MODE_MAX_BYTES: usize = 128;
+pub const HOOK_AGENT_ID_MAX_BYTES: usize = MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES;
+pub const HOOK_AGENT_TYPE_MAX_BYTES: usize = 512;
+
+/// Sentinel event names the hook bridge can produce. Unknown additive events
+/// map to `Unknown` so the daemon can acknowledge and drop them without
+/// sending the hook back to its tty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookEventName {
+    SessionStart,
+    PromptSubmit,
+    PermissionRequest,
+    QuestionAsked,
+    ToolStart,
+    ToolEnd,
+    ToolComplete,
+    Notification,
+    Stop,
+    SessionEnd,
+    SubagentStart,
+    SubagentStop,
+    UiPromptEnd,
+    Unknown,
+}
+
+impl HookEventName {
+    pub fn is_known(self) -> bool {
+        !matches!(self, HookEventName::Unknown)
+    }
+}
+
+/// The allowlisted fields of a hook report, parsed and sanitized for virtual
+/// session consumption. The pane path continues to use the existing
+/// `parse_agent_event_body` parser and its semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookPayload {
+    pub agent_key: String,
+    pub agent: Option<CLIAgent>,
+    pub event: HookEventName,
+    pub raw_event: String,
+    pub session_id: Option<String>,
+    pub message: Option<String>,
+    pub cwd: Option<String>,
+    pub source: Option<String>,
+    pub readout: AgentReadout,
+    /// Pi metadata cap 128 bytes; never used alone to classify ownership.
+    pub mode: Option<String>,
+    pub agent_pid: Option<u32>,
+    /// Claude subagent id, capped to 256 bytes.
+    pub agent_id: Option<String>,
+    /// Claude subagent type, capped to 512 bytes.
+    pub agent_type: Option<String>,
+    /// Canonical spelling preferred; `isSidechain` is accepted as an alias.
+    pub is_sidechain: bool,
+    pub tool_name: Option<String>,
+    /// Canonical summary for tool activity; `summary` is accepted as fallback.
+    pub tool_summary: Option<String>,
+    /// Canonical summary for settled replies/waiting; `tool_summary` is
+    /// accepted as fallback when the bridge emitted only one alias.
+    pub summary: Option<String>,
+    pub prompt_text: Option<String>,
+    pub prompt: Option<AgentPrompt>,
+}
+
+fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+    })
+}
+
+fn pid_value(value: &Value) -> Option<u32> {
+    let raw = match value {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    if raw == 0 {
+        return None;
+    }
+    u32::try_from(raw).ok()
+}
+
+fn parse_pid(value: &Value) -> Option<u32> {
+    for key in [
+        "agent_pid",
+        "agentPid",
+        "CLAUDE_PID",
+        "claude_pid",
+        "claudePid",
+    ] {
+        if let Some(pid) = value.get(key).and_then(pid_value) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn parse_event_name(raw: &str, value: &Value) -> HookEventName {
+    match raw {
+        "session-start" => HookEventName::SessionStart,
+        "prompt-submit" | "before_agent_start" | "before-agent-start" | "beforeAgentStart" => {
+            HookEventName::PromptSubmit
+        }
+        "permission-request" => HookEventName::PermissionRequest,
+        "question-asked" => HookEventName::QuestionAsked,
+        "tool-start" | "tool_execution_start" => HookEventName::ToolStart,
+        "tool-end" | "tool_execution_end" => HookEventName::ToolEnd,
+        "tool-complete" => HookEventName::ToolComplete,
+        "notification" => HookEventName::Notification,
+        "stop" | "agent_settled" => HookEventName::Stop,
+        "session-end" | "session_shutdown" | "session-shutdown" => HookEventName::SessionEnd,
+        "subagent-start" => HookEventName::SubagentStart,
+        "subagent-stop" => HookEventName::SubagentStop,
+        "ui_prompt_end" => HookEventName::UiPromptEnd,
+        "ui_prompt_start" => {
+            let confirm = str_field(value, &["kind"]).is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("confirm") || kind.eq_ignore_ascii_case("permission")
+            });
+            if confirm {
+                HookEventName::PermissionRequest
+            } else {
+                HookEventName::QuestionAsked
+            }
+        }
+        _ => HookEventName::Unknown,
+    }
+}
+
+/// A hook body that is not a hook report at all, or one whose identity field
+/// breaks the frozen identity rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookParseError {
+    NotHook,
+    InvalidIdentity,
+}
+
+/// Parse a hook JSON body, distinguishing a non-hook body from a report whose
+/// `agent_id` exceeds the frozen 256-byte identity cap. Overlong ids are
+/// rejected, never clipped, because clipping distinct ids together would
+/// collide their virtual-session identities.
+pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseError> {
+    let value: Value = serde_json::from_slice(json).map_err(|_| HookParseError::NotHook)?;
+    let raw_event = value
+        .get("event")
+        .and_then(Value::as_str)
+        .ok_or(HookParseError::NotHook)?
+        .to_string();
+    let event = parse_event_name(&raw_event, &value);
+
+    let agent_key = str_field(&value, &["agent"])
+        .map(normalize_agent_key)
+        .unwrap_or_default();
+    let agent = CLIAgent::from_slug(&agent_key);
+
+    let session_id = str_field(&value, &["session_id", "sessionId", "conversation_id"])
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let message = str_field(&value, &["message"])
+        .map(normalize_activity_summary)
+        .filter(|text| !text.is_empty());
+    let cwd = str_field(&value, &["cwd", "working_dir"])
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let source = str_field(&value, &["source"]).map(str::to_string);
+    let mode = str_field(&value, &["mode"])
+        .map(|text| crate::core::agent_session::sanitize_single_line(text, HOOK_MODE_MAX_BYTES))
+        .filter(|text| !text.is_empty());
+    let agent_id = match str_field(&value, &["agent_id", "agentId"]) {
+        Some(text) if text.trim().len() > HOOK_AGENT_ID_MAX_BYTES => {
+            return Err(HookParseError::InvalidIdentity);
+        }
+        Some(text) => Some(crate::core::agent_session::sanitize_single_line(
+            text,
+            HOOK_AGENT_ID_MAX_BYTES,
+        ))
+        .filter(|text| !text.is_empty()),
+        None => None,
+    };
+    let agent_type = str_field(&value, &["agent_type", "agentType"])
+        .map(|text| {
+            crate::core::agent_session::sanitize_single_line(text, HOOK_AGENT_TYPE_MAX_BYTES)
+        })
+        .filter(|text| !text.is_empty());
+    let is_sidechain = value
+        .get("is_sidechain")
+        .or_else(|| value.get("isSidechain"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tool_name = str_field(&value, &["tool_name", "toolName", "name"])
+        .map(normalize_tool_name)
+        .filter(|text| !text.is_empty());
+
+    let explicit_tool_summary = str_field(&value, &["tool_summary", "toolSummary"]);
+    let explicit_summary = str_field(
+        &value,
+        &[
+            "summary",
+            "last_reply",
+            "lastReply",
+            "last_assistant_message",
+            "lastAssistantMessage",
+        ],
+    );
+    let tool_summary = explicit_tool_summary
+        .or(explicit_summary)
+        .map(normalize_activity_summary)
+        .filter(|text| !text.is_empty());
+    let summary = explicit_summary
+        .or(explicit_tool_summary)
+        .map(normalize_activity_summary)
+        .filter(|text| !text.is_empty());
+
+    let (prompt_text, prompt) = match value.get("prompt") {
+        Some(Value::String(text)) => {
+            let text = normalize_prompt(text);
+            ((!text.is_empty()).then_some(text), None)
+        }
+        Some(value @ Value::Object(_)) => {
+            let prompt = serde_json::from_value::<AgentPrompt>(value.clone())
+                .ok()
+                .and_then(AgentPrompt::sanitized);
+            (None, prompt)
+        }
+        _ => (None, None),
+    };
+    let mut readout = AgentReadout::default();
+    readout.permission_mode = str_field(&value, &["permission_mode"]).map(str::to_string);
+    readout.model = str_field(&value, &["model"]).map(str::to_string);
+    readout.effort = str_field(&value, &["effort"]).map(str::to_string);
+
+    Ok(HookPayload {
+        agent_key,
+        agent,
+        event,
+        raw_event,
+        session_id,
+        message,
+        cwd,
+        source,
+        readout,
+        mode,
+        agent_pid: parse_pid(&value),
+        agent_id,
+        agent_type,
+        is_sidechain,
+        tool_name,
+        tool_summary,
+        summary,
+        prompt_text,
+        prompt,
+    })
+}
+
+/// Parse a hook JSON body without letting unknown additive fields or events
+/// fail the report. Returns `None` when the body is not JSON, has no event
+/// name, or carries an overlong identity field.
+pub fn parse_hook_payload(json: &[u8]) -> Option<HookPayload> {
+    parse_hook_payload_checked(json).ok()
+}
+
+/// Whether the platform has foreground process-group detection. Pure routing
+/// tests set this either way; the daemon derives it from the target OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundDetection {
+    Available,
+    Unavailable,
+}
+
+/// Pane-side facts used by hook ownership routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneHookFacts {
+    pub pane: u64,
+    pub pane_agent: Option<CLIAgent>,
+    pub pane_session_id: Option<String>,
+    pub cached_agent_pid: Option<u32>,
+    pub pane_cwd: Option<String>,
+    pub detection: ForegroundDetection,
+}
+
+/// Hook-side identity fields used by ownership routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookOwnershipInput {
+    pub agent_key: String,
+    pub event: HookEventName,
+    pub session_id: Option<String>,
+    pub agent_pid: Option<u32>,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub is_sidechain: bool,
+    pub cwd: Option<String>,
+    /// Whether the payload's self-reported agent pid descends from the pane's
+    /// shell. False when the process is gone or the platform cannot inspect it.
+    pub agent_pid_descends_from_shell: bool,
+    /// Matching virtual session whose `external_id` is this report's
+    /// `session_id`, used to nest Claude subagents under a trace/main row.
+    pub matched_virtual_session: Option<AgentSessionId>,
+}
+
+impl HookOwnershipInput {
+    pub fn from_payload(
+        payload: &HookPayload,
+        agent_pid_descends_from_shell: bool,
+        matched_virtual_session: Option<AgentSessionId>,
+    ) -> Self {
+        Self {
+            agent_key: payload.agent_key.clone(),
+            event: payload.event,
+            session_id: payload.session_id.clone(),
+            agent_pid: payload.agent_pid,
+            agent_id: payload.agent_id.clone(),
+            agent_type: payload.agent_type.clone(),
+            is_sidechain: payload.is_sidechain,
+            cwd: payload.cwd.clone(),
+            agent_pid_descends_from_shell,
+            matched_virtual_session,
+        }
+    }
+}
+
+/// Why an ambiguous or unsupported report was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookIgnoreReason {
+    UnsupportedAgent,
+    SidechainWithoutId,
+    Ambiguous,
+}
+
+/// A child virtual session target built from a confirmed hook identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookChildRoute {
+    pub parent: ParentRef,
+    pub agent: String,
+    pub external_id: Option<String>,
+    pub external_sub_id: Option<String>,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+}
+
+/// The ownership decision for one hook report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookRoute {
+    /// Existing pane event path; no virtual row is created.
+    Pane,
+    /// Confirmed child virtual session target.
+    Child(HookChildRoute),
+    /// Ambiguous/unsupported; acknowledge and drop without touching anything.
+    Ignore(HookIgnoreReason),
+}
+
+impl HookChildRoute {
+    pub fn identity(&self) -> AgentSessionIdentity {
+        AgentSessionIdentity {
+            parent: Some(self.parent.clone()),
+            agent: self.agent.clone(),
+            external_id: self.external_id.clone(),
+            external_sub_id: self.external_sub_id.clone(),
+            instance: None,
+        }
+    }
+
+    pub fn normalized_identity(&self) -> Result<AgentSessionIdentity, AgentSessionInputError> {
+        self.identity().normalize()
+    }
+}
+
+use crate::core::agent_session::AgentSessionIdentity;
+
+/// Platform-independent ownership routing. All fallbacks are explicit inputs,
+/// so the same tests run on every host OS.
+pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRoute {
+    let agent_key = normalize_agent_key(&input.agent_key);
+    let canonical = CLIAgent::from_slug(&agent_key);
+    if canonical.is_none() {
+        // Unknown agent names carry no identity we can place. A report with no
+        // agent at all keeps the old pane behavior for old emitters.
+        return if input.agent_key.trim().is_empty() {
+            HookRoute::Pane
+        } else {
+            HookRoute::Ignore(HookIgnoreReason::UnsupportedAgent)
+        };
+    }
+    let canonical = canonical.expect("checked above");
+
+    // Shared app-server agents retain the existing pane routing; automatic
+    // Codex child discovery is deliberately not enabled in Phase 1-3.
+    if matches!(canonical, CLIAgent::Codex | CLIAgent::Jcode) {
+        return HookRoute::Pane;
+    }
+
+    let child_cwd = || input.cwd.clone().or_else(|| facts.pane_cwd.clone());
+    let pane_parent = ParentRef::Pane { pane: facts.pane };
+
+    // Rule 3: Claude subagent identity wins over pane matching. A subagent's
+    // session_id is the main session id, so it is also nested under the main
+    // virtual row when that row already exists.
+    if canonical == CLIAgent::Claude && input.agent_id.is_some() {
+        let parent = input
+            .matched_virtual_session
+            .map(|id| ParentRef::Session { id })
+            .unwrap_or_else(|| pane_parent.clone());
+        return HookRoute::Child(HookChildRoute {
+            parent,
+            agent: "claude".to_string(),
+            external_id: input.session_id.clone(),
+            external_sub_id: input.agent_id.clone(),
+            title: input.agent_type.clone(),
+            cwd: child_cwd(),
+        });
+    }
+    if canonical == CLIAgent::Claude && input.is_sidechain {
+        // A sidechain marker without agent_id has no child key; never let it
+        // overwrite the pane's main session.
+        return HookRoute::Ignore(HookIgnoreReason::SidechainWithoutId);
+    }
+
+    // Prime Agent's detached background daemon reports with its own pid while
+    // the pane is running Prime Agent. That is the pane's agent, not a child.
+    if canonical == CLIAgent::PrimeAgent && facts.pane_agent == Some(CLIAgent::PrimeAgent) {
+        return HookRoute::Pane;
+    }
+
+    // Only Claude and Pi-family processes can create hook-routed children.
+    if !matches!(
+        canonical,
+        CLIAgent::Claude | CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent
+    ) {
+        return HookRoute::Pane;
+    }
+
+    let session_matches_pane =
+        input.session_id.is_some() && input.session_id == facts.pane_session_id;
+    let pid_matches_pane = input.agent_pid.is_some() && input.agent_pid == facts.cached_agent_pid;
+    if session_matches_pane || pid_matches_pane {
+        return HookRoute::Pane;
+    }
+
+    let has_new_session = input.session_id.is_some()
+        && input.session_id.as_deref() != facts.pane_session_id.as_deref();
+    let different_pid = input.agent_pid.is_some() && input.agent_pid != facts.cached_agent_pid;
+
+    // Bootstrap: before the pane has either a session id or a cached agent
+    // pid there is nothing to compare against. Treat this as the pane's first
+    // report and let the daemon cache its agent_pid so a later child can be
+    // told apart on platforms without foreground detection.
+    if facts.cached_agent_pid.is_none() && facts.pane_session_id.is_none() {
+        // A fresh pane with no identity evidence at all, but a session id or
+        // pid, is still the pane's first hook. Explicit Claude agent_id child
+        // reports were already handled above.
+        return HookRoute::Pane;
+    }
+
+    let child_evidence = if facts.detection == ForegroundDetection::Available {
+        // Rule 4: foreground detection is available. Whether the cache has a
+        // pid yet or not, a different payload pid must be a descendant of the
+        // pane's shell and carry a different or new session id.
+        different_pid && input.agent_pid_descends_from_shell && has_new_session
+    } else {
+        // Rule 5 fallback (non-Linux/macOS or missing pid): compare payload
+        // agent_pid with the cached pane pid. A different pid with a new
+        // session id is a child when there was a cached pid to differ from,
+        // or when the pid is a confirmed shell descendant and the pane already
+        // knows its session id.
+        has_new_session
+            && different_pid
+            && ((facts.cached_agent_pid.is_some())
+                || (facts.pane_session_id.is_some() && input.agent_pid_descends_from_shell))
+    };
+
+    if child_evidence {
+        return HookRoute::Child(HookChildRoute {
+            parent: pane_parent,
+            agent: agent_key,
+            external_id: input.session_id.clone(),
+            external_sub_id: None,
+            title: None,
+            cwd: child_cwd(),
+        });
+    }
+
+    // Any conflicting identity that did not confirm a child is ambiguous and
+    // must not touch the parent pane.
+    match (input.agent_pid, facts.cached_agent_pid) {
+        (Some(pid), Some(cached)) if pid != cached => {
+            return HookRoute::Ignore(HookIgnoreReason::Ambiguous);
+        }
+        (Some(_), None) => {
+            // New session id that was not confirmed as a descendant, or a
+            // sessionless report once the pane already has a session id.
+            if has_new_session || input.session_id.is_none() {
+                return HookRoute::Ignore(HookIgnoreReason::Ambiguous);
+            }
+            return HookRoute::Pane;
+        }
+        (Some(_), Some(_)) => return HookRoute::Pane,
+        (None, _) => {
+            // Ordinary reports without an agent_pid or agent_id (legacy
+            // emitters that do not pass CLAUDE_PID, or third-party hooks)
+            // cannot be confirmed as children. Keep the existing pane event
+            // path instead of guessing a child; sidechain-marked reports
+            // without an agent_id were already dropped above.
+            return HookRoute::Pane;
+        }
+    }
+}
+
+/// What a confirmed child hook report should apply to the virtual-session
+/// registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookSessionPlan {
+    /// `session-start` / `subagent-start`: resolve or (re)create the row.
+    Start { title: Option<String> },
+    /// Normalized events, optionally creating the row if it is missing.
+    Events {
+        events: Vec<AgentSessionEventKind>,
+        create_if_missing: bool,
+    },
+    /// End the row with this outcome; never creates a row.
+    End { outcome: SessionOutcome },
+    /// Known/unknown sentinel with no virtual-session effect.
+    Ignore,
+}
+
+fn fallback_summary(payload: &HookPayload) -> Option<String> {
+    payload
+        .summary
+        .clone()
+        .or_else(|| payload.tool_summary.clone())
+        .or_else(|| payload.message.clone())
+        .or_else(|| payload.tool_name.clone())
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessionEventKind {
+    let mut kind = default_kind;
+    let mut summary = None;
+    let mut fallback_tool = None;
+    let mut request_id = None;
+    if let Some(prompt) = &payload.prompt {
+        request_id = Some(prompt.id.clone());
+        match &prompt.kind {
+            AgentPromptKind::Question { questions } => {
+                kind = WaitingKind::Question;
+                summary = questions.first().map(|question| question.text.clone());
+            }
+            AgentPromptKind::Permission {
+                tool,
+                summary: prompt_summary,
+                ..
+            } => {
+                kind = WaitingKind::Permission;
+                if !prompt_summary.trim().is_empty() {
+                    summary = Some(prompt_summary.clone());
+                } else if !tool.trim().is_empty() {
+                    fallback_tool = Some(tool.clone());
+                }
+            }
+        }
+    }
+    let summary = summary
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| fallback_summary(payload))
+        .or(fallback_tool)
+        .map(|text| normalize_activity_summary(&text))
+        .filter(|text| !text.is_empty());
+    let request_id = request_id
+        .map(|id| normalize_request_id(&id))
+        .filter(|id| !id.is_empty());
+    AgentSessionEventKind::Waiting {
+        kind,
+        summary,
+        request_id,
+    }
+}
+
+/// Map a hook report to normalized virtual-session events. The payload fields
+/// are already sanitized and clipped by [`parse_hook_payload`].
+pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
+    match payload.event {
+        HookEventName::SessionStart => HookSessionPlan::Start { title: None },
+        HookEventName::SubagentStart => {
+            let title = payload
+                .agent_type
+                .as_deref()
+                .map(normalize_title)
+                .filter(|title| !title.is_empty());
+            HookSessionPlan::Start { title }
+        }
+        HookEventName::PromptSubmit => HookSessionPlan::Events {
+            events: vec![AgentSessionEventKind::Prompt {
+                text: payload.prompt_text.clone().unwrap_or_default(),
+            }],
+            create_if_missing: true,
+        },
+        HookEventName::ToolStart => {
+            let summary = payload
+                .tool_summary
+                .clone()
+                .or_else(|| payload.summary.clone())
+                .unwrap_or_default();
+            HookSessionPlan::Events {
+                events: vec![AgentSessionEventKind::Activity {
+                    phase: ActivityPhase::Start,
+                    tool: payload.tool_name.clone(),
+                    summary,
+                }],
+                create_if_missing: true,
+            }
+        }
+        HookEventName::ToolEnd | HookEventName::ToolComplete => {
+            let summary = payload
+                .tool_summary
+                .clone()
+                .or_else(|| payload.summary.clone())
+                .unwrap_or_default();
+            HookSessionPlan::Events {
+                events: vec![AgentSessionEventKind::Activity {
+                    phase: ActivityPhase::End,
+                    tool: payload.tool_name.clone(),
+                    summary,
+                }],
+                create_if_missing: false,
+            }
+        }
+        HookEventName::PermissionRequest => HookSessionPlan::Events {
+            events: vec![waiting_event(payload, WaitingKind::Permission)],
+            create_if_missing: true,
+        },
+        HookEventName::QuestionAsked => HookSessionPlan::Events {
+            events: vec![waiting_event(payload, WaitingKind::Question)],
+            create_if_missing: true,
+        },
+        HookEventName::Notification => HookSessionPlan::Events {
+            events: vec![waiting_event(payload, WaitingKind::Other)],
+            create_if_missing: false,
+        },
+        HookEventName::Stop => {
+            let mut events = Vec::new();
+            let pi_family = matches!(
+                payload.agent,
+                Some(CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent)
+            );
+            if pi_family
+                && let Some(reply) = payload
+                    .summary
+                    .clone()
+                    .or_else(|| payload.tool_summary.clone())
+                    .filter(|text| !text.trim().is_empty())
+            {
+                events.push(AgentSessionEventKind::Reply {
+                    text: normalize_activity_summary(&reply),
+                });
+            }
+            events.push(AgentSessionEventKind::TurnDone);
+            HookSessionPlan::Events {
+                events,
+                create_if_missing: false,
+            }
+        }
+        HookEventName::SessionEnd | HookEventName::SubagentStop => HookSessionPlan::End {
+            outcome: SessionOutcome::Unknown,
+        },
+        HookEventName::UiPromptEnd => {
+            // Bridge contract: the Pi bridge implements `ui_prompt_end` by
+            // re-emitting the interrupted turn event (prompt-submit, tool
+            // start/complete, stop, ...), so waiting clears through that
+            // normalized event. A raw `ui_prompt_end` sentinel has no
+            // normalized "restore previous turn status" event; acknowledge
+            // and ignore it rather than forcing a wrong state.
+            HookSessionPlan::Ignore
+        }
+        HookEventName::Unknown => HookSessionPlan::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::agent_session::{
+        MAX_AGENT_SESSION_SUMMARY_BYTES, normalize_external_id, normalize_external_sub_id,
+    };
+
+    fn facts(agent: CLIAgent, session: &str, pid: u32) -> PaneHookFacts {
+        PaneHookFacts {
+            pane: 7,
+            pane_agent: Some(agent),
+            pane_session_id: Some(session.to_string()),
+            cached_agent_pid: Some(pid),
+            pane_cwd: Some("/work/project".into()),
+            detection: ForegroundDetection::Available,
+        }
+    }
+
+    fn input(agent: &str, event: HookEventName, session: &str) -> HookOwnershipInput {
+        HookOwnershipInput {
+            agent_key: agent.into(),
+            event,
+            session_id: Some(session.into()),
+            agent_pid: None,
+            agent_id: None,
+            agent_type: None,
+            is_sidechain: false,
+            cwd: None,
+            agent_pid_descends_from_shell: false,
+            matched_virtual_session: None,
+        }
+    }
+
+    fn child(route: HookRoute) -> HookChildRoute {
+        match route {
+            HookRoute::Child(child) => child,
+            other => panic!("expected child, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn payload_parser_accepts_both_prompt_shapes_and_both_aliases() {
+        let body = serde_json::json!({
+            "event": "permission-request",
+            "agent": "claude-code",
+            "session_id": " s-1 ",
+            "agent_pid": "4242",
+            "agent_id": "agent-1",
+            "agent_type": "Explore",
+            "isSidechain": true,
+            "tool_name": "Bash",
+            "tool_summary": "cargo test",
+            "prompt": {
+                "id": "req-1",
+                "kind": "permission",
+                "tool": "Bash",
+                "summary": ""
+            }
+        });
+        let payload = parse_hook_payload(body.to_string().as_bytes()).unwrap();
+        assert_eq!(payload.agent, Some(CLIAgent::Claude));
+        assert_eq!(payload.agent_key, "claude");
+        assert_eq!(payload.event, HookEventName::PermissionRequest);
+        assert_eq!(payload.session_id.as_deref(), Some("s-1"));
+        assert_eq!(payload.agent_pid, Some(4242));
+        assert_eq!(payload.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(payload.agent_type.as_deref(), Some("Explore"));
+        assert!(payload.is_sidechain);
+        assert_eq!(payload.tool_summary.as_deref(), Some("cargo test"));
+        assert_eq!(payload.summary.as_deref(), Some("cargo test"));
+        assert!(matches!(
+            payload.prompt.as_ref().map(|prompt| &prompt.kind),
+            Some(AgentPromptKind::Permission { summary, .. }) if summary.is_empty()
+        ));
+
+        let string_prompt = parse_hook_payload(
+            br#"{"event":"before_agent_start","agent":"pi","prompt":"do the thing","agent_pid":9}"#,
+        )
+        .unwrap();
+        assert_eq!(string_prompt.event, HookEventName::PromptSubmit);
+        assert_eq!(string_prompt.prompt_text.as_deref(), Some("do the thing"));
+        assert!(string_prompt.prompt.is_none());
+
+        // Canonical and alias fields both parse; caps hold. An identity field
+        // at the cap is accepted as-is.
+        let long = parse_hook_payload(
+            serde_json::json!({
+                "event": "tool-start",
+                "agent": "pi",
+                "mode": "m".repeat(200),
+                "agent_id": "i".repeat(HOOK_AGENT_ID_MAX_BYTES),
+                "agent_type": "t".repeat(700),
+                "summary": "s".repeat(700),
+                "is_sidechain": true,
+                "isSidechain": false,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(long.mode.unwrap().len() <= HOOK_MODE_MAX_BYTES);
+        assert_eq!(
+            long.agent_id.as_deref().map(str::len),
+            Some(HOOK_AGENT_ID_MAX_BYTES)
+        );
+        assert!(long.agent_type.unwrap().len() <= HOOK_AGENT_TYPE_MAX_BYTES);
+        assert!(long.summary.unwrap().len() <= MAX_AGENT_SESSION_SUMMARY_BYTES);
+        assert!(long.tool_summary.is_some());
+        assert!(long.is_sidechain, "canonical snake_case wins");
+    }
+
+    #[test]
+    fn overlong_agent_id_is_rejected_not_clipped() {
+        let overlong = serde_json::json!({
+            "event": "subagent-start",
+            "agent": "claude",
+            "session_id": "main",
+            "agent_id": "i".repeat(HOOK_AGENT_ID_MAX_BYTES + 1),
+            "is_sidechain": true,
+        })
+        .to_string();
+        assert_eq!(
+            parse_hook_payload_checked(overlong.as_bytes()),
+            Err(HookParseError::InvalidIdentity)
+        );
+        assert!(
+            parse_hook_payload(overlong.as_bytes()).is_none(),
+            "overlong agent_id must not be clipped into a colliding identity"
+        );
+    }
+
+    #[test]
+    fn pane_events_match_by_pid_or_session_and_never_become_children() {
+        let facts = facts(CLIAgent::Claude, "main", 100);
+        let mut own = input("claude", HookEventName::PromptSubmit, "main");
+        own.agent_pid = Some(100);
+        assert_eq!(route_hook(&facts, &own), HookRoute::Pane);
+
+        let mut pid_match = input("claude", HookEventName::ToolComplete, "new-session");
+        pid_match.agent_pid = Some(100);
+        assert_eq!(route_hook(&facts, &pid_match), HookRoute::Pane);
+
+        let mut session_match = input("claude", HookEventName::Notification, "main");
+        session_match.agent_pid = Some(999);
+        assert_eq!(route_hook(&facts, &session_match), HookRoute::Pane);
+    }
+
+    #[test]
+    fn claude_subagent_routes_as_child_and_nests_under_main_virtual_session() {
+        let facts = facts(CLIAgent::Claude, "main", 100);
+        let parent_id = AgentSessionId::new();
+        let mut sub = input("claude", HookEventName::SubagentStart, "main");
+        sub.agent_id = Some("agent-1".into());
+        sub.agent_type = Some("Explore".into());
+        sub.is_sidechain = true;
+        let route = child(route_hook(&facts, &sub));
+        assert_eq!(route.parent, ParentRef::Pane { pane: 7 });
+        assert_eq!(route.agent, "claude");
+        assert_eq!(route.external_id.as_deref(), Some("main"));
+        assert_eq!(route.external_sub_id.as_deref(), Some("agent-1"));
+        assert_eq!(route.title.as_deref(), Some("Explore"));
+        assert_eq!(route.cwd.as_deref(), Some("/work/project"));
+
+        sub.matched_virtual_session = Some(parent_id);
+        let nested = child(route_hook(&facts, &sub));
+        assert_eq!(nested.parent, ParentRef::Session { id: parent_id });
+
+        // A sidechain marker without an agent_id must not touch the pane.
+        let mut no_id = input("claude", HookEventName::PromptSubmit, "main");
+        no_id.is_sidechain = true;
+        assert_eq!(
+            route_hook(&facts, &no_id),
+            HookRoute::Ignore(HookIgnoreReason::SidechainWithoutId)
+        );
+    }
+
+    #[test]
+    fn pi_child_process_pid_and_new_session_route_to_a_pane_child() {
+        let facts = facts(CLIAgent::Pi, "main", 100);
+        let mut child_event = input("pi", HookEventName::PromptSubmit, "pi-child");
+        child_event.agent_pid = Some(200);
+        child_event.agent_pid_descends_from_shell = true;
+        let route = child(route_hook(&facts, &child_event));
+        assert_eq!(route.parent, ParentRef::Pane { pane: 7 });
+        assert_eq!(route.agent, "pi");
+        assert_eq!(route.external_id.as_deref(), Some("pi-child"));
+        assert_eq!(route.external_sub_id, None);
+        assert_eq!(route.cwd.as_deref(), Some("/work/project"));
+
+        // Different pid but same session belongs to the pane.
+        child_event.session_id = Some("main".into());
+        assert_eq!(route_hook(&facts, &child_event), HookRoute::Pane);
+
+        // Different pid with a new session but no shell-descendant proof is
+        // ambiguous while foreground detection is available.
+        let mut stranger = input("pi", HookEventName::PromptSubmit, "other");
+        stranger.agent_pid = Some(200);
+        assert_eq!(
+            route_hook(&facts, &stranger),
+            HookRoute::Ignore(HookIgnoreReason::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn fallback_platform_uses_payload_agent_pid_and_agent_id_without_cfg() {
+        // Simulates a platform with no foreground detection, on Linux CI.
+        let mut facts = facts(CLIAgent::Claude, "main", 100);
+        facts.detection = ForegroundDetection::Unavailable;
+
+        let mut different = input("claude", HookEventName::PromptSubmit, "child-session");
+        different.agent_pid = Some(200);
+        // Unknown platforms cannot prove descent; a different pid from the
+        // cached pane pid plus a new session id is still a clear child.
+        let route = child(route_hook(&facts, &different));
+        assert_eq!(route.parent, ParentRef::Pane { pane: 7 });
+        assert_eq!(route.external_id.as_deref(), Some("child-session"));
+
+        // An ordinary report with no pid and no agent_id cannot be confirmed
+        // as a child; it keeps the existing pane path (no virtual row).
+        let no_pid = input("claude", HookEventName::PromptSubmit, "child-session");
+        assert_eq!(route_hook(&facts, &no_pid), HookRoute::Pane);
+        let mut no_pid_no_session = input("claude", HookEventName::PromptSubmit, "unused");
+        no_pid_no_session.session_id = None;
+        assert_eq!(route_hook(&facts, &no_pid_no_session), HookRoute::Pane);
+        let mut sidechain = input("claude", HookEventName::PromptSubmit, "child-session");
+        sidechain.is_sidechain = true;
+        assert_eq!(
+            route_hook(&facts, &sidechain),
+            HookRoute::Ignore(HookIgnoreReason::SidechainWithoutId)
+        );
+
+        // Matching the cached pane pid or session stays on the pane.
+        different.agent_pid = Some(100);
+        assert_eq!(route_hook(&facts, &different), HookRoute::Pane);
+        let mut same_session = input("claude", HookEventName::ToolComplete, "main");
+        same_session.agent_pid = Some(200);
+        assert_eq!(route_hook(&facts, &same_session), HookRoute::Pane);
+
+        // Fresh pane bootstraps from the first payload and matches session
+        // ids when no foreground pid cache exists yet.
+        let fresh = PaneHookFacts {
+            pane: 7,
+            pane_agent: None,
+            pane_session_id: None,
+            cached_agent_pid: None,
+            pane_cwd: Some("/work".into()),
+            detection: ForegroundDetection::Unavailable,
+        };
+        let first = input("claude", HookEventName::PromptSubmit, "main");
+        assert_eq!(route_hook(&fresh, &first), HookRoute::Pane);
+        let known_session = PaneHookFacts {
+            pane_session_id: Some("main".into()),
+            cached_agent_pid: None,
+            ..fresh.clone()
+        };
+        assert_eq!(route_hook(&known_session, &first), HookRoute::Pane);
+        let mut confirmed = input("pi", HookEventName::PromptSubmit, "pi-child");
+        confirmed.agent_pid = Some(300);
+        confirmed.agent_pid_descends_from_shell = true;
+        assert!(matches!(
+            route_hook(&known_session, &confirmed),
+            HookRoute::Child(_)
+        ));
+        confirmed.agent_pid_descends_from_shell = false;
+        assert_eq!(
+            route_hook(&known_session, &confirmed),
+            HookRoute::Ignore(HookIgnoreReason::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn ambiguous_foreign_codex_and_prime_reports_never_create_children() {
+        let claude = facts(CLIAgent::Claude, "main", 100);
+        let missing_evidence = input("claude", HookEventName::Notification, "main");
+        assert_eq!(route_hook(&claude, &missing_evidence), HookRoute::Pane);
+        let mut wrong_session = input("claude", HookEventName::Notification, "other");
+        wrong_session.session_id = Some("other".into());
+        assert_eq!(
+            route_hook(&claude, &wrong_session),
+            HookRoute::Pane,
+            "no pid and no agent_id stays on the existing pane path"
+        );
+        let mut no_evidence = input("claude", HookEventName::Notification, "main");
+        no_evidence.session_id = None;
+        assert_eq!(route_hook(&claude, &no_evidence), HookRoute::Pane);
+
+        // A confirmed descendant process with a new session id is a child
+        // even when it names another supported agent (a Claude pane can spawn
+        // a Pi child process).
+        let mut foreign_child = input("pi", HookEventName::PromptSubmit, "other");
+        foreign_child.agent_pid = Some(200);
+        foreign_child.agent_pid_descends_from_shell = true;
+        assert!(matches!(
+            route_hook(&claude, &foreign_child),
+            HookRoute::Child(_)
+        ));
+        let mut foreign_no_evidence = input("pi", HookEventName::Notification, "main");
+        foreign_no_evidence.session_id = None;
+        assert_eq!(
+            route_hook(&claude, &foreign_no_evidence),
+            HookRoute::Pane,
+            "without pid or agent_id an ordinary report is not guessed into a child"
+        );
+
+        let mut codex_child = input("codex", HookEventName::PromptSubmit, "thread-2");
+        codex_child.agent_pid = Some(200);
+        codex_child.agent_pid_descends_from_shell = true;
+        assert_eq!(route_hook(&claude, &codex_child), HookRoute::Pane);
+
+        let mut prime = facts(CLIAgent::PrimeAgent, "prime-main", 400);
+        prime.detection = ForegroundDetection::Unavailable;
+        let mut detached = input("prime-agent", HookEventName::PromptSubmit, "prime-other");
+        detached.agent_pid = Some(std::process::id() as u32);
+        assert_eq!(route_hook(&prime, &detached), HookRoute::Pane);
+    }
+
+    #[test]
+    fn hook_session_plan_maps_summaries_waiting_reply_and_turn_end() {
+        let pi = parse_hook_payload(
+            serde_json::json!({
+                "event": "stop",
+                "agent": "pi",
+                "summary": "finished the task",
+                "session_id": "child"
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let HookSessionPlan::Events { events, .. } = plan_hook_session(&pi) else {
+            panic!("stop must map to events");
+        };
+        assert_eq!(
+            events,
+            vec![
+                AgentSessionEventKind::Reply {
+                    text: "finished the task".into()
+                },
+                AgentSessionEventKind::TurnDone
+            ]
+        );
+
+        let prompt = parse_hook_payload(
+            serde_json::json!({
+                "event": "permission-request",
+                "agent": "pi",
+                "summary": "run cargo test",
+                "prompt": {
+                    "id": "req-1",
+                    "kind": "permission",
+                    "tool": "Bash",
+                    "summary": ""
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let HookSessionPlan::Events { events, .. } = plan_hook_session(&prompt) else {
+            panic!("permission must map to waiting");
+        };
+        assert!(matches!(
+            &events[0],
+            AgentSessionEventKind::Waiting {
+                kind: WaitingKind::Permission,
+                summary: Some(summary),
+                request_id: Some(id),
+            } if summary == "run cargo test" && id == "req-1"
+        ));
+
+        let ended = parse_hook_payload(
+            br#"{"event":"session_shutdown","agent":"pi","session_id":"child"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_hook_session(&ended),
+            HookSessionPlan::End {
+                outcome: SessionOutcome::Unknown
+            }
+        );
+
+        let prompt_end =
+            parse_hook_payload(br#"{"event":"ui_prompt_end","agent":"pi","session_id":"child"}"#)
+                .unwrap();
+        assert_eq!(prompt_end.event, HookEventName::UiPromptEnd);
+        assert!(prompt_end.event.is_known());
+        assert_eq!(plan_hook_session(&prompt_end), HookSessionPlan::Ignore);
+
+        let unknown = parse_hook_payload(br#"{"event":"future-sentinel","agent":"pi"}"#).unwrap();
+        assert_eq!(plan_hook_session(&unknown), HookSessionPlan::Ignore);
+        assert!(unknown.event.is_known() == false);
+    }
+
+    #[test]
+    fn identity_normalization_reuses_phase_one_helpers() {
+        let route = HookChildRoute {
+            parent: ParentRef::Pane { pane: 1 },
+            agent: " Claude-Code ".into(),
+            external_id: Some(" ext ".into()),
+            external_sub_id: Some(" sub ".into()),
+            title: None,
+            cwd: None,
+        };
+        let identity = route.normalized_identity().unwrap();
+        assert_eq!(identity.agent, "claude");
+        assert_eq!(identity.external_id.as_deref(), Some("ext"));
+        assert_eq!(identity.external_sub_id.as_deref(), Some("sub"));
+        assert_eq!(
+            normalize_external_id(identity.external_id.as_deref()).unwrap(),
+            identity.external_id
+        );
+        assert_eq!(
+            normalize_external_sub_id(identity.external_sub_id.as_deref()).unwrap(),
+            identity.external_sub_id
+        );
+    }
+}

@@ -1,4 +1,5 @@
 pub mod agent_history;
+pub mod agent_hook_route;
 pub mod agent_hooks;
 pub mod agent_session;
 pub mod agent_stream;

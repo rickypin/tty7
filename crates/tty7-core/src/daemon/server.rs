@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind};
@@ -26,6 +26,9 @@ use crate::daemon::transport::{self, Stream};
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
     next_id: AtomicU64,
+    /// Virtual-session registry attached by the daemon startup once the
+    /// machine tree exists; hook child routing writes through it.
+    sessions: OnceLock<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
 }
 
 impl Registry {
@@ -33,7 +36,19 @@ impl Registry {
         Self {
             panes: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            sessions: OnceLock::new(),
         }
+    }
+
+    fn set_agent_sessions(
+        &self,
+        sessions: Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,
+    ) {
+        let _ = self.sessions.set(sessions);
+    }
+
+    fn agent_sessions(&self) -> Option<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>> {
+        self.sessions.get().cloned()
     }
 
     fn alloc_id(&self) -> u64 {
@@ -737,6 +752,9 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     {
         let mut services = control_services();
         services.panes = Some(registry.clone());
+        if let Some(sessions) = services.agent_sessions.clone() {
+            registry.set_agent_sessions(sessions);
+        }
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::LocalHost::shared(),
             services,
@@ -831,6 +849,9 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
     {
         let mut services = control_services();
         services.panes = Some(registry.clone());
+        if let Some(sessions) = services.agent_sessions.clone() {
+            registry.set_agent_sessions(sessions);
+        }
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::LocalHost::shared(),
             services,
@@ -1643,10 +1664,11 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             event,
         } => {
             let mut w = write_stream;
+            let sessions = registry.agent_sessions();
             let applied = match codex_report_pane(&registry, pane_id, &event) {
                 Some((pane, parsed)) => pane.apply_reported_agent_event(parsed),
                 None => match registry.get(pane_id) {
-                    Some(pane) => pane.report_agent_event(pid, &event),
+                    Some(pane) => pane.report_agent_event_routed(pid, &event, sessions.as_ref()),
                     None => Err(format!("no such pane {pane_id}")),
                 },
             };

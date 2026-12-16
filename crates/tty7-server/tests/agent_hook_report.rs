@@ -21,17 +21,23 @@ struct Daemon {
 impl Daemon {
     fn start() -> Daemon {
         let dir = tempfile::TempDir::new().unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_tty7-server"))
-            .arg("--daemon")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tty7-server"));
+        cmd.arg("--daemon")
             .arg("--config-dir")
             .arg(dir.path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
             .env("TTY7_DATA_DIR", dir.path())
             .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start tty7-server --daemon");
+            .stderr(Stdio::null());
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        let child = cmd.spawn().expect("start tty7-server --daemon");
         let daemon = Daemon { child, dir };
         let deadline = Instant::now() + READY_WITHIN;
         while daemon.panes().version().is_err() {
@@ -131,4 +137,54 @@ fn a_hook_the_daemon_turns_away_falls_back_to_the_tty() {
         String::from_utf8_lossy(&output)
     );
     assert_eq!(status, Some(AgentStatus::Working));
+}
+
+#[test]
+fn additive_hook_sentinels_are_accepted_without_a_tty_fallback() {
+    let daemon = Daemon::start();
+    let hook = PathBuf::from(env!("CARGO_BIN_EXE_tty7-server"));
+    let command = format!(
+        r#"H='{hook}'
+printf '%s' '{{"session_id":"s-1","tool_name":"Run","tool_summary":"x"}}' | "$H" agent-hook pi tool-start
+printf '%s' '{{"session_id":"s-1","tool_name":"Run","tool_summary":"x"}}' | "$H" agent-hook pi tool-end
+printf '%s' '{{"session_id":"s-1","agent_id":"sub-1","agent_type":"Explore"}}' | "$H" agent-hook claude subagent-start
+printf '%s' '{{"session_id":"s-1","agent_id":"sub-1","agent_type":"Explore"}}' | "$H" agent-hook claude subagent-stop
+printf '%s' '{{"session_id":"s-1","kind":"confirm","tool_name":"Bash"}}' | "$H" agent-hook claude ui_prompt_start
+printf '%s' '{{"session_id":"s-1","kind":"confirm"}}' | "$H" agent-hook claude ui_prompt_end
+printf '%s' '{{"session_id":"s-1"}}' | "$H" agent-hook pi session_shutdown
+printf '%s' '{{"session_id":"s-1"}}' | "$H" agent-hook pi future-sentinel
+echo hook_ran; exec cat"#,
+        hook = hook.display()
+    );
+    let shell = ShellSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), command],
+        args_are_tty7_defaults: false,
+    };
+    let size = WinSize {
+        cols: 100,
+        rows: 30,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let mut session = daemon
+        .panes()
+        .spawn(None, size, Some(shell), None, None)
+        .expect("spawn the pane");
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    let mut seen = Vec::new();
+    while !seen.windows(8).any(|w| w == b"hook_ran") {
+        match session.recv().expect("the pane keeps streaming") {
+            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => seen.extend(bytes),
+            _ => {}
+        }
+    }
+    let _ = session.kill();
+    assert!(
+        !carries_the_sequence(&seen),
+        "an additive sentinel fell back to the tty: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
 }

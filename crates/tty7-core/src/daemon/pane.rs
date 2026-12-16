@@ -877,6 +877,10 @@ struct PaneState {
     shell_spec: Option<ShellSpec>,
     remote: Option<RemoteContext>,
     agent: Option<crate::core::cli_agent::CLIAgent>,
+    /// The pane's foreground agent process id, from the pty foreground
+    /// process group on Linux/macOS or seeded from a pane-owned hook on
+    /// platforms without foreground detection.
+    agent_pid: Option<u32>,
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     agent_clock: AgentClock,
@@ -1218,13 +1222,20 @@ enum PaneBackend {
     NativeSsh(NativeSshBackend),
 }
 
+#[derive(Clone, Debug)]
+struct ForegroundAgentProbe {
+    pid: u32,
+    agent: crate::core::cli_agent::CLIAgent,
+    argv: Vec<String>,
+}
+
 struct ForegroundProbes {
     /// The pty's foreground process group: one ioctl, cheap enough to ask on
     /// every read, and a change in it is what says the probes below would now
     /// answer differently.
     group: Box<dyn Fn() -> Option<i32> + Send>,
     remote: Box<dyn Fn() -> Option<RemoteContext> + Send>,
-    agent: Box<dyn Fn() -> Option<Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>> + Send>,
+    agent: Box<dyn Fn() -> Option<Option<ForegroundAgentProbe>> + Send>,
     cwd: Box<dyn Fn() -> Option<PathBuf> + Send>,
 }
 
@@ -1564,6 +1575,7 @@ pub struct Carried {
     pub last_exit: Option<i32>,
     pub remote: Option<RemoteContext>,
     pub agent: Option<crate::core::cli_agent::CLIAgent>,
+    pub agent_pid: Option<u32>,
     pub agent_argv: Option<Vec<String>>,
     pub agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     /// The modes the ring dropped off its front, as bytes that switch them
@@ -2002,6 +2014,7 @@ impl DaemonPane {
                 shell_spec: spawn.shell.clone(),
                 remote: spawn.remote.clone(),
                 agent: None,
+                agent_pid: None,
                 agent_session: None,
                 agent_argv: None,
                 agent_clock: AgentClock::default(),
@@ -2180,6 +2193,7 @@ impl DaemonPane {
             last_exit: st.shell.last_exit_code,
             remote: st.remote.clone(),
             agent: st.agent,
+            agent_pid: st.agent_pid,
             agent_argv: st.agent_argv.clone(),
             agent_session: st.agent_session.clone(),
             head_modes: st.ring.head_modes.restore_bytes(),
@@ -2262,6 +2276,7 @@ impl DaemonPane {
                 modes,
                 remote: carried.remote,
                 agent: carried.agent,
+                agent_pid: carried.agent_pid,
                 agent_session: carried.agent_session,
                 agent_argv: carried.agent_argv,
                 agent_clock: AgentClock::default(),
@@ -2327,6 +2342,7 @@ impl DaemonPane {
             modes: TerminalModes::default(),
             remote: Some(remote),
             agent: None,
+            agent_pid: None,
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
@@ -2606,7 +2622,7 @@ impl DaemonPane {
                             // and only meaningful when a probe follows.
                             graphics.set_local(st.remote.is_none());
                             if let Some(agent) = agent {
-                                apply_agent(&mut st, agent);
+                                apply_foreground_probe(&mut st, agent);
                             }
                             apply_probed_cwd(&mut st, probed_cwd);
                             if let Some(tr1) = tr1 {
@@ -2859,18 +2875,130 @@ impl DaemonPane {
     /// runs (see [`Self::apply_reported_agent_event`]); one from anywhere
     /// else is refused, as on a whole pane, and goes the hook's other way.
     pub fn report_agent_event(&self, pid: u32, body: &str) -> Result<(), String> {
+        self.report_agent_event_routed(pid, body, None)
+    }
+
+    /// Apply an agent hook's report with virtual-session routing. A report
+    /// confirmed as a child session creates or updates a virtual session and
+    /// never touches this pane's own agent state. When no registry is attached
+    /// (unit tests, panes-only daemon without a machine tree), child reports
+    /// are acknowledged and dropped rather than sent back to the tty.
+    pub fn report_agent_event_routed(
+        &self,
+        pid: u32,
+        body: &str,
+        sessions: Option<&Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
+    ) -> Result<(), String> {
+        use crate::core::agent_hook_route::{
+            ForegroundDetection, HookOwnershipInput, HookParseError, HookRoute, PaneHookFacts,
+            parse_hook_payload_checked, plan_hook_session, route_hook,
+        };
         let shell = self
             .pty()
             .and_then(|pty| pty.shell_pid)
             .ok_or_else(|| format!("pane {} runs no local process", self.id))?;
-        let event = crate::core::cli_agent::parse_agent_event_body(body.as_bytes())
-            .ok_or_else(|| "not an agent event".to_string())?;
+        // Parse the hooks in their own tolerant parser first. Unknown additive
+        // sentinels still have a valid JSON body and must be acknowledged
+        // instead of failing and sending the bridge to its tty.
+        let payload = match parse_hook_payload_checked(body.as_bytes()) {
+            Ok(payload) => payload,
+            Err(HookParseError::InvalidIdentity) => {
+                // An overlong identity cannot be clipped into a colliding row
+                // and must not fall back to the tty or touch the pane.
+                return Ok(());
+            }
+            Err(HookParseError::NotHook) => return Err("not an agent event".to_string()),
+        };
+        let event = crate::core::cli_agent::parse_agent_event_body(body.as_bytes());
         let inside = crate::daemon::procinfo::descends_from(pid, shell);
-        let running = even_if_broken(&self.state).agent;
-        if !inside && !owns_detached_report(event.agent, running) {
+        let reported_agent = event
+            .as_ref()
+            .and_then(|event| event.agent)
+            .or(payload.agent);
+        let (broken, alive, running, pane_agent, pane_session_id, cached_agent_pid, pane_cwd) = {
+            let (st, broken) = match self.state.lock() {
+                Ok(st) => (st, false),
+                Err(poisoned) => (poisoned.into_inner(), true),
+            };
+            (
+                broken,
+                st.alive,
+                st.agent,
+                st.agent,
+                st.agent_session
+                    .as_ref()
+                    .and_then(|session| session.session_id.clone()),
+                st.agent_pid,
+                st.cwd
+                    .as_ref()
+                    .map(|cwd| cwd.to_string_lossy().into_owned()),
+            )
+        };
+        if !inside && !owns_detached_report(reported_agent, running) {
             return Err(format!("process {pid} does not run in pane {}", self.id));
         }
-        self.apply_reported_agent_event(event)
+
+        let detection = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            ForegroundDetection::Available
+        } else {
+            ForegroundDetection::Unavailable
+        };
+        let facts = PaneHookFacts {
+            pane: self.id,
+            pane_agent,
+            pane_session_id,
+            cached_agent_pid,
+            pane_cwd,
+            detection,
+        };
+        let pid_descends = payload
+            .agent_pid
+            .is_some_and(|agent_pid| crate::daemon::procinfo::descends_from(agent_pid, shell));
+        let matched_parent = if payload.agent == Some(crate::core::cli_agent::CLIAgent::Claude)
+            && payload.agent_id.is_some()
+        {
+            payload.session_id.as_deref().and_then(|session_id| {
+                sessions.and_then(|registry| registry.find_parent_session(session_id))
+            })
+        } else {
+            None
+        };
+        let ownership = HookOwnershipInput::from_payload(&payload, pid_descends, matched_parent);
+        match route_hook(&facts, &ownership) {
+            HookRoute::Ignore(_) => Ok(()),
+            HookRoute::Child(child) => {
+                if broken || !alive {
+                    return Ok(());
+                }
+                let Some(registry) = sessions else {
+                    return Ok(());
+                };
+                let plan = plan_hook_session(&payload);
+                let host = crate::host::local::LocalHost::shared();
+                if let Err(error) = registry.apply_hook_child(&child, &plan, &*host) {
+                    log::debug!(
+                        "pane {}: dropped a child hook report without a row: {error}",
+                        self.id
+                    );
+                }
+                Ok(())
+            }
+            HookRoute::Pane => {
+                let Some(event) = event else {
+                    // Additive unknown pane event: acknowledged and dropped.
+                    return Ok(());
+                };
+                if let Some(agent_pid) = payload.agent_pid
+                    && !broken
+                    && let Ok(mut st) = self.state.lock()
+                    && st.alive
+                    && st.agent_pid.is_none()
+                {
+                    st.agent_pid = Some(agent_pid);
+                }
+                self.apply_reported_agent_event(event)
+            }
+        }
     }
 
     /// Apply a hook's report this pane was found to own some other way than
@@ -4265,6 +4393,12 @@ fn apply_agent_signals(
     let now_ms = unix_ms();
 
     for event in &events {
+        // Sentinels added for virtual-session children (tool start/end,
+        // subagent start/stop, UI prompt markers) leave the pane's own turn
+        // untouched when they take the pane path.
+        if event.kind.is_pane_noop() {
+            continue;
+        }
         // A hook names the agent that emitted it. Once this pane has a
         // foreground agent, a different one's session id must not land here:
         // omp forking with a Claude UUID is "session not found".
@@ -4500,6 +4634,15 @@ fn latch_remote_prompt(st: &mut PaneState, saw_prompt_mark: bool) {
     st.remote_prompt_seen |= saw_prompt_mark && st.remote.is_some();
 }
 
+/// Apply one foreground-agent probe. The outer `Some` means the platform
+/// probe ran; an inner `None` means the foreground process is no longer an
+/// agent, so the cached pid must clear too. Platforms without detection never
+/// call this and retain a hook-seeded pid cache for fallback routing.
+fn apply_foreground_probe(st: &mut PaneState, probe: Option<ForegroundAgentProbe>) {
+    st.agent_pid = probe.as_ref().map(|probe| probe.pid);
+    apply_agent(st, probe.map(|probe| (probe.agent, probe.argv)));
+}
+
 fn apply_agent(
     st: &mut PaneState,
     detected: Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>,
@@ -4687,7 +4830,7 @@ fn foreground_remote_context(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn foreground_agent(
     master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
-) -> Option<Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>> {
+) -> Option<Option<ForegroundAgentProbe>> {
     let detect = || {
         let pid = master
             .lock()
@@ -4698,7 +4841,9 @@ fn foreground_agent(
             &argv,
             &crate::core::config::agent_detection_aliases(),
         )?;
-        Some((agent, argv))
+        u32::try_from(pid)
+            .ok()
+            .map(|pid| ForegroundAgentProbe { pid, agent, argv })
     };
     Some(detect())
 }
@@ -4706,7 +4851,7 @@ fn foreground_agent(
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn foreground_agent(
     _master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
-) -> Option<Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>> {
+) -> Option<Option<ForegroundAgentProbe>> {
     None
 }
 
@@ -5299,6 +5444,148 @@ mod tests {
     }
 
     #[test]
+    fn foreground_probe_without_an_agent_clears_cached_pid_for_restart_bootstrap() {
+        use crate::core::agent_hook_route::{
+            ForegroundDetection, HookEventName, HookOwnershipInput, HookRoute, PaneHookFacts,
+            route_hook,
+        };
+        use crate::core::cli_agent::CLIAgent;
+
+        let mut st = test_state(true);
+        apply_foreground_probe(
+            &mut st,
+            Some(ForegroundAgentProbe {
+                pid: 111,
+                agent: CLIAgent::Claude,
+                argv: vec!["claude".into()],
+            }),
+        );
+        assert_eq!(st.agent_pid, Some(111));
+        apply_foreground_probe(&mut st, None);
+        assert_eq!(
+            st.agent_pid, None,
+            "a probe that finds a non-agent foreground must clear the cached pid"
+        );
+        assert!(st.agent_session.is_none());
+
+        let facts = PaneHookFacts {
+            pane: st.id,
+            pane_agent: st.agent,
+            pane_session_id: st
+                .agent_session
+                .as_ref()
+                .and_then(|session| session.session_id.clone()),
+            cached_agent_pid: st.agent_pid,
+            pane_cwd: None,
+            detection: ForegroundDetection::Available,
+        };
+        let first = HookOwnershipInput {
+            agent_key: "claude".into(),
+            event: HookEventName::PromptSubmit,
+            session_id: Some("restarted".into()),
+            agent_pid: Some(222),
+            agent_id: None,
+            agent_type: None,
+            is_sidechain: false,
+            cwd: None,
+            agent_pid_descends_from_shell: true,
+            matched_virtual_session: None,
+        };
+        assert_eq!(
+            route_hook(&facts, &first),
+            HookRoute::Pane,
+            "the first hook after an agent restart must bootstrap the pane, not become a child"
+        );
+    }
+
+    #[test]
+    fn child_hook_reports_do_not_touch_pane_agent_clock_or_session() {
+        let pane = DaemonPane::spawn(
+            1,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
+        let main = format!(
+            r#"{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main","agent_pid":{shell}}}"#
+        );
+        assert_eq!(pane.report_agent_event_routed(shell, &main, None), Ok(()));
+        let before = {
+            let st = pane.state.lock().unwrap();
+            (
+                st.agent_clock.generation,
+                st.agent_clock.last_event,
+                st.agent_pid,
+                st.agent,
+                st.agent_session.clone(),
+            )
+        };
+        assert!(before.1.is_some());
+
+        let child = format!(
+            r#"{{"v":1,"agent":"claude","event":"permission-request","session_id":"main","agent_id":"side-1","is_sidechain":true,"tool_name":"Bash","tool_summary":"do not touch parent","agent_pid":{shell}}}"#
+        );
+        assert_eq!(pane.report_agent_event_routed(shell, &child, None), Ok(()));
+        let after = {
+            let st = pane.state.lock().unwrap();
+            (
+                st.agent_clock.generation,
+                st.agent_clock.last_event,
+                st.agent_pid,
+                st.agent,
+                st.agent_session.clone(),
+            )
+        };
+        assert_eq!(
+            after, before,
+            "a child hook report must not change the parent pane's agent clock, pid, agent or session state"
+        );
+        pane.kill();
+    }
+
+    #[test]
+    fn overlong_child_agent_id_is_acknowledged_without_touching_pane() {
+        let pane = DaemonPane::spawn(
+            1,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
+        let body = format!(
+            r#"{{"v":1,"agent":"claude","event":"subagent-start","session_id":"main","agent_id":"{}","is_sidechain":true}}"#,
+            "x".repeat(300)
+        );
+        assert_eq!(pane.report_agent_event_routed(shell, &body, None), Ok(()));
+        let st = pane.state.lock().unwrap();
+        assert!(st.agent_session.is_none());
+        assert_eq!(st.agent_clock.generation, 0);
+        drop(st);
+        pane.kill();
+    }
+
+    #[test]
     fn a_hook_report_counts_only_from_inside_the_pane() {
         let (tx, rx) = mpsc::channel();
         let pane = DaemonPane::spawn(
@@ -5450,8 +5737,8 @@ mod tests {
 
         let mut detected = None;
         for _ in 0..200 {
-            if let Some(agent) = foreground_agent(&master).flatten() {
-                detected = Some(agent);
+            if let Some(probe) = foreground_agent(&master).flatten() {
+                detected = Some(probe);
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -5459,17 +5746,18 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        let (agent, argv) = detected.expect("agent detected from live PTY child");
+        let probe = detected.expect("agent detected from live PTY child");
         assert_eq!(
-            agent,
+            probe.agent,
             crate::core::cli_agent::CLIAgent::Codex,
             "a live PTY child with argv[0]=codex must be detected as Codex"
         );
         assert_eq!(
-            argv.first().map(String::as_str),
+            probe.argv.first().map(String::as_str),
             Some("codex"),
             "the observed argv rides along with the detection"
         );
+        assert!(probe.pid > 0, "the foreground leader pid is cached");
     }
 
     #[test]
@@ -6966,6 +7254,7 @@ mod tests {
             modes: TerminalModes::default(),
             remote: None,
             agent: None,
+            agent_pid: None,
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
