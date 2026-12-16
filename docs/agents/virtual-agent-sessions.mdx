@@ -1003,18 +1003,44 @@ Behavior:
 - Daemon unreachable, old daemon without `feature::AGENT_SESSIONS`, or report
   errors: **fail-open**. The child runs normally with transparent bytes and
   exit code; no extra output is written to stdout or stderr in normal mode
-  (diagnostics go to the local log only).
+  (diagnostics go to the local log only). An explicit placement/identity flag
+  error (for example an unknown `--workspace`, a missing `--project` path, or
+  an invalid `--parent`) is still fail-open for the child, but normal mode
+  prints one `tty7: trace:` diagnostic on stderr so a typo is not silent;
+  `--json` reports it inside the stderr JSON diagnostic instead, and `--quiet`
+  suppresses it.
 - Reports `Start` before or as soon as streaming begins (adapter metadata may
   supply native ids), forwards normalized events, reports `TurnDone` if a turn
   is still open at process exit, then reports `End` with the exit outcome.
 - Works with isolated home/neutral cwd (ptrek-style): no user hooks or shared
-  config are required. The ptrek integration path is:
-  `tty7 trace --agent pi --parent "$TTY7_PANE" --project "$REPO" -- pi ...`.
-  When tty7 is unavailable or not installed, run the original `pi ...` command
-  directly; project ownership is passed explicitly and never depends on user
-  hooks. Passing `--external-id` without `--instance` makes concurrent wrappers
+  config are required. See [ptrek integration](#ptrek-integration).
+- Passing `--external-id` without `--instance` makes concurrent wrappers
   with the same normalized key merge into one row; pass `--instance` to keep
   them separate.
+
+#### ptrek integration
+
+ptrek can run a headless Pi session against an isolated Pi home and a neutral
+working directory without loading user hooks. Pass ownership explicitly so the
+virtual row lands under the calling pane's project:
+
+```bash
+tty7 trace --agent pi --parent "$TTY7_PANE" --project "$REPO" -- pi ...
+```
+
+- `--parent "$TTY7_PANE"` (or `--session <UUID>` for a virtual parent) attaches
+  the row to the pane; `--project "$REPO"` supplies the project root and `Repo`
+  group even when the process cwd is outside any repository. `--workspace` or
+  `$TTY7_WS` selects the workspace when the parent cannot supply one.
+- The isolated Pi home and neutral cwd need no tty7 hook installation and no
+  shared agent config; the trace adapter reads the Pi JSON stream itself and
+  updates `external_id`/`cwd` on the same row.
+- If tty7 is unavailable or not installed, run the original command directly
+  (`pi ...`); trace is only a wrapper around the same process and never changes
+  its stdout, stdin, stderr, or exit status. `--agent auto` also resolves `pi`
+  from the wrapped command when the explicit `--agent pi` is omitted.
+- ptrek itself is an external project; this repository only documents the
+  invocation and tests the trace behavior, not ptrek's own changes.
 
 ### `tty7 agent-session`
 
@@ -1153,7 +1179,11 @@ Known limitations: without `--include-hook-events` subagent Start/Stop and
 fine-grained permission waits may be absent; `isSidechain` with no `agent_id`
 is ignored; `--verbose` does not change the mapping; transcript files are never
 read by the adapter. Claude `agent_id` is not a PID and is used only as
-`external_sub_id`, never for lifecycle ordering.
+`external_sub_id`, never for lifecycle ordering. In trace mode the hook bridge
+is suppressed by `TTY7_TRACED=1`, so a main-session `PermissionRequest` hook
+record in the stream maps to `Waiting(permission)` on the main row (and the
+same record with `agent_id`/`isSidechain` maps to the child row). `CLAUDE_PID`
+is tolerated but never enters identity or events.
 
 ### Codex `exec --json` mapping
 
@@ -1387,7 +1417,8 @@ against a live user server.
 
 `#[ignore]` test list: `real_agent_pi_trace`, `real_agent_claude_trace`,
 `real_agent_codex_trace`, `real_agent_ptrek_isolated_identity`,
-`real_agent_hook_bridge_no_duplicate`. Run them explicitly with
+`real_agent_hook_bridge_no_duplicate` (skeletons in
+`crates/tty7-cli/tests/real_agent_tests.rs`). Run them explicitly with
 `TTY7_REAL_AGENT_TESTS=1` under `scripts/test.sh`; they must report skipped if
 the required binary is missing.
 

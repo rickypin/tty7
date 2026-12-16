@@ -32,7 +32,7 @@ use crate::output;
 use crate::resolve;
 
 /// Where a new virtual session belongs, resolved before the daemon sees it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Placement {
     pub workspace: WorkspaceId,
     pub project_root: Option<String>,

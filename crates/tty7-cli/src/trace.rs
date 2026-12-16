@@ -1,16 +1,23 @@
 //! `tty7 trace`: a transparent wrapper that reports a virtual session's
-//! lifecycle. Phase 1d implements the generic skeleton only: stdout/stderr are
-//! inherited directly (never parsed or rewritten), and no stream adapter runs.
+//! lifecycle. For Pi/Claude/Codex it tees stdout through a stream adapter: the
+//! child's bytes are forwarded immediately and unchanged while a copy is
+//! parsed into normalized events. The generic adapter parses no stdout.
 //! Daemon unreachable, an old daemon, or report errors are fail-open.
 
+use std::collections::HashMap;
+use std::io::Read as _;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use tty7_core::core::agent_session::{
-    AgentSessionId, AgentSessionIdentity, ParentRef, ReportedBy, SessionOutcome,
-    normalize_agent_key,
+    AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, ParentRef, ReportedBy,
+    SessionOutcome, normalize_agent_key, outcome_from_exit_status,
 };
+use tty7_core::core::agent_stream::{AgentStreamAdapter, AgentStreamAdapterKind, AgentStreamEvent};
 use tty7_core::core::cli_agent::CLIAgent;
 use tty7_core::daemon::control::{AgentSessionReport, ControlRequest, ReplyOk, feature};
 
@@ -19,6 +26,13 @@ use crate::backend::Backend;
 use crate::cli::{TraceAdapterArg, TraceArgs};
 use crate::commands::{Outcome, Report};
 use crate::virtual_session::{Placement, resolve_parent, resolve_placement};
+
+/// How often the main loop checks a child that is still running while it
+/// drains events from the stdout reader thread.
+const CHILD_POLL: Duration = Duration::from_millis(5);
+/// Read buffer for the tee copy. Output is flushed after every read so a
+/// child that prints a line and then waits is visible immediately.
+const TEE_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TraceAdapter {
@@ -35,6 +49,15 @@ impl TraceAdapter {
             TraceAdapter::Pi => "pi",
             TraceAdapter::Claude => "claude",
             TraceAdapter::Codex => "codex",
+        }
+    }
+
+    fn stream_kind(self) -> Option<AgentStreamAdapterKind> {
+        match self {
+            TraceAdapter::Generic => None,
+            TraceAdapter::Pi => Some(AgentStreamAdapterKind::Pi),
+            TraceAdapter::Claude => Some(AgentStreamAdapterKind::Claude),
+            TraceAdapter::Codex => Some(AgentStreamAdapterKind::Codex),
         }
     }
 }
@@ -96,6 +119,296 @@ pub(crate) fn trace_instance(explicit: Option<&str>, has_external_id: bool) -> O
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraceStartErrorKind {
+    /// An explicit placement/identity flag could not be resolved. Normal mode
+    /// tells the user on stderr while still running the child fail-open.
+    Flag,
+    /// The daemon is unreachable, old, or answered the report unexpectedly.
+    /// Normal mode stays silent; `--json` diagnostics carry the reason.
+    Server,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraceStartError {
+    kind: TraceStartErrorKind,
+    message: String,
+}
+
+impl TraceStartError {
+    fn flag(message: impl Into<String>) -> Self {
+        Self {
+            kind: TraceStartErrorKind::Flag,
+            message: message.into(),
+        }
+    }
+
+    fn server(message: impl Into<String>) -> Self {
+        Self {
+            kind: TraceStartErrorKind::Server,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for TraceStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TraceStarted {
+    id: AgentSessionId,
+    placement: Placement,
+    identity: AgentSessionIdentity,
+}
+
+enum TraceStreamMsg {
+    Events(Vec<AgentStreamEvent>),
+    ReadError(String),
+}
+
+/// Reports adapter output for one trace invocation: metadata updates on the
+/// main row, Claude subagent rows, normalized events, and the final End.
+struct TraceReporter {
+    main_id: AgentSessionId,
+    placement: Placement,
+    base_identity: AgentSessionIdentity,
+    resumable: bool,
+    subagents: HashMap<String, AgentSessionId>,
+    errors: Vec<String>,
+    enabled: bool,
+    main_ended: bool,
+}
+
+impl TraceReporter {
+    fn new(started: TraceStarted, resumable: bool) -> Self {
+        Self {
+            main_id: started.id,
+            placement: started.placement,
+            base_identity: started.identity,
+            resumable,
+            subagents: HashMap::new(),
+            errors: Vec::new(),
+            enabled: true,
+            main_ended: false,
+        }
+    }
+
+    fn handle_event(&mut self, backend: &mut dyn Backend, event: AgentStreamEvent) {
+        if !self.enabled {
+            return;
+        }
+        match event {
+            AgentStreamEvent::Metadata(metadata) => self.report_metadata(backend, metadata),
+            AgentStreamEvent::SubagentStart {
+                session_id,
+                agent_id,
+                agent_type,
+                cwd,
+            } => {
+                let _ = self.start_subagent(
+                    backend,
+                    &agent_id,
+                    session_id.as_deref(),
+                    agent_type.as_deref(),
+                    cwd.as_deref(),
+                );
+            }
+            AgentStreamEvent::SubagentStop { agent_id, outcome } => {
+                if let Some(id) = self.ensure_subagent(backend, &agent_id) {
+                    self.report_end(backend, id, outcome);
+                }
+            }
+            AgentStreamEvent::Event { target, kind } => match target {
+                tty7_core::core::agent_stream::AgentStreamTarget::Main => {
+                    if let AgentSessionEventKind::End { outcome } = kind {
+                        self.report_end(backend, self.main_id, outcome);
+                    } else {
+                        self.report_event(backend, self.main_id, kind);
+                    }
+                }
+                tty7_core::core::agent_stream::AgentStreamTarget::Subagent { agent_id } => {
+                    let Some(id) = self.ensure_subagent(backend, &agent_id) else {
+                        return;
+                    };
+                    if let AgentSessionEventKind::End { outcome } = kind {
+                        self.report_end(backend, id, outcome);
+                    } else {
+                        self.report_event(backend, id, kind);
+                    }
+                }
+            },
+        }
+    }
+
+    fn report_metadata(
+        &mut self,
+        backend: &mut dyn Backend,
+        metadata: tty7_core::core::agent_stream::AgentStreamMetadata,
+    ) {
+        let mut identity = self.base_identity.clone();
+        let new_external_id = metadata.external_id.clone();
+        if let Some(external_id) = new_external_id.as_ref() {
+            identity.external_id = Some(external_id.clone());
+        }
+        let identity = match identity.normalize() {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.errors
+                    .push(format!("invalid trace metadata identity: {error}"));
+                return;
+            }
+        };
+        let report = AgentSessionReport::Start {
+            id: Some(self.main_id),
+            identity: identity.clone(),
+            title: None,
+            cwd: metadata.cwd,
+            project_root: None,
+            group: None,
+            workspace: None,
+            resumable: self.resumable,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        };
+        match backend.control(ControlRequest::AgentSessionReport { report }) {
+            Ok(ReplyOk::AgentSessionReport(_)) => {
+                self.base_identity = identity;
+            }
+            Ok(other) => self.errors.push(format!(
+                "the server answered AgentSessionReport with {other:?}"
+            )),
+            Err(error) => self
+                .errors
+                .push(format!("reporting trace metadata: {error:#}")),
+        }
+    }
+
+    fn start_subagent(
+        &mut self,
+        backend: &mut dyn Backend,
+        agent_id: &str,
+        session_id: Option<&str>,
+        title: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Option<AgentSessionId> {
+        let parent = match session_id {
+            Some(native) => match self.base_identity.external_id.as_deref() {
+                Some(main_native) if main_native == native => {
+                    Some(ParentRef::Session { id: self.main_id })
+                }
+                _ => self.base_identity.parent.clone(),
+            },
+            None => Some(ParentRef::Session { id: self.main_id }),
+        };
+        let external_id = session_id
+            .map(str::to_string)
+            .or_else(|| self.base_identity.external_id.clone());
+        let identity = AgentSessionIdentity {
+            parent,
+            agent: "claude".to_string(),
+            external_id,
+            external_sub_id: Some(agent_id.to_string()),
+            instance: None,
+        };
+        let identity = match identity.normalize() {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.errors
+                    .push(format!("invalid trace subagent identity: {error}"));
+                return None;
+            }
+        };
+        let report = AgentSessionReport::Start {
+            id: None,
+            identity,
+            title: title.map(str::to_string),
+            cwd: cwd.map(str::to_string),
+            project_root: self.placement.project_root.clone(),
+            group: self.placement.group.clone(),
+            workspace: Some(self.placement.workspace),
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        };
+        match backend.control(ControlRequest::AgentSessionReport { report }) {
+            Ok(ReplyOk::AgentSessionReport(ack)) => {
+                self.subagents.insert(agent_id.to_string(), ack.id);
+                Some(ack.id)
+            }
+            Ok(other) => {
+                self.errors.push(format!(
+                    "the server answered AgentSessionReport with {other:?}"
+                ));
+                None
+            }
+            Err(error) => {
+                self.errors
+                    .push(format!("reporting trace subagent start: {error:#}"));
+                None
+            }
+        }
+    }
+
+    fn ensure_subagent(
+        &mut self,
+        backend: &mut dyn Backend,
+        agent_id: &str,
+    ) -> Option<AgentSessionId> {
+        if let Some(id) = self.subagents.get(agent_id) {
+            return Some(*id);
+        }
+        self.start_subagent(backend, agent_id, None, None, None)
+    }
+
+    fn report_event(
+        &mut self,
+        backend: &mut dyn Backend,
+        id: AgentSessionId,
+        event: AgentSessionEventKind,
+    ) {
+        let report = AgentSessionReport::Event {
+            id,
+            event,
+            reported_by: Some(ReportedBy::Trace),
+        };
+        match backend.control(ControlRequest::AgentSessionReport { report }) {
+            Ok(ReplyOk::AgentSessionReport(_)) => {}
+            Ok(other) => {
+                self.errors.push(format!(
+                    "the server answered AgentSessionReport with {other:?}"
+                ));
+                self.enabled = false;
+            }
+            Err(error) => {
+                self.errors
+                    .push(format!("reporting trace event: {error:#}"));
+                self.enabled = false;
+            }
+        }
+    }
+
+    fn report_end(
+        &mut self,
+        backend: &mut dyn Backend,
+        id: AgentSessionId,
+        outcome: SessionOutcome,
+    ) {
+        if id == self.main_id {
+            if self.main_ended {
+                return;
+            }
+            self.main_ended = true;
+        }
+        if let Err(error) = report_trace_end(backend, id, outcome) {
+            self.errors.push(format!("reporting trace end: {error:#}"));
+            self.enabled = false;
+        }
+    }
+}
+
 pub(crate) fn trace(
     args: TraceArgs,
     ctx: &Context,
@@ -118,41 +431,45 @@ pub(crate) fn trace(
         .map(|path| path.to_string_lossy().into_owned());
     let instance = trace_instance(args.instance.as_deref(), args.external_id.is_some());
 
-    let mut errors = Vec::new();
-    let mut session_id = None;
-    match report_trace_start(
-        &args,
-        parent.as_ref(),
-        &selection,
-        cwd.as_deref(),
-        instance,
-        ctx.ws.as_deref(),
-        backend,
-    ) {
-        Ok(id) => session_id = Some(id),
-        Err(message) => errors.push(message),
-    }
-
     let Some((program, command_args)) = args.cmd.split_first() else {
         unreachable!("checked above");
     };
-    let child = Command::new(program)
+    let stream_kind = selection.adapter.stream_kind();
+    let spawned = Command::new(program)
         .args(command_args)
         .env("TTY7_TRACED", "1")
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
+        .stdout(if stream_kind.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .stderr(Stdio::inherit())
         .spawn();
-    let mut child = match child {
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            let message = format!("could not run {program}: {error}");
-            if let Some(id) = session_id {
-                if let Err(error) = report_trace_end(backend, id, SessionOutcome::Failed) {
-                    errors.push(format!("reporting trace end: {error:#}"));
+            let errors = vec![format!("could not run {program}: {error}")];
+            let message = errors[0].clone();
+            // The successful path reports Start after spawning so child output
+            // is never delayed by the daemon. If spawn itself failed there is
+            // no child to delay, so still record the attempt when the daemon
+            // accepts it; reporting remains fail-open and silent.
+            let session_id = match report_trace_start_with_context(
+                &args,
+                parent.as_ref(),
+                &selection,
+                cwd.as_deref(),
+                instance,
+                ctx.ws.as_deref(),
+                backend,
+            ) {
+                Ok(started) => {
+                    let _ = report_trace_end(backend, started.id, SessionOutcome::Failed);
+                    Some(started.id)
                 }
-            }
-            errors.push(message.clone());
+                Err(_) => None,
+            };
             emit_diagnostics(json_mode, quiet, &selection, session_id, &errors);
             if !json_mode {
                 eprintln!("tty7: trace: {message}");
@@ -161,31 +478,197 @@ pub(crate) fn trace(
         }
     };
 
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            let message = format!("waiting for {program}: {error}");
-            if let Some(id) = session_id {
-                if let Err(error) = report_trace_end(backend, id, SessionOutcome::Unknown) {
-                    errors.push(format!("reporting trace end: {error:#}"));
+    // Start the tee before reporting Start: the child's stdout is forwarded
+    // by this thread immediately, even if the daemon is slow or unreachable.
+    let mut reader = None;
+    if let Some(kind) = stream_kind {
+        let mut stdout = child.stdout.take().expect("piped child stdout is present");
+        let (tx, rx) = mpsc::channel::<TraceStreamMsg>();
+        let mut adapter = AgentStreamAdapter::new(kind);
+        let handle = thread::Builder::new()
+            .name("tty7-trace-tee".into())
+            .spawn(move || {
+                let mut buf = [0u8; TEE_CHUNK_BYTES];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            crate::stdio::out(&buf[..n]);
+                            let events = adapter.feed(&buf[..n]);
+                            if !events.is_empty()
+                                && tx.send(TraceStreamMsg::Events(events)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            let _ = tx.send(TraceStreamMsg::ReadError(error.to_string()));
+                            break;
+                        }
+                    }
                 }
+                adapter
+            })
+            .expect("spawn trace stdout reader");
+        reader = Some((rx, handle));
+    }
+
+    let mut errors = Vec::new();
+    let started = match report_trace_start_with_context(
+        &args,
+        parent.as_ref(),
+        &selection,
+        cwd.as_deref(),
+        instance,
+        ctx.ws.as_deref(),
+        backend,
+    ) {
+        Ok(started) => Some(started),
+        Err(error) => {
+            if error.kind == TraceStartErrorKind::Flag && !json_mode && !quiet {
+                eprintln!("tty7: trace: {}", error.message);
             }
-            errors.push(message.clone());
-            emit_diagnostics(json_mode, quiet, &selection, session_id, &errors);
-            if !json_mode {
-                eprintln!("tty7: trace: {message}");
-            }
-            return Ok(Outcome::Exit(1, empty_report()));
+            errors.push(error.message);
+            None
         }
     };
-    let (code, outcome) = exit_code_and_outcome(status);
-    if let Some(id) = session_id {
-        if let Err(error) = report_trace_end(backend, id, outcome) {
-            errors.push(format!("reporting trace end: {error:#}"));
+    let mut reporter = started.map(|started| TraceReporter::new(started, args.resumable));
+
+    let (exit_code, outcome_report) = match reader {
+        Some((rx, handle)) => {
+            let mut child_done = false;
+            let mut channel_done = false;
+            let mut status: Option<ExitStatus> = None;
+            let mut wait_error: Option<String> = None;
+            loop {
+                if !child_done {
+                    match child.try_wait() {
+                        Ok(Some(seen)) => {
+                            status = Some(seen);
+                            child_done = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            wait_error = Some(format!("waiting for {program}: {error}"));
+                            let _ = child.kill();
+                            child_done = true;
+                        }
+                    }
+                }
+                if !channel_done {
+                    match rx.recv_timeout(CHILD_POLL) {
+                        Ok(TraceStreamMsg::Events(events)) => {
+                            if let Some(reporter) = reporter.as_mut() {
+                                for event in events {
+                                    reporter.handle_event(backend, event);
+                                }
+                            }
+                        }
+                        Ok(TraceStreamMsg::ReadError(message)) => {
+                            if let Some(reporter) = reporter.as_mut() {
+                                reporter
+                                    .errors
+                                    .push(format!("reading child stdout: {message}"));
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => channel_done = true,
+                    }
+                } else if !child_done {
+                    thread::sleep(CHILD_POLL);
+                }
+                if child_done && channel_done {
+                    break;
+                }
+            }
+            let mut adapter = match handle.join() {
+                Ok(adapter) => Some(adapter),
+                Err(_) => {
+                    errors.push("trace stdout reader stopped unexpectedly".to_string());
+                    None
+                }
+            };
+            if let Some(message) = wait_error {
+                if let Some(reporter) = reporter.as_mut() {
+                    if let Some(adapter) = adapter.as_mut() {
+                        let finish = adapter.finish_with_outcome(SessionOutcome::Unknown);
+                        for event in finish {
+                            reporter.handle_event(backend, event);
+                        }
+                    } else if !reporter.main_ended {
+                        reporter.report_end(backend, reporter.main_id, SessionOutcome::Unknown);
+                    }
+                }
+                errors.push(message.clone());
+                if let Some(reporter) = reporter.as_ref() {
+                    errors.extend(reporter.errors.iter().cloned());
+                }
+                emit_diagnostics(
+                    json_mode,
+                    quiet,
+                    &selection,
+                    reporter.as_ref().map(|r| r.main_id),
+                    &errors,
+                );
+                if !json_mode {
+                    eprintln!("tty7: trace: {message}");
+                }
+                return Ok(Outcome::Exit(1, empty_report()));
+            }
+            let status = status.expect("child exited before loop finished");
+            let (code, outcome) = exit_code_and_outcome(status);
+            if let Some(adapter) = adapter.as_mut() {
+                let finish = adapter.finish_with_exit_status(status);
+                if let Some(reporter) = reporter.as_mut() {
+                    for event in finish {
+                        reporter.handle_event(backend, event);
+                    }
+                }
+            }
+            (code, Some(outcome))
         }
+        None => match child.wait() {
+            Ok(status) => {
+                let (code, outcome) = exit_code_and_outcome(status);
+                (code, Some(outcome))
+            }
+            Err(error) => {
+                let message = format!("waiting for {program}: {error}");
+                if let Some(reporter) = reporter.as_mut() {
+                    reporter.report_end(backend, reporter.main_id, SessionOutcome::Unknown);
+                }
+                errors.push(message.clone());
+                if let Some(reporter) = reporter.as_ref() {
+                    errors.extend(reporter.errors.iter().cloned());
+                }
+                emit_diagnostics(
+                    json_mode,
+                    quiet,
+                    &selection,
+                    reporter.as_ref().map(|r| r.main_id),
+                    &errors,
+                );
+                if !json_mode {
+                    eprintln!("tty7: trace: {message}");
+                }
+                return Ok(Outcome::Exit(1, empty_report()));
+            }
+        },
+    };
+
+    if let Some(outcome) = outcome_report
+        && let Some(reporter) = reporter.as_mut()
+        && !reporter.main_ended
+    {
+        reporter.report_end(backend, reporter.main_id, outcome);
+    }
+    let session_id = reporter.as_ref().map(|reporter| reporter.main_id);
+    if let Some(reporter) = reporter.as_ref() {
+        errors.extend(reporter.errors.iter().cloned());
     }
     emit_diagnostics(json_mode, quiet, &selection, session_id, &errors);
-    Ok(Outcome::Exit(code, empty_report()))
+    Ok(Outcome::Exit(exit_code, empty_report()))
 }
 
 fn empty_report() -> Report {
@@ -195,6 +678,7 @@ fn empty_report() -> Report {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn report_trace_start(
     args: &TraceArgs,
     parent: Option<&ParentRef>,
@@ -204,24 +688,50 @@ pub(crate) fn report_trace_start(
     env_workspace: Option<&str>,
     backend: &mut dyn Backend,
 ) -> std::result::Result<AgentSessionId, String> {
+    report_trace_start_with_context(
+        args,
+        parent,
+        selection,
+        cwd,
+        instance,
+        env_workspace,
+        backend,
+    )
+    .map(|started| started.id)
+    .map_err(|error| error.message)
+}
+
+fn report_trace_start_with_context(
+    args: &TraceArgs,
+    parent: Option<&ParentRef>,
+    selection: &TraceSelection,
+    cwd: Option<&str>,
+    instance: Option<String>,
+    env_workspace: Option<&str>,
+    backend: &mut dyn Backend,
+) -> std::result::Result<TraceStarted, TraceStartError> {
     let hello = backend
         .hello()
-        .map_err(|e| format!("could not reach tty7 server: {e:#}"))?;
+        .map_err(|e| TraceStartError::server(format!("could not reach tty7 server: {e:#}")))?;
     if !hello.has_feature(feature::AGENT_SESSIONS) {
-        return Err("server does not support virtual agent sessions".to_string());
+        return Err(TraceStartError::server(
+            "server does not support virtual agent sessions",
+        ));
     }
     let machine = match backend.control(ControlRequest::MachineGet) {
         Ok(ReplyOk::MachineTree(machine)) => *machine,
         Ok(other) => {
-            return Err(format!("the server answered MachineGet with {other:?}"));
+            return Err(TraceStartError::server(format!(
+                "the server answered MachineGet with {other:?}"
+            )));
         }
-        Err(e) => return Err(format!("reading the machine tree: {e:#}")),
+        Err(e) => {
+            return Err(TraceStartError::server(format!(
+                "reading the machine tree: {e:#}"
+            )));
+        }
     };
-    let Placement {
-        workspace,
-        project_root,
-        group,
-    } = resolve_placement(
+    let placement = resolve_placement(
         &machine,
         parent,
         args.workspace.as_deref(),
@@ -229,7 +739,7 @@ pub(crate) fn report_trace_start(
         cwd,
         args.project.as_deref(),
     )
-    .map_err(|e| format!("resolving trace placement: {e:#}"))?;
+    .map_err(|e| TraceStartError::flag(format!("resolving trace placement: {e:#}")))?;
     let identity = AgentSessionIdentity {
         parent: parent.cloned(),
         agent: selection.agent.clone(),
@@ -238,25 +748,31 @@ pub(crate) fn report_trace_start(
         instance,
     }
     .normalize()
-    .map_err(|e| format!("invalid trace identity: {e}"))?;
+    .map_err(|e| TraceStartError::flag(format!("invalid trace identity: {e}")))?;
     let report = AgentSessionReport::Start {
         id: None,
-        identity,
+        identity: identity.clone(),
         title: args.name.clone(),
         cwd: cwd.map(str::to_string),
-        project_root,
-        group,
-        workspace: Some(workspace),
+        project_root: placement.project_root.clone(),
+        group: placement.group.clone(),
+        workspace: Some(placement.workspace),
         resumable: args.resumable,
         capabilities: Default::default(),
         reported_by: ReportedBy::Trace,
     };
     match backend.control(ControlRequest::AgentSessionReport { report }) {
-        Ok(ReplyOk::AgentSessionReport(ack)) => Ok(ack.id),
-        Ok(other) => Err(format!(
+        Ok(ReplyOk::AgentSessionReport(ack)) => Ok(TraceStarted {
+            id: ack.id,
+            placement,
+            identity,
+        }),
+        Ok(other) => Err(TraceStartError::server(format!(
             "the server answered AgentSessionReport with {other:?}"
-        )),
-        Err(e) => Err(format!("reporting trace start: {e:#}")),
+        ))),
+        Err(e) => Err(TraceStartError::server(format!(
+            "reporting trace start: {e:#}"
+        ))),
     }
 }
 
@@ -278,22 +794,18 @@ pub(crate) fn report_trace_end(
 }
 
 fn exit_code_and_outcome(status: ExitStatus) -> (i32, SessionOutcome) {
+    let outcome = outcome_from_exit_status(status);
     if let Some(code) = status.code() {
-        let outcome = if code == 0 {
-            SessionOutcome::Succeeded
-        } else {
-            SessionOutcome::Failed
-        };
         return (code, outcome);
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
         if let Some(signal) = status.signal() {
-            return (128 + signal, SessionOutcome::Cancelled);
+            return (128 + signal, outcome);
         }
     }
-    (1, SessionOutcome::Unknown)
+    (1, outcome)
 }
 
 fn emit_diagnostics(
@@ -671,6 +1183,442 @@ mod tests {
         ));
     }
 
+    fn ack_queue(backend: &mut MockBackend, id: AgentSessionId, count: usize) {
+        for revision in 1..=count as u64 {
+            backend
+                .replies
+                .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                    id,
+                    revision,
+                    created: revision == 1,
+                    applied: true,
+                }));
+        }
+    }
+
+    fn test_reporter(
+        backend: &mut MockBackend,
+        selection: &TraceSelection,
+        parent: Option<ParentRef>,
+        external_id: Option<&str>,
+    ) -> (TraceReporter, AgentSessionId) {
+        let id = AgentSessionId::new();
+        let placement = Placement {
+            workspace: backend.machine.workspaces[0].id,
+            project_root: Some("/proj".into()),
+            group: Some(SessionGroup::Repo {
+                root: "/proj".into(),
+            }),
+        };
+        let identity = AgentSessionIdentity {
+            parent,
+            agent: selection.agent.clone(),
+            external_id: external_id.map(str::to_string),
+            external_sub_id: None,
+            instance: Some("trace-test".into()),
+        };
+        let started = TraceStarted {
+            id,
+            placement,
+            identity: identity.normalize().unwrap(),
+        };
+        (TraceReporter::new(started, true), id)
+    }
+
+    #[test]
+    fn trace_reporter_maps_metadata_events_subagents_and_end() {
+        use tty7_core::core::agent_session::{ActivityPhase, AgentSessionEventKind};
+        use tty7_core::core::agent_stream::{
+            AgentStreamEvent, AgentStreamMetadata, AgentStreamTarget,
+        };
+
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let selection = TraceSelection {
+            agent: "claude".into(),
+            adapter: TraceAdapter::Claude,
+        };
+        let (mut reporter, main_id) = test_reporter(
+            &mut backend,
+            &selection,
+            Some(ParentRef::Pane { pane: 3 }),
+            None,
+        );
+        let child_id = AgentSessionId::new();
+        let replies: Vec<ReplyOk> = [
+            main_id,  // metadata Start with id
+            main_id,  // prompt
+            main_id,  // activity
+            child_id, // subagent Start
+            child_id, // subagent reply
+            child_id, // subagent End
+            main_id,  // main End
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id,
+                revision: i as u64 + 2,
+                created: false,
+                applied: true,
+            })
+        })
+        .collect();
+        backend.replies.extend(replies);
+
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::Metadata(AgentStreamMetadata {
+                external_id: Some("native-claude-1".into()),
+                cwd: Some("/work/demo".into()),
+            }),
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::Prompt {
+                text: "hello".into(),
+            }),
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::Activity {
+                phase: ActivityPhase::Start,
+                tool: Some("Bash".into()),
+                summary: "ls".into(),
+            }),
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::SubagentStart {
+                session_id: Some("native-claude-1".into()),
+                agent_id: "agent-1".into(),
+                agent_type: Some("Explore".into()),
+                cwd: Some("/work/demo/sub".into()),
+            },
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::Event {
+                target: AgentStreamTarget::Subagent {
+                    agent_id: "agent-1".into(),
+                },
+                kind: AgentSessionEventKind::Reply {
+                    text: "child answer".into(),
+                },
+            },
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::SubagentStop {
+                agent_id: "agent-1".into(),
+                outcome: SessionOutcome::Unknown,
+            },
+        );
+        // Adapter finish emits an End event; it maps to the End report once.
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            }),
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            }),
+        );
+        assert!(reporter.errors.is_empty(), "{:?}", reporter.errors);
+
+        let calls = &backend.control_calls;
+        assert_eq!(calls.len(), 7, "{calls:?}");
+        let AgentSessionReport::Start {
+            id,
+            identity,
+            cwd,
+            project_root,
+            group,
+            workspace,
+            resumable,
+            ..
+        } = (match &calls[0] {
+            ControlRequest::AgentSessionReport { report } => report,
+            other => panic!("expected Start metadata, got {other:?}"),
+        })
+        else {
+            panic!("expected Start metadata");
+        };
+        assert_eq!(*id, Some(main_id));
+        assert_eq!(identity.external_id.as_deref(), Some("native-claude-1"));
+        assert_eq!(identity.agent, "claude");
+        assert_eq!(identity.instance.as_deref(), Some("trace-test"));
+        assert_eq!(cwd.as_deref(), Some("/work/demo"));
+        assert!(project_root.is_none() && group.is_none() && workspace.is_none());
+        assert!(*resumable);
+
+        assert!(matches!(
+            &calls[1],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::Event {
+                    id: seam,
+                    event: AgentSessionEventKind::Prompt { text },
+                    reported_by: Some(ReportedBy::Trace),
+                }
+            } if *seam == main_id && text == "hello"
+        ));
+        assert!(matches!(
+            &calls[2],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::Event {
+                    event: AgentSessionEventKind::Activity { .. },
+                    ..
+                }
+            }
+        ));
+
+        let AgentSessionReport::Start {
+            id,
+            identity,
+            title,
+            cwd,
+            workspace,
+            resumable,
+            ..
+        } = (match &calls[3] {
+            ControlRequest::AgentSessionReport { report } => report,
+            other => panic!("expected subagent Start, got {other:?}"),
+        })
+        else {
+            panic!("expected subagent Start");
+        };
+        assert_eq!(*id, None);
+        assert_eq!(
+            identity.parent,
+            Some(ParentRef::Session { id: main_id }),
+            "matching native session nests the child under the trace row"
+        );
+        assert_eq!(identity.agent, "claude");
+        assert_eq!(identity.external_id.as_deref(), Some("native-claude-1"));
+        assert_eq!(identity.external_sub_id.as_deref(), Some("agent-1"));
+        assert_eq!(identity.instance, None);
+        assert_eq!(title.as_deref(), Some("Explore"));
+        assert_eq!(cwd.as_deref(), Some("/work/demo/sub"));
+        assert_eq!(*workspace, Some(backend.machine.workspaces[0].id));
+        assert!(!*resumable);
+
+        assert!(matches!(
+            &calls[4],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::Event {
+                    id: child,
+                    event: AgentSessionEventKind::Reply { .. },
+                    ..
+                }
+            } if *child == child_id
+        ));
+        assert!(matches!(
+            &calls[5],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::End {
+                    id: child,
+                    outcome: SessionOutcome::Unknown,
+                    ..
+                }
+            } if *child == child_id
+        ));
+        assert!(matches!(
+            &calls[6],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::End {
+                    id: main,
+                    outcome: SessionOutcome::Succeeded,
+                    ..
+                }
+            } if *main == main_id
+        ));
+    }
+
+    #[test]
+    fn trace_reporter_subagent_falls_back_to_pane_parent_and_lazily_creates() {
+        use tty7_core::core::agent_session::AgentSessionEventKind;
+        use tty7_core::core::agent_stream::{AgentStreamEvent, AgentStreamTarget};
+
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let selection = TraceSelection {
+            agent: "claude".into(),
+            adapter: TraceAdapter::Claude,
+        };
+        let (mut reporter, main_id) = test_reporter(
+            &mut backend,
+            &selection,
+            Some(ParentRef::Pane { pane: 3 }),
+            Some("native-main"),
+        );
+        let child_id = AgentSessionId::new();
+        ack_queue(&mut backend, main_id, 1);
+        // Replace the generic queue: metadata then child Start then event.
+        backend.replies.clear();
+        backend
+            .replies
+            .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id: main_id,
+                revision: 2,
+                created: false,
+                applied: true,
+            }));
+        backend
+            .replies
+            .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id: child_id,
+                revision: 1,
+                created: true,
+                applied: true,
+            }));
+        backend
+            .replies
+            .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id: child_id,
+                revision: 2,
+                created: false,
+                applied: true,
+            }));
+
+        // Mismatched session_id uses the trace row's pane parent.
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::SubagentStart {
+                session_id: Some("other-session".into()),
+                agent_id: "agent-x".into(),
+                agent_type: None,
+                cwd: None,
+            },
+        );
+        // An event for an unknown agent_id creates the child lazily using the
+        // main row's native session id.
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::Event {
+                target: AgentStreamTarget::Subagent {
+                    agent_id: "agent-lazy".into(),
+                },
+                kind: AgentSessionEventKind::Reply {
+                    text: "lazy".into(),
+                },
+            },
+        );
+        assert!(reporter.errors.is_empty(), "{:?}", reporter.errors);
+        let starts: Vec<&AgentSessionIdentity> = backend
+            .control_calls
+            .iter()
+            .filter_map(|call| match call {
+                ControlRequest::AgentSessionReport {
+                    report: AgentSessionReport::Start { identity, .. },
+                } => Some(identity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 2, "{:?}", backend.control_calls);
+        assert_eq!(starts[0].parent, Some(ParentRef::Pane { pane: 3 }));
+        assert_eq!(starts[1].parent, Some(ParentRef::Session { id: main_id }));
+        assert_eq!(starts[1].external_id.as_deref(), Some("native-main"));
+        assert_eq!(starts[1].external_sub_id.as_deref(), Some("agent-lazy"));
+    }
+
+    #[test]
+    fn trace_report_errors_are_fail_open_and_disable_further_reports() {
+        use tty7_core::core::agent_session::AgentSessionEventKind;
+        use tty7_core::core::agent_stream::AgentStreamEvent;
+
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let selection = TraceSelection {
+            agent: "pi".into(),
+            adapter: TraceAdapter::Pi,
+        };
+        let (mut reporter, _main_id) = test_reporter(&mut backend, &selection, None, None);
+        // No queued replies: MockBackend answers Unit, which is not a report
+        // ack. The event is recorded as an error, later events are dropped,
+        // and the reporter never panics.
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::Prompt { text: "hi".into() }),
+        );
+        assert!(!reporter.errors.is_empty());
+        assert!(!reporter.enabled);
+        let before = backend.control_calls.len();
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::Reply {
+                text: "late".into(),
+            }),
+        );
+        assert_eq!(backend.control_calls.len(), before);
+    }
+
+    #[test]
+    fn trace_start_classifies_explicit_flags_apart_from_daemon_errors() {
+        let blank = tempfile::tempdir().unwrap();
+        let args = trace_args(&[
+            "--agent",
+            "generic",
+            "--workspace",
+            "does-not-exist",
+            "--",
+            "echo",
+            "hi",
+        ]);
+        let selection = select_trace(&args.agent, args.adapter, &args.cmd);
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let error = report_trace_start_with_context(
+            &args,
+            None,
+            &selection,
+            blank.path().to_str(),
+            Some("trace-x".into()),
+            None,
+            &mut backend,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, TraceStartErrorKind::Flag, "{error:?}");
+
+        let bad_project = trace_args(&[
+            "--agent",
+            "generic",
+            "--workspace",
+            "api",
+            "--project",
+            "/definitely/not/a/project",
+            "--",
+            "echo",
+            "hi",
+        ]);
+        let selection = select_trace(&bad_project.agent, bad_project.adapter, &bad_project.cmd);
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let error = report_trace_start_with_context(
+            &bad_project,
+            None,
+            &selection,
+            blank.path().to_str(),
+            Some("trace-x".into()),
+            None,
+            &mut backend,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, TraceStartErrorKind::Flag, "{error:?}");
+
+        let mut backend = MockBackend::default();
+        backend.unreachable = true;
+        let error = report_trace_start_with_context(
+            &args,
+            None,
+            &selection,
+            blank.path().to_str(),
+            Some("trace-x".into()),
+            None,
+            &mut backend,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, TraceStartErrorKind::Server, "{error:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn trace_spawn_failure_after_successful_start_reports_failed_end() {
@@ -731,6 +1679,51 @@ mod tests {
                 }
             } if *seen == id
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trace_spawn_failure_without_a_daemon_stays_fail_open() {
+        let mut backend = MockBackend::default();
+        backend.unreachable = true;
+        let out = execute(
+            Cli::try_parse_from([
+                "tty7",
+                "--json",
+                "trace",
+                "--agent",
+                "generic",
+                "--workspace",
+                "ignored",
+                "--",
+                "/definitely/not/a/real/tty7-trace-program",
+            ])
+            .unwrap(),
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(out, Outcome::Exit(127, _)), "{out:?}");
+        assert!(backend.control_calls.is_empty());
+
+        let mut backend = MockBackend::default();
+        backend.features.retain(|f| f != feature::AGENT_SESSIONS);
+        let out = execute(
+            Cli::try_parse_from([
+                "tty7",
+                "trace",
+                "--agent",
+                "generic",
+                "--",
+                "/definitely/not/a/real/tty7-trace-program",
+            ])
+            .unwrap(),
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(out, Outcome::Exit(127, _)), "{out:?}");
+        assert!(backend.control_calls.is_empty());
     }
 
     #[cfg(unix)]

@@ -27,6 +27,12 @@ use crate::core::agent_session::{
 /// Maximum bytes in one JSONL line, excluding the terminating LF.
 pub const MAX_AGENT_STREAM_LINE_BYTES: usize = 1024 * 1024;
 
+/// Soft cap on per-stream bookkeeping maps (Claude pending tool uses and
+/// Codex active/completed item ids). Past the cap new ids are still mapped to
+/// events but are not retained, so a malformed stream cannot grow memory
+/// without bound.
+const MAX_TRACKED_KEYS: usize = 256;
+
 /// The stream dialects the adapter understands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentStreamAdapterKind {
@@ -292,6 +298,43 @@ struct ClaudeState {
 struct CodexState {
     metadata_seen: bool,
     active_items: HashSet<String>,
+    completed_items: HashSet<String>,
+}
+
+impl ClaudeState {
+    fn remember_tool_use(&mut self, id: String, info: ToolUseInfo) {
+        if self.tool_uses.contains_key(&id) || self.tool_uses.len() < MAX_TRACKED_KEYS {
+            self.tool_uses.insert(id, info);
+        }
+    }
+}
+
+impl CodexState {
+    /// Record an item start/update. Returns false for a duplicate start or
+    /// update of an item that is already active.
+    fn begin_item(&mut self, id: &str) -> bool {
+        if self.active_items.contains(id) {
+            return false;
+        }
+        self.completed_items.remove(id);
+        if self.active_items.len() < MAX_TRACKED_KEYS {
+            self.active_items.insert(id.to_string());
+        }
+        true
+    }
+
+    /// Record an item completion. Returns false for a duplicate completion of
+    /// an item already completed in this stream.
+    fn complete_item(&mut self, id: &str) -> bool {
+        self.active_items.remove(id);
+        if self.completed_items.contains(id) {
+            return false;
+        }
+        if self.completed_items.len() < MAX_TRACKED_KEYS {
+            self.completed_items.insert(id.to_string());
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -326,6 +369,7 @@ impl AgentStreamAdapter {
             AgentStreamAdapterKind::Codex => BackendState::Codex(CodexState {
                 metadata_seen: false,
                 active_items: HashSet::new(),
+                completed_items: HashSet::new(),
             }),
         };
         Self {
@@ -1249,7 +1293,7 @@ fn process_claude_assistant(
                 .as_deref()
                 .map(normalize_tool_name)
                 .filter(|tool| !tool.is_empty());
-            state.tool_uses.insert(
+            state.remember_tool_use(
                 id,
                 ToolUseInfo {
                     tool: normalized_tool,
@@ -1475,7 +1519,7 @@ fn process_claude_hook(
                         let normalized_tool = tool
                             .map(normalize_tool_name)
                             .filter(|tool| !tool.is_empty());
-                        state.tool_uses.insert(
+                        state.remember_tool_use(
                             id,
                             ToolUseInfo {
                                 tool: normalized_tool,
@@ -1732,7 +1776,7 @@ fn process_codex_item(
     match record_type {
         "item.started" | "item.updated" => {
             if let Some(id) = &item_id
-                && !state.active_items.insert(id.clone())
+                && !state.begin_item(id)
             {
                 return;
             }
@@ -1747,8 +1791,10 @@ fn process_codex_item(
             );
         }
         "item.completed" => {
-            if let Some(id) = &item_id {
-                state.active_items.remove(id);
+            if let Some(id) = &item_id
+                && !state.complete_item(id)
+            {
+                return;
             }
             let exit_code = get_i64(item, &["exit_code", "exitCode"]);
             let status = get_nonempty_str(item, &["status"]).map(str::to_string);
@@ -2397,6 +2443,161 @@ mod tests {
             outcome_from_exit_status(ExitStatus::from_raw(15)),
             SessionOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn crlf_and_unterminated_final_line_are_parsed() {
+        let records = concat!(
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":\"crlf\"}}\r\n",
+            "{\"type\":\"agent_settled\"}\r\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":\"tail\"}}"
+        );
+        let mut adapter = AgentStreamAdapter::pi();
+        let events = replay_with_finish(
+            &mut adapter,
+            records.as_bytes(),
+            7,
+            SessionOutcome::Succeeded,
+        );
+        assert_eq!(
+            main_events(&events),
+            vec![
+                prompt("crlf"),
+                AgentSessionEventKind::TurnDone,
+                reply("tail"),
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::End {
+                    outcome: SessionOutcome::Succeeded
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn overlong_unterminated_stream_is_drained_and_later_lines_still_parse() {
+        let mut stream = vec![b'x'; MAX_AGENT_STREAM_LINE_BYTES + 100];
+        // No newline: the framer is discarding, with a bounded buffer.
+        let mut adapter = AgentStreamAdapter::pi();
+        let first = replay(&mut adapter, &stream, 4096);
+        assert!(first.is_empty());
+        assert!(adapter.framer.is_discarding());
+        assert!(adapter.framer.buffered_len() <= MAX_AGENT_STREAM_LINE_BYTES);
+        stream.clear();
+        stream.extend_from_slice(b"\n{\"type\":\"agent_settled\"}\n");
+        assert_eq!(
+            main_events(&replay(&mut adapter, &stream, 3)),
+            vec![AgentSessionEventKind::TurnDone]
+        );
+        assert!(!adapter.framer.is_discarding());
+
+        // A huge final line with no LF at all never reaches the parser.
+        let mut adapter = AgentStreamAdapter::claude();
+        let huge = vec![b'z'; MAX_AGENT_STREAM_LINE_BYTES * 2];
+        assert!(replay(&mut adapter, &huge, 8191).is_empty());
+        assert!(adapter.finish().iter().all(|event| !matches!(
+            event,
+            AgentStreamEvent::Event {
+                kind: AgentSessionEventKind::Prompt { .. } | AgentSessionEventKind::Reply { .. },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn non_object_json_and_abnormal_field_types_are_ignored() {
+        let records = concat!(
+            "[]\n42\n\"text\"\nnull\ntrue\n",
+            "{\"type\":42,\"hook_event_name\":false}\n",
+            "{\"type\":\"message_end\",\"message\":\"not-an-object\"}\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":7}}}\n",
+            "{\"type\":\"tool_execution_start\",\"toolName\":[1,2],\"args\":\"nope\"}\n",
+            "{\"type\":\"tool_execution_end\",\"toolName\":\"bash\",\"isError\":\"yes\"}\n",
+            "{\"hook_event_name\":123,\"agent_id\":{}}\n",
+            "{\"type\":\"item.completed\",\"item\":42}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"id\":7,\"exit_code\":\"bad\",\"status\":false}}\n",
+        );
+        let pi_tail = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":\"still works\"}}\n";
+        let claude_tail = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"still works\"}}\n";
+        let codex_tail = "{\"type\":\"item.completed\",\"item\":{\"id\":\"ok\",\"type\":\"agent_message\",\"text\":\"still works\"}}\n";
+        for (mut adapter, tail) in [
+            (AgentStreamAdapter::pi(), pi_tail),
+            (AgentStreamAdapter::claude(), claude_tail),
+            (AgentStreamAdapter::codex(), codex_tail),
+        ] {
+            let mut stream = records.as_bytes().to_vec();
+            stream.extend_from_slice(tail.as_bytes());
+            let events = replay(&mut adapter, &stream, 5);
+            assert!(
+                main_events(&events).contains(&reply("still works")),
+                "{:?}",
+                main_events(&events)
+            );
+        }
+    }
+
+    #[test]
+    fn claude_main_permission_request_maps_to_waiting() {
+        let records = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"c-main\",\"cwd\":\"/workspace/demo\",\"CLAUDE_PID\":999}\n",
+            "{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"c-main\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo test\"},\"tool_use_id\":\"toolu_main\",\"CLAUDE_PID\":999}\n",
+        );
+        let mut adapter = AgentStreamAdapter::claude();
+        let events = replay(&mut adapter, records.as_bytes(), 11);
+        assert_eq!(
+            main_events(&events),
+            vec![AgentSessionEventKind::Waiting {
+                kind: WaitingKind::Permission,
+                summary: Some("Bash: cargo test".to_string()),
+                request_id: Some("toolu_main".to_string()),
+            }]
+        );
+        assert!(!format!("{events:?}").contains("999"));
+    }
+
+    #[test]
+    fn adapter_bookkeeping_is_bounded_and_codex_duplicate_completed_is_deduped() {
+        let mut claude = AgentStreamAdapter::claude();
+        for i in 0..(MAX_TRACKED_KEYS * 2) {
+            let record = format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"tool-{i}\",\"name\":\"Read\",\"input\":{{\"file_path\":\"/tmp/f\"}}}}]}}}}\n"
+            );
+            let _ = claude.feed(record.as_bytes());
+        }
+        let BackendState::Claude(state) = &claude.backend else {
+            panic!("claude backend");
+        };
+        assert_eq!(state.tool_uses.len(), MAX_TRACKED_KEYS);
+
+        let mut codex = AgentStreamAdapter::codex();
+        for i in 0..(MAX_TRACKED_KEYS * 2) {
+            let record = format!(
+                "{{\"type\":\"item.started\",\"item\":{{\"id\":\"item-{i}\",\"type\":\"command_execution\",\"command\":\"true\"}}}}\n"
+            );
+            let _ = codex.feed(record.as_bytes());
+        }
+        let BackendState::Codex(state) = &codex.backend else {
+            panic!("codex backend");
+        };
+        assert_eq!(state.active_items.len(), MAX_TRACKED_KEYS);
+
+        let mut codex = AgentStreamAdapter::codex();
+        let duplicate = concat!(
+            "{\"type\":\"item.started\",\"item\":{\"id\":\"dup\",\"type\":\"command_execution\",\"command\":\"true\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"dup\",\"type\":\"command_execution\",\"exit_code\":0,\"status\":\"completed\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"dup\",\"type\":\"command_execution\",\"exit_code\":0,\"status\":\"completed\"}}\n",
+        );
+        let events = replay(&mut codex, duplicate.as_bytes(), 13);
+        assert_eq!(
+            main_events(&events),
+            vec![
+                activity(ActivityPhase::Start, "command_execution", "true"),
+                activity(ActivityPhase::End, "command_execution", "exit 0"),
+            ]
+        );
+        let BackendState::Codex(state) = &codex.backend else {
+            panic!("codex backend");
+        };
+        assert!(state.completed_items.contains("dup"));
     }
 
     #[test]
