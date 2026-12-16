@@ -7204,6 +7204,229 @@ mod tests {
         );
     }
 
+    /// Baseline guard for Phase 2/3 and the hook-path destructive tests: a
+    /// parent pane's full `AgentSessionState` (session id, launch argv, status,
+    /// readout, turn counters), its derived `AgentFacts`, and its machine-tree
+    /// record stay untouched by virtual-session lifecycle events.
+    #[cfg(unix)]
+    #[test]
+    fn parent_pane_state_isolation_guard() {
+        use crate::core::cli_agent::{AgentReadout, AgentSessionState, AgentStatus, CLIAgent};
+        use crate::core::machine::{
+            MACHINE_FILE, MachineStore, OBSERVE_SLOT, PaneSeed, publish_observations,
+            withdraw_observations,
+        };
+        use crate::daemon::agent_sessions::AgentSessionRegistry;
+        use crate::daemon::control::{
+            AgentSessionEventKind, AgentSessionIdentity, AgentSessionReport, ParentRef, ReportedBy,
+            SessionCapabilities, SessionOutcome,
+        };
+        use crate::daemon::protocol::ShellSpec;
+        use crate::host::local::LocalHost;
+
+        const PANE: u64 = 91_701;
+        let _slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        let pane = DaemonPane::spawn(
+            PANE,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+
+        let rich = AgentSessionState {
+            status: AgentStatus::Waiting,
+            message: Some("allow?".into()),
+            session_id: Some("pane-session".into()),
+            launch_argv: Some(vec!["claude".into(), "--model".into(), "opus".into()]),
+            rich: true,
+            cwd: Some(PathBuf::from("/work/api")),
+            activity: 7,
+            turns: 3,
+            inferred: false,
+            readout: AgentReadout {
+                permission_mode: Some("plan".into()),
+                model: Some("claude-opus-5".into()),
+                effort: Some("high".into()),
+            },
+            since_ms: Some(1_700_000_000_000),
+            prompt: None,
+        };
+        {
+            let mut st = pane.state.lock().unwrap();
+            st.cwd = Some(PathBuf::from("/work/api"));
+            st.agent = Some(CLIAgent::Claude);
+            st.agent_argv = Some(vec!["claude".into(), "--model".into(), "opus".into()]);
+            st.agent_session = Some(rich.clone());
+        }
+        let state_before = pane
+            .agent_state()
+            .expect("the pane reports its agent state");
+        let facts_before = observed_facts(&pane.state.lock().unwrap());
+        let pane_agent = facts_before.agent.clone().expect("agent facts");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+        let ws = store
+            .workspace_create(None, Some("guard".into()), None)
+            .unwrap();
+        store
+            .tab_create(
+                ws.id,
+                None,
+                PaneSeed {
+                    pane: PANE,
+                    cwd: facts_before.cwd.clone(),
+                    ssh_spec: None,
+                    agent: Some(pane_agent),
+                    shell: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        publish_observations(&store);
+        publish_facts(PANE, true, observed_facts(&pane.state.lock().unwrap()));
+        let record_before = store.pane(PANE).expect("pane record");
+        assert_eq!(
+            record_before.agent.as_ref().map(|a| &a.session_id),
+            Some(&Some("pane-session".into()))
+        );
+        assert_eq!(
+            record_before
+                .agent
+                .as_ref()
+                .and_then(|a| a.launch_argv.as_ref()),
+            Some(&vec![
+                "claude".to_string(),
+                "--model".to_string(),
+                "opus".to_string()
+            ])
+        );
+        assert_eq!(
+            record_before.agent.as_ref().and_then(|a| a.status),
+            Some(AgentStatus::Waiting)
+        );
+
+        let registry = AgentSessionRegistry::new(Arc::clone(&store), 3600);
+        let host = LocalHost::shared();
+        let identity = AgentSessionIdentity {
+            parent: Some(ParentRef::Pane { pane: PANE }),
+            agent: "pi".into(),
+            external_id: Some("virtual-child".into()),
+            external_sub_id: None,
+            instance: None,
+        };
+        let started = registry
+            .report(
+                AgentSessionReport::Start {
+                    id: None,
+                    identity: identity.clone(),
+                    title: Some("virtual child".into()),
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: None,
+                    resumable: false,
+                    capabilities: SessionCapabilities::default(),
+                    reported_by: ReportedBy::Explicit,
+                },
+                &*host,
+            )
+            .expect("virtual child start places under the parent pane");
+        let summary = store.agent_session(started.id).expect("summary");
+        assert_eq!(summary.workspace, ws.id);
+        assert_eq!(summary.parent, Some(ParentRef::Pane { pane: PANE }));
+
+        let host_ref = &*host;
+        for event in [
+            AgentSessionEventKind::Prompt {
+                text: "work".into(),
+            },
+            AgentSessionEventKind::Waiting {
+                kind: crate::core::agent_session::WaitingKind::Permission,
+                summary: Some("virtual allow?".into()),
+                request_id: Some("v-1".into()),
+            },
+            AgentSessionEventKind::Reply {
+                text: "virtual reply".into(),
+            },
+            AgentSessionEventKind::TurnDone,
+        ] {
+            registry
+                .report(
+                    AgentSessionReport::Event {
+                        id: started.id,
+                        event,
+                        reported_by: Some(ReportedBy::Trace),
+                    },
+                    host_ref,
+                )
+                .unwrap();
+        }
+        registry
+            .report(
+                AgentSessionReport::End {
+                    id: started.id,
+                    outcome: SessionOutcome::Succeeded,
+                    message: Some("virtual done".into()),
+                    reported_by: Some(ReportedBy::Trace),
+                },
+                host_ref,
+            )
+            .unwrap();
+        registry.dismiss(started.id).unwrap();
+        let second = registry
+            .report(
+                AgentSessionReport::Start {
+                    id: None,
+                    identity: AgentSessionIdentity {
+                        external_id: Some("virtual-child-2".into()),
+                        ..identity
+                    },
+                    title: None,
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: None,
+                    resumable: false,
+                    capabilities: SessionCapabilities::default(),
+                    reported_by: ReportedBy::Explicit,
+                },
+                host_ref,
+            )
+            .unwrap();
+        registry.forget_workspace(ws.id);
+        assert!(
+            registry
+                .log(second.id, None)
+                .expect("the summary stays for the tree delete")
+                .entries
+                .is_empty(),
+            "workspace forget clears the virtual ring"
+        );
+
+        assert_eq!(pane.agent_state(), Some(state_before));
+        assert_eq!(observed_facts(&pane.state.lock().unwrap()), facts_before);
+        assert_eq!(store.pane(PANE), Some(record_before));
+        assert_eq!(
+            pane.state.lock().unwrap().agent_session.as_ref(),
+            Some(&rich)
+        );
+
+        withdraw_observations();
+        pane.kill();
+    }
+
     #[test]
     fn observed_facts_prefer_the_sessions_argv_and_carry_its_status() {
         use crate::core::cli_agent::{AgentSessionState, AgentStatus, CLIAgent};

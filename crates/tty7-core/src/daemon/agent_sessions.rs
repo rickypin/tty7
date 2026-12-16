@@ -1992,16 +1992,36 @@ mod tests {
                 text: "work".into(),
             },
         );
+        let lost = registry
+            .report(
+                start_report(identity("pi", Some("lost"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        let mut lost_summary = store.agent_session(lost.id).unwrap();
+        lost_summary.phase = SessionPhase::Lost;
+        lost_summary.status = AgentStatus::Idle;
+        lost_summary.lost_at = Some(0);
+        lost_summary.revision += 1;
+        store
+            .agent_session_upsert(ws.id, lost_summary, None)
+            .unwrap();
 
         clock.store(59_999, Ordering::SeqCst);
         assert!(registry.sweep_expired().is_empty());
         assert!(store.agent_session(ended.id).is_some());
+        assert!(store.agent_session(lost.id).is_some());
         assert!(store.agent_session(active.id).is_some());
 
         clock.store(60_000, Ordering::SeqCst);
-        assert_eq!(registry.sweep_expired(), vec![ended.id]);
+        let removed = registry.sweep_expired();
+        assert_eq!(removed.len(), 2, "{removed:?}");
+        assert!(removed.contains(&ended.id));
+        assert!(removed.contains(&lost.id));
         assert!(store.agent_session(ended.id).is_none());
+        assert!(store.agent_session(lost.id).is_none());
         assert!(registry.log(ended.id, None).is_err());
+        assert!(registry.log(lost.id, None).is_err());
         assert!(store.agent_session(active.id).is_some());
 
         // Active sessions never expire even long after TTL, and dismiss is
@@ -2373,6 +2393,28 @@ mod tests {
             d,
             LayoutDelta::AgentSessionRemoved { id } if *id == ack.id
         )));
+
+        // Lost rows may be dismissed too, and their rings go with them.
+        let lost = registry
+            .report(
+                start_report(identity("pi", Some("lost-dismiss"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        let mut lost_summary = store.agent_session(lost.id).unwrap();
+        lost_summary.phase = SessionPhase::Lost;
+        lost_summary.status = AgentStatus::Idle;
+        lost_summary.lost_at = Some(20);
+        lost_summary.revision += 1;
+        store
+            .agent_session_upsert(ws.id, lost_summary, None)
+            .unwrap();
+        registry.dismiss(lost.id).unwrap();
+        assert!(store.agent_session(lost.id).is_none());
+        assert!(matches!(
+            registry.log(lost.id, None).unwrap_err(),
+            AgentSessionError::NotFound(_)
+        ));
 
         // Workspace deletion drops summaries and rings without marking ended.
         let active = registry

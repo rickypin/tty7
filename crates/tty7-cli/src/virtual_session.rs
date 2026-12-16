@@ -1300,6 +1300,82 @@ mod tests {
     }
 
     #[test]
+    fn start_uses_explicit_cwd_for_repo_ownership_and_sends_it_unmodified() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run git init");
+        assert!(init.status.success(), "{init:?}");
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run git commit");
+        assert!(commit.status.success(), "{commit:?}");
+        let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+        let repo_arg = repo.to_string_lossy().into_owned();
+
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let ws = backend.machine.workspaces[0].id;
+        let ws_arg = ws.to_string();
+        let id = AgentSessionId::new();
+        backend.replies.push_back(ack(id, 1, true, true));
+        let Outcome::Report(_) = run(
+            &[
+                "tty7",
+                "--json",
+                "agent-session",
+                "start",
+                "--agent",
+                "pi",
+                "--workspace",
+                &ws_arg,
+                "--cwd",
+                &repo_arg,
+                "--title",
+                "repo start",
+            ],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap() else {
+            panic!("start should report");
+        };
+        let Some(ControlRequest::AgentSessionReport {
+            report:
+                ReportMsg::Start {
+                    cwd,
+                    project_root,
+                    group,
+                    ..
+                },
+        }) = backend.control_calls.last()
+        else {
+            panic!("no Start report sent: {:?}", backend.control_calls);
+        };
+        assert_eq!(cwd.as_deref(), Some(repo_arg.as_str()));
+        assert_eq!(project_root.as_deref(), Some(repo_arg.as_str()));
+        assert_eq!(
+            group,
+            &Some(SessionGroup::Repo {
+                root: repo_arg.clone()
+            })
+        );
+    }
+
+    #[test]
     fn placement_prefers_explicit_project_and_pinned_folder() {
         let mut machine = two_workspace_machine();
         let ws = machine.workspaces[0].id;

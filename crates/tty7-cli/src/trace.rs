@@ -651,6 +651,10 @@ mod tests {
             .collect();
         assert_eq!(reports.len(), 2, "{:?}", backend.control_calls);
         assert!(matches!(
+            backend.control_calls.first(),
+            Some(ControlRequest::MachineGet)
+        ));
+        assert!(matches!(
             reports[0],
             ControlRequest::AgentSessionReport {
                 report: AgentSessionReport::Start { .. }
@@ -664,6 +668,68 @@ mod tests {
                     ..
                 }
             }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trace_spawn_failure_after_successful_start_reports_failed_end() {
+        let machine = two_workspace_machine();
+        let ws = machine.workspaces[0].id;
+        let mut backend = MockBackend::with_machine(machine);
+        let id = AgentSessionId::new();
+        for revision in [1, 2] {
+            backend
+                .replies
+                .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                    id,
+                    revision,
+                    created: revision == 1,
+                    applied: true,
+                }));
+        }
+        let ws_arg = ws.to_string();
+        let out = execute(
+            Cli::try_parse_from([
+                "tty7",
+                "--json",
+                "--quiet",
+                "trace",
+                "--agent",
+                "generic",
+                "--workspace",
+                &ws_arg,
+                "--",
+                "/definitely/not/a/real/tty7-trace-program",
+            ])
+            .unwrap(),
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(out, Outcome::Exit(127, _)), "{out:?}");
+
+        let reports: Vec<&ControlRequest> = backend
+            .control_calls
+            .iter()
+            .filter(|req| matches!(req, ControlRequest::AgentSessionReport { .. }))
+            .collect();
+        assert_eq!(reports.len(), 2, "{:?}", backend.control_calls);
+        assert!(matches!(
+            reports[0],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::Start { .. }
+            }
+        ));
+        assert!(matches!(
+            reports[1],
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::End {
+                    id: seen,
+                    outcome: SessionOutcome::Failed,
+                    ..
+                }
+            } if *seen == id
         ));
     }
 

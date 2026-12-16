@@ -2103,6 +2103,73 @@ mod tests {
     }
 
     #[test]
+    fn an_old_client_decodes_a_machine_snapshot_carrying_agent_sessions() {
+        #[derive(Deserialize)]
+        struct LegacyWorkspace {
+            id: WorkspaceId,
+            #[serde(default)]
+            #[allow(dead_code)]
+            name: Option<String>,
+            #[serde(default)]
+            tabs: Vec<crate::core::machine::Tab>,
+            #[serde(default)]
+            #[allow(dead_code)]
+            active_tab: Option<crate::core::machine::TabId>,
+        }
+        #[derive(Deserialize)]
+        struct LegacyMachine {
+            #[serde(default)]
+            workspaces: Vec<LegacyWorkspace>,
+            #[serde(default)]
+            #[allow(dead_code)]
+            panes: Vec<crate::core::machine::PaneRecord>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyReplyOk {
+            MachineTree(Box<LegacyMachine>),
+        }
+        #[derive(Deserialize)]
+        enum LegacyControlReply {
+            #[serde(rename = "ok")]
+            Ok(LegacyReplyOk),
+        }
+
+        let workspace_id = WorkspaceId::default();
+        let workspace: crate::core::machine::Workspace =
+            serde_json::from_value(serde_json::json!({
+                "id": workspace_id,
+                "agent_sessions": [{
+                    "id": sample_agent_session_id(),
+                    "workspace": workspace_id,
+                    "agent": "pi",
+                    "title": "legacy decode",
+                    "phase": "running",
+                    "status": "working",
+                    "created_at": 1,
+                    "last_activity_at": 1,
+                    "revision": 2
+                }]
+            }))
+            .expect("a workspace with a virtual session");
+        let machine = crate::core::machine::Machine {
+            workspaces: vec![workspace],
+            panes: Vec::new(),
+        };
+        let json =
+            serde_json::to_string(&ControlReply::Ok(ReplyOk::MachineTree(Box::new(machine))))
+                .unwrap();
+        assert!(json.contains("\"agent_sessions\""), "{json}");
+
+        let legacy: LegacyControlReply = serde_json::from_str(&json)
+            .expect("an old client ignores the additive Workspace.agent_sessions field");
+        let LegacyControlReply::Ok(LegacyReplyOk::MachineTree(legacy)) = legacy;
+        assert_eq!(legacy.workspaces.len(), 1);
+        assert_eq!(legacy.workspaces[0].id, workspace_id);
+        assert!(legacy.workspaces[0].tabs.is_empty());
+    }
+
+    #[test]
     fn hello_features_are_additive_and_old_daemons_ignore_them() {
         let hello = ControlHello::host_rpc("tok", "laptop");
         assert!(hello.features.iter().any(|f| f == feature::AGENT_SESSIONS));

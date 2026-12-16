@@ -4,7 +4,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use tty7_core::client::{ControlClient, PaneClient};
-use tty7_core::daemon::control::ControlHello;
+use tty7_core::core::agent_session::{AgentSessionIdentity, ReportedBy, SessionCapabilities};
+use tty7_core::core::session::WorkspaceId;
+use tty7_core::daemon::control::{AgentSessionReport, ControlHello};
 use tty7_core::daemon::protocol::{DaemonMsg, PROTOCOL_VERSION, ShellSpec, WinSize};
 
 const DAEMON_ENV: &str = "TTY7_CLI_E2E_DAEMON";
@@ -136,6 +138,14 @@ fn main() {
         (
             "agents_json_merges_virtual_sessions",
             agents_json_merges_virtual_sessions,
+        ),
+        (
+            "agent_session_limit_errors_through_cli",
+            agent_session_limit_errors_through_cli,
+        ),
+        (
+            "explicit_flag_diagnostics_and_start_cwd_rules",
+            explicit_flag_diagnostics_and_start_cwd_rules,
         ),
     ];
 
@@ -2061,17 +2071,25 @@ fn trace_is_transparent_and_reports_lifecycle(daemon: &Daemon) {
         assert_eq!(signal["phase"], "ended");
     }
 
-    // Spawn failure exits 127.
+    // Spawn failure exits 127 after Start succeeded, and reports End(failed).
     let out = daemon.run(&[
         "trace",
         "--agent",
         "generic",
         "--workspace",
         &ws_id,
+        "--name",
+        "spawn fail",
         "--",
         "/definitely/not/a/real/tty7-trace-program",
     ]);
     assert_eq!(out.status.code(), Some(127), "{out:?}");
+    let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+    let spawn_fail = session_by_title(&listed, "spawn fail");
+    assert_eq!(spawn_fail["phase"], "ended", "{spawn_fail}");
+    assert_eq!(spawn_fail["outcome"], "failed", "{spawn_fail}");
+    assert_eq!(spawn_fail["reported_by"], "trace", "{spawn_fail}");
+    assert_eq!(spawn_fail["workspace"], ws_id, "{spawn_fail}");
 
     // Environment: TTY7_TRACED=1 is set and the rest is preserved.
     let out = daemon
@@ -2538,4 +2556,263 @@ fn agents_json_merges_virtual_sessions(daemon: &Daemon) {
     assert_eq!(after, serde_json::json!({"agents": []}));
     let human = daemon.run_ok(&["agents"]);
     assert_eq!(human, "no agents running\n");
+}
+
+fn seed_agent_sessions(client: &ControlClient, workspace: WorkspaceId, prefix: &str, count: u32) {
+    for n in 0..count {
+        let ack = client
+            .agent_session_start(AgentSessionReport::Start {
+                id: None,
+                identity: AgentSessionIdentity {
+                    parent: None,
+                    agent: "pi".into(),
+                    external_id: Some(format!("{prefix}-{n}")),
+                    external_sub_id: None,
+                    instance: None,
+                },
+                title: Some(format!("{prefix} {n}")),
+                cwd: None,
+                project_root: None,
+                group: None,
+                workspace: Some(workspace),
+                resumable: false,
+                capabilities: SessionCapabilities::default(),
+                reported_by: ReportedBy::Explicit,
+            })
+            .unwrap_or_else(|e| panic!("seed {prefix}-{n} failed: {e}"));
+        assert!(ack.created, "{prefix}-{n} should be new");
+    }
+}
+
+fn agent_session_limit_errors_through_cli(daemon: &Daemon) {
+    let mut workspaces = Vec::new();
+    for n in 0..5 {
+        let ws = daemon.run_json(&["ws", "new", &format!("limit-{n}")]);
+        workspaces.push(
+            ws["id"]
+                .as_str()
+                .expect("workspace id")
+                .parse::<WorkspaceId>()
+                .unwrap(),
+        );
+    }
+    let client = ControlClient::connect_at(
+        &daemon.control_endpoint(),
+        &ControlHello::host_rpc("limit-seed", "test"),
+    )
+    .expect("seed control connection");
+    assert!(client.supports_agent_sessions());
+
+    // Fill the first workspace to its 64-session bound.
+    seed_agent_sessions(&client, workspaces[0], "ws-cap", 64);
+    let ws0 = workspaces[0].to_string();
+    let out = daemon.run(&[
+        "agent-session",
+        "start",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws0,
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("workspace"), "{stderr}");
+    assert!(stderr.contains(&ws0), "{stderr}");
+    assert!(stderr.contains("64"), "{stderr}");
+    assert!(stderr.contains("maximum"), "{stderr}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+
+    // Fill three more workspaces to reach the daemon-wide 256 bound; the
+    // fifth empty workspace is refused by the daemon scope, not the workspace.
+    for (n, ws) in workspaces[1..4].iter().enumerate() {
+        seed_agent_sessions(&client, *ws, &format!("daemon-cap-{n}"), 64);
+    }
+    client.close();
+    let ws4 = workspaces[4].to_string();
+    let out = daemon.run(&[
+        "agent-session",
+        "start",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws4,
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("daemon"), "{stderr}");
+    assert!(stderr.contains("256"), "{stderr}");
+    assert!(stderr.contains("maximum"), "{stderr}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+fn explicit_flag_diagnostics_and_start_cwd_rules(daemon: &Daemon) {
+    let ws = daemon.run_json(&["ws", "new", "flags"]);
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+
+    // Explicit parent/session syntax errors are usage errors with precise
+    // diagnostics, before any daemon report is sent.
+    let out = daemon.run(&[
+        "agent-session",
+        "start",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws_id,
+        "--parent",
+        "not-a-pane-or-session",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not a parent"), "{stderr}");
+    assert!(
+        stderr.contains("use %N or N for a pane, or an agent session UUID"),
+        "{stderr}"
+    );
+
+    let out = daemon.run(&[
+        "agent-session",
+        "start",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws_id,
+        "--session",
+        "not-a-session-id",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not an agent session id"), "{stderr}");
+
+    // An explicit --project that cannot be resolved fails clearly.
+    let missing = tempfile::tempdir().unwrap().path().join("missing-project");
+    let missing_str = missing.to_string_lossy().into_owned();
+    let out = daemon.run(&[
+        "agent-session",
+        "start",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws_id,
+        "--project",
+        &missing_str,
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("resolving project root"), "{stderr}");
+    assert!(stderr.contains(&missing_str), "{stderr}");
+
+    // S2: `agent-session start` records only --cwd; it never infers the
+    // process cwd for project/group ownership (unlike `trace`).
+    let repo_dir = tempfile::tempdir().unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo_dir.path())
+        .output()
+        .expect("run git init");
+    assert!(init.status.success(), "{init:?}");
+    let commit = Command::new("git")
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .current_dir(repo_dir.path())
+        .output()
+        .expect("run git commit");
+    assert!(commit.status.success(), "{commit:?}");
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    let out = daemon
+        .cli(&[
+            "agent-session",
+            "start",
+            "--agent",
+            "pi",
+            "--workspace",
+            &ws_id,
+            "--title",
+            "no cwd start",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("run agent-session start inside a repo");
+    assert!(out.status.success(), "{out:?}");
+    let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+    let no_cwd = session_by_title(&listed, "no cwd start");
+    assert!(no_cwd.get("cwd").is_none(), "{no_cwd}");
+    assert!(no_cwd.get("project_root").is_none(), "{no_cwd}");
+    assert!(no_cwd.get("group").is_none(), "{no_cwd}");
+
+    let neutral = tempfile::tempdir().unwrap();
+    let out = daemon
+        .cli(&[
+            "agent-session",
+            "start",
+            "--agent",
+            "pi",
+            "--workspace",
+            &ws_id,
+            "--cwd",
+            &repo_str,
+            "--title",
+            "explicit cwd start",
+        ])
+        .current_dir(neutral.path())
+        .output()
+        .expect("run agent-session start with --cwd");
+    assert!(out.status.success(), "{out:?}");
+    let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+    let with_cwd = session_by_title(&listed, "explicit cwd start");
+    assert_eq!(with_cwd["cwd"], repo_str.as_str());
+    assert_eq!(with_cwd["project_root"], repo_str.as_str());
+    assert_eq!(
+        with_cwd["group"],
+        serde_json::json!({"kind": "repo", "root": repo_str})
+    );
+
+    // S3 trace placement failures are fail-open: the child runs with its
+    // bytes/exit code, and --json diagnoses the explicit flag problem on
+    // stderr instead of changing stdout.
+    let fixture = trace_fixture_path();
+    let out = daemon
+        .cli(&[
+            "--json",
+            "trace",
+            "--agent",
+            "generic",
+            "--workspace",
+            &ws_id,
+            "--project",
+            &missing_str,
+            "--name",
+            "bad project trace",
+            "--",
+            &fixture,
+            TRACE_FIXTURE_ARG,
+            "noop",
+        ])
+        .output()
+        .expect("run trace with a missing project");
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("\"kind\":\"trace\""), "{stderr}");
+    assert!(stderr.contains("\"reported\":false"), "{stderr}");
+    assert!(stderr.contains("resolving trace placement"), "{stderr}");
+    assert!(stderr.contains("resolving project root"), "{stderr}");
+    assert!(stderr.contains(&missing_str), "{stderr}");
+    let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+    assert!(
+        listed["agent_sessions"].as_array().map_or(true, |rows| rows
+            .iter()
+            .all(|row| row["title"] != "bad project trace")),
+        "{listed}"
+    );
 }
