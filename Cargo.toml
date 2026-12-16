@@ -308,9 +308,10 @@ updater = ["dep:async_zip"]
 # ---- caches are shared and versions stay aligned. ----
 [workspace]
 members = ["crates/*"]
-# The root `tty7` package is a member implicitly; naming every crate here is
-# what makes a bare `cargo build` / `cargo test` at the root cover the whole
-# workspace, which is how CI invokes them.
+# The root `tty7` package is a member implicitly. These are the crates a bare
+# `cargo build` / `cargo test` at the root covers for quick local runs; CI and
+# scripts/test.sh pass `--workspace`, so the gateway and mobile crates are built
+# and tested there too.
 default-members = [".", "crates/tty7-core", "crates/tty7-server", "crates/tty7-cli"]
 
 [workspace.package]

@@ -5,19 +5,19 @@ name: Handoff rehearsal
 # (crates/tty7-server/tests/handoff_rehearsal.rs). On macOS, the system whose
 # local daemon the fork's app takes over the first time it opens, and on
 # Linux, with the static build of upstream's server that remote machines run.
-# It runs when daemon/handoff.rs, ending.rs or sigterm.rs, the rehearsal or
-# scripts/test.sh changes, and on demand. A change to the handoff made
-# elsewhere (server.rs, pane.rs, scrollback.rs, the protocol) does not start
-# it. Other pull requests pay nothing for it, and it gates nothing else.
+# It runs when the daemon/server, the rehearsal or scripts/test.sh changes,
+# weekly to catch changes that landed elsewhere, and on demand. Other pull
+# requests pay nothing for it, and it gates nothing else.
 on:
   pull_request:
     paths:
       - .github/workflows/handoff-rehearsal.yml
-      - crates/tty7-server/tests/handoff_rehearsal.rs
-      - crates/tty7-core/src/daemon/handoff.rs
-      - crates/tty7-core/src/daemon/ending.rs
-      - crates/tty7-core/src/daemon/sigterm.rs
+      - crates/tty7-core/src/core/machine.rs
+      - crates/tty7-core/src/daemon/**
+      - crates/tty7-server/**
       - scripts/test.sh
+  schedule:
+    - cron: "17 3 * * 0" # Sundays 03:17 UTC = 11:17 Beijing
   workflow_dispatch:
 
 permissions:

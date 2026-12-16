@@ -116,6 +116,9 @@ fn main() {
 
     let mut failed = 0;
     for (name, test) in tests {
+        // Print the name before running so a hung case is identifiable in the
+        // CI log when the step's timeout stops the whole harness.
+        eprintln!("test {name} ...");
         let daemon = Daemon::start();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&daemon)));
         drop(daemon);

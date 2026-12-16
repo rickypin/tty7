@@ -45,6 +45,9 @@ including the one an agent is itself running in. Losing it loses their work.
 - After touching `src/ui` or `src/terminal`, run
   `bash .github/scripts/check-host-boundary.sh`; before pushing, also
   `cargo fmt --check`.
+- For docs changes, run `bash scripts/doc-lint.sh`; CI has a `docs` job too.
+- Clippy has a historical warning baseline; `bash scripts/test.sh clippy`
+  enforces the workspace's declared deny lints (`dbg_macro`, `todo`) in CI.
 
 ## Keep the repository publishable
 
