@@ -7,12 +7,18 @@ use std::path::Path;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
 use tty7_core::core::agent_session::{
-    ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
+    ActivityPhase, AgentSessionAction, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
     AgentSessionSummary, ParentRef, ReportedBy, SessionGroup, SessionOutcome, SessionPhase,
-    WaitingKind, normalize_agent_key,
+    WaitingKind, normalize_agent_key, plan_agent_session_action,
 };
+use tty7_core::core::agent_session_history::{
+    AgentSessionHistorySettings, HISTORY_DIR_NAME, read_local_history,
+};
+use tty7_core::core::cli_agent::{CLIAgent, command_argv};
+use tty7_core::core::config::{Config, config_dir_path};
 use tty7_core::core::git::{RepoProbe, probe_repo};
 use tty7_core::core::group_key::{AutoKey, pinned_folder_for};
+use tty7_core::core::machine::PaneSeed;
 use tty7_core::core::machine::{Machine, Workspace};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::daemon::control::{
@@ -268,7 +274,11 @@ pub(crate) fn agent_session_command(
         AgentSessionCmd::End(args) => end(args, backend),
         AgentSessionCmd::Ls(args) => ls(args, backend),
         AgentSessionCmd::Show(args) => show(&args.id, backend),
-        AgentSessionCmd::Log(args) => log(&args.id, args.limit, backend),
+        AgentSessionCmd::Log(args) => log(&args.id, args.limit, args.local, ctx, backend),
+        AgentSessionCmd::Resume(args) => {
+            resume_or_fork(&args.id, AgentSessionAction::Resume, backend)
+        }
+        AgentSessionCmd::Fork(args) => resume_or_fork(&args.id, AgentSessionAction::Fork, backend),
         AgentSessionCmd::Dismiss(args) => dismiss(&args.id, backend),
     }
 }
@@ -436,17 +446,135 @@ fn show(raw_id: &str, backend: &mut dyn Backend) -> Result<Outcome> {
     report(show_human(summary), json!({ "agent_session": summary }))
 }
 
-fn log(raw_id: &str, limit: Option<u32>, backend: &mut dyn Backend) -> Result<Outcome> {
+fn log(
+    raw_id: &str,
+    limit: Option<u32>,
+    local: bool,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
     let id = match parse_id(raw_id) {
         Ok(id) => id,
         Err(outcome) => return Ok(outcome),
     };
+    if local {
+        return log_local(id, limit, ctx);
+    }
     ensure_agent_sessions_supported(backend)?;
     let reply = match backend.control(ControlRequest::AgentSessionLog { id, limit })? {
         ReplyOk::AgentSessionLog(reply) => reply,
         other => bail!("the server answered AgentSessionLog with {other:?}"),
     };
     report(log_human(&reply), serde_json::to_value(&reply)?)
+}
+
+fn history_settings() -> AgentSessionHistorySettings {
+    let cfg = Config::load();
+    AgentSessionHistorySettings::from_values(
+        cfg.agent_session_history,
+        cfg.agent_session_history_max_entries,
+        cfg.agent_session_history_max_bytes,
+        cfg.agent_session_history_max_total_bytes,
+        cfg.agent_session_history_ttl_secs,
+    )
+}
+
+fn log_local(id: AgentSessionId, limit: Option<u32>, ctx: &Context) -> Result<Outcome> {
+    let dir = ctx
+        .config_dir
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(config_dir_path)
+        .ok_or_else(|| anyhow!("no config directory is available for local history"))?
+        .join(HISTORY_DIR_NAME);
+    if limit == Some(0) {
+        bail!("limit must be at least 1 and at most 200");
+    }
+    let mut entries = read_local_history(&dir, id, history_settings())?;
+    let had_older = entries.first().is_some_and(|entry| entry.seq > 1);
+    let mut truncated = had_older;
+    if let Some(limit) = limit {
+        let limit =
+            (limit as usize).min(tty7_core::core::agent_session::MAX_AGENT_SESSION_LOG_ENTRIES);
+        if entries.len() > limit {
+            truncated = true;
+            let keep_from = entries.len() - limit;
+            entries.drain(..keep_from);
+        }
+    }
+    let reply = AgentSessionLogReply {
+        id,
+        revision: 0,
+        entries,
+        truncated,
+    };
+    report(log_human(&reply), serde_json::to_value(&reply)?)
+}
+
+fn resume_or_fork(
+    raw_id: &str,
+    action: AgentSessionAction,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    let id = match parse_id(raw_id) {
+        Ok(id) => id,
+        Err(outcome) => return Ok(outcome),
+    };
+    ensure_agent_sessions_supported(backend)?;
+    let machine = fetch_machine(backend)?;
+    let summary = machine
+        .agent_session(id)
+        .cloned()
+        .ok_or_else(|| anyhow!("no such agent session"))?;
+    let remote = backend.is_remote();
+    let cfg = Config::load();
+    let agent_key = normalize_agent_key(&summary.agent);
+    let launch_argv = CLIAgent::from_slug(&agent_key)
+        .map(|agent| command_argv(&agent.launch_command(&cfg.agent_launch)));
+    let plan = plan_agent_session_action(&summary, action, remote, false, launch_argv.as_deref())
+        .map_err(|blocker| {
+        anyhow!("cannot {} agent session {id}: {blocker}", action.as_str())
+    })?;
+    // Never touch the old headless session or its row: opening a real pane is
+    // a brand new process in the same workspace/cwd.
+    let pane = backend.spawn_command(summary.workspace, plan.cwd.clone(), &plan.command)?;
+    let tab = match backend.control(ControlRequest::TabCreate {
+        workspace: summary.workspace,
+        at: None,
+        pane: PaneSeed {
+            pane,
+            cwd: plan.cwd.clone(),
+            ssh_spec: None,
+            agent: None,
+            shell: None,
+        },
+        tab: None,
+    })? {
+        ReplyOk::TabTree(tab) => *tab,
+        other => bail!("the server answered TabCreate with {other:?}"),
+    };
+    let fork = action == AgentSessionAction::Fork;
+    report(
+        format!("%{pane}"),
+        json!({
+            "action": action.as_str(),
+            "agent_session": summary.id.to_string(),
+            "agent": agent_key,
+            "command": plan.command,
+            "pane": pane,
+            "tab": tab.id.to_string(),
+            "workspace": summary.workspace.to_string(),
+            "parent": summary.parent,
+            "group": summary.group,
+            "project_root": summary.project_root,
+            "cwd": plan.cwd,
+            "source_external_id": summary.external_id,
+            "new_external_id": serde_json::Value::Null,
+            "forked_session": fork,
+            "headless_session_untouched": true,
+        }),
+    )
 }
 
 fn dismiss(raw_id: &str, backend: &mut dyn Backend) -> Result<Outcome> {
@@ -920,6 +1048,8 @@ mod tests {
             vec!["tty7", "agent-session", "ls"],
             vec!["tty7", "agent-session", "show", &id.to_string()],
             vec!["tty7", "agent-session", "log", &id.to_string()],
+            vec!["tty7", "agent-session", "resume", &id.to_string()],
+            vec!["tty7", "agent-session", "fork", &id.to_string()],
             vec!["tty7", "agent-session", "dismiss", &id.to_string()],
         ] {
             backend.control_calls.clear();
@@ -1502,5 +1632,159 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("no such agent session"));
+    }
+
+    fn resumable_summary(
+        machine: &mut tty7_core::core::machine::Machine,
+        agent: &str,
+        external: &str,
+    ) -> AgentSessionId {
+        let ws = machine.workspaces[0].id;
+        let id = AgentSessionId::new();
+        let mut row = summary(id, ws, agent, "resume me", 10);
+        row.phase = SessionPhase::Ended;
+        row.status = AgentStatus::Done;
+        row.outcome = Some(SessionOutcome::Succeeded);
+        row.ended_at = Some(20);
+        row.resumable = true;
+        row.external_id = Some(external.into());
+        row.cwd = Some("/workspace/project".into());
+        row.project_root = Some("/workspace/project".into());
+        row.group = Some(SessionGroup::Repo {
+            root: "/workspace/project".into(),
+        });
+        row.parent = Some(ParentRef::Pane { pane: 1 });
+        machine.workspaces[0].agent_sessions.push(row);
+        id
+    }
+
+    #[test]
+    fn resume_and_fork_open_new_tabs_in_the_same_workspace_without_touching_the_headless_row() {
+        for (subcommand, expected, forked) in [
+            ("resume", vec!["--resume", "abc-123"], false),
+            ("fork", vec!["--resume", "abc-123", "--fork-session"], true),
+        ] {
+            let mut machine = two_workspace_machine();
+            let ws = machine.workspaces[0].id;
+            let id = resumable_summary(&mut machine, "claude", "abc-123");
+            let before = machine.agent_session(id).cloned().unwrap();
+            let mut backend = MockBackend::with_machine(machine);
+            backend.replies.push_back(ReplyOk::TabTree(Box::new(
+                tty7_core::core::machine::Tab::leaf(6),
+            )));
+            let id_arg = id.to_string();
+            let Outcome::Report(report) = run(
+                &["tty7", "--json", "agent-session", subcommand, &id_arg],
+                &Context::default(),
+                &mut backend,
+            )
+            .unwrap() else {
+                panic!("resume/fork should report");
+            };
+            assert_eq!(
+                backend.spawned_commands,
+                vec![(
+                    ws,
+                    Some("/workspace/project".into()),
+                    "claude".into(),
+                    expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+                )],
+                "{subcommand}"
+            );
+            assert!(backend.spawned.is_empty(), "no shell was spawned");
+            assert!(backend.sent.is_empty(), "no keystrokes were injected");
+            let Some(ControlRequest::TabCreate {
+                workspace, pane, ..
+            }) = backend
+                .control_calls
+                .iter()
+                .find(|req| matches!(req, ControlRequest::TabCreate { .. }))
+            else {
+                panic!("TabCreate was not sent: {:?}", backend.control_calls);
+            };
+            assert_eq!(*workspace, ws);
+            assert_eq!(pane.pane, 6);
+            assert_eq!(pane.cwd.as_deref(), Some("/workspace/project"));
+            assert!(pane.agent.is_none(), "old headless state is not seeded");
+            assert!(pane.ssh_spec.is_none());
+            assert!(pane.shell.is_none());
+            assert!(
+                !backend.control_calls.iter().any(|req| matches!(
+                    req,
+                    ControlRequest::AgentSessionReport { .. }
+                        | ControlRequest::AgentSessionLog { .. }
+                        | ControlRequest::AgentSessionDismiss { .. }
+                )),
+                "resume/fork must not mutate or dismiss the old headless session"
+            );
+            assert_eq!(report.json["action"], subcommand);
+            assert_eq!(report.json["agent_session"], id.to_string());
+            assert_eq!(report.json["pane"], 6);
+            assert_eq!(report.json["workspace"], ws.to_string());
+            assert_eq!(report.json["parent"], json!({"kind": "pane", "pane": 1}));
+            assert_eq!(report.json["project_root"], "/workspace/project");
+            assert_eq!(report.json["forked_session"], forked);
+            assert_eq!(report.json["source_external_id"], "abc-123");
+            assert_eq!(report.json["new_external_id"], Value::Null);
+            assert_eq!(report.json["headless_session_untouched"], true);
+            assert_eq!(report.human, "%6");
+            // The existing summary remains exactly as it was.
+            let after = backend.machine.agent_session(id).cloned().unwrap();
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn resume_and_fork_gate_rejections_clear_and_never_spawn() {
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let id = resumable_summary(&mut backend.machine, "claude", "abc-123");
+        let row = backend.machine.workspaces[0]
+            .agent_sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .unwrap();
+        row.phase = SessionPhase::Running;
+        let id_arg = id.to_string();
+        for subcommand in ["resume", "fork"] {
+            let err = run(
+                &["tty7", "agent-session", subcommand, &id_arg],
+                &Context::default(),
+                &mut backend,
+            )
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("still running"), "{message}");
+            assert!(message.contains(subcommand), "{message}");
+        }
+        assert!(backend.spawned_commands.is_empty());
+        assert!(backend.spawned.is_empty());
+
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let id = resumable_summary(&mut backend.machine, "claude", "abc-123");
+        backend.remote = true;
+        let err = run(
+            &["tty7", "agent-session", "resume", &id.to_string()],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("remote workspace"), "{err:#}");
+        assert!(backend.spawned_commands.is_empty());
+
+        backend.remote = false;
+        backend.machine.workspaces[0]
+            .agent_sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .unwrap()
+            .resumable = false;
+        let err = run(
+            &["tty7", "agent-session", "resume", &id.to_string()],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--no-session"), "{err:#}");
+        assert!(backend.spawned_commands.is_empty());
     }
 }

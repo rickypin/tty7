@@ -184,6 +184,11 @@ angle brackets, and a tab:
 | `agent_frecency` | object | `{}` | Written by tty7: how often and how recently each agent ran, to order quick launch. |
 | `restore_agent_sessions` | bool | `true` | Relaunch an agent conversation when a lost pane is restored. |
 | `install_cli_on_path` | bool | `true` | Put the bundled `tty7` command on PATH at launch. |
+| `agent_session_history` | bool | `false` | Keep optional bounded local JSONL history for virtual agent sessions under `<config>/agent-session-history/`, written atomically with mode `0600` in a `0700` directory. Normalized event summaries only; never part of the machine tree, remote sync, or mobile gateway. Off means no files are written. |
+| `agent_session_history_max_entries` | number | `200` | Per-session entry cap (clamped 1–1000). Newest entries are kept. |
+| `agent_session_history_max_bytes` | number | `65536` | Per-session file byte cap (clamped 1024–1048576). |
+| `agent_session_history_max_total_bytes` | number | `4194304` | Global history byte cap (clamped 4096–67108864, never below the per-session cap). Oldest files are evicted first. |
+| `agent_session_history_ttl_secs` | number | `86400` | Retention for ended/lost session history in seconds (clamped 60–604800). Active sessions never TTL-expire; dismiss, workspace deletion, and orphan cleanup remove history files. |
 
 [Agent slugs →](/agents/overview#your-own-wrapper)
 

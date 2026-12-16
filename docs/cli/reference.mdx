@@ -229,19 +229,23 @@ stdout/stderr bytes and exit code through unchanged.
 
 | Flag | Effect |
 |---|---|
-| `--agent NAME` | `auto` (default), `generic`, `pi`, `claude`, `codex`, or another slug normalized by the shared agent-key rule. `pi`/`claude`/`codex` select the same adapter; `auto` detects them from the wrapped command's basename/argv and falls back to `generic`. |
-| `--adapter NAME` | `generic`, `pi`, `claude`, or `codex`; overrides the adapter chosen from `--agent` without changing the summary agent key. |
+| `--agent NAME` | `auto` (default), `generic`, `pi`, `claude`, `codex`, `gemini`, `qwen`, `opencode`, or another slug normalized by the shared agent-key rule. `pi`/`claude`/`codex`/`gemini`/`qwen`/`opencode` select the same-named adapter; `auto` detects them from the wrapped command's basename/argv and falls back to `generic`. |
+| `--adapter NAME` | `generic`, `pi`, `claude`, `codex`, `gemini`, `qwen`, or `opencode`; overrides the adapter chosen from `--agent` without changing the summary agent key. |
 | `--name TITLE` (`--title`) | Human title for the session. |
 | `--parent REF` · `--session UUID` | Parent pane (`%N`/`N`) or virtual session (`UUID`) for the row. |
 | `--project DIR` · `--workspace ID` (`--ws`) | Explicit project root and workspace ownership. |
 | `--instance ID` · `--external-id ID` · `--external-sub-id ID` | Identity fields. Without `--instance`, a per-invocation `trace-<uuid>` token is generated unless `--external-id` was supplied (then the default instance is `None`, so matching wrappers merge). |
 | `--resumable` | Mark the session resumable. |
 
-The child gets `TTY7_TRACED=1` so hooks inside the wrapped process do not report
-a duplicate row; stdin is inherited. Pi/Claude/Codex stdout is teed: bytes are
-forwarded immediately and unchanged while a copy is parsed into normalized
-events (metadata `external_id`/`cwd`, prompts, tool activity, waiting, replies,
-turn done, errors, Claude subagent rows, and Codex thread/items). Oversized
+The wrapped command's argv must be valid UTF-8 because it is part of the
+`trace` command line; non-UTF-8 arguments are rejected by argument parsing
+rather than silently dropped or lossy-converted. The child gets
+`TTY7_TRACED=1` so hooks inside the wrapped process do not report a duplicate
+row; stdin is inherited. Pi/Claude/Codex/Gemini/Qwen/OpenCode stdout is teed:
+bytes are forwarded immediately and unchanged while a copy is parsed into
+normalized events (metadata `external_id`/`cwd`, prompts, tool activity,
+waiting, replies, turn done, errors, Claude subagent rows, and
+Codex/Gemini/Qwen/OpenCode stream events). Oversized
 lines, bad JSON, and non-JSON output are ignored for parsing and still passed
 through. `--json` writes optional diagnostics as one JSON object on stderr;
 `--quiet` suppresses optional diagnostics; neither changes stdout or the child
@@ -276,12 +280,14 @@ Reads and manually reports virtual agent sessions.
 | `agent-session end ID` | Report `End` with `--outcome succeeded\|failed\|cancelled\|unknown` (default `unknown`) and optional `--message`. |
 | `agent-session ls [--workspace ID]` | List summaries from the machine tree. JSON: `{"agent_sessions":[...]}`. |
 | `agent-session show ID` | Show one summary. JSON: `{"agent_session":...}`. |
-| `agent-session log ID [--limit N]` | Fetch the in-memory event ring. JSON: `{"id","revision","entries":[...],"truncated"}`. |
+| `agent-session log ID [--limit N] [--local]` | Fetch the in-memory event ring, or with `--local` read the optional bounded local history file without involving the daemon. JSON: `{"id","revision","entries":[...],"truncated"}`. |
+| `agent-session resume ID` | Open a new real pane and tab in the session's workspace/cwd using the agent's resume command. Only enabled for ended/lost local sessions with `resumable` set and an `external_id`; never touches the headless session. |
+| `agent-session fork ID` | Like `resume`, but uses the agent's fork command so the new real pane starts an independent session; old summaries and external ids are unchanged. Agents without a fork command are rejected with a reason. |
 | `agent-session dismiss ID` | Remove an ended/lost session. JSON: `{"id","dismissed":true}`. |
 
 On a server without virtual-session support these commands fail with exit 1 and
-a clear "server does not support virtual agent sessions" message; `trace`
-stays fail-open. See
+a clear "server does not support virtual agent sessions" message; `agent-session
+log --local` still reads local history, and `trace` stays fail-open. See
 [Virtual agent sessions](/agents/virtual-agent-sessions) for the data model,
 privacy boundary, and ptrek notes.
 

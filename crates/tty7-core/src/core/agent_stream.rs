@@ -39,6 +39,9 @@ pub enum AgentStreamAdapterKind {
     Pi,
     Claude,
     Codex,
+    Gemini,
+    Qwen,
+    OpenCode,
 }
 
 impl AgentStreamAdapterKind {
@@ -47,6 +50,9 @@ impl AgentStreamAdapterKind {
             Self::Pi => "pi",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
+            Self::OpenCode => "opencode",
         }
     }
 }
@@ -301,6 +307,21 @@ struct CodexState {
     completed_items: HashSet<String>,
 }
 
+#[derive(Debug)]
+struct GeminiLikeState {
+    metadata_seen: bool,
+    tools: HashMap<String, String>,
+    reply_buffer: String,
+    had_reply: bool,
+}
+
+#[derive(Debug)]
+struct OpenCodeState {
+    metadata_seen: bool,
+    started: HashSet<String>,
+    completed: HashSet<String>,
+}
+
 impl ClaudeState {
     fn remember_tool_use(&mut self, id: String, info: ToolUseInfo) {
         if self.tool_uses.contains_key(&id) || self.tool_uses.len() < MAX_TRACKED_KEYS {
@@ -342,6 +363,8 @@ enum BackendState {
     Pi(PiState),
     Claude(ClaudeState),
     Codex(CodexState),
+    GeminiLike(GeminiLikeState),
+    OpenCode(OpenCodeState),
 }
 
 /// Pure incremental stream-to-event adapter.
@@ -371,6 +394,19 @@ impl AgentStreamAdapter {
                 active_items: HashSet::new(),
                 completed_items: HashSet::new(),
             }),
+            AgentStreamAdapterKind::Gemini | AgentStreamAdapterKind::Qwen => {
+                BackendState::GeminiLike(GeminiLikeState {
+                    metadata_seen: false,
+                    tools: HashMap::new(),
+                    reply_buffer: String::new(),
+                    had_reply: false,
+                })
+            }
+            AgentStreamAdapterKind::OpenCode => BackendState::OpenCode(OpenCodeState {
+                metadata_seen: false,
+                started: HashSet::new(),
+                completed: HashSet::new(),
+            }),
         };
         Self {
             kind,
@@ -393,12 +429,27 @@ impl AgentStreamAdapter {
         Self::new(AgentStreamAdapterKind::Codex)
     }
 
+    pub fn gemini() -> Self {
+        Self::new(AgentStreamAdapterKind::Gemini)
+    }
+
+    pub fn qwen() -> Self {
+        Self::new(AgentStreamAdapterKind::Qwen)
+    }
+
+    pub fn opencode() -> Self {
+        Self::new(AgentStreamAdapterKind::OpenCode)
+    }
+
     /// Select an adapter for a normalized agent key, if one exists.
     pub fn for_agent(agent: &str) -> Option<Self> {
         match normalize_agent_key(agent).as_str() {
             "pi" => Some(Self::pi()),
             "claude" => Some(Self::claude()),
             "codex" => Some(Self::codex()),
+            "gemini" => Some(Self::gemini()),
+            "qwen" => Some(Self::qwen()),
+            "opencode" => Some(Self::opencode()),
             _ => None,
         }
     }
@@ -450,6 +501,7 @@ impl AgentStreamAdapter {
             return Vec::new();
         }
         let mut out = self.flush_lines();
+        flush_backend_at_finish(&mut self.common, &mut self.backend, &mut out);
         if self.common.turn_open {
             emit_main(&mut self.common, AgentSessionEventKind::TurnDone, &mut out);
         }
@@ -499,6 +551,20 @@ fn process_line(
         BackendState::Pi(state) => process_pi(common, state, &value, out),
         BackendState::Claude(state) => process_claude(common, state, &value, out),
         BackendState::Codex(state) => process_codex(common, state, &value, out),
+        BackendState::GeminiLike(state) => process_gemini_like(common, state, &value, out),
+        BackendState::OpenCode(state) => process_opencode(common, state, &value, out),
+    }
+}
+
+fn flush_backend_at_finish(
+    common: &mut CommonState,
+    backend: &mut BackendState,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    match backend {
+        BackendState::GeminiLike(state) => flush_gemini_reply(common, state, out),
+        BackendState::OpenCode(state) => flush_opencode_tools(common, state, out),
+        _ => {}
     }
 }
 
@@ -1842,6 +1908,665 @@ fn process_codex_item(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Gemini / Qwen stream-json
+// ---------------------------------------------------------------------------
+
+fn flush_gemini_reply(
+    common: &mut CommonState,
+    state: &mut GeminiLikeState,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    if state.reply_buffer.is_empty() {
+        return;
+    }
+    let text = std::mem::take(&mut state.reply_buffer);
+    if let Some(text) = nonempty_normalized_reply(&text) {
+        state.had_reply = true;
+        emit_main(common, AgentSessionEventKind::Reply { text }, out);
+    }
+}
+
+fn emit_gemini_reply(
+    common: &mut CommonState,
+    state: &mut GeminiLikeState,
+    text: String,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    if !state.reply_buffer.is_empty() {
+        if text == state.reply_buffer {
+            state.reply_buffer.clear();
+        } else {
+            flush_gemini_reply(common, state, out);
+        }
+    }
+    if let Some(reply) = nonempty_normalized_reply(&text) {
+        state.had_reply = true;
+        emit_main(common, AgentSessionEventKind::Reply { text: reply }, out);
+    }
+}
+
+fn gemini_content(value: &Value) -> Option<&Value> {
+    value
+        .get("content")
+        .or_else(|| value.get("message").and_then(|m| m.get("content")))
+        .or_else(|| value.get("message").filter(|m| m.is_string()))
+        .or_else(|| value.get("text").map(|_| value))
+}
+
+fn gemini_content_text(value: &Value) -> Option<String> {
+    let content = gemini_content(value)?;
+    match content {
+        Value::String(text) => (!text.is_empty()).then(|| text.clone()),
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if !text.is_empty() {
+                        parts.push(text.to_string());
+                    }
+                } else if let Some(text) = get_str(item, &["text"])
+                    && !text.is_empty()
+                    && matches!(
+                        get_str(item, &["type"]),
+                        Some("text" | "input_text" | "output_text") | None
+                    )
+                {
+                    parts.push(text.to_string());
+                }
+            }
+            join_text_parts(parts)
+        }
+        Value::Object(_) => {
+            get_nonempty_str(content, &["text", "message", "content"]).map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+fn gemini_tool_name(value: &Value) -> Option<&str> {
+    get_nonempty_str(
+        value,
+        &[
+            "tool_name",
+            "toolName",
+            "name",
+            "tool",
+            "function_name",
+            "functionName",
+        ],
+    )
+    .or_else(|| {
+        value
+            .get("functionCall")
+            .or_else(|| value.get("function_call"))
+            .and_then(|call| get_nonempty_str(call, &["name", "tool_name", "toolName"]))
+    })
+}
+
+fn gemini_tool_args(value: &Value) -> Option<&Value> {
+    value
+        .get("parameters")
+        .or_else(|| value.get("args"))
+        .or_else(|| value.get("arguments"))
+        .or_else(|| value.get("input"))
+        .or_else(|| value.get("tool_input"))
+        .or_else(|| {
+            value
+                .get("functionCall")
+                .or_else(|| value.get("function_call"))
+                .and_then(|call| call.get("args").or_else(|| call.get("arguments")))
+        })
+}
+
+fn gemini_tool_id(value: &Value) -> Option<&str> {
+    get_nonempty_str(
+        value,
+        &[
+            "tool_id",
+            "toolId",
+            "tool_use_id",
+            "toolUseId",
+            "call_id",
+            "callId",
+            "id",
+        ],
+    )
+}
+
+fn gemini_is_failure(value: &Value) -> bool {
+    if get_bool(value, &["is_error", "isError"]).unwrap_or(false) {
+        return true;
+    }
+    if value.get("error").is_some_and(|e| !e.is_null()) {
+        return true;
+    }
+    if get_nonempty_str(value, &["status", "outcome"]).is_some_and(|status| {
+        matches!(
+            status.to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure" | "cancelled" | "canceled" | "rejected"
+        )
+    }) {
+        return true;
+    }
+    get_nonempty_str(value, &["subtype"]).is_some_and(|subtype| {
+        let subtype = subtype.to_ascii_lowercase();
+        subtype.starts_with("error") || subtype.contains("failed")
+    })
+}
+
+fn process_gemini_like(
+    common: &mut CommonState,
+    state: &mut GeminiLikeState,
+    value: &Value,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    let record_type = get_str(value, &["type", "event"]);
+    let session_id = get_nonempty_str(
+        value,
+        &[
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "conversationId",
+            "thread_id",
+            "threadId",
+        ],
+    );
+    let is_init = matches!(
+        record_type.map(str::to_ascii_lowercase).as_deref(),
+        Some("init" | "session" | "session_init" | "session/init" | "thread.started")
+    ) || (record_type == Some("system")
+        && get_str(value, &["subtype"]) == Some("init"));
+    if is_init || (!state.metadata_seen && session_id.is_some()) {
+        state.metadata_seen = true;
+        let cwd = get_nonempty_str(value, &["cwd", "workspace", "working_directory"]);
+        update_metadata(common, session_id, cwd, out);
+    }
+
+    let lower_type = record_type.map(str::to_ascii_lowercase);
+    match lower_type.as_deref() {
+        Some("message" | "user" | "prompt" | "user_message") => {
+            process_gemini_message(common, state, value, record_type, out);
+        }
+        Some("assistant" | "assistant_message" | "model") => {
+            process_gemini_assistant(common, state, value, out);
+        }
+        Some(
+            "tool_use" | "tool_call" | "toolcall" | "tool_call_request" | "function_call"
+            | "functioncall",
+        ) => {
+            let tool = gemini_tool_name(value);
+            let id = gemini_tool_id(value).map(str::to_string);
+            if let Some(id) = id.clone()
+                && let Some(tool) = tool
+                && !state.tools.contains_key(&id)
+                && state.tools.len() < MAX_TRACKED_KEYS
+            {
+                state.tools.insert(id.clone(), tool.to_string());
+            }
+            let summary = extract_safe_summary(gemini_tool_args(value))
+                .or_else(|| get_nonempty_str(value, &["summary"]).map(str::to_string))
+                .unwrap_or_default();
+            flush_gemini_reply(common, state, out);
+            emit_main(
+                common,
+                make_activity(ActivityPhase::Start, tool, &summary),
+                out,
+            );
+        }
+        Some("tool_result" | "tool_response" | "function_response" | "functionresponse") => {
+            flush_gemini_reply(common, state, out);
+            process_gemini_tool_result(common, state, value, out);
+        }
+        Some("error" | "turn.failed" | "turn_failed") => {
+            flush_gemini_reply(common, state, out);
+            let message =
+                extract_error_message(value, &[]).unwrap_or_else(|| "agent error".to_string());
+            if let Some(event) = error_event(&message) {
+                emit_main(common, event, out);
+            }
+            if common.turn_open {
+                emit_main(common, AgentSessionEventKind::TurnDone, out);
+            }
+        }
+        Some("result" | "turn.completed" | "turn_completed" | "done" | "step_finish") => {
+            flush_gemini_reply(common, state, out);
+            if !state.had_reply
+                && let Some(text) =
+                    get_str(value, &["result", "text"]).and_then(nonempty_normalized_reply)
+            {
+                state.had_reply = true;
+                emit_main(common, AgentSessionEventKind::Reply { text }, out);
+            }
+            let failed = gemini_is_failure(value);
+            if failed {
+                let message = extract_error_message(value, &["status"])
+                    .or_else(|| {
+                        value
+                            .get("result")
+                            .and_then(extract_text_from_value)
+                            .filter(|text| !text.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| "agent run failed".to_string());
+                if let Some(event) = error_event(&message) {
+                    emit_main(common, event, out);
+                }
+            }
+            if common.turn_open {
+                emit_main(common, AgentSessionEventKind::TurnDone, out);
+            }
+            state.had_reply = false;
+            if let Some(cwd) = get_nonempty_str(value, &["cwd"]) {
+                update_metadata(common, None, Some(cwd), out);
+            }
+        }
+        _ => {
+            // Some Gemini/Qwen records omit the type and use message/role
+            // directly. Handle those only when a role is present.
+            if let Some(role) = get_nonempty_str(value, &["role"]) {
+                if role.eq_ignore_ascii_case("user") {
+                    process_gemini_message(common, state, value, Some("message"), out);
+                } else if role.eq_ignore_ascii_case("assistant")
+                    || role.eq_ignore_ascii_case("model")
+                {
+                    process_gemini_assistant(common, state, value, out);
+                }
+            }
+        }
+    }
+}
+
+fn process_gemini_message(
+    common: &mut CommonState,
+    state: &mut GeminiLikeState,
+    value: &Value,
+    _record_type: Option<&str>,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    let role = get_nonempty_str(value, &["role"]).or_else(|| {
+        value
+            .get("message")
+            .and_then(|message| get_nonempty_str(message, &["role"]))
+    });
+    if let Some(role) = role
+        && !(role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human"))
+    {
+        if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("model") {
+            process_gemini_assistant(common, state, value, out);
+        }
+        return;
+    }
+    // Claude-style tool_result blocks inside user/assistant messages.
+    let mut handled_tool_result = false;
+    if let Some(items) = gemini_content(value).and_then(Value::as_array) {
+        for item in items {
+            let item_type = get_str(item, &["type"]).map(str::to_ascii_lowercase);
+            if matches!(
+                item_type.as_deref(),
+                Some("tool_result" | "tool_response" | "function_response" | "functionresponse")
+            ) {
+                handled_tool_result = true;
+                process_gemini_tool_result(common, state, item, out);
+            }
+        }
+    }
+    let Some(text) = gemini_content_text(value) else {
+        return;
+    };
+    if handled_tool_result && text.trim().is_empty() {
+        return;
+    }
+    let Some(prompt) = nonempty_normalized_prompt(&text) else {
+        return;
+    };
+    flush_gemini_reply(common, state, out);
+    state.had_reply = false;
+    emit_main(common, AgentSessionEventKind::Prompt { text: prompt }, out);
+}
+
+fn process_gemini_assistant(
+    common: &mut CommonState,
+    state: &mut GeminiLikeState,
+    value: &Value,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    // Content arrays can mix text blocks and tool/function calls.
+    if let Some(items) = gemini_content(value).and_then(Value::as_array) {
+        let mut text_parts = Vec::new();
+        let mut tools = Vec::new();
+        for item in items {
+            let item_type = get_str(item, &["type"]).map(str::to_ascii_lowercase);
+            if matches!(
+                item_type.as_deref(),
+                Some("tool_use" | "tool_call" | "function_call" | "functioncall")
+            ) || item.get("functionCall").is_some()
+                || item.get("function_call").is_some()
+            {
+                tools.push(item);
+            } else if let Some(text) = get_str(item, &["text"])
+                && !text.is_empty()
+                && matches!(
+                    item_type.as_deref(),
+                    Some("text" | "input_text" | "output_text") | None
+                )
+            {
+                text_parts.push(text.to_string());
+            }
+        }
+        let delta = get_bool(value, &["delta"]).unwrap_or(false);
+        if let Some(text) = join_text_parts(text_parts) {
+            if delta {
+                state.reply_buffer.push_str(&text);
+            } else {
+                emit_gemini_reply(common, state, text, out);
+            }
+        }
+        for tool in tools {
+            flush_gemini_reply(common, state, out);
+            let name = gemini_tool_name(tool);
+            let id = gemini_tool_id(tool).map(str::to_string);
+            if let Some(id) = id.clone()
+                && let Some(name) = name
+                && !state.tools.contains_key(&id)
+                && state.tools.len() < MAX_TRACKED_KEYS
+            {
+                state.tools.insert(id, name.to_string());
+            }
+            let summary = extract_safe_summary(gemini_tool_args(tool))
+                .or_else(|| get_nonempty_str(tool, &["summary"]).map(str::to_string))
+                .unwrap_or_default();
+            emit_main(
+                common,
+                make_activity(ActivityPhase::Start, name, &summary),
+                out,
+            );
+        }
+        return;
+    }
+    let Some(text) = gemini_content_text(value) else {
+        return;
+    };
+    let delta = get_bool(value, &["delta"]).unwrap_or(false);
+    if delta {
+        state.reply_buffer.push_str(&text);
+    } else {
+        emit_gemini_reply(common, state, text, out);
+    }
+}
+
+fn process_gemini_tool_result(
+    common: &mut CommonState,
+    state: &mut GeminiLikeState,
+    value: &Value,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    let id = gemini_tool_id(value).map(str::to_string);
+    let tool = gemini_tool_name(value)
+        .map(str::to_string)
+        .or_else(|| id.as_ref().and_then(|id| state.tools.remove(id)));
+    let failed = gemini_is_failure(value);
+    let output_text = get_nonempty_str(value, &["summary", "output", "result"])
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("content")
+                .or_else(|| value.get("response"))
+                .or_else(|| value.get("result"))
+                .or_else(|| value.get("output"))
+                .and_then(extract_text_from_value)
+        })
+        .or_else(|| extract_error_message(value, &[]));
+    emit_main(
+        common,
+        make_activity(
+            ActivityPhase::End,
+            tool.as_deref(),
+            output_text.as_deref().unwrap_or(""),
+        ),
+        out,
+    );
+    if failed {
+        let message = extract_error_message(value, &[])
+            .or_else(|| output_text.clone())
+            .unwrap_or_else(|| match tool.as_deref() {
+                Some(tool) => format!("{tool} failed"),
+                None => "tool failed".to_string(),
+            });
+        if let Some(event) = error_event(&message) {
+            emit_main(common, event, out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode run --format json
+// ---------------------------------------------------------------------------
+
+fn opencode_part(value: &Value) -> &Value {
+    value.get("part").unwrap_or(value)
+}
+
+fn process_opencode(
+    common: &mut CommonState,
+    state: &mut OpenCodeState,
+    value: &Value,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    let record_type = get_str(value, &["type", "event"]);
+    let part = opencode_part(value);
+    let session_id = get_nonempty_str(
+        value,
+        &["sessionID", "sessionId", "session_id", "thread_id"],
+    )
+    .or_else(|| get_nonempty_str(part, &["sessionID", "sessionId", "session_id"]));
+    let is_init = record_type.is_some_and(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "init" | "session" | "session.created" | "session_start"
+        )
+    });
+    if is_init || (!state.metadata_seen && session_id.is_some()) {
+        state.metadata_seen = true;
+        update_metadata(
+            common,
+            session_id,
+            get_nonempty_str(value, &["cwd"]).or_else(|| get_nonempty_str(part, &["cwd"])),
+            out,
+        );
+    }
+
+    let part_type = get_str(part, &["type"]).map(str::to_ascii_lowercase);
+    let record_lower = record_type.map(str::to_ascii_lowercase);
+    let kind = record_lower.clone().or(part_type.clone());
+
+    match kind.as_deref() {
+        Some("text") => {
+            let text =
+                get_nonempty_str(part, &["text"]).or_else(|| get_nonempty_str(value, &["text"]));
+            if let Some(text) = text.and_then(nonempty_normalized_reply) {
+                emit_main(common, AgentSessionEventKind::Reply { text }, out);
+            }
+        }
+        Some(
+            "reasoning" | "step_start" | "step-start" | "step_finish" | "step-finish" | "file"
+            | "patch" | "snapshot",
+        ) => {
+            // Non-user-visible or structural events.
+        }
+        Some("user" | "prompt" | "message.user") => {
+            if let Some(text) =
+                opencode_text(value, part).and_then(|t| nonempty_normalized_prompt(&t))
+            {
+                emit_main(common, AgentSessionEventKind::Prompt { text }, out);
+            }
+        }
+        Some("tool" | "tool_use" | "tool-call" | "tool_call") => {
+            process_opencode_tool(common, state, part, value, out);
+        }
+        Some("error") => {
+            let message =
+                opencode_error_message(value, part).unwrap_or_else(|| "opencode error".to_string());
+            if let Some(event) = error_event(&message) {
+                emit_main(common, event, out);
+            }
+        }
+        Some("result" | "done" | "complete" | "completed" | "finish") => {
+            flush_opencode_tools(common, state, out);
+            emit_main(common, AgentSessionEventKind::TurnDone, out);
+        }
+        _ => {
+            if part_type.as_deref() == Some("text")
+                && let Some(text) =
+                    get_nonempty_str(part, &["text"]).and_then(nonempty_normalized_reply)
+            {
+                emit_main(common, AgentSessionEventKind::Reply { text }, out);
+            }
+        }
+    }
+}
+
+fn opencode_error_message(value: &Value, part: &Value) -> Option<String> {
+    for source in [value, part] {
+        if let Some(error) = source.get("error") {
+            if let Some(text) = error.as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(text.to_string());
+            }
+            if let Some(text) = get_nonempty_str(error, &["message"]) {
+                return Some(text.to_string());
+            }
+            if let Some(text) = error
+                .get("data")
+                .and_then(|data| get_nonempty_str(data, &["message", "detail"]))
+            {
+                return Some(text.to_string());
+            }
+            if let Some(text) = get_nonempty_str(error, &["name"]) {
+                return Some(text.to_string());
+            }
+        }
+        if let Some(text) = extract_error_message(source, &[]) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn opencode_text(value: &Value, part: &Value) -> Option<String> {
+    get_nonempty_str(part, &["text", "content"])
+        .map(str::to_string)
+        .or_else(|| get_nonempty_str(value, &["text", "content"]).map(str::to_string))
+}
+
+fn process_opencode_tool(
+    common: &mut CommonState,
+    state: &mut OpenCodeState,
+    part: &Value,
+    top: &Value,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    let state_obj = part.get("state").unwrap_or(part);
+    let tool = get_nonempty_str(part, &["tool", "tool_name", "name"])
+        .or_else(|| get_nonempty_str(top, &["tool", "tool_name", "name"]))
+        .unwrap_or("tool")
+        .to_string();
+    let call_id = get_nonempty_str(
+        part,
+        &["callID", "callId", "call_id", "id", "tool_id", "toolId"],
+    )
+    .or_else(|| get_nonempty_str(top, &["callID", "callId", "call_id", "tool_id", "toolId"]))
+    .map(str::to_string);
+    let status = get_nonempty_str(state_obj, &["status"])
+        .or_else(|| get_nonempty_str(part, &["status"]))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let failed = matches!(
+        status.as_str(),
+        "error"
+            | "failed"
+            | "failure"
+            | "cancelled"
+            | "canceled"
+            | "declined"
+            | "denied"
+            | "rejected"
+    ) || get_bool(state_obj, &["is_error", "isError"]).unwrap_or(false)
+        || state_obj.get("error").is_some_and(|e| !e.is_null());
+    let running = matches!(
+        status.as_str(),
+        "pending" | "running" | "in_progress" | "started" | ""
+    );
+    let input = state_obj
+        .get("input")
+        .or_else(|| state_obj.get("args"))
+        .or_else(|| part.get("input"))
+        .or_else(|| part.get("args"))
+        .or_else(|| state_obj.get("title").map(|_| state_obj));
+    let start_summary = extract_safe_summary(input).unwrap_or_default();
+
+    // A completed/failed state that arrives first still gets a start/end pair
+    // so timelines stay coherent.
+    let key = call_id.clone().unwrap_or_else(|| tool.clone());
+    let first_seen = !state.started.contains(&key);
+    if first_seen {
+        if state.started.len() < MAX_TRACKED_KEYS {
+            state.started.insert(key.clone());
+        }
+        emit_main(
+            common,
+            make_activity(ActivityPhase::Start, Some(&tool), &start_summary),
+            out,
+        );
+    }
+
+    if !running {
+        if !state.completed.contains(&key) {
+            if state.completed.len() < MAX_TRACKED_KEYS {
+                state.completed.insert(key.clone());
+            }
+            let output_text = state_obj
+                .get("output")
+                .and_then(extract_text_from_value)
+                .or_else(|| state_obj.get("error").and_then(extract_text_from_value))
+                .or_else(|| get_nonempty_str(state_obj, &["summary", "title"]).map(str::to_string));
+            emit_main(
+                common,
+                make_activity(
+                    ActivityPhase::End,
+                    Some(&tool),
+                    output_text.as_deref().unwrap_or(""),
+                ),
+                out,
+            );
+            if failed {
+                let message = state_obj
+                    .get("error")
+                    .and_then(extract_text_from_value)
+                    .or_else(|| {
+                        get_nonempty_str(state_obj, &["error", "message"]).map(str::to_string)
+                    })
+                    .or_else(|| output_text.clone())
+                    .unwrap_or_else(|| format!("{tool} failed"));
+                if let Some(event) = error_event(&message) {
+                    emit_main(common, event, out);
+                }
+            }
+        }
+        let _ = call_id;
+    }
+}
+
+fn flush_opencode_tools(
+    common: &mut CommonState,
+    state: &mut OpenCodeState,
+    out: &mut Vec<AgentStreamEvent>,
+) {
+    state.started.clear();
+    state.completed.clear();
+    let _ = common;
+    let _ = out;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,6 +2580,9 @@ mod tests {
     const CLAUDE_HOOKS_FIXTURE: &str =
         include_str!("../../tests/fixtures/agent_stream/claude_hooks.jsonl");
     const CODEX_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/codex.jsonl");
+    const GEMINI_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/gemini.jsonl");
+    const QWEN_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/qwen.jsonl");
+    const OPENCODE_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/opencode.jsonl");
 
     fn replay(
         adapter: &mut AgentStreamAdapter,
@@ -2601,6 +3329,208 @@ mod tests {
     }
 
     #[test]
+    fn gemini_fixture_replays_metadata_prompt_reply_tools_and_result() {
+        let expected_prefix = vec![
+            AgentStreamEvent::Metadata(AgentStreamMetadata {
+                external_id: Some("gemini-session-001".to_string()),
+                cwd: Some("/workspace/demo".to_string()),
+            }),
+            AgentStreamEvent::main(prompt("List the workspace")),
+            AgentStreamEvent::main(reply("I will list the directory.")),
+            AgentStreamEvent::main(activity(ActivityPhase::Start, "run_shell_command", "ls")),
+            AgentStreamEvent::main(activity(
+                ActivityPhase::End,
+                "run_shell_command",
+                "README.md",
+            )),
+            AgentStreamEvent::main(reply("Only README.md is here. 完成")),
+            AgentStreamEvent::main(AgentSessionEventKind::TurnDone),
+            AgentStreamEvent::main(AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            }),
+        ];
+        for chunk_size in [1, 2, 3, 5, 13, 64, GEMINI_FIXTURE.len()] {
+            let mut adapter = AgentStreamAdapter::gemini();
+            let events = replay_with_finish(
+                &mut adapter,
+                GEMINI_FIXTURE.as_bytes(),
+                chunk_size,
+                SessionOutcome::Succeeded,
+            );
+            assert_eq!(events, expected_prefix, "chunk size {chunk_size}");
+            let debug = format!("{events:?}");
+            assert!(!debug.contains("FIXTURE_GEMINI_SECRET_DO_NOT_LEAK"));
+            assert!(!debug.contains("API_KEY"));
+        }
+    }
+
+    #[test]
+    fn qwen_fixture_replays_gemini_style_stream_with_errors_and_chunk_invariance() {
+        let expected_prefix = vec![
+            AgentStreamEvent::Metadata(AgentStreamMetadata {
+                external_id: Some("qwen-session-001".to_string()),
+                cwd: Some("/workspace/qwen".to_string()),
+            }),
+            AgentStreamEvent::main(prompt("Run the tests")),
+            AgentStreamEvent::main(reply("Running tests now. café")),
+            AgentStreamEvent::main(activity(ActivityPhase::Start, "shell", "cargo test")),
+            AgentStreamEvent::main(activity(ActivityPhase::End, "shell", "3 passed")),
+            AgentStreamEvent::main(AgentSessionEventKind::Error {
+                message: "a harmless warning".to_string(),
+            }),
+            AgentStreamEvent::main(AgentSessionEventKind::TurnDone),
+            AgentStreamEvent::main(AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            }),
+        ];
+        for chunk_size in [1, 2, 4, 9, 31, QWEN_FIXTURE.len()] {
+            let mut adapter = AgentStreamAdapter::qwen();
+            let events = replay_with_finish(
+                &mut adapter,
+                QWEN_FIXTURE.as_bytes(),
+                chunk_size,
+                SessionOutcome::Succeeded,
+            );
+            assert_eq!(events, expected_prefix, "chunk size {chunk_size}");
+            let debug = format!("{events:?}");
+            assert!(!debug.contains("FIXTURE_QWEN_SECRET_DO_NOT_LEAK"));
+        }
+    }
+
+    #[test]
+    fn opencode_fixture_replays_text_tool_lifecycle_and_drops_raw_payload() {
+        let expected_prefix = vec![
+            AgentStreamEvent::Metadata(AgentStreamMetadata {
+                external_id: Some("ses_fixture_001".to_string()),
+                cwd: None,
+            }),
+            AgentStreamEvent::main(reply("Checking the repo. 你好")),
+            AgentStreamEvent::main(activity(ActivityPhase::Start, "bash", "git status")),
+            AgentStreamEvent::main(activity(ActivityPhase::End, "bash", "On branch main")),
+            AgentStreamEvent::main(reply("Working tree is clean.")),
+            AgentStreamEvent::main(AgentSessionEventKind::TurnDone),
+            AgentStreamEvent::main(AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            }),
+        ];
+        for chunk_size in [1, 2, 3, 7, 17, 100, OPENCODE_FIXTURE.len()] {
+            let mut adapter = AgentStreamAdapter::opencode();
+            let events = replay_with_finish(
+                &mut adapter,
+                OPENCODE_FIXTURE.as_bytes(),
+                chunk_size,
+                SessionOutcome::Succeeded,
+            );
+            assert_eq!(events, expected_prefix, "chunk size {chunk_size}");
+            let debug = format!("{events:?}");
+            assert!(!debug.contains("FIXTURE_OPENCODE_SECRET_DO_NOT_LEAK"));
+            assert!(!debug.contains("API_KEY"));
+        }
+    }
+
+    #[test]
+    fn new_adapters_tolerate_bad_lines_overlong_lines_delta_chunks_and_errors() {
+        let cases: &[(&str, AgentStreamAdapterKind)] = &[
+            ("gemini", AgentStreamAdapterKind::Gemini),
+            ("qwen", AgentStreamAdapterKind::Qwen),
+            ("opencode", AgentStreamAdapterKind::OpenCode),
+        ];
+        for (agent, kind) in cases {
+            let mut adapter = AgentStreamAdapter::for_agent(agent).unwrap();
+            assert_eq!(adapter.kind(), *kind);
+            let mut line = format!(
+                "{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"OVERSIZED_MARKER"
+            );
+            line.push_str(&"x".repeat(MAX_AGENT_STREAM_LINE_BYTES));
+            line.push_str("\"}\n");
+            let mut stream = Vec::new();
+            stream.extend_from_slice(b"not-json\n\n{\"type\":\"unknown\"}\n");
+            stream.extend_from_slice(b"\xff\xfe\n");
+            stream.extend_from_slice(line.as_bytes());
+            if *kind == AgentStreamAdapterKind::OpenCode {
+                stream.extend_from_slice(
+                    b"{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"tail\"}}\n",
+                );
+            } else {
+                stream.extend_from_slice(
+                    b"{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"tail\"}\n",
+                );
+            }
+            let mut events = replay(&mut adapter, &stream, 5);
+            events.extend(adapter.finish_with_exit_code(Some(1)));
+            let debug = format!("{events:?}");
+            assert!(
+                !debug.contains("OVERSIZED_MARKER"),
+                "{agent} oversized line must be drained"
+            );
+            assert!(
+                debug.contains("tail"),
+                "{agent} valid line after oversized survives"
+            );
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(AgentStreamEvent::Event {
+                        kind: AgentSessionEventKind::End {
+                            outcome: SessionOutcome::Failed
+                        },
+                        ..
+                    })
+                ),
+                "{agent}"
+            );
+        }
+
+        // Gemini/Qwen delta chunks accumulate into one normalized Reply.
+        let delta = concat!(
+            "{\"type\":\"init\",\"session_id\":\"g-delta\"}\n",
+            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Hel\",\"delta\":true}\n",
+            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"lo 世界\",\"delta\":true}\n",
+            "{\"type\":\"result\",\"status\":\"success\"}\n",
+        );
+        let mut adapter = AgentStreamAdapter::gemini();
+        let mut events = replay(&mut adapter, delta.as_bytes(), 4);
+        events.extend(adapter.finish_with_exit_code(Some(0)));
+        assert_eq!(
+            main_events(&events),
+            vec![
+                reply("Hello 世界"),
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::End {
+                    outcome: SessionOutcome::Succeeded
+                },
+            ]
+        );
+
+        // OpenCode tool errors and top-level error events map to Error.
+        let opencode = concat!(
+            "{\"type\":\"tool_use\",\"sessionID\":\"ses_err\",\"part\":{\"type\":\"tool\",\"callID\":\"call_e\",\"tool\":\"bash\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"false\"}}}}\n",
+            "{\"type\":\"tool_use\",\"sessionID\":\"ses_err\",\"part\":{\"type\":\"tool\",\"callID\":\"call_e\",\"tool\":\"bash\",\"state\":{\"status\":\"error\",\"error\":\"exit 1\"}}}\n",
+            "{\"type\":\"error\",\"sessionID\":\"ses_err\",\"error\":{\"message\":\"session failed\"}}\n",
+        );
+        let mut adapter = AgentStreamAdapter::opencode();
+        let mut events = replay(&mut adapter, opencode.as_bytes(), 3);
+        events.extend(adapter.finish_with_exit_code(Some(1)));
+        assert_eq!(
+            main_events(&events),
+            vec![
+                activity(ActivityPhase::Start, "bash", "false"),
+                activity(ActivityPhase::End, "bash", "exit 1"),
+                AgentSessionEventKind::Error {
+                    message: "exit 1".to_string()
+                },
+                AgentSessionEventKind::Error {
+                    message: "session failed".to_string()
+                },
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::End {
+                    outcome: SessionOutcome::Failed
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn for_agent_uses_shared_normalization_and_alias_rules() {
         assert_eq!(
             AgentStreamAdapter::for_agent("pi").unwrap().kind(),
@@ -2614,6 +3544,69 @@ mod tests {
             AgentStreamAdapter::for_agent("codex-cli").unwrap().kind(),
             AgentStreamAdapterKind::Codex
         );
+        assert_eq!(
+            AgentStreamAdapter::for_agent("gemini-cli").unwrap().kind(),
+            AgentStreamAdapterKind::Gemini
+        );
+        assert_eq!(
+            AgentStreamAdapter::for_agent("qwen-code").unwrap().kind(),
+            AgentStreamAdapterKind::Qwen
+        );
+        assert_eq!(
+            AgentStreamAdapter::for_agent("opencode").unwrap().kind(),
+            AgentStreamAdapterKind::OpenCode
+        );
         assert!(AgentStreamAdapter::for_agent("generic").is_none());
+    }
+
+    #[test]
+    fn gemini_like_adapter_also_accepts_claude_style_qwen_stream_records() {
+        let records = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"q-claude-1\",\"cwd\":\"/workspace/q\"}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"list\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/workspace/q/a.rs\"}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"final\"}\n",
+        );
+        let mut adapter = AgentStreamAdapter::qwen();
+        let events = replay_with_finish(
+            &mut adapter,
+            records.as_bytes(),
+            5,
+            SessionOutcome::Succeeded,
+        );
+        assert_eq!(
+            main_events(&events),
+            vec![
+                prompt("list"),
+                activity(ActivityPhase::Start, "Read", "/workspace/q/a.rs"),
+                activity(ActivityPhase::End, "Read", "ok"),
+                reply("final"),
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::End {
+                    outcome: SessionOutcome::Succeeded
+                },
+            ]
+        );
+
+        let mut opencode = AgentStreamAdapter::opencode();
+        let mut events = replay(
+            &mut opencode,
+            b"{\"type\":\"error\",\"sessionID\":\"ses_e\",\"error\":{\"name\":\"ProviderAuthError\",\"data\":{\"message\":\"bad key\"}}}\n",
+            3,
+        );
+        events.extend(opencode.finish_with_exit_code(Some(1)));
+        assert_eq!(
+            main_events(&events),
+            vec![
+                AgentSessionEventKind::Error {
+                    message: "bad key".to_string()
+                },
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::End {
+                    outcome: SessionOutcome::Failed
+                },
+            ]
+        );
     }
 }

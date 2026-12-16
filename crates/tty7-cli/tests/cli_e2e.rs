@@ -18,7 +18,14 @@ const CLAUDE_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude.jsonl");
 const CLAUDE_HOOKS_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_hooks.jsonl");
+const CLAUDE_MAIN_PERMISSION_FIXTURE: &str =
+    include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_main_permission.jsonl");
 const CODEX_FIXTURE: &str = include_str!("../../tty7-core/tests/fixtures/agent_stream/codex.jsonl");
+const GEMINI_FIXTURE: &str =
+    include_str!("../../tty7-core/tests/fixtures/agent_stream/gemini.jsonl");
+const QWEN_FIXTURE: &str = include_str!("../../tty7-core/tests/fixtures/agent_stream/qwen.jsonl");
+const OPENCODE_FIXTURE: &str =
+    include_str!("../../tty7-core/tests/fixtures/agent_stream/opencode.jsonl");
 const PASTE_BURST_WINDOW: Duration = Duration::from_millis(120);
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const SETTLE_WITHIN: Duration = Duration::from_secs(60);
@@ -146,6 +153,10 @@ fn main() {
             trace_claude_hooks_route_subagent_rows,
         ),
         (
+            "trace_claude_main_permission_request_sets_waiting",
+            trace_claude_main_permission_request_sets_waiting,
+        ),
+        (
             "trace_auto_selects_adapters_and_tolerates_noisy_output",
             trace_auto_selects_adapters_and_tolerates_noisy_output,
         ),
@@ -176,6 +187,18 @@ fn main() {
         (
             "explicit_flag_diagnostics_and_start_cwd_rules",
             explicit_flag_diagnostics_and_start_cwd_rules,
+        ),
+        (
+            "trace_gemini_qwen_and_opencode_adapters",
+            trace_gemini_qwen_and_opencode_adapters,
+        ),
+        (
+            "agent_session_local_history_is_opt_in_private_and_bounded",
+            agent_session_local_history_is_opt_in_private_and_bounded,
+        ),
+        (
+            "agent_session_resume_and_fork_open_real_panes",
+            agent_session_resume_and_fork_open_real_panes,
         ),
     ];
 
@@ -305,6 +328,9 @@ fn run_trace_fixture() {
                 "claude" => CLAUDE_FIXTURE.as_bytes(),
                 "claude_hooks" => CLAUDE_HOOKS_FIXTURE.as_bytes(),
                 "codex" => CODEX_FIXTURE.as_bytes(),
+                "gemini" => GEMINI_FIXTURE.as_bytes(),
+                "qwen" => QWEN_FIXTURE.as_bytes(),
+                "opencode" => OPENCODE_FIXTURE.as_bytes(),
                 other => panic!("unknown agent fixture {other}"),
             };
             let mut stdout = std::io::stdout().lock();
@@ -326,6 +352,29 @@ fn run_trace_fixture() {
                 std::process::exit(1);
             }
             std::process::exit(code);
+        }
+        "agent_claude_main_permission" => {
+            let release = args.get(1).expect("release path");
+            let fixture = CLAUDE_MAIN_PERMISSION_FIXTURE;
+            let split = fixture
+                .find("{\"type\":\"assistant\"")
+                .expect("assistant line in main permission fixture");
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(fixture[..split].as_bytes()).unwrap();
+            stdout.flush().unwrap();
+            let release = std::path::Path::new(release);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !release.exists() {
+                assert!(Instant::now() < deadline, "gate was never released");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stdout.write_all(fixture[split..].as_bytes()).unwrap();
+            stdout.flush().unwrap();
+            let mut stderr = std::io::stderr().lock();
+            stderr
+                .write_all(b"AGENT-STDERR:claude_main_permission")
+                .unwrap();
+            stderr.flush().unwrap();
         }
         "agent_gated" => {
             let release = args.get(1).expect("release path");
@@ -474,6 +523,33 @@ mod raw_mode {
     }
 }
 
+struct ReleaseGate {
+    path: PathBuf,
+    released: bool,
+}
+
+impl ReleaseGate {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            let _ = std::fs::write(&self.path, b"go");
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct Daemon {
     child: Child,
     dir: tempfile::TempDir,
@@ -483,9 +559,21 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
+        Daemon::start_with_setup(None, None)
+    }
+
+    fn start_with_config(config: &str) -> Daemon {
+        Daemon::start_with_setup(Some(config), None)
+    }
+
+    fn start_with_setup(config: Option<&str>, extra_path: Option<&std::path::Path>) -> Daemon {
         let dir = tempfile::TempDir::new().expect("a temp dir for the isolated server");
+        if let Some(config) = config {
+            std::fs::write(dir.path().join("config.json"), config).expect("write isolated config");
+        }
         let own = std::env::current_exe().expect("own test binary path");
-        let child = Command::new(own)
+        let mut command = Command::new(own);
+        command
             .env(DAEMON_ENV, "1")
             .env("TTY7_CONFIG_DIR", dir.path())
             .env("TTY7_DATA_DIR", dir.path())
@@ -499,9 +587,11 @@ impl Daemon {
             .env_remove("TTY7_SHELL_INTEGRATION")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start the in-test tty7 server");
+            .stderr(Stdio::null());
+        if let Some(extra) = extra_path {
+            command.env("PATH", path_with_prepended(extra));
+        }
+        let child = command.spawn().expect("start the in-test tty7 server");
         #[cfg(windows)]
         let _job = job::Job::kill_on_close(&child);
         let daemon = Daemon {
@@ -646,6 +736,14 @@ mod job {
 
 fn workdir() -> String {
     std::env::temp_dir().display().to_string()
+}
+
+fn path_with_prepended(dir: &std::path::Path) -> std::ffi::OsString {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).expect("join PATH")
 }
 
 fn one_shot(command: &str) -> Vec<String> {
@@ -2793,6 +2891,133 @@ fn trace_claude_hooks_route_subagent_rows(daemon: &Daemon) {
     assert!(!all_logs.contains("ignored sidechain without id"));
 }
 
+fn trace_claude_main_permission_request_sets_waiting(daemon: &Daemon) {
+    let ws = daemon.run_json(&["ws", "new", "mainpermws"]);
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let project_dir = tempfile::tempdir().unwrap();
+    let project = std::fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = project.to_string_lossy().into_owned();
+    let fixture = trace_fixture_path();
+    let neutral_dir = tempfile::tempdir().unwrap();
+    let neutral = std::fs::canonicalize(neutral_dir.path()).unwrap();
+    let gate_dir = tempfile::tempdir().unwrap();
+    let mut gate = ReleaseGate::new(gate_dir.path().join("release"));
+
+    let mut cmd = daemon.cli(&[
+        "trace",
+        "--agent",
+        "claude",
+        "--workspace",
+        &ws_id,
+        "--project",
+        &project_str,
+        "--name",
+        "claude main permission",
+        "--",
+        &fixture,
+        TRACE_FIXTURE_ARG,
+        "agent_claude_main_permission",
+        gate.path.to_str().unwrap(),
+    ]);
+    cmd.current_dir(&neutral)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut trace = cmd.spawn().expect("spawn claude main permission trace");
+
+    // Keep the wrapped process alive after emitting the main-session hook so
+    // the live summary can be observed in Waiting, then release it to finish.
+    let deadline = Instant::now() + READY_WITHIN;
+    let (listed, live) = loop {
+        if let Ok(Some(status)) = trace.try_wait() {
+            panic!("trace exited before main permission waiting was visible: {status:?}");
+        }
+        let listed = daemon.run_json(&["agent-session", "ls"]);
+        if let Some(session) = listed["agent_sessions"].as_array().and_then(|sessions| {
+            sessions
+                .iter()
+                .find(|session| {
+                    session["title"].as_str() == Some("claude main permission")
+                        && session["waiting"]["kind"].as_str() == Some("permission")
+                        && session["waiting"]["request_id"].as_str() == Some("toolu_main_1")
+                })
+                .cloned()
+        }) {
+            break (listed, session);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "main session never entered permission waiting: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    assert_eq!(live["agent"], "claude");
+    assert_eq!(live["external_id"], "claude-main-perm-001");
+    assert_eq!(live["workspace"], ws_id);
+    assert_eq!(live["cwd"], "/workspace/demo");
+    assert_eq!(live["project_root"], project_str);
+    assert_eq!(live["reported_by"], "trace");
+    assert_eq!(live["phase"], "running");
+    assert_eq!(live["status"], "waiting");
+    assert_eq!(live["waiting"]["kind"], "permission");
+    assert_eq!(live["waiting"]["summary"], "Bash: cargo test --all");
+    assert_eq!(live["waiting"]["request_id"], "toolu_main_1");
+    assert!(live.get("external_sub_id").is_none(), "{live}");
+    assert_eq!(
+        listed["agent_sessions"].as_array().unwrap().len(),
+        1,
+        "a main-session PermissionRequest must not create a subagent row: {listed}"
+    );
+    let id = live["id"].as_str().unwrap().to_string();
+    let show = run_owned_json(daemon, &["agent-session".into(), "show".into(), id.clone()]);
+    assert_eq!(show["agent_session"]["waiting"], live["waiting"]);
+    let live_text = format!("{listed} {show}");
+    assert!(
+        !live_text.contains("MAIN_PERMISSION_SECRET_DO_NOT_LEAK"),
+        "{live_text}"
+    );
+    assert!(!live_text.contains("4242"), "{live_text}");
+
+    gate.release();
+    let out = trace
+        .wait_with_output()
+        .expect("wait claude main permission trace");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, CLAUDE_MAIN_PERMISSION_FIXTURE.as_bytes());
+    assert_eq!(out.stderr, b"AGENT-STDERR:claude_main_permission");
+
+    let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+    assert_eq!(
+        listed["agent_sessions"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+    let ended = session_by_id(&listed, &id);
+    assert_eq!(ended["phase"], "ended");
+    assert_eq!(ended["status"], "done");
+    assert_eq!(ended["outcome"], "succeeded");
+    assert!(ended.get("waiting").is_none(), "{ended}");
+    let log = run_owned_json(daemon, &["agent-session".into(), "log".into(), id.clone()]);
+    assert_eq!(
+        log_kinds(&log),
+        vec!["start", "prompt", "waiting", "reply", "turn_done", "end"],
+        "{log}"
+    );
+    let waiting = log_events(&log, "waiting")[0];
+    assert_eq!(waiting["waiting_kind"], "permission");
+    assert_eq!(waiting["summary"], "Bash: cargo test --all");
+    assert_eq!(waiting["request_id"], "toolu_main_1");
+    assert_eq!(log_events(&log, "prompt")[0]["text"], "check the workspace");
+    assert_eq!(log_events(&log, "reply")[0]["text"], "Approved and done.");
+    assert_eq!(log_events(&log, "end")[0]["outcome"], "succeeded");
+    let final_text = format!("{listed} {log}");
+    assert!(
+        !final_text.contains("MAIN_PERMISSION_SECRET_DO_NOT_LEAK"),
+        "{final_text}"
+    );
+    assert!(!final_text.contains("4242"), "{final_text}");
+}
+
 fn trace_auto_selects_adapters_and_tolerates_noisy_output(daemon: &Daemon) {
     let ws = daemon.run_json(&["ws", "new", "autows"]);
     let ws_id = ws["id"].as_str().expect("ws id").to_string();
@@ -3803,4 +4028,413 @@ fn explicit_flag_diagnostics_and_start_cwd_rules(daemon: &Daemon) {
             .all(|row| row["title"] != "bad project trace")),
         "{listed}"
     );
+}
+
+fn trace_gemini_qwen_and_opencode_adapters(daemon: &Daemon) {
+    let ws = daemon.run_json(&["ws", "new", "newadapters"]);
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let fixture = trace_fixture_path();
+    let neutral_dir = tempfile::tempdir().unwrap();
+    let neutral = std::fs::canonicalize(neutral_dir.path()).unwrap();
+
+    for (agent, fixture_bytes, external_id, expected_reply) in [
+        (
+            "gemini",
+            GEMINI_FIXTURE.as_bytes(),
+            "gemini-session-001",
+            "Only README.md is here. 完成",
+        ),
+        (
+            "qwen",
+            QWEN_FIXTURE.as_bytes(),
+            "qwen-session-001",
+            "Running tests now. café",
+        ),
+        (
+            "opencode",
+            OPENCODE_FIXTURE.as_bytes(),
+            "ses_fixture_001",
+            "Working tree is clean.",
+        ),
+    ] {
+        let title = format!("{agent} stream");
+        let mut cmd = daemon.cli(&[
+            "trace",
+            "--agent",
+            agent,
+            "--workspace",
+            &ws_id,
+            "--name",
+            &title,
+            "--",
+            &fixture,
+            TRACE_FIXTURE_ARG,
+            "agent",
+            agent,
+            "0",
+        ]);
+        cmd.current_dir(&neutral);
+        let out = cmd.output().expect("run trace adapter");
+        assert_eq!(out.status.code(), Some(0), "{agent}: {out:?}");
+        assert_eq!(out.stdout, fixture_bytes, "{agent} stdout unchanged");
+        assert_eq!(
+            out.stderr,
+            format!("AGENT-STDERR:{agent}").as_bytes(),
+            "{agent} stderr passed through"
+        );
+        let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+        let session = session_by_title(&listed, &title);
+        assert_eq!(session["agent"], agent);
+        assert_eq!(session["external_id"], external_id);
+        assert_eq!(session["phase"], "ended");
+        assert_eq!(session["outcome"], "succeeded");
+        let id = session["id"].as_str().unwrap().to_string();
+        let log = run_owned_json(daemon, &["agent-session".into(), "log".into(), id]);
+        let replies = log_events(&log, "reply");
+        assert!(
+            replies.iter().any(|reply| reply["text"] == expected_reply),
+            "{agent}: {log}"
+        );
+        assert_eq!(log_events(&log, "end")[0]["outcome"], "succeeded");
+        let text = log.to_string();
+        assert!(!text.contains("FIXTURE_"), "{agent}: {text}");
+        assert!(!text.contains("API_KEY"), "{agent}: {text}");
+    }
+
+    // Unix auto-detection follows the wrapped executable's basename.
+    #[cfg(unix)]
+    {
+        let agents_dir = tempfile::tempdir().unwrap();
+        for (agent, expected_agent) in [
+            ("gemini", "gemini"),
+            ("qwen", "qwen"),
+            ("opencode", "opencode"),
+        ] {
+            let fake = fake_agent(agents_dir.path(), agent);
+            let title = format!("auto {agent}");
+            let mut cmd = daemon.cli(&[
+                "trace",
+                "--workspace",
+                &ws_id,
+                "--name",
+                &title,
+                "--",
+                fake.to_str().unwrap(),
+                TRACE_FIXTURE_ARG,
+                "agent",
+                agent,
+                "0",
+            ]);
+            cmd.current_dir(&neutral);
+            let out = cmd.output().expect("run auto trace");
+            assert_eq!(out.status.code(), Some(0), "{agent}: {out:?}");
+            let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+            let session = session_by_title(&listed, &title);
+            assert_eq!(session["agent"], expected_agent);
+        }
+    }
+}
+
+fn agent_session_local_history_is_opt_in_private_and_bounded(daemon: &Daemon) {
+    // Default daemon: history is off and creates no files or directory.
+    let ws = daemon.run_json(&["ws", "new", "offhistory"]);
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let fixture = trace_fixture_path();
+    let mut cmd = daemon.cli(&[
+        "trace",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws_id,
+        "--name",
+        "no history",
+        "--",
+        &fixture,
+        TRACE_FIXTURE_ARG,
+        "agent",
+        "pi",
+        "0",
+    ]);
+    cmd.current_dir(workdir());
+    let out = cmd.output().expect("run trace with history off");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !daemon.dir.path().join("agent-session-history").exists(),
+        "disabled history must not create a directory"
+    );
+
+    // Enabled daemon with small caps: only normalized entries are written,
+    // mode 0600 in a 0700 directory, bounded, readable via --local, and
+    // removed when the session is dismissed.
+    let isolated = Daemon::start_with_config(
+        r#"{"agent_session_history":true,"agent_session_history_max_entries":5,"agent_session_history_max_bytes":2048,"agent_session_history_max_total_bytes":8192,"agent_session_history_ttl_secs":60}"#,
+    );
+    let ws = isolated.run_json(&["ws", "new", "historyws"]);
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let mut cmd = isolated.cli(&[
+        "trace",
+        "--agent",
+        "pi",
+        "--workspace",
+        &ws_id,
+        "--name",
+        "history session",
+        "--resumable",
+        "--",
+        &fixture,
+        TRACE_FIXTURE_ARG,
+        "agent",
+        "pi",
+        "0",
+    ]);
+    cmd.current_dir(workdir());
+    let out = cmd.output().expect("run trace with history on");
+    assert_eq!(out.status.code(), Some(0));
+    let listed = run_owned_json(&isolated, &["agent-session".into(), "ls".into()]);
+    let session = session_by_title(&listed, "history session");
+    let id = session["id"].as_str().unwrap().to_string();
+
+    let history_dir = isolated.dir.path().join("agent-session-history");
+    let history_file = history_dir.join(format!("{id}.jsonl"));
+    assert!(history_file.is_file(), "history file should exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&history_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&history_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let raw = std::fs::read_to_string(&history_file).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert!(!lines.is_empty() && lines.len() <= 5, "{raw}");
+    assert!(!raw.contains("TOKEN"), "{raw}");
+    assert!(!raw.contains("do-not-copy"), "{raw}");
+    assert!(!raw.contains("entries"), "{raw}");
+    assert!(raw.contains("\"reply\""), "{raw}");
+    assert!(raw.contains("\"end\""), "{raw}");
+    assert!(raw.len() <= 2048, "{}", raw.len());
+
+    let local = run_owned_json(
+        &isolated,
+        &[
+            "agent-session".into(),
+            "log".into(),
+            id.clone(),
+            "--local".into(),
+        ],
+    );
+    assert_eq!(
+        local["entries"].as_array().unwrap().len(),
+        lines.len(),
+        "{local}"
+    );
+    assert_eq!(
+        log_kinds(&local).last().copied(),
+        Some("end"),
+        "newest entry is End"
+    );
+    let limited = run_owned_json(
+        &isolated,
+        &[
+            "agent-session".into(),
+            "log".into(),
+            id.clone(),
+            "--local".into(),
+            "--limit".into(),
+            "2".into(),
+        ],
+    );
+    assert_eq!(limited["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(limited["truncated"], true);
+
+    // The machine tree never contains history entries or prompt text.
+    let machine = std::fs::read_to_string(isolated.dir.path().join("machine.json")).unwrap();
+    assert!(!machine.contains("entries"), "{machine}");
+    assert!(!machine.contains("All tests pass."), "{machine}");
+
+    isolated.run_ok(&["agent-session", "dismiss", &id]);
+    assert!(!history_file.exists(), "dismiss removes local history");
+}
+
+fn agent_session_resume_and_fork_open_real_panes(_daemon: &Daemon) {
+    let isolated = Daemon::start_with_setup(None, None);
+    let ws = isolated.run_json(&["ws", "new", "resumews"]);
+    let ws_id = ws["id"].as_str().expect("ws id").to_string();
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let created = run_owned_json(
+        &isolated,
+        &[
+            "agent-session".into(),
+            "start".into(),
+            "--agent".into(),
+            "claude".into(),
+            "--workspace".into(),
+            ws_id.clone(),
+            "--name".into(),
+            "resume source".into(),
+            "--cwd".into(),
+            cwd_str.clone(),
+            "--external-id".into(),
+            "abc-123".into(),
+            "--resumable".into(),
+        ],
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    isolated.run_ok(&["agent-session", "event", &id, "prompt", "--text", "hello"]);
+    isolated.run_ok(&["agent-session", "event", &id, "reply", "--text", "done"]);
+    isolated.run_ok(&["agent-session", "end", &id, "--outcome", "succeeded"]);
+    let before = run_owned_json(
+        &isolated,
+        &["agent-session".into(), "show".into(), id.clone()],
+    )["agent_session"]
+        .clone();
+
+    // A missing agent binary fails clearly before opening a pane.
+    let empty_path = tempfile::tempdir().unwrap();
+    let missing = isolated
+        .cli(&["agent-session", "resume", &id])
+        .env("PATH", empty_path.path())
+        .output()
+        .expect("run resume with missing agent");
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("not on PATH"), "{stderr}");
+    let listed_after_missing = run_owned_json(&isolated, &["agent-session".into(), "ls".into()]);
+    assert_eq!(
+        listed_after_missing["agent_sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let after_missing = run_owned_json(
+        &isolated,
+        &["agent-session".into(), "show".into(), id.clone()],
+    )["agent_session"]
+        .clone();
+    assert_eq!(after_missing, before);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let agents_dir = tempfile::tempdir().unwrap();
+        let marker = agents_dir.path().join("agent-args");
+        let release = agents_dir.path().join("release");
+        let script = agents_dir.path().join("claude");
+        let marker_q = marker.to_string_lossy().replace('\'', "'\\''");
+        let release_q = release.to_string_lossy().replace('\'', "'\\''");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$*\" > '{marker_q}'\nwhile [ ! -f '{release_q}' ]; do sleep 0.05; done\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = path_with_prepended(agents_dir.path());
+
+        let daemon2 = Daemon::start_with_setup(None, Some(agents_dir.path()));
+        let ws2 = daemon2.run_json(&["ws", "new", "realpanews"]);
+        let ws2_id = ws2["id"].as_str().unwrap().to_string();
+        let created2 = run_owned_json(
+            &daemon2,
+            &[
+                "agent-session".into(),
+                "start".into(),
+                "--agent".into(),
+                "claude".into(),
+                "--workspace".into(),
+                ws2_id.clone(),
+                "--name".into(),
+                "real source".into(),
+                "--cwd".into(),
+                cwd_str.clone(),
+                "--external-id".into(),
+                "abc-123".into(),
+                "--resumable".into(),
+            ],
+        );
+        let id2 = created2["id"].as_str().unwrap().to_string();
+        daemon2.run_ok(&["agent-session", "event", &id2, "reply", "--text", "done"]);
+        daemon2.run_ok(&["agent-session", "end", &id2, "--outcome", "succeeded"]);
+        let before2 = run_owned_json(
+            &daemon2,
+            &["agent-session".into(), "show".into(), id2.clone()],
+        )["agent_session"]
+            .clone();
+
+        for (subcommand, expected_fragment, forked) in [
+            ("resume", "--resume abc-123", false),
+            ("fork", "--resume abc-123 --fork-session", true),
+        ] {
+            let out = daemon2
+                .cli(&["--json", "agent-session", subcommand, &id2])
+                .env("PATH", &path)
+                .output()
+                .expect("run resume/fork");
+            assert!(
+                out.status.success(),
+                "{subcommand} failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("resume/fork JSON");
+            assert_eq!(report["action"], subcommand);
+            assert_eq!(report["agent_session"], id2);
+            assert_eq!(report["workspace"], ws2_id);
+            assert_eq!(report["forked_session"], forked);
+            assert_eq!(report["source_external_id"], "abc-123");
+            assert_eq!(report["new_external_id"], serde_json::Value::Null);
+            assert_eq!(report["headless_session_untouched"], true);
+            assert!(report["pane"].as_u64().is_some(), "{report}");
+            assert!(report["tab"].as_str().is_some(), "{report}");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(args) = std::fs::read_to_string(&marker)
+                    && !args.is_empty()
+                {
+                    assert_eq!(args, expected_fragment, "{subcommand}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{subcommand} never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = std::fs::remove_file(&marker);
+            let after = run_owned_json(
+                &daemon2,
+                &["agent-session".into(), "show".into(), id2.clone()],
+            )["agent_session"]
+                .clone();
+            assert_eq!(after, before2, "headless summary must stay untouched");
+        }
+        // Two new tabs in the same workspace; the old headless row remains the
+        // only virtual session row.
+        let tree = run_owned_json(&daemon2, &["ws".into(), "tree".into(), ws2_id.clone()]);
+        let tabs = tree["workspace"]["tabs"]
+            .as_array()
+            .or_else(|| tree["tabs"].as_array())
+            .expect("ws tree shape");
+        assert!(tabs.len() >= 1);
+        let listed = run_owned_json(&daemon2, &["agent-session".into(), "ls".into()]);
+        assert_eq!(listed["agent_sessions"].as_array().unwrap().len(), 1);
+        let _ = std::fs::write(&release, "go");
+    }
 }

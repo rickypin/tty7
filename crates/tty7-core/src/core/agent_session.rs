@@ -781,6 +781,144 @@ pub fn agent_session_capacity_available(workspace_retained: usize, daemon_retain
 }
 
 // ---------------------------------------------------------------------------
+// Resume / fork planning
+// ---------------------------------------------------------------------------
+
+/// Which real-pane action a virtual session summary allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentSessionAction {
+    Resume,
+    Fork,
+}
+
+impl AgentSessionAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+/// Why a resume or fork action is disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentSessionActionBlocker {
+    StillRunning,
+    NotResumable,
+    NoExternalId,
+    RemoteWorkspace,
+    RemoteOffline,
+    UnsupportedAgent,
+    UnsupportedFork,
+    InvalidSessionId,
+}
+
+impl AgentSessionActionBlocker {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::StillRunning => "the session is still running",
+            Self::NotResumable => {
+                "the session is not resumable (for example, it ran with --no-session)"
+            }
+            Self::NoExternalId => "the session has no external session id",
+            Self::RemoteWorkspace => "sessions on a remote workspace cannot open a local pane",
+            Self::RemoteOffline => "the remote node is offline",
+            Self::UnsupportedAgent => "this agent has no resume command",
+            Self::UnsupportedFork => "this agent has no fork command",
+            Self::InvalidSessionId => "the external session id cannot be used safely",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentSessionActionBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// The gated command line and directory for opening a real pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSessionActionPlan {
+    pub action: AgentSessionAction,
+    pub agent: CLIAgent,
+    pub command: String,
+    pub cwd: Option<String>,
+}
+
+/// Decide whether a summary may be resumed or forked into a new real pane and
+/// build the agent's own command line. This never touches a running headless
+/// process or mutates the summary.
+pub fn plan_agent_session_action(
+    summary: &AgentSessionSummary,
+    action: AgentSessionAction,
+    remote_workspace: bool,
+    offline: bool,
+    launch_argv: Option<&[String]>,
+) -> Result<AgentSessionActionPlan, AgentSessionActionBlocker> {
+    if offline {
+        return Err(AgentSessionActionBlocker::RemoteOffline);
+    }
+    if remote_workspace {
+        return Err(AgentSessionActionBlocker::RemoteWorkspace);
+    }
+    if !matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost) {
+        return Err(AgentSessionActionBlocker::StillRunning);
+    }
+    if !summary.resumable {
+        return Err(AgentSessionActionBlocker::NotResumable);
+    }
+    let Some(external_id) = summary
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(AgentSessionActionBlocker::NoExternalId);
+    };
+    let agent_key = normalize_agent_key(&summary.agent);
+    let Some(agent) = CLIAgent::from_slug(&agent_key) else {
+        return Err(AgentSessionActionBlocker::UnsupportedAgent);
+    };
+    if agent.resume_command("probe-session-id", None).is_none() {
+        return Err(AgentSessionActionBlocker::UnsupportedAgent);
+    }
+    if launch_argv.is_some_and(|argv| agent.opts_out_of_sessions(argv)) {
+        return Err(AgentSessionActionBlocker::NotResumable);
+    }
+    if action == AgentSessionAction::Fork && agent.fork_command("probe-session-id", None).is_none()
+    {
+        return Err(AgentSessionActionBlocker::UnsupportedFork);
+    }
+    let probe = match action {
+        AgentSessionAction::Resume => agent.resume_command("probe-session-id", launch_argv),
+        AgentSessionAction::Fork => agent.fork_command("probe-session-id", launch_argv),
+    };
+    if probe.is_none() {
+        // A launch line this command builder cannot safely replay is treated
+        // as non-resumable rather than silently dropping the user's flags.
+        return Err(AgentSessionActionBlocker::NotResumable);
+    }
+    let command = match action {
+        AgentSessionAction::Resume => agent.resume_command(external_id, launch_argv),
+        AgentSessionAction::Fork => agent.fork_command(external_id, launch_argv),
+    };
+    let Some(command) = command else {
+        return Err(AgentSessionActionBlocker::InvalidSessionId);
+    };
+    Ok(AgentSessionActionPlan {
+        action,
+        agent,
+        command,
+        cwd: summary
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Pure reducer
 // ---------------------------------------------------------------------------
 
@@ -2736,5 +2874,170 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    fn resumable(agent: &str, external_id: &str, phase: SessionPhase) -> AgentSessionSummary {
+        let mut summary = sample_summary();
+        summary.agent = agent.to_string();
+        summary.external_id = Some(external_id.to_string());
+        summary.resumable = true;
+        summary.phase = phase;
+        summary
+    }
+
+    #[test]
+    fn resume_and_fork_plan_gate_and_build_agent_specific_commands() {
+        let claude = resumable("claude-code", "abc-123", SessionPhase::Ended);
+        let plan =
+            plan_agent_session_action(&claude, AgentSessionAction::Resume, false, false, None)
+                .unwrap();
+        assert_eq!(plan.action, AgentSessionAction::Resume);
+        assert_eq!(plan.agent, CLIAgent::Claude);
+        assert_eq!(plan.command, "claude --resume abc-123");
+        assert_eq!(plan.cwd.as_deref(), Some("/tmp/project"));
+
+        let fork = plan_agent_session_action(&claude, AgentSessionAction::Fork, false, false, None)
+            .unwrap();
+        assert_eq!(fork.action, AgentSessionAction::Fork);
+        assert_eq!(fork.command, "claude --resume abc-123 --fork-session");
+        assert_ne!(plan.command, fork.command);
+
+        let codex = resumable("codex-cli", "0199-x", SessionPhase::Lost);
+        assert_eq!(
+            plan_agent_session_action(&codex, AgentSessionAction::Resume, false, false, None)
+                .unwrap()
+                .command,
+            "codex resume 0199-x"
+        );
+        assert_eq!(
+            plan_agent_session_action(&codex, AgentSessionAction::Fork, false, false, None)
+                .unwrap()
+                .command,
+            "codex fork 0199-x"
+        );
+
+        let pi = resumable("pi", "0199-pi", SessionPhase::Ended);
+        assert_eq!(
+            plan_agent_session_action(&pi, AgentSessionAction::Resume, false, false, None)
+                .unwrap()
+                .command,
+            "pi --session 0199-pi"
+        );
+        assert_eq!(
+            plan_agent_session_action(&pi, AgentSessionAction::Fork, false, false, None)
+                .unwrap_err(),
+            AgentSessionActionBlocker::UnsupportedFork
+        );
+
+        // Configured launch flags replay only on the agent's safe flag subset.
+        let flags: Vec<String> = ["claude", "--model", "opus"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            plan_agent_session_action(
+                &claude,
+                AgentSessionAction::Resume,
+                false,
+                false,
+                Some(&flags)
+            )
+            .unwrap()
+            .command,
+            "claude --model opus --resume abc-123"
+        );
+        // --no-session opts out of saved sessions entirely.
+        let no_session: Vec<String> = ["pi", "--no-session"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            plan_agent_session_action(
+                &pi,
+                AgentSessionAction::Resume,
+                false,
+                false,
+                Some(&no_session)
+            )
+            .unwrap_err(),
+            AgentSessionActionBlocker::NotResumable
+        );
+    }
+
+    #[test]
+    fn resume_and_fork_plan_rejects_every_disabled_state_with_a_reason() {
+        let ended = resumable("claude", "abc-123", SessionPhase::Ended);
+        assert_eq!(
+            plan_agent_session_action(&ended, AgentSessionAction::Resume, true, false, None)
+                .unwrap_err(),
+            AgentSessionActionBlocker::RemoteWorkspace
+        );
+        assert_eq!(
+            plan_agent_session_action(&ended, AgentSessionAction::Resume, false, true, None)
+                .unwrap_err(),
+            AgentSessionActionBlocker::RemoteOffline
+        );
+        for phase in [SessionPhase::Starting, SessionPhase::Running] {
+            assert_eq!(
+                plan_agent_session_action(
+                    &resumable("claude", "abc-123", phase),
+                    AgentSessionAction::Resume,
+                    false,
+                    false,
+                    None
+                )
+                .unwrap_err(),
+                AgentSessionActionBlocker::StillRunning
+            );
+        }
+        let mut not_resumable = ended.clone();
+        not_resumable.resumable = false;
+        assert_eq!(
+            plan_agent_session_action(
+                &not_resumable,
+                AgentSessionAction::Resume,
+                false,
+                false,
+                None
+            )
+            .unwrap_err(),
+            AgentSessionActionBlocker::NotResumable
+        );
+        let mut no_id = ended.clone();
+        no_id.external_id = Some("   ".into());
+        assert_eq!(
+            plan_agent_session_action(&no_id, AgentSessionAction::Resume, false, false, None)
+                .unwrap_err(),
+            AgentSessionActionBlocker::NoExternalId
+        );
+        assert_eq!(
+            plan_agent_session_action(
+                &resumable("aider", "abc-123", SessionPhase::Ended),
+                AgentSessionAction::Resume,
+                false,
+                false,
+                None
+            )
+            .unwrap_err(),
+            AgentSessionActionBlocker::UnsupportedAgent
+        );
+        assert_eq!(
+            plan_agent_session_action(
+                &resumable("claude", "x; rm -rf ~", SessionPhase::Ended),
+                AgentSessionAction::Resume,
+                false,
+                false,
+                None
+            )
+            .unwrap_err(),
+            AgentSessionActionBlocker::InvalidSessionId
+        );
+        assert!(
+            AgentSessionActionBlocker::NotResumable
+                .message()
+                .contains("--no-session")
+        );
+        assert_eq!(AgentSessionAction::Resume.as_str(), "resume");
+        assert_eq!(AgentSessionAction::Fork.as_str(), "fork");
     }
 }

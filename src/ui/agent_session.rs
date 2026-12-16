@@ -2,8 +2,8 @@
 //!
 //! A virtual session is never a tab or a terminal. This module turns the
 //! selected summary and its cached `AgentSessionLog` into a read-only detail
-//! page: header facts, the normalized activity timeline, and the three
-//! explicit actions (go to parent, dismiss, continue in a new pane). Nothing
+//! page: header facts, the normalized activity timeline, and the explicit
+//! actions (go to parent, dismiss, continue or fork in a new pane). Nothing
 //! here owns a PTY, accepts keystrokes, or moves keyboard focus.
 
 use std::path::PathBuf;
@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use gpui::{AnyElement, App, Context, Window, div, prelude::*, px, rems};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
-    ActivityPhase, AgentSessionDecision, AgentSessionEventKind, AgentSessionId,
-    AgentSessionLogEntry, AgentSessionSummary, ParentRef, SessionOutcome, SessionPhase,
-    WaitingKind, agent_supports_hook_decisions, normalize_agent_key, normalize_agent_session_event,
-    normalize_error_message, normalize_prompt, normalize_reply, normalize_title,
-    sanitize_single_line, validate_decision_request_id,
+    ActivityPhase, AgentSessionAction, AgentSessionActionBlocker, AgentSessionDecision,
+    AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry, AgentSessionSummary, ParentRef,
+    SessionOutcome, SessionPhase, WaitingKind, agent_supports_hook_decisions, normalize_agent_key,
+    normalize_agent_session_event, normalize_error_message, normalize_prompt, normalize_reply,
+    normalize_title, plan_agent_session_action, sanitize_single_line, validate_decision_request_id,
 };
 use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
 
@@ -122,6 +122,7 @@ pub(crate) enum AgentSessionResumeBlocker {
     RemoteWorkspace,
     RemoteOffline,
     UnsupportedAgent,
+    UnsupportedFork,
     InvalidSessionId,
 }
 
@@ -134,9 +135,23 @@ impl AgentSessionResumeBlocker {
             Self::RemoteWorkspace => L10nKey::AgentSessionResumeRemote,
             Self::RemoteOffline => L10nKey::AgentSessionResumeOffline,
             Self::UnsupportedAgent => L10nKey::AgentSessionResumeUnsupportedAgent,
+            Self::UnsupportedFork => L10nKey::AgentSessionResumeUnsupportedFork,
             Self::InvalidSessionId => L10nKey::AgentSessionResumeInvalidId,
         };
         t(key).to_string()
+    }
+}
+
+fn map_action_blocker(blocker: AgentSessionActionBlocker) -> AgentSessionResumeBlocker {
+    match blocker {
+        AgentSessionActionBlocker::StillRunning => AgentSessionResumeBlocker::StillRunning,
+        AgentSessionActionBlocker::NotResumable => AgentSessionResumeBlocker::NotResumable,
+        AgentSessionActionBlocker::NoExternalId => AgentSessionResumeBlocker::NoExternalId,
+        AgentSessionActionBlocker::RemoteWorkspace => AgentSessionResumeBlocker::RemoteWorkspace,
+        AgentSessionActionBlocker::RemoteOffline => AgentSessionResumeBlocker::RemoteOffline,
+        AgentSessionActionBlocker::UnsupportedAgent => AgentSessionResumeBlocker::UnsupportedAgent,
+        AgentSessionActionBlocker::UnsupportedFork => AgentSessionResumeBlocker::UnsupportedFork,
+        AgentSessionActionBlocker::InvalidSessionId => AgentSessionResumeBlocker::InvalidSessionId,
     }
 }
 
@@ -221,6 +236,7 @@ pub(crate) struct AgentSessionDetailModel {
     pub timeline: AgentSessionTimelineView,
     pub dismiss: AgentSessionDismissView,
     pub resume: AgentSessionResumeView,
+    pub fork: AgentSessionResumeView,
     pub decision: AgentSessionDecisionView,
 }
 
@@ -382,70 +398,60 @@ pub(crate) fn resume_plan(
 /// Like [`resume_plan`], but also honours the configured launch arguments for
 /// the agent. A launch line carrying `--no-session` (or another flag that opts
 /// out of session persistence) cannot be resumed.
+fn action_plan_for_launch(
+    summary: &AgentSessionSummary,
+    action: AgentSessionAction,
+    remote_workspace: bool,
+    offline: bool,
+    launch_argv: Option<&[String]>,
+) -> Result<AgentSessionResumePlan, AgentSessionResumeBlocker> {
+    let plan = plan_agent_session_action(summary, action, remote_workspace, offline, launch_argv)
+        .map_err(map_action_blocker)?;
+    Ok(AgentSessionResumePlan {
+        agent: plan.agent,
+        command: plan.command,
+        cwd: plan.cwd,
+    })
+}
+
 pub(crate) fn resume_plan_for_launch(
     summary: &AgentSessionSummary,
     remote_workspace: bool,
     offline: bool,
     launch_argv: Option<&[String]>,
 ) -> Result<AgentSessionResumePlan, AgentSessionResumeBlocker> {
-    if offline {
-        return Err(AgentSessionResumeBlocker::RemoteOffline);
-    }
-    if remote_workspace {
-        return Err(AgentSessionResumeBlocker::RemoteWorkspace);
-    }
-    if !matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost) {
-        return Err(AgentSessionResumeBlocker::StillRunning);
-    }
-    if !summary.resumable {
-        return Err(AgentSessionResumeBlocker::NotResumable);
-    }
-    let Some(external_id) = summary
-        .external_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
-        return Err(AgentSessionResumeBlocker::NoExternalId);
-    };
-    let agent_key = normalize_agent_key(&summary.agent);
-    let Some(agent) = CLIAgent::from_slug(&agent_key) else {
-        return Err(AgentSessionResumeBlocker::UnsupportedAgent);
-    };
-    // Distinguish "this agent never resumes" from a launch configuration that
-    // opts out of saved sessions, from an unsafe session id.
-    if agent.resume_command("probe-session-id", None).is_none() {
-        return Err(AgentSessionResumeBlocker::UnsupportedAgent);
-    }
-    if launch_argv.is_some_and(|argv| {
-        agent
-            .resume_command("probe-session-id", Some(argv))
-            .is_none()
-    }) {
-        return Err(AgentSessionResumeBlocker::NotResumable);
-    }
-    let Some(command) = agent.resume_command(external_id, launch_argv) else {
-        return Err(AgentSessionResumeBlocker::InvalidSessionId);
-    };
-    Ok(AgentSessionResumePlan {
-        agent,
-        command,
-        cwd: summary
-            .cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|cwd| !cwd.is_empty())
-            .map(str::to_string),
-    })
+    action_plan_for_launch(
+        summary,
+        AgentSessionAction::Resume,
+        remote_workspace,
+        offline,
+        launch_argv,
+    )
 }
 
-pub(crate) fn resume_view_with_launch(
+pub(crate) fn fork_plan_for_launch(
     summary: &AgentSessionSummary,
     remote_workspace: bool,
     offline: bool,
     launch_argv: Option<&[String]>,
+) -> Result<AgentSessionResumePlan, AgentSessionResumeBlocker> {
+    action_plan_for_launch(
+        summary,
+        AgentSessionAction::Fork,
+        remote_workspace,
+        offline,
+        launch_argv,
+    )
+}
+
+pub(crate) fn action_view_with_launch(
+    summary: &AgentSessionSummary,
+    action: AgentSessionAction,
+    remote_workspace: bool,
+    offline: bool,
+    launch_argv: Option<&[String]>,
 ) -> AgentSessionResumeView {
-    match resume_plan_for_launch(summary, remote_workspace, offline, launch_argv) {
+    match action_plan_for_launch(summary, action, remote_workspace, offline, launch_argv) {
         Ok(plan) => AgentSessionResumeView {
             enabled: true,
             blocker: None,
@@ -459,6 +465,36 @@ pub(crate) fn resume_view_with_launch(
             command: None,
         },
     }
+}
+
+pub(crate) fn resume_view_with_launch(
+    summary: &AgentSessionSummary,
+    remote_workspace: bool,
+    offline: bool,
+    launch_argv: Option<&[String]>,
+) -> AgentSessionResumeView {
+    action_view_with_launch(
+        summary,
+        AgentSessionAction::Resume,
+        remote_workspace,
+        offline,
+        launch_argv,
+    )
+}
+
+pub(crate) fn fork_view_with_launch(
+    summary: &AgentSessionSummary,
+    remote_workspace: bool,
+    offline: bool,
+    launch_argv: Option<&[String]>,
+) -> AgentSessionResumeView {
+    action_view_with_launch(
+        summary,
+        AgentSessionAction::Fork,
+        remote_workspace,
+        offline,
+        launch_argv,
+    )
 }
 
 pub(crate) fn timeline_row(entry: &AgentSessionLogEntry) -> AgentSessionTimelineRow {
@@ -739,6 +775,7 @@ pub(crate) fn detail_view_with_launch(
     let offline = stale || availability == AgentSessionLogAvailability::Offline;
     let dismiss_reason = dismiss_blocker(summary, availability, stale);
     let resume = resume_view_with_launch(summary, remote_workspace, offline, launch_argv);
+    let fork = fork_view_with_launch(summary, remote_workspace, offline, launch_argv);
     let waiting = waiting_line(summary, now_ms);
     let current = summary
         .current
@@ -785,6 +822,7 @@ pub(crate) fn detail_view_with_launch(
             reason: dismiss_reason,
         },
         resume,
+        fork,
         decision: decision_view(summary, availability, stale, None),
     }
 }
@@ -874,6 +912,34 @@ impl Tty7App {
         let launch_argv = CLIAgent::from_slug(&normalize_agent_key(&summary.agent))
             .map(|agent| Self::agent_launch_argv_for(agent, cx));
         let Ok(plan) = resume_plan_for_launch(&summary, remote, offline, launch_argv.as_deref())
+        else {
+            return false;
+        };
+        let cwd = plan.cwd.map(PathBuf::from);
+        let Some(slot) = self.new_tab_slot(cwd, None, window, cx) else {
+            return false;
+        };
+        crate::ui::agent_launch::run_when_ready(&slot, plan.command, cx);
+        true
+    }
+
+    /// Open a brand-new real tab/pane for a capability-gated fork. The old
+    /// headless row and the source agent session are left untouched.
+    pub(crate) fn fork_agent_session_by_id(
+        &mut self,
+        id: AgentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return false;
+        };
+        let remote = WorkspaceStore::remote_ref(cx, self.workspace).is_some();
+        let offline = self.agent_sessions_stale(cx)
+            || self.agent_session_log_availability(cx) == AgentSessionLogAvailability::Offline;
+        let launch_argv = CLIAgent::from_slug(&normalize_agent_key(&summary.agent))
+            .map(|agent| Self::agent_launch_argv_for(agent, cx));
+        let Ok(plan) = fork_plan_for_launch(&summary, remote, offline, launch_argv.as_deref())
         else {
             return false;
         };
@@ -1239,6 +1305,7 @@ impl Tty7App {
         // Actions.
         let dismiss_enabled = model.dismiss.enabled;
         let resume_enabled = model.resume.enabled;
+        let fork_enabled = model.fork.enabled;
         let dismiss_id = id;
         let mut dismiss = action_button(
             "agent-session-dismiss",
@@ -1263,12 +1330,28 @@ impl Tty7App {
                 this.resume_agent_session_by_id(resume_id, window, cx);
             }));
         }
+        let fork_id = id;
+        let mut fork = action_button(
+            "agent-session-fork",
+            t(L10nKey::AgentSessionActionFork).to_string(),
+            fork_enabled,
+            cx,
+        );
+        if fork_enabled {
+            fork = fork.on_click(cx.listener(move |this, _, window, cx| {
+                this.fork_agent_session_by_id(fork_id, window, cx);
+            }));
+        }
         let mut actions = h_flex().flex_wrap().items_center().gap_2().child(dismiss);
         if let Some(reason) = model.dismiss.reason.clone() {
             actions = actions.child(div().text_xs().text_color(muted).child(reason));
         }
         actions = actions.child(resume);
         if let Some(reason) = model.resume.reason.clone() {
+            actions = actions.child(div().text_xs().text_color(muted).child(reason));
+        }
+        actions = actions.child(fork);
+        if let Some(reason) = model.fork.reason.clone() {
             actions = actions.child(div().text_xs().text_color(muted).child(reason));
         }
         header = header.child(actions);
@@ -1988,6 +2071,107 @@ mod tests {
                 "read-only detail must not contain {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn fork_plan_and_detail_action_share_the_gate_and_use_fork_semantics() {
+        let mut claude = summary(51);
+        claude.agent = "claude".into();
+        claude.phase = SessionPhase::Ended;
+        claude.external_id = Some("claude-1".into());
+        claude.resumable = true;
+        assert_eq!(
+            fork_plan_for_launch(&claude, false, false, None)
+                .unwrap()
+                .command,
+            "claude --resume claude-1 --fork-session"
+        );
+        let view = fork_view_with_launch(&claude, false, false, None);
+        assert!(view.enabled);
+        assert!(view.command.as_deref().unwrap().contains("--fork-session"));
+
+        // Agents that only resume have no fork action.
+        let mut pi = claude.clone();
+        pi.agent = "pi".into();
+        pi.external_id = Some("pi-1".into());
+        let view = fork_view_with_launch(&pi, false, false, None);
+        assert!(!view.enabled);
+        assert_eq!(
+            view.blocker,
+            Some(AgentSessionResumeBlocker::UnsupportedFork)
+        );
+        assert!(view.reason.unwrap().contains("fork"));
+
+        // Every shared gate applies to fork too.
+        assert_eq!(
+            fork_plan_for_launch(&claude, true, false, None),
+            Err(AgentSessionResumeBlocker::RemoteWorkspace)
+        );
+        assert_eq!(
+            fork_plan_for_launch(&claude, false, true, None),
+            Err(AgentSessionResumeBlocker::RemoteOffline)
+        );
+        let mut running = claude.clone();
+        running.phase = SessionPhase::Running;
+        assert_eq!(
+            fork_plan_for_launch(&running, false, false, None),
+            Err(AgentSessionResumeBlocker::StillRunning)
+        );
+        let mut not_resumable = claude.clone();
+        not_resumable.resumable = false;
+        assert_eq!(
+            fork_plan_for_launch(&not_resumable, false, false, None),
+            Err(AgentSessionResumeBlocker::NotResumable)
+        );
+        let mut no_id = claude.clone();
+        no_id.external_id = None;
+        assert_eq!(
+            fork_plan_for_launch(&no_id, false, false, None),
+            Err(AgentSessionResumeBlocker::NoExternalId)
+        );
+        let mut qwen = claude.clone();
+        qwen.agent = "qwen".into();
+        qwen.external_id = Some("q-1".into());
+        assert_eq!(
+            fork_plan_for_launch(
+                &qwen,
+                false,
+                false,
+                Some(&["qwen".to_string(), "--no-chat-recording".to_string()])
+            ),
+            Err(AgentSessionResumeBlocker::NotResumable)
+        );
+        let mut unsupported = claude.clone();
+        unsupported.agent = "aider".into();
+        assert_eq!(
+            fork_plan_for_launch(&unsupported, false, false, None),
+            Err(AgentSessionResumeBlocker::UnsupportedAgent)
+        );
+        let mut bad_id = claude.clone();
+        bad_id.external_id = Some("x; rm".into());
+        assert_eq!(
+            fork_plan_for_launch(&bad_id, false, false, None),
+            Err(AgentSessionResumeBlocker::InvalidSessionId)
+        );
+
+        // The detail model exposes a separate fork view alongside resume.
+        let detail = detail_view_with_launch(
+            &claude,
+            1_000,
+            AgentSessionLogAvailability::Supported,
+            false,
+            false,
+            false,
+            &AgentSessionLogStatus::Ready {
+                revision: 1,
+                truncated: false,
+            },
+            None,
+            None,
+        );
+        assert!(detail.resume.enabled);
+        assert!(detail.fork.enabled);
+        assert_ne!(detail.resume.command, detail.fork.command);
     }
 
     #[test]

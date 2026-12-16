@@ -418,8 +418,14 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
     }
     let canonical = canonical.expect("checked above");
 
-    // Shared app-server agents retain the existing pane routing; automatic
-    // Codex child discovery is deliberately not enabled in Phase 1-3.
+    // Shared app-server agents retain the existing pane routing. Automatic
+    // Codex child attribution was evaluated for Phase 4c and stays disabled:
+    // Codex hooks carry a shared app-server session/thread identity and no
+    // per-pane ownership tuple verified against a real Codex runtime/fixture,
+    // so payload shape alone cannot prove that a report belongs to a child
+    // rather than the pane's own Codex. Explicit `tty7 trace --agent codex`
+    // (or `--agent auto` resolving to codex) remains the supported path; do
+    // not enable automatic attribution without a verified real fixture.
     if matches!(canonical, CLIAgent::Codex | CLIAgent::Jcode) {
         return HookRoute::Pane;
     }

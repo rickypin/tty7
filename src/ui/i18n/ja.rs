@@ -2527,6 +2527,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionActionGoToParent => "親へ移動",
         L10nKey::AgentSessionActionDismiss => "破棄",
         L10nKey::AgentSessionActionContinue => "ペインで続ける",
+        L10nKey::AgentSessionActionFork => "ペインでフォーク",
         L10nKey::AgentSessionTimeline => "アクティビティ",
         L10nKey::AgentSessionCurrent => "現在のアクティビティ",
         L10nKey::AgentSessionWaiting => "待機",
@@ -2559,6 +2560,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AgentSessionResumeUnsupportedAgent => {
             "このエージェントには再開コマンドがありません。"
+        }
+        L10nKey::AgentSessionResumeUnsupportedFork => {
+            "このエージェントにはフォークコマンドがありません。"
         }
         L10nKey::AgentSessionResumeInvalidId => "このセッション ID は安全に再開できません。",
         L10nKey::AgentSessionDecisionTitle => "決定",

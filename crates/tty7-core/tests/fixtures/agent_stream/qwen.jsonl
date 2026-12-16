@@ -1,0 +1,7 @@
+{"type":"init","session_id":"qwen-session-001","cwd":"/workspace/qwen","raw_env":"FIXTURE_QWEN_SECRET_DO_NOT_LEAK"}
+{"type":"user","content":"Run the tests"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Running tests now. café"}]}}
+{"type":"tool_call","tool_name":"shell","tool_id":"qwen-tool-1","arguments":{"command":"cargo test","env":{"API_KEY":"FIXTURE_QWEN_SECRET_DO_NOT_LEAK"}}}
+{"type":"tool_result","tool_id":"qwen-tool-1","status":"success","output":"3 passed","metadata":{"token":"FIXTURE_QWEN_SECRET_DO_NOT_LEAK"}}
+{"type":"error","message":"a harmless warning"}
+{"type":"result","status":"success","stats":{"tokens":7},"debug":"FIXTURE_QWEN_SECRET_DO_NOT_LEAK"}

@@ -1,0 +1,7 @@
+{"type":"init","timestamp":"2026-01-01T00:00:00Z","session_id":"gemini-session-001","model":"gemini-fixture","cwd":"/workspace/demo","environment":{"API_KEY":"FIXTURE_GEMINI_SECRET_DO_NOT_LEAK"}}
+{"type":"message","role":"user","content":"List the workspace"}
+{"type":"message","role":"assistant","content":"I will list the directory.","delta":false}
+{"type":"tool_use","tool_name":"run_shell_command","tool_id":"gem-tool-1","parameters":{"command":"ls","env":{"TOKEN":"FIXTURE_GEMINI_SECRET_DO_NOT_LEAK"}}}
+{"type":"tool_result","tool_id":"gem-tool-1","status":"success","output":"README.md","raw":{"cookie":"FIXTURE_GEMINI_SECRET_DO_NOT_LEAK"}}
+{"type":"message","role":"assistant","content":"Only README.md is here. 完成"}
+{"type":"result","status":"success","stats":{"tokens":42},"debug_env":"FIXTURE_GEMINI_SECRET_DO_NOT_LEAK"}

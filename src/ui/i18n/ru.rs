@@ -2545,6 +2545,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionActionGoToParent => "Перейти к родителю",
         L10nKey::AgentSessionActionDismiss => "Удалить",
         L10nKey::AgentSessionActionContinue => "Продолжить в панели",
+        L10nKey::AgentSessionActionFork => "Форк в панели",
         L10nKey::AgentSessionTimeline => "Активность",
         L10nKey::AgentSessionCurrent => "Текущее действие",
         L10nKey::AgentSessionWaiting => "Ожидание",
@@ -2605,6 +2606,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "У этого ожидания нет действительного ID запроса решения."
         }
         L10nKey::AgentSessionDecisionNotWaiting => "Решения доступны только пока сессия ожидает.",
+        L10nKey::AgentSessionResumeUnsupportedFork => "У этого агента нет команды форка.",
         L10nKey::CmdCopyRaw => "Копировать как есть",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "буфер обмена копирование перенос склеить строки claude clipboard copy wrap unwrap join lines raw"

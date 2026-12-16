@@ -191,3 +191,72 @@ fn real_agent_hook_bridge_no_duplicate() {
     let out = trace_pi(&scratch, &pi, &["--name", "hook suppression"], "say hi");
     assert_trace_ran("hook bridge", &out, "{");
 }
+
+#[test]
+#[ignore = "manual real-agent check; set TTY7_REAL_AGENT_TESTS=1"]
+fn real_agent_gemini_trace() {
+    let Some(gemini) = gate("gemini") else {
+        return;
+    };
+    let scratch = Scratch::new();
+    let gemini = gemini.to_string_lossy().into_owned();
+    let out = scratch.trace(&[
+        "--agent",
+        "gemini",
+        "--name",
+        "gemini manual",
+        "--",
+        &gemini,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "say hi",
+    ]);
+    assert_trace_ran("gemini", &out, "{");
+}
+
+#[test]
+#[ignore = "manual real-agent check; set TTY7_REAL_AGENT_TESTS=1"]
+fn real_agent_qwen_trace() {
+    let Some(qwen) = gate("qwen") else {
+        return;
+    };
+    let scratch = Scratch::new();
+    let qwen = qwen.to_string_lossy().into_owned();
+    let out = scratch.trace(&[
+        "--agent",
+        "qwen",
+        "--name",
+        "qwen manual",
+        "--",
+        &qwen,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "say hi",
+    ]);
+    assert_trace_ran("qwen", &out, "{");
+}
+
+#[test]
+#[ignore = "manual real-agent check; set TTY7_REAL_AGENT_TESTS=1"]
+fn real_agent_opencode_trace() {
+    let Some(opencode) = gate("opencode") else {
+        return;
+    };
+    let scratch = Scratch::new();
+    let opencode = opencode.to_string_lossy().into_owned();
+    let out = scratch.trace(&[
+        "--agent",
+        "opencode",
+        "--name",
+        "opencode manual",
+        "--",
+        &opencode,
+        "run",
+        "--format",
+        "json",
+        "say hi",
+    ]);
+    assert_trace_ran("opencode", &out, "{");
+}

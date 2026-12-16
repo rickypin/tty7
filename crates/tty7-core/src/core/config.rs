@@ -480,6 +480,38 @@ pub struct Config {
     /// phase; the switch and its default live here with the rest of the config.
     #[serde(default = "default_true", deserialize_with = "de_lenient_true")]
     pub notify_on_agent_session_waiting: bool,
+    /// Optional local bounded history for virtual agent sessions. Off by
+    /// default; when enabled the daemon writes normalized event summaries to
+    /// private JSONL files under the config directory. Never part of the
+    /// machine tree, summaries, remote sync, or the mobile gateway.
+    #[serde(default, deserialize_with = "de_lenient_false")]
+    pub agent_session_history: bool,
+    /// Maximum retained entries per session history file (clamped 1–1000).
+    #[serde(
+        default = "default_agent_session_history_max_entries",
+        deserialize_with = "de_lenient_agent_session_history_max_entries"
+    )]
+    pub agent_session_history_max_entries: u64,
+    /// Maximum bytes per session history file (clamped 1 KiB–1 MiB).
+    #[serde(
+        default = "default_agent_session_history_max_bytes",
+        deserialize_with = "de_lenient_agent_session_history_max_bytes"
+    )]
+    pub agent_session_history_max_bytes: u64,
+    /// Maximum bytes across all local session history files (clamped
+    /// 4 KiB–64 MiB, and never below the per-session cap).
+    #[serde(
+        default = "default_agent_session_history_max_total_bytes",
+        deserialize_with = "de_lenient_agent_session_history_max_total_bytes"
+    )]
+    pub agent_session_history_max_total_bytes: u64,
+    /// Retention for terminal-session history files in seconds (clamped
+    /// 60–604800).
+    #[serde(
+        default = "default_agent_session_history_ttl_secs",
+        deserialize_with = "de_lenient_agent_session_history_ttl_secs"
+    )]
+    pub agent_session_history_ttl_secs: u64,
     /// Give each pane its own shell history instead of one file every pane
     /// appends to and reads back.
     ///
@@ -902,6 +934,11 @@ impl Default for Config {
             restore_agent_sessions: true,
             virtual_agent_session_ttl_secs: default_virtual_agent_session_ttl_secs(),
             notify_on_agent_session_waiting: true,
+            agent_session_history: false,
+            agent_session_history_max_entries: default_agent_session_history_max_entries(),
+            agent_session_history_max_bytes: default_agent_session_history_max_bytes(),
+            agent_session_history_max_total_bytes: default_agent_session_history_max_total_bytes(),
+            agent_session_history_ttl_secs: default_agent_session_history_ttl_secs(),
             per_pane_history: false,
             quarantined: false,
             servers_unreadable: false,
@@ -1130,6 +1167,25 @@ impl Config {
         self.virtual_agent_session_ttl_secs =
             crate::core::agent_session::clamp_virtual_agent_session_ttl_secs(
                 self.virtual_agent_session_ttl_secs,
+            );
+        self.agent_session_history_max_entries =
+            crate::core::agent_session_history::clamp_history_max_entries(
+                self.agent_session_history_max_entries,
+            ) as u64;
+        self.agent_session_history_max_bytes =
+            crate::core::agent_session_history::clamp_history_max_bytes_per_session(
+                self.agent_session_history_max_bytes,
+            ) as u64;
+        self.agent_session_history_max_total_bytes =
+            crate::core::agent_session_history::clamp_history_max_total_bytes(
+                self.agent_session_history_max_total_bytes,
+            ) as u64;
+        if self.agent_session_history_max_total_bytes < self.agent_session_history_max_bytes {
+            self.agent_session_history_max_total_bytes = self.agent_session_history_max_bytes;
+        }
+        self.agent_session_history_ttl_secs =
+            crate::core::agent_session_history::clamp_history_ttl_secs(
+                self.agent_session_history_ttl_secs,
             );
         self.window_opacity = self
             .window_opacity
@@ -1589,17 +1645,101 @@ fn default_virtual_agent_session_ttl_secs() -> u64 {
     crate::core::agent_session::DEFAULT_VIRTUAL_AGENT_SESSION_TTL_SECS
 }
 
-fn de_lenient_virtual_agent_session_ttl_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+fn default_agent_session_history_max_entries() -> u64 {
+    crate::core::agent_session_history::DEFAULT_HISTORY_MAX_ENTRIES as u64
+}
+
+fn default_agent_session_history_max_bytes() -> u64 {
+    crate::core::agent_session_history::DEFAULT_HISTORY_MAX_BYTES_PER_SESSION as u64
+}
+
+fn default_agent_session_history_max_total_bytes() -> u64 {
+    crate::core::agent_session_history::DEFAULT_HISTORY_MAX_TOTAL_BYTES as u64
+}
+
+fn default_agent_session_history_ttl_secs() -> u64 {
+    crate::core::agent_session_history::DEFAULT_HISTORY_TTL_SECS
+}
+
+fn de_lenient_u64<'de, D>(deserializer: D, name: &str, default: u64) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(
         serde_json::from_value::<u64>(value.clone()).unwrap_or_else(|e| {
-            log::warn!(
-                "ignoring invalid virtual_agent_session_ttl_secs value {value}: {e}; using default"
-            );
-            default_virtual_agent_session_ttl_secs()
+            log::warn!("ignoring invalid {name} value {value}: {e}; using default");
+            default
+        }),
+    )
+}
+
+fn de_lenient_virtual_agent_session_ttl_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_lenient_u64(
+        deserializer,
+        "virtual_agent_session_ttl_secs",
+        default_virtual_agent_session_ttl_secs(),
+    )
+}
+
+fn de_lenient_agent_session_history_max_entries<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_lenient_u64(
+        deserializer,
+        "agent_session_history_max_entries",
+        default_agent_session_history_max_entries(),
+    )
+}
+
+fn de_lenient_agent_session_history_max_bytes<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_lenient_u64(
+        deserializer,
+        "agent_session_history_max_bytes",
+        default_agent_session_history_max_bytes(),
+    )
+}
+
+fn de_lenient_agent_session_history_max_total_bytes<'de, D>(
+    deserializer: D,
+) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_lenient_u64(
+        deserializer,
+        "agent_session_history_max_total_bytes",
+        default_agent_session_history_max_total_bytes(),
+    )
+}
+
+fn de_lenient_agent_session_history_ttl_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_lenient_u64(
+        deserializer,
+        "agent_session_history_ttl_secs",
+        default_agent_session_history_ttl_secs(),
+    )
+}
+
+fn de_lenient_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        serde_json::from_value::<bool>(value.clone()).unwrap_or_else(|e| {
+            log::warn!("ignoring invalid config boolean {value}: {e}; using false");
+            false
         }),
     )
 }
@@ -2407,6 +2547,63 @@ mod tests {
             let (loaded, _) = Config::load_from(&path);
             assert_eq!(loaded.virtual_agent_session_ttl_secs, want, "raw {raw}");
         }
+    }
+
+    #[test]
+    fn local_agent_session_history_settings_are_off_by_default_clamped_and_lenient() {
+        let cfg = Config::default();
+        assert!(!cfg.agent_session_history);
+        assert_eq!(cfg.agent_session_history_max_entries, 200);
+        assert_eq!(cfg.agent_session_history_max_bytes, 64 * 1024);
+        assert_eq!(cfg.agent_session_history_max_total_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.agent_session_history_ttl_secs, 86_400);
+
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.agent_session_history);
+        assert_eq!(cfg.agent_session_history_max_entries, 200);
+
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"agent_session_history":true,"agent_session_history_max_entries":50,"agent_session_history_max_bytes":2048,"agent_session_history_max_total_bytes":8192,"agent_session_history_ttl_secs":120}"#,
+        )
+        .unwrap();
+        cfg.sanitize();
+        assert!(cfg.agent_session_history);
+        assert_eq!(cfg.agent_session_history_max_entries, 50);
+        assert_eq!(cfg.agent_session_history_max_bytes, 2048);
+        assert_eq!(cfg.agent_session_history_max_total_bytes, 8192);
+        assert_eq!(cfg.agent_session_history_ttl_secs, 120);
+
+        let mut low: Config = serde_json::from_str(
+            r#"{"agent_session_history":true,"agent_session_history_max_entries":0,"agent_session_history_max_bytes":1,"agent_session_history_max_total_bytes":1,"agent_session_history_ttl_secs":1}"#,
+        )
+        .unwrap();
+        low.sanitize();
+        assert_eq!(low.agent_session_history_max_entries, 1);
+        assert_eq!(low.agent_session_history_max_bytes, 1024);
+        assert_eq!(low.agent_session_history_max_total_bytes, 4096);
+        assert_eq!(low.agent_session_history_ttl_secs, 60);
+
+        let mut high: Config = serde_json::from_str(
+            r#"{"agent_session_history_max_entries":999999,"agent_session_history_max_bytes":999999999,"agent_session_history_max_total_bytes":999999999,"agent_session_history_ttl_secs":999999999}"#,
+        )
+        .unwrap();
+        high.sanitize();
+        assert_eq!(high.agent_session_history_max_entries, 1000);
+        assert_eq!(high.agent_session_history_max_bytes, 1024 * 1024);
+        assert_eq!(high.agent_session_history_max_total_bytes, 64 * 1024 * 1024);
+        assert_eq!(high.agent_session_history_ttl_secs, 7 * 86_400);
+
+        // Wrong shapes fall back per-key without quarantining the file.
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"agent_session_history":"yes","agent_session_history_max_entries":"x","agent_session_history_max_bytes":[],"agent_session_history_max_total_bytes":{},"agent_session_history_ttl_secs":"x"}"#,
+        )
+        .unwrap();
+        cfg.sanitize();
+        assert!(!cfg.agent_session_history);
+        assert_eq!(cfg.agent_session_history_max_entries, 200);
+        assert_eq!(cfg.agent_session_history_max_bytes, 64 * 1024);
+        assert_eq!(cfg.agent_session_history_max_total_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.agent_session_history_ttl_secs, 86_400);
     }
 
     #[test]

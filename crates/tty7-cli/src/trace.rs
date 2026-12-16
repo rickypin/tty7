@@ -1,7 +1,8 @@
 //! `tty7 trace`: a transparent wrapper that reports a virtual session's
-//! lifecycle. For Pi/Claude/Codex it tees stdout through a stream adapter: the
-//! child's bytes are forwarded immediately and unchanged while a copy is
-//! parsed into normalized events. The generic adapter parses no stdout.
+//! lifecycle. For Pi/Claude/Codex/Gemini/Qwen/OpenCode it tees stdout through
+//! a stream adapter: the child's bytes are forwarded immediately and unchanged
+//! while a copy is parsed into normalized events. The generic adapter parses
+//! no stdout.
 //! Daemon unreachable, an old daemon, or report errors are fail-open.
 
 use std::collections::HashMap;
@@ -33,6 +34,13 @@ const CHILD_POLL: Duration = Duration::from_millis(5);
 /// Read buffer for the tee copy. Output is flushed after every read so a
 /// child that prints a line and then waits is visible immediately.
 const TEE_CHUNK_BYTES: usize = 16 * 1024;
+/// Bounded channel between the stdout tee thread and the reporter loop, so a
+/// child that emits normalized events faster than the daemon accepts them
+/// applies backpressure instead of growing an unbounded queue.
+const TRACE_EVENT_CHANNEL_CAPACITY: usize = 64;
+/// Hard cap on child/subagent rows one trace invocation can create. Failed
+/// starts stay recorded in the map as `None` so they are not retried.
+const MAX_TRACE_SUBAGENTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TraceAdapter {
@@ -40,6 +48,9 @@ pub(crate) enum TraceAdapter {
     Pi,
     Claude,
     Codex,
+    Gemini,
+    Qwen,
+    OpenCode,
 }
 
 impl TraceAdapter {
@@ -49,6 +60,9 @@ impl TraceAdapter {
             TraceAdapter::Pi => "pi",
             TraceAdapter::Claude => "claude",
             TraceAdapter::Codex => "codex",
+            TraceAdapter::Gemini => "gemini",
+            TraceAdapter::Qwen => "qwen",
+            TraceAdapter::OpenCode => "opencode",
         }
     }
 
@@ -58,6 +72,9 @@ impl TraceAdapter {
             TraceAdapter::Pi => Some(AgentStreamAdapterKind::Pi),
             TraceAdapter::Claude => Some(AgentStreamAdapterKind::Claude),
             TraceAdapter::Codex => Some(AgentStreamAdapterKind::Codex),
+            TraceAdapter::Gemini => Some(AgentStreamAdapterKind::Gemini),
+            TraceAdapter::Qwen => Some(AgentStreamAdapterKind::Qwen),
+            TraceAdapter::OpenCode => Some(AgentStreamAdapterKind::OpenCode),
         }
     }
 }
@@ -81,6 +98,9 @@ pub(crate) fn select_trace(
             Some(CLIAgent::Pi) => ("pi".to_string(), TraceAdapter::Pi),
             Some(CLIAgent::Claude) => ("claude".to_string(), TraceAdapter::Claude),
             Some(CLIAgent::Codex) => ("codex".to_string(), TraceAdapter::Codex),
+            Some(CLIAgent::Gemini) => ("gemini".to_string(), TraceAdapter::Gemini),
+            Some(CLIAgent::Qwen) => ("qwen".to_string(), TraceAdapter::Qwen),
+            Some(CLIAgent::OpenCode) => ("opencode".to_string(), TraceAdapter::OpenCode),
             _ => ("generic".to_string(), TraceAdapter::Generic),
         }
     } else {
@@ -93,6 +113,9 @@ pub(crate) fn select_trace(
             "pi" => TraceAdapter::Pi,
             "claude" => TraceAdapter::Claude,
             "codex" => TraceAdapter::Codex,
+            "gemini" => TraceAdapter::Gemini,
+            "qwen" => TraceAdapter::Qwen,
+            "opencode" => TraceAdapter::OpenCode,
             _ => TraceAdapter::Generic,
         };
         (agent, adapter)
@@ -103,6 +126,9 @@ pub(crate) fn select_trace(
             TraceAdapterArg::Pi => TraceAdapter::Pi,
             TraceAdapterArg::Claude => TraceAdapter::Claude,
             TraceAdapterArg::Codex => TraceAdapter::Codex,
+            TraceAdapterArg::Gemini => TraceAdapter::Gemini,
+            TraceAdapterArg::Qwen => TraceAdapter::Qwen,
+            TraceAdapterArg::OpenCode => TraceAdapter::OpenCode,
         })
         .unwrap_or(default_adapter);
     TraceSelection { agent, adapter }
@@ -176,7 +202,8 @@ struct TraceReporter {
     placement: Placement,
     base_identity: AgentSessionIdentity,
     resumable: bool,
-    subagents: HashMap<String, AgentSessionId>,
+    subagents: HashMap<String, Option<AgentSessionId>>,
+    completed_subagents: std::collections::HashSet<String>,
     errors: Vec<String>,
     enabled: bool,
     main_ended: bool,
@@ -190,6 +217,7 @@ impl TraceReporter {
             base_identity: started.identity,
             resumable,
             subagents: HashMap::new(),
+            completed_subagents: std::collections::HashSet::new(),
             errors: Vec::new(),
             enabled: true,
             main_ended: false,
@@ -217,7 +245,11 @@ impl TraceReporter {
                 );
             }
             AgentStreamEvent::SubagentStop { agent_id, outcome } => {
+                if self.completed_subagents.contains(&agent_id) {
+                    return;
+                }
                 if let Some(id) = self.ensure_subagent(backend, &agent_id) {
+                    self.completed_subagents.insert(agent_id);
                     self.report_end(backend, id, outcome);
                 }
             }
@@ -294,6 +326,12 @@ impl TraceReporter {
         title: Option<&str>,
         cwd: Option<&str>,
     ) -> Option<AgentSessionId> {
+        if let Some(existing) = self.subagents.get(agent_id) {
+            return *existing;
+        }
+        if self.subagents.len() >= MAX_TRACE_SUBAGENTS {
+            return None;
+        }
         let parent = match session_id {
             Some(native) => match self.base_identity.external_id.as_deref() {
                 Some(main_native) if main_native == native => {
@@ -308,7 +346,7 @@ impl TraceReporter {
             .or_else(|| self.base_identity.external_id.clone());
         let identity = AgentSessionIdentity {
             parent,
-            agent: "claude".to_string(),
+            agent: self.base_identity.agent.clone(),
             external_id,
             external_sub_id: Some(agent_id.to_string()),
             instance: None,
@@ -318,6 +356,7 @@ impl TraceReporter {
             Err(error) => {
                 self.errors
                     .push(format!("invalid trace subagent identity: {error}"));
+                self.subagents.insert(agent_id.to_string(), None);
                 return None;
             }
         };
@@ -333,11 +372,8 @@ impl TraceReporter {
             capabilities: Default::default(),
             reported_by: ReportedBy::Trace,
         };
-        match backend.control(ControlRequest::AgentSessionReport { report }) {
-            Ok(ReplyOk::AgentSessionReport(ack)) => {
-                self.subagents.insert(agent_id.to_string(), ack.id);
-                Some(ack.id)
-            }
+        let result = match backend.control(ControlRequest::AgentSessionReport { report }) {
+            Ok(ReplyOk::AgentSessionReport(ack)) => Some(ack.id),
             Ok(other) => {
                 self.errors.push(format!(
                     "the server answered AgentSessionReport with {other:?}"
@@ -349,7 +385,11 @@ impl TraceReporter {
                     .push(format!("reporting trace subagent start: {error:#}"));
                 None
             }
-        }
+        };
+        // Remember failed starts as None so repeated events for the same
+        // agent_id do not retry the control request forever.
+        self.subagents.insert(agent_id.to_string(), result);
+        result
     }
 
     fn ensure_subagent(
@@ -357,10 +397,27 @@ impl TraceReporter {
         backend: &mut dyn Backend,
         agent_id: &str,
     ) -> Option<AgentSessionId> {
-        if let Some(id) = self.subagents.get(agent_id) {
-            return Some(*id);
+        if let Some(existing) = self.subagents.get(agent_id) {
+            return *existing;
         }
         self.start_subagent(backend, agent_id, None, None, None)
+    }
+
+    /// Close any child row that never received its own `SubagentStop` when
+    /// the main process ends, with the unknown outcome.
+    fn finish_open_subagents(&mut self, backend: &mut dyn Backend) {
+        let open: Vec<(String, AgentSessionId)> = self
+            .subagents
+            .iter()
+            .filter_map(|(agent_id, id)| {
+                let id = (*id)?;
+                (!self.completed_subagents.contains(agent_id)).then(|| (agent_id.clone(), id))
+            })
+            .collect();
+        for (agent_id, id) in open {
+            self.completed_subagents.insert(agent_id);
+            self.report_end(backend, id, SessionOutcome::Unknown);
+        }
     }
 
     fn report_event(
@@ -401,6 +458,7 @@ impl TraceReporter {
                 return;
             }
             self.main_ended = true;
+            self.finish_open_subagents(backend);
         }
         if let Err(error) = report_trace_end(backend, id, outcome) {
             self.errors.push(format!("reporting trace end: {error:#}"));
@@ -483,7 +541,7 @@ pub(crate) fn trace(
     let mut reader = None;
     if let Some(kind) = stream_kind {
         let mut stdout = child.stdout.take().expect("piped child stdout is present");
-        let (tx, rx) = mpsc::channel::<TraceStreamMsg>();
+        let (tx, rx) = mpsc::sync_channel::<TraceStreamMsg>(TRACE_EVENT_CHANNEL_CAPACITY);
         let mut adapter = AgentStreamAdapter::new(kind);
         let handle = thread::Builder::new()
             .name("tty7-trace-tee".into())
@@ -678,7 +736,7 @@ fn empty_report() -> Report {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn report_trace_start(
     args: &TraceArgs,
     parent: Option<&ParentRef>,
@@ -860,6 +918,11 @@ mod tests {
             (vec!["/usr/bin/claude"], "claude", TraceAdapter::Claude),
             (vec!["claude-code"], "claude", TraceAdapter::Claude),
             (vec!["codex-cli", "exec"], "codex", TraceAdapter::Codex),
+            (vec!["gemini", "-p"], "gemini", TraceAdapter::Gemini),
+            (vec!["gemini-cli"], "gemini", TraceAdapter::Gemini),
+            (vec!["qwen", "-p"], "qwen", TraceAdapter::Qwen),
+            (vec!["qwen-code"], "qwen", TraceAdapter::Qwen),
+            (vec!["opencode", "run"], "opencode", TraceAdapter::OpenCode),
             (
                 vec!["node", "/opt/claude/cli.js"],
                 "claude",
@@ -887,6 +950,9 @@ mod tests {
             ("Claude-Code", "claude", TraceAdapter::Claude),
             ("codex-cli", "codex", TraceAdapter::Codex),
             ("pi", "pi", TraceAdapter::Pi),
+            ("gemini-cli", "gemini", TraceAdapter::Gemini),
+            ("qwen-code", "qwen", TraceAdapter::Qwen),
+            ("opencode", "opencode", TraceAdapter::OpenCode),
             ("generic", "generic", TraceAdapter::Generic),
             ("cursor-agent", "cursor", TraceAdapter::Generic),
             ("My-Agent", "my-agent", TraceAdapter::Generic),
@@ -1077,6 +1143,118 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("could not reach"), "{err}");
         assert!(backend.control_calls.is_empty());
+    }
+
+    #[test]
+    fn trace_reporter_ends_open_subagents_unknown_and_does_not_retry_failed_starts() {
+        use tty7_core::core::agent_session::{AgentSessionEventKind, SessionOutcome};
+        use tty7_core::core::agent_stream::{AgentStreamEvent, AgentStreamTarget};
+
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let selection = TraceSelection {
+            agent: "claude".into(),
+            adapter: TraceAdapter::Claude,
+        };
+        let (mut reporter, main_id) = test_reporter(&mut backend, &selection, None, None);
+        let child_id = AgentSessionId::new();
+        let ack = |id, revision| {
+            ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id,
+                revision,
+                created: false,
+                applied: true,
+            })
+        };
+        backend.replies.push_back(ack(child_id, 2)); // subagent start
+        backend.replies.push_back(ack(child_id, 3)); // subagent event
+        backend.replies.push_back(ack(child_id, 4)); // auto subagent End
+        backend.replies.push_back(ack(main_id, 5)); // main End
+
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::SubagentStart {
+                session_id: None,
+                agent_id: "child-open".into(),
+                agent_type: Some("Explore".into()),
+                cwd: None,
+            },
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::subagent(
+                "child-open",
+                AgentSessionEventKind::Prompt {
+                    text: "work".into(),
+                },
+            ),
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::main(AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            }),
+        );
+        let reports: Vec<_> = backend
+            .control_calls
+            .iter()
+            .filter_map(|req| match req {
+                ControlRequest::AgentSessionReport { report } => Some(report),
+                _ => None,
+            })
+            .collect();
+        assert!(reports.iter().any(|report| matches!(
+            report,
+            AgentSessionReport::End {
+                id,
+                outcome: SessionOutcome::Unknown,
+                ..
+            } if *id == child_id
+        )));
+        assert!(matches!(
+            reports.last(),
+            Some(AgentSessionReport::End {
+                id,
+                outcome: SessionOutcome::Succeeded,
+                ..
+            }) if *id == main_id
+        ));
+
+        // A failed subagent Start is remembered as None: later events for the
+        // same agent_id must not retry the control request.
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        let (mut reporter, _) = test_reporter(&mut backend, &selection, None, None);
+        backend.replies.push_back(ReplyOk::Unit); // wrong reply for Start
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::SubagentStart {
+                session_id: None,
+                agent_id: "child-failed".into(),
+                agent_type: None,
+                cwd: None,
+            },
+        );
+        let after_failure = backend.control_calls.len();
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::Event {
+                target: AgentStreamTarget::Subagent {
+                    agent_id: "child-failed".into(),
+                },
+                kind: AgentSessionEventKind::TurnDone,
+            },
+        );
+        reporter.handle_event(
+            &mut backend,
+            AgentStreamEvent::SubagentStop {
+                agent_id: "child-failed".into(),
+                outcome: SessionOutcome::Failed,
+            },
+        );
+        assert_eq!(
+            backend.control_calls.len(),
+            after_failure,
+            "failed subagent start must not be retried"
+        );
     }
 
     #[test]

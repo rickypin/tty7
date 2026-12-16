@@ -453,15 +453,16 @@ pub struct TraceArgs {
         long,
         value_name = "NAME",
         default_value = "auto",
-        help = "auto | generic | pi | claude | codex | <other slug>; auto detects the wrapped \
-                command, otherwise falls back to generic"
+        help = "auto | generic | pi | claude | codex | gemini | qwen | opencode | <other \
+                slug>; auto detects the wrapped command, otherwise falls back to generic"
     )]
     pub agent: String,
 
     #[arg(
         long,
         value_name = "NAME",
-        help = "generic | pi | claude | codex; overrides the adapter chosen from --agent"
+        help = "generic | pi | claude | codex | gemini | qwen | opencode; overrides the \
+                adapter chosen from --agent"
     )]
     pub adapter: Option<TraceAdapterArg>,
 
@@ -541,6 +542,10 @@ pub enum TraceAdapterArg {
     Pi,
     Claude,
     Codex,
+    Gemini,
+    Qwen,
+    #[value(name = "opencode")]
+    OpenCode,
 }
 
 #[derive(Debug, Subcommand)]
@@ -560,8 +565,14 @@ pub enum AgentSessionCmd {
     #[command(about = "Show one virtual agent session")]
     Show(AgentSessionShowArgs),
 
-    #[command(about = "Read one virtual agent session's in-memory event log")]
+    #[command(about = "Read one virtual agent session's in-memory event log or local history")]
     Log(AgentSessionLogArgs),
+
+    #[command(about = "Open a new real pane that resumes a resumable virtual session")]
+    Resume(AgentSessionActionArgs),
+
+    #[command(about = "Open a new real pane that forks a resumable virtual session")]
+    Fork(AgentSessionActionArgs),
 
     #[command(about = "Dismiss an ended or lost virtual agent session")]
     Dismiss(AgentSessionDismissArgs),
@@ -725,6 +736,19 @@ pub struct AgentSessionLogArgs {
         help = "Newest N entries (1..=200); all when omitted"
     )]
     pub limit: Option<u32>,
+
+    #[arg(
+        long,
+        visible_alias = "history",
+        help = "Read the bounded local history file instead of the daemon's in-memory ring"
+    )]
+    pub local: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionActionArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
 }
 
 #[derive(Debug, Args)]

@@ -2285,6 +2285,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionActionGoToParent => "回到父级",
         L10nKey::AgentSessionActionDismiss => "移除",
         L10nKey::AgentSessionActionContinue => "在窗格中继续",
+        L10nKey::AgentSessionActionFork => "在窗格中 Fork",
         L10nKey::AgentSessionTimeline => "活动",
         L10nKey::AgentSessionCurrent => "当前活动",
         L10nKey::AgentSessionWaiting => "等待",
@@ -2323,6 +2324,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionUnsupportedKind => "此处只能回答权限和问题等待。",
         L10nKey::AgentSessionDecisionMissingRequestId => "此等待没有有效的决定请求 ID。",
         L10nKey::AgentSessionDecisionNotWaiting => "仅在会话等待时才能作出决定。",
+        L10nKey::AgentSessionResumeUnsupportedFork => "此代理没有 fork 命令。",
         L10nKey::CmdCopyRaw => "原样复制",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "剪贴板 复制 折行 合并 clipboard copy wrap unwrap join lines claude raw"

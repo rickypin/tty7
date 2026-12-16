@@ -21,6 +21,10 @@ use crate::core::agent_session::{
     clamp_virtual_agent_session_ttl_secs, initial_agent_session_title, normalize_agent_key,
     normalize_title, validate_agent_session_path, validate_decision_request_id,
 };
+use crate::core::agent_session_history::{
+    AgentSessionHistorySettings, AgentSessionHistoryState, AgentSessionHistoryStore,
+    HISTORY_DIR_NAME,
+};
 use crate::core::cli_agent::AgentStatus;
 use crate::core::config::Config;
 use crate::core::group_key::{AutoKey, pinned_folder_for};
@@ -253,6 +257,7 @@ pub struct AgentSessionRegistry {
     store: Arc<MachineStore>,
     ttl_ms: u64,
     notify_on_waiting: bool,
+    history: Option<AgentSessionHistoryStore>,
     clock: AgentSessionClock,
     decision_limits: AgentDecisionLimits,
     inner: Mutex<Inner>,
@@ -272,14 +277,28 @@ impl AgentSessionRegistry {
         Self::with_clock_and_settings(store, ttl_secs, true, clock)
     }
 
-    /// Daemon startup defaults: TTL and notification switch read leniently
-    /// from the config file.
+    /// Daemon startup defaults: TTL, notification switch, and optional local
+    /// history settings read leniently from the config file.
     pub fn from_config(store: Arc<MachineStore>) -> Arc<Self> {
         let cfg = Config::load();
-        Self::with_clock_and_settings(
+        let history_settings = AgentSessionHistorySettings::from_values(
+            cfg.agent_session_history,
+            cfg.agent_session_history_max_entries,
+            cfg.agent_session_history_max_bytes,
+            cfg.agent_session_history_max_total_bytes,
+            cfg.agent_session_history_ttl_secs,
+        );
+        let history = if history_settings.enabled {
+            crate::core::config::config_path(HISTORY_DIR_NAME)
+                .map(|dir| AgentSessionHistoryStore::new(dir, history_settings.clone()))
+        } else {
+            None
+        };
+        Self::with_clock_and_settings_and_history(
             store,
             cfg.virtual_agent_session_ttl_secs,
             cfg.notify_on_agent_session_waiting,
+            history,
             system_now_ms,
         )
     }
@@ -293,10 +312,11 @@ impl AgentSessionRegistry {
     where
         F: Fn() -> u64 + Send + Sync + 'static,
     {
-        Self::with_clock_and_settings_and_limits(
+        Self::with_clock_and_settings_and_limits_and_history(
             store,
             ttl_secs,
             notify_on_waiting,
+            None,
             clock,
             AgentDecisionLimits::default(),
         )
@@ -312,12 +332,54 @@ impl AgentSessionRegistry {
     where
         F: Fn() -> u64 + Send + Sync + 'static,
     {
+        Self::with_clock_and_settings_and_limits_and_history(
+            store,
+            ttl_secs,
+            notify_on_waiting,
+            None,
+            clock,
+            decision_limits,
+        )
+    }
+
+    pub fn with_clock_and_settings_and_history<F>(
+        store: Arc<MachineStore>,
+        ttl_secs: u64,
+        notify_on_waiting: bool,
+        history: Option<AgentSessionHistoryStore>,
+        clock: F,
+    ) -> Arc<Self>
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        Self::with_clock_and_settings_and_limits_and_history(
+            store,
+            ttl_secs,
+            notify_on_waiting,
+            history,
+            clock,
+            AgentDecisionLimits::default(),
+        )
+    }
+
+    pub fn with_clock_and_settings_and_limits_and_history<F>(
+        store: Arc<MachineStore>,
+        ttl_secs: u64,
+        notify_on_waiting: bool,
+        history: Option<AgentSessionHistoryStore>,
+        clock: F,
+        decision_limits: AgentDecisionLimits,
+    ) -> Arc<Self>
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
         let clock: AgentSessionClock = Arc::new(clock);
         let ttl_secs = clamp_virtual_agent_session_ttl_secs(ttl_secs);
         let registry = Arc::new(Self {
             store: Arc::clone(&store),
             ttl_ms: ttl_secs.saturating_mul(1000),
             notify_on_waiting,
+            history,
             clock,
             decision_limits,
             inner: Mutex::new(Inner {
@@ -365,6 +427,8 @@ impl AgentSessionRegistry {
                 log::warn!("could not mark agent session {id} lost at startup: {e}");
             }
         }
+
+        self.sweep_history(now);
 
         let machine = store.machine();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,6 +528,7 @@ impl AgentSessionRegistry {
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
+            self.forget_history(id);
             remove_session_state(inner, id);
         }
 
@@ -471,11 +536,13 @@ impl AgentSessionRegistry {
         for (_workspace, id) in expired {
             match self.store.remove_agent_session(id, None) {
                 Ok(_) => {
+                    self.forget_history(id);
                     remove_session_state(inner, id);
                     removed.push(id);
                 }
                 Err(e) => {
                     if e.kind() == std::io::ErrorKind::NotFound {
+                        self.forget_history(id);
                         remove_session_state(inner, id);
                     } else {
                         log::warn!("could not expire agent session {id}: {e}");
@@ -483,6 +550,7 @@ impl AgentSessionRegistry {
                 }
             }
         }
+        self.sweep_history(now_ms);
         removed
     }
 
@@ -539,6 +607,9 @@ impl AgentSessionRegistry {
                         &mut notifications,
                     )?,
                 };
+                if ack.applied || ack.created {
+                    self.persist_history_locked(&inner, ack.id);
+                }
                 drop(inner);
                 ack
             }
@@ -551,6 +622,9 @@ impl AgentSessionRegistry {
                 self.sweep_locked(&mut inner, now);
                 let ack =
                     self.event_locked(&mut inner, id, event, reported_by, now, &mut notifications)?;
+                if ack.applied {
+                    self.persist_history_locked(&inner, ack.id);
+                }
                 drop(inner);
                 ack
             }
@@ -571,6 +645,9 @@ impl AgentSessionRegistry {
                     now,
                     &mut notifications,
                 )?;
+                if ack.applied {
+                    self.persist_history_locked(&inner, ack.id);
+                }
                 drop(inner);
                 ack
             }
@@ -1122,6 +1199,7 @@ impl AgentSessionRegistry {
                 AgentSessionError::internal(e.to_string())
             }
         })?;
+        self.forget_history(id);
         remove_session_state(&mut inner, id);
         Ok(())
     }
@@ -1137,6 +1215,7 @@ impl AgentSessionRegistry {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
+            self.forget_history(id);
             remove_session_state(&mut inner, id);
         }
     }
@@ -1508,6 +1587,49 @@ impl AgentSessionRegistry {
         for (_, pending) in pending {
             pending.slot.resolve(None);
         }
+    }
+
+    fn persist_history_locked(&self, inner: &Inner, id: AgentSessionId) {
+        let Some(history) = self.history.as_ref() else {
+            return;
+        };
+        let Some(entries) = inner.rings.get(&id) else {
+            return;
+        };
+        if let Err(e) = history.write_session(id, entries) {
+            log::warn!("could not write local history for agent session {id}: {e}");
+        }
+    }
+
+    fn forget_history(&self, id: AgentSessionId) {
+        if let Some(history) = self.history.as_ref() {
+            history.remove_session(id);
+        }
+    }
+
+    fn sweep_history(&self, now_ms: u64) {
+        let Some(history) = self.history.as_ref() else {
+            return;
+        };
+        let machine = self.store.machine();
+        let mut states = HashMap::new();
+        for ws in &machine.workspaces {
+            for summary in &ws.agent_sessions {
+                let state = match summary.phase {
+                    SessionPhase::Ended => AgentSessionHistoryState::Terminal {
+                        since_ms: summary.ended_at.unwrap_or(summary.last_activity_at),
+                    },
+                    SessionPhase::Lost => AgentSessionHistoryState::Terminal {
+                        since_ms: summary.lost_at.unwrap_or(summary.last_activity_at),
+                    },
+                    SessionPhase::Starting | SessionPhase::Running => {
+                        AgentSessionHistoryState::Active
+                    }
+                };
+                states.insert(summary.id, state);
+            }
+        }
+        history.sweep(&states, now_ms);
     }
 
     /// Start the 30-second background sweep. The thread ends once the registry
@@ -3676,6 +3798,200 @@ mod tests {
         assert_eq!(
             registry.await_decision(wait),
             Some(AgentSessionDecision::Deny)
+        );
+    }
+
+    #[test]
+    fn optional_history_is_off_by_default_writes_nothing_and_stays_out_of_the_machine_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "one");
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let history_dir = dir.path().join("history-disabled");
+        let registry = AgentSessionRegistry::with_clock_and_settings_and_history(
+            Arc::clone(&store),
+            60,
+            true,
+            None,
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.load(Ordering::SeqCst)
+            },
+        );
+        let host = LocalHost::shared();
+        let ack = registry
+            .report(
+                start_report(identity("claude", Some("ext-1"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        event(
+            &registry,
+            ack.id,
+            AgentSessionEventKind::Prompt {
+                text: "SECRET_PROMPT_SHOULD_NOT_HIT_DISK".into(),
+            },
+        );
+        end(&registry, ack.id, SessionOutcome::Succeeded, None);
+        assert!(
+            !history_dir.exists(),
+            "disabled history must not create files or directories"
+        );
+        let machine = std::fs::read_to_string(dir.path().join("machine.json")).unwrap();
+        assert!(!machine.contains("SECRET_PROMPT_SHOULD_NOT_HIT_DISK"));
+        assert!(!machine.contains("\"entries\""));
+    }
+
+    #[test]
+    fn enabled_history_follows_reports_dismissal_ttl_restart_and_never_copies_summaries() {
+        use crate::core::agent_session_history::{
+            AgentSessionHistorySettings, AgentSessionHistoryStore,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "one");
+        let clock = Arc::new(AtomicU64::new(5_000));
+        let history_dir = dir.path().join("history-enabled");
+        let history = AgentSessionHistoryStore::new(
+            history_dir.clone(),
+            AgentSessionHistorySettings::from_values(true, 50, 64 * 1024, 1024 * 1024, 60),
+        );
+        let registry = AgentSessionRegistry::with_clock_and_settings_and_history(
+            Arc::clone(&store),
+            60,
+            true,
+            Some(history.clone()),
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.load(Ordering::SeqCst)
+            },
+        );
+        let host = LocalHost::shared();
+        let ack = registry
+            .report(
+                start_report(identity("claude", Some("ext-history"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        event(
+            &registry,
+            ack.id,
+            AgentSessionEventKind::Prompt {
+                text: "hello private world".into(),
+            },
+        );
+        event(
+            &registry,
+            ack.id,
+            AgentSessionEventKind::Reply {
+                text: "done".into(),
+            },
+        );
+        end(&registry, ack.id, SessionOutcome::Succeeded, None);
+        let path = history.path_for(ack.id);
+        assert!(path.is_file());
+        let entries = history.read_session(ack.id).unwrap();
+        assert_eq!(entries.len(), 4, "start, prompt, reply, end");
+        assert_eq!(
+            entries[1].event,
+            AgentSessionEventKind::Prompt {
+                text: "hello private world".into()
+            }
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&history_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let machine = std::fs::read_to_string(dir.path().join("machine.json")).unwrap();
+        assert!(!machine.contains("hello private world"));
+        assert!(!machine.contains("\"entries\""));
+
+        // Disabled after the fact: reads/cleanup still work without adding
+        // anything to summaries or the machine tree.
+        let another = registry
+            .report(
+                start_report(identity("pi", Some("ext-dismiss"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        event(&registry, another.id, AgentSessionEventKind::TurnDone);
+        end(&registry, another.id, SessionOutcome::Succeeded, None);
+        assert!(history.path_for(another.id).is_file());
+        registry.dismiss(another.id).unwrap();
+        assert!(
+            !history.path_for(another.id).exists(),
+            "dismiss removes history"
+        );
+
+        // Restart: ended history kept within TTL; active rows become lost and
+        // keep their history until the TTL from lost_at.
+        let active = registry
+            .report(
+                start_report(identity("pi", Some("ext-active"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        event(&registry, active.id, AgentSessionEventKind::TurnDone);
+        clock.store(10_000, Ordering::SeqCst);
+        let restarted = AgentSessionRegistry::with_clock_and_settings_and_history(
+            Arc::clone(&store),
+            60,
+            true,
+            Some(history.clone()),
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.load(Ordering::SeqCst)
+            },
+        );
+        assert!(
+            history.path_for(ack.id).is_file(),
+            "ended history survives restart"
+        );
+        assert!(
+            history.path_for(active.id).is_file(),
+            "lost history survives restart"
+        );
+        assert!(matches!(
+            store.agent_session(active.id).unwrap().phase,
+            SessionPhase::Lost
+        ));
+
+        // Orphan file (no summary) is removed at the next sweep.
+        let orphan_id: AgentSessionId = "00000000-0000-4000-8000-000000000099".parse().unwrap();
+        let orphan_entries = vec![AgentSessionLogEntry {
+            seq: 1,
+            at_ms: 10_000,
+            event: AgentSessionEventKind::Start,
+        }];
+        history.write_session(orphan_id, &orphan_entries).unwrap();
+        clock.store(66_000, Ordering::SeqCst);
+        restarted.sweep_expired_at(66_000);
+        assert!(!history.path_for(orphan_id).exists(), "orphan removed");
+        assert!(
+            !history.path_for(ack.id).exists(),
+            "ended history past TTL removed"
+        );
+        assert!(
+            history.path_for(active.id).exists(),
+            "lost history measured from lost_at, not ended time"
+        );
+        clock.store(70_000, Ordering::SeqCst);
+        restarted.sweep_expired_at(70_000);
+        assert!(
+            !history.path_for(active.id).exists(),
+            "lost history past TTL removed"
         );
     }
 }

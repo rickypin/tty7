@@ -248,7 +248,9 @@ impl CLIAgent {
         }
     }
 
-    fn opts_out_of_sessions(self, argv: &[String]) -> bool {
+    /// Whether a launch argv opts out of saved sessions (for example Pi's
+    /// `--no-session`), leaving nothing for resume or fork to reopen.
+    pub fn opts_out_of_sessions(self, argv: &[String]) -> bool {
         let ephemeral: &[&str] = match self {
             CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent => &["--no-session"],
             // "Do not save conversation history" — nothing is persisted, so

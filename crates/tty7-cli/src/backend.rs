@@ -36,6 +36,21 @@ pub trait Backend {
 
     fn spawn_shell(&mut self, workspace: WorkspaceId, cwd: Option<String>) -> Result<u64>;
 
+    /// Spawn a new pane that runs `command` directly (program + args, no
+    /// shell keystrokes typed into an existing pane). Used by resume/fork.
+    fn spawn_command(
+        &mut self,
+        workspace: WorkspaceId,
+        cwd: Option<String>,
+        command: &str,
+    ) -> Result<u64>;
+
+    /// Whether this backend addresses a linked remote machine rather than the
+    /// local daemon. Resume/fork only open local panes.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()>;
 
     /// The pane's replay: the newest segment, or every one with `scrollback`.
@@ -96,6 +111,8 @@ pub mod mock {
         pub replies: VecDeque<ReplyOk>,
         pub control_calls: Vec<ControlRequest>,
         pub spawned: Vec<(WorkspaceId, Option<String>)>,
+        pub spawned_commands: Vec<(WorkspaceId, Option<String>, String, Vec<String>)>,
+        pub remote: bool,
         pub next_spawn_id: u64,
         pub sent: Vec<(u64, Vec<u8>)>,
         pub captured: Vec<(u64, bool)>,
@@ -128,6 +145,8 @@ pub mod mock {
                 replies: VecDeque::new(),
                 control_calls: Vec::new(),
                 spawned: Vec::new(),
+                spawned_commands: Vec::new(),
+                remote: false,
                 next_spawn_id: 6,
                 sent: Vec::new(),
                 captured: Vec::new(),
@@ -206,6 +225,27 @@ pub mod mock {
             let id = self.next_spawn_id;
             self.next_spawn_id += 1;
             Ok(id)
+        }
+
+        fn spawn_command(
+            &mut self,
+            workspace: WorkspaceId,
+            cwd: Option<String>,
+            command: &str,
+        ) -> Result<u64> {
+            let mut argv = tty7_core::core::cli_agent::command_argv(command);
+            if argv.is_empty() {
+                anyhow::bail!("empty command");
+            }
+            let program = argv.remove(0);
+            self.spawned_commands.push((workspace, cwd, program, argv));
+            let id = self.next_spawn_id;
+            self.next_spawn_id += 1;
+            Ok(id)
+        }
+
+        fn is_remote(&self) -> bool {
+            self.remote
         }
 
         fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()> {

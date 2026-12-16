@@ -2451,6 +2451,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionActionGoToParent => "Go to parent",
         L10nKey::AgentSessionActionDismiss => "Dismiss",
         L10nKey::AgentSessionActionContinue => "Continue in a pane",
+        L10nKey::AgentSessionActionFork => "Fork into a pane",
         L10nKey::AgentSessionTimeline => "Activity",
         L10nKey::AgentSessionCurrent => "Current activity",
         L10nKey::AgentSessionWaiting => "Waiting",
@@ -2511,6 +2512,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionDecisionNotWaiting => {
             "Decisions are only available while the session is waiting."
         }
+        L10nKey::AgentSessionResumeUnsupportedFork => "This agent has no fork command.",
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"
