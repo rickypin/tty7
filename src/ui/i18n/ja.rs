@@ -2478,6 +2478,17 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "全文を表示",
         L10nKey::GitHubShowHiddenComments => "ほか {count} 件のコメントを表示",
         L10nKey::GitHubShowAllReviewers => "{count} 人のレビュアーをすべて表示",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => {
+            "このサーバーは仮想エージェントセッションに対応していません。"
+        }
+        L10nKey::AgentSessionLogOffline => {
+            "リモートノードがオフラインです。最後に同期した要約を表示しています。ログは利用できません。"
+        }
+        L10nKey::AgentSessionLogLoading => "タイムラインを読み込み中…",
+        L10nKey::AgentSessionLogError => "タイムラインを読み込めませんでした：{error}",
+        L10nKey::AgentSessionLogEmpty => "このセッションのタイムラインは保持されていません。",
+        L10nKey::AgentSessionLogOlderDropped => "古いイベントは破棄されました。",
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"

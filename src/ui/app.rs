@@ -15,7 +15,8 @@ use crate::core::config::{
     ShellConfig, TabBarPosition, WindowBackdrop,
 };
 use crate::core::session::{
-    Session, SessionAxis, SessionPane, SessionTab, WorkspaceId, WorkspaceStore,
+    AgentSessionId, AgentSessionSummary, Session, SessionAxis, SessionPane, SessionTab,
+    WorkspaceId, WorkspaceStore,
 };
 use crate::core::shells::ShellInventory;
 use crate::core::ssh_config;
@@ -23,6 +24,10 @@ use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::daemon::protocol::{RemoteKind, ShellSpec, ssh_option_takes_value};
 use crate::daemon::spawn::DaemonMismatch;
 use crate::terminal::view::{ChildExited, TerminalView};
+use crate::ui::agent_session_data::{
+    AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
+    AgentSessionLogRequest,
+};
 use crate::ui::forwards::{ForwardFields, added_forward, rule_of};
 use crate::ui::host_registry::HostId;
 use crate::ui::i18n::{L10nKey, set_locale, t, t_fmt, t_plural};
@@ -1011,9 +1016,23 @@ pub(crate) struct LoopbackForwardPanelState {
     pub(crate) mf_advanced: bool,
 }
 
+/// What the main view is showing. A virtual agent session is never a tab:
+/// selecting one leaves the tab array and `active` untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MainSelection {
+    #[default]
+    Tab,
+    AgentSession(AgentSessionId),
+}
+
 pub struct Tty7App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
+    /// Tab or virtual-session selection, kept apart from `active` so a virtual
+    /// session never enters the tab strip, Alt+N, or `@N`.
+    pub(crate) main_selection: MainSelection,
+    /// Debounced virtual-session log fetch state and bounded cache.
+    pub(crate) agent_session_logs: crate::ui::agent_session_data::AgentSessionLogController,
     /// Hands out `Tab::last_used` stamps. A counter rather than a clock so two
     /// activations in the same second still order.
     tab_use_seq: std::cell::Cell<u64>,
@@ -1741,6 +1760,8 @@ impl Tty7App {
         let mut app = Self {
             tabs,
             active,
+            main_selection: MainSelection::Tab,
+            agent_session_logs: Default::default(),
             tab_use_seq: std::cell::Cell::new(0),
             pending_tab: None,
             font_size,
@@ -2213,12 +2234,264 @@ impl Tty7App {
         }
         self.tabs = tabs;
         self.active = active;
+        self.main_selection = MainSelection::Tab;
+        self.agent_session_logs.reset();
         self.maximized = None;
         self.wake_active_if_asleep(window, cx);
         self.save_session(cx);
         crate::ui::windows::refresh_menu(cx);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn main_selection(&self) -> MainSelection {
+        self.main_selection
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn selected_agent_session(&self) -> Option<AgentSessionId> {
+        match self.main_selection {
+            MainSelection::Tab => None,
+            MainSelection::AgentSession(id) => Some(id),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn agent_session_log_status(
+        &self,
+    ) -> &crate::ui::agent_session_data::AgentSessionLogStatus {
+        self.agent_session_logs.status()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cached_agent_session_log(
+        &self,
+        id: AgentSessionId,
+    ) -> Option<&crate::ui::agent_session_data::CachedAgentSessionLog> {
+        self.agent_session_logs.cached_log(id)
+    }
+
+    /// Whether virtual-session logs may be fetched right now. The feature must
+    /// have been negotiated and a remote workspace must be attached; an old
+    /// daemon therefore degrades to Unsupported and gets no new request.
+    pub(crate) fn agent_session_log_availability(&self, cx: &App) -> AgentSessionLogAvailability {
+        if !crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace) {
+            return AgentSessionLogAvailability::Unsupported;
+        }
+        match self.remote_status(cx) {
+            None | Some(crate::ui::remote_workspace::RemoteStatus::Attached) => {
+                AgentSessionLogAvailability::Supported
+            }
+            Some(_) => AgentSessionLogAvailability::Offline,
+        }
+    }
+
+    /// A remote node whose link/workspace status is not attached keeps its
+    /// last synced summaries with a derived stale marker; local workspaces are
+    /// never stale (a takeover is not a remote node going offline).
+    #[allow(dead_code)]
+    pub(crate) fn agent_sessions_stale(&self, cx: &App) -> bool {
+        if WorkspaceStore::remote_ref(cx, self.workspace).is_none() {
+            return false;
+        }
+        !matches!(
+            self.remote_status(cx),
+            Some(crate::ui::remote_workspace::RemoteStatus::Attached)
+        )
+    }
+
+    /// Dismiss one virtual session through its owning host. The daemon also
+    /// sends `AgentSessionRemoved`; clearing here makes the state correct as
+    /// soon as the dismiss is acknowledged, without waiting for that delta.
+    #[allow(dead_code)]
+    pub(crate) fn dismiss_agent_session(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
+        if self.agent_session_log_availability(cx) != AgentSessionLogAvailability::Supported {
+            return;
+        }
+        let host_id = WorkspaceStore::host_of(cx, self.workspace);
+        let Some(host) = crate::ui::host_registry::HostRegistry::get(cx, host_id) else {
+            return;
+        };
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| host.agent_session_dismiss(id),
+            move |app, result, cx| match result {
+                Ok(()) => app.on_agent_session_removed(id, cx),
+                Err(error) => log::debug!("could not dismiss agent session {id}: {error}"),
+            },
+        );
+    }
+
+    /// Return selection to the tab the window was already showing. The virtual
+    /// session is cleared; it is not a tab and `active` does not move.
+    pub(crate) fn clear_virtual_selection(&mut self) -> bool {
+        let had = self.main_selection != MainSelection::Tab;
+        self.main_selection = MainSelection::Tab;
+        self.agent_session_logs.deselect(std::time::Instant::now());
+        had
+    }
+
+    /// Drop all virtual-session selection and cached log state, used on a
+    /// workspace switch, preemption, reconnect or tree resync.
+    pub(crate) fn reset_agent_session_state(&mut self, cx: &mut Context<Self>) {
+        let changed = self.main_selection != MainSelection::Tab
+            || self.agent_session_logs.selected().is_some()
+            || self.agent_session_logs.cache_len() > 0
+            || self.agent_session_logs.has_pending();
+        self.main_selection = MainSelection::Tab;
+        self.agent_session_logs.reset();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Select a virtual session in the current workspace. Selecting does not
+    /// activate a tab, add anything to `self.tabs`, or move keyboard focus.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn select_agent_session(
+        &mut self,
+        id: AgentSessionId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return false;
+        };
+        let availability = self.agent_session_log_availability(cx);
+        let now = std::time::Instant::now();
+        let scheduled = if self.main_selection == MainSelection::AgentSession(id) {
+            self.agent_session_logs
+                .summary_changed(id, summary.revision, now, availability)
+        } else {
+            self.main_selection = MainSelection::AgentSession(id);
+            self.agent_session_logs
+                .select(id, summary.revision, now, availability)
+        };
+        if scheduled {
+            self.spawn_agent_session_log_timer(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn on_agent_session_activity(
+        &mut self,
+        workspace: WorkspaceId,
+        id: AgentSessionId,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace != self.workspace || self.main_selection != MainSelection::AgentSession(id) {
+            return;
+        }
+        if WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id).is_none() {
+            return;
+        }
+        let availability = self.agent_session_log_availability(cx);
+        let scheduled =
+            self.agent_session_logs
+                .activity(id, revision, std::time::Instant::now(), availability);
+        if scheduled {
+            self.spawn_agent_session_log_timer(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_agent_session_summary_changed(
+        &mut self,
+        session: &AgentSessionSummary,
+        cx: &mut Context<Self>,
+    ) {
+        if session.workspace != WorkspaceStore::machine_workspace(cx, self.workspace) {
+            return;
+        }
+        let availability = self.agent_session_log_availability(cx);
+        let scheduled = self.agent_session_logs.summary_changed(
+            session.id,
+            session.revision,
+            std::time::Instant::now(),
+            availability,
+        );
+        if scheduled {
+            self.spawn_agent_session_log_timer(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_agent_session_removed(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
+        let was_selected = self.main_selection == MainSelection::AgentSession(id);
+        self.agent_session_logs.session_removed(id);
+        if was_selected {
+            // Removal clears the selection without activating another tab or
+            // moving focus; the active tab is whatever it already was.
+            self.main_selection = MainSelection::Tab;
+        }
+        cx.notify();
+    }
+
+    fn spawn_agent_session_log_timer(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self.agent_session_logs.pending_generation() else {
+            return;
+        };
+        cx.spawn(async move |app, cx| {
+            cx.background_executor()
+                .timer(AGENT_SESSION_LOG_DEBOUNCE)
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.agent_session_log_timer_fired(generation, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn agent_session_log_timer_fired(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let availability = self.agent_session_log_availability(cx);
+        if availability != AgentSessionLogAvailability::Supported {
+            self.agent_session_logs
+                .set_availability(availability, std::time::Instant::now());
+            cx.notify();
+            return;
+        }
+        let Some(request) = self.agent_session_logs.poll_timer(generation) else {
+            return;
+        };
+        self.issue_agent_session_log_fetch(request, cx);
+        cx.notify();
+    }
+
+    fn issue_agent_session_log_fetch(
+        &mut self,
+        request: AgentSessionLogRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = WorkspaceStore::host_of(cx, self.workspace);
+        let Some(host) = crate::ui::host_registry::HostRegistry::get(cx, host_id) else {
+            let changed = self.agent_session_logs.complete(
+                request.token,
+                Err(std::io::Error::other("no host for workspace")),
+                std::time::Instant::now(),
+            );
+            if changed {
+                cx.notify();
+            }
+            return;
+        };
+        let token = request.token;
+        let id = request.id;
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| host.agent_session_log(id, Some(AGENT_SESSION_LOG_LIMIT)),
+            move |app, result, cx| {
+                let changed =
+                    app.agent_session_logs
+                        .complete(token, result, std::time::Instant::now());
+                if changed {
+                    cx.notify();
+                }
+            },
+        );
     }
 
     /// ⌘⇧T. Asks the machine first, where it keeps closed tabs: that list
@@ -2354,6 +2627,7 @@ impl Tty7App {
                 asleep: None,
             },
         );
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -2681,6 +2955,7 @@ impl Tty7App {
                     this.maximized = None;
                     this.tabs.clear();
                     this.active = 0;
+                    this.reset_agent_session_state(cx);
                     cx.notify();
                 })
                 .is_err()
@@ -4574,6 +4849,7 @@ impl Tty7App {
         let new_tab = Tab::new(Pane::leaf(tab.clone()));
         group.seat(&new_tab);
         self.tabs.insert(insert_at, new_tab);
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -4614,6 +4890,7 @@ impl Tty7App {
         let insert_at = self.new_tab_insert_at(cx);
         self.tabs
             .insert(insert_at, Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -5306,6 +5583,7 @@ impl Tty7App {
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, fresh);
         self.maximized = None;
+        self.clear_virtual_selection();
         self.active = at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -5442,7 +5720,15 @@ impl Tty7App {
         if self.tabs.get(index).is_some_and(Tab::is_asleep) && !self.wake_tab(index, window, cx) {
             return;
         }
-        if index < self.tabs.len() && index != self.active {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let switching_tab = index != self.active;
+        let clearing_virtual = self.main_selection != MainSelection::Tab;
+        if !switching_tab && !clearing_virtual {
+            return;
+        }
+        if switching_tab {
             self.remember_active_pane(window, cx);
             // Zoom rides with its tab (#599): stash the outgoing tab's zoom
             // and bring the incoming tab's back. The clears elsewhere (drag,
@@ -5464,15 +5750,21 @@ impl Tty7App {
             self.maybe_refresh_diff_overlay(cx);
             self.sidebar_reveal
                 .set(Some(self.tabs[index].tree_id.get()));
-            if self.code_panel_visible() {
-                self.file_tree_refresh_roots(window, cx);
-                self.file_tree.focus_handle.focus(window, cx);
-            } else {
-                self.focus_active(window, cx);
-            }
-            self.save_session(cx);
-            cx.notify();
         }
+        // Choosing a tab is the other half of the exclusive tab-or-session
+        // selection: the virtual selection goes away, and `active` is the
+        // only tab state involved.
+        self.clear_virtual_selection();
+        if self.code_panel_visible() {
+            if switching_tab {
+                self.file_tree_refresh_roots(window, cx);
+            }
+            self.file_tree.focus_handle.focus(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
+        self.save_session(cx);
+        cx.notify();
     }
 
     /// Whether tab `index` can be put to sleep right now (#762).
@@ -6234,6 +6526,7 @@ impl Tty7App {
                 let tab = Tab::new(Pane::leaf(new));
                 group.seat(&tab);
                 self.tabs.insert(insert_at, tab);
+                self.clear_virtual_selection();
                 self.active = insert_at;
                 self.focus_active(window, cx);
             }
@@ -6429,6 +6722,7 @@ impl Tty7App {
         let mut tab = Tab::new(Pane::leaf(view));
         tab.name = Some(wt.branch);
         self.tabs.insert(insert_at, tab);
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -14989,6 +15283,219 @@ mod hibernate_gpui_tests {
             let closed = app.closed.last().expect("the closed tab is remembered");
             assert_eq!(leaf_pane_id(&closed.pane), layout_id);
             assert!(!closed.hibernated, "reopening brings it back awake");
+        });
+    }
+}
+
+#[cfg(test)]
+mod agent_session_selection_tests {
+    use super::MainSelection;
+    use super::test_window::harness_with_tabs;
+    use crate::core::session::{AgentSessionId, WorkspaceId};
+    use crate::ui::agent_session_data::AgentSessionLogStatus;
+    use crate::ui::machine_mirror::MachineMirrors;
+    use gpui::TestAppContext;
+    use tty7_core::core::agent_session::{
+        AgentSessionSummary, ReportedBy, SessionCapabilities, SessionPhase,
+    };
+    use tty7_core::core::cli_agent::AgentStatus;
+    use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::host::HostId;
+
+    fn summary(
+        workspace: WorkspaceId,
+        created_at: u64,
+        n: u128,
+        revision: u64,
+    ) -> AgentSessionSummary {
+        let id: AgentSessionId = format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap();
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "claude".into(),
+            title: format!("session {created_at}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at,
+            started_at: None,
+            last_activity_at: created_at,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision,
+        }
+    }
+
+    #[gpui::test]
+    fn virtual_selection_is_exclusive_with_tabs_and_never_touches_the_tab_array_or_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let first = summary(ws, 10, 1, 1);
+        let second = summary(ws, 20, 2, 1);
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        // Deliberately unsorted; the mirror sorts on sync.
+                        agent_sessions: vec![second.clone(), first.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        let elsewhere = app.read_with(&vcx, |app, cx| {
+            let leaf = app.tabs[0].pane.leaves()[0].clone();
+            match leaf {
+                crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+                _ => panic!("the quiet pane is ready"),
+            }
+        });
+        app.update_in(&mut vcx, |_, window, cx| elsewhere.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.active, 0);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert!(elsewhere.is_focused(window), "focus starts off the panes");
+            assert!(app.select_agent_session(first.id, cx));
+            assert!(elsewhere.is_focused(window), "after first select");
+            assert!(
+                !app.select_agent_session(
+                    "00000000-0000-4000-8000-000000000099".parse().unwrap(),
+                    cx
+                )
+            );
+            assert!(elsewhere.is_focused(window), "after failed select");
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(first.id));
+            assert_eq!(app.selected_agent_session(), Some(first.id));
+            // The point of the selection: the tab on screen, its index, and
+            // the tab strip are all exactly where they were.
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 3);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+            assert!(
+                elsewhere.is_focused(window),
+                "selection does not steal focus"
+            );
+
+            // A summary update for the selected session while the daemon has
+            // not negotiated the feature stays in the unsupported state; no
+            // log fetch is armed.
+            let mut changed = first.clone();
+            changed.revision = 2;
+            changed.title = "updated".into();
+            app.on_agent_session_summary_changed(&changed, cx);
+            assert_eq!(
+                app.agent_session_log_status(),
+                &AgentSessionLogStatus::Unsupported
+            );
+            assert!(app.cached_agent_session_log(first.id).is_none());
+            assert!(!app.agent_session_logs.has_pending());
+
+            // Clicking the tab that is already active leaves it active and
+            // gives the selection back to it.
+            app.activate(0, window, cx);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 3);
+            assert!(elsewhere.is_focused(window));
+        });
+
+        // Selecting another session and clicking a different tab switches the
+        // tab and clears the virtual selection in one step.
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(second.id, cx));
+            assert_eq!(app.active, 0);
+            app.activate(1, window, cx);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids,
+                "a virtual session never enters the tab strip or @N order"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_the_selected_session_or_resetting_clears_only_virtual_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let session = summary(ws, 10, 1, 1);
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![session.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.activate(1, window, cx);
+            assert_eq!(app.active, 1);
+            assert!(app.select_agent_session(session.id, cx));
+            assert_eq!(
+                app.main_selection(),
+                MainSelection::AgentSession(session.id)
+            );
+
+            // Removing the selected session clears the selection without
+            // choosing another tab or moving focus.
+            app.on_agent_session_removed(session.id, cx);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.agent_session_log_status(), &AgentSessionLogStatus::Idle);
+            assert!(app.cached_agent_session_log(session.id).is_none());
+
+            // Same for a preemption/reconnect/resync reset.
+            assert!(app.select_agent_session(session.id, cx));
+            app.reset_agent_session_state(cx);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.agent_session_logs.cache_len(), 0);
         });
     }
 }

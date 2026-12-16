@@ -1902,6 +1902,13 @@ l10n_keys! {
     SettingsCopyJoinWrapped,
     SettingsCopyJoinWrappedDesc,
     SettingsSearchCopyJoinWrappedKeywords,
+    // ---- Virtual agent sessions ----
+    AgentSessionLogUnsupported,
+    AgentSessionLogOffline,
+    AgentSessionLogLoading,
+    AgentSessionLogError,
+    AgentSessionLogEmpty,
+    AgentSessionLogOlderDropped,
 }
 
 /// The source control strings that are translated but not yet displayed.

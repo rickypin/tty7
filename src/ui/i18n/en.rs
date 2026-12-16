@@ -2402,6 +2402,17 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::GitHubShowFullText => "Show full text",
         L10nKey::GitHubShowHiddenComments => "Show {count} more comments",
         L10nKey::GitHubShowAllReviewers => "Show all {count} reviewers",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => {
+            "This server does not support virtual agent sessions."
+        }
+        L10nKey::AgentSessionLogOffline => {
+            "The remote node is offline. Showing the last synced summary; logs are unavailable."
+        }
+        L10nKey::AgentSessionLogLoading => "Loading timeline…",
+        L10nKey::AgentSessionLogError => "Could not load the timeline: {error}",
+        L10nKey::AgentSessionLogEmpty => "No timeline was retained for this session.",
+        L10nKey::AgentSessionLogOlderDropped => "Older events were dropped.",
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"

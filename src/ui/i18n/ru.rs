@@ -2496,6 +2496,17 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "Показать полный текст",
         L10nKey::GitHubShowHiddenComments => "Показать ещё комментарии ({count})",
         L10nKey::GitHubShowAllReviewers => "Показать всех рецензентов ({count})",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => {
+            "Этот сервер не поддерживает виртуальные сессии агентов."
+        }
+        L10nKey::AgentSessionLogOffline => {
+            "Удалённый узел недоступен. Показана последняя синхронизированная сводка; журналы недоступны."
+        }
+        L10nKey::AgentSessionLogLoading => "Загрузка хронологии…",
+        L10nKey::AgentSessionLogError => "Не удалось загрузить хронологию: {error}",
+        L10nKey::AgentSessionLogEmpty => "Для этой сессии хронология не сохранена.",
+        L10nKey::AgentSessionLogOlderDropped => "Старые события были удалены.",
         L10nKey::CmdCopyRaw => "Копировать как есть",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "буфер обмена копирование перенос склеить строки claude clipboard copy wrap unwrap join lines raw"

@@ -594,7 +594,7 @@ impl PaneSeed {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutDelta {
     WorkspaceCreated {
@@ -652,6 +652,161 @@ pub enum LayoutDelta {
     AgentSessionRemoved {
         id: AgentSessionId,
     },
+    /// A delta variant this build does not know. Decoding maps an unknown
+    /// externally-tagged variant here so a newer peer's additive delta cannot
+    /// desynchronize the control stream; every consumer treats it as a no-op.
+    #[doc(hidden)]
+    Unknown,
+}
+
+/// The known wire variants, kept as a separate enum so unknown future tags can
+/// be identified without weakening validation of the known ones.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KnownLayoutDelta {
+    WorkspaceCreated {
+        workspace: Workspace,
+    },
+    WorkspaceRenamed {
+        name: Option<String>,
+    },
+    WorkspaceDeleted,
+    WorkspaceTouched {
+        last_active: u64,
+    },
+    ActiveTabChanged {
+        tab: TabId,
+    },
+    TabCreated {
+        at: usize,
+        tab: Tab,
+    },
+    TabClosed {
+        tab: TabId,
+    },
+    TabRenamed {
+        tab: TabId,
+        name: Option<String>,
+    },
+    TabMoved {
+        tab: TabId,
+        to: usize,
+    },
+    TabRegrouped {
+        tab: TabId,
+        group: Option<GroupId>,
+        #[serde(default)]
+        last_auto: Option<AutoKey>,
+    },
+    GroupsChanged {
+        groups: WorkspaceGroups,
+    },
+    TabRestructured {
+        tab: Tab,
+        pane: Option<PaneRecord>,
+    },
+    RatioChanged {
+        tab: TabId,
+        path: Vec<Side>,
+        ratio: f32,
+    },
+    PaneFacts {
+        pane: PaneRecord,
+    },
+    AgentSessionChanged {
+        session: AgentSessionSummary,
+    },
+    AgentSessionRemoved {
+        id: AgentSessionId,
+    },
+}
+
+const KNOWN_LAYOUT_DELTA_TAGS: &[&str] = &[
+    "workspace_created",
+    "workspace_renamed",
+    "workspace_deleted",
+    "workspace_touched",
+    "active_tab_changed",
+    "tab_created",
+    "tab_closed",
+    "tab_renamed",
+    "tab_moved",
+    "tab_regrouped",
+    "groups_changed",
+    "tab_restructured",
+    "ratio_changed",
+    "pane_facts",
+    "agent_session_changed",
+    "agent_session_removed",
+];
+
+impl From<KnownLayoutDelta> for LayoutDelta {
+    fn from(delta: KnownLayoutDelta) -> Self {
+        match delta {
+            KnownLayoutDelta::WorkspaceCreated { workspace } => {
+                LayoutDelta::WorkspaceCreated { workspace }
+            }
+            KnownLayoutDelta::WorkspaceRenamed { name } => LayoutDelta::WorkspaceRenamed { name },
+            KnownLayoutDelta::WorkspaceDeleted => LayoutDelta::WorkspaceDeleted,
+            KnownLayoutDelta::WorkspaceTouched { last_active } => {
+                LayoutDelta::WorkspaceTouched { last_active }
+            }
+            KnownLayoutDelta::ActiveTabChanged { tab } => LayoutDelta::ActiveTabChanged { tab },
+            KnownLayoutDelta::TabCreated { at, tab } => LayoutDelta::TabCreated { at, tab },
+            KnownLayoutDelta::TabClosed { tab } => LayoutDelta::TabClosed { tab },
+            KnownLayoutDelta::TabRenamed { tab, name } => LayoutDelta::TabRenamed { tab, name },
+            KnownLayoutDelta::TabMoved { tab, to } => LayoutDelta::TabMoved { tab, to },
+            KnownLayoutDelta::TabRegrouped {
+                tab,
+                group,
+                last_auto,
+            } => LayoutDelta::TabRegrouped {
+                tab,
+                group,
+                last_auto,
+            },
+            KnownLayoutDelta::GroupsChanged { groups } => LayoutDelta::GroupsChanged { groups },
+            KnownLayoutDelta::TabRestructured { tab, pane } => {
+                LayoutDelta::TabRestructured { tab, pane }
+            }
+            KnownLayoutDelta::RatioChanged { tab, path, ratio } => {
+                LayoutDelta::RatioChanged { tab, path, ratio }
+            }
+            KnownLayoutDelta::PaneFacts { pane } => LayoutDelta::PaneFacts { pane },
+            KnownLayoutDelta::AgentSessionChanged { session } => {
+                LayoutDelta::AgentSessionChanged { session }
+            }
+            KnownLayoutDelta::AgentSessionRemoved { id } => LayoutDelta::AgentSessionRemoved { id },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LayoutDelta {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match serde_json::from_value::<KnownLayoutDelta>(value.clone()) {
+            Ok(known) => Ok(known.into()),
+            Err(e) => {
+                let tag = match &value {
+                    serde_json::Value::String(tag) => Some(tag.as_str()),
+                    serde_json::Value::Object(map) if map.len() == 1 => {
+                        map.keys().next().map(String::as_str)
+                    }
+                    _ => None,
+                };
+                match tag {
+                    Some(tag) if !KNOWN_LAYOUT_DELTA_TAGS.contains(&tag) => {
+                        Ok(LayoutDelta::Unknown)
+                    }
+                    _ => Err(D::Error::custom(e)),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -4350,6 +4505,59 @@ mod tests {
         assert_eq!(back, old);
 
         assert_eq!(feature::AGENT_SESSIONS, "agent-sessions");
+    }
+
+    #[test]
+    fn unknown_layout_deltas_decode_to_a_noop_and_malformed_known_ones_still_fail() {
+        let future_struct: LayoutDelta = serde_json::from_value(serde_json::json!({
+            "future_delta": { "anything": [1, 2, 3] }
+        }))
+        .expect("a newer peer's additive struct delta must decode");
+        assert_eq!(future_struct, LayoutDelta::Unknown);
+
+        let future_unit: LayoutDelta =
+            serde_json::from_value(serde_json::json!("future_unit_delta")).unwrap();
+        assert_eq!(future_unit, LayoutDelta::Unknown);
+
+        // A known tag with a broken body is still an error; it must not be
+        // mistaken for an unknown variant and silently dropped.
+        assert!(
+            serde_json::from_value::<LayoutDelta>(serde_json::json!({
+                "tab_closed": {}
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<LayoutDelta>(serde_json::json!({
+                "ratio_changed": { "tab": "not-a-uuid", "path": [], "ratio": 0.5 }
+            }))
+            .is_err()
+        );
+
+        // The control stream carries the delta inside `ControlEvent::Layout`;
+        // a future delta must decode through the framed message too instead of
+        // being treated as a desynchronized stream.
+        use crate::daemon::control::{ControlEvent, ControlServerMsg};
+        let event: ControlEvent = serde_json::from_value(serde_json::json!({
+            "layout": {
+                "workspace": WorkspaceId::default().to_string(),
+                "delta": { "future_delta": { "anything": true } }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            &event,
+            ControlEvent::Layout {
+                delta: LayoutDelta::Unknown,
+                ..
+            }
+        ));
+        let message = ControlServerMsg::Event(event);
+        let (kind, payload) = message.to_frame().unwrap();
+        assert_eq!(
+            ControlServerMsg::from_frame(kind, payload).unwrap(),
+            message
+        );
     }
 
     #[test]

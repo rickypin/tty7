@@ -2164,6 +2164,9 @@ pub(crate) fn drain_events(cx: &mut gpui::App) {
             ControlEvent::Layout { workspace, delta } => {
                 crate::ui::tree_sync::on_layout_delta(cx, host, &workspace, delta);
             }
+            ControlEvent::AgentSessionActivity { id, revision } => {
+                crate::ui::tree_sync::on_agent_session_activity(cx, host, id, revision);
+            }
             ControlEvent::LayoutResync => {
                 log::info!("{host:?} dropped layout deltas for this client; re-pulling");
                 crate::ui::machine_mirror::MachineMirrors::refresh(cx, host);

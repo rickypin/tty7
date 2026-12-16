@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use gpui::{App, Global};
+use tty7_core::core::agent_session::{AgentSessionId, AgentSessionSummary};
 use tty7_core::core::group_key::AutoKey;
 use tty7_core::core::machine::{LayoutDelta, Machine, PaneRecord, Tab, TabId, Workspace};
 use tty7_core::core::tab_view::same_title_ignoring_status_mark;
@@ -36,6 +37,36 @@ impl Global for MachineMirrors {}
 impl MachineMirrors {
     pub fn machine(cx: &App, host: HostId) -> Option<&Machine> {
         cx.try_global::<Self>()?.machines.get(&host)
+    }
+
+    /// The virtual-session summaries the mirror holds for one workspace, in
+    /// the machine's `(created_at, id)` order. An absent mirror or workspace
+    /// answers an empty slice, which is also what an old daemon's tree means.
+    pub fn workspace_agent_sessions(
+        cx: &App,
+        host: HostId,
+        machine_ws: crate::core::session::WorkspaceId,
+    ) -> &[AgentSessionSummary] {
+        Self::machine(cx, host)
+            .and_then(|machine| machine.workspaces.iter().find(|ws| ws.id == machine_ws))
+            .map(|ws| ws.agent_sessions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Find the workspace holding `id` on `host`, together with the mirrored
+    /// summary. Used to validate an activity event before it reaches a window.
+    pub fn agent_session_owner(
+        cx: &App,
+        host: HostId,
+        id: AgentSessionId,
+    ) -> Option<(crate::core::session::WorkspaceId, AgentSessionSummary)> {
+        let machine = Self::machine(cx, host)?;
+        machine.workspaces.iter().find_map(|ws| {
+            ws.agent_sessions
+                .iter()
+                .find(|summary| summary.id == id)
+                .map(|summary| (ws.id, summary.clone()))
+        })
     }
 
     pub fn ready(cx: &App, host: HostId) -> bool {
@@ -184,6 +215,31 @@ impl MachineMirrors {
             };
             ws.tabs = tabs.clone();
             ws.active_tab = active;
+        });
+    }
+
+    /// Virtual-session summaries from a workspace-tree pull. Only a pull that
+    /// actually read the tree updates them; local typing and selection never
+    /// write session state into the mirror.
+    pub fn note_synced_agent_sessions(
+        cx: &mut App,
+        host: HostId,
+        machine_ws: WorkspaceId,
+        sessions: Vec<AgentSessionSummary>,
+    ) {
+        Self::write(cx, host, move |machine| {
+            let ws = match machine.workspaces.iter_mut().find(|w| w.id == machine_ws) {
+                Some(ws) => ws,
+                None => {
+                    machine.workspaces.push(Workspace {
+                        id: machine_ws,
+                        ..Workspace::default()
+                    });
+                    machine.workspaces.last_mut().expect("just pushed")
+                }
+            };
+            ws.agent_sessions = sessions.clone();
+            ws.sort_agent_sessions();
         });
     }
 
@@ -340,6 +396,9 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
             }
             return true;
         }
+        // Forward-compatibility: a variant this build does not know says
+        // nothing about the mirrored tree, so it lands as a no-op.
+        LayoutDelta::Unknown => return true,
         _ => {}
     }
     let Some(ws) = machine.workspaces.iter_mut().find(|w| w.id == workspace) else {
@@ -348,7 +407,8 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
     match delta {
         LayoutDelta::WorkspaceCreated { .. }
         | LayoutDelta::WorkspaceDeleted
-        | LayoutDelta::PaneFacts { .. } => unreachable!("handled above"),
+        | LayoutDelta::PaneFacts { .. }
+        | LayoutDelta::Unknown => unreachable!("handled above"),
         LayoutDelta::WorkspaceRenamed { name } => {
             ws.name = name.clone();
             true
@@ -432,18 +492,26 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
             }
         }
         LayoutDelta::AgentSessionChanged { session } => {
+            // A summary naming a different workspace than the delta's cannot
+            // be applied here; asking for a pull is safer than putting it in
+            // the wrong list.
             if session.workspace != ws.id {
                 return false;
             }
-            ws.agent_sessions.retain(|s| s.id != session.id);
-            ws.agent_sessions.push(session.clone());
-            ws.agent_sessions.sort_by_key(|s| (s.created_at, s.id));
+            match ws.agent_sessions.iter_mut().find(|s| s.id == session.id) {
+                Some(existing) => *existing = session.clone(),
+                None => ws.agent_sessions.push(session.clone()),
+            }
+            ws.sort_agent_sessions();
             true
         }
         LayoutDelta::AgentSessionRemoved { id } => {
-            let before = ws.agent_sessions.len();
-            ws.agent_sessions.retain(|s| s.id != *id);
-            ws.agent_sessions.len() != before
+            // Removing an id the mirror already dropped is an idempotent
+            // no-op, not a reason to re-pull the whole tree.
+            if let Some(at) = ws.agent_sessions.iter().position(|s| s.id == *id) {
+                ws.agent_sessions.remove(at);
+            }
+            true
         }
     }
 }
@@ -1364,5 +1432,202 @@ mod tests {
         ws.tabs[0].group = Some(site.id);
         ws.groups.pinned.push(site);
         assert_eq!(display_name_of(&ws, &[]), "site");
+    }
+
+    fn session_summary(
+        workspace: WorkspaceId,
+        created_at: u64,
+        id: AgentSessionId,
+        revision: u64,
+    ) -> AgentSessionSummary {
+        use tty7_core::core::agent_session::{ReportedBy, SessionCapabilities, SessionPhase};
+        use tty7_core::core::cli_agent::AgentStatus;
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "pi".into(),
+            title: format!("session {created_at}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at,
+            started_at: None,
+            last_activity_at: created_at,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision,
+        }
+    }
+
+    fn session_id(n: u128) -> AgentSessionId {
+        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+
+    #[test]
+    fn agent_session_deltas_upsert_sort_validate_workspace_and_remove_idempotently() {
+        let ws = WorkspaceId::new();
+        let other_ws = WorkspaceId::new();
+        let mut machine = machine_with(Workspace {
+            id: ws,
+            ..Workspace::default()
+        });
+
+        // Insert out of order; every change keeps the (created_at, id) order.
+        let late = session_summary(ws, 20, session_id(2), 1);
+        let early = session_summary(ws, 10, session_id(1), 1);
+        assert!(apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionChanged {
+                session: late.clone()
+            }
+        ));
+        assert!(apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionChanged {
+                session: early.clone()
+            }
+        ));
+        assert_eq!(
+            machine.workspaces[0].agent_sessions,
+            vec![early.clone(), late.clone()]
+        );
+
+        // A changed revision replaces in place and stays sorted.
+        let mut late_changed = late.clone();
+        late_changed.revision = 3;
+        late_changed.title = "renamed".into();
+        assert!(apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionChanged {
+                session: late_changed.clone()
+            }
+        ));
+        assert_eq!(
+            machine.workspaces[0].agent_sessions,
+            vec![early.clone(), late_changed.clone()]
+        );
+
+        // A summary naming a different workspace does not land here.
+        let wrong = session_summary(other_ws, 5, session_id(3), 1);
+        assert!(!apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionChanged { session: wrong }
+        ));
+        assert_eq!(machine.workspaces[0].agent_sessions.len(), 2);
+
+        // Removing an absent id is an idempotent no-op, not a re-pull.
+        assert!(apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionRemoved { id: session_id(99) }
+        ));
+        assert!(apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionRemoved { id: early.id }
+        ));
+        assert_eq!(machine.workspaces[0].agent_sessions, vec![late_changed]);
+        assert!(apply(
+            &mut machine,
+            ws,
+            &LayoutDelta::AgentSessionRemoved { id: early.id }
+        ));
+    }
+
+    #[test]
+    fn an_unknown_layout_delta_leaves_the_mirror_untouched_and_never_forces_a_repull() {
+        let ws = WorkspaceId::new();
+        let mut machine = machine_with(Workspace {
+            id: ws,
+            tabs: vec![leaf_tab(1)],
+            ..Workspace::default()
+        });
+        let before = machine.clone();
+        assert!(apply(&mut machine, ws, &LayoutDelta::Unknown));
+        assert_eq!(machine, before);
+    }
+
+    #[test]
+    fn a_workspace_without_agent_sessions_or_old_documents_reads_as_empty() {
+        let ws_id = WorkspaceId::new();
+        let old_json = serde_json::json!({ "id": ws_id.to_string(), "tabs": [] });
+        let ws: Workspace = serde_json::from_value(old_json).unwrap();
+        assert!(ws.agent_sessions.is_empty());
+
+        let mut machine = machine_with(ws);
+        // An old daemon tree has no agent_sessions; deltas for a summary are
+        // still accepted once they name this workspace (the daemon would not
+        // send them to an old client, and a new client only sees them when the
+        // feature is negotiated).
+        let summary = session_summary(ws_id, 1, session_id(1), 1);
+        assert!(apply(
+            &mut machine,
+            ws_id,
+            &LayoutDelta::AgentSessionChanged {
+                session: summary.clone()
+            }
+        ));
+        assert_eq!(machine.workspaces[0].agent_sessions, vec![summary]);
+    }
+
+    #[gpui::test]
+    fn synced_agent_sessions_replace_the_list_and_sort_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let ws_id = WorkspaceId::new();
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                machine_with(Workspace {
+                    id: ws_id,
+                    ..Workspace::default()
+                }),
+            );
+            let late = session_summary(ws_id, 20, session_id(2), 1);
+            let early = session_summary(ws_id, 10, session_id(1), 1);
+            MachineMirrors::note_synced_agent_sessions(
+                cx,
+                HostId::LOCAL,
+                ws_id,
+                vec![late.clone(), early.clone()],
+            );
+            assert_eq!(
+                MachineMirrors::workspace_agent_sessions(cx, HostId::LOCAL, ws_id),
+                &[early.clone(), late.clone()]
+            );
+            // A pull that no longer has the session replaces the list whole.
+            MachineMirrors::note_synced_agent_sessions(
+                cx,
+                HostId::LOCAL,
+                ws_id,
+                vec![late.clone()],
+            );
+            assert_eq!(
+                MachineMirrors::workspace_agent_sessions(cx, HostId::LOCAL, ws_id),
+                &[late.clone()]
+            );
+            let (owner, found) =
+                MachineMirrors::agent_session_owner(cx, HostId::LOCAL, late.id).unwrap();
+            assert_eq!(owner, ws_id);
+            assert_eq!(found, late);
+            assert!(
+                MachineMirrors::agent_session_owner(cx, HostId::LOCAL, session_id(99)).is_none()
+            );
+        });
     }
 }

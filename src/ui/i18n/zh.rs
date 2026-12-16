@@ -2242,6 +2242,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "展开全文",
         L10nKey::GitHubShowHiddenComments => "显示另外 {count} 条评论",
         L10nKey::GitHubShowAllReviewers => "显示全部 {count} 位审查人",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => "此服务器不支持虚拟代理会话。",
+        L10nKey::AgentSessionLogOffline => "远程节点离线。正在显示上次同步的摘要；日志不可用。",
+        L10nKey::AgentSessionLogLoading => "正在加载时间线…",
+        L10nKey::AgentSessionLogError => "无法加载时间线：{error}",
+        L10nKey::AgentSessionLogEmpty => "此会话没有保留时间线。",
+        L10nKey::AgentSessionLogOlderDropped => "较早的事件已被丢弃。",
         L10nKey::CmdCopyRaw => "原样复制",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "剪贴板 复制 折行 合并 clipboard copy wrap unwrap join lines claude raw"
