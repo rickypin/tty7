@@ -724,6 +724,13 @@ impl WireError {
     }
 
     pub fn from_io(e: &io::Error) -> Self {
+        // Keep a wire error's exact kind when an error crossed an io::Error
+        // boundary, e.g. one peer forwarded through another. Some kinds, such
+        // as LimitExceeded, have no distinct io::ErrorKind and would otherwise
+        // collapse to Other on the way back out.
+        if let Some(wire) = e.get_ref().and_then(|inner| inner.downcast_ref::<Self>()) {
+            return wire.clone();
+        }
         use io::ErrorKind as K;
         let kind = match e.kind() {
             K::NotFound => WireErrorKind::NotFound,
@@ -745,9 +752,17 @@ impl WireError {
     }
 
     pub fn into_io(self) -> io::Error {
-        io::Error::new(self.kind.to_io_kind(), self.msg)
+        io::Error::new(self.kind.to_io_kind(), self)
     }
 }
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for WireError {}
 
 impl WireErrorKind {
     pub fn to_io_kind(self) -> io::ErrorKind {
@@ -2779,6 +2794,34 @@ mod tests {
         let e = WireError::new(WireErrorKind::NotFound, "/home/me/gone: no such file").into_io();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains("/home/me/gone"));
+    }
+
+    #[test]
+    fn forwarded_wire_errors_keep_their_original_kind_through_io() {
+        use WireErrorKind as W;
+        for kind in [
+            W::NotFound,
+            W::PermissionDenied,
+            W::AlreadyExists,
+            W::InvalidInput,
+            W::NotADirectory,
+            W::IsADirectory,
+            W::DirectoryNotEmpty,
+            W::FileTooLarge,
+            W::GitUnavailable,
+            W::TimedOut,
+            W::ConnectionReset,
+            W::LimitExceeded,
+            W::Other,
+        ] {
+            let original = WireError::new(kind, "relayed from the owning daemon");
+            let io = original.clone().into_io();
+            assert_eq!(
+                WireError::from_io(&io),
+                original,
+                "wire kind {kind:?} collapsed through io::Error"
+            );
+        }
     }
 
     #[test]

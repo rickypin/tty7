@@ -1986,3 +1986,176 @@ fn remote_forwarder_forwards_log_one_hop_without_cache_and_respects_feature() {
     assert!(seen_rx.recv_timeout(Duration::from_millis(250)).is_err());
     peer.join().unwrap();
 }
+
+#[test]
+fn remote_forwarder_preserves_limit_exceeded_and_reports_dead_peer_without_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tty7_core::daemon::control::WireError;
+
+    let id = AgentSessionId::new();
+    let hello_ok = |features: Vec<String>| ControlHelloOk {
+        control_version: CONTROL_VERSION,
+        protocol_version: PROTOCOL_VERSION,
+        build: "fake-peer".into(),
+        separator: '/',
+        home: "/home/fake".into(),
+        features,
+        instance: "fake-instance".into(),
+    };
+
+    let (peer_client, peer_server) = UnixStream::pair().unwrap();
+    let peer_killer = peer_server.try_clone().unwrap();
+    let log_requests = Arc::new(AtomicUsize::new(0));
+    let peer_log_requests = Arc::clone(&log_requests);
+    let peer = std::thread::spawn(move || {
+        let mut r = peer_server.try_clone().unwrap();
+        let mut w = peer_server;
+        match ControlClientMsg::read(&mut r).unwrap() {
+            ControlClientMsg::Hello(hello) => {
+                assert!(hello.features.iter().any(|f| f == feature::AGENT_SESSIONS))
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        ControlServerMsg::HelloOk(hello_ok(vec![
+            feature::CONTROL.into(),
+            feature::HOST_RPC.into(),
+            feature::AGENT_SESSIONS.into(),
+        ]))
+        .encode(&mut w)
+        .unwrap();
+        let mut revision = 0u64;
+        loop {
+            match ControlClientMsg::read(&mut r) {
+                Ok(ControlClientMsg::Request { req_id, req }) => {
+                    let reply = match &req {
+                        ControlRequest::AgentSessionLog { id: seen, limit } => {
+                            peer_log_requests.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(*seen, id);
+                            if *limit == Some(1) {
+                                ControlReply::Err(WireError::new(
+                                    WireErrorKind::LimitExceeded,
+                                    "peer ring is full",
+                                ))
+                            } else {
+                                revision += 1;
+                                ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                                    id,
+                                    revision,
+                                    entries: vec![AgentSessionLogEntry {
+                                        seq: revision,
+                                        at_ms: revision * 10,
+                                        event: AgentSessionEventKind::Start,
+                                    }],
+                                    truncated: false,
+                                }))
+                            }
+                        }
+                        ControlRequest::Ping => ControlReply::Ok(ReplyOk::Pong),
+                        other => panic!("fake peer got unexpected {other:?}"),
+                    };
+                    if (ControlServerMsg::Response { req_id, reply })
+                        .encode(&mut w)
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    });
+    let remote = RemoteHost::over_unix(
+        peer_client,
+        "peer-limit",
+        &ControlHello::host_rpc("host", "server"),
+    )
+    .unwrap();
+    let remote_monitor = Arc::clone(&remote);
+    assert!(remote.supports_agent_sessions());
+
+    // One forwarding server per downstream connection, sharing the same
+    // authenticated peer link (the server keeps no per-request log cache).
+    let (server_new, client_new) = UnixStream::pair().unwrap();
+    let remote_new = Arc::clone(&remote) as tty7_core::host::SharedHost;
+    let serving_new =
+        std::thread::spawn(move || serve_with(server_new, remote_new, Services::none()).unwrap());
+    let (server_old, client_old) = UnixStream::pair().unwrap();
+    let remote_old = Arc::clone(&remote) as tty7_core::host::SharedHost;
+    let serving_old =
+        std::thread::spawn(move || serve_with(server_old, remote_old, Services::none()).unwrap());
+
+    let mut new = RawClient::connect_stream(client_new, vec![feature::AGENT_SESSIONS.into()]);
+    assert!(new.hello.has_feature(feature::AGENT_SESSIONS));
+    // A peer's LimitExceeded reaches a negotiated connection as itself.
+    let err = match new.call(ControlRequest::AgentSessionLog { id, limit: Some(1) }) {
+        ControlReply::Err(e) => e,
+        other => panic!("expected forwarded LimitExceeded, got {other:?}"),
+    };
+    assert_eq!(err.kind, WireErrorKind::LimitExceeded);
+    assert_eq!(err.msg, "peer ring is full");
+    match new.call(ControlRequest::Ping) {
+        ControlReply::Ok(ReplyOk::Pong) => {}
+        other => panic!("link died after LimitExceeded: {other:?}"),
+    }
+    // Every fetch reaches the peer; the second sees a fresh ring reply.
+    let first = match new.call(ControlRequest::AgentSessionLog { id, limit: None }) {
+        ControlReply::Ok(ReplyOk::AgentSessionLog(log)) => log,
+        other => panic!("first log failed: {other:?}"),
+    };
+    assert_eq!(first.revision, 1);
+    let second = match new.call(ControlRequest::AgentSessionLog { id, limit: None }) {
+        ControlReply::Ok(ReplyOk::AgentSessionLog(log)) => log,
+        other => panic!("second log failed: {other:?}"),
+    };
+    assert_eq!(second.revision, 2);
+    assert_eq!(log_requests.load(Ordering::SeqCst), 3);
+
+    // An old/unfeatured downstream connection is refused locally with an old
+    // error kind and never causes a request to the peer.
+    let mut old = RawClient::connect_stream(client_old, Vec::new());
+    let err = match old.call(ControlRequest::AgentSessionLog { id, limit: None }) {
+        ControlReply::Err(e) => e,
+        other => panic!("forced old log request should fail, got {other:?}"),
+    };
+    assert_eq!(err.kind, WireErrorKind::InvalidInput);
+    assert_ne!(err.kind, WireErrorKind::LimitExceeded);
+    match old.call(ControlRequest::Ping) {
+        ControlReply::Ok(ReplyOk::Pong) => {}
+        other => panic!("old downstream link died: {other:?}"),
+    }
+    assert_eq!(log_requests.load(Ordering::SeqCst), 3);
+
+    // Peer disappears: the next fetch fails clearly instead of returning a
+    // cached log, and the downstream control link stays usable.
+    peer_killer.shutdown(std::net::Shutdown::Both).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while remote_monitor.is_connected() {
+        assert!(
+            Instant::now() < deadline,
+            "the forwarder never noticed the peer link was gone"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let err = match new.call(ControlRequest::AgentSessionLog { id, limit: None }) {
+        ControlReply::Err(e) => e,
+        other => panic!("dead peer answered from a cache: {other:?}"),
+    };
+    assert_eq!(err.kind, WireErrorKind::ConnectionReset);
+    assert!(
+        err.msg.contains("control connection is down"),
+        "{}",
+        err.msg
+    );
+    match new.call(ControlRequest::Ping) {
+        ControlReply::Ok(ReplyOk::Pong) => {}
+        other => panic!("downstream link died with its peer: {other:?}"),
+    }
+    assert_eq!(log_requests.load(Ordering::SeqCst), 3);
+
+    drop(new);
+    drop(old);
+    serving_new.join().unwrap();
+    serving_old.join().unwrap();
+    peer.join().unwrap();
+    drop(remote_monitor);
+}

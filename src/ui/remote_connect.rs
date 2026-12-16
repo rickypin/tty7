@@ -504,6 +504,11 @@ pub fn rows_from_machine(machine: &tty7_core::core::machine::Machine) -> Vec<Rem
 pub struct HostLinks {
     hosts: HashMap<HostId, Arc<RemoteHost>>,
     homes: HashMap<HostId, PathBuf>,
+    /// The capability names the last handshake for a machine advertised.
+    /// Kept after the live link is removed so a remote workspace can still
+    /// show its last synced summaries while offline (stale), while a reconnect
+    /// to an older peer replaces this and hides them again.
+    remembered_features: HashMap<HostId, Vec<String>>,
 }
 
 impl Global for HostLinks {}
@@ -533,12 +538,31 @@ impl HostLinks {
             .is_some_and(|host| host.peer().has_feature(feature))
     }
 
+    /// Like [`Self::peer_supports`], but when no link is live it answers from
+    /// the last handshake for that machine. Used only for data the client
+    /// keeps and shows while offline; a live reconnect to an old peer replaces
+    /// the remembered capabilities with what that peer actually advertises.
+    pub fn peer_supports_remembered(cx: &App, id: HostId, feature: &str) -> bool {
+        let Some(table) = cx.try_global::<HostLinks>() else {
+            return false;
+        };
+        match table.hosts.get(&id) {
+            Some(host) => host.peer().has_feature(feature),
+            None => table
+                .remembered_features
+                .get(&id)
+                .is_some_and(|features| features.iter().any(|f| f == feature)),
+        }
+    }
+
     pub fn insert(cx: &mut App, host: Arc<RemoteHost>, home: PathBuf) {
         let id = host.id();
         crate::ui::host_registry::HostRegistry::insert(cx, Arc::clone(&host).into_shared());
+        let features = host.peer().features.clone();
         let table = cx.default_global::<HostLinks>();
         table.hosts.insert(id, host);
         table.homes.insert(id, home);
+        table.remembered_features.insert(id, features);
     }
 
     pub fn remove(cx: &mut App, id: HostId) {
@@ -1897,5 +1921,88 @@ mod tests {
 
         adopt_probe(&mut state, Some(vec!["Arch".to_string()]));
         assert_eq!(state.names, vec!["Arch".to_string()]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod host_links_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::os::unix::net::UnixStream;
+    use tty7_core::daemon::control::{
+        CONTROL_VERSION, ControlClientMsg, ControlHelloOk, ControlReply, ControlServerMsg, feature,
+    };
+    use tty7_core::daemon::protocol::PROTOCOL_VERSION;
+
+    fn fake_remote(features: Vec<String>, key: &str) -> Arc<RemoteHost> {
+        let (client, server) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let mut r = server.try_clone().unwrap();
+            let mut w = server;
+            match ControlClientMsg::read(&mut r) {
+                Ok(ControlClientMsg::Hello(_)) => {}
+                _ => return,
+            }
+            let _ = ControlServerMsg::HelloOk(ControlHelloOk {
+                control_version: CONTROL_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+                build: "fake-peer".into(),
+                separator: '/',
+                home: "/home/fake".into(),
+                features,
+                instance: "fake-instance".into(),
+            })
+            .encode(&mut w);
+            loop {
+                match ControlClientMsg::read(&mut r) {
+                    Ok(ControlClientMsg::Request { req_id, req }) => {
+                        let reply = match req {
+                            ControlRequest::Ping => ControlReply::Ok(ReplyOk::Pong),
+                            _ => ControlReply::Ok(ReplyOk::Unit),
+                        };
+                        if (ControlServerMsg::Response { req_id, reply })
+                            .encode(&mut w)
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        });
+        RemoteHost::over_unix(client, key, &ControlHello::host_rpc("tok", "test")).unwrap()
+    }
+
+    #[gpui::test]
+    fn refused_machine_forgets_the_capability_while_new_peer_keeps_it_offline(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let feature = feature::AGENT_SESSIONS;
+            let new = fake_remote(vec![feature.into()], "ssh:remembered-new");
+            let id = new.id();
+            HostLinks::insert(cx, Arc::clone(&new), PathBuf::from("/home/fake"));
+            assert!(HostLinks::peer_supports(cx, id, feature));
+
+            HostLinks::remove(cx, id);
+            assert!(
+                !HostLinks::peer_supports(cx, id, feature),
+                "live capability requires a live link"
+            );
+            assert!(
+                HostLinks::peer_supports_remembered(cx, id, feature),
+                "offline keeps the last synced summaries available"
+            );
+
+            let old = fake_remote(Vec::new(), "ssh:remembered-new");
+            HostLinks::insert(cx, Arc::clone(&old), PathBuf::from("/home/fake"));
+            assert!(!HostLinks::peer_supports_remembered(cx, id, feature));
+            HostLinks::remove(cx, id);
+            assert!(
+                !HostLinks::peer_supports_remembered(cx, id, feature),
+                "reconnecting to an old peer must not resurrect retired summaries"
+            );
+        });
     }
 }

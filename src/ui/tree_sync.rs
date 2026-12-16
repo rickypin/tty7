@@ -84,7 +84,10 @@ pub(crate) fn supports_agent_sessions_on(cx: &App, client_ws: WorkspaceId) -> bo
     let host = WorkspaceStore::host_of(cx, client_ws);
     match host.is_local() {
         true => crate::ui::local_link::LocalLink::supports(cx, feature),
-        false => crate::ui::remote_connect::HostLinks::peer_supports(cx, host, feature),
+        // Offline keeps the last negotiated answer so synced summaries stay
+        // readable (with a derived stale marker); log fetches still require a
+        // live attach via the remote status check.
+        false => crate::ui::remote_connect::HostLinks::peer_supports_remembered(cx, host, feature),
     }
 }
 

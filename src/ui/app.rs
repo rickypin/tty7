@@ -2281,13 +2281,32 @@ impl Tty7App {
     }
 
     /// Whether virtual-session logs may be fetched right now. The feature must
-    /// have been negotiated and a remote workspace must be attached; an old
-    /// daemon therefore degrades to Unsupported and gets no new request.
+    /// have been negotiated and a remote workspace must be attached and have
+    /// synced since it was last offline; an old daemon therefore degrades to
+    /// Unsupported and gets no new request.
     pub(crate) fn agent_session_log_availability(&self, cx: &App) -> AgentSessionLogAvailability {
         if !crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace) {
             return AgentSessionLogAvailability::Unsupported;
         }
-        match self.remote_status(cx) {
+        let status = self.remote_status(cx);
+        if let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace) {
+            let host = remote.host_id();
+            let machine_ws = WorkspaceStore::machine_workspace(cx, self.workspace);
+            if !matches!(
+                status,
+                Some(crate::ui::remote_workspace::RemoteStatus::Attached)
+            ) {
+                crate::ui::machine_mirror::MachineMirrors::mark_agent_sessions_stale(
+                    cx, host, machine_ws,
+                );
+                return AgentSessionLogAvailability::Offline;
+            }
+            if crate::ui::machine_mirror::MachineMirrors::agent_sessions_stale(cx, host, machine_ws)
+            {
+                return AgentSessionLogAvailability::Offline;
+            }
+        }
+        match status {
             None | Some(crate::ui::remote_workspace::RemoteStatus::Attached) => {
                 AgentSessionLogAvailability::Supported
             }
@@ -2297,15 +2316,25 @@ impl Tty7App {
 
     /// A remote node whose link/workspace status is not attached keeps its
     /// last synced summaries with a derived stale marker; local workspaces are
-    /// never stale (a takeover is not a remote node going offline).
+    /// never stale (a takeover is not a remote node going offline). Once the
+    /// link is Attached again, stale stays set until a successful tree sync
+    /// replaces the mirrored summaries.
     pub(crate) fn agent_sessions_stale(&self, cx: &App) -> bool {
-        if WorkspaceStore::remote_ref(cx, self.workspace).is_none() {
+        let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace) else {
             return false;
-        }
-        !matches!(
+        };
+        let host = remote.host_id();
+        let machine_ws = WorkspaceStore::machine_workspace(cx, self.workspace);
+        if !matches!(
             self.remote_status(cx),
             Some(crate::ui::remote_workspace::RemoteStatus::Attached)
-        )
+        ) {
+            crate::ui::machine_mirror::MachineMirrors::mark_agent_sessions_stale(
+                cx, host, machine_ws,
+            );
+            return true;
+        }
+        crate::ui::machine_mirror::MachineMirrors::agent_sessions_stale(cx, host, machine_ws)
     }
 
     /// Dismiss one virtual session through its owning host. The daemon also

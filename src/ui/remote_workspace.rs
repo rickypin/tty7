@@ -1655,6 +1655,7 @@ impl RemoteLinks {
         }
         remote_connect::HostLinks::remove(cx, host);
         cx.default_global::<RemoteLinks>().machines.remove(&host);
+        crate::ui::machine_mirror::MachineMirrors::mark_host_agent_sessions_stale(cx, host);
         log::info!("disconnected from a machine at the user's request");
         cx.refresh_windows();
     }
@@ -1769,6 +1770,9 @@ fn pump_tick(cx: &mut gpui::App) -> bool {
                 log::info!("lost the control connection to {target}; reconnecting");
             }
         }
+        // The node is unavailable: keep its last synced summaries and mark
+        // them stale until a reconnect lands a fresh tree sync.
+        crate::ui::machine_mirror::MachineMirrors::mark_host_agent_sessions_stale(cx, host);
         if !resolvable {
             continue;
         }
@@ -2417,6 +2421,7 @@ fn finish_attempt(
             } else {
                 log::warn!("reconnect to {label} failed: {e}");
             }
+            crate::ui::machine_mirror::MachineMirrors::mark_host_agent_sessions_stale(cx, host);
             RemoteLinks::mark(cx, host, |link| {
                 link.attempting = false;
                 link.state = if parked {
@@ -5238,5 +5243,250 @@ mod tests {
             assert!(cx.default_global::<RemoteLinks>().suspended.contains(&host));
         });
         assert!(!remote_connect::approved_late(&request));
+    }
+
+    #[gpui::test]
+    fn an_offline_remote_keeps_stale_summaries_until_reconnect_and_successful_sync(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::agent_session_data::{
+            AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogAvailability, AgentSessionLogStatus,
+        };
+        use crate::ui::app::test_window::harness;
+        use crate::ui::machine_mirror::MachineMirrors;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tty7_core::core::agent_session::{
+            AgentSessionEventKind, AgentSessionLogEntry, AgentSessionSummary,
+        };
+        use tty7_core::core::machine::{Machine, Workspace};
+        use tty7_core::daemon::control::{
+            AgentSessionLogReply, CONTROL_VERSION, ControlClientMsg, ControlHello, ControlHelloOk,
+            ControlReply, ControlServerMsg, feature,
+        };
+        use tty7_core::daemon::protocol::PROTOCOL_VERSION;
+        use tty7_core::host::Host as _;
+        use tty7_core::host::remote::RemoteHost;
+
+        let (app, mut vcx) = harness(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let target = RemoteTarget::Wsl {
+            distro: "build-box".into(),
+        };
+        let host = target.host_id();
+        let connection_key = target.connection_key();
+        let machine_ws = WorkspaceId::new();
+        let session: AgentSessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "workspace": machine_ws,
+            "agent": "pi",
+            "title": "parser fix",
+            "phase": "ended",
+            "status": "done",
+            "created_at": 10,
+            "last_activity_at": 20,
+            "ended_at": 20,
+            "revision": 1
+        }))
+        .unwrap();
+        let session_id = session.id;
+        let log = AgentSessionLogReply {
+            id: session_id,
+            revision: 1,
+            entries: vec![AgentSessionLogEntry {
+                seq: 1,
+                at_ms: 10,
+                event: AgentSessionEventKind::Start,
+            }],
+            truncated: false,
+        };
+
+        let (peer_client, peer_server) = UnixStream::pair().unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let peer_log = log.clone();
+        std::thread::spawn(move || {
+            let mut r = peer_server.try_clone().unwrap();
+            let mut w = peer_server;
+            if !matches!(
+                ControlClientMsg::read(&mut r),
+                Ok(ControlClientMsg::Hello(_))
+            ) {
+                return;
+            }
+            let _ = ControlServerMsg::HelloOk(ControlHelloOk {
+                control_version: CONTROL_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+                build: "fake-peer".into(),
+                separator: '/',
+                home: "/home/fake".into(),
+                features: vec![
+                    feature::CONTROL.into(),
+                    feature::HOST_RPC.into(),
+                    feature::AGENT_SESSIONS.into(),
+                ],
+                instance: "fake-instance".into(),
+            })
+            .encode(&mut w);
+            loop {
+                match ControlClientMsg::read(&mut r) {
+                    Ok(ControlClientMsg::Request { req_id, req }) => {
+                        let reply = match &req {
+                            ControlRequest::AgentSessionLog { .. } => {
+                                ControlReply::Ok(ReplyOk::AgentSessionLog(peer_log.clone()))
+                            }
+                            ControlRequest::AgentSessionDismiss { .. } => {
+                                ControlReply::Ok(ReplyOk::Unit)
+                            }
+                            ControlRequest::Ping => ControlReply::Ok(ReplyOk::Pong),
+                            _ => ControlReply::Ok(ReplyOk::Unit),
+                        };
+                        let _ = seen_tx.send(req);
+                        if (ControlServerMsg::Response { req_id, reply })
+                            .encode(&mut w)
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        });
+        let remote = RemoteHost::over_unix(
+            peer_client,
+            &connection_key,
+            &ControlHello::gui("tok", "test"),
+        )
+        .unwrap();
+        assert_eq!(remote.id(), host);
+        assert!(remote.supports_agent_sessions());
+
+        app.update(&mut vcx, |app, cx| {
+            WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    views: vec![crate::core::session::WindowView {
+                        id: ws,
+                        host: Some(RemoteRef::new(target.clone(), machine_ws)),
+                        open: true,
+                        ..Default::default()
+                    }],
+                    active: Some(ws),
+                },
+            );
+            RemoteLinks::mark(cx, host, |link| link.state = LinkState::Attached);
+            remote_connect::HostLinks::insert(cx, Arc::clone(&remote), PathBuf::from("/home/fake"));
+            MachineMirrors::install(
+                cx,
+                host,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: machine_ws,
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+            MachineMirrors::note_synced_agent_sessions(cx, host, machine_ws, vec![session.clone()]);
+            assert!(!app.agent_sessions_stale(cx));
+            assert_eq!(
+                app.agent_session_log_availability(cx),
+                AgentSessionLogAvailability::Supported
+            );
+
+            // The node goes offline: its synced summaries stay in the mirror,
+            // marked stale, and log/dismiss are disabled.
+            RemoteLinks::mark(cx, host, |link| link.state = LinkState::Reconnecting);
+            remote_connect::HostLinks::remove(cx, host);
+            assert_eq!(
+                WorkspaceStore::agent_sessions(cx, ws),
+                vec![session.clone()],
+                "offline keeps the last synced summaries"
+            );
+            assert!(app.agent_sessions_stale(cx));
+            assert_eq!(
+                app.agent_session_log_availability(cx),
+                AgentSessionLogAvailability::Offline
+            );
+            assert!(app.select_agent_session(session_id, cx));
+            assert_eq!(
+                app.agent_session_log_status(),
+                &AgentSessionLogStatus::Offline
+            );
+            assert!(!app.agent_session_logs.has_pending());
+            app.dismiss_agent_session(session_id, cx);
+            assert_eq!(app.selected_agent_session(), Some(session_id));
+            assert!(
+                WorkspaceStore::agent_session_in_mirror(cx, ws, session_id).is_some(),
+                "offline dismiss is refused"
+            );
+            assert!(
+                seen_rx.try_recv().is_err(),
+                "offline must not send log or dismiss requests"
+            );
+
+            // Reconnecting alone does not clear stale: a fresh sync must land.
+            RemoteLinks::mark(cx, host, |link| link.state = LinkState::Attached);
+            remote_connect::HostLinks::insert(cx, Arc::clone(&remote), PathBuf::from("/home/fake"));
+            assert!(
+                app.agent_sessions_stale(cx),
+                "Attached before the tree sync is still stale"
+            );
+            assert_eq!(
+                app.agent_session_log_availability(cx),
+                AgentSessionLogAvailability::Offline
+            );
+        });
+
+        // A successful summary sync clears stale and re-enables log fetches.
+        app.update(&mut vcx, |app, cx| {
+            let machine_ws = WorkspaceStore::machine_workspace(cx, ws);
+            MachineMirrors::note_synced_agent_sessions(cx, host, machine_ws, vec![session.clone()]);
+            assert!(!app.agent_sessions_stale(cx));
+            assert_eq!(
+                app.agent_session_log_availability(cx),
+                AgentSessionLogAvailability::Supported
+            );
+            assert!(app.select_agent_session(session_id, cx));
+        });
+        vcx.executor()
+            .advance_clock(AGENT_SESSION_LOG_DEBOUNCE + Duration::from_millis(1));
+        vcx.run_until_parked();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if matches!(
+                app.read_with(&vcx, |app, _| app.agent_session_log_status().clone()),
+                AgentSessionLogStatus::Ready { revision: 1, .. }
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "log fetch did not recover");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .cached_agent_session_log(session_id)
+                .map(|log| log.entries.len())),
+            Some(1)
+        );
+
+        app.update(&mut vcx, |app, cx| {
+            app.dismiss_agent_session(session_id, cx)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_dismiss = false;
+        while Instant::now() < deadline && !saw_dismiss {
+            vcx.run_until_parked();
+            match seen_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ControlRequest::AgentSessionDismiss { id }) if id == session_id => {
+                    saw_dismiss = true;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_dismiss, "dismiss recovers after reconnect and sync");
     }
 }

@@ -47,6 +47,20 @@ impl FakeMachine {
             ..Workspace::default()
         };
         ws.tabs.push(Tab::leaf(1));
+        ws.agent_sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                "workspace": ws.id,
+                "agent": "pi",
+                "title": "private parser fix",
+                "phase": "running",
+                "status": "working",
+                "created_at": 10,
+                "last_activity_at": 20,
+                "revision": 1
+            }))
+            .unwrap(),
+        );
         FakeMachine {
             machine: Machine {
                 workspaces: vec![ws],
@@ -404,6 +418,9 @@ async fn a_paired_phone_reads_the_tree_and_drives_a_pane() {
     assert_eq!(first.workspaces[0].name, "pale-otter");
     let pane = &first.workspaces[0].tabs[0].panes[0];
     assert_eq!((pane.id, pane.cwd.as_deref()), (1, Some("/src/demo")));
+    let wire = serde_json::to_string(&first).unwrap();
+    assert!(!wire.contains("agent_sessions"), "{wire}");
+    assert!(!wire.contains("private parser fix"), "{wire}");
     // Nothing changed, but asked for: it comes again.
     asks.refresh().await.unwrap();
     assert!(matches!(

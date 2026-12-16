@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use gpui::{App, Global};
 use tty7_core::core::agent_session::{AgentSessionId, AgentSessionSummary};
@@ -19,6 +20,10 @@ type MirrorWrite = Box<dyn Fn(&mut Machine)>;
 pub struct MachineMirrors {
     machines: HashMap<HostId, Machine>,
     pulling: Vec<HostId>,
+    /// Remote workspaces whose mirrored summary list was kept through an
+    /// offline period and has not yet been replaced by a successful sync.
+    /// Stale is derived client-side; no wire field carries it.
+    stale_agent_sessions: Mutex<HashSet<(HostId, WorkspaceId)>>,
     /// What this client wrote into a mirror while a pull of it was in flight.
     ///
     /// The tree a `MachineGet` answers is authoritative for everything the
@@ -71,6 +76,62 @@ impl MachineMirrors {
 
     pub fn ready(cx: &App, host: HostId) -> bool {
         Self::machine(cx, host).is_some()
+    }
+
+    /// Mark a workspace's mirrored summaries stale after its remote node became
+    /// unavailable. Cleared only by a successful tree sync (`install`,
+    /// `finish_pull`, or `note_synced_agent_sessions`).
+    pub(crate) fn mark_agent_sessions_stale(cx: &App, host: HostId, workspace: WorkspaceId) {
+        let Some(mirrors) = cx.try_global::<Self>() else {
+            return;
+        };
+        if let Ok(mut stale) = mirrors.stale_agent_sessions.lock() {
+            stale.insert((host, workspace));
+        }
+    }
+
+    /// Marks every workspace currently mirrored for `host` stale when its link
+    /// goes away.
+    pub(crate) fn mark_host_agent_sessions_stale(cx: &App, host: HostId) {
+        let Some(mirrors) = cx.try_global::<Self>() else {
+            return;
+        };
+        let workspaces: Vec<WorkspaceId> = mirrors
+            .machines
+            .get(&host)
+            .map(|machine| machine.workspaces.iter().map(|ws| ws.id).collect())
+            .unwrap_or_default();
+        if let Ok(mut stale) = mirrors.stale_agent_sessions.lock() {
+            for workspace in workspaces {
+                stale.insert((host, workspace));
+            }
+        }
+    }
+
+    pub(crate) fn agent_sessions_stale(cx: &App, host: HostId, workspace: WorkspaceId) -> bool {
+        let Some(mirrors) = cx.try_global::<Self>() else {
+            return false;
+        };
+        mirrors
+            .stale_agent_sessions
+            .lock()
+            .is_ok_and(|stale| stale.contains(&(host, workspace)))
+    }
+
+    fn note_agent_sessions_synced(cx: &App, host: HostId, workspace: WorkspaceId) {
+        if let Some(mirrors) = cx.try_global::<Self>()
+            && let Ok(mut stale) = mirrors.stale_agent_sessions.lock()
+        {
+            stale.remove(&(host, workspace));
+        }
+    }
+
+    fn note_host_agent_sessions_synced(cx: &App, host: HostId) {
+        if let Some(mirrors) = cx.try_global::<Self>()
+            && let Ok(mut stale) = mirrors.stale_agent_sessions.lock()
+        {
+            stale.retain(|(stale_host, _)| *stale_host != host);
+        }
     }
 
     pub fn refresh(cx: &mut App, host: HostId) {
@@ -143,6 +204,7 @@ impl MachineMirrors {
         for write in since {
             write(machine);
         }
+        Self::note_host_agent_sessions_synced(cx, host);
         cx.refresh_windows();
     }
 
@@ -163,6 +225,8 @@ impl MachineMirrors {
 
     pub fn install(cx: &mut App, host: HostId, machine: Machine) {
         cx.default_global::<Self>().machines.insert(host, machine);
+        // A full machine tree is authoritative for every workspace on `host`.
+        Self::note_host_agent_sessions_synced(cx, host);
         cx.refresh_windows();
     }
 
@@ -227,6 +291,7 @@ impl MachineMirrors {
         machine_ws: WorkspaceId,
         sessions: Vec<AgentSessionSummary>,
     ) {
+        Self::note_agent_sessions_synced(cx, host, machine_ws);
         Self::write(cx, host, move |machine| {
             let ws = match machine.workspaces.iter_mut().find(|w| w.id == machine_ws) {
                 Some(ws) => ws,

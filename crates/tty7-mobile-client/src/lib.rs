@@ -475,3 +475,37 @@ impl PaneReader {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_and_stored_hosts_stay_compatible() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        let old: Host = serde_json::from_value(serde_json::json!({"id": "abc", "name": "studio"}))
+            .expect("an older saved pairing still reads");
+        assert_eq!(old.machine, None);
+        assert_eq!(old.paired_at, None);
+        assert!(old.addrs.is_empty());
+
+        // Control frames with a daemon summary field are accepted by the
+        // phone and keep the phone-facing tree shape unchanged.
+        let frame = Frame::Json(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "tree",
+                "host": "studio",
+                "workspaces": [{
+                    "id": "w",
+                    "name": "work",
+                    "tabs": [],
+                    "agent_sessions": [{"id": "s1"}]
+                }]
+            }))
+            .unwrap(),
+        );
+        let event: ControlEvent = frame.msg().unwrap();
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("agent_sessions"), "{wire}");
+    }
+}

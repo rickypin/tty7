@@ -709,6 +709,7 @@ mod tests {
     /// timing out on a slow link, a gateway's `select!` taking the other arm —
     /// must leave the next read at the start of that frame, not in the middle
     /// of its payload reading terminal output as a length.
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_frame_reader_dropped_mid_frame_loses_nothing() {
         use tokio::io::AsyncWriteExt as _;
@@ -748,6 +749,7 @@ mod tests {
         assert_eq!(reader.next().await.unwrap(), None);
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn a_frame_reader_refuses_a_stream_that_ends_mid_frame() {
         use tokio::io::AsyncWriteExt as _;
@@ -825,6 +827,67 @@ mod tests {
                 .unwrap()
                 .get("machine")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn protocol_version_and_tree_shapes_stay_compatible_without_agent_sessions() {
+        assert_eq!(PROTOCOL_VERSION, 1, "installed phones speak protocol 1");
+
+        // A tree from an older gateway, before remotes/groups/active_tab etc.
+        let old = serde_json::json!({
+            "type": "tree",
+            "host": "studio",
+            "workspaces": [{"id": "w", "name": "work", "tabs": []}]
+        });
+        let event: ControlEvent = serde_json::from_value(old).unwrap();
+        let ControlEvent::Tree(old_tree) = event else {
+            panic!("expected a tree");
+        };
+        assert_eq!(old_tree.host, "studio");
+        assert_eq!(old_tree.workspaces[0].name, "work");
+        assert!(old_tree.remotes.is_empty());
+
+        // New daemon/gateway additions such as agent_sessions or log bodies
+        // are ignored by the phone protocol and never enter its wire shape.
+        let newer = serde_json::json!({
+            "type": "tree",
+            "host": "studio",
+            "workspaces": [{
+                "id": "w",
+                "name": "work",
+                "tabs": [],
+                "agent_sessions": [{"id": "s1", "title": "private"}],
+                "agent_logs": [{"body": "secret"}]
+            }],
+            "agent_sessions": [{"id": "s1"}]
+        });
+        let event: ControlEvent = serde_json::from_value(newer).unwrap();
+        let ControlEvent::Tree(tree) = event else {
+            panic!("expected a tree");
+        };
+        let wire = serde_json::to_string(&ControlEvent::Tree(tree)).unwrap();
+        assert!(!wire.contains("agent_sessions"), "{wire}");
+        assert!(!wire.contains("agent_logs"), "{wire}");
+        assert!(!wire.contains("private"), "{wire}");
+        assert!(!wire.contains("secret"), "{wire}");
+
+        // The phone has one control request and no log request at all.
+        assert_eq!(
+            serde_json::to_value(ControlRequest::Refresh).unwrap(),
+            serde_json::json!({"type": "refresh"})
+        );
+        assert!(
+            serde_json::from_value::<ControlRequest>(
+                serde_json::json!({"type": "agent_session_log", "id": "s1"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Open>(
+                serde_json::json!({"type": "agent_session_log", "id": "s1"})
+            )
+            .is_err()
         );
     }
 

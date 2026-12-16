@@ -631,7 +631,16 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
             {
                 WireError::new(WireErrorKind::LimitExceeded, limit.to_string())
             } else {
-                WireError::from_io(&e)
+                let mut wire = WireError::from_io(&e);
+                // Preserve a forwarded peer's LimitExceeded on a negotiated
+                // connection, but never let it reach an old/unfeatured one
+                // outside the three new requests.
+                if wire.kind == WireErrorKind::LimitExceeded
+                    && !(agent_session_request && conn.agent_sessions_enabled)
+                {
+                    wire.kind = WireErrorKind::Other;
+                }
+                wire
             };
             (ControlReply::Err(wire), Vec::new())
         }
