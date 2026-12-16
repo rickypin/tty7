@@ -49,6 +49,16 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
     let json_mode = cli.json;
     let quiet = cli.quiet;
     let machine = cli.machine.clone();
+    if machine.is_some()
+        && matches!(
+            &cli.command,
+            Some(Command::AgentSession(
+                crate::cli::AgentSessionCmd::Input(_) | crate::cli::AgentSessionCmd::InputStatus(_)
+            ))
+        )
+    {
+        bail!("virtual agent session input is local-only and cannot be routed to another machine");
+    }
     match cli.command {
         None => match cli.path {
             // clap has no subcommand for this word, so it landed in [PATH].

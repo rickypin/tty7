@@ -11,6 +11,10 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use tty7_core::client::{ControlClient, PaneClient};
+use tty7_core::core::agent_input::{
+    AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputState, ack_path, load_queue, queue_path,
+    record_ack,
+};
 use tty7_core::core::agent_session::{
     AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, AgentSessionLogEntry,
     AgentSessionSummary, MAX_AGENT_SESSION_LOG_BYTES, ParentRef, ReportedBy, SessionCapabilities,
@@ -2168,4 +2172,201 @@ fn remote_forwarder_preserves_limit_exceeded_and_reports_dead_peer_without_cache
     serving_old.join().unwrap();
     peer.join().unwrap();
     drop(remote_monitor);
+}
+
+#[test]
+fn input_channel_is_private_raw_feature_gated_and_cleaned_up() {
+    let dir = tempfile::TempDir::new().unwrap();
+    {
+        let daemon = Daemon::start(dir.path());
+        let client = daemon.connect("input-e2e");
+        assert!(client.supports_agent_session_input());
+        let ws = create_workspace(&client, "input-e2e");
+        let start = match client
+            .request(ControlRequest::AgentSessionReport {
+                report: start_report(identity("pi", "input-e2e"), Some(ws.id)),
+            })
+            .unwrap()
+        {
+            ReplyOk::AgentSessionReport(ack) => ack,
+            other => panic!("expected session ack, got {other:?}"),
+        };
+        let id = start.id;
+        let qdir = dir.path().join("agent-session-input");
+        // Without the host capability report, input is refused and no queue
+        // directory exists yet.
+        let err = client.agent_session_input(id, "no capability").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("does not report an input channel"));
+        assert!(!qdir.exists());
+
+        let cap = client
+            .agent_session_input_capability(id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+            .expect("capability ack");
+        assert!(cap.enabled);
+        assert_eq!(PathBuf::from(&cap.queue_dir), qdir);
+        assert_eq!(cap.limits.max_items, 8);
+        assert_eq!(cap.limits.max_item_bytes, 16 * 1024);
+        assert_eq!(cap.limits.ttl_ms, 300_000);
+
+        let text = "/model raw\n  multibyte é 秘密";
+        let queued = client.agent_session_input(id, text).expect("queue input");
+        let qpath = queue_path(&qdir, id);
+        assert!(qpath.exists());
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&qdir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&qpath).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let queue = load_queue(&qdir, id).unwrap().unwrap();
+        assert_eq!(queue.items[0].text, text);
+        assert_eq!(
+            client
+                .agent_session_input_status(id, queued.message_id.clone())
+                .unwrap()
+                .state,
+            AgentSessionInputState::Queued
+        );
+        // Summary/machine/log/output never contain the raw text.
+        let summary = machine(&client)
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.agent_sessions.iter())
+            .find(|s| s.id == id)
+            .cloned()
+            .expect("summary in machine");
+        assert!(summary.capabilities.input_channel);
+        assert!(!format!("{summary:?}").contains(text));
+        assert!(
+            !std::fs::read_to_string(daemon.machine_file())
+                .unwrap()
+                .contains(text)
+        );
+        let log = client.agent_session_log(id, None).unwrap();
+        assert!(!format!("{log:?}").contains(text));
+
+        // A connection that did not negotiate the input feature is refused
+        // before it can touch the queue.
+        let mut legacy = RawClient::connect_path(
+            &daemon.control_sock,
+            vec![feature::AGENT_SESSIONS.into(), feature::MACHINE_TREE.into()],
+        );
+        assert!(!legacy.hello.features.is_empty());
+        let err = match legacy.call(ControlRequest::AgentSessionInput {
+            id,
+            text: "must not be queued".into(),
+        }) {
+            ControlReply::Err(e) => e,
+            other => panic!("legacy input must be refused, got {other:?}"),
+        };
+        assert_eq!(err.kind, WireErrorKind::InvalidInput);
+        assert!(err.msg.contains("not negotiated"), "{}", err.msg);
+        let after_legacy = load_queue(&qdir, id).unwrap().unwrap();
+        assert_eq!(after_legacy.items.len(), 1);
+        assert_eq!(after_legacy.items[0].text, text);
+        let mut no_sessions = RawClient::connect_path(&daemon.control_sock, vec![]);
+        let err = match no_sessions
+            .call(ControlRequest::AgentSessionInputCapability { id, version: 1 })
+        {
+            ControlReply::Err(e) => e,
+            other => panic!("unfeatured input must be refused, got {other:?}"),
+        };
+        assert_eq!(err.kind, WireErrorKind::InvalidInput);
+
+        record_ack(
+            &qdir,
+            id,
+            &queue.channel_id,
+            &[queued.message_id.clone()],
+            42,
+        )
+        .unwrap();
+        let accepted = client
+            .agent_session_input_status(id, queued.message_id.clone())
+            .unwrap();
+        assert_eq!(accepted.state, AgentSessionInputState::Accepted);
+        assert_eq!(accepted.acked_at_ms, Some(42));
+        assert!(!qpath.exists());
+        assert!(!ack_path(&qdir, id).exists());
+        let summary = machine(&client)
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.agent_sessions.iter())
+            .find(|s| s.id == id)
+            .cloned()
+            .unwrap();
+        assert_eq!(summary.phase, SessionPhase::Starting);
+        assert_eq!(summary.outcome, None);
+
+        // Queue full is a bounded error, not truncation or a new wire kind
+        // for clients that did not see the feature? This client did, and the
+        // message stays clear without echoing the text.
+        let mut last = queued.clone();
+        for _ in 0..8 {
+            last = client.agent_session_input(id, "filler").unwrap();
+        }
+        let full = client.agent_session_input(id, "9th secret").unwrap_err();
+        assert!(full.to_string().contains("full"), "{full}");
+
+        // End removes queued files and receipts.
+        client
+            .agent_session_report(AgentSessionReport::End {
+                id,
+                outcome: SessionOutcome::Succeeded,
+                message: None,
+                reported_by: None,
+            })
+            .unwrap();
+        assert!(!qpath.exists());
+        assert_eq!(
+            client
+                .agent_session_input_status(id, last.message_id.clone())
+                .unwrap()
+                .state,
+            AgentSessionInputState::Unknown
+        );
+
+        // Leave a queued file for the restart cleanup check.
+        let start2 = match client
+            .request(ControlRequest::AgentSessionReport {
+                report: start_report(identity("pi", "input-restart"), Some(ws.id)),
+            })
+            .unwrap()
+        {
+            ReplyOk::AgentSessionReport(ack) => ack,
+            other => panic!("expected session ack, got {other:?}"),
+        };
+        client.agent_session_input_capability(start2.id, 1).unwrap();
+        client
+            .agent_session_input(start2.id, "restart secret")
+            .unwrap();
+        assert!(queue_path(&qdir, start2.id).exists());
+    }
+    // Daemon restart clears stale queue files and marks prior sessions lost.
+    let daemon = Daemon::start(dir.path());
+    let qdir = dir.path().join("agent-session-input");
+    if qdir.exists() {
+        let leftovers: Vec<_> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "stale input files remain: {leftovers:?}"
+        );
+    }
+    let client = daemon.connect("after-restart");
+    let machine = machine(&client);
+    assert!(
+        machine
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.agent_sessions.iter())
+            .all(|s| s.phase != SessionPhase::Running && s.phase != SessionPhase::Starting)
+    );
 }

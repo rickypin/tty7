@@ -2607,6 +2607,36 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AgentSessionDecisionNotWaiting => "Решения доступны только пока сессия ожидает.",
         L10nKey::AgentSessionResumeUnsupportedFork => "У этого агента нет команды форка.",
+        L10nKey::AgentSessionInputNotice => {
+            "Ввод ставится в очередь хоста сессии. Принятие хостом не означает завершение задачи."
+        }
+        L10nKey::AgentSessionInputPlaceholder => "Сообщение этой сессии…",
+        L10nKey::AgentSessionInputSend => "Отправить",
+        L10nKey::AgentSessionInputSending => "Постановка в очередь…",
+        L10nKey::AgentSessionInputQueued => "В очереди — ожидание хоста агента…",
+        L10nKey::AgentSessionInputAccepted => {
+            "Принято хостом агента. Принятие не означает завершение задачи."
+        }
+        L10nKey::AgentSessionInputExpired => {
+            "Срок истёк до того, как хост агента принял сообщение."
+        }
+        L10nKey::AgentSessionInputTimeout => {
+            "Не удалось подтвердить принятие вовремя. Сообщение может всё ещё быть в очереди."
+        }
+        L10nKey::AgentSessionInputError => "Не удалось поставить ввод в очередь: {error}",
+        L10nKey::AgentSessionInputStatusError => "Не удалось проверить состояние ввода: {error}",
+        L10nKey::AgentSessionInputStatusUnknown => "Состояние ввода неизвестно.",
+        L10nKey::AgentSessionInputTooLong => "Сообщение слишком длинное (максимум {max} байт).",
+        L10nKey::AgentSessionInputEmpty => "Введите сообщение перед отправкой.",
+        L10nKey::AgentSessionInputNoCapability => "Эта сессия не сообщила о канале ввода хоста.",
+        L10nKey::AgentSessionInputUnsupported => {
+            "Этот сервер не поддерживает ввод виртуальных сессий."
+        }
+        L10nKey::AgentSessionInputRemote => {
+            "Ввод доступен только локально; сессии удалённого рабочего пространства не могут его получить здесь."
+        }
+        L10nKey::AgentSessionInputOffline => "Ввод недоступен без подключения.",
+        L10nKey::AgentSessionInputInactive => "Ввод доступен только для активных сессий.",
         L10nKey::CmdCopyRaw => "Копировать как есть",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "буфер обмена копирование перенос склеить строки claude clipboard copy wrap unwrap join lines raw"

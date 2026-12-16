@@ -313,6 +313,11 @@ where
             .features
             .iter()
             .any(|f| f == feature::AGENT_SESSION_DECISIONS);
+    let agent_session_input_enabled = agent_sessions_enabled
+        && hello
+            .features
+            .iter()
+            .any(|f| f == feature::AGENT_SESSION_INPUT);
     let machine_sub = subscribe_machine(&services, &sink, agent_sessions_enabled);
 
     let conn = Arc::new(Conn {
@@ -331,6 +336,7 @@ where
         agent_sessions: services.agent_sessions.clone(),
         agent_sessions_enabled,
         agent_session_decisions_enabled,
+        agent_session_input_enabled,
         id: NEXT_CONN.fetch_add(1, Ordering::Relaxed),
         holder: Holder {
             token: hello.client_token.clone(),
@@ -463,6 +469,12 @@ fn handshake<R: Read>(
         {
             features.push(feature::AGENT_SESSION_DECISIONS.to_string());
         }
+    }
+    // Text input needs the local registry that owns the 0600 queue. A peer
+    // forwarder or a bare host does not advertise it, and input is never
+    // forwarded across a remote/mobile boundary.
+    if services.agent_sessions.is_some() {
+        features.push(feature::AGENT_SESSION_INPUT.to_string());
     }
     // The pane daemon's features ride along, same as `protocol_version` above:
     // a pane connection answers exactly one message, so a client that wanted
@@ -617,6 +629,8 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
 
     let wants_blob = req.returns_blob();
     let agent_session_request = crate::daemon::agent_sessions::is_agent_session_request(&req);
+    let agent_session_input_request =
+        crate::daemon::agent_sessions::is_agent_session_input_request(&req);
     let (reply, out_blob) = match run_request(conn, req_id, req, blob) {
         Ok((ok, bytes)) => (ControlReply::Ok(ok), bytes),
         Err(e) => {
@@ -625,7 +639,10 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
             {
                 match err {
                     crate::daemon::agent_sessions::AgentSessionError::LimitExceeded { message }
-                        if agent_session_request && conn.agent_sessions_enabled =>
+                        if agent_session_request
+                            && conn.agent_sessions_enabled
+                            && (!agent_session_input_request
+                                || conn.agent_session_input_enabled) =>
                     {
                         WireError::new(WireErrorKind::LimitExceeded, message.clone())
                     }
@@ -727,6 +744,14 @@ fn run_request(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "agent session decisions feature was not negotiated for this connection",
+        ));
+    }
+    if crate::daemon::agent_sessions::is_agent_session_input_request(&req)
+        && !conn.agent_session_input_enabled
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agent session input feature was not negotiated for this connection",
         ));
     }
     if matches!(
@@ -885,6 +910,36 @@ fn run_request(
                 ));
             };
             (ReplyOk::AgentSessionDecision(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionInputCapability { id, version } => {
+            let Some(registry) = conn.agent_sessions.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            let ack = registry.register_input_capability(id, version)?;
+            (ReplyOk::AgentSessionInputCapability(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionInput { id, text } => {
+            let Some(registry) = conn.agent_sessions.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            let ack = registry.send_input(id, &text)?;
+            (ReplyOk::AgentSessionInput(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionInputStatus { id, message_id } => {
+            let Some(registry) = conn.agent_sessions.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            let reply = registry.input_status(id, &message_id)?;
+            (ReplyOk::AgentSessionInputStatus(reply), Vec::new())
         }
 
         ControlRequest::WatchOpen { dirs } => {
@@ -1219,6 +1274,7 @@ struct Conn {
     agent_sessions: Option<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
     agent_sessions_enabled: bool,
     agent_session_decisions_enabled: bool,
+    agent_session_input_enabled: bool,
     id: u64,
     holder: Holder,
 }

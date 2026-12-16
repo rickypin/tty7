@@ -421,6 +421,18 @@ impl Host for LocalHost {
         supported
     }
 
+    fn supports_agent_session_input(&self) -> bool {
+        guard_off_ui();
+        let Ok(client) = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        ) else {
+            return false;
+        };
+        let supported = client.supports_agent_session_input();
+        client.close();
+        supported
+    }
+
     fn agent_session_decision(
         &self,
         id: crate::core::agent_session::AgentSessionId,
@@ -433,6 +445,48 @@ impl Host for LocalHost {
                 .with_agent_session_decisions(),
         )?;
         let result = client.agent_session_decision(id, request_id, decision);
+        client.close();
+        result
+    }
+
+    fn agent_session_input_capability(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+        version: u32,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputCapabilityAck> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        )?;
+        let result = client.agent_session_input_capability(id, version);
+        client.close();
+        result
+    }
+
+    fn agent_session_input(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+        text: String,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputAck> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        )?;
+        let result = client.agent_session_input(id, text);
+        client.close();
+        result
+    }
+
+    fn agent_session_input_status(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+        message_id: String,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputStatusReply> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        )?;
+        let result = client.agent_session_input_status(id, message_id);
         client.close();
         result
     }

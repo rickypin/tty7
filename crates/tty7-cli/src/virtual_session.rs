@@ -2,6 +2,7 @@
 //! parent/placement resolution for `tty7 trace`, and the summary helpers
 //! `tty7 agents` merges into its output.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -22,8 +23,8 @@ use tty7_core::core::machine::PaneSeed;
 use tty7_core::core::machine::{Machine, Workspace};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::daemon::control::{
-    AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck, ControlRequest, ReplyOk,
-    feature,
+    AgentSessionInputState, AgentSessionInputStatusReply, AgentSessionLogReply, AgentSessionReport,
+    AgentSessionReportAck, ControlRequest, ReplyOk, feature,
 };
 use tty7_core::host::local::LocalHost;
 
@@ -31,7 +32,8 @@ use crate::address::{self, Context};
 use crate::backend::Backend;
 use crate::cli::{
     ActivityPhaseArg, AgentSessionCmd, AgentSessionEndArgs, AgentSessionEventArg,
-    AgentSessionEventArgs, AgentSessionStartArgs, OutcomeArg, ReportedByArg, WaitingKindArg,
+    AgentSessionEventArgs, AgentSessionInputArgs, AgentSessionInputStatusArgs,
+    AgentSessionStartArgs, OutcomeArg, ReportedByArg, WaitingKindArg,
 };
 use crate::commands::{Outcome, report};
 use crate::output;
@@ -263,6 +265,16 @@ fn ensure_agent_sessions_supported(backend: &mut dyn Backend) -> Result<()> {
     }
 }
 
+fn ensure_agent_session_input_supported(backend: &mut dyn Backend) -> Result<()> {
+    let hello = backend.hello()?;
+    if hello.has_feature(feature::AGENT_SESSIONS) && hello.has_feature(feature::AGENT_SESSION_INPUT)
+    {
+        Ok(())
+    } else {
+        bail!("server does not support virtual agent session input")
+    }
+}
+
 pub(crate) fn agent_session_command(
     command: AgentSessionCmd,
     ctx: &Context,
@@ -280,6 +292,8 @@ pub(crate) fn agent_session_command(
         }
         AgentSessionCmd::Fork(args) => resume_or_fork(&args.id, AgentSessionAction::Fork, backend),
         AgentSessionCmd::Dismiss(args) => dismiss(&args.id, backend),
+        AgentSessionCmd::Input(args) => input(args, backend),
+        AgentSessionCmd::InputStatus(args) => input_status(args, backend),
     }
 }
 
@@ -588,6 +602,57 @@ fn dismiss(raw_id: &str, backend: &mut dyn Backend) -> Result<Outcome> {
         other => bail!("the server answered AgentSessionDismiss with {other:?}"),
     }
     report("", json!({ "id": id.to_string(), "dismissed": true }))
+}
+
+fn input(args: AgentSessionInputArgs, backend: &mut dyn Backend) -> Result<Outcome> {
+    let id = match parse_id(&args.id) {
+        Ok(id) => id,
+        Err(outcome) => return Ok(outcome),
+    };
+    ensure_agent_session_input_supported(backend)?;
+    let text = match args.text {
+        Some(text) => text,
+        None => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            text
+        }
+    };
+    let ack = match backend.control(ControlRequest::AgentSessionInput { id, text })? {
+        ReplyOk::AgentSessionInput(ack) => ack,
+        other => bail!("the server answered AgentSessionInput with {other:?}"),
+    };
+    let human = format!(
+        "queued {} ({} message(s) queued, expires at {} ms)\n",
+        ack.message_id, ack.queue_len, ack.expires_at_ms
+    );
+    report(human, serde_json::to_value(&ack)?)
+}
+
+fn input_status(args: AgentSessionInputStatusArgs, backend: &mut dyn Backend) -> Result<Outcome> {
+    let id = match parse_id(&args.id) {
+        Ok(id) => id,
+        Err(outcome) => return Ok(outcome),
+    };
+    ensure_agent_session_input_supported(backend)?;
+    let reply = match backend.control(ControlRequest::AgentSessionInputStatus {
+        id,
+        message_id: args.message_id,
+    })? {
+        ReplyOk::AgentSessionInputStatus(reply) => reply,
+        other => bail!("the server answered AgentSessionInputStatus with {other:?}"),
+    };
+    let human = format!("{}\n", status_text(&reply));
+    report(human, serde_json::to_value(&reply)?)
+}
+
+fn status_text(reply: &AgentSessionInputStatusReply) -> &'static str {
+    match reply.state {
+        AgentSessionInputState::Queued => "queued",
+        AgentSessionInputState::Accepted => "accepted",
+        AgentSessionInputState::Expired => "expired",
+        AgentSessionInputState::Unknown => "unknown",
+    }
 }
 
 fn parse_id(raw: &str) -> std::result::Result<AgentSessionId, Outcome> {
@@ -1786,5 +1851,183 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--no-session"), "{err:#}");
         assert!(backend.spawned_commands.is_empty());
+    }
+
+    #[test]
+    fn input_and_status_send_raw_text_and_report_acceptance_without_completion() {
+        use tty7_core::core::agent_input::{
+            AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputAck,
+            AgentSessionInputCapabilityAck, AgentSessionInputLimits, AgentSessionInputState,
+            AgentSessionInputStatusReply,
+        };
+        let mut backend = MockBackend::default();
+        let id = AgentSessionId::new();
+        let id_arg = id.to_string();
+        let message_id = "11111111-1111-4111-8111-111111111111";
+        let raw = "/model raw é\n trailing  ";
+        backend
+            .replies
+            .push_back(ReplyOk::AgentSessionInput(AgentSessionInputAck {
+                id,
+                message_id: message_id.into(),
+                created_at_ms: 100,
+                expires_at_ms: 300_100,
+                queue_len: 1,
+            }));
+        let out = run(
+            &[
+                "tty7",
+                "--json",
+                "agent-session",
+                "input",
+                &id_arg,
+                "--text",
+                raw,
+            ],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        let Outcome::Report(report) = out else {
+            panic!("input should report");
+        };
+        assert_eq!(report.json["message_id"], message_id);
+        assert_eq!(report.json["queue_len"], 1);
+        assert!(report.human.contains("queued"), "{}", report.human);
+        assert!(!report.human.contains("/model"), "raw text not echoed");
+        let sent = backend.control_calls.last().expect("request sent");
+        assert_eq!(
+            sent,
+            &ControlRequest::AgentSessionInput {
+                id,
+                text: raw.into(),
+            }
+        );
+
+        backend.replies.push_back(ReplyOk::AgentSessionInputStatus(
+            AgentSessionInputStatusReply {
+                id,
+                message_id: message_id.into(),
+                state: AgentSessionInputState::Accepted,
+                acked_at_ms: Some(200),
+                expires_at_ms: Some(300_100),
+            },
+        ));
+        let out = run(
+            &[
+                "tty7",
+                "--json",
+                "agent-session",
+                "input-status",
+                &id_arg,
+                message_id,
+            ],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        let Outcome::Report(report) = out else {
+            panic!("input-status should report");
+        };
+        assert_eq!(report.human.trim(), "accepted");
+        assert_eq!(report.json["state"], "accepted");
+        assert_eq!(report.json["acked_at_ms"], 200);
+        assert!(!report.human.to_lowercase().contains("complete"));
+
+        // Capability parsing also works (protocol version carried explicitly).
+        let cap = AgentSessionInputCapabilityAck {
+            id,
+            revision: 1,
+            enabled: true,
+            protocol_version: AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            queue_dir: "/q".into(),
+            limits: AgentSessionInputLimits::default(),
+        };
+        assert_eq!(cap.protocol_version, 1);
+        assert_eq!(cap.limits, AgentSessionInputLimits::default());
+
+        // A server without the feature is refused before sending any new
+        // request variant.
+        backend
+            .features
+            .retain(|f| f != feature::AGENT_SESSION_INPUT);
+        backend.control_calls.clear();
+        let err = run(
+            &["tty7", "agent-session", "input", &id_arg, "--text", "x"],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not support virtual agent session input"),
+            "{err}"
+        );
+        assert!(backend.control_calls.is_empty());
+        let err = run(
+            &["tty7", "agent-session", "input-status", &id_arg, message_id],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not support virtual agent session input"),
+            "{err}"
+        );
+        assert!(backend.control_calls.is_empty());
+
+        // Explicitly routing input to another machine is refused before any
+        // request: sensitive text and queues stay local to one daemon.
+        backend.features.push(feature::AGENT_SESSION_INPUT.into());
+        backend.control_calls.clear();
+        let err = run(
+            &[
+                "tty7",
+                "-m",
+                "remote-box",
+                "agent-session",
+                "input",
+                &id_arg,
+                "--text",
+                "x",
+            ],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("local-only"), "{err}");
+        assert!(backend.control_calls.is_empty());
+
+        // Parsing accepts a leading hyphen in --text but still validates ID.
+        let args = Cli::try_parse_from([
+            "tty7",
+            "agent-session",
+            "input",
+            &id_arg,
+            "--text",
+            "-starts-with-dash",
+        ])
+        .expect("hyphen text parses");
+        match args.command {
+            Some(crate::cli::Command::AgentSession(crate::cli::AgentSessionCmd::Input(a))) => {
+                assert_eq!(a.text.as_deref(), Some("-starts-with-dash"));
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        let bad = run(
+            &[
+                "tty7",
+                "agent-session",
+                "input",
+                "not-a-uuid",
+                "--text",
+                "x",
+            ],
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(bad, Outcome::Usage(_)), "{bad:?}");
     }
 }

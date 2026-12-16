@@ -576,6 +576,12 @@ pub enum AgentSessionCmd {
 
     #[command(about = "Dismiss an ended or lost virtual agent session")]
     Dismiss(AgentSessionDismissArgs),
+
+    #[command(about = "Queue raw text for a virtual session's host input channel")]
+    Input(AgentSessionInputArgs),
+
+    #[command(about = "Read the queued/accepted/expired state of submitted input")]
+    InputStatus(AgentSessionInputStatusArgs),
 }
 
 #[derive(Debug, Args)]
@@ -755,6 +761,29 @@ pub struct AgentSessionActionArgs {
 pub struct AgentSessionDismissArgs {
     #[arg(value_name = "ID")]
     pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionInputArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "Raw text to queue; reads stdin when omitted"
+    )]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionInputStatusArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(value_name = "MESSAGE_ID")]
+    pub message_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

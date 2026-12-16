@@ -6,12 +6,20 @@
 //! written to disk. Virtual-session operations never touch panes or tabs and
 //! never modify a parent pane's agent state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
     HookChildRoute, HookEventName, HookPayload, HookSessionPlan, plan_hook_session,
+};
+use crate::core::agent_input::{
+    AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputAck, AgentSessionInputCapabilityAck,
+    AgentSessionInputLimits, AgentSessionInputQueue, AgentSessionInputQueueError,
+    AgentSessionInputState, AgentSessionInputStatusReply, apply_ack, cleanup_inactive_files,
+    clear_queue_dir, enqueue_item, input_queue_dir, load_ack, load_queue, prepare_queue_dir,
+    purge_expired, remove_ack_file, remove_session_files, write_queue,
 };
 use crate::core::agent_session::{
     AgentSessionDecision, AgentSessionDedupKey, AgentSessionEventKind, AgentSessionId,
@@ -229,6 +237,16 @@ impl From<AgentSessionError> for std::io::Error {
 
 type ActivitySink = Arc<dyn Fn(AgentSessionId, u64) + Send + Sync>;
 
+#[derive(Clone, Debug)]
+struct InputReceipt {
+    message_id: String,
+    state: AgentSessionInputState,
+    expires_at_ms: u64,
+    acked_at_ms: Option<u64>,
+}
+
+const MAX_INPUT_RECEIPTS_PER_SESSION: usize = 16;
+
 struct Inner {
     rings: HashMap<AgentSessionId, Vec<AgentSessionLogEntry>>,
     dedup: HashMap<AgentSessionDedupKey, AgentSessionId>,
@@ -236,6 +254,7 @@ struct Inner {
     activity: HashMap<u64, ActivitySink>,
     next_subscriber: u64,
     pending_decisions: HashMap<String, PendingDecision>,
+    input_history: HashMap<AgentSessionId, VecDeque<InputReceipt>>,
 }
 
 pub struct AgentSessionActivitySubscription {
@@ -260,6 +279,7 @@ pub struct AgentSessionRegistry {
     history: Option<AgentSessionHistoryStore>,
     clock: AgentSessionClock,
     decision_limits: AgentDecisionLimits,
+    queue_dir: PathBuf,
     inner: Mutex<Inner>,
 }
 
@@ -362,6 +382,30 @@ impl AgentSessionRegistry {
         )
     }
 
+    /// Same as [`Self::with_clock_and_settings`] with an explicit queue root.
+    /// Normal daemon construction puts the queue beside `machine.json` in the
+    /// config directory; tests can pin it independently.
+    pub fn with_clock_and_settings_and_queue_dir<F>(
+        store: Arc<MachineStore>,
+        ttl_secs: u64,
+        notify_on_waiting: bool,
+        clock: F,
+        queue_dir: PathBuf,
+    ) -> Arc<Self>
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        Self::with_clock_and_settings_and_limits_and_history_and_queue_dir(
+            store,
+            ttl_secs,
+            notify_on_waiting,
+            None,
+            clock,
+            AgentDecisionLimits::default(),
+            Some(queue_dir),
+        )
+    }
+
     pub fn with_clock_and_settings_and_limits_and_history<F>(
         store: Arc<MachineStore>,
         ttl_secs: u64,
@@ -373,6 +417,37 @@ impl AgentSessionRegistry {
     where
         F: Fn() -> u64 + Send + Sync + 'static,
     {
+        Self::with_clock_and_settings_and_limits_and_history_and_queue_dir(
+            store,
+            ttl_secs,
+            notify_on_waiting,
+            history,
+            clock,
+            decision_limits,
+            None,
+        )
+    }
+
+    fn with_clock_and_settings_and_limits_and_history_and_queue_dir<F>(
+        store: Arc<MachineStore>,
+        ttl_secs: u64,
+        notify_on_waiting: bool,
+        history: Option<AgentSessionHistoryStore>,
+        clock: F,
+        decision_limits: AgentDecisionLimits,
+        queue_dir: Option<PathBuf>,
+    ) -> Arc<Self>
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        let queue_dir = queue_dir.unwrap_or_else(|| {
+            let config_dir = store
+                .path()
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            input_queue_dir(config_dir)
+        });
         let clock: AgentSessionClock = Arc::new(clock);
         let ttl_secs = clamp_virtual_agent_session_ttl_secs(ttl_secs);
         let registry = Arc::new(Self {
@@ -382,6 +457,7 @@ impl AgentSessionRegistry {
             history,
             clock,
             decision_limits,
+            queue_dir,
             inner: Mutex::new(Inner {
                 rings: HashMap::new(),
                 dedup: HashMap::new(),
@@ -389,6 +465,7 @@ impl AgentSessionRegistry {
                 activity: HashMap::new(),
                 next_subscriber: 1,
                 pending_decisions: HashMap::new(),
+                input_history: HashMap::new(),
             }),
         });
         registry.recover(store);
@@ -449,6 +526,12 @@ impl AgentSessionRegistry {
                 }
             }
         }
+        // Every previously active session is lost at boot/handoff, and even
+        // ended/lost sessions have no host left to consume queued text. Purge
+        // every queue and ack file rather than leaving sensitive text behind.
+        if let Err(e) = clear_queue_dir(&self.queue_dir) {
+            log::warn!("could not clear stale agent input queues at startup: {e}");
+        }
     }
 
     pub fn ttl_secs(&self) -> u64 {
@@ -461,6 +544,10 @@ impl AgentSessionRegistry {
 
     pub fn store(&self) -> &Arc<MachineStore> {
         &self.store
+    }
+
+    pub fn input_queue_dir(&self) -> &Path {
+        &self.queue_dir
     }
 
     /// Subscribe to applied-report activity (id + resulting revision).
@@ -510,17 +597,25 @@ impl AgentSessionRegistry {
         let machine = self.store.machine();
         let mut retained = HashSet::new();
         let mut expired = Vec::new();
+        let mut active_inputs = HashSet::new();
         for ws in &machine.workspaces {
             for summary in &ws.agent_sessions {
                 retained.insert(summary.id);
+                if matches!(
+                    summary.phase,
+                    SessionPhase::Starting | SessionPhase::Running
+                ) && summary.capabilities.input_channel
+                {
+                    active_inputs.insert(summary.id);
+                }
                 if expired_at(summary, self.ttl_ms, now_ms) {
                     expired.push((ws.id, summary.id));
                 }
             }
         }
 
-        // A workspace deleted outside this registry takes its summaries and
-        // rings with it.
+        // A workspace deleted outside this registry takes its summaries,
+        // rings, input queue files and receipt history with it.
         let stale: Vec<AgentSessionId> = inner
             .workspaces
             .iter()
@@ -529,6 +624,7 @@ impl AgentSessionRegistry {
             .collect();
         for id in stale {
             self.forget_history(id);
+            self.remove_input_session_files(inner, id);
             remove_session_state(inner, id);
         }
 
@@ -537,12 +633,14 @@ impl AgentSessionRegistry {
             match self.store.remove_agent_session(id, None) {
                 Ok(_) => {
                     self.forget_history(id);
+                    self.remove_input_session_files(inner, id);
                     remove_session_state(inner, id);
                     removed.push(id);
                 }
                 Err(e) => {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         self.forget_history(id);
+                        self.remove_input_session_files(inner, id);
                         remove_session_state(inner, id);
                     } else {
                         log::warn!("could not expire agent session {id}: {e}");
@@ -551,7 +649,174 @@ impl AgentSessionRegistry {
             }
         }
         self.sweep_history(now_ms);
+        self.sweep_input_queues_locked(inner, &active_inputs, now_ms);
         removed
+    }
+
+    fn remove_input_session_files(&self, inner: &mut Inner, id: AgentSessionId) {
+        inner.input_history.remove(&id);
+        if let Err(e) = remove_session_files(&self.queue_dir, id)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("could not remove input queue for agent session {id}: {e}");
+        }
+    }
+
+    fn prune_history(history: &mut VecDeque<InputReceipt>) {
+        while history.len() > MAX_INPUT_RECEIPTS_PER_SESSION {
+            history.pop_front();
+        }
+    }
+
+    fn set_receipt(
+        inner: &mut Inner,
+        id: AgentSessionId,
+        message_id: &str,
+        state: AgentSessionInputState,
+        expires_at_ms: u64,
+        acked_at_ms: Option<u64>,
+    ) {
+        let history = inner.input_history.entry(id).or_default();
+        if let Some(receipt) = history
+            .iter_mut()
+            .find(|receipt| receipt.message_id == message_id)
+        {
+            // Acceptance is terminal and must not be overwritten by a later
+            // expiry sweep.
+            if receipt.state != AgentSessionInputState::Accepted {
+                receipt.state = state;
+            }
+            if acked_at_ms.is_some() {
+                receipt.acked_at_ms = acked_at_ms;
+            }
+            if expires_at_ms != 0 {
+                receipt.expires_at_ms = expires_at_ms;
+            }
+        } else {
+            history.push_back(InputReceipt {
+                message_id: message_id.to_string(),
+                state,
+                expires_at_ms,
+                acked_at_ms,
+            });
+        }
+        Self::prune_history(history);
+    }
+
+    fn reconcile_input_locked(
+        &self,
+        inner: &mut Inner,
+        id: AgentSessionId,
+        now_ms: u64,
+    ) -> std::io::Result<Option<AgentSessionInputQueue>> {
+        let mut queue = match load_queue(&self.queue_dir, id) {
+            Ok(Some(queue)) => queue,
+            Ok(None) => {
+                let _ = remove_ack_file(&self.queue_dir, id);
+                return Ok(None);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                // Never log file contents: only the failure class.
+                log::warn!("ignoring unreadable input queue for agent session {id}: {e}");
+                let _ = remove_session_files(&self.queue_dir, id);
+                inner.input_history.remove(&id);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let before = queue.clone();
+        // Expiry wins over ack: an item past its deadline is Expired even if
+        // a forged or racing ack names it, and its id never becomes Accepted.
+        let expired = purge_expired(&mut queue, now_ms);
+        for message_id in expired {
+            Self::set_receipt(
+                inner,
+                id,
+                &message_id,
+                AgentSessionInputState::Expired,
+                0,
+                None,
+            );
+        }
+        match load_ack(&self.queue_dir, id) {
+            Ok(Some(ack)) => {
+                if ack.session_id != queue.session_id || ack.channel_id != queue.channel_id {
+                    let _ = remove_ack_file(&self.queue_dir, id);
+                } else {
+                    let queued_expiry: HashMap<String, u64> = queue
+                        .items
+                        .iter()
+                        .map(|item| (item.message_id.clone(), item.expires_at_ms))
+                        .collect();
+                    let (removed, acked) = apply_ack(&mut queue, &ack);
+                    let ack_times: HashMap<String, u64> = acked.into_iter().collect();
+                    // Only an id still present in this channel's queue can
+                    // become Accepted. Replayed, forged, unknown or already
+                    // expired ids in an ack file are ignored, so a stale ack
+                    // can never manufacture acceptance or overwrite Expired.
+                    for message_id in removed {
+                        let acked_at = ack_times.get(&message_id).copied();
+                        let expires = queued_expiry.get(&message_id).copied().unwrap_or(0);
+                        Self::set_receipt(
+                            inner,
+                            id,
+                            &message_id,
+                            AgentSessionInputState::Accepted,
+                            expires,
+                            acked_at,
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                log::warn!("ignoring unreadable input ack for agent session {id}: {e}");
+                let _ = remove_ack_file(&self.queue_dir, id);
+            }
+            Err(e) => {
+                log::warn!("could not read input ack for agent session {id}: {e}");
+            }
+        }
+        if queue != before {
+            if queue.items.is_empty() {
+                remove_session_files(&self.queue_dir, id)?;
+            } else {
+                write_queue(&self.queue_dir, &queue)?;
+            }
+        }
+        Ok(Some(queue))
+    }
+
+    fn sweep_input_queues_locked(
+        &self,
+        inner: &mut Inner,
+        active: &HashSet<AgentSessionId>,
+        now_ms: u64,
+    ) {
+        let active_seen = match cleanup_inactive_files(&self.queue_dir, active) {
+            Ok(seen) => seen,
+            Err(e) => {
+                log::warn!("could not sweep agent input queue directory: {e}");
+                return;
+            }
+        };
+        for id in active_seen {
+            if !active.contains(&id) {
+                continue;
+            }
+            if let Err(e) = self.reconcile_input_locked(inner, id, now_ms) {
+                log::warn!("could not reconcile input queue for agent session {id}: {e}");
+            }
+        }
+        // Drop receipt history for sessions that no longer advertise a
+        // channel or are gone.
+        inner.input_history.retain(|id, _| active.contains(id));
     }
 
     /// Sum total delivered as a notification result for a waiting episode.
@@ -578,19 +843,50 @@ impl AgentSessionRegistry {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 self.sweep_locked(&mut inner, now);
                 let ack = match id {
-                    Some(id) => self.start_with_id_locked(
-                        &mut inner,
-                        id,
-                        identity,
-                        title,
-                        cwd,
-                        project_root,
-                        group,
-                        resumable,
-                        capabilities,
-                        now,
-                        &mut notifications,
-                    )?,
+                    Some(id) => {
+                        match self.start_with_id_locked(
+                            &mut inner,
+                            id,
+                            identity.clone(),
+                            title.clone(),
+                            cwd.clone(),
+                            project_root.clone(),
+                            group.clone(),
+                            resumable,
+                            capabilities.clone(),
+                            now,
+                            &mut notifications,
+                        ) {
+                            Ok(ack) => ack,
+                            // A trace may reserve its session id before
+                            // spawning the child so the child's input channel
+                            // env names the row Start will create. Only trace
+                            // may create with a chosen id; every other client
+                            // keeps the existing update-only id semantics.
+                            Err(AgentSessionError::NotFound(_))
+                                if reported_by == ReportedBy::Trace
+                                    && self.store.agent_session(id).is_none() =>
+                            {
+                                self.start_resolve_locked(
+                                    &mut inner,
+                                    host,
+                                    identity,
+                                    title,
+                                    cwd,
+                                    project_root,
+                                    group,
+                                    workspace,
+                                    resumable,
+                                    capabilities,
+                                    reported_by,
+                                    Some(id),
+                                    now,
+                                    &mut notifications,
+                                )?
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                     None => self.start_resolve_locked(
                         &mut inner,
                         host,
@@ -603,6 +899,7 @@ impl AgentSessionRegistry {
                         resumable,
                         capabilities,
                         reported_by,
+                        None,
                         now,
                         &mut notifications,
                     )?,
@@ -792,6 +1089,7 @@ impl AgentSessionRegistry {
         resumable: bool,
         capabilities: SessionCapabilities,
         reported_by: ReportedBy,
+        preferred_id: Option<AgentSessionId>,
         now: u64,
         notifications: &mut Vec<(AgentSessionId, u64)>,
     ) -> Result<AgentSessionReportAck, AgentSessionError> {
@@ -915,7 +1213,7 @@ impl AgentSessionRegistry {
             ));
         }
 
-        let id = AgentSessionId::new();
+        let id = preferred_id.unwrap_or_else(AgentSessionId::new);
         let title = initial_agent_session_title(&identity.agent, title.as_deref());
         let summary = AgentSessionSummary {
             id,
@@ -1136,6 +1434,9 @@ impl AgentSessionRegistry {
             notifications.push((id, result.revision));
         }
         inner.rings.insert(id, ring);
+        if result.applied || matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost) {
+            self.remove_input_session_files(inner, id);
+        }
         Ok(AgentSessionReportAck {
             id,
             revision: result.revision,
@@ -1177,6 +1478,204 @@ impl AgentSessionRegistry {
         })
     }
 
+    /// A host reports that it is ready to consume session input. The summary's
+    /// `capabilities.input_channel` is the single source of truth the daemon
+    /// and UI consult before accepting or showing input.
+    pub fn register_input_capability(
+        &self,
+        id: AgentSessionId,
+        version: u32,
+    ) -> Result<AgentSessionInputCapabilityAck, AgentSessionError> {
+        if version != AGENT_SESSION_INPUT_PROTOCOL_VERSION {
+            return Err(AgentSessionError::invalid(format!(
+                "unsupported input channel version {version}; expected {AGENT_SESSION_INPUT_PROTOCOL_VERSION}"
+            )));
+        }
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut inner, now);
+        let Some(mut summary) = self.store.agent_session(id) else {
+            return Err(AgentSessionError::not_found());
+        };
+        if !matches!(
+            summary.phase,
+            SessionPhase::Starting | SessionPhase::Running
+        ) {
+            return Err(AgentSessionError::invalid(
+                "agent session is not active; input channel cannot be enabled",
+            ));
+        }
+        prepare_queue_dir(&self.queue_dir).map_err(|e| {
+            AgentSessionError::internal(format!("could not prepare input queue directory: {e}"))
+        })?;
+        if !summary.capabilities.input_channel {
+            summary.capabilities.input_channel = true;
+            summary.last_activity_at = now;
+            summary.revision = summary.revision.saturating_add(1);
+            if let Err(e) =
+                self.store
+                    .agent_session_upsert(summary.workspace, summary.clone(), None)
+            {
+                return Err(AgentSessionError::internal(e.to_string()));
+            }
+            notifications.push((id, summary.revision));
+        }
+        let revision = summary.revision;
+        let queue_dir = self.queue_dir.to_string_lossy().into_owned();
+        drop(inner);
+        self.notify_activity(&notifications);
+        Ok(AgentSessionInputCapabilityAck {
+            id,
+            revision,
+            enabled: true,
+            protocol_version: AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            queue_dir,
+            limits: AgentSessionInputLimits::default(),
+        })
+    }
+
+    /// Queue raw user text for a host that reported `input_channel`.
+    pub fn send_input(
+        &self,
+        id: AgentSessionId,
+        text: &str,
+    ) -> Result<AgentSessionInputAck, AgentSessionError> {
+        let now = (self.clock)();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut inner, now);
+        let Some(summary) = self.store.agent_session(id) else {
+            return Err(AgentSessionError::not_found());
+        };
+        if !matches!(
+            summary.phase,
+            SessionPhase::Starting | SessionPhase::Running
+        ) {
+            return Err(AgentSessionError::invalid(
+                "agent session is not active; input cannot be queued",
+            ));
+        }
+        if !summary.capabilities.input_channel {
+            return Err(AgentSessionError::invalid(
+                "agent session does not report an input channel",
+            ));
+        }
+        let mut queue = match self.reconcile_input_locked(&mut inner, id, now) {
+            Ok(Some(queue)) => queue,
+            Ok(None) => AgentSessionInputQueue::new(id),
+            Err(e) => {
+                log::warn!("could not read input queue for agent session {id}: {e}");
+                return Err(AgentSessionError::internal(format!(
+                    "could not read input queue: {e}"
+                )));
+            }
+        };
+        let item = enqueue_item(&mut queue, text, now).map_err(|e| match e {
+            AgentSessionInputQueueError::EmptyText
+            | AgentSessionInputQueueError::TextTooLong { .. } => {
+                AgentSessionError::invalid(e.to_string())
+            }
+            AgentSessionInputQueueError::QueueFull { .. }
+            | AgentSessionInputQueueError::QueueTooLarge { .. } => {
+                AgentSessionError::LimitExceeded {
+                    message: e.to_string(),
+                }
+            }
+        })?;
+        if let Err(e) = write_queue(&self.queue_dir, &queue) {
+            log::warn!("could not write input queue for agent session {id}: {e}");
+            return Err(AgentSessionError::internal(format!(
+                "could not write input queue: {e}"
+            )));
+        }
+        Self::set_receipt(
+            &mut inner,
+            id,
+            &item.message_id,
+            AgentSessionInputState::Queued,
+            item.expires_at_ms,
+            None,
+        );
+        Ok(AgentSessionInputAck {
+            id,
+            message_id: item.message_id,
+            created_at_ms: item.created_at_ms,
+            expires_at_ms: item.expires_at_ms,
+            queue_len: queue.items.len(),
+        })
+    }
+
+    /// Read one submitted message's state. Receipts are in memory for the
+    /// active process; a daemon restart clears both queues and receipts.
+    pub fn input_status(
+        &self,
+        id: AgentSessionId,
+        message_id: &str,
+    ) -> Result<AgentSessionInputStatusReply, AgentSessionError> {
+        if !crate::core::agent_input::is_valid_message_id(message_id) {
+            return Err(AgentSessionError::invalid(
+                "message_id must be a canonical UUID",
+            ));
+        }
+        let now = (self.clock)();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut inner, now);
+        if self.store.agent_session(id).is_none() {
+            return Err(AgentSessionError::not_found());
+        }
+        let queued = self
+            .reconcile_input_locked(&mut inner, id, now)
+            .ok()
+            .flatten();
+        let receipt = inner
+            .input_history
+            .get(&id)
+            .and_then(|history| history.iter().find(|r| r.message_id == message_id))
+            .cloned();
+        let item = queued.as_ref().and_then(|queue| {
+            queue
+                .items
+                .iter()
+                .find(|item| item.message_id == message_id)
+        });
+        if let Some(item) = item {
+            // A queued item is authoritative even if a stale receipt says
+            // otherwise.
+            let expires = Some(item.expires_at_ms);
+            Self::set_receipt(
+                &mut inner,
+                id,
+                message_id,
+                AgentSessionInputState::Queued,
+                item.expires_at_ms,
+                None,
+            );
+            return Ok(AgentSessionInputStatusReply {
+                id,
+                message_id: message_id.to_string(),
+                state: AgentSessionInputState::Queued,
+                acked_at_ms: None,
+                expires_at_ms: expires,
+            });
+        }
+        match receipt {
+            Some(receipt) => Ok(AgentSessionInputStatusReply {
+                id,
+                message_id: message_id.to_string(),
+                state: receipt.state,
+                acked_at_ms: receipt.acked_at_ms,
+                expires_at_ms: (receipt.expires_at_ms != 0).then_some(receipt.expires_at_ms),
+            }),
+            None => Ok(AgentSessionInputStatusReply {
+                id,
+                message_id: message_id.to_string(),
+                state: AgentSessionInputState::Unknown,
+                acked_at_ms: None,
+                expires_at_ms: None,
+            }),
+        }
+    }
+
     pub fn dismiss(&self, id: AgentSessionId) -> Result<(), AgentSessionError> {
         let now = (self.clock)();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1200,6 +1699,7 @@ impl AgentSessionRegistry {
             }
         })?;
         self.forget_history(id);
+        self.remove_input_session_files(&mut inner, id);
         remove_session_state(&mut inner, id);
         Ok(())
     }
@@ -1216,6 +1716,7 @@ impl AgentSessionRegistry {
             .collect();
         for id in ids {
             self.forget_history(id);
+            self.remove_input_session_files(&mut inner, id);
             remove_session_state(&mut inner, id);
         }
     }
@@ -1990,6 +2491,9 @@ pub fn is_agent_session_request(request: &crate::daemon::control::ControlRequest
             | crate::daemon::control::ControlRequest::AgentSessionLog { .. }
             | crate::daemon::control::ControlRequest::AgentSessionDismiss { .. }
             | crate::daemon::control::ControlRequest::AgentSessionDecision { .. }
+            | crate::daemon::control::ControlRequest::AgentSessionInputCapability { .. }
+            | crate::daemon::control::ControlRequest::AgentSessionInput { .. }
+            | crate::daemon::control::ControlRequest::AgentSessionInputStatus { .. }
     )
 }
 
@@ -1997,6 +2501,17 @@ pub fn is_agent_session_decision_request(request: &crate::daemon::control::Contr
     matches!(
         request,
         crate::daemon::control::ControlRequest::AgentSessionDecision { .. }
+    )
+}
+
+/// Whether this is one of the text-input-channel requests, which additionally
+/// require [`feature::AGENT_SESSION_INPUT`] on the connection.
+pub fn is_agent_session_input_request(request: &crate::daemon::control::ControlRequest) -> bool {
+    matches!(
+        request,
+        crate::daemon::control::ControlRequest::AgentSessionInputCapability { .. }
+            | crate::daemon::control::ControlRequest::AgentSessionInput { .. }
+            | crate::daemon::control::ControlRequest::AgentSessionInputStatus { .. }
     )
 }
 
@@ -2395,6 +2910,86 @@ mod tests {
             AgentSessionError::NotFound(_)
         ));
         let _ = &host;
+    }
+
+    #[test]
+    fn trace_can_reserve_a_session_id_for_its_child_input_env() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "one");
+        let clock = Arc::new(AtomicU64::new(50));
+        let registry = make_registry(Arc::clone(&store), 60, clock);
+        let host = LocalHost::shared();
+        let reserved = AgentSessionId::new();
+        let ack = registry
+            .report(
+                AgentSessionReport::Start {
+                    id: Some(reserved),
+                    identity: identity("pi", Some("reserved-ext"), None),
+                    title: Some("reserved".into()),
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: Some(ws.id),
+                    resumable: false,
+                    capabilities: SessionCapabilities::default(),
+                    reported_by: ReportedBy::Trace,
+                },
+                &*host,
+            )
+            .unwrap();
+        assert_eq!(ack.id, reserved);
+        assert!(ack.created && ack.applied);
+        let stored = store.agent_session(reserved).expect("created with id");
+        assert_eq!(stored.title, "reserved");
+        assert_eq!(stored.workspace, ws.id);
+
+        // A later metadata update on the reserved row uses the normal
+        // explicit-id update path, not another create.
+        let updated = registry
+            .report(
+                AgentSessionReport::Start {
+                    id: Some(reserved),
+                    identity: identity("pi", Some("reserved-ext"), None),
+                    title: Some("renamed".into()),
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: None,
+                    resumable: false,
+                    capabilities: SessionCapabilities::default(),
+                    reported_by: ReportedBy::Trace,
+                },
+                &*host,
+            )
+            .unwrap();
+        assert!(!updated.created && updated.applied);
+        assert_eq!(store.agent_session(reserved).unwrap().title, "renamed");
+
+        // If the identity already exists, resolution still merges into that
+        // row and does not create a second one under the reserved id.
+        let other_reserved = AgentSessionId::new();
+        let merged = registry
+            .report(
+                AgentSessionReport::Start {
+                    id: Some(other_reserved),
+                    identity: identity("pi", Some("reserved-ext"), None),
+                    title: Some("merged".into()),
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: Some(ws.id),
+                    resumable: false,
+                    capabilities: SessionCapabilities::default(),
+                    reported_by: ReportedBy::Trace,
+                },
+                &*host,
+            )
+            .unwrap();
+        assert_eq!(merged.id, reserved);
+        assert!(!merged.created);
+        assert!(store.agent_session(other_reserved).is_none());
+        assert_eq!(store.agent_session_count(), 1);
     }
 
     #[test]
@@ -3993,5 +4588,480 @@ mod tests {
             !history.path_for(active.id).exists(),
             "lost history past TTL removed"
         );
+    }
+
+    #[test]
+    fn input_capability_is_required_and_raw_text_never_enters_summary_or_logs() {
+        use crate::core::agent_input::{
+            AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputQueueError, ack_path,
+            load_queue, queue_path, record_ack, write_queue,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "input");
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = make_registry(Arc::clone(&store), 60, Arc::clone(&clock));
+        let host = LocalHost::shared();
+        let ack = registry
+            .report(
+                start_report(identity("pi", Some("input-session"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+
+        // No capability -> rejected, not queued, and no queue directory made.
+        let err = registry
+            .send_input(ack.id, "secret /command é")
+            .unwrap_err();
+        assert!(err.message().contains("does not report an input channel"));
+        assert!(!queue_path(registry.input_queue_dir(), ack.id).exists());
+        assert!(!registry.input_queue_dir().exists());
+
+        // Wrong protocol version is refused without flipping capability.
+        let err = registry
+            .register_input_capability(ack.id, AGENT_SESSION_INPUT_PROTOCOL_VERSION + 1)
+            .unwrap_err();
+        assert!(matches!(err, AgentSessionError::InvalidInput(_)));
+        assert!(
+            !store
+                .agent_session(ack.id)
+                .unwrap()
+                .capabilities
+                .input_channel
+        );
+
+        let cap = registry
+            .register_input_capability(ack.id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+            .unwrap();
+        assert!(cap.enabled);
+        assert_eq!(cap.protocol_version, AGENT_SESSION_INPUT_PROTOCOL_VERSION);
+        assert_eq!(cap.limits, AgentSessionInputLimits::default());
+        assert!(
+            store
+                .agent_session(ack.id)
+                .unwrap()
+                .capabilities
+                .input_channel
+        );
+        let summary_rev = store.agent_session(ack.id).unwrap().revision;
+        // Reporting again is idempotent.
+        let again = registry
+            .register_input_capability(ack.id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+            .unwrap();
+        assert_eq!(again.revision, summary_rev);
+        assert_eq!(store.agent_session(ack.id).unwrap().revision, summary_rev);
+
+        let secret = "/model raw \n  multi é 秘密";
+        let queued = registry.send_input(ack.id, secret).unwrap();
+        assert_eq!(queued.queue_len, 1);
+        assert_eq!(queued.id, ack.id);
+        let qpath = queue_path(registry.input_queue_dir(), ack.id);
+        assert!(qpath.exists());
+        let queue = load_queue(registry.input_queue_dir(), ack.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.items[0].text, secret, "raw text is preserved exactly");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(registry.input_queue_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&qpath).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // The summary, machine snapshot and log ring never contain the text.
+        let summary = store.agent_session(ack.id).unwrap();
+        assert!(!serde_json::to_string(&summary).unwrap().contains(secret));
+        assert!(
+            !serde_json::to_string(&store.machine())
+                .unwrap()
+                .contains(secret)
+        );
+        let log = registry.log(ack.id, None).unwrap();
+        assert!(!serde_json::to_string(&log).unwrap().contains(secret));
+        // Errors never echo the text either.
+        let err = registry
+            .send_input(
+                ack.id,
+                &"x".repeat(crate::core::agent_input::MAX_AGENT_SESSION_INPUT_ITEM_BYTES + 1),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AgentSessionError::InvalidInput(_)));
+        assert!(!err.message().contains("xxxx"));
+        assert!(matches!(
+            registry.send_input(ack.id, "").unwrap_err(),
+            AgentSessionError::InvalidInput(_)
+        ));
+
+        // Fake extension accepts the item. Ack is acceptance only: session
+        // state does not become Done/Succeeded or leave Running.
+        let before = store.agent_session(ack.id).unwrap();
+        record_ack(
+            registry.input_queue_dir(),
+            ack.id,
+            &queue.channel_id,
+            &[queued.message_id.clone()],
+            2_000,
+        )
+        .unwrap();
+        let status = registry.input_status(ack.id, &queued.message_id).unwrap();
+        assert_eq!(status.state, AgentSessionInputState::Accepted);
+        assert_eq!(status.acked_at_ms, Some(2_000));
+        assert!(!qpath.exists());
+        assert!(!ack_path(registry.input_queue_dir(), ack.id).exists());
+        let after = store.agent_session(ack.id).unwrap();
+        assert_eq!(after.phase, SessionPhase::Starting);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.outcome, None);
+        // The accepted receipt survives even after the files are gone.
+        let status_again = registry.input_status(ack.id, &queued.message_id).unwrap();
+        assert_eq!(status_again.state, AgentSessionInputState::Accepted);
+
+        // Forged/wrong-channel/unknown acks cannot accept a queued item.
+        let second = registry.send_input(ack.id, "/second").unwrap();
+        let q2 = load_queue(registry.input_queue_dir(), ack.id)
+            .unwrap()
+            .unwrap();
+        let mut forged = crate::core::agent_input::AgentSessionInputAckFile {
+            version: crate::core::agent_input::AGENT_SESSION_INPUT_FILE_VERSION,
+            session_id: ack.id,
+            channel_id: uuid::Uuid::new_v4().to_string(),
+            acked: vec![crate::core::agent_input::AgentSessionInputAckEntry {
+                message_id: second.message_id.clone(),
+                acked_at_ms: 3_000,
+            }],
+        };
+        crate::core::agent_input::write_ack(registry.input_queue_dir(), &forged).unwrap();
+        assert_eq!(
+            registry
+                .input_status(ack.id, &second.message_id)
+                .unwrap()
+                .state,
+            AgentSessionInputState::Queued
+        );
+        forged.channel_id = q2.channel_id.clone();
+        forged.acked[0].message_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into();
+        crate::core::agent_input::write_ack(registry.input_queue_dir(), &forged).unwrap();
+        assert_eq!(
+            registry
+                .input_status(ack.id, &second.message_id)
+                .unwrap()
+                .state,
+            AgentSessionInputState::Queued
+        );
+        assert_eq!(
+            registry
+                .input_status(ack.id, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                .unwrap()
+                .state,
+            AgentSessionInputState::Unknown,
+            "an unknown ack id cannot manufacture Accepted"
+        );
+
+        // Queue full is a bounded LimitExceeded and adding never truncates.
+        let mut latest = second.clone();
+        while latest.queue_len < crate::core::agent_input::MAX_AGENT_SESSION_INPUT_ITEMS {
+            latest = registry.send_input(ack.id, "filler").unwrap();
+        }
+        assert_eq!(
+            registry.send_input(ack.id, "overflow").unwrap_err(),
+            AgentSessionError::LimitExceeded {
+                message: format!(
+                    "the input queue is full ({} messages)",
+                    crate::core::agent_input::MAX_AGENT_SESSION_INPUT_ITEMS
+                )
+            }
+        );
+
+        // Expiry drops queued text and reports Expired, not Accepted. Even a
+        // forged ack naming an expired id and the right channel cannot turn
+        // it into Accepted.
+        record_ack(
+            registry.input_queue_dir(),
+            ack.id,
+            &q2.channel_id,
+            &[latest.message_id.clone()],
+            1_000 + crate::core::agent_input::AGENT_SESSION_INPUT_TTL_MS,
+        )
+        .unwrap();
+        clock.store(
+            1_000 + crate::core::agent_input::AGENT_SESSION_INPUT_TTL_MS + 1,
+            Ordering::SeqCst,
+        );
+        let status = registry.input_status(ack.id, &latest.message_id).unwrap();
+        assert_eq!(status.state, AgentSessionInputState::Expired);
+        assert!(!qpath.exists());
+        let _ = AgentSessionInputQueueError::EmptyText;
+
+        // End cleans files and receipt history; status becomes Unknown while
+        // the ended summary remains, then NotFound after dismiss.
+        let third = registry.send_input(ack.id, "third").unwrap();
+        registry
+            .report(
+                AgentSessionReport::End {
+                    id: ack.id,
+                    outcome: SessionOutcome::Succeeded,
+                    message: None,
+                    reported_by: None,
+                },
+                &*host,
+            )
+            .unwrap();
+        assert!(!qpath.exists());
+        assert_eq!(
+            registry
+                .input_status(ack.id, &third.message_id)
+                .unwrap()
+                .state,
+            AgentSessionInputState::Unknown
+        );
+        registry.dismiss(ack.id).unwrap();
+        assert!(matches!(
+            registry
+                .input_status(ack.id, &third.message_id)
+                .unwrap_err(),
+            AgentSessionError::NotFound(_)
+        ));
+        let _ = write_queue;
+    }
+
+    #[test]
+    fn input_cleanup_covers_ttl_workspace_delete_restart_and_handoff() {
+        use crate::core::agent_input::{load_queue, queue_path};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "cleanup");
+        let clock = Arc::new(AtomicU64::new(5_000));
+        let registry = make_registry(Arc::clone(&store), 60, Arc::clone(&clock));
+        let host = LocalHost::shared();
+        let ack = registry
+            .report(
+                start_report(identity("pi", Some("cleanup-session"), None), Some(ws.id)),
+                &*host,
+            )
+            .unwrap();
+        registry
+            .register_input_capability(
+                ack.id,
+                crate::core::agent_input::AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            )
+            .unwrap();
+        let _queued = registry.send_input(ack.id, "to be cleaned").unwrap();
+        let qpath = queue_path(registry.input_queue_dir(), ack.id);
+        assert!(qpath.exists());
+
+        // A workspace deleted outside the registry drops queue files on sweep.
+        store.workspace_delete(ws.id, None).unwrap();
+        registry.forget_workspace(ws.id);
+        assert!(!qpath.exists());
+        assert!(registry.inner.lock().unwrap().workspaces.is_empty());
+
+        // TTL expiry removes files even when a summary was ended externally.
+        let ws2 = workspace(&store, "ttl");
+        let ack2 = registry
+            .report(
+                start_report(identity("pi", Some("ttl-session"), None), Some(ws2.id)),
+                &*host,
+            )
+            .unwrap();
+        registry
+            .register_input_capability(
+                ack2.id,
+                crate::core::agent_input::AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            )
+            .unwrap();
+        registry.send_input(ack2.id, "ttl text").unwrap();
+        let qpath2 = queue_path(registry.input_queue_dir(), ack2.id);
+        assert!(qpath2.exists());
+        let mut ended = store.agent_session(ack2.id).unwrap();
+        ended.phase = SessionPhase::Ended;
+        ended.ended_at = Some(5_000);
+        ended.revision += 1;
+        store.agent_session_upsert(ws2.id, ended, None).unwrap();
+        clock.store(5_000 + 60_000, Ordering::SeqCst);
+        assert!(registry.sweep_expired().contains(&ack2.id));
+        assert!(!qpath2.exists());
+
+        // Daemon restart/handoff recovery clears every stale queue file.
+        let ws3 = workspace(&store, "restart");
+        let ack3 = registry
+            .report(
+                start_report(identity("pi", Some("restart-session"), None), Some(ws3.id)),
+                &*host,
+            )
+            .unwrap();
+        registry
+            .register_input_capability(
+                ack3.id,
+                crate::core::agent_input::AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            )
+            .unwrap();
+        let queued3 = registry.send_input(ack3.id, "restart secret").unwrap();
+        let qpath3 = queue_path(registry.input_queue_dir(), ack3.id);
+        assert!(qpath3.exists());
+        let queue_before = load_queue(registry.input_queue_dir(), ack3.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue_before.items.len(), 1);
+        let registry2 = make_registry(Arc::clone(&store), 60, Arc::new(AtomicU64::new(6_000)));
+        assert!(!qpath3.exists(), "recovery clears queued input");
+        let summary = store.agent_session(ack3.id).unwrap();
+        assert_eq!(summary.phase, SessionPhase::Lost);
+        assert_eq!(
+            registry2
+                .input_status(ack3.id, &queued3.message_id)
+                .unwrap()
+                .state,
+            AgentSessionInputState::Unknown
+        );
+    }
+
+    #[test]
+    fn concurrent_input_sends_are_serialized_and_bounded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "concurrent");
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let registry = make_registry(Arc::clone(&store), 60, Arc::clone(&clock));
+        let host = LocalHost::shared();
+        let ack = registry
+            .report(
+                start_report(
+                    identity("pi", Some("concurrent-session"), None),
+                    Some(ws.id),
+                ),
+                &*host,
+            )
+            .unwrap();
+        registry
+            .register_input_capability(
+                ack.id,
+                crate::core::agent_input::AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            )
+            .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(12));
+        let mut threads = Vec::new();
+        for n in 0..12 {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                registry.send_input(ack.id, &format!("message {n}"))
+            }));
+        }
+        let mut ok = 0;
+        let mut full = 0;
+        for thread in threads {
+            match thread.join().unwrap() {
+                Ok(ack) => {
+                    assert!(
+                        ack.queue_len <= crate::core::agent_input::MAX_AGENT_SESSION_INPUT_ITEMS
+                    );
+                    ok += 1;
+                }
+                Err(AgentSessionError::LimitExceeded { .. }) => full += 1,
+                Err(other) => panic!("unexpected concurrent error: {other:?}"),
+            }
+        }
+        assert_eq!(ok, crate::core::agent_input::MAX_AGENT_SESSION_INPUT_ITEMS);
+        assert_eq!(full, 12 - ok);
+        let queue = load_queue(registry.input_queue_dir(), ack.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.items.len(), ok);
+        let mut ids = HashSet::new();
+        for item in &queue.items {
+            assert!(ids.insert(item.message_id.clone()), "unique message ids");
+        }
+        assert!(
+            registry.inner.lock().unwrap().input_history[&ack.id].len()
+                <= MAX_INPUT_RECEIPTS_PER_SESSION
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_queue_corruption_and_symlinks_are_replaced_safely_and_errors_are_clear() {
+        use crate::core::agent_input::{
+            AGENT_SESSION_INPUT_PROTOCOL_VERSION, load_queue, queue_path,
+        };
+        use std::os::unix::fs::symlink;
+        let host = LocalHost::shared();
+
+        // Queue path replaced by a regular file: capability registration
+        // fails clearly and leaves the session active and capability false.
+        let dir1 = tempfile::TempDir::new().unwrap();
+        let store1 = store_at(&dir1);
+        let ws1 = workspace(&store1, "broken-queue");
+        let clock1 = Arc::new(AtomicU64::new(20_000));
+        let bad_dir = dir1.path().join("not-a-dir");
+        std::fs::write(&bad_dir, b"x").unwrap();
+        let bad_clock = Arc::clone(&clock1);
+        let broken = AgentSessionRegistry::with_clock_and_settings_and_queue_dir(
+            Arc::clone(&store1),
+            60,
+            true,
+            move || bad_clock.load(Ordering::SeqCst),
+            bad_dir,
+        );
+        let broken_ack = broken
+            .report(
+                start_report(identity("pi", Some("broken-queue"), None), Some(ws1.id)),
+                &*host,
+            )
+            .unwrap();
+        let err = broken
+            .register_input_capability(broken_ack.id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+            .unwrap_err();
+        assert!(matches!(err, AgentSessionError::Internal(_)), "{err:?}");
+        assert!(err.message().contains("queue directory"), "{err}");
+        let summary = store1.agent_session(broken_ack.id).unwrap();
+        assert!(!summary.capabilities.input_channel);
+        assert_eq!(summary.phase, SessionPhase::Starting);
+
+        // A corrupt queue or symlinked queue file is removed, never followed,
+        // and the next send creates a fresh valid file.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let store2 = store_at(&dir2);
+        let ws2 = workspace(&store2, "queue-files");
+        let clock2 = Arc::new(AtomicU64::new(20_000));
+        let registry = make_registry(Arc::clone(&store2), 60, Arc::clone(&clock2));
+        let ack = registry
+            .report(
+                start_report(identity("pi", Some("queue-files"), None), Some(ws2.id)),
+                &*host,
+            )
+            .unwrap();
+        registry
+            .register_input_capability(ack.id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+            .unwrap();
+        let qpath = queue_path(registry.input_queue_dir(), ack.id);
+        let outside = dir2.path().join("outside.json");
+        std::fs::write(&outside, b"keep").unwrap();
+        symlink(&outside, &qpath).unwrap();
+        let sent = registry.send_input(ack.id, "after symlink").unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        let queue = load_queue(registry.input_queue_dir(), ack.id)
+            .unwrap()
+            .expect("fresh queue after removing symlink");
+        assert_eq!(queue.items[0].message_id, sent.message_id);
+        assert_eq!(queue.items[0].text, "after symlink");
+
+        // Corrupt JSON is also discarded without leaking or crashing.
+        std::fs::write(&qpath, b"{not json").unwrap();
+        let again = registry.send_input(ack.id, "after corrupt").unwrap();
+        let queue = load_queue(registry.input_queue_dir(), ack.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.items.len(), 1);
+        assert_eq!(queue.items[0].message_id, again.message_id);
     }
 }

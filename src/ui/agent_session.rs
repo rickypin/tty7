@@ -9,7 +9,8 @@
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Window, div, prelude::*, px, rems};
-use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_component::input::Input;
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
     ActivityPhase, AgentSessionAction, AgentSessionActionBlocker, AgentSessionDecision,
     AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry, AgentSessionSummary, ParentRef,
@@ -1295,12 +1296,72 @@ impl Tty7App {
                     model.capabilities
                 )),
         );
-        header = header.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(t(L10nKey::AgentSessionReadOnly)),
+        // Input channel: shown only when the session advertised it and the
+        // local daemon negotiated the feature. The field is never focused
+        // automatically and never writes to a pane/PTY.
+        let input_feature_supported =
+            crate::ui::tree_sync::supports_agent_session_input_on(cx, self.workspace);
+        let input_view = crate::ui::agent_session_input::view(
+            &summary,
+            input_feature_supported,
+            remote,
+            stale
+                || matches!(
+                    self.remote_status(cx),
+                    Some(status)
+                        if status != crate::ui::remote_workspace::RemoteStatus::Attached
+                ),
+            &self.agent_session_input_ui,
         );
+        if input_view.visible {
+            let can_submit =
+                input_view.enabled && !self.agent_session_input.read(cx).value().is_empty();
+            let mut send = action_button(
+                "agent-session-input-send",
+                input_view.send_label.clone(),
+                can_submit,
+                cx,
+            );
+            if can_submit {
+                send = send.on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_agent_session_input(window, cx);
+                }));
+            }
+            let mut input_panel = v_flex().id("agent-session-input").w_full().gap_1().child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.agent_session_input).xsmall()),
+                    )
+                    .child(send),
+            );
+            if let Some(notice) = input_view.notice.clone() {
+                input_panel = input_panel.child(div().text_xs().text_color(muted).child(notice));
+            }
+            if let Some(status) = input_view.status.clone() {
+                let color = if status.danger { theme.danger } else { muted };
+                input_panel = input_panel.child(
+                    div()
+                        .id("agent-session-input-status")
+                        .text_xs()
+                        .text_color(color)
+                        .child(status.text),
+                );
+            }
+            header = header.child(input_panel);
+        } else if let Some(reason) = input_view.notice.clone() {
+            header = header.child(
+                div()
+                    .id("agent-session-input-unavailable")
+                    .text_xs()
+                    .text_color(muted)
+                    .child(reason),
+            );
+        }
 
         // Actions.
         let dismiss_enabled = model.dismiss.enabled;
@@ -2054,7 +2115,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_view_has_no_terminal_or_keyboard_input_code() {
+    fn detail_view_has_no_terminal_or_keyboard_injection_code() {
         let source = include_str!("agent_session.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
         for forbidden in [
@@ -2063,14 +2124,17 @@ mod tests {
             ".on_key_down(",
             ".on_key_up(",
             "run_command_line(",
-            "InputState",
-            "Input::new(",
+            "send_input(",
         ] {
             assert!(
                 !production.contains(forbidden),
-                "read-only detail must not contain {forbidden}"
+                "detail view must not contain {forbidden}"
             );
         }
+        assert!(
+            production.contains("Input::new(&self.agent_session_input)"),
+            "the opt-in text input widget is rendered from the agent-session input state"
+        );
     }
 
     #[test]

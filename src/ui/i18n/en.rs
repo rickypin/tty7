@@ -2513,6 +2513,38 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Decisions are only available while the session is waiting."
         }
         L10nKey::AgentSessionResumeUnsupportedFork => "This agent has no fork command.",
+        L10nKey::AgentSessionInputNotice => {
+            "Input is queued to the session's host. Acceptance does not mean the task is finished."
+        }
+        L10nKey::AgentSessionInputPlaceholder => "Message this session…",
+        L10nKey::AgentSessionInputSend => "Send",
+        L10nKey::AgentSessionInputSending => "Queueing…",
+        L10nKey::AgentSessionInputQueued => "Queued — waiting for the agent host…",
+        L10nKey::AgentSessionInputAccepted => {
+            "Accepted by the agent host. Acceptance does not mean the task finished."
+        }
+        L10nKey::AgentSessionInputExpired => "Expired before the agent host accepted it.",
+        L10nKey::AgentSessionInputTimeout => {
+            "Could not confirm acceptance in time. The message may still be queued."
+        }
+        L10nKey::AgentSessionInputError => "Could not queue input: {error}",
+        L10nKey::AgentSessionInputStatusError => "Could not check input status: {error}",
+        L10nKey::AgentSessionInputStatusUnknown => "Input status is unknown.",
+        L10nKey::AgentSessionInputTooLong => "Message is too long ({max} bytes maximum).",
+        L10nKey::AgentSessionInputEmpty => "Type a message before sending.",
+        L10nKey::AgentSessionInputNoCapability => {
+            "This session did not report a host input channel."
+        }
+        L10nKey::AgentSessionInputUnsupported => {
+            "This server does not support virtual-session input."
+        }
+        L10nKey::AgentSessionInputRemote => {
+            "Input is local-only; remote workspace sessions cannot receive it here."
+        }
+        L10nKey::AgentSessionInputOffline => "Input is unavailable while offline.",
+        L10nKey::AgentSessionInputInactive => {
+            "Input is only available while the session is active."
+        }
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"

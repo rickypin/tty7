@@ -1050,6 +1050,15 @@ pub struct Tty7App {
     /// One in-flight/acknowledged decision reply for the selected detail view.
     pub(crate) agent_session_decisions:
         crate::ui::agent_session_data::AgentSessionDecisionController,
+    /// Draft text for the optional virtual-session input channel. Created with
+    /// the window so it can render but is never focused automatically.
+    pub(crate) agent_session_input: Entity<InputState>,
+    /// Selected-session input submission/status state.
+    pub(crate) agent_session_input_ui: crate::ui::agent_session_input::AgentSessionInputUiState,
+    /// A draft from a session that was left/ended/removed is cleared at the
+    /// next render or before another session can submit it.
+    pub(crate) agent_session_input_clear_pending: bool,
+    _agent_session_input_sub: Subscription,
     /// Hands out `Tab::last_used` stamps. A counter rather than a clock so two
     /// activations in the same second still order.
     tab_use_seq: std::cell::Cell<u64>,
@@ -1777,6 +1786,19 @@ impl Tty7App {
                 cx.notify();
             }
         });
+        let agent_session_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(crate::ui::i18n::L10nKey::AgentSessionInputPlaceholder))
+        });
+        let agent_session_input_sub = cx.subscribe_in(
+            &agent_session_input,
+            window,
+            |this, _input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.submit_agent_session_input(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
         // The Files tab's one field drives both of its searches: names here,
         // and what the files say through the content search.
         let panel_search =
@@ -1794,6 +1816,10 @@ impl Tty7App {
                 crate::ui::agent_session_attention::DesktopWaitingNotificationBackend,
             window_active: Cell::new(window.is_window_active()),
             agent_session_decisions: Default::default(),
+            agent_session_input,
+            agent_session_input_ui: Default::default(),
+            agent_session_input_clear_pending: false,
+            _agent_session_input_sub: agent_session_input_sub,
             tab_use_seq: std::cell::Cell::new(0),
             pending_tab: None,
             font_size,
@@ -2273,6 +2299,10 @@ impl Tty7App {
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
         self.prime_agent_session_attention(cx);
+        if self.agent_session_input_ui.session_id().is_some() {
+            self.agent_session_input_clear_pending = true;
+        }
+        self.agent_session_input_ui.reset();
         self.agent_session_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_decisions.reset();
@@ -2470,12 +2500,31 @@ impl Tty7App {
     /// session is cleared; it is not a tab and `active` does not move.
     pub(crate) fn clear_virtual_selection(&mut self) -> bool {
         let had = self.main_selection != MainSelection::Tab;
+        if had || self.agent_session_input_ui.session_id().is_some() {
+            self.agent_session_input_clear_pending = true;
+        }
         self.main_selection = MainSelection::Tab;
         self.agent_session_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.deselect(std::time::Instant::now());
         self.agent_session_decisions.deselect();
+        self.agent_session_input_ui.reset();
         had
+    }
+
+    /// Clear any draft left over from another/ended virtual session. Runs at
+    /// the start of a frame, before the input can be submitted to the newly
+    /// selected session.
+    pub(crate) fn flush_agent_session_input_clear(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_session_input_clear_pending {
+            self.agent_session_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.agent_session_input_clear_pending = false;
+        }
     }
 
     /// Drop all virtual-session selection and cached log state, used on a
@@ -2484,13 +2533,18 @@ impl Tty7App {
         let changed = self.main_selection != MainSelection::Tab
             || self.agent_session_logs.selected().is_some()
             || self.agent_session_logs.cache_len() > 0
-            || self.agent_session_logs.has_pending();
+            || self.agent_session_logs.has_pending()
+            || self.agent_session_input_ui.session_id().is_some();
+        if changed {
+            self.agent_session_input_clear_pending = true;
+        }
         self.main_selection = MainSelection::Tab;
         self.agent_session_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
         self.agent_session_decisions.reset();
+        self.agent_session_input_ui.reset();
         if changed {
             cx.notify();
         }
@@ -2508,6 +2562,14 @@ impl Tty7App {
         };
         let availability = self.agent_session_log_availability(cx);
         let now = std::time::Instant::now();
+        if self
+            .agent_session_input_ui
+            .session_id()
+            .is_some_and(|old| old != id)
+        {
+            self.agent_session_input_clear_pending = true;
+        }
+        self.agent_session_input_ui.select(id);
         let scheduled = if self.main_selection == MainSelection::AgentSession(id) {
             self.agent_session_logs
                 .summary_changed(id, summary.revision, now, availability)
@@ -2574,11 +2636,24 @@ impl Tty7App {
             self.spawn_agent_session_log_timer(cx);
         }
         let decision_changed = self.agent_session_decisions.summary_changed(session);
+        let input_changed = if self.agent_session_input_ui.session_id() == Some(session.id)
+            && !matches!(
+                session.phase,
+                tty7_core::core::agent_session::SessionPhase::Starting
+                    | tty7_core::core::agent_session::SessionPhase::Running
+            ) {
+            self.agent_session_input_clear_pending = true;
+            self.agent_session_input_ui.reset();
+            true
+        } else {
+            false
+        };
         // A summary delta for this workspace changes the sidebar row when the
         // feature is available; in the unsupported state it is invisible
         // unless it also touches the selected detail/log state.
         if scheduled
             || decision_changed
+            || input_changed
             || selected
             || availability != AgentSessionLogAvailability::Unsupported
         {
@@ -2668,6 +2743,8 @@ impl Tty7App {
             self.main_selection = MainSelection::Tab;
             self.agent_session_scroll
                 .set_offset(gpui::point(px(0.), px(0.)));
+            self.agent_session_input_clear_pending = true;
+            self.agent_session_input_ui.reset();
         }
         // The sidebar draws retained summaries whenever the feature is
         // available, so a removed row still needs a repaint even when it was
@@ -10197,6 +10274,7 @@ impl Render for Tty7App {
         // terminal grid, sized in absolute px from `font_size`, does not move.
         window.set_rem_size(px(cx.global::<Config>().ui_font_size));
         self.claim_pending_tab(window, cx);
+        self.flush_agent_session_input_clear(window, cx);
         // Before anything asks where a tab is drawn: a tab that walked into a
         // pinned folder since the last frame is filed there on this one.
         self.settle_sidebar_groups(cx);
@@ -16280,6 +16358,9 @@ mod agent_session_fetch_tests {
         AGENT_SESSION_LOG_DEBOUNCE, AgentSessionDecisionStatus, AgentSessionLogAvailability,
         AgentSessionLogStatus,
     };
+    use crate::ui::agent_session_input::{
+        AgentSessionInputAvailability, AgentSessionInputPhase, MAX_INPUT_BYTES,
+    };
     use crate::ui::host_ops::SharedHost;
     use crate::ui::machine_mirror::MachineMirrors;
     use gpui::TestAppContext;
@@ -16293,7 +16374,10 @@ mod agent_session_fetch_tests {
     };
     use tty7_core::core::cli_agent::AgentStatus;
     use tty7_core::core::machine::{Machine, Workspace};
-    use tty7_core::daemon::control::{AgentSessionLogReply, ControlClient, ControlHello};
+    use tty7_core::daemon::control::{
+        AgentSessionInputAck, AgentSessionInputState, AgentSessionInputStatusReply,
+        AgentSessionLogReply, ControlClient, ControlHello,
+    };
     use tty7_core::host::{Host, HostId};
 
     #[derive(Clone)]
@@ -16313,6 +16397,8 @@ mod agent_session_fetch_tests {
             tty7_core::core::agent_session::AgentSessionDecision,
         )>,
         decision_error: Option<(io::ErrorKind, String)>,
+        input_calls: Vec<(AgentSessionId, String)>,
+        status_calls: Vec<(AgentSessionId, String)>,
     }
 
     struct FakeHost {
@@ -16335,6 +16421,8 @@ mod agent_session_fetch_tests {
                 dismissed: Vec::new(),
                 decision_calls: Vec::new(),
                 decision_error: None,
+                input_calls: Vec::new(),
+                status_calls: Vec::new(),
             }));
             let host: SharedHost = Arc::new(FakeHost {
                 id,
@@ -16486,19 +16574,65 @@ mod agent_session_fetch_tests {
                 revision: 2,
             })
         }
+
+        fn supports_agent_session_input(&self) -> bool {
+            self.supports
+        }
+
+        fn agent_session_input(
+            &self,
+            id: AgentSessionId,
+            text: String,
+        ) -> io::Result<AgentSessionInputAck> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .input_calls
+                .push((id, text));
+            let now = crate::core::config::unix_now().saturating_mul(1000);
+            Ok(AgentSessionInputAck {
+                id,
+                message_id: "11111111-1111-4111-8111-111111111111".into(),
+                created_at_ms: now,
+                expires_at_ms: now.saturating_add(300_000),
+                queue_len: 1,
+            })
+        }
+
+        fn agent_session_input_status(
+            &self,
+            id: AgentSessionId,
+            message_id: String,
+        ) -> io::Result<AgentSessionInputStatusReply> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status_calls
+                .push((id, message_id.clone()));
+            Ok(AgentSessionInputStatusReply {
+                id,
+                message_id,
+                state: AgentSessionInputState::Accepted,
+                acked_at_ms: Some(2),
+                expires_at_ms: Some(u64::MAX / 2),
+            })
+        }
     }
 
-    fn connected_control_client(host: SharedHost) -> Arc<ControlClient> {
+    fn connected_control_client_with_services(
+        host: SharedHost,
+        services: tty7_core::host::server::Services,
+    ) -> Arc<ControlClient> {
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         std::thread::spawn(move || {
-            let _ = tty7_core::host::server::serve_with(
-                server,
-                host,
-                tty7_core::host::server::Services::none(),
-            );
+            let _ = tty7_core::host::server::serve_with(server, host, services);
         });
         let hello = ControlHello::gui("agent-session-fetch-test", "test-host");
         Arc::new(ControlClient::over_unix(client, &hello, Box::new(|_| {})).unwrap())
+    }
+
+    fn connected_control_client(host: SharedHost) -> Arc<ControlClient> {
+        connected_control_client_with_services(host, tty7_core::host::server::Services::none())
     }
 
     fn summary(
@@ -17111,6 +17245,170 @@ mod agent_session_fetch_tests {
                 Some(AgentSessionDecisionStatus::Sent { .. })
             )
         });
+    }
+
+    #[gpui::test]
+    fn input_panel_requires_capability_and_feature_and_never_steals_focus(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let mut capable = summary(ws, 30, 1, SessionPhase::Running, false);
+        capable.capabilities.input_channel = true;
+        let plain = summary(ws, 31, 1, SessionPhase::Running, false);
+        let (local_host, state) = FakeHost::shared(
+            HostId::LOCAL,
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-input"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = tty7_core::core::machine::MachineStore::open(dir.path().join("machine.json"));
+        let services = tty7_core::host::server::Services::with_machine(store);
+        vcx.update(|_, cx| {
+            crate::ui::host_registry::HostRegistry::insert(cx, local_host);
+            let client = connected_control_client_with_services(feature_host, services);
+            crate::ui::local_link::LocalLink::set_client_for_test(cx, client);
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![capable.clone(), plain.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        let elsewhere = app.read_with(&vcx, |app, cx| match &app.tabs[0].pane.leaves()[0] {
+            crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+            _ => panic!("quiet pane ready"),
+        });
+        app.update_in(&mut vcx, |_, window, cx| elsewhere.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(capable.id, cx));
+            assert_eq!(
+                app.agent_session_input_availability(&capable, cx),
+                AgentSessionInputAvailability::Available
+            );
+            assert!(
+                elsewhere.is_focused(window),
+                "selecting a capable session must not focus the input"
+            );
+            app.agent_session_input
+                .update(cx, |input, cx| input.set_value("/raw é", window, cx));
+            app.submit_agent_session_input(window, cx);
+            assert!(matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Sending
+            ));
+            assert!(elsewhere.is_focused(window), "submitting keeps focus");
+        });
+        wait_for(&app, &mut vcx, "the input ack", |app| {
+            matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Queued { .. }
+            )
+        });
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.input_calls.len(), 1);
+            assert_eq!(state.input_calls[0].0, capable.id);
+            assert_eq!(state.input_calls[0].1, "/raw é");
+            assert!(state.status_calls.is_empty());
+        }
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app
+                .agent_session_input
+                .read(cx)
+                .value()
+                .to_string()),
+            "",
+            "the draft clears only after the daemon ack"
+        );
+        app.update_in(&mut vcx, |_, window, _cx| {
+            assert!(elsewhere.is_focused(window), "ack does not focus input");
+        });
+
+        // The status poll turns a host acceptance into "Accepted", never a
+        // fabricated task completion.
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+        wait_for(&app, &mut vcx, "the accepted status", |app| {
+            matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Accepted { .. }
+            )
+        });
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.status_calls.len(), 1);
+            assert_eq!(
+                state.status_calls[0].1,
+                "11111111-1111-4111-8111-111111111111"
+            );
+        }
+        let status = app.read_with(&vcx, |app, cx| {
+            crate::ui::agent_session_input::view(
+                &capable,
+                crate::ui::tree_sync::supports_agent_session_input_on(cx, app.workspace),
+                false,
+                false,
+                &app.agent_session_input_ui,
+            )
+            .status
+            .expect("accepted status shown")
+        });
+        assert!(status.text.contains("Accepted"), "{}", status.text);
+        assert!(
+            !status.text.to_lowercase().contains("completed"),
+            "{}",
+            status.text
+        );
+
+        // A session without the capability is hidden with a reason.
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(plain.id, cx));
+            assert_eq!(
+                app.agent_session_input_availability(&plain, cx),
+                AgentSessionInputAvailability::NoCapability
+            );
+            assert_eq!(
+                app.agent_session_input_ui.session_id(),
+                Some(plain.id),
+                "selection moves the input state to the selected session"
+            );
+            // Leaving the capable session schedules a draft clear; the next
+            // frame flushes it before any new session can submit it.
+            app.flush_agent_session_input_clear(window, cx);
+        });
+
+        // Overlong text is rejected before reaching the host, with the draft
+        // left intact and no truncation.
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(capable.id, cx));
+            app.flush_agent_session_input_clear(window, cx);
+            let too_long = "x".repeat(MAX_INPUT_BYTES + 1);
+            app.agent_session_input
+                .update(cx, |input, cx| input.set_value(&too_long, window, cx));
+            app.submit_agent_session_input(window, cx);
+            assert!(matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Failed { .. }
+            ));
+            assert_eq!(
+                app.agent_session_input.read(cx).value().to_string(),
+                too_long
+            );
+            assert!(elsewhere.is_focused(window));
+        });
+        assert_eq!(state.lock().unwrap().input_calls.len(), 1);
     }
 }
 

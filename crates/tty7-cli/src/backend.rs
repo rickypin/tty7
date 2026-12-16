@@ -136,6 +136,9 @@ pub mod mock {
         pub features: Vec<String>,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
         pub exec_run: ExecRun,
+        /// Errors returned by successive non-tree `control` calls, before
+        /// falling back to `replies`.
+        pub control_errors: VecDeque<anyhow::Error>,
     }
 
     impl Default for MockBackend {
@@ -166,8 +169,10 @@ pub mod mock {
                     feature::CONTROL.into(),
                     feature::MACHINE_TREE.into(),
                     feature::AGENT_SESSIONS.into(),
+                    feature::AGENT_SESSION_INPUT.into(),
                 ],
                 execs: Vec::new(),
+                control_errors: VecDeque::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
                         exit: Some(0),
@@ -201,6 +206,9 @@ pub mod mock {
             self.control_calls.push(req);
             if is_machine_get {
                 return Ok(ReplyOk::MachineTree(Box::new(self.machine.clone())));
+            }
+            if let Some(error) = self.control_errors.pop_front() {
+                return Err(error);
             }
             Ok(self.replies.pop_front().unwrap_or(ReplyOk::Unit))
         }

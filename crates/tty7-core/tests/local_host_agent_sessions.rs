@@ -10,14 +10,21 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use tty7_core::core::agent_input::{
+    AGENT_SESSION_INPUT_PROTOCOL_VERSION, load_queue, queue_path, record_ack,
+};
 use tty7_core::core::agent_session::{
     AgentSessionDecision, AgentSessionId, AgentSessionIdentity, ReportedBy, SessionCapabilities,
     SessionOutcome,
 };
 use tty7_core::core::machine::MachineStore;
-use tty7_core::daemon::control::AgentSessionReport;
+use tty7_core::daemon::control::{
+    AgentSessionInputState, AgentSessionReport, ControlHello, ControlRequest, feature,
+};
 use tty7_core::host::local::LocalHost;
 use tty7_core::host::server::{Services, serve_with};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestControlServer {
     stop: Arc<AtomicBool>,
@@ -121,6 +128,7 @@ fn start_report(workspace: tty7_core::core::session::WorkspaceId) -> AgentSessio
 
 #[test]
 fn local_host_helpers_work_with_isolation_and_degrade_on_an_old_server() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::TempDir::new().unwrap();
     let _config = EnvRestore::set("TTY7_CONFIG_DIR", dir.path());
     let new_sock: PathBuf = dir.path().join("new-control.sock");
@@ -197,6 +205,139 @@ fn local_host_helpers_work_with_isolation_and_degrade_on_an_old_server() {
             .map(|_| ()),
     ] {
         let err = result.expect_err("an old server has no virtual sessions");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+    }
+}
+
+#[test]
+fn local_host_input_channel_is_local_only_private_and_gated() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::TempDir::new().unwrap();
+    let _config = EnvRestore::set("TTY7_CONFIG_DIR", dir.path());
+    let sock: PathBuf = dir.path().join("input-control.sock");
+    let _sock = EnvRestore::set("TTY7_CONTROL_SOCK", &sock);
+
+    let store = MachineStore::open(dir.path().join("machine.json"));
+    let workspace = store
+        .workspace_create(None, Some("input-host".into()), None)
+        .unwrap();
+    let server = TestControlServer::start(&sock, Services::with_machine(Arc::clone(&store)));
+    let host = LocalHost::new();
+
+    assert!(host.supports_agent_session_input());
+    let start = host
+        .agent_session_report(start_report(workspace.id))
+        .expect("start report");
+    let before_cap = host
+        .agent_session_input(start.id, "/secret é".into())
+        .expect_err("no capability means no queue");
+    assert_eq!(before_cap.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        before_cap
+            .to_string()
+            .contains("does not report an input channel")
+    );
+
+    let cap = host
+        .agent_session_input_capability(start.id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+        .expect("capability report");
+    assert!(cap.enabled);
+    assert_eq!(cap.id, start.id);
+    assert_eq!(cap.limits, Default::default());
+    let qdir = PathBuf::from(&cap.queue_dir);
+    assert_eq!(qdir, dir.path().join("agent-session-input"));
+    assert!(
+        store
+            .agent_session(start.id)
+            .unwrap()
+            .capabilities
+            .input_channel
+    );
+
+    let text = "/raw command\nmulti é 秘密";
+    let ack = host
+        .agent_session_input(start.id, text.into())
+        .expect("input queued over local control");
+    let qpath = queue_path(&qdir, start.id);
+    assert!(qpath.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&qdir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&qpath).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let queue = load_queue(&qdir, start.id).unwrap().unwrap();
+    assert_eq!(queue.items[0].text, text);
+    let status = host
+        .agent_session_input_status(start.id, ack.message_id.clone())
+        .expect("queued status");
+    assert_eq!(status.state, AgentSessionInputState::Queued);
+
+    record_ack(
+        &qdir,
+        start.id,
+        &queue.channel_id,
+        &[ack.message_id.clone()],
+        42,
+    )
+    .unwrap();
+    let status = host
+        .agent_session_input_status(start.id, ack.message_id.clone())
+        .expect("accepted status");
+    assert_eq!(status.state, AgentSessionInputState::Accepted);
+    let summary = store.agent_session(start.id).unwrap();
+    assert_eq!(
+        summary.phase,
+        tty7_core::core::agent_session::SessionPhase::Starting
+    );
+    assert_eq!(summary.outcome, None);
+    assert!(!serde_json::to_string(&summary).unwrap().contains(text));
+    assert!(
+        !serde_json::to_string(&host.agent_session_log(start.id, None).unwrap())
+            .unwrap()
+            .contains(text)
+    );
+
+    // A connection that did not declare the input feature is refused by the
+    // server before touching the queue.
+    let legacy = ControlHello {
+        features: vec![feature::AGENT_SESSIONS.into()],
+        ..ControlHello::host_rpc("legacy", "local")
+    };
+    let client = tty7_core::client::ControlClient::connect_at(&sock, &legacy).unwrap();
+    assert!(!client.supports_agent_session_input());
+    let err = client
+        .request(ControlRequest::AgentSessionInput {
+            id: start.id,
+            text: "must be refused".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("not negotiated"), "{err}");
+    // The client convenience methods refuse locally and send nothing.
+    let err = client.agent_session_input(start.id, "refused").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    client.close();
+
+    // An old files-only daemon lacks the feature entirely and creates no queue.
+    drop(server);
+    let old_sock: PathBuf = dir.path().join("old-input-control.sock");
+    let _old_sock = EnvRestore::set("TTY7_CONTROL_SOCK", &old_sock);
+    let _old_server = TestControlServer::start(&old_sock, Services::none());
+    assert!(!host.supports_agent_session_input());
+    for result in [
+        host.agent_session_input_capability(start.id, 1).map(|_| ()),
+        host.agent_session_input(start.id, "old".into()).map(|_| ()),
+        host.agent_session_input_status(start.id, ack.message_id)
+            .map(|_| ()),
+    ] {
+        let err = result.expect_err("an old server has no input channel");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
     }
 }

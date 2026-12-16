@@ -103,6 +103,23 @@ pub(crate) fn supports_agent_session_decisions_on(cx: &App, client_ws: Workspace
     }
 }
 
+/// Whether the local daemon holding `client_ws` negotiated the text input
+/// channel. Remote workspaces always answer false: sensitive input is not
+/// forwarded or synced across a peer or mobile boundary.
+pub(crate) fn supports_agent_session_input_on(cx: &App, client_ws: WorkspaceId) -> bool {
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    if !host.is_local() {
+        return false;
+    }
+    crate::ui::local_link::LocalLink::supports(
+        cx,
+        tty7_core::daemon::control::feature::AGENT_SESSIONS,
+    ) && crate::ui::local_link::LocalLink::supports(
+        cx,
+        tty7_core::daemon::control::feature::AGENT_SESSION_INPUT,
+    )
+}
+
 /// Whether closing `tab` can go to the machine's recently-closed list: the
 /// machine keeps one, and this window's next sync is certain to tell it about
 /// the close — it has pulled its layout, speaks for every tab in it, and the

@@ -172,6 +172,10 @@ pub mod feature {
     /// by connections that understand the request/reply variants; mobile
     /// gateways and other default host-RPC peers do not declare it.
     pub const AGENT_SESSION_DECISIONS: &str = "agent-session-decisions";
+    /// The peer can queue user text to a virtual session whose host reported
+    /// the `input_channel` capability. Advertised only by a daemon with a
+    /// local registry; requests are never forwarded over a peer link.
+    pub const AGENT_SESSION_INPUT: &str = "agent-session-input";
 }
 
 pub use crate::host::{
@@ -180,6 +184,10 @@ pub use crate::host::{
 
 pub use crate::core::shells::{DetectedShell, ShellInventory};
 
+pub use crate::core::agent_input::{
+    AgentSessionInputAck, AgentSessionInputCapabilityAck, AgentSessionInputLimits,
+    AgentSessionInputState, AgentSessionInputStatusReply,
+};
 pub use crate::core::agent_session::{
     AgentSessionDecision, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
     AgentSessionLogEntry, AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities,
@@ -190,7 +198,7 @@ pub use crate::core::machine::{
 };
 pub use crate::core::session::WorkspaceId;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlRequest {
     Ping,
@@ -291,6 +299,28 @@ pub enum ControlRequest {
         id: AgentSessionId,
         request_id: String,
         decision: AgentSessionDecision,
+    },
+    /// A host reports that its input channel is ready for this session. Gated
+    /// on [`feature::AGENT_SESSIONS`] and
+    /// [`feature::AGENT_SESSION_INPUT`]. The text-bearing request below is
+    /// only ever sent by a client that saw [`feature::AGENT_SESSION_INPUT`]
+    /// in [`ControlHelloOk::features`].
+    AgentSessionInputCapability {
+        id: AgentSessionId,
+        version: u32,
+    },
+    /// Queue raw user text for a host that advertised `input_channel`. Gated
+    /// on [`feature::AGENT_SESSIONS`] and
+    /// [`feature::AGENT_SESSION_INPUT`]; never forwarded to a remote peer.
+    AgentSessionInput {
+        id: AgentSessionId,
+        text: String,
+    },
+    /// Read the queued/accepted/expired state of one submitted message. Gated
+    /// like [`ControlRequest::AgentSessionInput`].
+    AgentSessionInputStatus {
+        id: AgentSessionId,
+        message_id: String,
     },
 
     WatchOpen {
@@ -526,6 +556,28 @@ pub struct ServerStatus {
     pub socket: String,
 }
 
+impl std::fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Raw input text must never appear in debug output or logs. Every
+        // other field keeps its serialized shape; the one sensitive field is
+        // replaced by its byte count.
+        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let Some(input) = value
+            .as_object_mut()
+            .and_then(|root| root.get_mut("agent_session_input"))
+            .and_then(|v| v.as_object_mut())
+            && let Some(text) = input.get("text").and_then(|v| v.as_str())
+        {
+            let len = text.len();
+            input.insert(
+                "text".to_string(),
+                serde_json::Value::String(format!("<redacted: {len} bytes>")),
+            );
+        }
+        write!(f, "ControlRequest({value})")
+    }
+}
+
 impl ControlRequest {
     pub fn deadline(&self) -> Duration {
         use ControlRequest::*;
@@ -555,7 +607,10 @@ impl ControlRequest {
             AgentSessionReport { .. }
             | AgentSessionLog { .. }
             | AgentSessionDismiss { .. }
-            | AgentSessionDecision { .. } => Duration::from_secs(5),
+            | AgentSessionDecision { .. }
+            | AgentSessionInputCapability { .. }
+            | AgentSessionInput { .. }
+            | AgentSessionInputStatus { .. } => Duration::from_secs(5),
             WorkspaceAttach { .. } | WorkspaceDetach { .. } => Duration::from_secs(10),
             GuiOpen { .. } => Duration::from_secs(5),
             MachineGet
@@ -631,6 +686,9 @@ pub enum ReplyOk {
     AgentSessionReport(AgentSessionReportAck),
     AgentSessionLog(AgentSessionLogReply),
     AgentSessionDecision(AgentSessionDecisionAck),
+    AgentSessionInputCapability(AgentSessionInputCapabilityAck),
+    AgentSessionInput(AgentSessionInputAck),
+    AgentSessionInputStatus(AgentSessionInputStatusReply),
     Attached {
         took_over_from: Option<String>,
     },
@@ -902,7 +960,10 @@ impl ControlHello {
             client_token: client_token.into(),
             client_hostname: client_hostname.into(),
             gui: false,
-            features: vec![feature::AGENT_SESSIONS.to_string()],
+            features: vec![
+                feature::AGENT_SESSIONS.to_string(),
+                feature::AGENT_SESSION_INPUT.to_string(),
+            ],
         }
     }
 
@@ -1249,8 +1310,8 @@ struct ClientInner {
     last_rtt_us: AtomicU64,
     hello: ControlHelloOk,
     /// Features our own HELLO declared. Additive requests need both sides to
-    /// declare them, so a default host-RPC/mobile connection never sends one
-    /// just because the server advertised support.
+    /// declare them, so a default host-RPC/mobile connection (or a peer that did
+    /// not opt in) never sends one just because the server advertised support.
     declared_features: Vec<String>,
     shutdown: Option<Arc<dyn LinkShutdown>>,
     reader_done: Mutex<bool>,
@@ -1948,6 +2009,18 @@ mod tests {
                 request_id: "req-1".into(),
                 decision: AgentSessionDecision::Allow,
             },
+            ControlRequest::AgentSessionInputCapability {
+                id: sample_agent_session_id(),
+                version: crate::core::agent_input::AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+            },
+            ControlRequest::AgentSessionInput {
+                id: sample_agent_session_id(),
+                text: "/raw\n/multibyte é".into(),
+            },
+            ControlRequest::AgentSessionInputStatus {
+                id: sample_agent_session_id(),
+                message_id: "11111111-1111-4111-8111-111111111111".into(),
+            },
             ControlRequest::AgentStates,
             ControlRequest::PaneProcs { pane_id: 7 },
             ControlRequest::Routes,
@@ -2049,6 +2122,33 @@ mod tests {
                 request_id: "req-1".into(),
                 revision: 3,
             })),
+            ControlReply::Ok(ReplyOk::AgentSessionInputCapability(
+                AgentSessionInputCapabilityAck {
+                    id: sample_agent_session_id(),
+                    revision: 3,
+                    enabled: true,
+                    protocol_version:
+                        crate::core::agent_input::AGENT_SESSION_INPUT_PROTOCOL_VERSION,
+                    queue_dir: "/home/me/.config/tty7/agent-session-input".into(),
+                    limits: AgentSessionInputLimits::default(),
+                },
+            )),
+            ControlReply::Ok(ReplyOk::AgentSessionInput(AgentSessionInputAck {
+                id: sample_agent_session_id(),
+                message_id: "11111111-1111-4111-8111-111111111111".into(),
+                created_at_ms: 100,
+                expires_at_ms: 300_100,
+                queue_len: 1,
+            })),
+            ControlReply::Ok(ReplyOk::AgentSessionInputStatus(
+                AgentSessionInputStatusReply {
+                    id: sample_agent_session_id(),
+                    message_id: "11111111-1111-4111-8111-111111111111".into(),
+                    state: AgentSessionInputState::Accepted,
+                    acked_at_ms: Some(200),
+                    expires_at_ms: Some(300_100),
+                },
+            )),
             ControlReply::Ok(ReplyOk::Routes(vec![RouteInfo {
                 key: "me@build-box:22".into(),
                 kind: "ssh".into(),
@@ -2243,8 +2343,17 @@ mod tests {
     fn hello_features_are_additive_and_old_daemons_ignore_them() {
         let hello = ControlHello::host_rpc("tok", "laptop");
         assert!(hello.features.iter().any(|f| f == feature::AGENT_SESSIONS));
+        assert!(
+            hello
+                .features
+                .iter()
+                .any(|f| f == feature::AGENT_SESSION_INPUT)
+        );
         let json = serde_json::to_string(&hello).unwrap();
-        assert!(json.contains("\"features\":[\"agent-sessions\"]"), "{json}");
+        assert!(
+            json.contains("\"features\":[\"agent-sessions\",\"agent-session-input\"]"),
+            "{json}"
+        );
         let back: ControlHello = serde_json::from_str(&json).unwrap();
         assert_eq!(back, hello);
 
@@ -2254,6 +2363,27 @@ mod tests {
         };
         let json = serde_json::to_string(&old).unwrap();
         assert!(!json.contains("\"features\""), "{json}");
+    }
+
+    #[test]
+    fn input_request_debug_output_redacts_the_raw_text() {
+        let id = sample_agent_session_id();
+        let secret = "/model secret-token-123\nmultibyte é";
+        let req = ControlRequest::AgentSessionInput {
+            id,
+            text: secret.into(),
+        };
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("secret-token-123"));
+        assert!(!shown.contains("multibyte"));
+        assert!(shown.contains("redacted"), "{shown}");
+        assert!(shown.contains(&id.to_string()), "{shown}");
+        // Other fields still describe the request shape.
+        let cap = format!(
+            "{:?}",
+            ControlRequest::AgentSessionInputCapability { id, version: 1 }
+        );
+        assert!(cap.contains("agent_session_input_capability"), "{cap}");
     }
 
     #[test]
@@ -2455,6 +2585,62 @@ mod tests {
                     "revision": 4
                 }
             })
+        );
+        assert_eq!(
+            serde_json::to_value(ControlRequest::AgentSessionInput {
+                id,
+                text: "/raw\n/multibyte é".into(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "agent_session_input": {
+                    "id": id.to_string(),
+                    "text": "/raw\n/multibyte é"
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ControlRequest::AgentSessionInputCapability { id, version: 1 })
+                .unwrap(),
+            serde_json::json!({
+                "agent_session_input_capability": {
+                    "id": id.to_string(),
+                    "version": 1
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ControlRequest::AgentSessionInputStatus {
+                id,
+                message_id: "11111111-1111-4111-8111-111111111111".into(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "agent_session_input_status": {
+                    "id": id.to_string(),
+                    "message_id": "11111111-1111-4111-8111-111111111111"
+                }
+            })
+        );
+        assert_eq!(
+            ControlRequest::AgentSessionInput {
+                id,
+                text: "x".into()
+            }
+            .deadline(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            ControlRequest::AgentSessionInputCapability { id, version: 1 }.deadline(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            ControlRequest::AgentSessionInputStatus {
+                id,
+                message_id: "11111111-1111-4111-8111-111111111111".into()
+            }
+            .deadline(),
+            Duration::from_secs(5)
         );
     }
 
@@ -3148,6 +3334,27 @@ mod tests {
                     id: sample_agent_session_id(),
                     request_id: "req-1".into(),
                     decision: AgentSessionDecision::Allow,
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionInputCapability {
+                    id: sample_agent_session_id(),
+                    version: 1,
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionInput {
+                    id: sample_agent_session_id(),
+                    text: "hello".into(),
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionInputStatus {
+                    id: sample_agent_session_id(),
+                    message_id: "11111111-1111-4111-8111-111111111111".into(),
                 },
                 s(5),
             ),

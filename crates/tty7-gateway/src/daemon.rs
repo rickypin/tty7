@@ -74,12 +74,13 @@ impl Daemon {
             self.host.clone(),
         );
         // The gateway reads neither summaries nor logs, and the phone protocol
-        // has no fields for them. Leave agent sessions and their additive
-        // decision replies unnegotiated so a new daemon keeps sending only
-        // baseline events on this control link.
+        // has no fields for them. Leave agent sessions, decision replies, and
+        // the local input channel unnegotiated so a new daemon keeps sending
+        // only baseline events on this control link.
         hello.features.retain(|f| {
             f != tty7_core::daemon::control::feature::AGENT_SESSIONS
                 && f != tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS
+                && f != tty7_core::daemon::control::feature::AGENT_SESSION_INPUT
         });
         hello
     }

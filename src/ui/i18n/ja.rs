@@ -2595,6 +2595,36 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionNotWaiting => {
             "決定はセッションが待機中のときだけ利用できます。"
         }
+        L10nKey::AgentSessionInputNotice => {
+            "入力はセッションの宿主にキューされます。宿主が受け取ってもタスクの完了を意味しません。"
+        }
+        L10nKey::AgentSessionInputPlaceholder => "このセッションにメッセージ…",
+        L10nKey::AgentSessionInputSend => "送信",
+        L10nKey::AgentSessionInputSending => "キューに追加中…",
+        L10nKey::AgentSessionInputQueued => "キュー済み — エージェント宿主の取得待ち…",
+        L10nKey::AgentSessionInputAccepted => {
+            "エージェント宿主が受け取りました。タスクの完了を意味しません。"
+        }
+        L10nKey::AgentSessionInputExpired => "宿主が受け取る前に期限切れになりました。",
+        L10nKey::AgentSessionInputTimeout => {
+            "時間内に受け取りを確認できませんでした。メッセージはまだキューにある可能性があります。"
+        }
+        L10nKey::AgentSessionInputError => "入力をキューできませんでした：{error}",
+        L10nKey::AgentSessionInputStatusError => "入力状態を確認できませんでした：{error}",
+        L10nKey::AgentSessionInputStatusUnknown => "入力状態が不明です。",
+        L10nKey::AgentSessionInputTooLong => "メッセージが長すぎます（最大 {max} バイト）。",
+        L10nKey::AgentSessionInputEmpty => "送信する前にメッセージを入力してください。",
+        L10nKey::AgentSessionInputNoCapability => {
+            "このセッションは宿主入力チャネルを報告していません。"
+        }
+        L10nKey::AgentSessionInputUnsupported => {
+            "このサーバーは仮想セッション入力をサポートしていません。"
+        }
+        L10nKey::AgentSessionInputRemote => {
+            "入力はローカルのみです。リモートワークスペースのセッションはここで受け取れません。"
+        }
+        L10nKey::AgentSessionInputOffline => "オフラインの間は入力できません。",
+        L10nKey::AgentSessionInputInactive => "入力できるのはアクティブなセッションのみです。",
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"

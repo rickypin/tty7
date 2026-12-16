@@ -2344,6 +2344,48 @@ fn trace_is_transparent_and_reports_lifecycle(daemon: &Daemon) {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1|kept\n");
     assert!(out.stderr.is_empty());
 
+    // Trace hands a new Pi session the same reserved id the daemon stores,
+    // plus the opt-in input env and private queue directory.
+    let script = r#"printf '%s|%s|%s|%s' "$TTY7_TRACED" "$TTY7_AGENT_INPUT" "$TTY7_AGENT_SESSION_ID" "$TTY7_AGENT_INPUT_QUEUE_DIR""#;
+    let out = daemon
+        .cli(&[
+            "trace",
+            "--agent",
+            "pi",
+            "--workspace",
+            &ws_id,
+            "--name",
+            "input env",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .expect("run input env trace");
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let printed = String::from_utf8(out.stdout).expect("utf8 env output");
+    let fields: Vec<&str> = printed.split('|').collect();
+    assert_eq!(fields.len(), 4, "{printed}");
+    assert_eq!(fields[0], "1");
+    assert_eq!(fields[1], "1");
+    let env_id = fields[2];
+    env_id
+        .parse::<tty7_core::core::agent_session::AgentSessionId>()
+        .expect("canonical session id");
+    assert_eq!(
+        fields[3],
+        daemon
+            .dir
+            .path()
+            .join("agent-session-input")
+            .to_string_lossy()
+    );
+    let listed = run_owned_json(daemon, &["agent-session".into(), "ls".into()]);
+    let input_env = session_by_title(&listed, "input env");
+    assert_eq!(input_env["id"], env_id, "{listed}");
+
     // stdin is inherited by the child unchanged.
     let payload = b"\x00stdin-\xff-payload\nno-newline";
     let mut cmd = daemon.cli(&[

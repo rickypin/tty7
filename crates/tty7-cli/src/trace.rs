@@ -14,6 +14,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use tty7_core::core::agent_input::{
+    AGENT_SESSION_ID_ENV, AGENT_SESSION_INPUT_ENV, AGENT_SESSION_INPUT_QUEUE_DIR_ENV,
+    input_queue_dir,
+};
 use tty7_core::core::agent_session::{
     AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, ParentRef, ReportedBy,
     SessionOutcome, normalize_agent_key, outcome_from_exit_status,
@@ -492,8 +496,10 @@ pub(crate) fn trace(
     let Some((program, command_args)) = args.cmd.split_first() else {
         unreachable!("checked above");
     };
+    let trace_session_id = AgentSessionId::new();
     let stream_kind = selection.adapter.stream_kind();
-    let spawned = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(command_args)
         .env("TTY7_TRACED", "1")
         .stdin(Stdio::inherit())
@@ -502,9 +508,24 @@ pub(crate) fn trace(
         } else {
             Stdio::inherit()
         })
-        .stderr(Stdio::inherit())
-        .spawn();
-    let mut child = match spawned {
+        .stderr(Stdio::inherit());
+    // The Pi extension consumes these only when the session exists and the
+    // daemon knows where its private queue lives. Without them the input
+    // channel stays off. The generated id is sent with Start below, so a new
+    // trace session gets exactly the id the child was given.
+    let config_dir = ctx
+        .config_dir
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(tty7_core::core::config::config_dir_path);
+    if let Some(queue_dir) = config_dir.map(|dir| input_queue_dir(&dir)) {
+        command
+            .env(AGENT_SESSION_ID_ENV, trace_session_id.to_string())
+            .env(AGENT_SESSION_INPUT_ENV, "1")
+            .env(AGENT_SESSION_INPUT_QUEUE_DIR_ENV, queue_dir);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let errors = vec![format!("could not run {program}: {error}")];
@@ -513,7 +534,7 @@ pub(crate) fn trace(
             // is never delayed by the daemon. If spawn itself failed there is
             // no child to delay, so still record the attempt when the daemon
             // accepts it; reporting remains fail-open and silent.
-            let session_id = match report_trace_start_with_context(
+            let session_id = match report_trace_start_with_context_and_id(
                 &args,
                 parent.as_ref(),
                 &selection,
@@ -521,6 +542,7 @@ pub(crate) fn trace(
                 instance,
                 ctx.ws.as_deref(),
                 backend,
+                Some(trace_session_id),
             ) {
                 Ok(started) => {
                     let _ = report_trace_end(backend, started.id, SessionOutcome::Failed);
@@ -573,7 +595,7 @@ pub(crate) fn trace(
     }
 
     let mut errors = Vec::new();
-    let started = match report_trace_start_with_context(
+    let started = match report_trace_start_with_context_and_id(
         &args,
         parent.as_ref(),
         &selection,
@@ -581,6 +603,7 @@ pub(crate) fn trace(
         instance,
         ctx.ws.as_deref(),
         backend,
+        Some(trace_session_id),
     ) {
         Ok(started) => Some(started),
         Err(error) => {
@@ -759,6 +782,7 @@ pub(crate) fn report_trace_start(
     .map_err(|error| error.message)
 }
 
+#[cfg(test)]
 fn report_trace_start_with_context(
     args: &TraceArgs,
     parent: Option<&ParentRef>,
@@ -767,6 +791,29 @@ fn report_trace_start_with_context(
     instance: Option<String>,
     env_workspace: Option<&str>,
     backend: &mut dyn Backend,
+) -> std::result::Result<TraceStarted, TraceStartError> {
+    report_trace_start_with_context_and_id(
+        args,
+        parent,
+        selection,
+        cwd,
+        instance,
+        env_workspace,
+        backend,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_trace_start_with_context_and_id(
+    args: &TraceArgs,
+    parent: Option<&ParentRef>,
+    selection: &TraceSelection,
+    cwd: Option<&str>,
+    instance: Option<String>,
+    env_workspace: Option<&str>,
+    backend: &mut dyn Backend,
+    preferred_id: Option<AgentSessionId>,
 ) -> std::result::Result<TraceStarted, TraceStartError> {
     let hello = backend
         .hello()
@@ -808,7 +855,7 @@ fn report_trace_start_with_context(
     .normalize()
     .map_err(|e| TraceStartError::flag(format!("invalid trace identity: {e}")))?;
     let report = AgentSessionReport::Start {
-        id: None,
+        id: preferred_id,
         identity: identity.clone(),
         title: args.name.clone(),
         cwd: cwd.map(str::to_string),
@@ -819,17 +866,39 @@ fn report_trace_start_with_context(
         capabilities: Default::default(),
         reported_by: ReportedBy::Trace,
     };
-    match backend.control(ControlRequest::AgentSessionReport { report }) {
-        Ok(ReplyOk::AgentSessionReport(ack)) => Ok(TraceStarted {
+    let reply = match backend.control(ControlRequest::AgentSessionReport {
+        report: report.clone(),
+    }) {
+        Ok(reply) => Ok(reply),
+        // Older daemons know only explicit-id updates and answer NotFound for
+        // a new id. Retry without the preassigned id so trace stays fail-open
+        // and old daemons still see the lifecycle; those daemons have no
+        // input feature, so the child's input channel stays inert.
+        Err(error)
+            if preferred_id.is_some()
+                && error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+        {
+            let mut retry = report.clone();
+            if let AgentSessionReport::Start { id, .. } = &mut retry {
+                *id = None;
+            }
+            backend.control(ControlRequest::AgentSessionReport { report: retry })
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|e| TraceStartError::server(format!("reporting trace start: {e:#}")))?;
+    match reply {
+        ReplyOk::AgentSessionReport(ack) => Ok(TraceStarted {
             id: ack.id,
             placement,
             identity,
         }),
-        Ok(other) => Err(TraceStartError::server(format!(
+        other => Err(TraceStartError::server(format!(
             "the server answered AgentSessionReport with {other:?}"
-        ))),
-        Err(e) => Err(TraceStartError::server(format!(
-            "reporting trace start: {e:#}"
         ))),
     }
 }
@@ -1955,5 +2024,139 @@ mod tests {
         .unwrap();
         assert!(matches!(out, Outcome::Exit(11, _)));
         assert!(backend.control_calls.is_empty());
+    }
+    #[test]
+    fn trace_retries_without_the_reserved_id_on_an_old_daemon() {
+        let machine = two_workspace_machine();
+        let ws = machine.workspaces[0].id;
+        let mut backend = MockBackend::with_machine(machine);
+        let id = AgentSessionId::new();
+        for revision in [1, 2] {
+            backend
+                .replies
+                .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                    id,
+                    revision,
+                    created: revision == 1,
+                    applied: true,
+                }));
+        }
+        // An older daemon only knows explicit-id updates and answers NotFound
+        // for the reserved id; trace retries without id and still reports.
+        backend
+            .control_errors
+            .push_back(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such agent session",
+            )));
+        let ws_arg = ws.to_string();
+        let out = execute(
+            Cli::try_parse_from([
+                "tty7",
+                "trace",
+                "--agent",
+                "generic",
+                "--workspace",
+                &ws_arg,
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 0",
+            ])
+            .unwrap(),
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(out, Outcome::Exit(0, _)), "{out:?}");
+        let reports: Vec<&AgentSessionReport> = backend
+            .control_calls
+            .iter()
+            .filter_map(|req| match req {
+                ControlRequest::AgentSessionReport { report } => Some(report),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 3, "{:?}", backend.control_calls);
+        assert!(matches!(
+            reports[0],
+            AgentSessionReport::Start { id: Some(_), .. }
+        ));
+        assert!(matches!(
+            reports[1],
+            AgentSessionReport::Start { id: None, .. }
+        ));
+        assert!(matches!(
+            reports[2],
+            AgentSessionReport::End { id: seen, .. } if *seen == id
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trace_gives_the_child_the_input_channel_session_and_private_queue_env() {
+        let machine = two_workspace_machine();
+        let ws = machine.workspaces[0].id;
+        let mut backend = MockBackend::with_machine(machine);
+        let id = AgentSessionId::new();
+        for revision in [1, 2] {
+            backend
+                .replies
+                .push_back(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                    id,
+                    revision,
+                    created: revision == 1,
+                    applied: true,
+                }));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let queue_dir = tty7_core::core::agent_input::input_queue_dir(dir.path());
+        let id_file = dir.path().join("env-session-id");
+        let script = format!(
+            r#"test "$TTY7_TRACED" = 1 && test "$TTY7_AGENT_INPUT" = 1 && test "$TTY7_AGENT_INPUT_QUEUE_DIR" = "{}" && printf '%s' "$TTY7_AGENT_SESSION_ID" > "{}" && exit 13"#,
+            queue_dir.display(),
+            id_file.display()
+        );
+        let ws_arg = ws.to_string();
+        let ctx = Context {
+            config_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Context::default()
+        };
+        let out = execute(
+            Cli::try_parse_from([
+                "tty7",
+                "trace",
+                "--agent",
+                "pi",
+                "--workspace",
+                &ws_arg,
+                "--",
+                "/bin/sh",
+                "-c",
+                &script,
+            ])
+            .unwrap(),
+            &ctx,
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(out, Outcome::Exit(13, _)), "{out:?}");
+        let env_id: AgentSessionId = std::fs::read_to_string(&id_file)
+            .unwrap()
+            .parse()
+            .expect("child got a canonical session id");
+        let starts: Vec<&AgentSessionReport> = backend
+            .control_calls
+            .iter()
+            .filter_map(|req| match req {
+                ControlRequest::AgentSessionReport { report } => Some(report),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 2, "{:?}", backend.control_calls);
+        assert!(matches!(
+            starts[0],
+            AgentSessionReport::Start { id: Some(seen), .. } if *seen == env_id
+        ));
     }
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::daemon::control::{
     AgentSessionDecision, AgentSessionDecisionAck, AgentSessionEventKind, AgentSessionId,
+    AgentSessionInputAck, AgentSessionInputCapabilityAck, AgentSessionInputStatusReply,
     AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck, ControlEvent, ControlHello,
     ControlHelloOk, ControlRequest, ControlResponse, EventSink, ReplyOk, ReportedBy,
     SessionOutcome, feature,
@@ -100,6 +101,15 @@ impl ControlClient {
         self.has_feature(feature::AGENT_SESSIONS)
     }
 
+    /// Whether the peer advertised the host text input channel. New clients
+    /// must check this before sending any of the input requests; old daemons
+    /// cannot decode them.
+    pub fn supports_agent_session_input(&self) -> bool {
+        self.supports_agent_sessions()
+            && self.link.declared_feature(feature::AGENT_SESSION_INPUT)
+            && self.has_feature(feature::AGENT_SESSION_INPUT)
+    }
+
     fn require_agent_sessions(&self) -> io::Result<()> {
         if self.supports_agent_sessions() {
             Ok(())
@@ -120,6 +130,14 @@ impl ControlClient {
             Ok(())
         } else {
             Err(crate::host::agent_sessions_unsupported())
+        }
+    }
+
+    fn require_agent_session_input(&self) -> io::Result<()> {
+        if self.supports_agent_session_input() {
+            Ok(())
+        } else {
+            Err(crate::host::agent_session_input_unsupported())
         }
     }
 
@@ -221,6 +239,58 @@ impl ControlClient {
                 "a decision acknowledgement",
                 &other,
             )),
+        }
+    }
+
+    /// Report host readiness for the input channel. Refuses locally when the
+    /// peer did not advertise the feature.
+    pub fn agent_session_input_capability(
+        &self,
+        id: AgentSessionId,
+        version: u32,
+    ) -> io::Result<AgentSessionInputCapabilityAck> {
+        self.require_agent_session_input()?;
+        match self.request(ControlRequest::AgentSessionInputCapability { id, version })? {
+            ReplyOk::AgentSessionInputCapability(ack) => Ok(ack),
+            other => Err(wrong_agent_session_reply(
+                "an input capability acknowledgement",
+                &other,
+            )),
+        }
+    }
+
+    /// Queue raw user text on the peer daemon. The text is only in the request
+    /// and the 0600 queue file; errors never echo it.
+    pub fn agent_session_input(
+        &self,
+        id: AgentSessionId,
+        text: impl Into<String>,
+    ) -> io::Result<AgentSessionInputAck> {
+        self.require_agent_session_input()?;
+        match self.request(ControlRequest::AgentSessionInput {
+            id,
+            text: text.into(),
+        })? {
+            ReplyOk::AgentSessionInput(ack) => Ok(ack),
+            other => Err(wrong_agent_session_reply(
+                "an input acknowledgement",
+                &other,
+            )),
+        }
+    }
+
+    pub fn agent_session_input_status(
+        &self,
+        id: AgentSessionId,
+        message_id: impl Into<String>,
+    ) -> io::Result<AgentSessionInputStatusReply> {
+        self.require_agent_session_input()?;
+        match self.request(ControlRequest::AgentSessionInputStatus {
+            id,
+            message_id: message_id.into(),
+        })? {
+            ReplyOk::AgentSessionInputStatus(reply) => Ok(reply),
+            other => Err(wrong_agent_session_reply("an input status reply", &other)),
         }
     }
 

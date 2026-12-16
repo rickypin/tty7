@@ -91,6 +91,13 @@ impl RemoteHost {
             other => crate::daemon::control::observe_event(id, other),
         });
 
+        // A remote link never carries the local host input channel: do not
+        // request its feature, so a remote daemon does not advertise it back
+        // and nothing can be forwarded across this boundary.
+        let mut hello = hello.clone();
+        hello
+            .features
+            .retain(|f| f != crate::daemon::control::feature::AGENT_SESSION_INPUT);
         let agent_sessions_declared = hello
             .features
             .iter()
@@ -99,7 +106,7 @@ impl RemoteHost {
             .features
             .iter()
             .any(|f| f == crate::daemon::control::feature::AGENT_SESSION_DECISIONS);
-        let client = Arc::new(ControlClient::connect_with(r, w, shutdown, hello, sink)?);
+        let client = Arc::new(ControlClient::connect_with(r, w, shutdown, &hello, sink)?);
         let separator = client.hello().separator;
         let down_streams = Arc::clone(&streams);
         client.on_link_down(move || down_streams.close_all());
@@ -1864,6 +1871,78 @@ mod tests {
         ));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(host.is_connected());
+    }
+
+    #[test]
+    fn remote_host_never_supports_or_forwards_input_channel_requests() {
+        use crate::core::agent_session::AgentSessionId;
+        use crate::daemon::control::feature;
+        let (host, seen) = host_with_peer_announcing(
+            '/',
+            &[feature::AGENT_SESSIONS, feature::AGENT_SESSION_INPUT],
+            |req| panic!("input must never be forwarded, got {req:?}"),
+        );
+        assert!(host.supports_agent_sessions());
+        assert!(!host.supports_agent_session_input());
+        let id = AgentSessionId::new();
+        let err = host.agent_session_input_capability(id, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let err = host
+            .agent_session_input(id, "secret text".into())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let err = host
+            .agent_session_input_status(id, "11111111-1111-4111-8111-111111111111".into())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "nothing may reach a remote peer for the local-only input channel"
+        );
+        assert!(host.is_connected());
+    }
+
+    #[test]
+    fn remote_host_hello_never_requests_the_input_feature() {
+        use crate::daemon::control::feature;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let hello = match ControlClientMsg::read(&mut sock).unwrap() {
+                ControlClientMsg::Hello(hello) => hello,
+                other => panic!("expected Hello, got {other:?}"),
+            };
+            sent_tx.send(hello.features).unwrap();
+            let mut ok = hello_ok('/');
+            ok.features.extend([
+                feature::AGENT_SESSIONS.to_string(),
+                feature::AGENT_SESSION_INPUT.to_string(),
+            ]);
+            ControlServerMsg::HelloOk(ok).encode(&mut sock).unwrap();
+            sock.flush().unwrap();
+            let _ = ControlClientMsg::read(&mut sock);
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        let host = RemoteHost::over_tcp(
+            sock,
+            "ssh-alias:testbox",
+            &ControlHello::host_rpc("tok", "laptop"),
+        )
+        .unwrap();
+        let features = sent_rx.recv().unwrap();
+        assert!(
+            features.iter().any(|f| f == feature::AGENT_SESSIONS),
+            "{features:?}"
+        );
+        assert!(
+            !features.iter().any(|f| f == feature::AGENT_SESSION_INPUT),
+            "a remote link must not request the local-only input feature: {features:?}"
+        );
+        assert!(!host.supports_agent_session_input());
+        drop(host);
+        peer.join().unwrap();
     }
 
     #[test]

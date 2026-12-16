@@ -466,12 +466,53 @@ pub trait Host: Send + Sync + 'static {
     ) -> io::Result<crate::daemon::control::AgentSessionDecisionAck> {
         Err(agent_sessions_unsupported())
     }
+
+    /// Whether this host can deliver text to a virtual session's host-owned
+    /// input channel. Only a local daemon with the feature negotiated says
+    /// yes; input is never forwarded across a remote/mobile boundary.
+    fn supports_agent_session_input(&self) -> bool {
+        false
+    }
+
+    /// Report host input-channel readiness for one virtual session.
+    fn agent_session_input_capability(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _version: u32,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputCapabilityAck> {
+        Err(agent_session_input_unsupported())
+    }
+
+    /// Queue raw user text for one virtual session on the local daemon.
+    fn agent_session_input(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _text: String,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputAck> {
+        Err(agent_session_input_unsupported())
+    }
+
+    /// Read the queued/accepted/expired state of one submitted message.
+    fn agent_session_input_status(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _message_id: String,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputStatusReply> {
+        Err(agent_session_input_unsupported())
+    }
 }
 
 pub fn agent_sessions_unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         "server does not support virtual agent sessions",
+    )
+}
+
+pub fn agent_session_input_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "server does not support virtual agent session input",
     )
 }
 
