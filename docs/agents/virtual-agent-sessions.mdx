@@ -1,0 +1,1409 @@
+---
+title: "Virtual agent sessions"
+description: "The frozen specification for visible, read-only headless agent sessions."
+---
+
+<Note>
+  This is the Phase 0 specification for the virtual Agent Session epic. It was
+  frozen on 2026-12-16. Phase 1–3 implement this page; Phase 4 work is listed
+  separately at the end. Until then, virtual sessions are not part of the
+  shipped application.
+</Note>
+
+Virtual agent sessions make headless child agents — `pi -p --mode json`,
+`claude -p --output-format stream-json`, `codex exec --json`, and anything
+wrapped by `tty7 trace` — visible as non-PTY session entities. They carry a
+summary in the machine tree, appear under their parent or project group in the
+sidebar, and open a read-only activity view. They never become a pane or a tab,
+and they never change the parent pane's agent state.
+
+## Scope and hard invariants
+
+The design has four hard rules:
+
+- **No headless auto-classification.** A session is created only by an explicit
+  report (`tty7 trace`, `tty7 agent-session`, or the control request) or by a
+  hook whose ownership is confirmed. Payload shape, process name, and missing
+  interactive keys are never used to guess "headless".
+- **No flat parentless rows.** Every summary carries a `ParentRef` when it is
+  created under a pane or another virtual session; a root session has
+  `parent: null` and is placed under its project group. The sidebar never shows
+  a separate global flat list of virtual sessions.
+- **Running sessions are never removed automatically.** `Starting`, `Running`,
+  and `Waiting` sessions do not expire and reject dismiss. Only `Ended` and
+  `Lost` sessions enter the retention window or can be dismissed.
+- **Read-only, no focus theft.** A virtual session has no PTY, receives no
+  keystrokes, occupies no tab, `@N` number, or `Alt+N` binding, and never
+  changes the selected tab when it appears. Phase 4 may add explicit,
+  capability-gated input and permission paths; this epic does not.
+
+Interactive agent TUIs are not wrapped or changed. `tty7 trace` is an explicit
+opt-in wrapper for headless commands; running an interactive agent normally
+keeps the existing pane/hook behavior.
+
+Out of scope for Phase 1–3: creating PTYs or TUIs for headless runs, injecting
+input or keystrokes, parsing full transcripts, storing a persistent event inbox,
+inter-session messaging (that belongs to `tty7-4bx`), and automatic Codex child
+discovery.
+
+## Frozen decisions
+
+The following points were contested or ambiguous in the plan archive and are
+settled here so Phase 1–3 implementers do not have to choose.
+
+| Decision | Frozen conclusion | Owner | Date |
+|---|---|---|---|
+| Waiting representation | `Waiting` is `status: waiting` plus `waiting: WaitingSummary`, never a `SessionPhase`. `phase` stays `running`. | coordinator | 2026-12-16 |
+| Waiting episode updates | Entering a new waiting episode starts notification eligibility; while already waiting with the same `Some(request_id)`, changed `kind`/`summary` updates `waiting`, appends a `Waiting` entry, and bumps `revision` while keeping `since_ms` and not re-notifying. Identical repeats are ignored. A different `request_id`, or different `(kind, summary)` when both ids are `None`, starts a new episode. | coordinator | 2026-12-16 |
+| Lifecycle retention | `Starting`/`Running`/`Waiting` never expire and reject dismiss. `Ended` and `Lost` both expire after the default TTL (1 hour) and both may be dismissed. A lost session is measured from `lost_at`. | coordinator | 2026-12-16 |
+| Capacity counting | Per-workspace 64 and per-daemon 256 count **all retained summaries** (active, ended, and lost), not only active ones. Expired `Ended`/`Lost` entries are reclaimed first; active entries are never evicted to make room. | coordinator | 2026-12-16 |
+| Default TTL and switch | `virtual_agent_session_ttl_secs = 3600` (clamped 60–86400) and `notify_on_agent_session_waiting = true`. | coordinator | 2026-12-16 |
+| Workspace deletion | Deleting a workspace immediately removes its summaries and rings; it does not mark its virtual sessions `ended` and does not run TTL retention on them. | coordinator | 2026-12-16 |
+| Log storage and forwarding | Machine tree holds summaries only. Full events live only in the owning daemon's in-memory ring, are never persisted, pushed in `LayoutDelta`/events, or synced to mobile. A remote/peer client may one-hop forward `AgentSessionLog` (and receive summaries through `WorkspaceTree`/`LayoutDelta`) only when both sides declare `feature::AGENT_SESSIONS` across the authenticated host/peer boundary. Old peers without the feature get summaries only and are never sent the log request. The mobile gateway never forwards or exposes logs; `PROTOCOL_VERSION` stays 1. | user | 2026-12-16 |
+| Dialect version | Do not bump `CONTROL_VERSION` in this epic. New wire variants are gated by `feature::AGENT_SESSIONS` and both-side capability negotiation; the dialect bump and any migration are coordinated with `tty7-ttl.2` and merged there. | coordinator | 2026-12-16 |
+| Codex automatic hooks | Deferred until a real fixture proves pane/session ownership for Codex's shared app-server. Explicit `tty7 trace --agent codex` (or `--agent auto` resolving to codex) is the supported path. | user | 2026-12-16 |
+| Trace agent/adapter selection | `--agent` accepts `auto`, `generic`, `pi`, `claude`, `codex`, or another slug. `pi`/`claude`/`codex` select the same-named adapter by default. `auto` detects `pi`/`claude`/`codex` from the wrapped command's basename/argv using the shared normalization rule, otherwise uses `generic`; an explicit `--adapter` overrides the choice. `auto` never fails or misreports: unknown or unparsable commands use `generic` and the summary `agent` key is the resolved slug or `generic`. | coordinator | 2026-12-16 |
+| Trace identity | Each `tty7 trace` invocation is one invocation-level row; a generated instance token keeps concurrent wrappers distinct unless the caller supplies `--instance` or passes `--external-id` without `--instance` (then the default instance is `None` and concurrent wrappers with the same key merge into one row). Adapter-discovered native ids enrich the same row. | coordinator | 2026-12-16 |
+| Resume gate | The "continue in a pane" action is enabled only for a local-workspace session that is `resumable`, has an `external_id`, and is in phase `ended` or `lost`. Every other state is disabled with a reason. | coordinator | 2026-12-16 |
+| Notifications and parent-pane waiting | Only entering a new `Waiting` episode notifies, once per session/episode, subject to `notify_on_agent_session_waiting` and the existing notification policy; repeated Waiting does not re-notify, and `TurnDone`/`End`/Done never notify. If the parent pane itself is in `AgentStatus::Waiting` (handled by the parent's own notification path), child waiting updates amber badges/attention state only and adds no extra system/tray notification. Parent pane `AgentStatus` and notification path are unchanged; attention clears when the descendant stops waiting or ends. | coordinator | 2026-12-16 |
+| `tty7 agents --json` shape | Keeps the existing `agents` array and `diagnostics` unchanged and adds an optional top-level `agent_sessions` array of summaries (each carrying agent, parent, current, and the rest of the summary). This Phase 0 decision supersedes the rf4.5 "merge kind/parent/current" output shape to preserve existing consumers and old-daemon byte compatibility. | coordinator | 2026-12-16 |
+| Group attribution priority | Resolve `project_root` from explicit `--project` > cwd repo root; `group` from `pinned_folder_for` (using cwd/project_root) > `AutoKey::Repo(project_root)`; inherit the parent tab's group (pinned, auto, or SSH host) only when there is no explicit project and no cwd-repo attribution. | coordinator | 2026-12-16 |
+| Daemon handoff/exec | Handoff-adopt and cold startup run the same recovery migration: summaries stay in the machine tree, rings are memory-only and empty after exec, active `starting`/`running` summaries become `lost` (`lost_at` = adopt/boot time, revision +1, `waiting`/`current`/`outcome` cleared), `ended` summaries remain, and reattach rules are unchanged. Parent pane state and handoff invariants are untouched. | coordinator | 2026-12-16 |
+| Remote node offline | The local GUI/mirror keeps the last synced `Workspace.agent_sessions` while a remote node is offline and derives a stale marker from existing remote link/workspace connection state (such as `RemoteStatus::Disconnected`/non-attached states) without adding a wire field. Stale clears only after reconnect and a successful sync. While offline, dismiss and log fetches are disabled and recover after reconnect. TTL cleanup runs only on the owning daemon while it is available. Mobile gateway still ignores summaries. | coordinator | 2026-12-16 |
+
+## Data model
+
+These types live in `tty7-core` beside `cli_agent`/`machine`. All timestamps in
+these types, summaries, and events are Unix epoch milliseconds from the daemon
+clock (`u64`), so tests can inject a clock. All free text is sanitized and
+clipped at the daemon boundary as well as by adapters.
+
+<Warning>
+  Do not confuse time units: virtual-session timestamps (`created_at`,
+  `started_at`, `last_activity_at`, `ended_at`, `lost_at`, `since_ms`,
+  `at_ms`) are milliseconds, matching `AgentSessionState.since_ms`. Existing
+  `machine.json` fields such as `Workspace.last_active`, `ClosedTab.closed_at`,
+  and `unix_now` are seconds. Convert explicitly when computing TTL or ages.
+</Warning>
+
+Naming note: the existing `ControlRequest::AgentSessions` and
+`ReplyOk::AgentSessions` belong to historical `PastSession` listing and are
+unrelated to the new types. Virtual sessions use the `AgentSession*` names
+(`AgentSessionReport`, `AgentSessionLog`, `AgentSessionDismiss`,
+`AgentSessionSummary`, `AgentSessionId`) and must not reuse or rename the
+history request.
+
+### `AgentSessionId`
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentSessionId(uuid::Uuid);
+```
+
+- A daemon-generated v4 UUID, serialized as the hyphenated UUID string, for
+  example `"0f8fad5b-d9cb-469f-a165-70867728950e"`.
+- Distinct from pane ids, tab ids, workspace ids, and native agent session ids.
+  It is never reused after cleanup. It survives daemon restart because it is
+  part of the persisted summary.
+- Only the daemon mints ids. `Default` mints a new v4 UUID like `TabId`.
+
+### `ParentRef`
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParentRef {
+    Pane { pane: u64 },
+    Session { id: AgentSessionId },
+}
+```
+
+- JSON: `{"kind":"pane","pane":42}` or
+  `{"kind":"session","id":"0f8fad5b-d9cb-469f-a165-70867728950e"}`.
+- A `Session` parent must name an existing summary (any phase) and must not
+  create a cycle; self-parent and descendant loops are rejected with
+  `invalid_input`.
+- A pane parent may outlive its pane. Closing a pane or tab does not end or
+  delete its virtual children; the sidebar falls back to a standalone project
+  row and the detail view still shows the original parent link.
+
+### `AgentSessionSummary`
+
+This is the only virtual-session structure stored in the machine tree and sent
+to the GUI or a remote peer. Every field is part of the persisted/synced
+allowlist.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentSessionSummary {
+    pub id: AgentSessionId,
+    pub workspace: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ParentRef>,
+    pub agent: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<SessionGroup>,
+    pub phase: SessionPhase,
+    pub status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<SessionOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitingSummary>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    pub last_activity_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_sub_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
+    pub capabilities: SessionCapabilities,
+    #[serde(default)]
+    pub reported_by: ReportedBy,
+    #[serde(default)]
+    pub revision: u64,
+}
+```
+
+Field rules:
+
+| Field | Type | Rules and limits |
+|---|---|---|
+| `id` | `AgentSessionId` | Daemon minted, immutable. |
+| `workspace` | `WorkspaceId` | Existing workspace id; must exist. Immutable after creation. |
+| `parent` | `Option<ParentRef>` | `None` is a root virtual session; absent in JSON when `None`. |
+| `agent` | `String` | Normalized adapter key, not a closed enum. Shared normalization rule: trim, ASCII-lowercase; if the result equals a canonical `CLIAgent::slug()` or one of that agent's `aliases()`, store the canonical slug (`claude-code` → `claude`, `codex-cli` → `codex`, `cursor-agent` → `cursor`, `agy` → `antigravity`, `qoder` → `qodercli`, …); otherwise keep the unknown key up to 64 UTF-8 bytes with no control characters. Add a shared core helper (for example `normalize_agent_key`) and use it in CLI, hook bridge, and daemon. Do **not** change `CLIAgent::from_slug` or its existing canonical-only callers. |
+| `title` | `String` | Single line, 1–120 Unicode scalar values. Source order: `Start.title`, first `Prompt` first line, otherwise `"<agent> session"`. Whitespace is collapsed and clipped at 120 chars with no ellipsis. |
+| `cwd` | `Option<String>` | Process cwd path, up to 4096 UTF-8 bytes. Overlong paths are rejected with `invalid_input`, not clipped. |
+| `project_root` | `Option<String>` | Resolved project root (repository home including worktree mapping, explicit `--project`, or parent tab fallback), up to 4096 bytes. |
+| `group` | `Option<SessionGroup>` | Resolved sidebar placement snapshot; see [Ownership and placement](#ownership-and-placement). |
+| `phase` | `SessionPhase` | `starting`, `running`, `ended`, `lost`. |
+| `status` | `AgentStatus` | Reuses the existing `cli_agent::AgentStatus` type and its `kebab-case` JSON: `idle`, `working`, `waiting`, `done`. |
+| `outcome` | `Option<SessionOutcome>` | Absent for active and lost sessions; always present when `phase == ended`. |
+| `current` | `Option<String>` | Latest action summary, max 512 UTF-8 bytes, single line. Mirrors the latest `Activity` summary; cleared by `Prompt`, `TurnDone`, `End`, and `Lost`. |
+| `waiting` | `Option<WaitingSummary>` | Present only while `phase == running` and `status == waiting`. |
+| `created_at` | `u64` | Daemon receive time of creating `Start`; never changes. |
+| `started_at` | `Option<u64>` | First time phase leaves `starting`; absent while `starting`. |
+| `last_activity_at` | `u64` | Updated on every applied report, including metadata update and `End`; not changed by the boot `Lost` migration. |
+| `ended_at` | `Option<u64>` | Set when phase becomes `ended`; cleared on reattach. Absent otherwise. |
+| `lost_at` | `Option<u64>` | Set when a daemon restart turns an active summary into `lost`; cleared on reattach. Absent otherwise. |
+| `external_id` | `Option<String>` | Host session id, trimmed, max 256 UTF-8 bytes. Overlong rejected. |
+| `external_sub_id` | `Option<String>` | Host subagent id (for example Claude `agent_id`), trimmed, max 256 bytes. |
+| `instance` | `Option<String>` | Caller concurrency token, trimmed, max 128 bytes. Never a PID. |
+| `resumable` | `bool` | Host self-report. Default `false`. Missing/false means the UI disables resume. |
+| `capabilities` | `SessionCapabilities` | Capability bits, default all false. Phase 1–3 leave bits false unless a host reports them; UI does not enable Phase 4 actions from them yet. |
+| `reported_by` | `ReportedBy` | Source of the most recent applied report. Default `explicit`. |
+| `revision` | `u64` | Starts at 1, increments by 1 per applied report; see [Revision](#revision-and-reported_by). |
+
+### `SessionPhase` and `SessionOutcome`
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPhase { Starting, Running, Ended, Lost }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOutcome { Succeeded, Failed, Cancelled, Unknown }
+```
+
+JSON values are `starting`, `running`, `ended`, `lost`, and `succeeded`,
+`failed`, `cancelled`, `unknown`.
+
+`status` is always derived from phase and activity, never independently
+reported:
+
+| `phase` | Condition | `status` |
+|---|---|---|
+| `starting` | Any | `idle` |
+| `running` | `waiting` is present | `waiting` |
+| `running` | No waiting, turn or action active | `working` |
+| `running` | No waiting, after `TurnDone` until next `Prompt` | `done` |
+| `ended` | Any outcome | `done` |
+| `lost` | Any | `idle` |
+
+`Status` remains the existing `AgentStatus` on the wire; a `done` status on an
+active `running` session means "between turns", not "process exited".
+
+### `WaitingSummary`
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingKind { Permission, Question, Input, Other }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingSummary {
+    pub kind: WaitingKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub since_ms: u64,
+}
+```
+
+- `kind`: `permission`, `question`, `input`, or `other`.
+- `summary`: optional, max 512 UTF-8 bytes, single line, sanitized; never raw
+  tool input.
+- `request_id`: optional opaque id, max 128 chars, used to distinguish repeated
+  reports of the same waiting episode from a new one. It is not actionable in
+  Phase 1–3.
+- `since_ms`: daemon clock time the current waiting episode began. Repeated
+  reports of the same episode keep the original value.
+
+A waiting **episode** starts when `Waiting` is applied to a session that is not
+currently waiting, or when a `Waiting` event arrives while waiting with a
+different `request_id`, or — when both ids are `None` — a different
+`(kind, summary)`. A new episode sets `since_ms = now`, appends the log entry,
+bumps `revision`, and is eligible for one notification.
+
+While already waiting with the **same** `Some(request_id)`:
+
+- If `kind` or `summary` changed, update those fields, keep the original
+  `since_ms`, append a `Waiting` entry, and bump `revision`. This is not a new
+  notification episode and must not notify again.
+- If `kind` and `summary` are unchanged, it is an identical repeat: ignore it
+  (`applied: false`, no log entry, no revision bump, no notification).
+
+When both ids are `None`, identical `(kind, summary)` is ignored; changed
+`(kind, summary)` starts a new episode. Every other normalized event, and
+`End`/`Lost`, ends the episode by clearing `waiting`.
+
+### `SessionCapabilities`
+
+```rust
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCapabilities {
+    #[serde(default)]
+    pub decision_via_hook: bool,
+    #[serde(default)]
+    pub input_channel: bool,
+}
+```
+
+Both fields serialize as booleans and default to `false`. Unknown future
+capability fields are ignored. Phase 1–3 never gates a UI action on these bits:
+`decision_via_hook` and `input_channel` are reserved for Phase 4, and a session
+claiming either still gets the read-only view in Phase 3.
+
+### `ReportedBy`
+
+```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportedBy { #[default] Explicit, Trace, Hook }
+```
+
+JSON values: `trace`, `hook`, `explicit`. It records the channel only. It is
+not a "real user vs headless" classification.
+
+### `SessionGroup`
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionGroup {
+    Pinned { id: GroupId },
+    Repo { root: String },
+    SshHost { host: String },
+}
+```
+
+`GroupId` is the existing pinned-group id (transparent UUID). `Repo.root` is
+the same repository home `AutoKey::Repo` uses, including worktree mapping.
+`SshHost.host` is only a fallback when the parent tab is grouped by SSH host
+and there is no local repo root. The stored group is a snapshot; the sidebar
+re-checks that a pinned `GroupId` still exists and otherwise falls back to the
+auto repo group.
+
+### Normalized events
+
+`AgentSessionEventKind` is the exact eight-variant vocabulary. It is internally
+tagged with `kind` and `snake_case` values.
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityPhase { Start, End }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentSessionEventKind {
+    Start,
+    Prompt { text: String },
+    Activity {
+        phase: ActivityPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(default)]
+        summary: String,
+    },
+    Waiting {
+        kind: WaitingKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    Reply { text: String },
+    TurnDone,
+    Error { message: String },
+    End { outcome: SessionOutcome },
+}
+```
+
+Exact JSON shapes:
+
+```json
+{"kind":"start"}
+{"kind":"prompt","text":"add tests for the parser"}
+{"kind":"activity","phase":"start","tool":"Bash","summary":"cargo test"}
+{"kind":"activity","phase":"end","tool":"Bash","summary":"exit 0"}
+{"kind":"waiting","kind":"permission","summary":"Bash: rm -rf target","request_id":"toolu_1"}
+{"kind":"reply","text":"Added three tests."}
+{"kind":"turn_done"}
+{"kind":"error","message":"tool failed"}
+{"kind":"end","outcome":"succeeded"}
+```
+
+Limits and sanitization:
+
+- `Prompt.text` max 4096 UTF-8 bytes.
+- `Reply.text` max 8192 UTF-8 bytes.
+- `Activity.tool` max 100 chars; `Activity.summary` max 512 UTF-8 bytes.
+- `Waiting.summary` max 512 UTF-8 bytes; `Waiting.request_id` max 128 chars.
+- `Error.message` max 512 UTF-8 bytes.
+- Byte truncation clips at the largest UTF-8 character boundary not exceeding
+  the limit. Character truncation uses Rust `chars()` (Unicode scalar values).
+- Before truncation, strip ANSI escape/CSI/OSC sequences and all C0/C1 control
+  characters except `\n` and `\t`; title/current/waiting/error/activity
+  summaries collapse newlines/tabs to single spaces and trim. Prompt and reply
+  preserve `\n` and `\t`.
+- `Start` and `TurnDone` have no payload. Unknown JSON fields are ignored by
+  serde defaults; an unknown `kind` is rejected by the wire decoder as
+  `invalid_input` (adapters drop unknown source records before sending).
+
+### Log ring and log entries
+
+The daemon keeps one in-memory ring per live session. Ring entries are not
+written to `machine.json` and vanish on daemon restart.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionLogEntry {
+    pub seq: u64,
+    pub at_ms: u64,
+    #[serde(flatten)]
+    pub event: AgentSessionEventKind,
+}
+```
+
+- `seq` starts at 1 for each ring lifetime, increments by 1 per appended entry,
+  and is never reused. A reattach clears the ring and restarts `seq` at 1.
+- `at_ms` is the daemon clock at append time.
+- Ring bounds: at most **200 entries** and at most **256 KiB = 262144 bytes**,
+  measured as the sum of `serde_json::to_vec(entry).len()` for retained
+  entries. Append then evict oldest (`seq` lowest) until both bounds hold.
+- `Start` report creation appends one `{"kind":"start"}` entry. Metadata-only
+  updates using an existing `id` do not append another `Start`. A report
+  `Event` with `Start` appends one only when the current ring has no `Start`
+  entry; otherwise it is ignored.
+- `End` with a non-empty `message` appends `Error { message }` (clipped to 512
+  bytes) immediately before the `End` entry. `End` report/event always appends
+  one `End` entry when it transitions the session to `ended`.
+
+### Machine tree persistence
+
+`Workspace` gains one field beside `tabs` and `groups`:
+
+```rust
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub agent_sessions: Vec<AgentSessionSummary>,
+```
+
+- The list is stored in `Workspace.agent_sessions`, persisted in `machine.json`,
+  and included in workspace/machine snapshots and `WorkspaceTree` replies.
+- It is kept sorted by `(created_at, id)` ascending so snapshots and deltas are
+  deterministic. Each summary's `workspace` matches the containing workspace.
+- `#[serde(default)]` lets an old `machine.json` without the field load as an
+  empty list; `skip_serializing_if` lets an empty list round-trip to the old
+  document shape, and old readers ignore the unknown field.
+- The daemon persists the summary allowlist only; it never persists the event
+  ring or log entries. Summary updates reuse `MachineStore`'s existing
+  `Persist::Now`/`Persist::Soon` write throttling (the same mechanism as other
+  layout/fact mutations): in-memory state and deltas are immediate, while the
+  whole-file write is coalesced by the existing flusher rather than forced on
+  every report.
+
+### `revision` and `reported_by`
+
+- `revision` starts at 1 when a summary is created.
+- It increments by exactly 1 for every applied report that mutates any summary
+  field, enters/updates/clears a waiting episode, or appends/evicts a log entry.
+  A metadata-only update that changes nothing, an identical duplicate event, an
+  event ignored because the session is already `ended`, and a reattach that
+  changes nothing do not increment it. Accepted operations return the resulting
+  revision.
+- `reported_by` is set to the source on creation (default `explicit`) and
+  replaced by the source supplied on a later applied `Event`/`End` report; an
+  `Event`/`End` report with `reported_by: None` keeps the existing value. An
+  ignored duplicate does not change it.
+- `AgentSessionReportAck.created` is true only when a `Start` created a new
+  summary. `Event`, `End`, metadata update, and reattach acks have `created:
+  false`; `applied` reports whether anything changed.
+- The daemon boot migration that marks active summaries `lost` increments each
+  changed summary's revision by 1.
+- `revision` is persisted in the summary and continues across reattach and
+  daemon restart; it is never reset or reused.
+
+## Identity, dedup, and ownership
+
+### Identity normalization
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentSessionIdentity {
+    #[serde(default)]
+    pub parent: Option<ParentRef>,
+    pub agent: String,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub external_sub_id: Option<String>,
+    #[serde(default)]
+    pub instance: Option<String>,
+}
+```
+
+The dedup key is the normalized 5-tuple
+`(parent, agent, external_id, external_sub_id, instance)`.
+
+Normalization rules, applied identically by CLI, hook bridge, and daemon:
+
+1. `parent`: `None` or a parsed `ParentRef`. Pane ids accept `%N` and `N`;
+   session ids accept the UUID string. Resolve `parent` before key comparison.
+2. `agent`: use the shared `normalize_agent_key` rule: trim, ASCII-lowercase,
+   then match a canonical `CLIAgent::slug()` or any `aliases()` entry and return
+   that variant's canonical slug; otherwise keep the unknown key up to 64 bytes
+   with no control characters. CLI, hook bridge, and daemon call the same
+   helper. Existing `CLIAgent::from_slug` semantics (canonical slugs only) stay
+   unchanged for current callers.
+3. `external_id`, `external_sub_id`: trim whitespace; empty becomes `None`;
+   max 256 UTF-8 bytes; overlong is `invalid_input`, never silently clipped
+   (clipping identity can collide).
+4. `instance`: trim whitespace; empty becomes `None`; max 128 UTF-8 bytes.
+   Never derive identity from a PID. A caller may pass an explicit instance to
+   separate concurrent invocations.
+5. `tty7 trace` sets `instance` from `--instance`. If `--instance` is absent it
+   generates a fresh `trace-<uuid>` token for that invocation, except when
+   `--external-id` was supplied (then the default is `None`). Adapter-discovered
+   native ids are metadata updates on the same row; they do not change the
+   invocation token. `tty7 agent-session` and hooks default `instance` to
+   `None`. Passing `--external-id` without `--instance` means two concurrent
+   wrappers with the same normalized key (`parent`, `agent`, `external_id`,
+   `external_sub_id`, and no instance) merge into one row; pass distinct
+   `--instance` values to keep them separate.
+
+### Start, reattach, and merge
+
+`Start` with no `id` resolves the normalized key:
+
+- Matching an active (`starting`/`running`) summary: reuse its id, merge
+  non-empty metadata (`title`, `cwd`, `project_root`, `group`, `resumable`,
+  `capabilities`, and identity fields that were absent), keep the ring,
+  `created = false`. `applied` is true only if something changed.
+- Matching an `ended` or `lost` summary: reattach the same id, set
+  `phase = starting`, `status = idle`, clear `outcome`/`ended_at`/`lost_at`/
+  `waiting`/`current`, clear the ring and append a fresh `Start` entry,
+  increment revision, `created = false`.
+- No match: create a new summary and id, append `Start`, `created = true`.
+
+`Start` with `id: Some(id)` updates metadata on that exact session without
+changing parent, agent, or workspace. It may set/update `external_id`,
+`external_sub_id`, `instance`, `title`, `cwd`, `project_root`, `group`,
+`resumable`, and `capabilities`. Re-keying the dedup index removes the old key
+first, checks the new normalized key, then inserts the new key; if the new key
+collides with a different retained summary, return `invalid_input` with message
+`"agent session identity collision"`, restore/leave the old index entry, and
+change neither summary. Unknown `id` returns `not_found`.
+
+Start resolution and metadata re-keying happen atomically under the registry
+lock, so two concurrent `Start` reports with the same normalized key create one
+row (one gets `created: true`, the other merges with `created: false`), while
+different `instance` values never merge. Parent/agent/workspace are immutable
+once created; changing them requires a new session. Duplicate hook reports of
+the same identity therefore update one row instead of creating duplicates.
+
+### Ownership and placement
+
+Parent resolution for CLI and trace:
+
+1. Explicit `--parent <REF>` or `--session <UUID>`. `--parent` accepts `%N`,
+   `N`, or an `AgentSessionId` UUID; `--session` is the UUID-only alias for a
+   virtual parent. Supplying both with different values is a usage error (exit
+   2).
+2. Otherwise `$TTY7_PANE` if set and valid, as `ParentRef::Pane(pane)`.
+3. Otherwise a root virtual session (`parent: None`).
+
+Project/group resolution, reusing `group_key.rs`; the summary's
+`project_root`/`group` are authoritative once resolved:
+
+1. `project_root`: explicit `--project <DIR>` (canonicalized) wins; otherwise
+   the cwd's repository home from the existing repo-root/`group_key` logic
+   (linked worktrees map to the main repo home, submodules to themselves).
+   Only when neither exists (for example a neutral cwd with no `--project`)
+   fall back to the parent tab's resolved project/auto group; otherwise `None`.
+   A neutral cwd never guesses itself as a project.
+2. `group`: when step 1 produced an explicit project or a cwd-repo
+   `project_root`, resolve it before any parent-tab inheritance: apply
+   `pinned_folder_for` to the workspace's pinned groups using `cwd` and
+   `project_root` (deepest containing folder wins) → `Pinned`; otherwise
+   `AutoKey::Repo(project_root)` → `Repo`; otherwise `None` (Ungrouped). Inherit
+   the parent tab's group (including a parent pinned group, auto repo group, or
+   `SshHost`) **only** when there is no explicit `--project` and no cwd repo
+   root; with an explicit/cwd project, the parent tab's group is not inherited.
+3. `workspace`: explicit `--workspace`/`--ws` wins; otherwise `$TTY7_WS`;
+   otherwise the parent pane's workspace; otherwise the parent session's
+   workspace. A root session with none of these is `invalid_input`
+   (`"workspace required"`). The workspace must already exist (`not_found`
+   otherwise); Phase 1–3 never implicitly creates a workspace.
+
+Parent pane isolation: reports and hook routing for a virtual session never
+write `agent_session`, `session_id`, `agent_argv`, or `AgentStatus` on the
+parent pane, and never mutate its `AgentEvent` state.
+
+### Hook ownership routing
+
+Phase 2d adds a daemon-side per-pane cached foreground agent identity (pid and
+detected agent) from `pty_foreground_pgid` on Linux/macOS and target process
+inspection; this cache is new Phase 2d work, not an existing facility. Hook
+routing is a pure function of `(platform capabilities, pane hook facts, hook
+payload fields)` so every fallback is unit-testable.
+
+Hook payload fields are allowlisted in two groups. Existing pane-path fields
+stay unchanged in name, semantics, and truncation: `agent`, `event`,
+`session_id`, `message`, `cwd`, `source`, `prompt`, and readout fields
+`permission_mode`, `model`, `effort`. Additive child-routing fields are `mode`,
+`agent_pid` (Pi reports `process.pid`; Claude uses `CLAUDE_PID` as its
+`agent_pid` fallback/field when present), `agent_id`, `agent_type`,
+`is_sidechain`/`isSidechain`, `tool_name`, and `tool_summary`/`summary`
+(clipped). `before_agent_start` carries a clipped prompt (≤4096 bytes), and
+tool/reply summaries are clipped (≤512 bytes). `build_hook_body` must pass the
+new fields through while keeping existing truncation and pane behavior intact.
+Because the Pi/Claude hook templates and body fields change, bump the hooks
+outdated detection so an installed bridge from the previous template reports
+`Outdated` and reinstalls; template/state tests must pin that transition.
+Hooks never forward raw transcripts, `agent_end.messages`, `transcript_path`,
+raw `tool_input` JSON, or environment variables.
+
+Routing rules:
+
+1. If `TTY7_TRACED=1` is present in the hook environment, the hook runner
+   returns immediately; no report is sent.
+2. Resolve the reporting pane from `$TTY7_PANE`. Missing, unparsable, or not a
+   live pane on this daemon: drop the report (no row).
+3. Claude `agent_id` present or `is_sidechain == true`: this is a child. If
+   `session_id` matches an existing virtual session's `external_id`, parent is
+   `ParentRef::Session(that_id)`; otherwise parent is `ParentRef::Pane(pane)`.
+   Identity is `(parent, "claude", session_id, agent_id, instance=None)`. A
+   `SubagentStart` creates/uses the child; tool/waiting/stop events with the
+   same `agent_id` route there.
+4. Otherwise, when Phase 2d foreground detection has a confirmed foreground
+   agent pid: a payload `agent_pid` (Pi `process.pid`; Claude `CLAUDE_PID`
+   fallback) equal to the pane's foreground agent pid, or a `session_id` equal
+   to the pane's current agent session id, belongs to the pane and keeps the
+   existing `apply_reported_agent_event` path unchanged. A different
+   `agent_pid` that descends from the pane's shell and has a different or new
+   `session_id` creates/routes to a virtual child under `ParentRef::Pane(pane)`.
+5. Otherwise (platform without foreground pid detection, or missing
+   self-reported pid): fall back to `agent_id` (Claude) or `agent_pid`
+   (including Claude's `CLAUDE_PID` fallback) compared with the pane's cached
+   agent pid/session id. If the report matches the pane session, it stays a
+   pane event. If it clearly identifies a different child (`agent_pid` present
+   and not equal to the cached pane agent pid, or a new `session_id` with a
+   confirmed descendant pid), create a virtual child. Ambiguous or missing
+   evidence means **ignore**: never create a row from guesswork. Explicit
+   `tty7 trace` remains the fallback.
+6. Codex's shared app-server reports are never used to create virtual children
+   in Phase 1–3; they retain the existing pane routing.
+
+## Control protocol and feature negotiation
+
+### Types
+
+```rust
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentSessionReport {
+    Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<AgentSessionId>,
+        identity: AgentSessionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<SessionGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default)]
+        resumable: bool,
+        #[serde(default)]
+        capabilities: SessionCapabilities,
+        #[serde(default)]
+        reported_by: ReportedBy,
+    },
+    Event {
+        id: AgentSessionId,
+        event: AgentSessionEventKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_by: Option<ReportedBy>,
+    },
+    End {
+        id: AgentSessionId,
+        outcome: SessionOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_by: Option<ReportedBy>,
+    },
+}
+```
+
+New `ControlRequest` variants:
+
+```rust
+AgentSessionReport {
+    report: AgentSessionReport,
+},
+AgentSessionLog {
+    id: AgentSessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<u32>,
+},
+AgentSessionDismiss {
+    id: AgentSessionId,
+},
+```
+
+Wire JSON examples (existing externally tagged `ControlRequest`,
+`snake_case` variant names):
+
+```json
+{"agent_session_report":{"report":{"kind":"start","identity":{"parent":{"kind":"pane","pane":42},"agent":"pi"},"title":"parser fix","workspace":"<workspace-id>"}}}
+{"agent_session_report":{"report":{"kind":"event","id":"<session-id>","event":{"kind":"prompt","text":"add tests"}}}}
+{"agent_session_report":{"report":{"kind":"end","id":"<session-id>","outcome":"succeeded"}}}
+{"agent_session_log":{"id":"<session-id>","limit":200}}
+{"agent_session_dismiss":{"id":"<session-id>"}}
+```
+
+New replies:
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionReportAck {
+    pub id: AgentSessionId,
+    pub revision: u64,
+    pub created: bool,
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionLogReply {
+    pub id: AgentSessionId,
+    pub revision: u64,
+    pub entries: Vec<AgentSessionLogEntry>,
+    pub truncated: bool,
+}
+```
+
+- `ReplyOk::AgentSessionReport(AgentSessionReportAck)` for `Start`, `Event`,
+  and `End` reports.
+- `ReplyOk::AgentSessionLog(AgentSessionLogReply)` for `AgentSessionLog`.
+- `ReplyOk::Unit` for `AgentSessionDismiss`.
+- `AgentSessionLog.limit`: `None` means all retained entries (up to 200);
+  `Some(0)` is `invalid_input`; `Some(n)` is clamped to `1..=200`, returning
+  the newest `n` retained entries in ascending `seq` order. `truncated` is true
+  iff retained entries exceeded `limit`.
+- `AgentSessionLog` is answered by the owning daemon from its in-memory ring.
+  A remote/peer client may send exactly one forwarded request across the
+  authenticated host/peer boundary when both the client/host side and the
+  owning daemon declare `feature::AGENT_SESSIONS` in their hello exchange; the
+  owning daemon serves the request directly, with no log cache, push, or
+  persistence on the forwarder, and the host/remote boundary verifies both
+  feature declarations before forwarding. If either side lacks the feature (old
+  peer/old daemon), the client does not send the request and shows summaries
+  only. The mobile gateway never forwards or exposes the request.
+- `AgentSessionLogReply.entries[0].seq > 1` means older ring entries were
+  evicted; `truncated` reports only entries omitted by `limit`.
+- New requests return `not_found` for unknown ids (message `"no such agent
+  session"`). Dismissing an active session returns `invalid_input` with message
+  `"agent session is active; only ended or lost sessions can be dismissed"`.
+  Capacity rejection uses the new `WireErrorKind::LimitExceeded` (serde
+  `limit_exceeded`) with a message naming workspace/daemon and the limit.
+  `LimitExceeded` is only ever produced in replies to the three new
+  `AgentSession*` requests; it must never be sent to an old or unfeatured peer
+  (which never sends those requests).
+- New request deadline is 5 seconds for report, log, and dismiss.
+
+New event and deltas:
+
+```rust
+pub const AGENT_SESSIONS: &str = "agent-sessions"; // feature::AGENT_SESSIONS
+
+ControlEvent::AgentSessionActivity {
+    id: AgentSessionId,
+    revision: u64,
+},
+```
+
+```rust
+LayoutDelta::AgentSessionChanged { session: AgentSessionSummary },
+LayoutDelta::AgentSessionRemoved { id: AgentSessionId },
+```
+
+The daemon emits `AgentSessionActivity` after each applied report that bumps
+`revision`, and sends `AgentSessionChanged`/`AgentSessionRemoved` through the
+normal layout path. Both carry ids/summaries only; log payloads are never
+pushed, cached by a forwarder, or persisted. The GUI debounces log fetches
+(100 ms coalesce window, same as the watch window), uses one-hop host/peer
+forwarding when the feature is negotiated, and refetches when the selected
+session's revision advances.
+
+### Feature negotiation and degradation
+
+- `feature::AGENT_SESSIONS` is the string `"agent-sessions"`.
+- A daemon/host advertises it in `ControlHelloOk.features` when its registry
+  supports virtual sessions and the new wire messages.
+- `ControlHello` gains an additive optional field:
+
+```rust
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub features: Vec<String>,
+```
+
+New clients send `"agent-sessions"` in `ControlHello.features` once they
+understand the new requests, events, and deltas. Old daemons ignore the extra
+field.
+
+Degradation matrix:
+
+| Peer | Behavior |
+|---|---|
+| New client / CLI with old daemon (no feature) | CLI checks `HelloOk.has_feature`. `tty7 trace` runs the child normally, silently skips reporting (fail-open, same as an unreachable daemon). `tty7 agent-session` and `tty7 agents --json` virtual fields report/omit with a clear "server does not support virtual agent sessions" message/omission. GUI hides all virtual-session UI. No new request is sent. |
+| Old GUI with new daemon (same dialect number) | Old GUI does not announce `agent-sessions` in `ControlHello.features`. New daemon suppresses `AgentSessionActivity` and the new `LayoutDelta` variants for that connection; old GUI ignores the unknown `Workspace.agent_sessions` field in snapshots. Existing tabs/panes/agents are unaffected. |
+| New GUI with old daemon | No feature in `HelloOk`; virtual summaries are not read/displayed; no new requests/events expected. |
+| Remote peer | New host/client sends new requests only when both sides advertise the feature. Summaries travel through that peer's machine tree, `WorkspaceTree`, and `LayoutDelta`; `AgentSessionLog` may be forwarded one hop across the authenticated host/peer boundary to the owning daemon, whose memory ring answers it. No cache/persistence/push at the forwarder. Old peer or old daemon without the feature: no log request is sent, summaries only, no crash. When the remote node is offline the mirror keeps the last synced summaries with a derived stale marker; dismiss/log are disabled until reconnect and successful sync. |
+| Mobile gateway / phone | Default off: gateway reads neither `Workspace.agent_sessions` nor logs and phone `Tree`/`PaneEvent` shapes are unchanged. `tty7-mobile-proto` `PROTOCOL_VERSION` stays `1`; no `Open`/`PaneEvent` changes in Phase 1–3. |
+| Dialect number | `CONTROL_VERSION` (currently 12) is not changed by this epic. Per the control dialect rule, adding request/reply/event variants belongs to the shared dialect bump; coordinate and merge that bump with `tty7-ttl.2`. Feature/capability gates above keep same-number peers interoperable until then. |
+
+## Normalized events and reducer
+
+`Start` report and `Start`/`End` report actions are the lifecycle boundary;
+`Event` reports reduce normalized events. The reducer is deterministic and
+tested with an injected clock.
+
+### State machine
+
+Initial creation from `Start`: `phase = starting`, `status = idle`,
+`outcome = None`, `started_at = None`, `waiting = None`, `current = None`,
+ring contains `Start`, `revision = 1`.
+
+On the first event that leaves `starting` (`Prompt`, `Activity`, `Waiting`,
+`Reply`, `TurnDone`, `Error`, or `End`), set `phase = running` (or `ended` for
+`End`) and `started_at = now` if absent.
+
+| Event | Precondition | Summary transition | Log / result |
+|---|---|---|---|
+| `Start` | `starting`/`running` | No status change; `Start` log only if ring has none | Ignore if duplicate (`applied: false`) |
+| `Start` | `ended`/`lost` | Ignore for `Event` action; reattach only via report `Start` | Ignored |
+| `Prompt` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = None`; set title from first prompt if unset | Append `Prompt` |
+| `Activity` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = Some(summary or tool label, ≤512B)` | Append `Activity` |
+| `Waiting` | not `ended`/`lost` | `starting`→`running`; `status = waiting`; a new episode sets `since_ms = now`; same `Some(request_id)` with changed `kind`/`summary` updates fields and keeps `since_ms`; identical repeat is ignored; keep `current` | Append `Waiting` for a new episode or changed same-request-id update; identical repeat appends nothing |
+| `Reply` | not `ended`/`lost` | `starting`→`running`; clear `waiting`; set `status = working` unless it was `done` (keep `done` if reply is late) | Append `Reply` always |
+| `TurnDone` | not `ended`/`lost` | `starting`→`running`; `status = done`; clear `waiting`, `current = None` | Append once per turn; duplicate while already `done` with no intervening `Prompt` is ignored |
+| `Error` | not `ended`/`lost` | `starting`→`running`; clear `waiting`; set `status = working`; `current = Some("error: …", ≤512B)` | Append `Error` |
+| `End` | not already `ended` | `ended`; `status = done`; outcome set; clear `waiting`, `current`; set `ended_at = now` | Append optional error message then `End` |
+| `End` | `lost` | Same as above; clear `lost_at` | Append `End` |
+| `End` | already `ended` | No change | Ignore, `applied: false` |
+| `Report End` | unknown id | `not_found` | No row created |
+| `Event` | unknown id | `not_found` | No row created |
+
+Out-of-order and duplicate rules:
+
+- `Reply` after `TurnDone` appends to the ring but does not move `status` back
+  to `working`.
+- `Activity` after `TurnDone` starts a new working action (`status = working`,
+  `current` updated). A later `TurnDone` is accepted as a new turn end.
+- `End` before `TurnDone` finalizes the session; later `TurnDone`, `Prompt`,
+  `Activity`, `Waiting`, `Reply`, and `Error` events are ignored (`applied:
+  false`), while the log ring remains readable until TTL/dismiss.
+- Events for an `ended` or `lost` session are ignored with `Ok` ack `applied:
+  false` (no error), so an adapter racing process exit cannot break trace. Only
+  report `Start` can reattach a `lost`/`ended` row.
+- Unknown/malformed payload fields are ignored; an unknown event kind is a
+  decode error (`invalid_input`) at the control boundary, and adapters drop
+  unknown source events instead of inventing one.
+- Ring eviction is independent of summary state: old entries may be evicted
+  while the summary continues.
+
+Trace outcome mapping for `End`: child exit code `0` → `succeeded`; non-zero →
+`failed`; terminated by a signal → `cancelled`; missing exit status → `unknown`.
+A spawn failure after successful `Start` reports `failed`.
+
+## Lifecycle, capacity, TTL, and cleanup
+
+### Phases
+
+- **Starting**: created by `Start`, counts toward capacity, never expires,
+  dismiss rejected.
+- **Running**: first work event sets `started_at`; includes `status: working`,
+  `status: waiting` (with `waiting`), and between-turn `status: done`.
+  Never expires, dismiss rejected.
+- **Ended**: terminal outcome recorded; ring retained; `ended_at = now`;
+  expires after TTL from `ended_at`; dismiss allowed. Parent pane/tab closure
+  does not end a virtual session. Deleting the workspace removes its summaries
+  and rings immediately; it does not transition them to `ended` and does not
+  run TTL retention on them.
+- **Lost**: set at daemon startup, handoff-adopt, and exec restore for every
+  persisted summary still in `starting`/`running`: `phase = lost`,
+  `status = idle`, `outcome = None`, `waiting = None`, `current = None`,
+  `lost_at = boot/adopt time`, revision +1. Handoff-adopt and exec follow the
+  same migration as cold startup: summaries come from the machine tree, rings
+  are memory-only and empty after exec (never transferred), active summaries
+  become `lost`, and `ended` summaries are preserved. Parent pane state and
+  handoff invariants are untouched. `Lost` expires after TTL from `lost_at`,
+  dismiss allowed, and reattach via matching `Start` clears `lost_at` and
+  starts a fresh ring.
+
+Only `Ended` and `Lost` enter TTL or manual dismiss. Running sessions are never
+deleted to satisfy capacity; if capacity is full of active sessions, new
+sessions are rejected.
+
+### Defaults and constants
+
+| Constant / config | Default | Notes |
+|---|---|---|
+| `MAX_AGENT_SESSION_LOG_ENTRIES` | 200 | Per-session ring count. |
+| `MAX_AGENT_SESSION_LOG_BYTES` | 262144 (256 KiB) | Sum of serialized ring entries. |
+| `MAX_AGENT_SESSIONS_PER_WORKSPACE` | 64 | All retained summaries in one workspace. |
+| `MAX_AGENT_SESSIONS_PER_DAEMON` | 256 | All retained summaries in one daemon. |
+| `virtual_agent_session_ttl_secs` | 3600 (1 hour) | Config key; read leniently like other keys, clamped 60–86400. Applies to `Ended` and `Lost`. |
+| `AGENT_SESSION_SWEEP_INTERVAL` | 30 s | Background cleanup tick; also swept lazily before capacity checks and reads. |
+| `notify_on_agent_session_waiting` | `true` | Config switch for the one-per-Waiting-episode notification. |
+
+Truncation limits are fixed (not configurable in Phase 1–3): title 120
+characters; prompt 4096 bytes; reply 8192 bytes; tool summary/current/waiting
+summary/error message 512 bytes; tool name 100 chars; request id 128 chars;
+external ids 256 bytes; instance 128 bytes; agent key 64 bytes; paths 4096 bytes.
+
+### Capacity rejection
+
+Before creating a new summary (not reattach/metadata update/event to an
+existing summary):
+
+1. Sweep expired `Ended`/`Lost` entries in the target workspace and daemon.
+2. If the target workspace has 64 retained summaries or the daemon has 256,
+   reject with `WireErrorKind::LimitExceeded` and a message naming the scope and
+   limit. Do not evict active entries, and do not queue the report.
+3. Existing-session events/end/metadata updates and identity reattaches do not
+   increase the count and are allowed at the cap.
+
+### Dismiss and cleanup errors
+
+- Dismiss `Ended`/`Lost`: remove the summary from `Workspace.agent_sessions`,
+  drop its ring, emit `LayoutDelta::AgentSessionRemoved`, return `Unit`.
+- Dismiss active (`Starting`/`Running`, including waiting): `invalid_input` with
+  the exact message above.
+- Unknown id: `not_found`.
+- TTL cleanup and workspace deletion remove summary and ring immediately; no
+  tombstones are persisted and no files are created. Workspace deletion does
+  not mark summaries `ended`. TTL cleanup runs only on the owning daemon while
+  it is available (offline remote nodes keep their last synced mirror entries
+  until reconnect).
+- Logs are never written to disk. There is no persistent inbox or history file
+  in Phase 1–3.
+
+## CLI
+
+### `tty7 trace`
+
+```text
+tty7 trace [OPTIONS] -- CMD...
+  --agent NAME          auto | generic | pi | claude | codex | <other slug>
+                        default: auto. Shared normalization maps aliases to
+                        canonical slugs; pi/claude/codex default to the same
+                        adapter; auto detects the wrapped command as pi/claude/
+                        codex from basename/argv, else generic.
+  --adapter NAME        generic | pi | claude | codex
+                        optional override; default follows resolved agent
+                        (same adapter for pi/claude/codex, else generic)
+  --name TITLE          Human title (alias: --title)
+  --parent REF          %N, N (pane), or AgentSessionId UUID
+  --session UUID        Shorthand for a virtual-session parent
+  --project DIR         Explicit project root
+  --workspace ID        Workspace (alias: --ws)
+  --instance ID         Explicit concurrency token
+  --external-id ID      Native host session id
+  --external-sub-id ID  Native subagent id
+  --resumable           Mark session resumable (default false)
+```
+
+Behavior:
+
+- Requires `--` and a command. Spawns the child directly (no shell added),
+  inherits stdin, and tees stdout bytes: the adapter parses a copy of stdout,
+  while stdout/stderr bytes are passed through unchanged and in order. The
+  adapter never delays or rewrites child output.
+- `--agent auto` inspects the wrapped command's basename/argv using the shared
+  `CLIAgent` detection semantics plus the shared `normalize_agent_key` rule:
+  `pi`/`claude`/`codex` (including their aliases and interpreter/wrapper
+  detection) select the same-named adapter and canonical summary `agent` key;
+  anything unknown or unparsable selects `generic` and the summary `agent` key
+  is `generic`. `--agent generic` always uses `generic`; `--agent <other
+  slug>` normalizes the key and uses `generic` unless the slug resolves to
+  pi/claude/codex. An explicit `--adapter` always overrides the default.
+- Sets `TTY7_TRACED=1` in the child's environment and preserves the rest.
+- On Unix the CLI exits with the child's exit status (same code, or same
+  signal/`128+signal` convention as the shell); on spawn failure exits 127.
+- Stdout is **always** the child's stdout bytes. `--json` selects optional
+  machine-readable tty7 diagnostics on stderr (never stdout); `--quiet`
+  suppresses optional tty7 diagnostics. Neither changes child output or exit
+  code. On a normal successful run trace writes no tty7 bytes to stdout or
+  stderr.
+- Daemon unreachable, old daemon without `feature::AGENT_SESSIONS`, or report
+  errors: **fail-open**. The child runs normally with transparent bytes and
+  exit code; no extra output is written to stdout or stderr in normal mode
+  (diagnostics go to the local log only).
+- Reports `Start` before or as soon as streaming begins (adapter metadata may
+  supply native ids), forwards normalized events, reports `TurnDone` if a turn
+  is still open at process exit, then reports `End` with the exit outcome.
+- Works with isolated home/neutral cwd (ptrek-style): no user hooks or shared
+  config are required. The ptrek integration path is:
+  `tty7 trace --agent pi --parent "$TTY7_PANE" --project "$REPO" -- pi ...`.
+  When tty7 is unavailable or not installed, run the original `pi ...` command
+  directly; project ownership is passed explicitly and never depends on user
+  hooks. Passing `--external-id` without `--instance` makes concurrent wrappers
+  with the same normalized key merge into one row; pass `--instance` to keep
+  them separate.
+
+### `tty7 agent-session`
+
+```text
+tty7 agent-session start [OPTIONS]
+  --agent SLUG  --name TITLE  --parent REF  --session UUID
+  --project DIR  --workspace ID/--ws  --cwd DIR
+  --external-id ID  --external-sub-id ID  --instance ID
+  --resumable  [--reported-by trace|hook|explicit]
+  Prints the session id (human) or `{"id","revision","created","applied"}` (--json).
+
+tty7 agent-session event <ID> <KIND> [PAYLOAD FLAGS]
+  KIND: start | prompt | activity | waiting | reply | turn-done | error | end
+  prompt/reply: --text TEXT
+  activity: --phase start|end [--tool NAME] [--summary TEXT]
+  waiting: --waiting-kind permission|question|input|other [--summary TEXT] [--request-id ID]
+  error: --message TEXT
+  end: --outcome succeeded|failed|cancelled|unknown (default unknown)
+  No output on success; --json prints the report ack.
+
+tty7 agent-session end <ID> [--outcome ...] [--message TEXT]
+  Same as report End with the given outcome/message.
+
+tty7 agent-session ls [--workspace ID] [--json]
+  Reads machine tree summaries (no new list request).
+  JSON: {"agent_sessions":[AgentSessionSummary...]}.
+
+tty7 agent-session show <ID> [--json]
+  JSON: {"agent_session":AgentSessionSummary}.
+
+tty7 agent-session log <ID> [--limit N] [--json]
+  JSON: {"id","revision","entries":[...],"truncated"}.
+
+tty7 agent-session dismiss <ID>
+  No output on success; --json prints {"id":...,"dismissed":true}.
+```
+
+All agent keys accepted by `agent-session start` use the shared normalization
+rule. All new verbs use exit code 0 success, 1 error, 2 usage. On a daemon
+without `feature::AGENT_SESSIONS`, `agent-session` fails with a clear "server
+does not support virtual agent sessions" message (exit 1); `trace` stays
+fail-open.
+
+### `tty7 agents --json`
+
+Keep the existing `{"agents":[PaneAgentState...]}` shape and diagnostics
+untouched. Add an optional top-level `"agent_sessions"` array of
+`AgentSessionSummary`, omitted when the daemon lacks the feature or the list is
+empty so old-daemon and no-virtual-session output is byte-shape compatible.
+When present it is sorted by `(workspace, created_at, id)`. Human `tty7 agents`
+prints the existing pane table unchanged and, only when virtual sessions exist,
+a second `Virtual sessions` table with ID, AGENT, STATE, TITLE, PARENT, and
+WORKSPACE columns. `tty7 wait` does not wait on virtual sessions in Phase 1–3.
+
+## Privacy boundary
+
+| Surface | What it may contain |
+|---|---|
+| Machine tree (`Workspace.agent_sessions`) | Exactly the `AgentSessionSummary` allowlist fields above. No prompt text, reply text, event log, tool arguments, raw hook payload, transcript, environment, launch argv, or pid. `title`, `current`, and `waiting.summary` are already sanitized/clipped summaries. |
+| Daemon memory ring | Normalized events with the field caps above, owned by the daemon running the session. In memory only; never serialized to `machine.json`, never pushed in events/layout, no files, no inbox, no disk history in Phase 1–3. Served on demand locally or through one authenticated, feature-negotiated host/peer hop to the owning daemon; never cached or persisted by a forwarder and never forwarded to the mobile gateway. |
+| Hook bridge | Allowlisted summary fields only (see [Hook ownership routing](#hook-ownership-routing)); clips message/prompt/tool summary; never sends full transcript, `agent_end.messages`, `transcript_path`, raw `tool_input`, or environment. `TTY7_TRACED=1` suppresses hooks. |
+| Mobile gateway / phone | No virtual sessions and no logs by default in Phase 1–3. Gateway output tree is unchanged; no new protocol fields, no `PROTOCOL_VERSION` bump. |
+| Remote peer | Summaries travel through the peer's machine tree, `WorkspaceTree`, and `LayoutDelta`. When both sides declare `feature::AGENT_SESSIONS`, a remote client may one-hop forward `AgentSessionLog` to the owning daemon, which answers from its memory ring; the forwarder does not cache, persist, or push log bodies. Old peers without the feature receive summaries only and are never sent the log request. While a node is offline, the local mirror keeps the last synced summaries with a stale marker and disables dismiss/log until reconnect. |
+
+Sanitization: strip ANSI/CSI/OSC and C0/C1 controls, collapse single-line
+fields, then clip on a UTF-8 character boundary to the caps. This is field
+allowlisting plus truncation, not a semantic secret scanner: raw tool input,
+transcripts, and environment are never ingested. Users should avoid putting
+secrets in titles/prompts that they expect to remain in the summary/ring.
+
+The privacy boundary still holds with peer forwarding: the authoritative event
+log never leaves the owning daemon's in-memory ring semantics, is answered only
+on request over an already authenticated host/peer control connection that both
+ends negotiated for `feature::AGENT_SESSIONS`, and is never copied into the
+machine tree, pushed with deltas, persisted by the forwarder, or synced to the
+mobile gateway. Remote/mobile default sync stays summary-only; mobile never
+receives logs and its tree shape is unchanged.
+
+## Adapter coverage matrix
+
+CI covers all adapters with fixtures, fake agents, and fake children only; real
+agent binaries are manual or `#[ignore]` verification.
+
+| Channel | Phase 2 coverage | Phase 3 | Phase 4 / deferred |
+|---|---|---|---|
+| Pi `--mode json` (`tty7 trace --agent pi` or `--agent auto`) | JSONL stream adapter: session metadata, user prompt, tool start/end, assistant text, settled turn, errors; End from process exit | Read-only detail rendering | More Pi tool fields, direct input/permission via capability |
+| Claude `-p --output-format stream-json` with optional `--include-hook-events` (`tty7 trace --agent claude` or `--agent auto`) | Init/session metadata, prompts, assistant text, tool use/result, result/turn end, subagent events (`SubagentStart/Stop`, `agent_id`, `agent_type`, `CLAUDE_PID`, `isSidechain`), errors; End from process exit | Read-only detail rendering, nested subagent rows | Permission/question decisions through hooks; resume/fork history |
+| Codex `exec --json` (`tty7 trace --agent codex` or `--agent auto`) | Session/thread metadata, item start/completion → Activity/Reply, turn completion, errors; End from process exit | Read-only detail rendering | Automatic Codex hooks after fixture proves ownership; more item types |
+| Generic `tty7 trace` (`--agent generic` or auto fallback) | Transparent wrapper: Start + End/outcome only, fail-open; manual events via `agent-session` | Works as fallback for any agent | Per-invocation input channel |
+| Hook bridge Pi/Claude (Phase 2c/2d) | Pi extension adds `mode`, `agent_pid` (`process.pid`), `before_agent_start`/prompt, `tool_execution_start` summary, `agent_settled` last reply, `session_shutdown`, `ui_prompt` waiting summary; Claude adds `SubagentStart/Stop`, `agent_id`, `agent_type`, and `CLAUDE_PID` fallback; outdated detection bumps for template/field changes; daemon routes child vs pane, suppresses `TTY7_TRACED`, ignores ambiguous | Feeds sidebar/detail/notifications | Codex auto hook; richer capability decisions |
+
+### Pi `--mode json` mapping
+
+The adapter is a `feed(chunk)` JSONL parser on a tee copy of stdout: buffers
+partial lines up to 1 MiB; a longer line is drained and ignored (never panics,
+never blocks stdout); malformed lines, unknown event types, and unknown fields
+are ignored. Source records are matched by `type` and allowlisted fields:
+
+| Pi source record | Fields read | Normalized result |
+|---|---|---|
+| session metadata record (`type` session/init, or first record with `id`/`sessionId`/`session_id`) | `id`/`sessionId`/`session_id`, `cwd` | Update `external_id`/`cwd` on the same trace row via report `Start` metadata (if not already known). |
+| `message_end` with `message.role == "user"` | `message.content[]` text blocks | `Prompt { text }` clipped 4096 bytes. |
+| `message_end` with `message.role == "assistant"` | `message.content[]` text blocks only (skip thinking/toolCall blocks) | `Reply { text }` clipped 8192 bytes. |
+| `tool_execution_start` | `toolName`/`tool_name`, `args` safe summary (command/file path) | `Activity { phase: start, tool, summary }`; summary clipped 512 bytes; never store raw args. |
+| `tool_execution_end` | `toolName`/`tool_name`, `isError`, error text if any | `Activity { phase: end, tool, summary }`; if `isError` append `Error { message }` clipped 512 bytes. |
+| `agent_settled` | none | `TurnDone`. |
+| `ui_prompt_start`/`tool_approval_requested` (if present in stream) | `kind`, safe tool/summary | `Waiting` permission/question with clipped summary; otherwise waiting comes from hook bridge or manual event. |
+| process exit | exit status | `TurnDone` if a turn is open, then `End` with outcome mapping. |
+
+Known limitations: `agent_end` is not treated as `TurnDone` (it can fire on
+retries/compaction); without `agent_settled` or process exit a turn stays
+active. Pi JSON mode does not reliably expose interactive permission prompts;
+those need the hook bridge or generic manual events. `external_sub_id` is used
+only if the stream carries an explicit subagent id; no guessing.
+
+### Claude stream-json mapping
+
+Adapter input is JSONL from stdout tee, with the same 1 MiB line cap and
+tolerance rules. With `--include-hook-events`, hook-event records carry
+`hook_event_name` and hook fields; without it, only stream records are seen.
+
+| Claude source record | Fields read | Normalized result |
+|---|---|---|
+| `type: "system", subtype: "init"` (or first record with `session_id`) | `session_id`, `cwd` | Update `external_id`/`cwd` on the trace row. |
+| `type: "user"` with text content (not tool_result), or `UserPromptSubmit` hook record | `message.content[]` text or `prompt` | `Prompt { text }` clipped 4096 bytes; do not emit duplicate Prompt when both carry the same turn. |
+| `type: "assistant"` message | `message.content[]` blocks: `text` → reply; `tool_use` → activity start using `name` and safe summary from `input` (command/file path), never raw input | Text blocks joined into `Reply { text }` ≤8192 bytes; each `tool_use` emits `Activity { phase: start, tool, summary }`. Skip `thinking` blocks. |
+| `type: "user"` message with `tool_result` blocks | `tool_use_id`, `is_error`, text/error summary | `Activity { phase: end, tool: previous tool if matched, summary }`; `is_error: true` also emits `Error` ≤512 bytes. |
+| `type: "result"` | `result`, `is_error`, `subtype` | `Reply` from non-empty `result` if not already sent for this turn; `Error` when `is_error`/error subtype; `TurnDone`. Trace sends `End` on process exit. |
+| hook record `hook_event_name: "SubagentStart"` | `session_id`, `agent_id`, `agent_type`, `cwd` | Start/update child virtual session: parent is `Session(existing main virtual row)` if `session_id` matches one, else pane parent; identity `(parent, "claude", session_id, agent_id, None)`; title `agent_type` if present. |
+| hook record `hook_event_name: "SubagentStop"` | `session_id`, `agent_id` | End child (`outcome: unknown` unless the record carries an explicit failure marker; trace/hook does not invent one), append End. |
+| hook records `PreToolUse`/`PostToolUse`/`PermissionRequest`/`Stop`/`Notification` with `agent_id` or `isSidechain` | `hook_event_name`, `tool_name`, safe summary | Route to the child keyed by `agent_id` (or sidechain id): tool start/end → `Activity`; permission → `Waiting`; `Stop` → `TurnDone`. Main-session records without a child id keep the existing pane path. |
+| `type: "assistant"` with `isSidechain: true` | `agent_id` (if present), content blocks | Route text/tool blocks to the child with `external_sub_id = agent_id`; if no child id is present, ignore sidechain records rather than mixing them into the main row. |
+| process exit | exit status | `TurnDone` if open, then `End` outcome mapping. |
+
+Known limitations: without `--include-hook-events` subagent Start/Stop and
+fine-grained permission waits may be absent; `isSidechain` with no `agent_id`
+is ignored; `--verbose` does not change the mapping; transcript files are never
+read by the adapter. Claude `agent_id` is not a PID and is used only as
+`external_sub_id`, never for lifecycle ordering.
+
+### Codex `exec --json` mapping
+
+| Codex source record | Fields read | Normalized result |
+|---|---|---|
+| session/thread metadata (`thread.started` with `thread_id`, or `session_id`/`thread_id` field) | `thread_id`/`session_id`, `cwd` | Update `external_id`/`cwd` on the trace row. |
+| `item.started`/`item.updated`/`item.completed` for command/file/MCP/tool items | `item.type`, `item.command`/path/`tool` name, `exit_code`, `status`, short output summary | On start emit `Activity { phase: start, tool, summary }`; on completion emit `Activity { phase: end, tool, summary }`; non-zero `exit_code`/failed status also emits `Error` ≤512 bytes. Summary only; never store full output/args. |
+| `item.completed` with agent message item | `item.text`/message text | `Reply { text }` ≤8192 bytes. |
+| `reasoning`/thinking items | none | Ignored (no transcript storage). |
+| `turn.completed` | none | `TurnDone`. |
+| error/turn failure record | `message`/error text | `Error { message }` ≤512 bytes; `TurnDone` if a turn was open. |
+| process exit | exit status | `TurnDone` if open, then `End` outcome mapping. |
+
+Known limitations: `codex exec --json` does not reliably expose waiting or
+subagent identity; no Waiting is synthesized, and `resumable` requires a
+reported thread/session id. Automatic Codex hook discovery is deferred until a
+real fixture proves ownership through the shared app-server; `codex_report_target`
+routing for pane hooks remains unchanged.
+
+### Generic trace and hook bridge mapping
+
+- Generic trace emits `Start` at spawn and `End` from process exit; it parses
+  no stdout. Manual `agent-session event` reports can add Prompt/Activity/
+  Waiting/Reply/TurnDone/Error to the same id.
+- Pi hook bridge additions: `mode` (metadata from Pi, never used alone to
+  classify), `agent_pid` = `process.pid`, `before_agent_start`/`prompt` →
+  `Prompt` (clipped 4096 bytes), `tool_execution_start` → `Activity start`
+  (tool name + safe summary, clipped 512 bytes), `tool_execution_end` →
+  `Activity end`, `agent_settled` → optional `Reply` carrying the clipped
+  last-reply summary (≤512 bytes) followed by `TurnDone`, `session_shutdown` →
+  pane session-end or child `End`, and `ui_prompt` (current Pi bridge uses the
+  `ui_prompt_start`/`ui_prompt_end` pair; exact SDK event name to verify in
+  Phase 2c) → `Waiting` summary (`permission` for confirm, `question`
+  otherwise, clipped ≤512 bytes), with the end event clearing waiting and
+  restoring the prior turn state.
+- Claude hook bridge additions: install `SubagentStart` and `SubagentStop`
+  hooks; extract `agent_id`, `agent_type`, `isSidechain`, and use the
+  `CLAUDE_PID` environment value as the `agent_pid` fallback field. Subagent
+  events route to the child virtual row as above; main-session events continue
+  through the existing pane hook path unchanged. Hook messages/summaries are
+  clipped; no transcript or raw tool input is sent.
+- Hook templates/body changes must keep existing pane-path fields (`source`,
+  `permission_mode`, `model`, `effort`, `message`, `cwd`, `session_id`, `prompt`)
+  intact while passing the new fields through `build_hook_body` with existing
+  truncation. The hook state checker/template marker must bump so old installed
+  Pi/Claude bridges report `Outdated`; template and hook-state tests must cover
+  the new fields/emits and the Outdated → Reinstall transition.
+
+## Interface contract (Phase 3)
+
+- **Sidebar nesting**: a virtual session renders as a collapsible indented
+  child row under its parent tab when the parent is a pane on a tab in the same
+  workspace **and** the virtual session resolves to the same sidebar group as
+  that parent tab. A session whose parent is another virtual session nests
+  under that row recursively (the daemon rejects cycles; the UI still guards
+  with a visited set). A root session, or one whose parent is in another
+  group/workspace or whose parent pane/tab is closed, renders as a standalone
+  row in its resolved project group (pinned group when valid, otherwise auto
+  repo group by `project_root`, otherwise Ungrouped). No global flat list
+  exists.
+- **Row content**: agent avatar/key, status dot using the existing
+  `AgentStatus` colors, amber waiting badge whenever `waiting` is present,
+  elapsed duration from `created_at`/`started_at`, `current` action text,
+  phase/outcome for ended/lost. Running sessions are never folded into a
+  Finished section; ended rows are dimmed and stay through TTL/dismiss. A
+  parent tab row shows a child count/waiting badge; its own pane `AgentStatus`
+  is untouched. For a remote host whose connection/workspace status is not
+  attached (for example `RemoteStatus::Disconnected` or connecting/reconnecting/
+  failed/preempted/mismatch/lost), the row and workspace show a derived stale
+  marker over the last synced summaries; the marker clears only after reconnect
+  and a successful sync, and no new wire field is added for it.
+- **No focus or layout side effects**: creating, updating, ending, or notifying
+  a virtual session never activates or selects a tab, never reorders tabs,
+  never allocates `@N`/`Alt+N`, and never creates a `Tab`/`PaneNode`/pane id.
+  Only a user click changes the main view/selection.
+- **Read-only view**: header shows agent, title, phase/status/outcome,
+  duration, parent link (to pane/tab or parent virtual session), cwd/project,
+  copyable `external_id`/`external_sub_id`, capabilities/resumable state.
+  Timeline renders the log entries oldest to newest: Prompt, Activity
+  start/end tool summaries, Waiting, Reply, Error, TurnDone, End. Ring
+  evictions show an "older events were dropped" notice, and an empty ring
+  (for example after a daemon restart/Lost) shows that no timeline was
+  retained. There is no terminal grid, no input handler, no key forwarding,
+  and no way to type into the session.
+- **Actions**: "Go to parent" reveals the parent pane/tab or parent virtual
+  session; "Dismiss" is available only for `Ended`/`Lost` and disabled/hidden
+  for active sessions with the reason; "Continue in a pane" is enabled only
+  when `resumable && external_id.is_some() && phase in {ended, lost}` and the
+  workspace is local, using the existing `CLIAgent::resume_command` mapping
+  (`pi --session`, `claude --resume`, `codex resume`, …) to open a new real
+  tab/pane in the same workspace/cwd. It never takes over a running headless
+  process. Disabled reasons: not resumable, no external session id, session
+  still running, remote workspace, or remote node offline/stale. While a remote
+  node is offline, dismiss and log fetches are disabled; after reconnect and a
+  successful sync they recover. If the remote peer does not advertise
+  `feature::AGENT_SESSIONS`, the log action is unavailable and the view shows
+  summary fields only.
+- **Log fetching**: on selection and on `AgentSessionActivity`/layout updates
+  for the selected session, debounce 100 ms and fetch `AgentSessionLog` with
+  `limit: 200` from the owning daemon (local or one-hop forwarded through the
+  host/peer boundary when both sides negotiated the feature). Ignore stale
+  replies whose revision is older than the displayed summary; `Seq` order is
+  ascending. `entries[0].seq > 1` means older ring entries were evicted; show
+  the "older events were dropped" notice in that case. Never push full logs in
+  events, and do not fetch while a remote node is offline/stale.
+- **Notifications and tray**: entering a new waiting episode triggers at most
+  one notification per virtual session/episode, subject to
+  `notify_on_agent_session_waiting` and the existing notification policy;
+  identical or same-request-id Waiting updates and `TurnDone`/`End`/Done never
+  notify. If the parent pane itself is in `AgentStatus::Waiting` (handled by
+  the parent's own notification path), newly waiting children do not add an
+  extra system/tray notification; they only update the amber badges/attention
+  state. The parent pane's own `AgentStatus` and notification path stay
+  unchanged. The parent tab shows an amber waiting indicator while any
+  descendant waits and clears it when no descendant waits or the descendant
+  ends. Clicking a notification/tray item opens the virtual detail view; it
+  never steals focus when the session merely arrives. The tray attention state
+  and menu include virtual waiting sessions (grouped under their parent/
+  project) and clear when waiting ends; notification/tray backends are
+  abstracted so tests can mock them.
+
+## Testing strategy
+
+CI must not run real agent binaries or touch a real home/config/daemon. Use
+`scripts/test.sh` sandboxes (fresh HOME/XDG/TMPDIR, cleared `TTY7_*`, cleanup)
+and run targeted steps with `scripts/test.sh nextest`; do not run bare
+`cargo test`. UI changes also run `bash .github/scripts/check-host-boundary.sh`;
+before commit run `cargo fmt --check`; docs changes run
+`bash scripts/doc-lint.sh` (CI `docs` job).
+
+Required automated coverage:
+
+- **Core reducer/model**: shared agent-key normalization (`--agent claude-code`
+  → `claude`, alias cases such as `codex-cli`/`cursor-agent`/`agy`/`qoder`,
+  unknown key retained, and `CLIAgent::from_slug` canonical-only semantics
+  unchanged); identity normalization and dedup key equality; concurrent and
+  sequential Start with the same key creates one row while different `instance`
+  values do not merge; Start/reattach/metadata update/re-key collision (old key
+  removed, new inserted, collision leaves both unchanged); every event
+  transition in the table; Waiting episode dedup/clearing and the same
+  `request_id` update rule (changed kind/summary updates fields, appends log,
+  bumps revision, keeps `since_ms`, no re-notification; identical repeat
+  ignored); out-of-order/duplicate/unknown event tolerance; `revision` and
+  `reported_by` rules; outcome mapping; serde round-trips with missing/default
+  fields and unknown fields ignored; config parsing/clamping for
+  `virtual_agent_session_ttl_secs` (60–86400) and boolean
+  `notify_on_agent_session_waiting`.
+- **Ring/truncation/privacy**: 200-entry and 256 KiB eviction measured by
+  serialized entry bytes; first retained `seq > 1` after eviction; multi-byte
+  boundary clipping for title/prompt/reply/summary; ANSI/control stripping;
+  summary JSON contains only allowlisted fields; `machine.json` round-trip
+  never contains log entries; hook payload allowlist (existing pane fields
+  preserved, new child-routing fields additive) and `TTY7_TRACED` suppression.
+- **Clock and lifecycle**: injectable clock in registry/reducer/TTL sweep.
+  Advance time to prove active sessions never expire and reject dismiss; ended
+  and lost expire at exactly TTL; capacity reclaims expired ended/lost before
+  rejecting with `LimitExceeded`; active sessions are never evicted; daemon
+  restart marks active summaries `lost`, clears rings, preserves ended rows,
+  and reattach works; workspace deletion removes summaries/rings without
+  marking them ended; handoff-adopt and exec restore keep summaries, clear the
+  ring (no transfer), mark active summaries `lost` at adopt/boot time with
+  revision+1 and cleared waiting/current/outcome, preserve ended rows, and
+  reattach normally.
+- **Protocol/daemon**: fake reporter through control requests for
+  start/event/end/log/dismiss; `limit`/`truncated`; unknown id and active dismiss
+  errors; `LimitExceeded` appears only in replies to new `AgentSession*`
+  requests; feature absent degradation for old daemon/client; old machine.json
+  without `agent_sessions`; old GUI connection receives no new events/deltas
+  and no new error/wire variants (link-down regression guard); remote/peer
+  `AgentSessionLog` forwarded one hop when both sides advertise the feature and
+  never sent when either side does not; forwarder does not cache/persist/push;
+  mobile gateway tree snapshot is byte-shape unchanged and never forwards logs;
+  parent pane `agent_session`/`session_id`/`AgentStatus` isolation guard; no
+  new tab/pane/@N/Alt+N created.
+- **CLI**: fake child script verifies stdout/stderr byte transparency and exit
+  code/signal; `--json`/`--quiet` affect only optional stderr diagnostics and
+  stdout stays child bytes; daemon unreachable and unsupported-daemon fail-open;
+  `TTY7_TRACED` set; `--agent auto` detects `pi`/`claude`/`codex` from wrapped
+  command basename/argv, falls back to generic for unknown/unparsable commands
+  without error or misreporting, and explicit `--adapter` overrides; ptrek-style
+  isolated HOME + neutral cwd with explicit `--project`/`--parent`/`--workspace`
+  and direct-command fallback when tty7 is unavailable; `--external-id` without
+  `--instance` merges concurrent wrappers on the same key while explicit
+  instances separate them; `agent-session` commands with a mock/fake daemon;
+  `agents --json` preserves old shape with no virtual sessions and adds
+  `agent_sessions` only when present.
+- **Adapter fixtures**: checked-in JSONL fixtures for Pi/Claude/Codex,
+  replayed through `feed()` in arbitrary chunk splits (including split UTF-8
+  and lines), malformed/unknown/oversized-line tolerance, field-cap mapping,
+  no stdout rewrite, Claude subagent `SubagentStart/Stop`/`agent_id`/
+  `agent_type`/`CLAUDE_PID` routing, Codex item mapping, and trace outcome
+  mapping. Fixtures are synthetic or captured with secrets removed; CI never
+  invokes real agents.
+- **Hook ownership and bridge**: pure-function table tests for every fallback
+  branch (Unix foreground pid available, missing pid, unknown platform, Claude
+  `agent_id`, `CLAUDE_PID` fallback, new session id, ambiguous report →
+  ignore, Codex → no virtual child, `TTY7_TRACED` → no report); Pi
+  `ui_prompt` mapping to Waiting summary and `agent_settled` last-reply summary;
+  `build_hook_body` allows new fields while preserving existing pane fields and
+  truncation; hook state/template tests assert old templates become `Outdated`
+  and reinstall updates them.
+- **UI**: placement/nesting/standalone/collapse/group/fold tests including
+  same-group nesting, cross-group/no-parent standalone placement, explicit
+  `--project` overriding parent pinned group, `pinned_folder_for` over
+  `AutoKey::Repo`, neutral cwd inheriting parent tab group, and parent pane/tab
+  close fallback; selection and focus unchanged; no tab/pane allocation;
+  read-only view has no input path; resume gate matrix; stale log reply ignored;
+  ring eviction notice from `seq > 1`; remote offline mirror keeps summaries
+  with derived stale marker, disables dismiss/log, clears stale only after
+  reconnect + successful sync, and resumes actions; notification state machine
+  with mocked notification and tray backends (one per waiting episode, none for
+  Done, none for repeated/same-request-id Waiting, none for a child while the
+  parent pane itself is `AgentStatus::Waiting`, amber badge/attention updates
+  only, attention clears on wait end), parent pane status/notification path
+  unchanged.
+
+### Manual / `#[ignore]` real-agent checklist
+
+Real agents are verified manually (or as `#[ignore]` tests gated on
+`TTY7_REAL_AGENT_TESTS=1` and skipped when the binary is absent). Run only in a
+disposable sandbox HOME/XDG/config directory with cleared `TTY7_*`; never
+against a live user server.
+
+1. **Pi JSON**: `tty7 trace --agent pi --name "pi manual" -- pi -p --mode json "make a one-line edit and run true"`; repeat with `--agent auto` to confirm detection, compare stdout bytes with the unwrapped command (`cmp`), check exit code, then `tty7 agent-session ls --json`, `show <id>`, `log <id>` and the GUI detail/sidebar nesting.
+2. **Claude JSON + hooks**: `tty7 trace --agent claude --name "claude manual" -- claude -p --output-format stream-json --verbose --include-hook-events "say hello"` (and `--agent auto`); verify init session id, assistant Reply, TurnDone, End; repeat with a subagent prompt and verify nested `SubagentStart/Stop` child row and `agent_id`/`CLAUDE_PID` fields; check stdout transparency and no duplicate rows when hooks are installed.
+3. **Codex JSON**: `tty7 trace --agent codex --name "codex manual" -- codex exec --json "say hello"` (and `--agent auto`); verify thread id, item Activity/Reply, TurnDone, End outcome, and that Codex hooks do not create extra virtual rows.
+4. **ptrek-style isolated home / neutral cwd**: with an isolated agent home and cwd outside any repo, run `tty7 trace --agent pi --parent "$TTY7_PANE" --project "$REPO" -- pi -p --mode json "say hi"`; verify grouping under the explicit project/parent without user hooks, and verify the documented fallback of running `pi -p --mode json "say hi"` directly when tty7 is unavailable. Also check `--agent auto` still resolves `pi`.
+5. **Hook bridge (Pi/Claude)**: in the disposable instance install hooks via Settings/documented path, verify an old bridge reports `Outdated` and reinstalls, run an interactive agent in a pane, invoke a child agent that loads user hooks and one with `TTY7_TRACED=1`; verify only the untraced child creates/reuses a virtual row under the pane, parent pane status is unchanged, a traced child reports once, and Pi `ui_prompt` / `agent_settled` summaries map as specified.
+6. **Daemon restart/handoff/TTL**: create/end a session, restart the throwaway daemon, verify active summaries become `Lost` with empty logs, ended rows survive, reattach with matching `Start` works, and TTL expiry removes only ended/lost rows; repeat across a server handoff/exec and verify summaries survive while rings are empty and active rows become `Lost`.
+7. **Remote offline/one-hop logs**: disconnect a linked remote node with summaries and logs, verify the local mirror keeps summaries with a derived stale marker and disables dismiss/log; reconnect and verify stale clears after sync and logs load through the authenticated one-hop request when both sides advertise the feature, and stay summary-only against an older peer.
+
+`#[ignore]` test list: `real_agent_pi_trace`, `real_agent_claude_trace`,
+`real_agent_codex_trace`, `real_agent_ptrek_isolated_identity`,
+`real_agent_hook_bridge_no_duplicate`. Run them explicitly with
+`TTY7_REAL_AGENT_TESTS=1` under `scripts/test.sh`; they must report skipped if
+the required binary is missing.
+
+## Phase 4 and open items
+
+Phase 4 (outside Phase 1–3, not to be guessed into the current implementation):
+
+- **Permission/question decisions** (`decision_via_hook`, allow/deny, bounded
+  waiting, fail-open and default-off behavior, answer correlation by
+  `request_id`).
+- **Text input channel** (`input_channel`, bounded queue + acknowledgement,
+  no unbounded inbox files, 0600 if any local spool exists, default off).
+- **Resume/fork/history**: real resume/fork beyond opening a new pane,
+  optional bounded local history (default off, 0600), and more agent adapters.
+- **More automatic discovery**: Codex automatic hooks only after real fixtures
+  prove ownership; additional agents' hook bridges.
+- **Optional mobile summary sync**: remote peer summary/log one-hop support is
+  frozen in Phase 1–3, but mobile/gateway summary sync remains off by default
+  and would require its own opt-in design and protocol change;
+  `PROTOCOL_VERSION` stays 1 until then.
+
+Still open for the user after Phase 3: whether optional local history ships at
+all and its bounds/retention; whether mobile/gateway should ever show summary
+rows (opt-in only); exact permission-decision UX and allow/deny transport;
+input-queue bounds and acknowledgement policy; and which additional adapters
+are worth supporting. None of these changes the frozen Phase 1–3 defaults
+above.
