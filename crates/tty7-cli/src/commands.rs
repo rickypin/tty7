@@ -5,7 +5,7 @@ use tty7_core::core::agent_hooks::{HookAgent, HooksState};
 use tty7_core::core::machine::{Axis, Machine, PaneSeed, Workspace};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::core::tab_view::tab_views_of;
-use tty7_core::daemon::control::{CONTROL_VERSION, ControlEvent, ControlRequest, ReplyOk};
+use tty7_core::daemon::control::{CONTROL_VERSION, ControlEvent, ControlRequest, ReplyOk, feature};
 use tty7_core::daemon::protocol::PROTOCOL_VERSION;
 
 use crate::address::{self, Context, WorkspaceAddress};
@@ -31,12 +31,14 @@ pub enum Outcome {
     /// A verb that stands in for a child process: the code is the CLI's own
     /// exit status. The report comes too, so `--json` still answers here.
     Exit(i32, Report),
+    /// A semantic usage error (exit 2), printed to stderr like a clap error.
+    Usage(String),
 }
 
 pub const EXIT_CODE_UNKNOWN: &str = "the command exited but its real exit code could not be determined — exiting 1 as a \
      stand-in, not as the command's own code";
 
-fn report(human: impl Into<String>, json: Value) -> Result<Outcome> {
+pub(crate) fn report(human: impl Into<String>, json: Value) -> Result<Outcome> {
     Ok(Outcome::Report(Report {
         human: human.into(),
         json,
@@ -45,6 +47,7 @@ fn report(human: impl Into<String>, json: Value) -> Result<Outcome> {
 
 pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     let json_mode = cli.json;
+    let quiet = cli.quiet;
     let machine = cli.machine.clone();
     match cli.command {
         None => match cli.path {
@@ -135,6 +138,10 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         }
         Some(Command::Events) => events(json_mode, backend),
         Some(Command::Agents) => agents(backend),
+        Some(Command::AgentSession(command)) => {
+            crate::virtual_session::agent_session_command(command, ctx, backend)
+        }
+        Some(Command::Trace(args)) => crate::trace::trace(args, ctx, backend, json_mode, quiet),
         Some(Command::Wait(args)) => wait(args, ctx, backend),
         Some(Command::Status) | Some(Command::Server(ServerCmd::Status)) => status(backend),
         Some(Command::Machine(MachineCmd::Ls)) => machine_ls(backend),
@@ -2066,15 +2073,38 @@ fn agents(backend: &mut dyn Backend) -> Result<Outcome> {
             // event. The machine snapshot independently records the daemon's
             // foreground-process detection, including a supported agent that
             // has not been able to report yet.
-            let diagnostics = fetch_machine(backend)
-                .map(|machine| agent_hook_diagnostics(&states, &machine, backend))
+            let machine = fetch_machine(backend).ok();
+            let diagnostics = machine
+                .as_ref()
+                .map(|machine| agent_hook_diagnostics(&states, machine, backend))
                 .unwrap_or_default();
+            let supports_agent_sessions = backend
+                .hello()
+                .map(|hello| hello.has_feature(feature::AGENT_SESSIONS))
+                .unwrap_or(false);
+            let agent_sessions = if supports_agent_sessions {
+                machine
+                    .as_ref()
+                    .map(crate::virtual_session::sorted_agent_sessions)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut json = json!({ "agents": serde_json::to_value(&states)? });
             if !diagnostics.is_empty() {
                 json["diagnostics"] =
                     Value::Array(diagnostics.iter().map(AgentHookDiagnostic::json).collect());
             }
-            report(agents_human(&states, &diagnostics), json)
+            if !agent_sessions.is_empty() {
+                json["agent_sessions"] = serde_json::to_value(&agent_sessions)?;
+            }
+            let mut human = agents_human(&states, &diagnostics);
+            if !agent_sessions.is_empty() {
+                human.push('\n');
+                human.push_str("Virtual sessions\n");
+                human.push_str(&output::agent_sessions_table(&agent_sessions));
+            }
+            report(human, json)
         }
         other => bail!("the server answered AgentStates with {other:?}"),
     }
@@ -2407,6 +2437,7 @@ mod tests {
         match outcome {
             Outcome::Report(r) => r.human,
             Outcome::Exit(code, _) => panic!("expected a report, got exit {code}"),
+            Outcome::Usage(message) => panic!("expected a report, got usage: {message}"),
         }
     }
 
@@ -2414,6 +2445,7 @@ mod tests {
         match outcome {
             Outcome::Report(r) => r.json,
             Outcome::Exit(code, _) => panic!("expected a report, got exit {code}"),
+            Outcome::Usage(message) => panic!("expected a report, got usage: {message}"),
         }
     }
 
@@ -4870,6 +4902,9 @@ mod tests {
         let report = match run_cli(&["tty7", "agents"], &Context::default(), &mut backend) {
             Outcome::Report(report) => report,
             Outcome::Exit(code, _) => panic!("diagnosis unexpectedly exited {code}"),
+            Outcome::Usage(message) => {
+                panic!("diagnosis unexpectedly was a usage error: {message}")
+            }
         };
         assert!(report.human.contains("Claude Code is running"));
         assert!(report.human.contains("hooks are outdated"));
@@ -4896,6 +4931,154 @@ mod tests {
         ));
         assert_eq!(json, json!({ "agents": [reporting] }));
         assert!(json.get("diagnostics").is_none());
+    }
+
+    #[test]
+    fn agents_json_merges_virtual_sessions_only_when_supported_and_nonempty() {
+        use tty7_core::core::agent_session::{
+            AgentSessionId, AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities,
+            SessionOutcome, SessionPhase,
+        };
+        use tty7_core::core::cli_agent::AgentStatus;
+
+        let summary = |id: AgentSessionId,
+                       workspace: tty7_core::core::session::WorkspaceId,
+                       agent: &str,
+                       title: &str,
+                       created_at: u64| AgentSessionSummary {
+            id,
+            workspace,
+            parent: Some(ParentRef::Pane { pane: 3 }),
+            agent: agent.into(),
+            title: title.into(),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Ended,
+            status: AgentStatus::Done,
+            outcome: Some(SessionOutcome::Succeeded),
+            current: Some("cargo test".into()),
+            waiting: None,
+            created_at,
+            started_at: Some(created_at),
+            last_activity_at: created_at,
+            ended_at: Some(created_at),
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Trace,
+            revision: 2,
+        };
+        let ws_a = two_workspace_machine().workspaces[0].id;
+        let ws_b = two_workspace_machine().workspaces[1].id;
+        let a: AgentSessionId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let b: AgentSessionId = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+
+        // No virtual sessions: the old shape stays byte-for-byte compatible.
+        let mut backend = mock();
+        backend.replies.push_back(ReplyOk::AgentStates(Vec::new()));
+        let json = json_of(run_cli(
+            &["tty7", "--json", "agents"],
+            &Context::default(),
+            &mut backend,
+        ));
+        assert_eq!(json, json!({ "agents": [] }));
+        assert!(json.get("agent_sessions").is_none());
+
+        // With virtual sessions the top-level array is added and sorted by
+        // (workspace, created_at, id); the deterministic order is independent
+        // of insertion order in the machine tree.
+        let mut backend = mock();
+        backend.machine.workspaces[0]
+            .agent_sessions
+            .push(summary(b, ws_a, "claude", "later", 20));
+        backend.machine.workspaces[1]
+            .agent_sessions
+            .push(summary(a, ws_b, "pi", "earlier", 10));
+        backend.machine.workspaces[0]
+            .agent_sessions
+            .push(summary(a, ws_a, "pi", "first", 10));
+        backend.replies.push_back(ReplyOk::AgentStates(Vec::new()));
+        let Outcome::Report(report) = run_cli(
+            &["tty7", "--json", "agents"],
+            &Context::default(),
+            &mut backend,
+        ) else {
+            panic!("agents reports");
+        };
+        assert_eq!(
+            backend.control_calls,
+            vec![ControlRequest::AgentStates, ControlRequest::MachineGet]
+        );
+        let sessions = report.json["agent_sessions"]
+            .as_array()
+            .expect("agent_sessions array");
+        assert_eq!(sessions.len(), 3);
+        let mut expected = vec![
+            (ws_a.to_string(), 10),
+            (ws_a.to_string(), 20),
+            (ws_b.to_string(), 10),
+        ];
+        expected.sort();
+        let got: Vec<(String, u64)> = sessions
+            .iter()
+            .map(|s| {
+                (
+                    s["workspace"].as_str().unwrap().to_string(),
+                    s["created_at"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, expected);
+        let first = sessions
+            .iter()
+            .find(|s| s["title"] == "first")
+            .expect("first session listed");
+        assert_eq!(first["agent"], "pi");
+        assert_eq!(first["parent"], json!({"kind": "pane", "pane": 3}));
+        assert_eq!(first["current"], "cargo test");
+
+        backend.replies.push_back(ReplyOk::AgentStates(Vec::new()));
+        let show = run_cli(&["tty7", "agents"], &Context::default(), &mut backend);
+        let human = human(show);
+        assert!(human.contains("no agents running"), "{human}");
+        assert!(human.contains("Virtual sessions"), "{human}");
+        assert!(
+            human.contains("ID") && human.contains("AGENT") && human.contains("STATE"),
+            "{human}"
+        );
+        assert!(
+            human.contains("TITLE") && human.contains("PARENT") && human.contains("WORKSPACE"),
+            "{human}"
+        );
+        assert!(human.contains("first"), "{human}");
+
+        // Old daemon (no feature): no virtual fields, even if the tree has them.
+        let mut backend = mock();
+        backend.features.retain(|f| f != feature::AGENT_SESSIONS);
+        backend.machine.workspaces[0]
+            .agent_sessions
+            .push(summary(a, ws_a, "pi", "hidden", 10));
+        backend.replies.push_back(ReplyOk::AgentStates(Vec::new()));
+        let Outcome::Report(report) = run_cli(
+            &["tty7", "--json", "agents"],
+            &Context::default(),
+            &mut backend,
+        ) else {
+            panic!("agents reports");
+        };
+        assert_eq!(report.json, json!({ "agents": [] }));
+        assert!(report.json.get("agent_sessions").is_none());
+        backend.replies.push_back(ReplyOk::AgentStates(Vec::new()));
+        let human = run_cli(&["tty7", "agents"], &Context::default(), &mut backend);
+        let human = match human {
+            Outcome::Report(report) => report.human,
+            _ => panic!("agents reports"),
+        };
+        assert!(!human.contains("Virtual sessions"), "{human}");
     }
 
     /// What a waiting agent asks is in its state, under `prompt`; a state

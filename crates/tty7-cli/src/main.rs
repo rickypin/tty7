@@ -12,6 +12,8 @@ mod server;
 mod stdio;
 #[cfg(test)]
 mod testbed;
+mod trace;
+mod virtual_session;
 
 use clap::Parser;
 
@@ -36,6 +38,10 @@ fn main() -> std::process::ExitCode {
         Ok(commands::Outcome::Report(report)) => {
             emit(report, json, quiet);
             std::process::ExitCode::SUCCESS
+        }
+        Ok(commands::Outcome::Usage(message)) => {
+            eprintln!("tty7: {message}");
+            std::process::ExitCode::from(2)
         }
         // --quiet suppresses output on success, not the reason for a failure:
         // swallowing this leaves a bare exit code and nothing to debug.

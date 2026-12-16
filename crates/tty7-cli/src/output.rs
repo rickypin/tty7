@@ -1,5 +1,6 @@
 use unicode_width::UnicodeWidthStr;
 
+use tty7_core::core::agent_session::{AgentSessionSummary, ParentRef, SessionPhase};
 use tty7_core::core::machine::{Machine, PaneNode, Workspace};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::core::tab_view::{TabLabel, TabView, strip_host_prefix, tab_views_of};
@@ -349,6 +350,61 @@ fn status_age(secs: u64) -> String {
         s if s < 86_400 => format!("{}h", s / 3_600),
         s => format!("{}d", s / 86_400),
     }
+}
+
+/// The virtual-sessions table shown by `tty7 agent-session ls` and appended to
+/// `tty7 agents` when the daemon reports any. State carries both phase and the
+/// active status (or final outcome) so ended rows still say how they ended.
+pub fn agent_sessions_table(sessions: &[AgentSessionSummary]) -> String {
+    if sessions.is_empty() {
+        return "no virtual agent sessions\n".to_string();
+    }
+    let rows: Vec<Vec<String>> = sessions
+        .iter()
+        .map(|summary| {
+            let phase = match summary.phase {
+                SessionPhase::Starting => "starting",
+                SessionPhase::Running => "running",
+                SessionPhase::Ended => "ended",
+                SessionPhase::Lost => "lost",
+            };
+            let state = match summary.phase {
+                SessionPhase::Ended => format!(
+                    "{phase}/{}",
+                    match summary.outcome {
+                        Some(tty7_core::core::agent_session::SessionOutcome::Succeeded) => {
+                            "succeeded"
+                        }
+                        Some(tty7_core::core::agent_session::SessionOutcome::Failed) => "failed",
+                        Some(tty7_core::core::agent_session::SessionOutcome::Cancelled) => {
+                            "cancelled"
+                        }
+                        Some(tty7_core::core::agent_session::SessionOutcome::Unknown) | None => {
+                            "unknown"
+                        }
+                    }
+                ),
+                _ => format!("{phase}/{:?}", summary.status).to_lowercase(),
+            };
+            let parent = match &summary.parent {
+                None => "-".to_string(),
+                Some(ParentRef::Pane { pane }) => format!("%{pane}"),
+                Some(ParentRef::Session { id }) => format!("session:{id}"),
+            };
+            vec![
+                summary.id.to_string(),
+                summary.agent.clone(),
+                state,
+                summary.title.clone(),
+                parent,
+                resolve::short_id(&summary.workspace),
+            ]
+        })
+        .collect();
+    table(
+        &["ID", "AGENT", "STATE", "TITLE", "PARENT", "WORKSPACE"],
+        &rows,
+    )
 }
 
 pub fn status_lines(status: &ServerStatus) -> String {

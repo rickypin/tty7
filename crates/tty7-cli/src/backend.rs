@@ -115,6 +115,8 @@ pub mod mock {
         pub events: Vec<ControlEvent>,
         /// Set to make `hello` fail — doctor's unreachable-server branch.
         pub unreachable: bool,
+        /// Features the mock daemon advertises in its hello.
+        pub features: Vec<String>,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
         pub exec_run: ExecRun,
     }
@@ -141,6 +143,11 @@ pub mod mock {
                 run_exit: Some(0),
                 events: Vec::new(),
                 unreachable: false,
+                features: vec![
+                    feature::CONTROL.into(),
+                    feature::MACHINE_TREE.into(),
+                    feature::AGENT_SESSIONS.into(),
+                ],
                 execs: Vec::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
@@ -189,7 +196,7 @@ pub mod mock {
                 build: "mock".into(),
                 separator: '\\',
                 home: "C:\\Users\\mock".into(),
-                features: vec![feature::CONTROL.into(), feature::MACHINE_TREE.into()],
+                features: self.features.clone(),
                 instance: "mock-instance".into(),
             })
         }
