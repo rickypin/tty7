@@ -6,12 +6,26 @@ use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
 use crate::host::Host;
 
 pub const TTY7_ENV_MARKER: &str = "TTY7";
+pub const TTY7_TRACED_ENV: &str = "TTY7_TRACED";
 
 const GROK_HOOK_ENV: &str = "GROK_HOOK_EVENT";
 
 const MAX_STDIN: u64 = 64 * 1024;
 
+fn trace_value_suppresses(value: &std::ffi::OsStr) -> bool {
+    let value = value.to_string_lossy();
+    let value = value.trim();
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+fn traced_hook_suppressed() -> bool {
+    std::env::var_os(TTY7_TRACED_ENV).is_some_and(|value| trace_value_suppresses(&value))
+}
+
 pub fn run_agent_hook(agent: &str, event: &str) {
+    if traced_hook_suppressed() {
+        return;
+    }
     detach_console();
     if std::env::var_os(TTY7_ENV_MARKER).is_none() {
         return;
@@ -91,12 +105,21 @@ fn effective_agent(agent: &str, ran_by_grok: bool) -> &str {
 use crate::core::pending_prompt::QUESTION_TOOLS;
 
 fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<&'a str> {
-    // `tool-start` is not an event of its own: it fires before every tool
-    // call, and only the ones that ask the user something change the status.
+    // `tool-start` is not an event of its own for Claude/Codex: it fires
+    // before every tool call, and only the ones that ask the user something
+    // change the status. Pi reports tool activity through it for virtual
+    // sessions, leaving the pane status alone.
     if event == "tool-start" {
-        let payload = serde_json::from_str::<serde_json::Value>(stdin_json).ok()?;
-        let tool = payload.get("tool_name").and_then(|t| t.as_str())?;
-        return QUESTION_TOOLS.contains(&tool).then_some("question-asked");
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(stdin_json)
+            && let Some(tool) = payload.get("tool_name").and_then(|t| t.as_str())
+            && QUESTION_TOOLS.contains(&tool)
+        {
+            return Some("question-asked");
+        }
+        if matches!(agent, "pi" | "omp" | "prime-agent") {
+            return Some("tool-start");
+        }
+        return None;
     }
     // Antigravity has no turn-start event, only `PreInvocation` before every
     // model call. The first call of a turn starts it; later ones are the same
@@ -148,6 +171,199 @@ fn build_hook_sequence(agent: &str, event: &str, stdin_json: &str) -> Vec<u8> {
 /// notification the daemon's reader looks for.
 fn hook_sequence(body: &str) -> Vec<u8> {
     format!("\x1b]777;notify;{AGENT_EVENT_SENTINEL};{body}\x07").into_bytes()
+}
+
+fn payload_str<'a>(payload: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        payload
+            .get(*key)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
+fn pid_value(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64().filter(|pid| *pid > 0),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok().filter(|pid| *pid > 0),
+        _ => None,
+    }
+}
+
+fn hook_agent_pid_from(
+    agent: &str,
+    payload: &serde_json::Value,
+    env: impl FnOnce() -> Option<String>,
+) -> Option<u64> {
+    for key in [
+        "agent_pid",
+        "agentPid",
+        "CLAUDE_PID",
+        "claude_pid",
+        "claudePid",
+    ] {
+        if let Some(pid) = payload.get(key).and_then(pid_value) {
+            return Some(pid);
+        }
+    }
+    if agent == "claude" {
+        return env().and_then(|value| pid_value(&serde_json::Value::String(value)));
+    }
+    None
+}
+
+fn hook_agent_pid(agent: &str, payload: &serde_json::Value) -> Option<u64> {
+    hook_agent_pid_from(agent, payload, || std::env::var("CLAUDE_PID").ok())
+}
+
+fn safe_tool_input_summary(payload: &serde_json::Value) -> Option<String> {
+    let raw = payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("args"))?;
+    let parsed;
+    let input = match raw {
+        serde_json::Value::String(text) => {
+            parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            &parsed
+        }
+        value @ serde_json::Value::Object(_) => value,
+        _ => return None,
+    };
+    for key in [
+        "command",
+        "file_path",
+        "notebook_path",
+        "path",
+        "url",
+        "pattern",
+        "query",
+        "description",
+    ] {
+        let Some(value) = input.get(key) else {
+            continue;
+        };
+        let summary = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .map(|part| part.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()?
+                .join(" "),
+            _ => continue,
+        };
+        if !summary.trim().is_empty() {
+            return Some(summary);
+        }
+    }
+    None
+}
+
+fn hook_is_sidechain(payload: &serde_json::Value) -> Option<bool> {
+    payload
+        .get("is_sidechain")
+        .or_else(|| payload.get("isSidechain"))
+        .and_then(|value| value.as_bool())
+}
+
+fn add_hook_child_fields(
+    agent: &str,
+    event: &str,
+    payload: &serde_json::Value,
+    body: &mut serde_json::Value,
+) {
+    use crate::core::agent_session::{
+        MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES, MAX_AGENT_SESSION_SUMMARY_BYTES,
+        normalize_activity_summary, normalize_prompt, normalize_tool_name, sanitize_single_line,
+    };
+
+    if let Some(mode) = payload_str(payload, &["mode"]) {
+        let mode = sanitize_single_line(mode, 128);
+        if !mode.is_empty() {
+            body["mode"] = serde_json::Value::String(mode);
+        }
+    }
+    if let Some(pid) = hook_agent_pid(agent, payload) {
+        body["agent_pid"] = serde_json::json!(pid);
+    }
+    if let Some(agent_id) = payload_str(payload, &["agent_id", "agentId"]) {
+        let agent_id = sanitize_single_line(agent_id, MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES);
+        if !agent_id.is_empty() {
+            body["agent_id"] = serde_json::Value::String(agent_id);
+        }
+    }
+    if let Some(agent_type) = payload_str(payload, &["agent_type", "agentType"]) {
+        let agent_type = sanitize_single_line(agent_type, MAX_AGENT_SESSION_SUMMARY_BYTES);
+        if !agent_type.is_empty() {
+            body["agent_type"] = serde_json::Value::String(agent_type);
+        }
+    }
+    if let Some(sidechain) = hook_is_sidechain(payload) {
+        body["is_sidechain"] = serde_json::Value::Bool(sidechain);
+        body["isSidechain"] = serde_json::Value::Bool(sidechain);
+    }
+    if let Some(tool_name) = payload_str(payload, &["tool_name", "toolName", "name"]) {
+        let tool_name = normalize_tool_name(tool_name);
+        if !tool_name.is_empty() {
+            body["tool_name"] = serde_json::Value::String(tool_name);
+        }
+    }
+    let explicit_tool_summary = payload_str(payload, &["tool_summary", "toolSummary"]);
+    let explicit_summary = payload_str(payload, &["summary"]);
+    let derived_tool_summary = if explicit_tool_summary.is_none() && explicit_summary.is_none() {
+        safe_tool_input_summary(payload)
+    } else {
+        None
+    };
+    let tool_summary = explicit_tool_summary
+        .or(derived_tool_summary.as_deref())
+        .map(normalize_activity_summary)
+        .filter(|summary| !summary.is_empty());
+    let summary = explicit_summary
+        .or_else(|| {
+            if tool_summary.is_some() {
+                None
+            } else {
+                payload_str(
+                    payload,
+                    &[
+                        "last_reply",
+                        "lastReply",
+                        "last_assistant_message",
+                        "lastAssistantMessage",
+                    ],
+                )
+            }
+        })
+        .map(normalize_activity_summary)
+        .filter(|summary| !summary.is_empty());
+    if let Some(tool_summary) = &tool_summary {
+        body["tool_summary"] = serde_json::Value::String(tool_summary.clone());
+        if summary.is_none() {
+            body["summary"] = serde_json::Value::String(tool_summary.clone());
+        }
+    }
+    if let Some(summary) = &summary {
+        body["summary"] = serde_json::Value::String(summary.clone());
+        if tool_summary.is_none() {
+            body["tool_summary"] = serde_json::Value::String(summary.clone());
+        }
+    }
+    // Pi's `before_agent_start` carries the user's prompt. It is clipped and
+    // sanitized here, before it can reach the socket or the tty fallback.
+    // Claude's `UserPromptSubmit` keeps its existing pane behavior of not
+    // forwarding the prompt text.
+    let carries_prompt = matches!(
+        event,
+        "before_agent_start" | "before-agent-start" | "beforeAgentStart"
+    ) || (matches!(agent, "pi" | "omp" | "prime-agent")
+        && event == "prompt-submit");
+    if carries_prompt && let Some(prompt) = payload_str(payload, &["prompt"]) {
+        let prompt = normalize_prompt(prompt);
+        if !prompt.is_empty() {
+            body["prompt"] = serde_json::Value::String(prompt);
+        }
+    }
 }
 
 /// The report itself, as JSON — see `cli_agent::parse_agent_event_body`.
@@ -211,6 +427,7 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     {
         body["cwd"] = serde_json::Value::String(root.to_string());
     }
+    add_hook_child_fields(agent, event, &payload, &mut body);
     if agent == "claude" {
         claude_readout(event, &payload, &mut body);
     }
@@ -1337,6 +1554,8 @@ const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("PreToolUse", "tool-start"),
     ("Notification", "notification"),
     ("PostToolUse", "tool-complete"),
+    ("SubagentStart", "subagent-start"),
+    ("SubagentStop", "subagent-stop"),
     ("Stop", "stop"),
     ("SessionEnd", "session-end"),
 ];
@@ -2631,36 +2850,97 @@ fn pi_extension_ts(target: &HookTarget, agent: HookAgent) -> Option<String> {
         _ => return None,
     };
     let exe = serde_json::to_string(&target.exe.display().to_string()).ok()?;
-    Some(format!(
-        r#"/* tty7 agent-hook {slug} bridge — generated by tty7, do not edit. */
-import type {{ ExtensionAPI }} from "{package}";
-import {{ spawnSync }} from "node:child_process";
+    Some(
+        r#"/* tty7 agent-hook __SLUG__ bridge — generated by tty7, do not edit. */
+import type { ExtensionAPI } from "__PACKAGE__";
+import { spawnSync } from "node:child_process";
 
-const EXE = {exe};
+const EXE = __EXE__;
 
 /** The slice of Pi's handler context we read — structural, so this bridge does
  *  not depend on the context type staying exported. */
-type SessionCtx = {{ sessionManager?: {{ getSessionId?(): string | undefined }} }};
+type SessionCtx = {
+  mode?: string;
+  sessionManager?: { getSessionId?(): string | undefined };
+};
 
-function emit(event: string, ctx?: SessionCtx): void {{
-  try {{
-    let payload = "";
-    try {{
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+}
+
+function clipped(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function safeSummary(value: unknown): string {
+  const input = record(value);
+  for (const key of [
+    "command",
+    "file_path",
+    "notebook_path",
+    "path",
+    "url",
+    "pattern",
+    "query",
+    "description",
+    "summary",
+  ]) {
+    const raw = input[key];
+    if (typeof raw === "string" && raw.trim()) return clipped(raw, 1024);
+    if (Array.isArray(raw) && raw.length > 0 && raw.every((part) => typeof part === "string")) {
+      return clipped(raw.join(" "), 1024);
+    }
+  }
+  return "";
+}
+
+function assistantText(message: unknown): string {
+  const msg = record(message);
+  if (msg.role !== "assistant") return "";
+  if (typeof msg.content === "string") return msg.content;
+  if (!Array.isArray(msg.content)) return "";
+  let text = "";
+  for (const block of msg.content) {
+    const b = record(block);
+    if (b.type === "text" && typeof b.text === "string") {
+      if (text) text += "\n";
+      text += b.text;
+    }
+  }
+  return text;
+}
+
+function emit(event: string, ctx?: SessionCtx, extra?: Record<string, unknown>): void {
+  try {
+    const payload: Record<string, unknown> = { agent_pid: process.pid };
+    try {
       const id = ctx?.sessionManager?.getSessionId?.();
-      if (id) payload = JSON.stringify({{ session_id: id }});
-    }} catch {{}}
-    const args = ["agent-hook", "{slug}", event];
+      if (id) payload.session_id = id;
+    } catch {}
+    try {
+      const mode = ctx?.mode;
+      if (typeof mode === "string" && mode.trim()) payload.mode = mode;
+    } catch {}
+    if (extra) {
+      for (const [key, value] of Object.entries(extra)) {
+        if (value !== undefined && value !== null && value !== "") payload[key] = value;
+      }
+    }
+    const text = JSON.stringify(payload);
+    const args = ["agent-hook", "__SLUG__", event];
     // Nothing to send → leave stdin closed rather than handing the emitter a
     // pipe it has to read to EOF.
-    if (payload) {{
-      spawnSync(EXE, args, {{ input: payload, stdio: ["pipe", "ignore", "ignore"] }});
-    }} else {{
-      spawnSync(EXE, args, {{ stdio: ["ignore", "ignore", "ignore"] }});
-    }}
-  }} catch {{}}
-}}
+    if (text) {
+      spawnSync(EXE, args, { input: text, stdio: ["pipe", "ignore", "ignore"] });
+    } else {
+      spawnSync(EXE, args, { stdio: ["ignore", "ignore", "ignore"] });
+    }
+  } catch {}
+}
 
-export default function (pi: ExtensionAPI) {{
+export default function (pi: ExtensionAPI) {
   if (!process.env["TTY7"]) return;
   // Extension load = the agent is running in this pane. No context here yet,
   // so the id rides on session_start instead.
@@ -2676,55 +2956,125 @@ export default function (pi: ExtensionAPI) {{
   // tells: on() returns nothing in Pi or Oh My Pi, and a build that takes the
   // name without ever sending it must still end its turns on agent_end.
   let settles = false;
-  pi.on("agent_start", (_event, ctx) => emit((turn = "prompt-submit"), ctx));
-  pi.on("agent_end", (_event, ctx) => {{
+  // The last assistant text is kept only for the short settled-turn summary;
+  // the full event payload never leaves this extension.
+  let lastReply = "";
+  let promptEmitted = false;
+  try {
+    pi.on("before_agent_start" as any, (event: unknown, ctx: SessionCtx) => {
+      const ev = record(event);
+      const prompt = clipped(ev.prompt ?? ev.text, 4096);
+      promptEmitted = true;
+      emit((turn = "prompt-submit"), ctx, prompt ? { prompt } : undefined);
+    });
+  } catch {}
+  pi.on("agent_start", (_event, ctx) => {
+    if (promptEmitted) {
+      promptEmitted = false;
+      turn = "prompt-submit";
+      return;
+    }
+    emit((turn = "prompt-submit"), ctx);
+  });
+  try {
+    pi.on("message_end" as any, (event: unknown, _ctx: SessionCtx) => {
+      const text = assistantText(record(event).message);
+      if (text.trim()) lastReply = clipped(text, 2048);
+    });
+  } catch {}
+  pi.on("agent_end", (_event, ctx) => {
     if (!settles) emit((turn = "stop"), ctx);
-  }});
+  });
   pi.on("session_shutdown", (_event, ctx) => emit("session-end", ctx));
   // Last, and guarded: the three above already worked, so a Pi build that
   // rejects this event name must not take them — or the whole extension —
   // down with it.
-  try {{
+  try {
     pi.on("session_start", (_event, ctx) => emit("session-start", ctx));
-  }} catch {{}}
+  } catch {}
+  try {
+    pi.on("tool_execution_start" as any, (event: unknown, ctx: SessionCtx) => {
+      const ev = record(event);
+      const tool = clipped(ev.toolName ?? ev.tool_name, 200);
+      const summary = safeSummary(ev.args ?? ev.arguments ?? ev.input);
+      emit("tool-start", ctx, {
+        tool_name: tool || undefined,
+        tool_summary: summary || undefined,
+      });
+    });
+  } catch {}
+  try {
+    pi.on("tool_execution_end" as any, (event: unknown, ctx: SessionCtx) => {
+      const ev = record(event);
+      const tool = clipped(ev.toolName ?? ev.tool_name, 200);
+      const summary = clipped(ev.error ?? ev.summary, 1024);
+      emit("tool-end", ctx, {
+        tool_name: tool || undefined,
+        tool_summary: summary || undefined,
+      });
+    });
+  } catch {}
   // Pi-only: Oh My Pi may not expose the UI-prompt hooks, so each one is
   // guarded on its own — a fork that rejects the event name must not take the
   // rest of the bridge down with it. Without these the pane never reports
   // "waiting for you" while a dialog is open, and the event vocabulary already
   // carries question-asked / permission-request for exactly that.
-  try {{
-    pi.on("ui_prompt_start", (event, ctx) => {{
-      emit(event.kind === "confirm" ? "permission-request" : "question-asked", ctx);
-    }});
-  }} catch {{}}
+  try {
+    pi.on("ui_prompt_start", (event, ctx) => {
+      const ev = record(event);
+      const tool = clipped(ev.toolName ?? ev.tool_name, 200);
+      const raw = ev.summary ?? ev.message ?? ev.title ?? ev.prompt;
+      const summary =
+        clipped(raw, 1024) ||
+        (tool ? clipped(`${tool}: ${safeSummary(ev.args ?? ev.input)}`, 1024) : "");
+      emit(ev.kind === "confirm" ? "permission-request" : "question-asked", ctx, {
+        tool_name: tool || undefined,
+        summary: summary || undefined,
+      });
+    });
+  } catch {}
   // The dialog closed: restore what it interrupted. Not a blanket
   // prompt-submit — Pi also prompts while idle (/model, a command's select),
   // and that would leave a finished pane reading "working" with no turn to
   // ever end it.
-  try {{
+  try {
     pi.on("ui_prompt_end", (_event, ctx) => emit(turn, ctx));
-  }} catch {{}}
-  try {{
-    pi.on("agent_settled" as any, (_event: unknown, ctx: SessionCtx) => {{
+  } catch {}
+  try {
+    pi.on("agent_settled" as any, (_event: unknown, ctx: SessionCtx) => {
       settles = true;
-      emit((turn = "stop"), ctx);
-    }});
-  }} catch {{}}
+      const reply = lastReply;
+      lastReply = "";
+      emit((turn = "stop"), ctx, reply ? { summary: reply } : undefined);
+    });
+  } catch {}
   // Oh My Pi asks before running a tool through events of its own rather
   // than Pi's UI-prompt pair, and announces its retries — which follow an
   // agent_end — where Pi does not.
-  try {{
-    pi.on("tool_approval_requested" as any, (_event: unknown, ctx: SessionCtx) =>
-      emit("permission-request", ctx),
-    );
+  try {
+    pi.on("tool_approval_requested" as any, (event: unknown, ctx: SessionCtx) => {
+      const ev = record(event);
+      const tool = clipped(ev.toolName ?? ev.tool_name ?? ev.name, 200);
+      const raw = ev.summary ?? ev.message;
+      const summary =
+        clipped(raw, 1024) ||
+        (tool ? clipped(`${tool}: ${safeSummary(ev.args ?? ev.input)}`, 1024) : "");
+      emit("permission-request", ctx, {
+        tool_name: tool || undefined,
+        summary: summary || undefined,
+      });
+    });
     pi.on("tool_approval_resolved" as any, (_event: unknown, ctx: SessionCtx) => emit(turn, ctx));
     pi.on("auto_retry_start" as any, (_event: unknown, ctx: SessionCtx) =>
       emit((turn = "prompt-submit"), ctx),
     );
-  }} catch {{}}
-}}
+  } catch {}
+}
 "#
-    ))
+        .replace("__SLUG__", slug)
+        .replace("__PACKAGE__", package)
+        .replace("__EXE__", &exe),
+    )
 }
 
 #[cfg(test)]
@@ -3041,6 +3391,287 @@ mod tests {
     }
 
     #[test]
+    fn pi_bridge_reports_summary_fields_without_transcript_or_raw_args() {
+        let prompt = "é".repeat(3000);
+        let payload = serde_json::json!({
+            "session_id": "pi-session",
+            "mode": "json",
+            "agent_pid": 4321,
+            "prompt": prompt,
+            "transcript_path": "/secret/transcript.jsonl",
+            "agent_end": { "messages": [{ "content": "TRANSCRIPT_SECRET" }] },
+            "env": { "TOKEN": "ENV_SECRET" },
+        });
+        let body = build_hook_body("pi", "prompt-submit", &payload.to_string());
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["mode"], "json");
+        assert_eq!(parsed["agent_pid"], 4321);
+        assert_eq!(parsed["session_id"], "pi-session");
+        let prompt = parsed["prompt"].as_str().expect("clipped prompt");
+        assert!(prompt.len() <= 4096);
+        assert!(prompt.len() >= 4094);
+        assert!(!body.contains("TRANSCRIPT_SECRET"));
+        assert!(!body.contains("ENV_SECRET"));
+        assert!(parsed.get("messages").is_none());
+        assert!(parsed.get("transcript_path").is_none());
+        assert!(parsed.get("env").is_none());
+
+        let summary = "é".repeat(400);
+        let tool_payload = serde_json::json!({
+            "agent_pid": 4321,
+            "toolName": "bash".repeat(30),
+            "args": { "command": "RAW_INPUT_SECRET" },
+            "tool_input": { "command": "RAW_INPUT_SECRET" },
+            "tool_summary": summary,
+        });
+        let tool_body = build_hook_body("pi", "tool-start", &tool_payload.to_string());
+        let tool: serde_json::Value = serde_json::from_str(&tool_body).unwrap();
+        assert!(tool["tool_name"].as_str().unwrap().chars().count() <= 100);
+        let clipped = tool["tool_summary"].as_str().unwrap();
+        assert!(clipped.len() <= 512);
+        assert!(clipped.len() >= 510);
+        assert!(tool["summary"].is_string());
+        assert!(!tool_body.contains("RAW_INPUT_SECRET"));
+        assert!(tool.get("tool_input").is_none());
+        assert!(tool.get("args").is_none());
+
+        let claude_tool = build_hook_body(
+            "claude",
+            "tool-start",
+            &serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "cargo test", "token": "RAW_INPUT_SECRET" },
+            })
+            .to_string(),
+        );
+        let claude_tool: serde_json::Value = serde_json::from_str(&claude_tool).unwrap();
+        assert_eq!(claude_tool["tool_name"], "Bash");
+        assert_eq!(claude_tool["tool_summary"], "cargo test");
+        assert_eq!(claude_tool["summary"], "cargo test");
+        assert!(!claude_tool.to_string().contains("RAW_INPUT_SECRET"));
+
+        let reply = serde_json::json!({
+            "summary": "r".repeat(700),
+            "agent_pid": 4321,
+            "agent_end": { "messages": ["DROP"] },
+        });
+        let reply_body = build_hook_body("pi", "stop", &reply.to_string());
+        let reply_value: serde_json::Value = serde_json::from_str(&reply_body).unwrap();
+        assert_eq!(reply_value["summary"].as_str().unwrap().len(), 512);
+        assert!(!reply_body.contains("DROP"));
+        assert!(!reply_body.contains("messages"));
+    }
+
+    #[test]
+    fn claude_subagent_fields_map_and_preserve_pane_fields() {
+        let payload = serde_json::json!({
+            "session_id": "s-1",
+            "source": "startup",
+            "permission_mode": "plan",
+            "model": "claude-opus-5-5",
+            "effort": { "level": "high" },
+            "agent_id": "agent-001",
+            "agent_type": "Explore",
+            "isSidechain": true,
+            "CLAUDE_PID": "4242",
+            "tool_name": "Read",
+            "tool_summary": "x".repeat(600),
+            "tool_input": { "secret": "RAW_TOOL_INPUT_SECRET" },
+            "transcript_path": "/secret/transcript",
+            "last_assistant_message": "y".repeat(600),
+            "agent_end": { "messages": ["DROP"] },
+        });
+        let body = build_hook_body("claude", "subagent-start", &payload.to_string());
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["agent_id"], "agent-001");
+        assert_eq!(parsed["agent_type"], "Explore");
+        assert_eq!(parsed["is_sidechain"], true);
+        assert_eq!(parsed["isSidechain"], true);
+        assert_eq!(parsed["agent_pid"], 4242);
+        assert_eq!(parsed["source"], "startup");
+        assert_eq!(parsed["permission_mode"], "plan");
+        assert_eq!(parsed["model"], "claude-opus-5-5");
+        assert_eq!(parsed["effort"], "high");
+        assert_eq!(parsed["tool_name"], "Read");
+        assert_eq!(parsed["tool_summary"].as_str().unwrap().len(), 512);
+        assert_eq!(parsed["summary"].as_str().unwrap().len(), 512);
+        assert!(!body.contains("RAW_TOOL_INPUT_SECRET"));
+        assert!(!body.contains("DROP"));
+        assert!(parsed.get("tool_input").is_none());
+        assert!(parsed.get("transcript_path").is_none());
+        assert!(parsed.get("messages").is_none());
+
+        assert_eq!(
+            hook_agent_pid_from("claude", &serde_json::json!({}), || Some("5151".into())),
+            Some(5151)
+        );
+        assert_eq!(
+            hook_agent_pid_from("pi", &serde_json::json!({}), || Some("5151".into())),
+            None
+        );
+        assert_eq!(
+            hook_agent_pid_from(
+                "claude",
+                &serde_json::json!({ "CLAUDE_PID": "6161" }),
+                || None
+            ),
+            Some(6161)
+        );
+    }
+
+    #[test]
+    fn trace_env_values_suppress_hooks() {
+        use std::ffi::OsStr;
+        for value in ["1", "true", " TRUE "] {
+            assert!(trace_value_suppresses(OsStr::new(value)), "{value}");
+        }
+        for value in ["0", "false", "", "yes"] {
+            assert!(!trace_value_suppresses(OsStr::new(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn hook_runner_returns_immediately_when_traced() {
+        const CHILD_ENV: &str = "TTY7_TEST_HOOK_TRACED_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            run_agent_hook("claude", "stop");
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "core::agent_hooks::tests::hook_runner_returns_immediately_when_traced",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(TTY7_ENV_MARKER, "1")
+            .env(TTY7_TRACED_ENV, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn traced hook child");
+        // Keep the pipe open: without the early return the hook blocks reading
+        // stdin until EOF instead of exiting at once.
+        let _stdin = child.stdin.take();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("traced hook runner did not return before reading stdin");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn claude_subagent_hooks_install_and_old_installs_are_outdated() {
+        let host = FakeRemote::shared();
+        let base =
+            std::env::temp_dir().join(format!("tty7-claude-subagent-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = HookTarget::remote(&*host, base.clone());
+        let path = HookAgent::Claude.target_path(&target);
+        install_hooks(&target, HookAgent::Claude).expect("install succeeds");
+        assert_eq!(
+            hooks_state(&target, HookAgent::Claude),
+            HooksState::Installed
+        );
+        let installed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (hook, sentinel) in [
+            ("SubagentStart", "subagent-start"),
+            ("SubagentStop", "subagent-stop"),
+        ] {
+            let command = target.hook_command(HookAgent::Claude, sentinel);
+            assert!(
+                installed["hooks"][hook]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        marker_command(entry, "agent-hook claude") == Some(command.as_str())
+                    }),
+                "{hook} carries the tty7 hook"
+            );
+        }
+
+        // A pre-Phase-2c installation has none of the subagent hooks.
+        let mut old = installed.clone();
+        old["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SubagentStart");
+        old["hooks"].as_object_mut().unwrap().remove("SubagentStop");
+        std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        assert_eq!(
+            hooks_state(&target, HookAgent::Claude),
+            HooksState::Outdated
+        );
+        install_hooks(&target, HookAgent::Claude).expect("reinstall succeeds");
+        assert_eq!(
+            hooks_state(&target, HookAgent::Claude),
+            HooksState::Installed
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pi_bridge_carries_child_fields_and_events() {
+        let host = FakeRemote::shared();
+        let target = HookTarget::remote(&*host, PathBuf::from("/home/me"));
+        let bridge = pi_extension_ts(&target, HookAgent::Pi).expect("pi bridge builds");
+        for needle in [
+            "process.pid",
+            "agent_pid",
+            "mode",
+            "before_agent_start",
+            "tool_execution_start",
+            "tool_execution_end",
+            "tool_name",
+            "tool_summary",
+            "summary",
+            "message_end",
+            "agent_settled",
+            "session_shutdown",
+            "ui_prompt_start",
+            "ui_prompt_end",
+            "lastReply",
+        ] {
+            assert!(bridge.contains(needle), "pi bridge contains {needle}");
+        }
+        assert!(
+            !bridge.contains("messages"),
+            "the bridge never forwards Pi transcript messages"
+        );
+        assert!(
+            !bridge.contains("transcript"),
+            "the bridge never forwards a transcript"
+        );
+        let host = FakeRemote::shared();
+        let base =
+            std::env::temp_dir().join(format!("tty7-pi-template-outdated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = HookTarget::remote(&*host, base.clone());
+        let path = HookAgent::Pi.target_path(&target);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let expected = pi_extension_ts(&target, HookAgent::Pi).expect("pi bridge builds");
+        let old = expected.replace("before_agent_start", "old_before_agent_start");
+        assert_ne!(old, expected);
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(hooks_state(&target, HookAgent::Pi), HooksState::Outdated);
+        assert_eq!(refresh_hooks(&target), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(hooks_state(&target, HookAgent::Pi), HooksState::Installed);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_long_message_is_cut_on_a_character_boundary() {
         let ev = round_trip(
             "gemini",
@@ -3203,7 +3834,9 @@ mod tests {
             .chain(GROK_HOOK_EVENTS.iter().map(|(_, e, _)| *e))
             // Never sent as itself: `effective_event` turns it into a real
             // kind or drops it (`tool_start_only_speaks_for_question_tools`).
-            .filter(|e| *e != "tool-start")
+            // Claude's new subagent events are routed in Phase 2d; the pane
+            // parser does not know them yet.
+            .filter(|e| !matches!(*e, "tool-start" | "subagent-start" | "subagent-stop"))
             .collect();
         events.extend([
             "prompt-submit",
