@@ -12,13 +12,12 @@ use gpui::{AnyElement, App, Context, Window, div, prelude::*, px, rems};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
     ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry,
-    AgentSessionSummary, ParentRef, SessionGroup, SessionOutcome, SessionPhase, WaitingKind,
-    normalize_agent_key, normalize_agent_session_event, normalize_error_message, normalize_prompt,
-    normalize_reply, normalize_title, sanitize_single_line,
+    AgentSessionSummary, ParentRef, SessionOutcome, SessionPhase, WaitingKind, normalize_agent_key,
+    normalize_agent_session_event, normalize_error_message, normalize_prompt, normalize_reply,
+    normalize_title, sanitize_single_line,
 };
 use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
 
-use crate::core::group_key::{AutoKey, GroupKey, WorkspaceGroups};
 use crate::core::session::WorkspaceStore;
 use crate::ui::agent_session_data::{
     AgentSessionLogAvailability, AgentSessionLogStatus, CachedAgentSessionLog,
@@ -308,45 +307,6 @@ pub(crate) fn capabilities_label(summary: &AgentSessionSummary) -> String {
         t(L10nKey::AgentSessionCapabilityInput),
         yes_no(summary.capabilities.input_channel),
     )
-}
-
-/// Where a virtual session's sidebar row belongs, using the same group rules
-/// as tab rows: an explicit pinned group wins; otherwise auto grouping derives
-/// the SSH host or repo group from the session metadata.
-pub(crate) fn virtual_session_group_key(
-    summary: &AgentSessionSummary,
-    groups: &WorkspaceGroups,
-    auto_grouping: bool,
-) -> Option<GroupKey> {
-    if let Some(SessionGroup::Pinned { id }) = &summary.group
-        && groups.contains(*id)
-    {
-        return Some(GroupKey::Pinned(*id));
-    }
-    if !auto_grouping {
-        return None;
-    }
-    let project_auto = || {
-        summary
-            .project_root
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| AutoKey::Repo(PathBuf::from(root)))
-    };
-    let auto = match &summary.group {
-        Some(SessionGroup::SshHost { host }) if !host.trim().is_empty() => {
-            Some(AutoKey::SshHost(host.clone()))
-        }
-        Some(SessionGroup::Repo { root }) if !root.trim().is_empty() => {
-            Some(AutoKey::Repo(PathBuf::from(root)))
-        }
-        Some(SessionGroup::SshHost { .. })
-        | Some(SessionGroup::Repo { .. })
-        | Some(SessionGroup::Pinned { .. })
-        | None => project_auto(),
-    };
-    auto.map(GroupKey::Auto)
 }
 
 pub(crate) fn dismiss_blocker(
@@ -1189,10 +1149,13 @@ fn action_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::group_key::{AutoKey, GroupKey, WorkspaceGroups};
     use crate::ui::agent_session_data::{AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogController};
+    use crate::ui::tab_sidebar::virtual_session_group_key;
     use std::time::Instant;
     use tty7_core::core::agent_session::{
-        MAX_AGENT_SESSION_PROMPT_BYTES, ReportedBy, SessionCapabilities, WaitingSummary,
+        MAX_AGENT_SESSION_PROMPT_BYTES, ReportedBy, SessionCapabilities, SessionGroup,
+        WaitingSummary,
     };
     use tty7_core::core::session::WorkspaceId;
 

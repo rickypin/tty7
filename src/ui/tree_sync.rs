@@ -3347,6 +3347,7 @@ impl Tty7App {
         let index_of = |tabs: &[crate::ui::app::Tab], id: TabId| {
             tabs.iter().position(|t| t.tree_id.get() == id)
         };
+        let mut notify = true;
         let applied = match delta {
             LayoutDelta::WorkspaceCreated { .. }
             | LayoutDelta::WorkspaceTouched { .. }
@@ -3355,10 +3356,12 @@ impl Tty7App {
             | LayoutDelta::Unknown => true,
             LayoutDelta::AgentSessionChanged { session } => {
                 self.on_agent_session_summary_changed(session, cx);
+                notify = false;
                 true
             }
             LayoutDelta::AgentSessionRemoved { id } => {
                 self.on_agent_session_removed(*id, cx);
+                notify = false;
                 true
             }
             // Unreachable: `on_layout_delta` hands a deletion to
@@ -3450,7 +3453,9 @@ impl Tty7App {
                 }
             }
         };
-        cx.notify();
+        if notify {
+            cx.notify();
+        }
         applied
     }
 

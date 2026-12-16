@@ -1178,6 +1178,10 @@ pub struct Tty7App {
     /// there leaves its pinned group, and an auto group's header lifted
     /// above it is pinned.
     pub(crate) sidebar_divider: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Pinned virtual-session subtrees folded shut in this window. Keyed by
+    /// the parent tab or virtual session, never persisted in the machine tree.
+    pub(crate) sidebar_virtual_collapsed:
+        RefCell<std::collections::HashSet<crate::ui::tab_sidebar::VirtualCollapseKey>>,
     /// This workspace's pinned groups and folds, as the machine tree holds
     /// them. Adopted from every pull and every `GroupsChanged`, and pushed
     /// back as one `WorkspaceSetGroups` whenever this window edits it.
@@ -1852,6 +1856,7 @@ impl Tty7App {
             sidebar_slots: Rc::new(RefCell::new(Vec::new())),
             sidebar_group_slots: Rc::new(RefCell::new(Vec::new())),
             sidebar_divider: Rc::new(Cell::new(None)),
+            sidebar_virtual_collapsed: RefCell::new(std::collections::HashSet::new()),
             sidebar_groups: Default::default(),
             pane_area: Rc::new(Cell::new(None)),
             sidebar_search,
@@ -2417,6 +2422,7 @@ impl Tty7App {
         if session.workspace != WorkspaceStore::machine_workspace(cx, self.workspace) {
             return;
         }
+        let selected = self.main_selection == MainSelection::AgentSession(session.id);
         let availability = self.agent_session_log_availability(cx);
         let scheduled = self.agent_session_logs.summary_changed(
             session.id,
@@ -2427,12 +2433,17 @@ impl Tty7App {
         if scheduled {
             self.spawn_agent_session_log_timer(cx);
         }
-        cx.notify();
+        // A summary delta for this workspace changes the sidebar row when the
+        // feature is available; in the unsupported state it is invisible
+        // unless it also touches the selected detail/log state.
+        if scheduled || selected || availability != AgentSessionLogAvailability::Unsupported {
+            cx.notify();
+        }
     }
 
     pub(crate) fn on_agent_session_removed(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
         let was_selected = self.main_selection == MainSelection::AgentSession(id);
-        self.agent_session_logs.session_removed(id);
+        let changed = self.agent_session_logs.session_removed(id);
         if was_selected {
             // Removal clears the selection without activating another tab or
             // moving focus; the active tab is whatever it already was.
@@ -2440,7 +2451,15 @@ impl Tty7App {
             self.agent_session_scroll
                 .set_offset(gpui::point(px(0.), px(0.)));
         }
-        cx.notify();
+        // The sidebar draws retained summaries whenever the feature is
+        // available, so a removed row still needs a repaint even when it was
+        // neither selected nor holding cached log state.
+        if was_selected
+            || changed
+            || crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace)
+        {
+            cx.notify();
+        }
     }
 
     fn spawn_agent_session_log_timer(&mut self, cx: &mut Context<Self>) {
@@ -15320,7 +15339,7 @@ mod agent_session_selection_tests {
         AgentSessionSummary, ReportedBy, SessionCapabilities, SessionPhase,
     };
     use tty7_core::core::cli_agent::AgentStatus;
-    use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::core::machine::{LayoutDelta, Machine, Workspace};
     use tty7_core::host::HostId;
 
     fn summary(
@@ -15517,6 +15536,66 @@ mod agent_session_selection_tests {
             assert_eq!(app.active, 1);
             assert_eq!(app.tabs.len(), 2);
             assert_eq!(app.agent_session_logs.cache_len(), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn an_external_active_tab_delta_clears_virtual_selection(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let session = summary(ws, 10, 1, 1);
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![session.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(session.id, cx));
+            assert_eq!(app.active, 0);
+            // Another client switching the active tab lands as a layout delta,
+            // not through this window's activate().
+            app.apply_layout_delta(
+                &LayoutDelta::ActiveTabChanged { tab: tab_ids[1] },
+                window,
+                cx,
+            );
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(app.agent_session_log_status(), &AgentSessionLogStatus::Idle);
+            assert!(app.cached_agent_session_log(session.id).is_none());
+
+            // Even a delta naming the already-active tab returns selection to
+            // that tab instead of leaving the virtual row selected.
+            assert!(app.select_agent_session(session.id, cx));
+            app.apply_layout_delta(
+                &LayoutDelta::ActiveTabChanged { tab: tab_ids[1] },
+                window,
+                cx,
+            );
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
         });
     }
 }

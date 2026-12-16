@@ -218,6 +218,30 @@ impl LocalLink {
     }
 }
 
+#[cfg(all(test, unix))]
+impl LocalLink {
+    /// Install a live in-process control link that negotiated virtual agent
+    /// sessions, without starting the reconnect pump or touching a daemon.
+    pub(crate) fn install_test_agent_sessions_link(cx: &mut App) -> tempfile::TempDir {
+        use tty7_core::daemon::control::ControlHello;
+        use tty7_core::host::local::LocalHost;
+        use tty7_core::host::server::{Services, serve_with};
+
+        let dir = tempfile::tempdir().expect("temp machine store");
+        let store = tty7_core::core::machine::MachineStore::open(dir.path());
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        std::thread::spawn(move || {
+            let _ = serve_with(server, LocalHost::new(), Services::with_machine(store));
+        });
+        let hello = ControlHello::gui("agent-session-test", "agent-session-test-host");
+        let client = Arc::new(
+            ControlClient::over_unix(client, &hello, Box::new(|_| {})).expect("control hello"),
+        );
+        Self::set_client_for_test(cx, client);
+        dir
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Workspace claims
 //
