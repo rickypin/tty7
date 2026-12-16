@@ -79,6 +79,10 @@ pub struct HookPayload {
     pub summary: Option<String>,
     pub prompt_text: Option<String>,
     pub prompt: Option<AgentPrompt>,
+    /// Opaque daemon-bound decision request id minted by the hook bridge.
+    pub request_id: Option<String>,
+    /// The hook bridge can wait for an allow/deny decision through this hook.
+    pub decision_via_hook: bool,
 }
 
 fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -251,6 +255,13 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
     readout.permission_mode = str_field(&value, &["permission_mode"]).map(str::to_string);
     readout.model = str_field(&value, &["model"]).map(str::to_string);
     readout.effort = str_field(&value, &["effort"]).map(str::to_string);
+    let request_id = str_field(&value, &["request_id"])
+        .map(|text| crate::core::agent_session::sanitize_single_line(text, usize::MAX))
+        .filter(|text| !text.is_empty());
+    let decision_via_hook = value
+        .get("decision_via_hook")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     Ok(HookPayload {
         agent_key,
@@ -272,6 +283,8 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         summary,
         prompt_text,
         prompt,
+        request_id,
+        decision_via_hook,
     })
 }
 
@@ -558,9 +571,13 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
     let mut kind = default_kind;
     let mut summary = None;
     let mut fallback_tool = None;
-    let mut request_id = None;
+    // The bridge's opaque decision id wins over the prompt id (which can be a
+    // tool_use_id shared with other reports); old emitters keep the prompt id.
+    let mut request_id = payload.request_id.clone();
     if let Some(prompt) = &payload.prompt {
-        request_id = Some(prompt.id.clone());
+        if request_id.is_none() {
+            request_id = Some(prompt.id.clone());
+        }
         match &prompt.kind {
             AgentPromptKind::Question { questions } => {
                 kind = WaitingKind::Question;
@@ -1111,5 +1128,50 @@ mod tests {
             normalize_external_sub_id(identity.external_sub_id.as_deref()).unwrap(),
             identity.external_sub_id
         );
+    }
+
+    #[test]
+    fn payload_parser_reads_decision_request_id_and_flag_tolerantly() {
+        let payload = parse_hook_payload(
+            br#"{"event":"permission-request","agent":"claude","request_id":"req_1-2","decision_via_hook":true,"prompt":{"id":"toolu_1","kind":"permission","tool":"Bash","summary":"ls"}}"#,
+        )
+        .unwrap();
+        assert!(payload.decision_via_hook);
+        assert_eq!(payload.request_id.as_deref(), Some("req_1-2"));
+        let plan = plan_hook_session(&payload);
+        match plan {
+            HookSessionPlan::Events { events, .. } => {
+                assert!(
+                    events.iter().any(|event| matches!(
+                        event,
+                        AgentSessionEventKind::Waiting {
+                            kind: WaitingKind::Permission,
+                            request_id: Some(id),
+                            ..
+                        } if id == "req_1-2"
+                    )),
+                    "bridge request id wins over prompt id: {events:?}"
+                );
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    AgentSessionEventKind::Waiting { request_id: Some(id), .. } if id == "toolu_1"
+                )));
+            }
+            other => panic!("expected events, got {other:?}"),
+        }
+
+        // Unknown shapes keep old fail-closed defaults: false flag and no id.
+        let old = parse_hook_payload(
+            br#"{"event":"permission-request","agent":"claude","prompt":{"id":"toolu_2","kind":"permission","tool":"Bash","summary":"ls"}}"#,
+        )
+        .unwrap();
+        assert!(!old.decision_via_hook);
+        assert_eq!(old.request_id, None);
+        let spaced = parse_hook_payload(
+            br#"{"event":"permission-request","agent":"claude","request_id":"  req 3  ","decision_via_hook":"yes"}"#,
+        )
+        .unwrap();
+        assert_eq!(spaced.request_id.as_deref(), Some("req 3"));
+        assert!(!spaced.decision_via_hook);
     }
 }

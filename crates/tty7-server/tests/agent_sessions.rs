@@ -618,6 +618,16 @@ fn old_connection_receives_no_new_variants_and_never_limit_exceeded() {
     };
     assert_ne!(raw_start.kind, WireErrorKind::LimitExceeded);
     assert_eq!(raw_start.kind, WireErrorKind::InvalidInput);
+    let raw_decision = match old.call(ControlRequest::AgentSessionDecision {
+        id: AgentSessionId::new(),
+        request_id: "req-old".into(),
+        decision: tty7_core::core::agent_session::AgentSessionDecision::Allow,
+    }) {
+        ControlReply::Err(e) => e,
+        other => panic!("expected decision refusal, got {other:?}"),
+    };
+    assert_eq!(raw_decision.kind, WireErrorKind::InvalidInput);
+    assert_ne!(raw_decision.kind, WireErrorKind::LimitExceeded);
     match old.call(ControlRequest::Ping) {
         ControlReply::Ok(ReplyOk::Pong) => {}
         other => panic!("old link dropped after refused request: {other:?}"),

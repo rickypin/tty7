@@ -168,6 +168,10 @@ pub mod feature {
     /// The peer supports virtual agent sessions: summaries in the machine
     /// tree and the `AgentSessionChanged`/`AgentSessionRemoved` layout deltas.
     pub const AGENT_SESSIONS: &str = "agent-sessions";
+    /// Additive allow/deny decision replies for virtual sessions. Declared only
+    /// by connections that understand the request/reply variants; mobile
+    /// gateways and other default host-RPC peers do not declare it.
+    pub const AGENT_SESSION_DECISIONS: &str = "agent-session-decisions";
 }
 
 pub use crate::host::{
@@ -177,9 +181,9 @@ pub use crate::host::{
 pub use crate::core::shells::{DetectedShell, ShellInventory};
 
 pub use crate::core::agent_session::{
-    AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, AgentSessionLogEntry,
-    AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome,
-    WaitingKind, WaitingSummary,
+    AgentSessionDecision, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
+    AgentSessionLogEntry, AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities,
+    SessionGroup, SessionOutcome, WaitingKind, WaitingSummary,
 };
 pub use crate::core::machine::{
     Axis, LayoutDelta, Machine, PaneSeed, ReopenedTab, Side, Tab, TabId,
@@ -279,6 +283,14 @@ pub enum ControlRequest {
     /// [`feature::AGENT_SESSIONS`].
     AgentSessionDismiss {
         id: AgentSessionId,
+    },
+    /// Answer one pending permission/question with allow or deny. Gated on
+    /// [`feature::AGENT_SESSION_DECISIONS`] in addition to
+    /// [`feature::AGENT_SESSIONS`].
+    AgentSessionDecision {
+        id: AgentSessionId,
+        request_id: String,
+        decision: AgentSessionDecision,
     },
 
     WatchOpen {
@@ -540,9 +552,10 @@ impl ControlRequest {
             // so a search that ran long still gets to say what it found.
             SearchContent { .. } => Duration::from_secs(30),
             Shells | AgentSessions { .. } => Duration::from_secs(20),
-            AgentSessionReport { .. } | AgentSessionLog { .. } | AgentSessionDismiss { .. } => {
-                Duration::from_secs(5)
-            }
+            AgentSessionReport { .. }
+            | AgentSessionLog { .. }
+            | AgentSessionDismiss { .. }
+            | AgentSessionDecision { .. } => Duration::from_secs(5),
             WorkspaceAttach { .. } | WorkspaceDetach { .. } => Duration::from_secs(10),
             GuiOpen { .. } => Duration::from_secs(5),
             MachineGet
@@ -617,6 +630,7 @@ pub enum ReplyOk {
     AgentSessions(Vec<crate::core::agent_history::PastSession>),
     AgentSessionReport(AgentSessionReportAck),
     AgentSessionLog(AgentSessionLogReply),
+    AgentSessionDecision(AgentSessionDecisionAck),
     Attached {
         took_over_from: Option<String>,
     },
@@ -689,6 +703,13 @@ pub struct AgentSessionLogReply {
     pub revision: u64,
     pub entries: Vec<AgentSessionLogEntry>,
     pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionDecisionAck {
+    pub id: AgentSessionId,
+    pub request_id: String,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,10 +906,22 @@ impl ControlHello {
         }
     }
 
+    pub fn with_agent_session_decisions(mut self) -> Self {
+        if !self
+            .features
+            .iter()
+            .any(|f| f == feature::AGENT_SESSION_DECISIONS)
+        {
+            self.features
+                .push(feature::AGENT_SESSION_DECISIONS.to_string());
+        }
+        self
+    }
+
     pub fn gui(client_token: impl Into<String>, client_hostname: impl Into<String>) -> Self {
         ControlHello {
             gui: true,
-            ..Self::host_rpc(client_token, client_hostname)
+            ..Self::host_rpc(client_token, client_hostname).with_agent_session_decisions()
         }
     }
 }
@@ -1215,6 +1248,10 @@ struct ClientInner {
     /// `ReadFile` of a large file would report the network as seconds slow.
     last_rtt_us: AtomicU64,
     hello: ControlHelloOk,
+    /// Features our own HELLO declared. Additive requests need both sides to
+    /// declare them, so a default host-RPC/mobile connection never sends one
+    /// just because the server advertised support.
+    declared_features: Vec<String>,
     shutdown: Option<Arc<dyn LinkShutdown>>,
     reader_done: Mutex<bool>,
     reader_exit: Condvar,
@@ -1294,6 +1331,7 @@ impl ControlClient {
             last_inbound: Mutex::new(Instant::now()),
             last_rtt_us: AtomicU64::new(0),
             hello: ok,
+            declared_features: hello.features.clone(),
             shutdown,
             reader_done: Mutex::new(false),
             reader_exit: Condvar::new(),
@@ -1313,6 +1351,12 @@ impl ControlClient {
 
     pub fn hello(&self) -> &ControlHelloOk {
         &self.inner.hello
+    }
+
+    /// Whether our own HELLO declared `name`. Additive requests require both
+    /// sides to opt in, not just the peer advertising support.
+    pub fn declared_feature(&self, name: &str) -> bool {
+        self.inner.declared_features.iter().any(|f| f == name)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1677,6 +1721,7 @@ mod tests {
                 features: Vec::new(),
                 instance: "test-instance".into(),
             },
+            declared_features: Vec::new(),
             shutdown: None,
             reader_done: Mutex::new(false),
             reader_exit: Condvar::new(),
@@ -1898,6 +1943,11 @@ mod tests {
             ControlRequest::AgentSessionDismiss {
                 id: sample_agent_session_id(),
             },
+            ControlRequest::AgentSessionDecision {
+                id: sample_agent_session_id(),
+                request_id: "req-1".into(),
+                decision: AgentSessionDecision::Allow,
+            },
             ControlRequest::AgentStates,
             ControlRequest::PaneProcs { pane_id: 7 },
             ControlRequest::Routes,
@@ -1993,6 +2043,11 @@ mod tests {
                     event: AgentSessionEventKind::Start,
                 }],
                 truncated: false,
+            })),
+            ControlReply::Ok(ReplyOk::AgentSessionDecision(AgentSessionDecisionAck {
+                id: sample_agent_session_id(),
+                request_id: "req-1".into(),
+                revision: 3,
             })),
             ControlReply::Ok(ReplyOk::Routes(vec![RouteInfo {
                 key: "me@build-box:22".into(),
@@ -2369,6 +2424,71 @@ mod tests {
         assert_eq!(
             ControlRequest::AgentSessionDismiss { id }.deadline(),
             Duration::from_secs(5)
+        );
+        let decision = ControlRequest::AgentSessionDecision {
+            id,
+            request_id: "req-1".into(),
+            decision: AgentSessionDecision::Deny,
+        };
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap(),
+            serde_json::json!({
+                "agent_session_decision": {
+                    "id": id.to_string(),
+                    "request_id": "req-1",
+                    "decision": "deny"
+                }
+            })
+        );
+        assert_eq!(decision.deadline(), Duration::from_secs(5));
+        assert_eq!(
+            serde_json::to_value(ReplyOk::AgentSessionDecision(AgentSessionDecisionAck {
+                id,
+                request_id: "req-1".into(),
+                revision: 4,
+            }))
+            .unwrap(),
+            serde_json::json!({
+                "agent_session_decision": {
+                    "id": id.to_string(),
+                    "request_id": "req-1",
+                    "revision": 4
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn decision_feature_is_opt_in_for_control_hellos() {
+        assert_eq!(feature::AGENT_SESSION_DECISIONS, "agent-session-decisions");
+        let rpc = ControlHello::host_rpc("tok", "laptop");
+        assert!(rpc.features.iter().any(|f| f == feature::AGENT_SESSIONS));
+        assert!(
+            !rpc.features
+                .iter()
+                .any(|f| f == feature::AGENT_SESSION_DECISIONS),
+            "default host_rpc/mobile peers do not declare decision forwarding"
+        );
+        let enabled = ControlHello::host_rpc("tok", "laptop").with_agent_session_decisions();
+        assert_eq!(
+            enabled
+                .features
+                .iter()
+                .filter(|f| *f == feature::AGENT_SESSION_DECISIONS)
+                .count(),
+            1
+        );
+        assert_eq!(
+            enabled.clone().with_agent_session_decisions(),
+            enabled,
+            "builder is idempotent"
+        );
+        let gui = ControlHello::gui("tok", "desktop");
+        assert!(gui.gui);
+        assert!(
+            gui.features
+                .iter()
+                .any(|f| f == feature::AGENT_SESSION_DECISIONS)
         );
     }
 
@@ -3020,6 +3140,14 @@ mod tests {
             (
                 R::AgentSessionDismiss {
                     id: sample_agent_session_id(),
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionDecision {
+                    id: sample_agent_session_id(),
+                    request_id: "req-1".into(),
+                    decision: AgentSessionDecision::Allow,
                 },
                 s(5),
             ),

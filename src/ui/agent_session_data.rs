@@ -10,8 +10,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use tty7_core::core::agent_session::{
-    AgentSessionId, AgentSessionLogEntry, MAX_AGENT_SESSION_LOG_BYTES,
-    MAX_AGENT_SESSION_LOG_ENTRIES, agent_session_log_bytes,
+    AgentSessionDecision, AgentSessionId, AgentSessionLogEntry, AgentSessionSummary,
+    MAX_AGENT_SESSION_LOG_BYTES, MAX_AGENT_SESSION_LOG_ENTRIES, agent_session_log_bytes,
 };
 
 use crate::ui::i18n::{L10nKey, t, t_fmt};
@@ -657,6 +657,191 @@ fn sanitize_entries(mut entries: Vec<AgentSessionLogEntry>) -> (Vec<AgentSession
     (entries, dropped)
 }
 
+/// A decision the detail view sent and is waiting to see reflected in the
+/// daemon's summary. No optimistic summary mutation happens here: `Sent` only
+/// means the daemon accepted the reply; `Resolved` only arrives from a summary
+/// delta whose waiting request moved on or cleared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AgentSessionDecisionStatus {
+    Sending {
+        decision: AgentSessionDecision,
+    },
+    Sent {
+        decision: AgentSessionDecision,
+    },
+    Failed {
+        decision: AgentSessionDecision,
+        timed_out: bool,
+        message: String,
+    },
+    Gone {
+        decision: AgentSessionDecision,
+    },
+    Resolved {
+        decision: AgentSessionDecision,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecisionAttempt {
+    token: u64,
+    id: AgentSessionId,
+    request_id: String,
+    decision: AgentSessionDecision,
+    status: AgentSessionDecisionStatus,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AgentSessionDecisionController {
+    attempt: Option<DecisionAttempt>,
+    next_token: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl AgentSessionDecisionController {
+    /// Start one decision send. A second click while the same request is
+    /// sending or sent is refused; a failed request may be retried.
+    pub(crate) fn begin(
+        &mut self,
+        id: AgentSessionId,
+        request_id: &str,
+        decision: AgentSessionDecision,
+    ) -> Option<u64> {
+        if let Some(attempt) = &self.attempt
+            && attempt.id == id
+            && attempt.request_id == request_id
+            && matches!(
+                attempt.status,
+                AgentSessionDecisionStatus::Sending { .. }
+                    | AgentSessionDecisionStatus::Sent { .. }
+                    | AgentSessionDecisionStatus::Gone { .. }
+                    | AgentSessionDecisionStatus::Resolved { .. }
+            )
+        {
+            return None;
+        }
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = self.next_token;
+        self.attempt = Some(DecisionAttempt {
+            token,
+            id,
+            request_id: request_id.to_string(),
+            decision,
+            status: AgentSessionDecisionStatus::Sending { decision },
+        });
+        Some(token)
+    }
+
+    /// The daemon accepted the reply; completion is still pending a summary
+    /// delta that clears or replaces the waiting request.
+    pub(crate) fn acknowledge(&mut self, token: u64) -> bool {
+        let Some(attempt) = &mut self.attempt else {
+            return false;
+        };
+        if attempt.token != token
+            || !matches!(attempt.status, AgentSessionDecisionStatus::Sending { .. })
+        {
+            return false;
+        }
+        attempt.status = AgentSessionDecisionStatus::Sent {
+            decision: attempt.decision,
+        };
+        true
+    }
+
+    /// A failed host call. `NotFound` is the daemon saying the request expired
+    /// or another client resolved it first; `TimedOut` keeps its own wording.
+    pub(crate) fn fail(&mut self, token: u64, error: &io::Error) -> bool {
+        let Some(attempt) = &mut self.attempt else {
+            return false;
+        };
+        if attempt.token != token
+            || !matches!(attempt.status, AgentSessionDecisionStatus::Sending { .. })
+        {
+            return false;
+        }
+        attempt.status = if error.kind() == io::ErrorKind::NotFound {
+            AgentSessionDecisionStatus::Gone {
+                decision: attempt.decision,
+            }
+        } else {
+            AgentSessionDecisionStatus::Failed {
+                decision: attempt.decision,
+                timed_out: error.kind() == io::ErrorKind::TimedOut,
+                message: error.to_string(),
+            }
+        };
+        true
+    }
+
+    /// Reconcile with an authoritative summary delta. When the waiting request
+    /// is gone or replaced, a sending/sent attempt becomes `Resolved`; any
+    /// query for a new request id starts from a clean state.
+    pub(crate) fn summary_changed(&mut self, summary: &AgentSessionSummary) -> bool {
+        let Some(attempt) = &mut self.attempt else {
+            return false;
+        };
+        if attempt.id != summary.id {
+            return false;
+        }
+        let still_waiting = matches!(
+            summary.phase,
+            tty7_core::core::agent_session::SessionPhase::Starting
+                | tty7_core::core::agent_session::SessionPhase::Running
+        ) && summary.status == tty7_core::core::cli_agent::AgentStatus::Waiting
+            && summary
+                .waiting
+                .as_ref()
+                .and_then(|waiting| waiting.request_id.as_deref())
+                == Some(attempt.request_id.as_str());
+        if still_waiting {
+            return false;
+        }
+        if matches!(
+            attempt.status,
+            AgentSessionDecisionStatus::Sending { .. } | AgentSessionDecisionStatus::Sent { .. }
+        ) {
+            attempt.status = AgentSessionDecisionStatus::Resolved {
+                decision: attempt.decision,
+            };
+            return true;
+        }
+        false
+    }
+
+    /// The status to render for `(id, request_id)`, if an attempt applies.
+    pub(crate) fn status_for(
+        &self,
+        id: AgentSessionId,
+        request_id: &str,
+    ) -> Option<&AgentSessionDecisionStatus> {
+        self.attempt
+            .as_ref()
+            .filter(|attempt| attempt.id == id && attempt.request_id == request_id)
+            .map(|attempt| &attempt.status)
+    }
+
+    pub(crate) fn session_removed(&mut self, id: AgentSessionId) -> bool {
+        if self
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.id == id)
+        {
+            self.attempt = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn deselect(&mut self) -> bool {
+        self.attempt.take().is_some()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.attempt = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,5 +1369,152 @@ mod tests {
         assert!(agent_session_log_bytes(&cached.entries) <= MAX_AGENT_SESSION_LOG_BYTES);
         assert!(cached.truncated);
         assert!(cached.older_entries_dropped());
+    }
+
+    fn decision_summary(
+        id: AgentSessionId,
+        request_id: Option<&str>,
+        waiting: bool,
+    ) -> AgentSessionSummary {
+        let waiting_summary = waiting.then(|| tty7_core::core::agent_session::WaitingSummary {
+            kind: tty7_core::core::agent_session::WaitingKind::Permission,
+            summary: Some("Bash".into()),
+            request_id: request_id.map(str::to_string),
+            since_ms: 1,
+        });
+        AgentSessionSummary {
+            id,
+            workspace: tty7_core::core::session::WorkspaceId::new(),
+            parent: None,
+            agent: "claude".into(),
+            title: "decision".into(),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: tty7_core::core::agent_session::SessionPhase::Running,
+            status: if waiting {
+                tty7_core::core::cli_agent::AgentStatus::Waiting
+            } else {
+                tty7_core::core::cli_agent::AgentStatus::Working
+            },
+            outcome: None,
+            current: None,
+            waiting: waiting_summary,
+            created_at: 1,
+            started_at: Some(1),
+            last_activity_at: 1,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: true,
+            capabilities: tty7_core::core::agent_session::SessionCapabilities {
+                decision_via_hook: true,
+                input_channel: false,
+            },
+            reported_by: tty7_core::core::agent_session::ReportedBy::Hook,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn decision_controller_never_completes_optimistically_and_handles_every_outcome() {
+        let mut controller = AgentSessionDecisionController::default();
+        let session = id(30);
+        let request_id = "req-ui-1";
+        let token = controller
+            .begin(session, request_id, AgentSessionDecision::Allow)
+            .expect("first attempt starts");
+        assert!(matches!(
+            controller.status_for(session, request_id),
+            Some(AgentSessionDecisionStatus::Sending { .. })
+        ));
+        assert_eq!(controller.status_for(id(31), request_id), None);
+        assert_eq!(controller.status_for(session, "other"), None);
+        assert!(
+            controller
+                .begin(session, request_id, AgentSessionDecision::Deny)
+                .is_none(),
+            "a sending attempt locks the buttons"
+        );
+        assert!(controller.acknowledge(token));
+        assert!(!controller.acknowledge(token), "ack is single use");
+        assert!(matches!(
+            controller.status_for(session, request_id),
+            Some(AgentSessionDecisionStatus::Sent { .. })
+        ));
+        // The sent state is not completion: while waiting is unchanged, no
+        // optimistic resolution happens.
+        assert!(!controller.summary_changed(&decision_summary(session, Some(request_id), true)));
+        assert!(matches!(
+            controller.status_for(session, request_id),
+            Some(AgentSessionDecisionStatus::Sent { .. })
+        ));
+        // An authoritative delta clearing/replacing the waiting request is the
+        // only source of Resolved.
+        assert!(controller.summary_changed(&decision_summary(session, None, false)));
+        assert!(matches!(
+            controller.status_for(session, request_id),
+            Some(AgentSessionDecisionStatus::Resolved { .. })
+        ));
+        assert!(
+            controller
+                .begin(session, request_id, AgentSessionDecision::Allow)
+                .is_none(),
+            "resolved request stays locked"
+        );
+
+        // A new request id starts clean; timeout failure is retryable and
+        // NotFound means the request is gone.
+        let request2 = "req-ui-2";
+        let token2 = controller
+            .begin(session, request2, AgentSessionDecision::Deny)
+            .expect("new request");
+        assert!(controller.fail(
+            token2,
+            &io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+        ));
+        match controller.status_for(session, request2) {
+            Some(AgentSessionDecisionStatus::Failed { timed_out, .. }) => assert!(timed_out),
+            other => panic!("expected timed-out failure, got {other:?}"),
+        }
+        let token3 = controller
+            .begin(session, request2, AgentSessionDecision::Deny)
+            .expect("failed request can retry");
+        assert!(!controller.fail(token2, &io::Error::new(io::ErrorKind::Other, "stale")));
+        assert!(controller.fail(
+            token3,
+            &io::Error::new(io::ErrorKind::NotFound, "no such pending"),
+        ));
+        assert!(matches!(
+            controller.status_for(session, request2),
+            Some(AgentSessionDecisionStatus::Gone { .. })
+        ));
+        assert!(
+            controller
+                .begin(session, request2, AgentSessionDecision::Deny)
+                .is_none(),
+            "gone request stays locked"
+        );
+        // Sent attempts cannot fail retroactively, and removal/deselect/reset
+        // clear the attempt.
+        let token4 = controller
+            .begin(session, "req-ui-3", AgentSessionDecision::Allow)
+            .unwrap();
+        assert!(controller.acknowledge(token4));
+        assert!(!controller.fail(token4, &io::Error::other("late failure")));
+        assert!(!controller.session_removed(id(99)));
+        assert!(controller.session_removed(session));
+        assert_eq!(controller.status_for(session, "req-ui-3"), None);
+        let token5 = controller
+            .begin(session, "req-ui-4", AgentSessionDecision::Allow)
+            .unwrap();
+        assert!(controller.deselect());
+        assert_eq!(controller.status_for(session, "req-ui-4"), None);
+        let _ = controller.begin(session, "req-ui-5", AgentSessionDecision::Allow);
+        controller.reset();
+        assert_eq!(controller.status_for(session, "req-ui-5"), None);
+        let _ = token5;
     }
 }

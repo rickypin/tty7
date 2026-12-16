@@ -7,16 +7,19 @@
 //! never modify a parent pane's agent state.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::core::agent_hook_route::{HookChildRoute, HookSessionPlan};
+use crate::core::agent_hook_route::{
+    HookChildRoute, HookEventName, HookPayload, HookSessionPlan, plan_hook_session,
+};
 use crate::core::agent_session::{
-    AgentSessionDedupKey, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
-    AgentSessionLogEntry, AgentSessionSummary, MAX_AGENT_SESSION_LOG_ENTRIES, ParentRef,
-    ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome, SessionPhase,
-    append_agent_session_log_entry, clamp_virtual_agent_session_ttl_secs,
-    initial_agent_session_title, normalize_title, validate_agent_session_path,
+    AgentSessionDecision, AgentSessionDedupKey, AgentSessionEventKind, AgentSessionId,
+    AgentSessionIdentity, AgentSessionLogEntry, AgentSessionSummary, MAX_AGENT_SESSION_LOG_ENTRIES,
+    ParentRef, ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome, SessionPhase,
+    WaitingKind, agent_supports_hook_decisions, append_agent_session_log_entry,
+    clamp_virtual_agent_session_ttl_secs, initial_agent_session_title, normalize_agent_key,
+    normalize_title, validate_agent_session_path, validate_decision_request_id,
 };
 use crate::core::cli_agent::AgentStatus;
 use crate::core::config::Config;
@@ -26,12 +29,122 @@ use crate::core::machine::{
 };
 use crate::core::session::WorkspaceId;
 use crate::daemon::control::{
-    AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck, feature,
+    AgentSessionDecisionAck, AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck,
+    feature,
 };
 use crate::host::Host;
 
 /// Background TTL sweep cadence. Capacity checks and reads also sweep lazily.
 pub const AGENT_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Pending decision limits. Over any limit the hook bridge gets no decision
+/// and falls back to the agent's normal approval flow (fail-open).
+pub const DEFAULT_AGENT_DECISION_MAX_PER_SESSION: usize = 4;
+pub const DEFAULT_AGENT_DECISION_MAX_PER_DAEMON: usize = 32;
+/// How long a pending permission/question stays answerable before the daemon
+/// resolves it to "no decision" and the hook bails out.
+pub const DEFAULT_AGENT_DECISION_TIMEOUT_MS: u64 = 60_000;
+/// Hard cap on a hook's requested wait, even if a report asks for more.
+pub const MAX_AGENT_DECISION_WAIT_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentDecisionLimits {
+    pub max_per_session: usize,
+    pub max_per_daemon: usize,
+    pub timeout_ms: u64,
+    pub max_wait_ms: u64,
+}
+
+impl Default for AgentDecisionLimits {
+    fn default() -> Self {
+        Self {
+            max_per_session: DEFAULT_AGENT_DECISION_MAX_PER_SESSION,
+            max_per_daemon: DEFAULT_AGENT_DECISION_MAX_PER_DAEMON,
+            timeout_ms: DEFAULT_AGENT_DECISION_TIMEOUT_MS,
+            max_wait_ms: MAX_AGENT_DECISION_WAIT_MS,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DecisionSlotState {
+    done: bool,
+    decision: Option<AgentSessionDecision>,
+}
+
+#[derive(Default)]
+struct DecisionSlot {
+    state: Mutex<DecisionSlotState>,
+    ready: Condvar,
+}
+
+impl DecisionSlot {
+    fn resolve(&self, decision: Option<AgentSessionDecision>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done {
+            return;
+        }
+        state.done = true;
+        state.decision = decision;
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> Option<AgentSessionDecision> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.done {
+                return state.decision;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return None;
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+    }
+}
+
+struct PendingDecision {
+    session_id: AgentSessionId,
+    request_id: String,
+    kind: WaitingKind,
+    source_pane: u64,
+    source_pid: u32,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+    slot: Arc<DecisionSlot>,
+}
+
+/// A hook bridge's handle to one pending decision. Awaiting it either returns
+/// allow/deny or `None` when the request timed out, was cancelled, or the
+/// session ended.
+pub struct PendingDecisionWait {
+    session_id: AgentSessionId,
+    request_id: String,
+    timeout: Duration,
+    slot: Arc<DecisionSlot>,
+}
+
+impl PendingDecisionWait {
+    pub fn session_id(&self) -> AgentSessionId {
+        self.session_id
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
 
 /// Clock used by the registry; returns Unix epoch milliseconds.
 pub type AgentSessionClock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -118,6 +231,7 @@ struct Inner {
     workspaces: HashMap<AgentSessionId, WorkspaceId>,
     activity: HashMap<u64, ActivitySink>,
     next_subscriber: u64,
+    pending_decisions: HashMap<String, PendingDecision>,
 }
 
 pub struct AgentSessionActivitySubscription {
@@ -140,6 +254,7 @@ pub struct AgentSessionRegistry {
     ttl_ms: u64,
     notify_on_waiting: bool,
     clock: AgentSessionClock,
+    decision_limits: AgentDecisionLimits,
     inner: Mutex<Inner>,
 }
 
@@ -178,6 +293,25 @@ impl AgentSessionRegistry {
     where
         F: Fn() -> u64 + Send + Sync + 'static,
     {
+        Self::with_clock_and_settings_and_limits(
+            store,
+            ttl_secs,
+            notify_on_waiting,
+            clock,
+            AgentDecisionLimits::default(),
+        )
+    }
+
+    pub fn with_clock_and_settings_and_limits<F>(
+        store: Arc<MachineStore>,
+        ttl_secs: u64,
+        notify_on_waiting: bool,
+        clock: F,
+        decision_limits: AgentDecisionLimits,
+    ) -> Arc<Self>
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
         let clock: AgentSessionClock = Arc::new(clock);
         let ttl_secs = clamp_virtual_agent_session_ttl_secs(ttl_secs);
         let registry = Arc::new(Self {
@@ -185,12 +319,14 @@ impl AgentSessionRegistry {
             ttl_ms: ttl_secs.saturating_mul(1000),
             notify_on_waiting,
             clock,
+            decision_limits,
             inner: Mutex::new(Inner {
                 rings: HashMap::new(),
                 dedup: HashMap::new(),
                 workspaces: HashMap::new(),
                 activity: HashMap::new(),
                 next_subscriber: 1,
+                pending_decisions: HashMap::new(),
             }),
         });
         registry.recover(store);
@@ -306,6 +442,7 @@ impl AgentSessionRegistry {
     }
 
     fn sweep_locked(&self, inner: &mut Inner, now_ms: u64) -> Vec<AgentSessionId> {
+        self.expire_pending_locked(inner, now_ms);
         let machine = self.store.machine();
         let mut retained = HashSet::new();
         let mut expired = Vec::new();
@@ -490,6 +627,16 @@ impl AgentSessionRegistry {
         plan: &HookSessionPlan,
         host: &dyn Host,
     ) -> Result<(), AgentSessionError> {
+        self.apply_hook_child_with_capabilities(child, plan, SessionCapabilities::default(), host)
+    }
+
+    pub fn apply_hook_child_with_capabilities(
+        &self,
+        child: &HookChildRoute,
+        plan: &HookSessionPlan,
+        capabilities: SessionCapabilities,
+        host: &dyn Host,
+    ) -> Result<(), AgentSessionError> {
         let identity = child
             .normalized_identity()
             .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
@@ -502,7 +649,7 @@ impl AgentSessionRegistry {
             group: None,
             workspace: None,
             resumable: false,
-            capabilities: SessionCapabilities::default(),
+            capabilities: capabilities.clone(),
             reported_by: ReportedBy::Hook,
         };
         let existing = self.find_by_identity(&identity);
@@ -872,6 +1019,7 @@ impl AgentSessionRegistry {
                 inner.rings.insert(id, ring);
                 return Err(AgentSessionError::internal(e.to_string()));
             }
+            reconcile_pending_for_summary_locked(inner, &summary);
             notifications.push((id, result.revision));
         }
         inner.rings.insert(id, ring);
@@ -907,6 +1055,7 @@ impl AgentSessionRegistry {
                 inner.rings.insert(id, ring);
                 return Err(AgentSessionError::internal(e.to_string()));
             }
+            cancel_pending_for_session_locked(inner, id);
             notifications.push((id, result.revision));
         }
         inner.rings.insert(id, ring);
@@ -992,6 +1141,375 @@ impl AgentSessionRegistry {
         }
     }
 
+    pub fn decision_limits(&self) -> AgentDecisionLimits {
+        self.decision_limits
+    }
+
+    pub fn pending_decision_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_decisions
+            .len()
+    }
+
+    /// Resolve or drop pending decisions whose deadline passed or whose
+    /// session is no longer waiting for that exact request.
+    pub fn expire_pending_decisions_at(&self, now_ms: u64) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = inner.pending_decisions.len();
+        self.expire_pending_locked(&mut inner, now_ms);
+        before.saturating_sub(inner.pending_decisions.len())
+    }
+
+    fn expire_pending_locked(&self, inner: &mut Inner, now_ms: u64) {
+        if inner.pending_decisions.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = inner
+            .pending_decisions
+            .iter()
+            .filter(|(_, pending)| {
+                pending.expires_at_ms <= now_ms || !self.pending_matches_store(pending)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            if let Some(pending) = inner.pending_decisions.remove(&key) {
+                log::debug!(
+                    "agent decision {} expired or no longer matches its session",
+                    pending.request_id
+                );
+                pending.slot.resolve(None);
+            }
+        }
+    }
+
+    fn pending_matches_store(&self, pending: &PendingDecision) -> bool {
+        let Some(summary) = self.store.agent_session(pending.session_id) else {
+            return false;
+        };
+        summary_waiting_matches(&summary, &pending.request_id, pending.kind)
+    }
+
+    /// Mark a virtual session as capable of returning decisions through its
+    /// hook. Called only when a bridge actually sends a decision-wait report.
+    fn ensure_decision_capability(&self, id: AgentSessionId) -> bool {
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        let changed = {
+            let _inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut summary) = self.store.agent_session(id) else {
+                return false;
+            };
+            if summary.capabilities.decision_via_hook
+                || !agent_supports_hook_decisions(&summary.agent)
+            {
+                return summary.capabilities.decision_via_hook;
+            }
+            summary.capabilities.decision_via_hook = true;
+            summary.last_activity_at = now;
+            summary.revision = summary.revision.saturating_add(1);
+            if let Err(e) =
+                self.store
+                    .agent_session_upsert(summary.workspace, summary.clone(), None)
+            {
+                log::debug!("could not record decision capability for {id}: {e}");
+                return false;
+            }
+            notifications.push((id, summary.revision));
+            true
+        };
+        if changed {
+            self.notify_activity(&notifications);
+        }
+        changed
+    }
+
+    /// Register a pending decision for one session. Returns `None` for an
+    /// undeclared/unsupported agent, malformed or duplicate request id,
+    /// mismatched waiting state, or any per-session/per-daemon limit. Callers
+    /// treat `None` as fail-open.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_decision_wait(
+        &self,
+        session_id: AgentSessionId,
+        request_id: &str,
+        kind: WaitingKind,
+        source_pane: u64,
+        source_pid: u32,
+        wait_ms: u64,
+    ) -> Option<PendingDecisionWait> {
+        if validate_decision_request_id(request_id).is_err() {
+            return None;
+        }
+        if !matches!(kind, WaitingKind::Permission | WaitingKind::Question) {
+            return None;
+        }
+        let now = (self.clock)();
+        let effective_timeout = {
+            let requested = if wait_ms == 0 {
+                self.decision_limits.timeout_ms
+            } else {
+                wait_ms
+            };
+            requested
+                .min(self.decision_limits.timeout_ms)
+                .min(self.decision_limits.max_wait_ms)
+                .max(1)
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_pending_locked(&mut inner, now);
+        if inner.pending_decisions.contains_key(request_id) {
+            log::debug!("duplicate agent decision request_id rejected");
+            return None;
+        }
+        let summary = self.store.agent_session(session_id)?;
+        if !matches!(
+            summary.phase,
+            SessionPhase::Starting | SessionPhase::Running
+        ) || !summary.capabilities.decision_via_hook
+            || !agent_supports_hook_decisions(&summary.agent)
+            || !summary_waiting_matches(&summary, request_id, kind)
+        {
+            return None;
+        }
+        let per_session = inner
+            .pending_decisions
+            .values()
+            .filter(|pending| pending.session_id == session_id)
+            .count();
+        if per_session >= self.decision_limits.max_per_session
+            || inner.pending_decisions.len() >= self.decision_limits.max_per_daemon
+        {
+            log::debug!(
+                "agent decision {} refused: pending limit reached",
+                request_id
+            );
+            return None;
+        }
+        let slot = Arc::new(DecisionSlot::default());
+        let pending = PendingDecision {
+            session_id,
+            request_id: request_id.to_string(),
+            kind,
+            source_pane,
+            source_pid,
+            created_at_ms: now,
+            expires_at_ms: now.saturating_add(effective_timeout),
+            slot: Arc::clone(&slot),
+        };
+        inner
+            .pending_decisions
+            .insert(request_id.to_string(), pending);
+        Some(PendingDecisionWait {
+            session_id,
+            request_id: request_id.to_string(),
+            timeout: Duration::from_millis(effective_timeout),
+            slot,
+        })
+    }
+
+    /// Register a pending decision carried by a hook report after its waiting
+    /// event landed on `session_id`.
+    pub fn begin_pending_decision_from_hook(
+        &self,
+        session_id: AgentSessionId,
+        payload: &HookPayload,
+        pane_id: u64,
+        pid: u32,
+    ) -> Option<PendingDecisionWait> {
+        if !payload.decision_via_hook || !agent_supports_hook_decisions(&payload.agent_key) {
+            return None;
+        }
+        let kind = match payload.event {
+            HookEventName::PermissionRequest => WaitingKind::Permission,
+            HookEventName::QuestionAsked => WaitingKind::Question,
+            _ => return None,
+        };
+        let request_id = payload.request_id.as_deref()?;
+        if validate_decision_request_id(request_id).is_err() {
+            return None;
+        }
+        if !self.ensure_decision_capability(session_id) {
+            return None;
+        }
+        self.begin_decision_wait(session_id, request_id, kind, pane_id, pid, 0)
+    }
+
+    /// A pane-routed hook (Claude/Codex main session) may still have an
+    /// explicit/trace virtual row with the same external id. Apply the waiting
+    /// event to that row and return a pending wait; the pane's own state is
+    /// untouched here. No matching row means fail-open (`Ok(None)`).
+    pub fn apply_pane_hook_decision(
+        &self,
+        pane_id: u64,
+        payload: &HookPayload,
+        pid: u32,
+        host: &dyn Host,
+    ) -> Result<Option<PendingDecisionWait>, AgentSessionError> {
+        if !payload.decision_via_hook
+            || !agent_supports_hook_decisions(&payload.agent_key)
+            || !matches!(
+                payload.event,
+                HookEventName::PermissionRequest | HookEventName::QuestionAsked
+            )
+            || payload.request_id.is_none()
+            || payload.agent_id.is_some()
+            || payload.is_sidechain
+        {
+            return Ok(None);
+        }
+        let Some(session_id) = self.find_pane_virtual_session(pane_id, payload) else {
+            return Ok(None);
+        };
+        if let HookSessionPlan::Events { events, .. } = plan_hook_session(payload) {
+            for event in events {
+                self.report(
+                    AgentSessionReport::Event {
+                        id: session_id,
+                        event,
+                        reported_by: Some(ReportedBy::Hook),
+                    },
+                    host,
+                )?;
+            }
+        }
+        Ok(self.begin_pending_decision_from_hook(session_id, payload, pane_id, pid))
+    }
+
+    fn find_pane_virtual_session(
+        &self,
+        pane_id: u64,
+        payload: &HookPayload,
+    ) -> Option<AgentSessionId> {
+        let external = payload.session_id.as_deref()?.trim();
+        if external.is_empty() {
+            return None;
+        }
+        let agent = normalize_agent_key(&payload.agent_key);
+        let machine = self.store.machine();
+        let mut candidates: Vec<&AgentSessionSummary> = machine
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agent_sessions.iter())
+            .filter(|summary| {
+                summary.parent == Some(ParentRef::Pane { pane: pane_id })
+                    && normalize_agent_key(&summary.agent) == agent
+                    && summary.external_id.as_deref().map(str::trim) == Some(external)
+                    && !matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost)
+            })
+            .collect();
+        candidates.sort_by_key(|summary| (std::cmp::Reverse(summary.last_activity_at), summary.id));
+        candidates.first().map(|summary| summary.id)
+    }
+
+    /// Apply one allow/deny reply. The pending entry is single-use; an expired,
+    /// already resolved, or cross-session request is rejected without changing
+    /// the summary. The waiting state is cleared only after the reply was
+    /// persisted, and the activity notification lets every UI refresh from the
+    /// authoritative summary rather than an optimistic local update.
+    pub fn decide(
+        &self,
+        id: AgentSessionId,
+        request_id: &str,
+        decision: AgentSessionDecision,
+    ) -> Result<AgentSessionDecisionAck, AgentSessionError> {
+        validate_decision_request_id(request_id)
+            .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        let outcome = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.expire_pending_locked(&mut inner, now);
+            let Some(pending) = inner.pending_decisions.get(request_id) else {
+                return Err(AgentSessionError::NotFound(
+                    "decision request is no longer pending".to_string(),
+                ));
+            };
+            if pending.session_id != id {
+                return Err(AgentSessionError::invalid(
+                    "decision request belongs to another session",
+                ));
+            }
+            let kind = pending.kind;
+            let Some(mut summary) = self.store.agent_session(id) else {
+                if let Some(pending) = inner.pending_decisions.remove(request_id) {
+                    pending.slot.resolve(None);
+                }
+                return Err(AgentSessionError::not_found());
+            };
+            if !summary_waiting_matches(&summary, request_id, kind) {
+                if let Some(pending) = inner.pending_decisions.remove(request_id) {
+                    pending.slot.resolve(None);
+                }
+                return Err(AgentSessionError::NotFound(
+                    "decision request is no longer pending".to_string(),
+                ));
+            }
+            let pending = inner
+                .pending_decisions
+                .remove(request_id)
+                .expect("checked present under the same lock");
+            log::debug!(
+                "agent decision {} for session {} (pane {} pid {}, created {}) resolved",
+                request_id,
+                id,
+                pending.source_pane,
+                pending.source_pid,
+                pending.created_at_ms
+            );
+            summary.waiting = None;
+            summary.status = AgentStatus::Working;
+            summary.current = None;
+            summary.last_activity_at = now;
+            summary.revision = summary.revision.saturating_add(1);
+            if let Err(e) =
+                self.store
+                    .agent_session_upsert(summary.workspace, summary.clone(), None)
+            {
+                inner
+                    .pending_decisions
+                    .insert(request_id.to_string(), pending);
+                return Err(AgentSessionError::internal(e.to_string()));
+            }
+            pending.slot.resolve(Some(decision));
+            notifications.push((id, summary.revision));
+            AgentSessionDecisionAck {
+                id,
+                request_id: request_id.to_string(),
+                revision: summary.revision,
+            }
+        };
+        self.notify_activity(&notifications);
+        Ok(outcome)
+    }
+
+    /// Wait for a pending decision. Returns `None` on timeout or cancellation;
+    /// on timeout the request is removed before returning so a later decide
+    /// cannot race the hook's fail-open fallback.
+    pub fn await_decision(&self, wait: PendingDecisionWait) -> Option<AgentSessionDecision> {
+        let decision = wait.slot.wait(wait.timeout);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .pending_decisions
+            .get(&wait.request_id)
+            .is_some_and(|pending| Arc::ptr_eq(&pending.slot, &wait.slot))
+            && let Some(pending) = inner.pending_decisions.remove(&wait.request_id)
+        {
+            pending.slot.resolve(None);
+        }
+        decision
+    }
+
+    pub fn cancel_all_pending_decisions(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = std::mem::take(&mut inner.pending_decisions);
+        for (_, pending) in pending {
+            pending.slot.resolve(None);
+        }
+    }
+
     /// Start the 30-second background sweep. The thread ends once the registry
     /// is dropped.
     pub fn spawn_background_sweeper(self: &Arc<Self>) {
@@ -1017,9 +1535,55 @@ impl AgentSessionRegistry {
 }
 
 fn remove_session_state(inner: &mut Inner, id: AgentSessionId) {
+    cancel_pending_for_session_locked(inner, id);
     inner.rings.remove(&id);
     inner.workspaces.remove(&id);
     inner.dedup.retain(|_, value| *value != id);
+}
+
+fn summary_waiting_matches(
+    summary: &AgentSessionSummary,
+    request_id: &str,
+    kind: WaitingKind,
+) -> bool {
+    matches!(
+        summary.phase,
+        SessionPhase::Starting | SessionPhase::Running
+    ) && summary.status == AgentStatus::Waiting
+        && summary.waiting.as_ref().is_some_and(|waiting| {
+            waiting.kind == kind && waiting.request_id.as_deref() == Some(request_id)
+        })
+}
+
+fn cancel_pending_for_session_locked(inner: &mut Inner, id: AgentSessionId) {
+    let keys: Vec<String> = inner
+        .pending_decisions
+        .iter()
+        .filter(|(_, pending)| pending.session_id == id)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        if let Some(pending) = inner.pending_decisions.remove(&key) {
+            pending.slot.resolve(None);
+        }
+    }
+}
+
+fn reconcile_pending_for_summary_locked(inner: &mut Inner, summary: &AgentSessionSummary) {
+    let keys: Vec<String> = inner
+        .pending_decisions
+        .iter()
+        .filter(|(_, pending)| {
+            pending.session_id == summary.id
+                && !summary_waiting_matches(summary, &pending.request_id, pending.kind)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        if let Some(pending) = inner.pending_decisions.remove(&key) {
+            pending.slot.resolve(None);
+        }
+    }
 }
 
 fn summary_dedup_key(summary: &AgentSessionSummary) -> AgentSessionDedupKey {
@@ -1303,6 +1867,14 @@ pub fn is_agent_session_request(request: &crate::daemon::control::ControlRequest
         crate::daemon::control::ControlRequest::AgentSessionReport { .. }
             | crate::daemon::control::ControlRequest::AgentSessionLog { .. }
             | crate::daemon::control::ControlRequest::AgentSessionDismiss { .. }
+            | crate::daemon::control::ControlRequest::AgentSessionDecision { .. }
+    )
+}
+
+pub fn is_agent_session_decision_request(request: &crate::daemon::control::ControlRequest) -> bool {
+    matches!(
+        request,
+        crate::daemon::control::ControlRequest::AgentSessionDecision { .. }
     )
 }
 
@@ -1330,6 +1902,7 @@ mod tests {
     use crate::core::group_key::{PinnedGroup, WorkspaceGroups};
     use crate::core::machine::{AgentFacts, LayoutDelta, PaneSeed};
     use crate::host::local::LocalHost;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn store_at(dir: &tempfile::TempDir) -> Arc<MachineStore> {
@@ -2555,5 +3128,554 @@ mod tests {
         assert!(inner.rings.is_empty());
         assert!(inner.workspaces.is_empty());
         assert!(inner.dedup.is_empty());
+    }
+
+    fn start_decision_session(
+        registry: &AgentSessionRegistry,
+        ws: WorkspaceId,
+        agent: &str,
+        external: &str,
+        request_id: &str,
+        kind: WaitingKind,
+        parent: Option<ParentRef>,
+    ) -> AgentSessionId {
+        let host = LocalHost::shared();
+        let ack = registry
+            .report(
+                AgentSessionReport::Start {
+                    id: None,
+                    identity: AgentSessionIdentity {
+                        parent,
+                        agent: agent.into(),
+                        external_id: Some(external.into()),
+                        external_sub_id: None,
+                        instance: None,
+                    },
+                    title: None,
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: Some(ws),
+                    resumable: false,
+                    capabilities: SessionCapabilities {
+                        decision_via_hook: true,
+                        input_channel: false,
+                    },
+                    reported_by: ReportedBy::Hook,
+                },
+                &*host,
+            )
+            .unwrap();
+        event(
+            registry,
+            ack.id,
+            AgentSessionEventKind::Waiting {
+                kind,
+                summary: Some("run command".into()),
+                request_id: Some(request_id.into()),
+            },
+        );
+        ack.id
+    }
+
+    fn decision_limits(
+        max_per_session: usize,
+        max_per_daemon: usize,
+        timeout_ms: u64,
+    ) -> AgentDecisionLimits {
+        AgentDecisionLimits {
+            max_per_session,
+            max_per_daemon,
+            timeout_ms,
+            max_wait_ms: timeout_ms,
+        }
+    }
+
+    #[test]
+    fn decision_allow_deny_wake_waiter_and_clear_the_authoritative_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock_and_settings_and_limits(
+            Arc::clone(&store),
+            60,
+            true,
+            || 1_000,
+            AgentDecisionLimits::default(),
+        );
+        for (request_id, decision) in [
+            ("req-allow-1", AgentSessionDecision::Allow),
+            ("req-deny-2", AgentSessionDecision::Deny),
+        ] {
+            let id = start_decision_session(
+                &registry,
+                ws.id,
+                "claude",
+                request_id,
+                request_id,
+                WaitingKind::Permission,
+                None,
+            );
+            let wait = registry
+                .begin_decision_wait(id, request_id, WaitingKind::Permission, 1, 42, 0)
+                .expect("pending decision");
+            let waiter_registry = Arc::clone(&registry);
+            let handle = std::thread::spawn(move || waiter_registry.await_decision(wait));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while registry.pending_decision_count() == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ack = registry.decide(id, request_id, decision).unwrap();
+            assert_eq!(ack.id, id);
+            assert_eq!(ack.request_id, request_id);
+            assert_eq!(handle.join().unwrap(), Some(decision));
+            let summary = store.agent_session(id).unwrap();
+            assert!(summary.waiting.is_none());
+            assert_eq!(summary.status, AgentStatus::Working);
+            assert!(matches!(
+                registry.decide(id, request_id, decision),
+                Err(AgentSessionError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn decision_timeout_expiry_replay_forgery_and_cross_session_are_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let now = Arc::new(AtomicU64::new(1_000));
+        let registry = AgentSessionRegistry::with_clock_and_settings_and_limits(
+            Arc::clone(&store),
+            60,
+            true,
+            {
+                let now = Arc::clone(&now);
+                move || now.load(Ordering::SeqCst)
+            },
+            decision_limits(4, 8, 1_000),
+        );
+        // Malformed/overlong/duplicate ids fail open.
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "forged",
+            "valid-id-1",
+            WaitingKind::Permission,
+            None,
+        );
+        for bad in ["", "has space", "line\nbreak", &"x".repeat(129)] {
+            assert!(
+                registry
+                    .begin_decision_wait(id, bad, WaitingKind::Permission, 1, 2, 0)
+                    .is_none(),
+                "bad id {bad:?} must fail open"
+            );
+        }
+        let first = registry
+            .begin_decision_wait(id, "valid-id-1", WaitingKind::Permission, 1, 2, 0)
+            .unwrap();
+        assert!(
+            registry
+                .begin_decision_wait(id, "valid-id-1", WaitingKind::Permission, 1, 2, 0)
+                .is_none(),
+            "duplicate request_id must fail open"
+        );
+
+        // Timeout expiry: advancing the registry clock cancels the pending
+        // entry and wakes the waiter with no decision; replay is rejected.
+        let other_id = start_decision_session(
+            &registry,
+            ws.id,
+            "codex",
+            "other",
+            "valid-id-2",
+            WaitingKind::Question,
+            None,
+        );
+        let second = registry
+            .begin_decision_wait(other_id, "valid-id-2", WaitingKind::Question, 1, 2, 0)
+            .unwrap();
+        assert!(matches!(
+            registry.decide(id, "valid-id-2", AgentSessionDecision::Allow),
+            Err(AgentSessionError::InvalidInput(_))
+        ));
+        assert_eq!(registry.pending_decision_count(), 2);
+        now.store(2_001, Ordering::SeqCst);
+        assert_eq!(registry.expire_pending_decisions_at(2_001), 2);
+        assert_eq!(registry.await_decision(first), None);
+        assert_eq!(registry.await_decision(second), None);
+        assert!(matches!(
+            registry.decide(id, "valid-id-1", AgentSessionDecision::Allow),
+            Err(AgentSessionError::NotFound(_))
+        ));
+        assert!(matches!(
+            registry.decide(other_id, "valid-id-2", AgentSessionDecision::Allow),
+            Err(AgentSessionError::NotFound(_))
+        ));
+
+        // Real-time await timeout also fails open and removes the entry.
+        let clock = Arc::new(AtomicU64::new(10));
+        let short = AgentSessionRegistry::with_clock_and_settings_and_limits(
+            Arc::clone(&store),
+            60,
+            true,
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.load(Ordering::SeqCst)
+            },
+            decision_limits(4, 8, 30),
+        );
+        let timed_id = start_decision_session(
+            &short,
+            ws.id,
+            "claude",
+            "timeout",
+            "timeout-id",
+            WaitingKind::Question,
+            None,
+        );
+        let wait = short
+            .begin_decision_wait(timed_id, "timeout-id", WaitingKind::Question, 1, 2, 0)
+            .unwrap();
+        assert_eq!(short.await_decision(wait), None);
+        assert_eq!(short.pending_decision_count(), 0);
+        assert!(matches!(
+            short.decide(timed_id, "timeout-id", AgentSessionDecision::Deny),
+            Err(AgentSessionError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn decision_concurrent_decides_have_one_winner_and_limits_fail_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "limits");
+        let clock = Arc::new(AtomicU64::new(500));
+        let registry = AgentSessionRegistry::with_clock_and_settings_and_limits(
+            Arc::clone(&store),
+            60,
+            true,
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.load(Ordering::SeqCst)
+            },
+            decision_limits(1, 2, 5_000),
+        );
+        let mut ids = Vec::new();
+        for (i, request_id) in ["limit-1", "limit-2", "limit-3"].iter().enumerate() {
+            let id = start_decision_session(
+                &registry,
+                ws.id,
+                "claude",
+                request_id,
+                request_id,
+                WaitingKind::Permission,
+                None,
+            );
+            ids.push((id, *request_id, i));
+        }
+        let wait1 = registry
+            .begin_decision_wait(ids[0].0, "limit-1", WaitingKind::Permission, 1, 1, 0)
+            .unwrap();
+        let wait2 = registry
+            .begin_decision_wait(ids[1].0, "limit-2", WaitingKind::Permission, 1, 1, 0)
+            .unwrap();
+        assert!(
+            registry
+                .begin_decision_wait(ids[2].0, "limit-3", WaitingKind::Permission, 1, 1, 0)
+                .is_none(),
+            "daemon-wide cap fails open"
+        );
+
+        // Per-session cap of zero also fails open even when capacity remains.
+        let zero_dir = tempfile::TempDir::new().unwrap();
+        let zero_store = store_at(&zero_dir);
+        let zero_ws = workspace(&zero_store, "zero");
+        let zero_registry = AgentSessionRegistry::with_clock_and_settings_and_limits(
+            Arc::clone(&zero_store),
+            60,
+            true,
+            || 100,
+            decision_limits(0, 8, 1_000),
+        );
+        let zero_id = start_decision_session(
+            &zero_registry,
+            zero_ws.id,
+            "claude",
+            "zero",
+            "zero-1",
+            WaitingKind::Permission,
+            None,
+        );
+        assert!(
+            zero_registry
+                .begin_decision_wait(zero_id, "zero-1", WaitingKind::Permission, 1, 1, 0)
+                .is_none()
+        );
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = [
+            (1, AgentSessionDecision::Allow),
+            (2, AgentSessionDecision::Deny),
+        ]
+        .into_iter()
+        .map(|(thread, decision)| {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            let id = ids[0].0;
+            std::thread::spawn(move || {
+                barrier.wait();
+                let _ = thread;
+                (decision, registry.decide(id, "limit-1", decision))
+            })
+        })
+        .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|(_, r)| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(_, r)| matches!(r, Err(AgentSessionError::NotFound(_))))
+                .count(),
+            1
+        );
+        let winner = results
+            .iter()
+            .find_map(|(decision, result)| result.as_ref().ok().map(|_| *decision))
+            .unwrap();
+        assert_eq!(registry.await_decision(wait1), Some(winner));
+        // Drain the second pending waiter and free capacity; a new request now
+        // succeeds once one slot is gone.
+        let _ = registry.decide(ids[1].0, "limit-2", AgentSessionDecision::Deny);
+        let _ = registry.await_decision(wait2);
+        let retry =
+            registry.begin_decision_wait(ids[2].0, "limit-3", WaitingKind::Permission, 1, 1, 0);
+        assert!(retry.is_some());
+    }
+
+    #[test]
+    fn decision_lifecycle_end_new_wait_workspace_and_handoff_cancel_waiters() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "lifecycle");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "life",
+            "life-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let wait = registry
+            .begin_decision_wait(id, "life-1", WaitingKind::Permission, 1, 1, 0)
+            .unwrap();
+        // A different waiting episode starts; the old pending is cancelled.
+        event(
+            &registry,
+            id,
+            AgentSessionEventKind::Waiting {
+                kind: WaitingKind::Question,
+                summary: Some("new question".into()),
+                request_id: Some("life-2".into()),
+            },
+        );
+        assert_eq!(registry.await_decision(wait), None);
+        assert_eq!(registry.pending_decision_count(), 0);
+        assert!(matches!(
+            registry.decide(id, "life-1", AgentSessionDecision::Allow),
+            Err(AgentSessionError::NotFound(_))
+        ));
+        let wait2 = registry
+            .begin_decision_wait(id, "life-2", WaitingKind::Question, 1, 1, 0)
+            .unwrap();
+        end(&registry, id, SessionOutcome::Succeeded, None);
+        assert_eq!(registry.await_decision(wait2), None);
+        assert_eq!(registry.pending_decision_count(), 0);
+        assert!(matches!(
+            registry.decide(id, "life-2", AgentSessionDecision::Deny),
+            Err(AgentSessionError::NotFound(_))
+        ));
+
+        // Workspace deletion and explicit handoff cancellation also fail open.
+        let active = start_decision_session(
+            &registry,
+            ws.id,
+            "codex",
+            "workspace",
+            "ws-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let wait3 = registry
+            .begin_decision_wait(active, "ws-1", WaitingKind::Permission, 1, 1, 0)
+            .unwrap();
+        registry.forget_workspace(ws.id);
+        assert_eq!(registry.await_decision(wait3), None);
+        assert_eq!(registry.pending_decision_count(), 0);
+
+        let ws2 = workspace(&store, "handoff");
+        let active2 = start_decision_session(
+            &registry,
+            ws2.id,
+            "claude",
+            "handoff",
+            "handoff-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let wait4 = registry
+            .begin_decision_wait(active2, "handoff-1", WaitingKind::Permission, 1, 1, 0)
+            .unwrap();
+        registry.cancel_all_pending_decisions();
+        assert_eq!(registry.await_decision(wait4), None);
+        assert_eq!(registry.pending_decision_count(), 0);
+    }
+
+    #[test]
+    fn decision_hook_binding_requires_declared_capability_and_supported_agent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "hooks");
+        let clock = Arc::new(AtomicU64::new(100));
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, move || {
+            clock.load(Ordering::SeqCst)
+        });
+        let host = LocalHost::shared();
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "claude-main",
+            "hook-req-1",
+            WaitingKind::Permission,
+            Some(ParentRef::Pane { pane: 7 }),
+        );
+        let payload = crate::core::agent_hook_route::parse_hook_payload(
+            serde_json::json!({
+                "event": "permission-request",
+                "agent": "claude",
+                "session_id": "claude-main",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_use_id": "toolu_1",
+                "request_id": "hook-req-1",
+                "decision_via_hook": true,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let wait = registry
+            .begin_pending_decision_from_hook(id, &payload, 7, 99)
+            .expect("declared Claude hook binds a pending decision");
+        assert_eq!(wait.session_id(), id);
+        assert_eq!(wait.request_id(), "hook-req-1");
+        let summary = store.agent_session(id).unwrap();
+        assert!(summary.capabilities.decision_via_hook);
+        registry
+            .decide(id, "hook-req-1", AgentSessionDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            registry.await_decision(wait),
+            Some(AgentSessionDecision::Allow)
+        );
+
+        // Undeclared flag or unsupported agent fails open.
+        let no_flag = crate::core::agent_hook_route::parse_hook_payload(
+            serde_json::json!({
+                "event": "permission-request",
+                "agent": "claude",
+                "session_id": "claude-main",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "request_id": "hook-req-2",
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            registry
+                .begin_pending_decision_from_hook(id, &no_flag, 7, 99)
+                .is_none()
+        );
+
+        let pi_id = start_decision_session(
+            &registry,
+            ws.id,
+            "pi",
+            "pi-main",
+            "hook-pi-1",
+            WaitingKind::Permission,
+            Some(ParentRef::Pane { pane: 8 }),
+        );
+        let pi_payload = crate::core::agent_hook_route::parse_hook_payload(
+            serde_json::json!({
+                "event": "permission-request",
+                "agent": "pi",
+                "session_id": "pi-main",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "request_id": "hook-pi-1",
+                "decision_via_hook": true,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            registry
+                .begin_pending_decision_from_hook(pi_id, &pi_payload, 8, 99)
+                .is_none()
+        );
+
+        // A pane-routed Claude/Codex hook can bind an existing explicit row,
+        // applying the waiting event first without touching a pane.
+        let pane_id = start_decision_session(
+            &registry,
+            ws.id,
+            "codex",
+            "codex-main",
+            "placeholder",
+            WaitingKind::Other,
+            Some(ParentRef::Pane { pane: 9 }),
+        );
+        let pending = registry
+            .apply_pane_hook_decision(9, &payload, 99, &*host)
+            .unwrap();
+        assert!(
+            pending.is_none(),
+            "payload targets claude-main, not codex-main"
+        );
+        let codex_payload = crate::core::agent_hook_route::parse_hook_payload(
+            serde_json::json!({
+                "event": "permission-request",
+                "agent": "codex",
+                "session_id": "codex-main",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "request_id": "codex-req-1",
+                "decision_via_hook": true,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let wait = registry
+            .apply_pane_hook_decision(9, &codex_payload, 99, &*host)
+            .unwrap()
+            .expect("codex pane hook binds explicit row");
+        assert_eq!(wait.session_id(), pane_id);
+        registry
+            .decide(pane_id, "codex-req-1", AgentSessionDecision::Deny)
+            .unwrap();
+        assert_eq!(
+            registry.await_decision(wait),
+            Some(AgentSessionDecision::Deny)
+        );
     }
 }

@@ -930,6 +930,12 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         store.flush();
     }
 
+    // Pending decisions are memory-only and cannot cross exec; wake their
+    // hook waiters with "no decision" so they fail open instead of hanging.
+    if let Some(sessions) = registry.agent_sessions() {
+        sessions.cancel_all_pending_decisions();
+    }
+
     // The new image cannot reap a child it did not start; it starts its own.
     crate::daemon::mobile::stop_for_handoff();
 
@@ -1665,15 +1671,44 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         } => {
             let mut w = write_stream;
             let sessions = registry.agent_sessions();
+            let parsed_decision =
+                crate::core::agent_hook_route::parse_hook_payload_checked(event.as_bytes())
+                    .ok()
+                    .filter(|payload| payload.decision_via_hook);
+            let wants_decision = parsed_decision.is_some();
             let applied = match codex_report_pane(&registry, pane_id, &event) {
-                Some((pane, parsed)) => pane.apply_reported_agent_event(parsed),
+                Some((pane, parsed)) => {
+                    let result = pane.apply_reported_agent_event(parsed);
+                    let pending = if result.is_ok() && wants_decision {
+                        parsed_decision.and_then(|payload| {
+                            sessions.as_ref().and_then(|registry| {
+                                let host = crate::host::local::LocalHost::shared();
+                                registry
+                                    .apply_pane_hook_decision(pane.id, &payload, pid, &*host)
+                                    .ok()
+                                    .flatten()
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    result.map(|_| pending)
+                }
                 None => match registry.get(pane_id) {
-                    Some(pane) => pane.report_agent_event_routed(pid, &event, sessions.as_ref()),
+                    Some(pane) => {
+                        pane.report_agent_event_routed_with_decision(pid, &event, sessions.as_ref())
+                    }
                     None => Err(format!("no such pane {pane_id}")),
                 },
             };
             match applied {
-                Ok(()) => DaemonMsg::InputAck { pane_id }.encode(&mut w)?,
+                Ok(Some(wait)) if wants_decision => {
+                    let decision = sessions
+                        .as_ref()
+                        .and_then(|registry| registry.await_decision(wait));
+                    DaemonMsg::AgentDecision { decision }.encode(&mut w)?;
+                }
+                Ok(_) => DaemonMsg::InputAck { pane_id }.encode(&mut w)?,
                 Err(message) => DaemonMsg::Error(message).encode(&mut w)?,
             }
             Ok(())

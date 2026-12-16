@@ -2579,6 +2579,32 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AgentSessionResumeUnsupportedAgent => "У этого агента нет команды возобновления.",
         L10nKey::AgentSessionResumeInvalidId => "Этот ID сессии нельзя безопасно возобновить.",
+        L10nKey::AgentSessionDecisionTitle => "Решение",
+        L10nKey::AgentSessionDecisionRequestId => "ID запроса",
+        L10nKey::AgentSessionDecisionAllow => "Разрешить",
+        L10nKey::AgentSessionDecisionDeny => "Запретить",
+        L10nKey::AgentSessionDecisionSending => "Отправка решения…",
+        L10nKey::AgentSessionDecisionSent => "Решение отправлено. Ожидаем продолжения агента.",
+        L10nKey::AgentSessionDecisionFailed => "Не удалось отправить решение: {error}",
+        L10nKey::AgentSessionDecisionTimedOut => "Время отправки решения истекло.",
+        L10nKey::AgentSessionDecisionGone => "Этот запрос больше не ожидает решения.",
+        L10nKey::AgentSessionDecisionResolved => "Запрос решён.",
+        L10nKey::AgentSessionDecisionUnsupportedCapability => {
+            "Этот агент не поддерживает решения через hook."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedServer => {
+            "Этот сервер не поддерживает ответы с решением."
+        }
+        L10nKey::AgentSessionDecisionOffline => {
+            "Узел недоступен; решения недоступны до переподключения."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedKind => {
+            "Здесь можно ответить только на ожидание разрешения или вопроса."
+        }
+        L10nKey::AgentSessionDecisionMissingRequestId => {
+            "У этого ожидания нет действительного ID запроса решения."
+        }
+        L10nKey::AgentSessionDecisionNotWaiting => "Решения доступны только пока сессия ожидает.",
         L10nKey::CmdCopyRaw => "Копировать как есть",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "буфер обмена копирование перенос склеить строки claude clipboard copy wrap unwrap join lines raw"

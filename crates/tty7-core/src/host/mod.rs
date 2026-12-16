@@ -448,6 +448,24 @@ pub trait Host: Send + Sync + 'static {
     ) -> io::Result<()> {
         Err(agent_sessions_unsupported())
     }
+
+    /// Whether this host forwards decision replies to an authenticated peer
+    /// that also declared the additive decision feature.
+    fn supports_agent_session_decisions(&self) -> bool {
+        false
+    }
+
+    /// Forward one allow/deny decision to the owning daemon. Never cached and
+    /// never applied locally; peers without both features are refused before
+    /// any request is sent.
+    fn agent_session_decision(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _request_id: String,
+        _decision: crate::core::agent_session::AgentSessionDecision,
+    ) -> io::Result<crate::daemon::control::AgentSessionDecisionAck> {
+        Err(agent_sessions_unsupported())
+    }
 }
 
 pub fn agent_sessions_unsupported() -> io::Error {

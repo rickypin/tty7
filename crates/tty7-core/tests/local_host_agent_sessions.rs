@@ -11,7 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tty7_core::core::agent_session::{
-    AgentSessionIdentity, ReportedBy, SessionCapabilities, SessionOutcome,
+    AgentSessionDecision, AgentSessionId, AgentSessionIdentity, ReportedBy, SessionCapabilities,
+    SessionOutcome,
 };
 use tty7_core::core::machine::MachineStore;
 use tty7_core::daemon::control::AgentSessionReport;
@@ -134,6 +135,15 @@ fn local_host_helpers_work_with_isolation_and_degrade_on_an_old_server() {
     let host = LocalHost::new();
 
     assert!(host.supports_agent_sessions());
+    assert!(host.supports_agent_session_decisions());
+    let err = host
+        .agent_session_decision(
+            AgentSessionId::new(),
+            "req-local-1".into(),
+            AgentSessionDecision::Allow,
+        )
+        .expect_err("no pending decision exists");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
     let ack = host
         .agent_session_report(start_report(workspace.id))
         .expect("LocalHost reports through the isolated control socket");
@@ -177,11 +187,14 @@ fn local_host_helpers_work_with_isolation_and_degrade_on_an_old_server() {
     let _old_sock_env = EnvRestore::set("TTY7_CONTROL_SOCK", &old_sock);
     let _old_server = TestControlServer::start(&old_sock, Services::none());
     assert!(!host.supports_agent_sessions());
+    assert!(!host.supports_agent_session_decisions());
     for result in [
         host.agent_session_report(start_report(workspace.id))
             .map(|_| ()),
         host.agent_session_log(ack.id, None).map(|_| ()),
         host.agent_session_dismiss(ack.id),
+        host.agent_session_decision(ack.id, "req-old-1".into(), AgentSessionDecision::Deny)
+            .map(|_| ()),
     ] {
         let err = result.expect_err("an old server has no virtual sessions");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");

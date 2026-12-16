@@ -2483,6 +2483,34 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::AgentSessionResumeUnsupportedAgent => "This agent has no resume command.",
         L10nKey::AgentSessionResumeInvalidId => "This session ID cannot be resumed safely.",
+        L10nKey::AgentSessionDecisionTitle => "Decision",
+        L10nKey::AgentSessionDecisionRequestId => "Request ID",
+        L10nKey::AgentSessionDecisionAllow => "Allow",
+        L10nKey::AgentSessionDecisionDeny => "Deny",
+        L10nKey::AgentSessionDecisionSending => "Sending decision…",
+        L10nKey::AgentSessionDecisionSent => "Decision sent. Waiting for the agent to continue.",
+        L10nKey::AgentSessionDecisionFailed => "Could not send the decision: {error}",
+        L10nKey::AgentSessionDecisionTimedOut => "Sending the decision timed out.",
+        L10nKey::AgentSessionDecisionGone => "This request is no longer waiting for a decision.",
+        L10nKey::AgentSessionDecisionResolved => "The request was resolved.",
+        L10nKey::AgentSessionDecisionUnsupportedCapability => {
+            "This agent does not support decisions through hooks."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedServer => {
+            "This server does not support decision replies."
+        }
+        L10nKey::AgentSessionDecisionOffline => {
+            "The node is offline; decisions are unavailable until it reconnects."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedKind => {
+            "Only permission and question waits can be answered here."
+        }
+        L10nKey::AgentSessionDecisionMissingRequestId => {
+            "This wait has no valid decision request ID."
+        }
+        L10nKey::AgentSessionDecisionNotWaiting => {
+            "Decisions are only available while the session is waiting."
+        }
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"

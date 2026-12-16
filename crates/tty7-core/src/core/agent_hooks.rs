@@ -1,5 +1,5 @@
 use std::io;
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
@@ -40,10 +40,116 @@ pub fn run_agent_hook(agent: &str, event: &str) {
         return;
     };
     let body = build_hook_body(agent, event, &input);
+    if body_requests_decision(&body) {
+        match report_decision_to_daemon(&body) {
+            Ok(Some(decision)) => {
+                write_decision_stdout(agent, event, decision);
+                return;
+            }
+            Ok(None) => return,
+            Err(()) => {
+                write_to_controlling_tty(&hook_sequence(&tty_body(&body)));
+                return;
+            }
+        }
+    }
     if report_to_daemon(&body) {
         return;
     }
     write_to_controlling_tty(&hook_sequence(&tty_body(&body)));
+}
+
+fn body_requests_decision(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("decision_via_hook").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Report a decision-capable hook event and wait for the owning daemon's
+/// answer. An old daemon answers `InputAck` (fail-open), as does a new daemon
+/// that refused the request over a limit or found no matching virtual session.
+fn report_decision_to_daemon(
+    body: &str,
+) -> Result<Option<crate::core::agent_session::AgentSessionDecision>, ()> {
+    let Some(pane) = std::env::var(crate::daemon::pane::TTY7_PANE_ENV)
+        .ok()
+        .and_then(|p| p.trim().parse::<u64>().ok())
+    else {
+        return Err(());
+    };
+    crate::client::PaneClient::local()
+        .report_agent_event_decision(pane, std::process::id(), body)
+        .map_err(|_| ())
+}
+
+/// Claude Code / Codex hook stdout for a decision. Any shape an agent does not
+/// understand is a failure for that hook, which keeps the agent in its normal
+/// approval flow.
+fn decision_stdout(
+    agent: &str,
+    event: &str,
+    decision: crate::core::agent_session::AgentSessionDecision,
+) -> Option<String> {
+    use crate::core::agent_session::AgentSessionDecision;
+    let normalized = crate::core::agent_session::normalize_agent_key(agent);
+    let agent = normalized.as_str();
+    let deny_message = "Denied by tty7 user.";
+    let value = match (agent, event) {
+        ("claude" | "codex", "permission-request") => {
+            let mut decision_obj = serde_json::Map::new();
+            decision_obj.insert(
+                "behavior".into(),
+                serde_json::Value::String(decision.as_str().into()),
+            );
+            if decision == AgentSessionDecision::Deny {
+                decision_obj.insert(
+                    "message".into(),
+                    serde_json::Value::String(deny_message.into()),
+                );
+            }
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": serde_json::Value::Object(decision_obj),
+                }
+            })
+        }
+        ("claude" | "codex", "question-asked") => {
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "hookEventName".into(),
+                serde_json::Value::String("PreToolUse".into()),
+            );
+            out.insert(
+                "permissionDecision".into(),
+                serde_json::Value::String(decision.as_str().into()),
+            );
+            if decision == AgentSessionDecision::Deny {
+                out.insert(
+                    "permissionDecisionReason".into(),
+                    serde_json::Value::String(deny_message.into()),
+                );
+            }
+            serde_json::json!({ "hookSpecificOutput": serde_json::Value::Object(out) })
+        }
+        _ => return None,
+    };
+    Some(value.to_string())
+}
+
+fn write_decision_stdout(
+    agent: &str,
+    event: &str,
+    decision: crate::core::agent_session::AgentSessionDecision,
+) {
+    let Some(output) = decision_stdout(agent, event, decision) else {
+        return;
+    };
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(output.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
 }
 
 /// Hand the report to the daemon that owns this pane, over its socket.
@@ -482,13 +588,41 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     if agent == "claude" {
         claude_readout(event, &payload, &mut body);
     }
+    let mut has_prompt = false;
     if let Some(prompt) =
         crate::core::pending_prompt::from_hook_payload(event, &payload, fresh_prompt_id)
         && let Ok(prompt) = serde_json::to_value(prompt)
     {
         body["prompt"] = prompt;
+        has_prompt = true;
+    }
+    // Claude Code and Codex block on PermissionRequest/PreToolUse hooks and
+    // read structured JSON from stdout. Give those reports a fresh random
+    // request id the daemon can bind to one pending decision; other agents and
+    // prompt-less synthetic events keep the old observational behavior.
+    // Only a real tool input can carry an agent decision (and only then can
+    // the agent act on allow/deny stdout). Synthetic/legacy reports that name
+    // a tool but omit the input stay observational and never block the hook.
+    let has_tool_input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("args"))
+        .is_some_and(|value| !value.is_null());
+    if has_prompt
+        && has_tool_input
+        && crate::core::agent_session::agent_supports_hook_decisions(agent)
+        && matches!(event, "permission-request" | "question-asked")
+    {
+        body["request_id"] = serde_json::Value::String(fresh_decision_request_id());
+        body["decision_via_hook"] = serde_json::Value::Bool(true);
     }
     body.to_string()
+}
+
+/// A random, unguessable id for one pending decision. Uses the OS RNG so a
+/// prompt/content cannot predict or collide with another request.
+fn fresh_decision_request_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// An id for a prompt whose payload names none. Each hook is a process of
@@ -6385,5 +6519,155 @@ mod tests {
                 .any(|(hook_event, _)| *hook_event == "Notification"),
             "Notification fires for background-task chatter and would strand the pane on waiting"
         );
+    }
+
+    #[test]
+    fn decision_capable_hooks_mint_fresh_ids_only_for_real_prompts() {
+        use crate::core::agent_hook_route::parse_hook_payload;
+        use crate::core::agent_session::validate_decision_request_id;
+
+        let permission = serde_json::json!({
+            "session_id": "s-1",
+            "turn_id": "t-1",
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"},
+        })
+        .to_string();
+        let body = build_hook_body("claude", "permission-request", &permission);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["decision_via_hook"], serde_json::json!(true));
+        let request_id = value["request_id"].as_str().expect("request_id");
+        assert_eq!(request_id.len(), 32, "uuid v4 simple id");
+        assert!(validate_decision_request_id(request_id).is_ok());
+        let parsed = parse_hook_payload(body.as_bytes()).unwrap();
+        assert!(parsed.decision_via_hook);
+        assert_eq!(parsed.request_id.as_deref(), Some(request_id));
+        let again = build_hook_body("codex", "permission-request", &permission);
+        let again_value: serde_json::Value = serde_json::from_str(&again).unwrap();
+        assert_ne!(
+            again_value["request_id"].as_str().unwrap(),
+            request_id,
+            "each hook process gets a fresh unguessable id"
+        );
+        assert_eq!(again_value["decision_via_hook"], serde_json::json!(true));
+
+        let ask = serde_json::json!({
+            "session_id": "s-1",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "request_user_input",
+            "tool_use_id": "toolu_9",
+            "tool_input": {"questions": [{
+                "question": "Which one?", "header": "Pick", "multiSelect": false,
+                "options": [{"label": "A", "description": "first"}]
+            }]},
+        })
+        .to_string();
+        let event = effective_event("codex", "tool-start", &ask).unwrap();
+        assert_eq!(event, "question-asked");
+        let ask_body = build_hook_body("codex", event, &ask);
+        let ask_value: serde_json::Value = serde_json::from_str(&ask_body).unwrap();
+        assert_eq!(ask_value["decision_via_hook"], serde_json::json!(true));
+        let ask_id = ask_value["request_id"].as_str().unwrap();
+        assert!(validate_decision_request_id(ask_id).is_ok());
+        let ask_prompt_id = ask_value["prompt"]["id"].as_str().unwrap();
+        assert_ne!(
+            ask_id, ask_prompt_id,
+            "bridge id is independent of prompt id"
+        );
+
+        // Prompt-less or tool-input-less synthetic reports, unsupported
+        // agents, and non-waiting events keep the observational behavior: no
+        // id and no blocking capability flag.
+        let no_prompt = build_hook_body("claude", "permission-request", r#"{"session_id":"s-1"}"#);
+        let value: serde_json::Value = serde_json::from_str(&no_prompt).unwrap();
+        assert!(value.get("decision_via_hook").is_none());
+        assert!(value.get("request_id").is_none());
+        let synthetic = build_hook_body(
+            "claude",
+            "permission-request",
+            r#"{"tool_name":"Read","tool_summary":"allow read","session_id":"s-1"}"#,
+        );
+        let value: serde_json::Value = serde_json::from_str(&synthetic).unwrap();
+        assert!(value["prompt"].is_object(), "prompt still reported");
+        assert!(value.get("decision_via_hook").is_none());
+        assert!(value.get("request_id").is_none());
+        let pi = build_hook_body("pi", "permission-request", &permission);
+        let value: serde_json::Value = serde_json::from_str(&pi).unwrap();
+        assert!(value.get("decision_via_hook").is_none());
+        let stop = build_hook_body("claude", "stop", &permission);
+        let value: serde_json::Value = serde_json::from_str(&stop).unwrap();
+        assert!(value.get("decision_via_hook").is_none());
+    }
+
+    #[test]
+    fn decision_stdout_shapes_are_hook_specific_and_deny_carries_a_reason() {
+        use crate::core::agent_session::AgentSessionDecision;
+        for agent in ["claude", "codex"] {
+            let allow = decision_stdout(agent, "permission-request", AgentSessionDecision::Allow)
+                .expect("permission shape");
+            let value: serde_json::Value = serde_json::from_str(&allow).unwrap();
+            assert_eq!(
+                value["hookSpecificOutput"]["hookEventName"],
+                "PermissionRequest"
+            );
+            assert_eq!(value["hookSpecificOutput"]["decision"]["behavior"], "allow");
+            assert!(
+                value["hookSpecificOutput"]["decision"]
+                    .get("message")
+                    .is_none()
+            );
+
+            let deny = decision_stdout(agent, "permission-request", AgentSessionDecision::Deny)
+                .expect("permission deny shape");
+            let value: serde_json::Value = serde_json::from_str(&deny).unwrap();
+            assert_eq!(value["hookSpecificOutput"]["decision"]["behavior"], "deny");
+            assert!(
+                value["hookSpecificOutput"]["decision"]["message"]
+                    .as_str()
+                    .is_some_and(|m| !m.is_empty())
+            );
+
+            let ask_allow = decision_stdout(agent, "question-asked", AgentSessionDecision::Allow)
+                .expect("question shape");
+            let value: serde_json::Value = serde_json::from_str(&ask_allow).unwrap();
+            assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "allow");
+            let ask_deny = decision_stdout(agent, "question-asked", AgentSessionDecision::Deny)
+                .expect("question deny shape");
+            let value: serde_json::Value = serde_json::from_str(&ask_deny).unwrap();
+            assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert!(
+                value["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .is_some_and(|m| !m.is_empty())
+            );
+        }
+        assert!(decision_stdout("pi", "permission-request", AgentSessionDecision::Allow).is_none());
+        assert!(decision_stdout("claude", "tool-start", AgentSessionDecision::Allow).is_none());
+    }
+
+    #[test]
+    fn claude_and_codex_installed_hooks_stay_current_with_decision_events() {
+        use crate::core::agent_session::agent_supports_hook_decisions;
+        let _ = agent_supports_hook_decisions("claude");
+        for agent in [HookAgent::Claude, HookAgent::Codex] {
+            let events = agent.hook_map_events().unwrap();
+            for (hook, sentinel) in [
+                ("PermissionRequest", "permission-request"),
+                ("PreToolUse", "tool-start"),
+            ] {
+                assert!(
+                    events.contains(&(hook, sentinel)),
+                    "{agent:?} missing {hook} -> {sentinel}"
+                );
+            }
+        }
+        for events in [CLAUDE_HOOK_EVENTS, CODEX_HOOK_EVENTS] {
+            assert!(
+                !events.iter().any(|(_, event)| *event == "stop-failure"),
+                "only real mappings are installed"
+            );
+        }
     }
 }

@@ -5,9 +5,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use crate::daemon::control::{
-    AgentSessionEventKind, AgentSessionId, AgentSessionLogReply, AgentSessionReport,
-    AgentSessionReportAck, ControlEvent, ControlHello, ControlHelloOk, ControlRequest,
-    ControlResponse, EventSink, ReplyOk, ReportedBy, SessionOutcome, feature,
+    AgentSessionDecision, AgentSessionDecisionAck, AgentSessionEventKind, AgentSessionId,
+    AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck, ControlEvent, ControlHello,
+    ControlHelloOk, ControlRequest, ControlResponse, EventSink, ReplyOk, ReportedBy,
+    SessionOutcome, feature,
 };
 use crate::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget, negotiate};
 use crate::daemon::transport;
@@ -107,6 +108,21 @@ impl ControlClient {
         }
     }
 
+    /// Whether the authenticated peer negotiated decision replies. Old
+    /// daemons and peers without the additive feature never get the request.
+    pub fn supports_agent_session_decisions(&self) -> bool {
+        self.link.declared_feature(feature::AGENT_SESSION_DECISIONS)
+            && self.has_feature(feature::AGENT_SESSION_DECISIONS)
+    }
+
+    fn require_agent_session_decisions(&self) -> io::Result<()> {
+        if self.supports_agent_sessions() && self.supports_agent_session_decisions() {
+            Ok(())
+        } else {
+            Err(crate::host::agent_sessions_unsupported())
+        }
+    }
+
     /// Send one lifecycle report (`Start`, `Event`, or `End`) to the daemon's
     /// virtual-session registry.
     pub fn agent_session_report(
@@ -185,6 +201,26 @@ impl ControlClient {
         match self.request(ControlRequest::AgentSessionDismiss { id })? {
             ReplyOk::Unit => Ok(()),
             other => Err(wrong_agent_session_reply("an acknowledgement", &other)),
+        }
+    }
+
+    pub fn agent_session_decision(
+        &self,
+        id: AgentSessionId,
+        request_id: String,
+        decision: AgentSessionDecision,
+    ) -> io::Result<AgentSessionDecisionAck> {
+        self.require_agent_session_decisions()?;
+        match self.request(ControlRequest::AgentSessionDecision {
+            id,
+            request_id,
+            decision,
+        })? {
+            ReplyOk::AgentSessionDecision(ack) => Ok(ack),
+            other => Err(wrong_agent_session_reply(
+                "a decision acknowledgement",
+                &other,
+            )),
         }
     }
 

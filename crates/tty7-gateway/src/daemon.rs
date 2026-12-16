@@ -74,11 +74,13 @@ impl Daemon {
             self.host.clone(),
         );
         // The gateway reads neither summaries nor logs, and the phone protocol
-        // has no fields for them. Leave agent sessions unnegotiated so a new
-        // daemon keeps sending only baseline events on this control link.
-        hello
-            .features
-            .retain(|f| f != tty7_core::daemon::control::feature::AGENT_SESSIONS);
+        // has no fields for them. Leave agent sessions and their additive
+        // decision replies unnegotiated so a new daemon keeps sending only
+        // baseline events on this control link.
+        hello.features.retain(|f| {
+            f != tty7_core::daemon::control::feature::AGENT_SESSIONS
+                && f != tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS
+        });
         hello
     }
 
@@ -514,5 +516,25 @@ mod tests {
         );
         let json = serde_json::to_value(&hello).unwrap();
         assert!(json.get("features").is_none(), "{json}");
+    }
+
+    #[test]
+    fn mobile_gateway_hello_does_not_request_decision_forwarding() {
+        let hello = Daemon::default().hello();
+        assert!(
+            !hello
+                .features
+                .iter()
+                .any(|f| f == tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS),
+            "the phone gateway must not opt into remote decision replies"
+        );
+        assert!(
+            !hello
+                .features
+                .iter()
+                .any(|f| f == tty7_core::daemon::control::feature::AGENT_SESSIONS),
+            "the gateway also keeps agent sessions unnegotiated: {:?}",
+            hello.features
+        );
     }
 }

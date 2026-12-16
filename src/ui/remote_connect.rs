@@ -379,7 +379,8 @@ pub fn connect_blocking(
     crate::daemon::router::negotiate(&mut stream, &header)
         .map_err(|e| route_failure(label, &e.to_string()))?;
 
-    let hello = ControlHello::host_rpc(new_session_token(), client_hostname());
+    let hello = ControlHello::host_rpc(new_session_token(), client_hostname())
+        .with_agent_session_decisions();
     let host = handshake(stream, &target.connection_key(), &hello).map_err(|e| {
         t_fmt(
             L10nKey::RemoteHostNotTty7,

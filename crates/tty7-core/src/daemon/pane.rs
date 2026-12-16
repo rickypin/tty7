@@ -2889,6 +2889,20 @@ impl DaemonPane {
         body: &str,
         sessions: Option<&Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
     ) -> Result<(), String> {
+        self.report_agent_event_routed_with_decision(pid, body, sessions)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::report_agent_event_routed`], but returns the pending
+    /// decision handle when a Claude/Codex wait was registered for a virtual
+    /// session. `Ok(None)` is the normal fail-open path (pane-only report,
+    /// unsupported agent, over-limit, or no matching virtual row).
+    pub fn report_agent_event_routed_with_decision(
+        &self,
+        pid: u32,
+        body: &str,
+        sessions: Option<&Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
+    ) -> Result<Option<crate::daemon::agent_sessions::PendingDecisionWait>, String> {
         use crate::core::agent_hook_route::{
             ForegroundDetection, HookOwnershipInput, HookParseError, HookRoute, PaneHookFacts,
             parse_hook_payload_checked, plan_hook_session, route_hook,
@@ -2905,7 +2919,7 @@ impl DaemonPane {
             Err(HookParseError::InvalidIdentity) => {
                 // An overlong identity cannot be clipped into a colliding row
                 // and must not fall back to the tty or touch the pane.
-                return Ok(());
+                return Ok(None);
             }
             Err(HookParseError::NotHook) => return Err("not an agent event".to_string()),
         };
@@ -2965,28 +2979,55 @@ impl DaemonPane {
         };
         let ownership = HookOwnershipInput::from_payload(&payload, pid_descends, matched_parent);
         match route_hook(&facts, &ownership) {
-            HookRoute::Ignore(_) => Ok(()),
+            HookRoute::Ignore(_) => Ok(None),
             HookRoute::Child(child) => {
                 if broken || !alive {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let Some(registry) = sessions else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let plan = plan_hook_session(&payload);
                 let host = crate::host::local::LocalHost::shared();
-                if let Err(error) = registry.apply_hook_child(&child, &plan, &*host) {
+                let capabilities = crate::core::agent_session::SessionCapabilities {
+                    decision_via_hook: payload.decision_via_hook
+                        && matches!(
+                            payload.event,
+                            crate::core::agent_hook_route::HookEventName::PermissionRequest
+                                | crate::core::agent_hook_route::HookEventName::QuestionAsked
+                        )
+                        && payload.request_id.as_deref().is_some_and(|id| {
+                            crate::core::agent_session::validate_decision_request_id(id).is_ok()
+                        })
+                        && crate::core::agent_session::agent_supports_hook_decisions(
+                            &payload.agent_key,
+                        ),
+                    input_channel: false,
+                };
+                if let Err(error) =
+                    registry.apply_hook_child_with_capabilities(&child, &plan, capabilities, &*host)
+                {
                     log::debug!(
                         "pane {}: dropped a child hook report without a row: {error}",
                         self.id
                     );
+                    return Ok(None);
                 }
-                Ok(())
+                if !payload.decision_via_hook {
+                    return Ok(None);
+                }
+                let session_id = child
+                    .normalized_identity()
+                    .ok()
+                    .and_then(|identity| registry.find_by_identity(&identity));
+                Ok(session_id.and_then(|session_id| {
+                    registry.begin_pending_decision_from_hook(session_id, &payload, self.id, pid)
+                }))
             }
             HookRoute::Pane => {
                 let Some(event) = event else {
                     // Additive unknown pane event: acknowledged and dropped.
-                    return Ok(());
+                    return Ok(None);
                 };
                 if let Some(agent_pid) = payload.agent_pid
                     && !broken
@@ -2996,7 +3037,24 @@ impl DaemonPane {
                 {
                     st.agent_pid = Some(agent_pid);
                 }
-                self.apply_reported_agent_event(event)
+                self.apply_reported_agent_event(event)?;
+                if !payload.decision_via_hook || broken {
+                    return Ok(None);
+                }
+                let Some(registry) = sessions else {
+                    return Ok(None);
+                };
+                let host = crate::host::local::LocalHost::shared();
+                match registry.apply_pane_hook_decision(self.id, &payload, pid, &*host) {
+                    Ok(pending) => Ok(pending),
+                    Err(error) => {
+                        log::debug!(
+                            "pane {}: pane-routed decision wait skipped: {error}",
+                            self.id
+                        );
+                        Ok(None)
+                    }
+                }
             }
         }
     }

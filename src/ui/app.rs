@@ -1047,6 +1047,9 @@ pub struct Tty7App {
     /// Whether this window is active right now, for the existing NotifyMode
     /// policy on virtual Waiting notifications.
     window_active: Cell<bool>,
+    /// One in-flight/acknowledged decision reply for the selected detail view.
+    pub(crate) agent_session_decisions:
+        crate::ui::agent_session_data::AgentSessionDecisionController,
     /// Hands out `Tab::last_used` stamps. A counter rather than a clock so two
     /// activations in the same second still order.
     tab_use_seq: std::cell::Cell<u64>,
@@ -1790,6 +1793,7 @@ impl Tty7App {
             agent_session_notifications:
                 crate::ui::agent_session_attention::DesktopWaitingNotificationBackend,
             window_active: Cell::new(window.is_window_active()),
+            agent_session_decisions: Default::default(),
             tab_use_seq: std::cell::Cell::new(0),
             pending_tab: None,
             font_size,
@@ -2271,6 +2275,7 @@ impl Tty7App {
         self.prime_agent_session_attention(cx);
         self.agent_session_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
+        self.agent_session_decisions.reset();
         self.maximized = None;
         self.wake_active_if_asleep(window, cx);
         self.save_session(cx);
@@ -2341,6 +2346,25 @@ impl Tty7App {
         }
     }
 
+    /// Whether decision replies may be sent right now. Old daemons and peers
+    /// lack the additive feature and are never sent the request.
+    pub(crate) fn agent_session_decision_availability(
+        &self,
+        cx: &App,
+    ) -> AgentSessionLogAvailability {
+        if !crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace)
+            || !crate::ui::tree_sync::supports_agent_session_decisions_on(cx, self.workspace)
+        {
+            return AgentSessionLogAvailability::Unsupported;
+        }
+        match self.remote_status(cx) {
+            None | Some(crate::ui::remote_workspace::RemoteStatus::Attached) => {
+                AgentSessionLogAvailability::Supported
+            }
+            Some(_) => AgentSessionLogAvailability::Offline,
+        }
+    }
+
     /// A remote node whose link/workspace status is not attached keeps its
     /// last synced summaries with a derived stale marker; local workspaces are
     /// never stale (a takeover is not a remote node going offline). Once the
@@ -2391,6 +2415,57 @@ impl Tty7App {
         );
     }
 
+    /// Send one allow/deny reply for the selected virtual session. The click
+    /// only starts the host call; buttons and status update from the reply and
+    /// from the daemon's summary delta, never from an optimistic local edit.
+    pub(crate) fn decide_agent_session(
+        &mut self,
+        id: AgentSessionId,
+        request_id: String,
+        decision: tty7_core::core::agent_session::AgentSessionDecision,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return false;
+        };
+        let availability = self.agent_session_decision_availability(cx);
+        let stale = self.agent_sessions_stale(cx);
+        let view = crate::ui::agent_session::decision_view(&summary, availability, stale, None);
+        if !view.available || view.request_id.as_deref() != Some(request_id.as_str()) {
+            return false;
+        }
+        let Some(token) = self
+            .agent_session_decisions
+            .begin(id, &request_id, decision)
+        else {
+            return false;
+        };
+        let host_id = WorkspaceStore::host_of(cx, self.workspace);
+        let Some(host) = crate::ui::host_registry::HostRegistry::get(cx, host_id) else {
+            let error = std::io::Error::other("no host for workspace");
+            self.agent_session_decisions.fail(token, &error);
+            cx.notify();
+            return false;
+        };
+        let sent_request_id = request_id.clone();
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| host.agent_session_decision(id, sent_request_id, decision),
+            move |app, result, cx| {
+                let changed = match result {
+                    Ok(_) => app.agent_session_decisions.acknowledge(token),
+                    Err(error) => app.agent_session_decisions.fail(token, &error),
+                };
+                if changed {
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
+        true
+    }
+
     /// Return selection to the tab the window was already showing. The virtual
     /// session is cleared; it is not a tab and `active` does not move.
     pub(crate) fn clear_virtual_selection(&mut self) -> bool {
@@ -2399,6 +2474,7 @@ impl Tty7App {
         self.agent_session_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.deselect(std::time::Instant::now());
+        self.agent_session_decisions.deselect();
         had
     }
 
@@ -2414,6 +2490,7 @@ impl Tty7App {
             .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
+        self.agent_session_decisions.reset();
         if changed {
             cx.notify();
         }
@@ -2496,10 +2573,15 @@ impl Tty7App {
         if scheduled {
             self.spawn_agent_session_log_timer(cx);
         }
+        let decision_changed = self.agent_session_decisions.summary_changed(session);
         // A summary delta for this workspace changes the sidebar row when the
         // feature is available; in the unsupported state it is invisible
         // unless it also touches the selected detail/log state.
-        if scheduled || selected || availability != AgentSessionLogAvailability::Unsupported {
+        if scheduled
+            || decision_changed
+            || selected
+            || availability != AgentSessionLogAvailability::Unsupported
+        {
             cx.notify();
         }
     }
@@ -2577,7 +2659,8 @@ impl Tty7App {
 
     pub(crate) fn on_agent_session_removed(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
         let was_selected = self.main_selection == MainSelection::AgentSession(id);
-        let changed = self.agent_session_logs.session_removed(id);
+        let changed = self.agent_session_logs.session_removed(id)
+            || self.agent_session_decisions.session_removed(id);
         let attention_changed = self.agent_session_attention.remove(id);
         if was_selected {
             // Removal clears the selection without activating another tab or
@@ -16191,9 +16274,11 @@ mod agent_session_selection_tests {
 mod agent_session_fetch_tests {
     use super::MainSelection;
     use super::test_window::harness_with_tabs;
+    use crate::core::session::WorkspaceStore;
     use crate::core::session::{AgentSessionId, WorkspaceId};
     use crate::ui::agent_session_data::{
-        AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogAvailability, AgentSessionLogStatus,
+        AGENT_SESSION_LOG_DEBOUNCE, AgentSessionDecisionStatus, AgentSessionLogAvailability,
+        AgentSessionLogStatus,
     };
     use crate::ui::host_ops::SharedHost;
     use crate::ui::machine_mirror::MachineMirrors;
@@ -16222,6 +16307,12 @@ mod agent_session_fetch_tests {
         calls: usize,
         limits: Vec<Option<u32>>,
         dismissed: Vec<AgentSessionId>,
+        decision_calls: Vec<(
+            AgentSessionId,
+            String,
+            tty7_core::core::agent_session::AgentSessionDecision,
+        )>,
+        decision_error: Option<(io::ErrorKind, String)>,
     }
 
     struct FakeHost {
@@ -16242,6 +16333,8 @@ mod agent_session_fetch_tests {
                 calls: 0,
                 limits: Vec::new(),
                 dismissed: Vec::new(),
+                decision_calls: Vec::new(),
+                decision_error: None,
             }));
             let host: SharedHost = Arc::new(FakeHost {
                 id,
@@ -16368,6 +16461,30 @@ mod agent_session_fetch_tests {
                 .dismissed
                 .push(id);
             Ok(())
+        }
+
+        fn supports_agent_session_decisions(&self) -> bool {
+            self.supports
+        }
+
+        fn agent_session_decision(
+            &self,
+            id: AgentSessionId,
+            request_id: String,
+            decision: tty7_core::core::agent_session::AgentSessionDecision,
+        ) -> io::Result<tty7_core::daemon::control::AgentSessionDecisionAck> {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .decision_calls
+                .push((id, request_id.clone(), decision));
+            if let Some((kind, message)) = &state.decision_error {
+                return Err(io::Error::new(*kind, message.clone()));
+            }
+            Ok(tty7_core::daemon::control::AgentSessionDecisionAck {
+                id,
+                request_id,
+                revision: 2,
+            })
         }
     }
 
@@ -16783,6 +16900,217 @@ mod agent_session_fetch_tests {
             app.read_with(&vcx, |app, _| app.main_selection()),
             MainSelection::Tab
         );
+    }
+
+    #[gpui::test]
+    fn decision_buttons_send_once_wait_for_authoritative_resolution_and_never_mutate_summary(
+        cx: &mut TestAppContext,
+    ) {
+        use tty7_core::core::agent_session::{AgentSessionDecision, WaitingKind, WaitingSummary};
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let mut session = summary(ws, 50, 2, SessionPhase::Running, true);
+        session.agent = "claude".into();
+        session.status = AgentStatus::Waiting;
+        session.capabilities.decision_via_hook = true;
+        session.waiting = Some(WaitingSummary {
+            kind: WaitingKind::Permission,
+            summary: Some("Bash: cargo test".into()),
+            request_id: Some("req-app-1".into()),
+            since_ms: 1_000_010,
+        });
+        let (local_host, state) = FakeHost::shared(
+            HostId::LOCAL,
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-decisions"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        vcx.update(|_, cx| {
+            install_host_and_feature(cx, local_host, feature_host);
+            install_mirror(cx, ws, &session);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.agent_session_decision_availability(cx)),
+            AgentSessionLogAvailability::Supported
+        );
+
+        // Mismatched request id and unsupported capability are refused before
+        // any host call.
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.decide_agent_session(
+                session.id,
+                "req-wrong".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        let mut unsupported = session.clone();
+        unsupported.capabilities.decision_via_hook = false;
+        vcx.update(|_, cx| install_mirror(cx, ws, &unsupported));
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.decide_agent_session(
+                session.id,
+                "req-app-1".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        assert!(state.lock().unwrap().decision_calls.is_empty());
+
+        vcx.update(|_, cx| install_mirror(cx, ws, &session));
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                session.id,
+                "req-app-1".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+            // Loading state appears at once, duplicate clicks are ignored, and
+            // the summary is never optimistically cleared.
+            assert!(matches!(
+                app.agent_session_decisions
+                    .status_for(session.id, "req-app-1"),
+                Some(AgentSessionDecisionStatus::Sending { .. })
+            ));
+            assert!(!app.decide_agent_session(
+                session.id,
+                "req-app-1".into(),
+                AgentSessionDecision::Deny,
+                cx,
+            ));
+            assert_eq!(
+                WorkspaceStore::agent_session_in_mirror(cx, ws, session.id)
+                    .unwrap()
+                    .waiting
+                    .as_ref()
+                    .and_then(|waiting| waiting.request_id.as_deref()),
+                Some("req-app-1")
+            );
+        });
+        wait_for(&app, &mut vcx, "the decision acknowledgement", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(session.id, "req-app-1"),
+                Some(AgentSessionDecisionStatus::Sent { .. })
+            )
+        });
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.decision_calls.len(), 1);
+            assert_eq!(state.decision_calls[0].1, "req-app-1");
+            assert_eq!(state.decision_calls[0].2, AgentSessionDecision::Allow);
+        }
+        // Sent is not completion; the mirror still has the waiting request.
+        assert!(app.read_with(&vcx, |_app, cx| {
+            WorkspaceStore::agent_session_in_mirror(cx, ws, session.id)
+                .unwrap()
+                .waiting
+                .is_some()
+        }));
+
+        // The authoritative summary delta clears waiting and resolves the UI.
+        let mut cleared = session.clone();
+        cleared.status = AgentStatus::Working;
+        cleared.waiting = None;
+        cleared.revision = 3;
+        vcx.update(|_, cx| install_mirror(cx, ws, &cleared));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&cleared, cx);
+            assert!(matches!(
+                app.agent_session_decisions
+                    .status_for(session.id, "req-app-1"),
+                Some(AgentSessionDecisionStatus::Resolved { .. })
+            ));
+        });
+
+        // Already-resolved/expired (NotFound) and timeout failures are
+        // surfaced without changing the summary; only Failed is retryable.
+        let mut second = cleared.clone();
+        second.status = AgentStatus::Waiting;
+        second.waiting = Some(WaitingSummary {
+            kind: WaitingKind::Question,
+            summary: Some("Which one?".into()),
+            request_id: Some("req-app-2".into()),
+            since_ms: 1_000_020,
+        });
+        second.revision = 4;
+        vcx.update(|_, cx| install_mirror(cx, ws, &second));
+        state.lock().unwrap().decision_error =
+            Some((io::ErrorKind::NotFound, "no such pending".into()));
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                second.id,
+                "req-app-2".into(),
+                AgentSessionDecision::Deny,
+                cx,
+            ));
+        });
+        wait_for(&app, &mut vcx, "the gone failure", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(second.id, "req-app-2"),
+                Some(AgentSessionDecisionStatus::Gone { .. })
+            )
+        });
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.decide_agent_session(
+                second.id,
+                "req-app-2".into(),
+                AgentSessionDecision::Deny,
+                cx,
+            ));
+            assert!(
+                WorkspaceStore::agent_session_in_mirror(cx, ws, second.id)
+                    .unwrap()
+                    .waiting
+                    .is_some(),
+                "a failed reply does not clear waiting optimistically"
+            );
+        });
+        let mut third = second.clone();
+        third.waiting.as_mut().unwrap().request_id = Some("req-app-3".into());
+        third.status = AgentStatus::Waiting;
+        third.waiting.as_mut().unwrap().kind = WaitingKind::Permission;
+        vcx.update(|_, cx| install_mirror(cx, ws, &third));
+        state.lock().unwrap().decision_error = Some((io::ErrorKind::TimedOut, "timed out".into()));
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                third.id,
+                "req-app-3".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        wait_for(&app, &mut vcx, "the timeout failure", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(third.id, "req-app-3"),
+                Some(AgentSessionDecisionStatus::Failed {
+                    timed_out: true,
+                    ..
+                })
+            )
+        });
+        state.lock().unwrap().decision_error = None;
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                third.id,
+                "req-app-3".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        wait_for(&app, &mut vcx, "the retried acknowledgement", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(third.id, "req-app-3"),
+                Some(AgentSessionDecisionStatus::Sent { .. })
+            )
+        });
     }
 }
 

@@ -308,6 +308,11 @@ where
     };
 
     let agent_sessions_enabled = hello.features.iter().any(|f| f == feature::AGENT_SESSIONS);
+    let agent_session_decisions_enabled = agent_sessions_enabled
+        && hello
+            .features
+            .iter()
+            .any(|f| f == feature::AGENT_SESSION_DECISIONS);
     let machine_sub = subscribe_machine(&services, &sink, agent_sessions_enabled);
 
     let conn = Arc::new(Conn {
@@ -325,6 +330,7 @@ where
         panes: services.panes.clone(),
         agent_sessions: services.agent_sessions.clone(),
         agent_sessions_enabled,
+        agent_session_decisions_enabled,
         id: NEXT_CONN.fetch_add(1, Ordering::Relaxed),
         holder: Holder {
             token: hello.client_token.clone(),
@@ -452,6 +458,11 @@ fn handshake<R: Read>(
         || (!host.id().is_local() && host.supports_agent_sessions())
     {
         features.push(feature::AGENT_SESSIONS.to_string());
+        if services.agent_sessions.is_some()
+            || (!host.id().is_local() && host.supports_agent_session_decisions())
+        {
+            features.push(feature::AGENT_SESSION_DECISIONS.to_string());
+        }
     }
     // The pane daemon's features ride along, same as `protocol_version` above:
     // a pane connection answers exactly one message, so a client that wanted
@@ -710,6 +721,14 @@ fn run_request(
             "agent sessions feature was not negotiated for this connection",
         ));
     }
+    if crate::daemon::agent_sessions::is_agent_session_decision_request(&req)
+        && !conn.agent_session_decisions_enabled
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agent session decisions feature was not negotiated for this connection",
+        ));
+    }
     if matches!(
         req,
         ControlRequest::MachineGet | ControlRequest::WorkspaceTree { .. }
@@ -849,6 +868,23 @@ fn run_request(
                 ));
             }
             (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::AgentSessionDecision {
+            id,
+            request_id,
+            decision,
+        } => {
+            let ack = if let Some(registry) = conn.agent_sessions.as_ref() {
+                registry.decide(id, &request_id, decision)?
+            } else if !h.id().is_local() && h.supports_agent_session_decisions() {
+                h.agent_session_decision(id, request_id, decision)?
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            (ReplyOk::AgentSessionDecision(ack), Vec::new())
         }
 
         ControlRequest::WatchOpen { dirs } => {
@@ -1182,6 +1218,7 @@ struct Conn {
     panes: Option<Arc<dyn PaneDirectory>>,
     agent_sessions: Option<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
     agent_sessions_enabled: bool,
+    agent_session_decisions_enabled: bool,
     id: u64,
     holder: Holder,
 }

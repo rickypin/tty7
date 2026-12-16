@@ -641,3 +641,263 @@ fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane
         "tool summary leaked to disk"
     );
 }
+
+#[test]
+fn synthetic_claude_decision_hook_allows_denies_and_requires_negotiated_feature() {
+    use tty7_core::core::agent_session::{AgentSessionIdentity, WaitingKind};
+    use tty7_core::daemon::protocol::WinSize;
+
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    assert!(!client.supports_agent_session_decisions());
+    let ws = create_workspace(&client, "decisions");
+
+    let setup = daemon.dir.path().join("setup");
+    let go1 = daemon.dir.path().join("go1");
+    let go2 = daemon.dir.path().join("go2");
+    let done1 = daemon.dir.path().join("done1");
+    let done2 = daemon.dir.path().join("done2");
+    let out1 = daemon.dir.path().join("out1.json");
+    let out2 = daemon.dir.path().join("out2.json");
+    let script = daemon.dir.path().join("decision-main.sh");
+    let hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server")));
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+HOOK={hook}
+printf '{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
+touch {setup}
+while [[ ! -f {go1} ]]; do sleep 0.05; done
+printf '%s' '{{"session_id":"main-session","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"cargo test"}}}}' \
+  | "$HOOK" agent-hook claude permission-request > {out1}
+touch {done1}
+while [[ ! -f {go2} ]]; do sleep 0.05; done
+printf '%s' '{{"session_id":"main-session","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"rm -rf /tmp/x"}}}}' \
+  | "$HOOK" agent-hook claude permission-request > {out2}
+touch {done2}
+while :; do sleep 0.2; done
+"#,
+            hook = hook,
+            setup = quote(&setup),
+            go1 = quote(&go1),
+            go2 = quote(&go2),
+            out1 = quote(&out1),
+            out2 = quote(&out2),
+            done1 = quote(&done1),
+            done2 = quote(&done2),
+        ),
+    )
+    .unwrap();
+
+    let size = WinSize {
+        cols: 100,
+        rows: 30,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let shell = ShellSpec {
+        program: "/bin/bash".into(),
+        args: vec![
+            "-c".into(),
+            format!("exec -a claude /bin/bash {}", quote(&script)),
+        ],
+        args_are_tty7_defaults: false,
+    };
+    let _pane_session = daemon
+        .panes()
+        .spawn(
+            Some(daemon.dir.path().to_path_buf()),
+            size,
+            Some(shell),
+            None,
+            Some(ws.id.to_string()),
+        )
+        .expect("spawn fake Claude pane");
+    let pane_id = _pane_session.pane_id();
+    create_tab(&client, ws.id, pane_id, daemon.dir.path());
+
+    wait_file(&setup, "the Claude prompt-submit hook");
+    wait_until(
+        || {
+            agent_states(&client).iter().any(|state| {
+                state.pane_id == pane_id
+                    && state.state.session_id.as_deref() == Some("main-session")
+            })
+        },
+        "the pane's Claude session id",
+    );
+
+    // A main-pane virtual row (as trace creates) is the target of the
+    // permission decision hook.
+    let row = client
+        .agent_session_start(AgentSessionReport::Start {
+            id: None,
+            identity: AgentSessionIdentity {
+                parent: Some(ParentRef::Pane { pane: pane_id }),
+                agent: "claude".into(),
+                external_id: Some("main-session".into()),
+                external_sub_id: None,
+                instance: None,
+            },
+            title: Some("decision main".into()),
+            cwd: Some(daemon.dir.path().to_string_lossy().into_owned()),
+            project_root: None,
+            group: None,
+            workspace: Some(ws.id),
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        })
+        .expect("start main virtual row");
+
+    std::fs::write(&go1, "go").unwrap();
+    let mut request1 = String::new();
+    wait_until(
+        || {
+            if let Some(summary) = machine(&client).agent_session(row.id).cloned()
+                && summary.status == AgentStatus::Waiting
+                && summary.capabilities.decision_via_hook
+                && let Some(waiting) = summary.waiting.as_ref()
+                && waiting.kind == WaitingKind::Permission
+                && let Some(request_id) = waiting.request_id.as_ref()
+                && !request_id.is_empty()
+            {
+                request1 = request_id.clone();
+                return true;
+            }
+            false
+        },
+        "the pending permission request on the virtual row",
+    );
+
+    // Default host_rpc connection has agent-sessions but not the additive
+    // decision feature: the server refuses without closing the link and the
+    // hook stays suspended waiting.
+    let err = client
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request1.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Allow,
+        })
+        .expect_err("unnegotiated decision must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("not negotiated"),
+        "unexpected refusal: {err}"
+    );
+    match client.request(ControlRequest::Ping).unwrap() {
+        ReplyOk::Pong => {}
+        other => panic!("default link dropped after refusal: {other:?}"),
+    }
+    assert!(!done1.exists(), "unauthorized decision released the hook");
+    assert!(
+        machine(&client)
+            .agent_session(row.id)
+            .unwrap()
+            .waiting
+            .is_some()
+    );
+
+    let pane_before = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane state before allow");
+
+    let decider = ControlClient::connect_at(
+        &daemon.control_sock,
+        &ControlHello::host_rpc("decider", "test").with_agent_session_decisions(),
+    )
+    .expect("decision-enabled handshake");
+    assert!(decider.supports_agent_session_decisions());
+    let reply = decider
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request1.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Allow,
+        })
+        .expect("allow decision");
+    let ack = match reply {
+        ReplyOk::AgentSessionDecision(ack) => ack,
+        other => panic!("expected AgentSessionDecision ack, got {other:?}"),
+    };
+    assert_eq!(ack.id, row.id);
+    assert_eq!(ack.request_id, request1);
+    let summary = machine(&client).agent_session(row.id).cloned().unwrap();
+    assert!(summary.waiting.is_none());
+    assert_eq!(summary.status, AgentStatus::Working);
+    wait_file(&done1, "the allowed hook returning");
+    let allowed = std::fs::read_to_string(&out1).unwrap();
+    assert!(
+        allowed.contains("\"hookEventName\":\"PermissionRequest\""),
+        "{allowed}"
+    );
+    assert!(allowed.contains("\"behavior\":\"allow\""), "{allowed}");
+    assert!(!allowed.contains("\"message\""), "{allowed}");
+    let pane_after = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane state after allow");
+    assert_eq!(
+        pane_after, pane_before,
+        "returning a decision changed pane agent state or injected input"
+    );
+    // Replaying the resolved request id is rejected, not applied twice.
+    let err = decider
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request1.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Deny,
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+    // Second hook blocks for deny; the hook gets the deny shape with reason.
+    std::fs::write(&go2, "go").unwrap();
+    let mut request2 = String::new();
+    wait_until(
+        || {
+            if let Some(summary) = machine(&client).agent_session(row.id).cloned()
+                && summary.status == AgentStatus::Waiting
+                && let Some(waiting) = summary.waiting.as_ref()
+                && let Some(request_id) = waiting.request_id.as_ref()
+                && request_id != &request1
+            {
+                request2 = request_id.clone();
+                return true;
+            }
+            false
+        },
+        "the second pending permission request",
+    );
+    let pane_before_deny = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane state before deny");
+    match decider
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request2.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Deny,
+        })
+        .expect("deny decision")
+    {
+        ReplyOk::AgentSessionDecision(ack) => assert_eq!(ack.request_id, request2),
+        other => panic!("expected ack, got {other:?}"),
+    }
+    wait_file(&done2, "the denied hook returning");
+    let denied = std::fs::read_to_string(&out2).unwrap();
+    assert!(denied.contains("\"behavior\":\"deny\""), "{denied}");
+    assert!(
+        denied.contains("\"message\":\"Denied by tty7 user.\""),
+        "{denied}"
+    );
+    assert_eq!(
+        agent_states(&client)
+            .into_iter()
+            .find(|state| state.pane_id == pane_id)
+            .unwrap(),
+        pane_before_deny,
+        "deny decision changed pane state or injected input"
+    );
+}

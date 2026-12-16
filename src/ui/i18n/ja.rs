@@ -2561,6 +2561,36 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "このエージェントには再開コマンドがありません。"
         }
         L10nKey::AgentSessionResumeInvalidId => "このセッション ID は安全に再開できません。",
+        L10nKey::AgentSessionDecisionTitle => "決定",
+        L10nKey::AgentSessionDecisionRequestId => "リクエスト ID",
+        L10nKey::AgentSessionDecisionAllow => "許可",
+        L10nKey::AgentSessionDecisionDeny => "拒否",
+        L10nKey::AgentSessionDecisionSending => "決定を送信中…",
+        L10nKey::AgentSessionDecisionSent => {
+            "決定を送信しました。エージェントの続行を待っています。"
+        }
+        L10nKey::AgentSessionDecisionFailed => "決定を送信できませんでした：{error}",
+        L10nKey::AgentSessionDecisionTimedOut => "決定の送信がタイムアウトしました。",
+        L10nKey::AgentSessionDecisionGone => "このリクエストはもう決定を待っていません。",
+        L10nKey::AgentSessionDecisionResolved => "リクエストは解決されました。",
+        L10nKey::AgentSessionDecisionUnsupportedCapability => {
+            "このエージェントはフックによる決定に対応していません。"
+        }
+        L10nKey::AgentSessionDecisionUnsupportedServer => {
+            "このサーバーは決定の返信に対応していません。"
+        }
+        L10nKey::AgentSessionDecisionOffline => {
+            "ノードがオフラインです。再接続するまで決定できません。"
+        }
+        L10nKey::AgentSessionDecisionUnsupportedKind => {
+            "ここで答えられるのは権限と質問の待機のみです。"
+        }
+        L10nKey::AgentSessionDecisionMissingRequestId => {
+            "この待機には有効な決定リクエスト ID がありません。"
+        }
+        L10nKey::AgentSessionDecisionNotWaiting => {
+            "決定はセッションが待機中のときだけ利用できます。"
+        }
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"

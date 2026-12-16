@@ -1967,6 +1967,22 @@ l10n_keys! {
     AgentSessionResumeOffline,
     AgentSessionResumeUnsupportedAgent,
     AgentSessionResumeInvalidId,
+    AgentSessionDecisionTitle,
+    AgentSessionDecisionRequestId,
+    AgentSessionDecisionAllow,
+    AgentSessionDecisionDeny,
+    AgentSessionDecisionSending,
+    AgentSessionDecisionSent,
+    AgentSessionDecisionFailed,
+    AgentSessionDecisionTimedOut,
+    AgentSessionDecisionGone,
+    AgentSessionDecisionResolved,
+    AgentSessionDecisionUnsupportedCapability,
+    AgentSessionDecisionUnsupportedServer,
+    AgentSessionDecisionOffline,
+    AgentSessionDecisionUnsupportedKind,
+    AgentSessionDecisionMissingRequestId,
+    AgentSessionDecisionNotWaiting,
 }
 
 /// The source control strings that are translated but not yet displayed.

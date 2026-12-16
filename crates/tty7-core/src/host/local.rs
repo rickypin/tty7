@@ -407,6 +407,35 @@ impl Host for LocalHost {
         client.close();
         result
     }
+
+    fn supports_agent_session_decisions(&self) -> bool {
+        guard_off_ui();
+        let Ok(client) = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local")
+                .with_agent_session_decisions(),
+        ) else {
+            return false;
+        };
+        let supported = client.supports_agent_session_decisions();
+        client.close();
+        supported
+    }
+
+    fn agent_session_decision(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+        request_id: String,
+        decision: crate::core::agent_session::AgentSessionDecision,
+    ) -> io::Result<crate::daemon::control::AgentSessionDecisionAck> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local")
+                .with_agent_session_decisions(),
+        )?;
+        let result = client.agent_session_decision(id, request_id, decision);
+        client.close();
+        result
+    }
 }
 
 /// Writes `bytes` to `p` by filling a hidden sibling temp file and renaming it

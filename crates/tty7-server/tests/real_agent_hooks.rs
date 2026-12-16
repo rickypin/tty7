@@ -68,3 +68,37 @@ fn real_agent_hook_bridge_no_duplicate() {
     // or pane state changes occur.
     eprintln!("real hook bridge prerequisites present; follow the manual checklist");
 }
+
+#[test]
+#[ignore = "manual real-agent check; set TTY7_REAL_AGENT_TESTS=1"]
+fn real_agent_claude_permission_decision() {
+    if !prepare_real_test("claude", "real Claude permission decision") {
+        return;
+    }
+    // Manual checklist (CI uses synthetic payloads in
+    // agent_hook_sessions::synthetic_claude_decision_hook_*):
+    // 1. In a disposable config dir, start tty7-server --daemon and a pane.
+    // 2. Install Claude hooks from tty7 settings.
+    // 3. In the pane run Claude and trigger a permission prompt that stays
+    //    Waiting on the synthetic virtual row.
+    // 4. From a decision-enabled client allow it and confirm the hook stdout
+    //    lets Claude continue; trigger another and deny it; confirm Claude
+    //    still asks normally when the daemon is stopped or the request times
+    //    out (fail-open with no decision).
+    // 5. Confirm no keystrokes were injected into the pane and the pane's
+    //    agent state was not changed by the decision reply itself.
+    eprintln!("real Claude prerequisites present; follow the manual checklist");
+}
+
+#[test]
+#[ignore = "manual real-agent check; set TTY7_REAL_AGENT_TESTS=1"]
+fn real_agent_codex_permission_decision() {
+    if !prepare_real_test("codex", "real Codex permission decision") {
+        return;
+    }
+    // Same manual checklist as Claude, using Codex's PermissionRequest hook
+    // and its question PreToolUse payload. Verify allow/deny stdout shapes are
+    // accepted by the installed Codex version and that an old daemon (no
+    // agent-decisions feature) leaves Codex in its normal prompt flow.
+    eprintln!("real Codex prerequisites present; follow the manual checklist");
+}

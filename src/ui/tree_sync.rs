@@ -91,6 +91,18 @@ pub(crate) fn supports_agent_sessions_on(cx: &App, client_ws: WorkspaceId) -> bo
     }
 }
 
+/// Whether the machine holding `client_ws` negotiated allow/deny decision
+/// replies. Without this additive feature the UI hides the decision buttons
+/// and never sends the new request to an older daemon or peer.
+pub(crate) fn supports_agent_session_decisions_on(cx: &App, client_ws: WorkspaceId) -> bool {
+    let feature = tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS;
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    match host.is_local() {
+        true => crate::ui::local_link::LocalLink::supports(cx, feature),
+        false => crate::ui::remote_connect::HostLinks::peer_supports(cx, host, feature),
+    }
+}
+
 /// Whether closing `tab` can go to the machine's recently-closed list: the
 /// machine keeps one, and this window's next sync is certain to tell it about
 /// the close — it has pulled its layout, speaks for every tab in it, and the

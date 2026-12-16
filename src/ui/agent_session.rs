@@ -11,16 +11,18 @@ use std::path::PathBuf;
 use gpui::{AnyElement, App, Context, Window, div, prelude::*, px, rems};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
-    ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry,
-    AgentSessionSummary, ParentRef, SessionOutcome, SessionPhase, WaitingKind, normalize_agent_key,
-    normalize_agent_session_event, normalize_error_message, normalize_prompt, normalize_reply,
-    normalize_title, sanitize_single_line,
+    ActivityPhase, AgentSessionDecision, AgentSessionEventKind, AgentSessionId,
+    AgentSessionLogEntry, AgentSessionSummary, ParentRef, SessionOutcome, SessionPhase,
+    WaitingKind, agent_supports_hook_decisions, normalize_agent_key, normalize_agent_session_event,
+    normalize_error_message, normalize_prompt, normalize_reply, normalize_title,
+    sanitize_single_line, validate_decision_request_id,
 };
 use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
 
 use crate::core::session::WorkspaceStore;
 use crate::ui::agent_session_data::{
-    AgentSessionLogAvailability, AgentSessionLogStatus, CachedAgentSessionLog,
+    AgentSessionDecisionStatus, AgentSessionLogAvailability, AgentSessionLogStatus,
+    CachedAgentSessionLog,
 };
 use crate::ui::app::Tty7App;
 use crate::ui::home::compact_age;
@@ -159,6 +161,44 @@ pub(crate) struct AgentSessionDismissView {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentSessionDecisionBlocker {
+    UnsupportedCapability,
+    UnsupportedServer,
+    Offline,
+    UnsupportedKind,
+    MissingRequestId,
+    NotWaiting,
+}
+
+impl AgentSessionDecisionBlocker {
+    pub(crate) fn message(self) -> String {
+        let key = match self {
+            Self::UnsupportedCapability => L10nKey::AgentSessionDecisionUnsupportedCapability,
+            Self::UnsupportedServer => L10nKey::AgentSessionDecisionUnsupportedServer,
+            Self::Offline => L10nKey::AgentSessionDecisionOffline,
+            Self::UnsupportedKind => L10nKey::AgentSessionDecisionUnsupportedKind,
+            Self::MissingRequestId => L10nKey::AgentSessionDecisionMissingRequestId,
+            Self::NotWaiting => L10nKey::AgentSessionDecisionNotWaiting,
+        };
+        t(key).to_string()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentSessionDecisionView {
+    /// Render the waiting/decision block at all (only while actively Waiting).
+    pub visible: bool,
+    /// Capability and host checks passed, so Allow/Deny controls can appear.
+    pub available: bool,
+    pub blocker: Option<AgentSessionDecisionBlocker>,
+    pub reason: Option<String>,
+    pub request_id: Option<String>,
+    pub kind: Option<WaitingKind>,
+    pub summary: Option<String>,
+    pub status: Option<AgentSessionDecisionStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentSessionDetailModel {
     pub id: AgentSessionId,
@@ -181,6 +221,7 @@ pub(crate) struct AgentSessionDetailModel {
     pub timeline: AgentSessionTimelineView,
     pub dismiss: AgentSessionDismissView,
     pub resume: AgentSessionResumeView,
+    pub decision: AgentSessionDecisionView,
 }
 
 pub(crate) fn phase_label(phase: SessionPhase) -> &'static str {
@@ -562,6 +603,103 @@ pub(crate) fn timeline_view(
     }
 }
 
+/// Whether Allow/Deny controls can be offered for the summary, and the
+/// waiting details they apply to. Buttons appear only when the session is
+/// actively Waiting, the summary declares `decision_via_hook`, the agent has a
+/// real decision-capable hook, and the connected daemon negotiated the
+/// additive decision feature.
+pub(crate) fn decision_view(
+    summary: &AgentSessionSummary,
+    availability: AgentSessionLogAvailability,
+    stale: bool,
+    status: Option<&AgentSessionDecisionStatus>,
+) -> AgentSessionDecisionView {
+    let Some(waiting) = summary.waiting.as_ref() else {
+        return AgentSessionDecisionView::default();
+    };
+    let active_waiting = matches!(
+        summary.phase,
+        SessionPhase::Starting | SessionPhase::Running
+    ) && summary.status == AgentStatus::Waiting;
+    let raw_request_id = waiting.request_id.as_deref();
+    let request_id = raw_request_id
+        .map(|id| sanitize_single_line(id, 128))
+        .filter(|id| !id.is_empty());
+    let waiting_summary = waiting
+        .summary
+        .as_deref()
+        .map(|text| sanitize_single_line(text, HEADER_TEXT_BYTES))
+        .filter(|text| !text.is_empty());
+    if !active_waiting {
+        let blocker = Some(AgentSessionDecisionBlocker::NotWaiting);
+        return AgentSessionDecisionView {
+            visible: false,
+            available: false,
+            reason: blocker.map(AgentSessionDecisionBlocker::message),
+            blocker,
+            request_id,
+            kind: Some(waiting.kind),
+            summary: waiting_summary,
+            status: status.cloned(),
+        };
+    }
+    let blocker = if stale || availability == AgentSessionLogAvailability::Offline {
+        Some(AgentSessionDecisionBlocker::Offline)
+    } else if availability != AgentSessionLogAvailability::Supported {
+        Some(AgentSessionDecisionBlocker::UnsupportedServer)
+    } else if !summary.capabilities.decision_via_hook
+        || !agent_supports_hook_decisions(&summary.agent)
+    {
+        Some(AgentSessionDecisionBlocker::UnsupportedCapability)
+    } else if !matches!(
+        waiting.kind,
+        WaitingKind::Permission | WaitingKind::Question
+    ) {
+        Some(AgentSessionDecisionBlocker::UnsupportedKind)
+    } else if raw_request_id.is_none_or(|id| validate_decision_request_id(id).is_err()) {
+        Some(AgentSessionDecisionBlocker::MissingRequestId)
+    } else {
+        None
+    };
+    AgentSessionDecisionView {
+        visible: true,
+        available: blocker.is_none(),
+        reason: blocker.map(AgentSessionDecisionBlocker::message),
+        blocker,
+        request_id,
+        kind: Some(waiting.kind),
+        summary: waiting_summary,
+        status: status.cloned(),
+    }
+}
+
+fn decision_status_message(status: &AgentSessionDecisionStatus) -> (String, bool) {
+    match status {
+        AgentSessionDecisionStatus::Sending { .. } => {
+            (t(L10nKey::AgentSessionDecisionSending).to_string(), false)
+        }
+        AgentSessionDecisionStatus::Sent { .. } => {
+            (t(L10nKey::AgentSessionDecisionSent).to_string(), false)
+        }
+        AgentSessionDecisionStatus::Failed {
+            timed_out: true, ..
+        } => (t(L10nKey::AgentSessionDecisionTimedOut).to_string(), true),
+        AgentSessionDecisionStatus::Failed { message, .. } => (
+            t_fmt(
+                L10nKey::AgentSessionDecisionFailed,
+                &[("error", &sanitize_single_line(message, HEADER_TEXT_BYTES))],
+            ),
+            true,
+        ),
+        AgentSessionDecisionStatus::Gone { .. } => {
+            (t(L10nKey::AgentSessionDecisionGone).to_string(), true)
+        }
+        AgentSessionDecisionStatus::Resolved { .. } => {
+            (t(L10nKey::AgentSessionDecisionResolved).to_string(), false)
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn detail_view(
     summary: &AgentSessionSummary,
@@ -647,6 +785,7 @@ pub(crate) fn detail_view_with_launch(
             reason: dismiss_reason,
         },
         resume,
+        decision: decision_view(summary, availability, stale, None),
     }
 }
 
@@ -776,7 +915,7 @@ impl Tty7App {
         let cached = self.agent_session_logs.cached_log(id).cloned();
         let launch_argv = CLIAgent::from_slug(&normalize_agent_key(&summary.agent))
             .map(|agent| Self::agent_launch_argv_for(agent, cx));
-        let model = detail_view_with_launch(
+        let mut model = detail_view_with_launch(
             &summary,
             now_ms,
             availability,
@@ -787,6 +926,14 @@ impl Tty7App {
             cached.as_ref(),
             launch_argv.as_deref(),
         );
+        let decision_availability = self.agent_session_decision_availability(cx);
+        let decision_request_id = summary
+            .waiting
+            .as_ref()
+            .and_then(|waiting| waiting.request_id.as_deref());
+        let decision_status = decision_request_id
+            .and_then(|request_id| self.agent_session_decisions.status_for(id, request_id));
+        model.decision = decision_view(&summary, decision_availability, stale, decision_status);
 
         let mut meta = h_flex().flex_wrap().items_center().gap_3();
         meta = meta.child(
@@ -840,6 +987,113 @@ impl Tty7App {
                     .text_color(gpui::rgb(0xF59E0B))
                     .child(waiting),
             );
+        }
+        if model.decision.visible {
+            let decision = &model.decision;
+            let mut block = v_flex()
+                .id("agent-session-decision")
+                .gap_1()
+                .p_2()
+                .rounded(crate::ui::rounding::ROW_RADIUS)
+                .bg(theme.secondary.opacity(0.35))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(t(L10nKey::AgentSessionDecisionTitle)),
+                );
+            if let Some(kind) = decision.kind {
+                block = block.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(foreground)
+                        .child(waiting_kind_label(kind).to_string())
+                        .when_some(decision.summary.clone(), |row, summary| {
+                            row.child(div().text_color(muted).child(summary))
+                        }),
+                );
+            }
+            if let Some(request_id) = decision.request_id.clone() {
+                block = block.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t(L10nKey::AgentSessionDecisionRequestId))
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_color(foreground)
+                                .child(request_id),
+                        ),
+                );
+            }
+            if let Some(status) = decision.status.as_ref() {
+                let (message, danger) = decision_status_message(status);
+                block = block.child(
+                    div()
+                        .text_xs()
+                        .text_color(if danger { theme.danger } else { muted })
+                        .child(message),
+                );
+            }
+            if decision.available {
+                let locked = decision.status.as_ref().is_some_and(|status| {
+                    matches!(
+                        status,
+                        AgentSessionDecisionStatus::Sending { .. }
+                            | AgentSessionDecisionStatus::Sent { .. }
+                            | AgentSessionDecisionStatus::Gone { .. }
+                            | AgentSessionDecisionStatus::Resolved { .. }
+                    )
+                });
+                let enabled = !locked;
+                let request_id = decision.request_id.clone().unwrap_or_default();
+                let allow_request_id = request_id.clone();
+                let allow_id = id;
+                let mut allow = action_button(
+                    "agent-session-decision-allow",
+                    t(L10nKey::AgentSessionDecisionAllow).to_string(),
+                    enabled,
+                    cx,
+                );
+                if enabled {
+                    allow = allow.on_click(cx.listener(move |this, _, _window, cx| {
+                        this.decide_agent_session(
+                            allow_id,
+                            allow_request_id.clone(),
+                            AgentSessionDecision::Allow,
+                            cx,
+                        );
+                    }));
+                }
+                let deny_request_id = request_id;
+                let deny_id = id;
+                let mut deny = action_button(
+                    "agent-session-decision-deny",
+                    t(L10nKey::AgentSessionDecisionDeny).to_string(),
+                    enabled,
+                    cx,
+                );
+                if enabled {
+                    deny = deny.on_click(cx.listener(move |this, _, _window, cx| {
+                        this.decide_agent_session(
+                            deny_id,
+                            deny_request_id.clone(),
+                            AgentSessionDecision::Deny,
+                            cx,
+                        );
+                    }));
+                }
+                block = block.child(h_flex().items_center().gap_2().child(allow).child(deny));
+            } else if let Some(reason) = decision.reason.clone() {
+                block = block.child(div().text_xs().text_color(muted).child(reason));
+            }
+            header = header.child(block);
         }
         if let Some(current) = model.current.clone() {
             header = header.child(
@@ -1746,5 +2000,180 @@ mod tests {
         let view = timeline_view(&status, None, false);
         assert_eq!(view.notices, vec![AgentSessionTimelineNotice::Unsupported]);
         assert_eq!(logs.poll_due(now + AGENT_SESSION_LOG_DEBOUNCE), None);
+    }
+
+    fn decision_waiting_summary(n: u128, agent: &str) -> AgentSessionSummary {
+        let mut s = summary(n);
+        s.agent = agent.into();
+        s.phase = SessionPhase::Running;
+        s.status = AgentStatus::Waiting;
+        s.capabilities.decision_via_hook = true;
+        s.waiting = Some(WaitingSummary {
+            kind: WaitingKind::Permission,
+            summary: Some("Bash: cargo test".into()),
+            request_id: Some("req-1".into()),
+            since_ms: 1_002_000,
+        });
+        s
+    }
+
+    #[test]
+    fn decision_view_offers_buttons_only_when_waiting_capable_and_supported() {
+        let mut s = decision_waiting_summary(20, "claude");
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert!(view.visible && view.available);
+        assert_eq!(view.blocker, None);
+        assert_eq!(view.reason, None);
+        assert_eq!(view.request_id.as_deref(), Some("req-1"));
+        assert_eq!(view.kind, Some(WaitingKind::Permission));
+        assert_eq!(view.summary.as_deref(), Some("Bash: cargo test"));
+
+        // Capability false, unsupported agent, or unsupported kind removes the
+        // buttons and keeps an explicit reason.
+        s.capabilities.decision_via_hook = false;
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert!(view.visible && !view.available);
+        assert_eq!(
+            view.blocker,
+            Some(AgentSessionDecisionBlocker::UnsupportedCapability)
+        );
+        assert!(view.reason.is_some());
+        s.capabilities.decision_via_hook = true;
+        s.agent = "pi".into();
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert!(view.visible && !view.available);
+        assert_eq!(
+            view.blocker,
+            Some(AgentSessionDecisionBlocker::UnsupportedCapability)
+        );
+        s.agent = "codex".into();
+        s.waiting.as_mut().unwrap().kind = WaitingKind::Other;
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert_eq!(
+            view.blocker,
+            Some(AgentSessionDecisionBlocker::UnsupportedKind)
+        );
+        s.waiting.as_mut().unwrap().kind = WaitingKind::Question;
+        let question = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert!(question.available);
+        assert_eq!(question.kind, Some(WaitingKind::Question));
+
+        // Missing/invalid request id (forgery-shaped input) is not actionable.
+        for raw in [
+            None,
+            Some(""),
+            Some("bad id"),
+            Some("x".repeat(200).as_str()),
+        ] {
+            s.waiting.as_mut().unwrap().request_id = raw.map(str::to_string);
+            let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+            assert!(view.visible && !view.available);
+            assert_eq!(
+                view.blocker,
+                Some(AgentSessionDecisionBlocker::MissingRequestId),
+                "{raw:?}"
+            );
+            assert!(view.reason.is_some());
+        }
+        s.waiting.as_mut().unwrap().request_id = Some("req-2".into());
+
+        // Old daemon/peer, offline remote, and stale summaries hide buttons.
+        let view = decision_view(&s, AgentSessionLogAvailability::Unsupported, false, None);
+        assert!(view.visible && !view.available);
+        assert_eq!(
+            view.blocker,
+            Some(AgentSessionDecisionBlocker::UnsupportedServer)
+        );
+        let view = decision_view(&s, AgentSessionLogAvailability::Offline, false, None);
+        assert_eq!(view.blocker, Some(AgentSessionDecisionBlocker::Offline));
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, true, None);
+        assert_eq!(view.blocker, Some(AgentSessionDecisionBlocker::Offline));
+        assert!(view.reason.is_some());
+
+        // No active waiting means no decision block at all; ended waiting
+        // carries the NotWaiting reason but offers no buttons.
+        s.status = AgentStatus::Done;
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert!(!view.visible && !view.available);
+        assert_eq!(view.blocker, Some(AgentSessionDecisionBlocker::NotWaiting));
+        s.waiting = None;
+        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        assert!(!view.visible && !view.available);
+        assert_eq!(view.blocker, None);
+        assert_eq!(view.reason, None);
+    }
+
+    #[test]
+    fn decision_status_messages_cover_every_state_in_four_languages() {
+        use crate::core::agent_session::AgentSessionDecision;
+        let statuses = [
+            (
+                AgentSessionDecisionStatus::Sending {
+                    decision: AgentSessionDecision::Allow,
+                },
+                false,
+            ),
+            (
+                AgentSessionDecisionStatus::Sent {
+                    decision: AgentSessionDecision::Allow,
+                },
+                false,
+            ),
+            (
+                AgentSessionDecisionStatus::Failed {
+                    decision: AgentSessionDecision::Deny,
+                    timed_out: false,
+                    message: "boom".into(),
+                },
+                true,
+            ),
+            (
+                AgentSessionDecisionStatus::Failed {
+                    decision: AgentSessionDecision::Deny,
+                    timed_out: true,
+                    message: "timeout".into(),
+                },
+                true,
+            ),
+            (
+                AgentSessionDecisionStatus::Gone {
+                    decision: AgentSessionDecision::Deny,
+                },
+                true,
+            ),
+            (
+                AgentSessionDecisionStatus::Resolved {
+                    decision: AgentSessionDecision::Allow,
+                },
+                false,
+            ),
+        ];
+        for (status, danger) in statuses {
+            let (message, is_danger) = decision_status_message(&status);
+            assert!(!message.is_empty());
+            assert_eq!(is_danger, danger, "{status:?}");
+        }
+        let keys = [
+            L10nKey::AgentSessionDecisionTitle,
+            L10nKey::AgentSessionDecisionRequestId,
+            L10nKey::AgentSessionDecisionAllow,
+            L10nKey::AgentSessionDecisionDeny,
+            L10nKey::AgentSessionDecisionSending,
+            L10nKey::AgentSessionDecisionSent,
+            L10nKey::AgentSessionDecisionFailed,
+            L10nKey::AgentSessionDecisionTimedOut,
+            L10nKey::AgentSessionDecisionGone,
+            L10nKey::AgentSessionDecisionResolved,
+            L10nKey::AgentSessionDecisionUnsupportedCapability,
+            L10nKey::AgentSessionDecisionUnsupportedServer,
+            L10nKey::AgentSessionDecisionOffline,
+            L10nKey::AgentSessionDecisionUnsupportedKind,
+            L10nKey::AgentSessionDecisionMissingRequestId,
+            L10nKey::AgentSessionDecisionNotWaiting,
+        ];
+        for key in keys {
+            assert!(L10nKey::ALL.contains(&key), "{key:?} missing from ALL");
+            assert!(!t(key).is_empty(), "{key:?} rendered empty");
+        }
     }
 }

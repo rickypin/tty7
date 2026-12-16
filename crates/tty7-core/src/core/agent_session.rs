@@ -145,6 +145,62 @@ pub struct SessionCapabilities {
     pub input_channel: bool,
 }
 
+/// A user's answer to a pending permission/question prompt. Phase 4a only
+/// carries allow or deny; free-form answers are deliberately out of scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSessionDecision {
+    Allow,
+    Deny,
+}
+
+impl AgentSessionDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Whether the hook bridge for this agent can return an allow/deny decision.
+/// Claude Code and Codex have blocking PermissionRequest/PreToolUse hooks that
+/// read structured stdout; agents whose hooks are only observational stay
+/// fail-open even if a caller sets the capability bit.
+pub fn agent_supports_hook_decisions(agent_key: &str) -> bool {
+    let normalized = normalize_agent_key(agent_key);
+    matches!(
+        CLIAgent::from_slug(&normalized),
+        Some(CLIAgent::Claude | CLIAgent::Codex)
+    )
+}
+
+/// Validate the opaque decision request id carried by a hook report. The id
+/// is echoed by the UI to choose one pending request, so it is bounded,
+/// single-line, and limited to a small ASCII alphabet to keep it unambiguous
+/// and safe to log.
+pub fn validate_decision_request_id(input: &str) -> Result<(), AgentSessionInputError> {
+    if input.is_empty() {
+        return Err(AgentSessionInputError::new(
+            "decision request_id must not be empty",
+        ));
+    }
+    if input.len() > MAX_AGENT_SESSION_REQUEST_ID_CHARS {
+        return Err(AgentSessionInputError::new(format!(
+            "decision request_id exceeds {MAX_AGENT_SESSION_REQUEST_ID_CHARS} bytes"
+        )));
+    }
+    if !input
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(AgentSessionInputError::new(
+            "decision request_id contains an invalid character",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportedBy {
@@ -2638,5 +2694,47 @@ mod tests {
         assert_eq!(rc, rd);
         assert_eq!(c, d);
         assert_eq!(log_c, log_d);
+    }
+
+    #[test]
+    fn decision_capability_is_limited_to_real_hook_agents() {
+        for agent in ["claude", "claude-code", " Claude ", "codex", "codex-cli"] {
+            assert!(agent_supports_hook_decisions(agent), "{agent}");
+        }
+        for agent in ["", "pi", "cursor", "gemini", "qwen", "unknown"] {
+            assert!(!agent_supports_hook_decisions(agent), "{agent}");
+        }
+        assert_eq!(AgentSessionDecision::Allow.as_str(), "allow");
+        assert_eq!(AgentSessionDecision::Deny.as_str(), "deny");
+        assert_eq!(
+            serde_json::to_value(AgentSessionDecision::Allow).unwrap(),
+            serde_json::json!("allow")
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentSessionDecision>(serde_json::json!("deny")).unwrap(),
+            AgentSessionDecision::Deny
+        );
+    }
+
+    #[test]
+    fn decision_request_id_validation_bounds_and_charset() {
+        assert!(validate_decision_request_id("a").is_ok());
+        assert!(validate_decision_request_id(&"x".repeat(128)).is_ok());
+        assert!(validate_decision_request_id("A-z_0.9:foo").is_ok());
+        for bad in [
+            "",
+            "has space",
+            "line\nbreak",
+            "esc\x1b[31m",
+            "slash/id",
+            "quote\"id",
+            &"x".repeat(129),
+            "ü",
+        ] {
+            assert!(
+                validate_decision_request_id(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }

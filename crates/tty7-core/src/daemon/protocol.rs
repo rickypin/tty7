@@ -45,6 +45,11 @@ pub const FEATURE_UPDATE_SERVER: &str = "update-server";
 /// must see this before sending one; an older daemon cannot decode the frame
 /// and drops the connection.
 pub const FEATURE_SIZE_LEASE: &str = "size-lease";
+/// Additive hook decision-wait reply: a new daemon answers a decision-flagged
+/// `AgentEvent` with `DaemonMsg::AgentDecision` after waiting (or timing out).
+/// Old daemons ignore the flag in the JSON body and answer `InputAck`; old
+/// hooks never set it, so they never receive the new reply variant.
+pub const FEATURE_AGENT_DECISIONS: &str = "agent-decisions";
 
 /// What a [`ClientMsg::Lease`] asks. The first two are an observer's, the last
 /// two the controller's; each side's are ignored from the other.
@@ -82,6 +87,7 @@ impl DaemonVersion {
             FEATURE_RESTORE_SCROLLBACK.to_string(),
             FEATURE_UPDATE_SERVER.to_string(),
             FEATURE_SIZE_LEASE.to_string(),
+            FEATURE_AGENT_DECISIONS.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
@@ -1057,6 +1063,12 @@ pub enum DaemonMsg {
     InputAck {
         pane_id: u64,
     },
+    /// Answer to a decision-flagged [`ClientMsg::AgentEvent`]. Sent only to a
+    /// hook bridge that asked for a decision (new protocol feature); old hooks
+    /// still receive `InputAck` and fall through to their normal prompt.
+    AgentDecision {
+        decision: Option<crate::core::agent_session::AgentSessionDecision>,
+    },
     RemoteContext(Option<RemoteContext>),
     Agent(Option<crate::core::cli_agent::CLIAgent>),
     AgentStatus(Option<crate::core::cli_agent::AgentSessionState>),
@@ -1156,6 +1168,7 @@ mod kind {
     pub const DELETE_IMAGE: u8 = 61;
     pub const CLIPBOARD_WRITE: u8 = 62;
     pub const LEASE_HOLDER: u8 = 63;
+    pub const AGENT_DECISION: u8 = 64;
 }
 
 pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -1600,6 +1613,9 @@ impl DaemonMsg {
             DaemonMsg::Exited { code } => write_frame(w, kind::EXITED, &to_json(code)?),
             DaemonMsg::PaneList(list) => write_frame(w, kind::PANE_LIST, &to_json(list)?),
             DaemonMsg::InputAck { pane_id } => write_frame(w, kind::INPUT_ACK, &to_json(pane_id)?),
+            DaemonMsg::AgentDecision { decision } => {
+                write_frame(w, kind::AGENT_DECISION, &to_json(decision)?)
+            }
             DaemonMsg::RemoteContext(remote) => {
                 write_frame(w, kind::REMOTE_CONTEXT, &to_json(remote)?)
             }
@@ -1664,6 +1680,9 @@ impl DaemonMsg {
             kind::PANE_LIST => DaemonMsg::PaneList(from_json(&payload)?),
             kind::INPUT_ACK => DaemonMsg::InputAck {
                 pane_id: from_json(&payload)?,
+            },
+            kind::AGENT_DECISION => DaemonMsg::AgentDecision {
+                decision: from_json(&payload)?,
             },
             kind::REMOTE_CONTEXT => DaemonMsg::RemoteContext(from_json(&payload)?),
             kind::AGENT => DaemonMsg::Agent(from_json(&payload)?),
@@ -2021,6 +2040,13 @@ mod tests {
                 },
             ]),
             DaemonMsg::InputAck { pane_id: 42 },
+            DaemonMsg::AgentDecision {
+                decision: Some(crate::core::agent_session::AgentSessionDecision::Allow),
+            },
+            DaemonMsg::AgentDecision {
+                decision: Some(crate::core::agent_session::AgentSessionDecision::Deny),
+            },
+            DaemonMsg::AgentDecision { decision: None },
             DaemonMsg::RemoteContext(Some(RemoteContext {
                 kind: RemoteKind::Ssh,
                 argv: vec!["ssh".into(), "-p".into(), "2222".into(), "dev".into()],
@@ -2967,9 +2993,33 @@ mod tests {
     fn the_local_daemon_does_not_claim_the_control_dialect() {
         let v = DaemonVersion::current();
         assert_eq!(v.protocol, 6);
+        assert!(v.has_feature(FEATURE_AGENT_DECISIONS));
         assert!(
             !v.has_feature(crate::daemon::control::feature::CONTROL),
             "the session daemon must not advertise a dialect it cannot serve"
+        );
+        // The additive decision reply has a distinct kind so an old peer can
+        // skip it instead of treating any JSON frame as an error.
+        assert_ne!(kind::AGENT_DECISION, kind::INPUT_ACK);
+        assert_ne!(kind::AGENT_DECISION, kind::VERSION);
+    }
+
+    #[test]
+    fn agent_decision_wire_value_is_additive_and_bounded() {
+        let allow = DaemonMsg::AgentDecision {
+            decision: Some(crate::core::agent_session::AgentSessionDecision::Allow),
+        };
+        let mut buf = Vec::new();
+        allow.encode(&mut buf).unwrap();
+        let (kind, payload) = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
+        assert_eq!(kind, kind::AGENT_DECISION);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!("allow")
+        );
+        assert_eq!(
+            DaemonMsg::read(&mut std::io::Cursor::new(&buf)).unwrap(),
+            allow
         );
     }
 
