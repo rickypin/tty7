@@ -2130,6 +2130,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::NotifyCommandFinishedWithCommand => "{command} 已完成，用时 {secs} 秒",
         L10nKey::NotifyAgentFinished => "已完成，用时 {secs} 秒",
         L10nKey::NotifyAgentWaiting => "等待你的输入",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title}：{detail}",
         L10nKey::NotifyTurnFinished => "本轮已完成",
         L10nKey::TabTooltipMore => "更多",
         L10nKey::TabTooltipShowSidebar => "显示侧栏",

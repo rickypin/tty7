@@ -11,6 +11,7 @@ use sni::Backend;
 
 use std::sync::Mutex;
 
+use crate::core::agent_session::AgentSessionId;
 use crate::core::cli_agent::AgentStatus;
 use crate::core::config::{Config, NotifyMode};
 use crate::ui::i18n::{L10nKey, t};
@@ -79,6 +80,7 @@ pub(crate) fn send_or_queue(action: TrayAction) {
 pub(crate) enum TrayAction {
     ShowWindow,
     RevealPane { leaf_id: u64 },
+    OpenAgentSession { id: AgentSessionId },
     SetNotifyMode(NotifyMode),
     OpenSettings,
     CheckForUpdates,
@@ -107,6 +109,134 @@ pub(crate) struct AgentRow {
     /// "waiting 3m" on a waiting row, already rendered: in whole minutes, so
     /// the snapshot (and with it the menu) changes once a minute at most.
     pub waited: Option<String>,
+}
+
+/// A waiting virtual agent session shown in the tray menu, grouped under its
+/// parent tab or project. It has no pane/leaf id: opening it selects the
+/// read-only virtual detail view without activating or allocating a tab.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct VirtualAgentRow {
+    pub id: AgentSessionId,
+    pub agent: Option<crate::core::cli_agent::CLIAgent>,
+    pub agent_name: String,
+    pub status: AgentStatus,
+    pub title: String,
+    /// Parent tab title or resolved project/group label.
+    pub group: String,
+    pub detail: String,
+    pub since_ms: Option<u64>,
+    pub waited: Option<String>,
+}
+
+/// Build the tray's waiting virtual-session rows from summaries. Only waiting
+/// sessions are listed; when a session stops waiting or is removed its row
+/// disappears, clearing tray attention.
+pub(crate) fn virtual_agent_rows(
+    summaries: &[tty7_core::core::agent_session::AgentSessionSummary],
+    pane_labels: &std::collections::HashMap<u64, String>,
+    now_ms: u64,
+) -> Vec<VirtualAgentRow> {
+    use crate::core::agent_session::{
+        ParentRef, SessionGroup, normalize_agent_key, sanitize_single_line,
+    };
+    use crate::core::cli_agent::CLIAgent;
+
+    let by_id: std::collections::HashMap<
+        AgentSessionId,
+        &tty7_core::core::agent_session::AgentSessionSummary,
+    > = summaries.iter().map(|s| (s.id, s)).collect();
+    let group_label = |summary: &tty7_core::core::agent_session::AgentSessionSummary| -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut current = Some(summary);
+        while let Some(session) = current {
+            if !seen.insert(session.id) {
+                break;
+            }
+            match &session.parent {
+                Some(ParentRef::Pane { pane }) => {
+                    if let Some(label) = pane_labels
+                        .get(pane)
+                        .filter(|label| !label.trim().is_empty())
+                    {
+                        return label.clone();
+                    }
+                    return crate::ui::i18n::t_fmt(
+                        L10nKey::AgentSessionParentPane,
+                        &[("pane", &pane.to_string())],
+                    );
+                }
+                Some(ParentRef::Session { id }) => {
+                    current = by_id.get(id).copied();
+                }
+                None => break,
+            }
+        }
+        if let Some(group) = &summary.group {
+            match group {
+                SessionGroup::Pinned { id } => return id.to_string(),
+                SessionGroup::Repo { root } if !root.trim().is_empty() => {
+                    return root.trim().to_string();
+                }
+                SessionGroup::SshHost { host } if !host.trim().is_empty() => {
+                    return host.trim().to_string();
+                }
+                _ => {}
+            }
+        }
+        if let Some(root) = summary
+            .project_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+        {
+            return root.to_string();
+        }
+        t(L10nKey::SidebarUngroupedGroup).to_string()
+    };
+    let mut rows = Vec::new();
+    for summary in summaries {
+        if !crate::ui::agent_session_attention::session_is_waiting(summary) {
+            continue;
+        }
+        let detail = summary
+            .waiting
+            .as_ref()
+            .and_then(|waiting| waiting.summary.as_deref())
+            .map(|text| sanitize_single_line(text, 512))
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| {
+                summary
+                    .current
+                    .as_deref()
+                    .map(|text| sanitize_single_line(text, 512))
+                    .filter(|text| !text.trim().is_empty())
+            })
+            .unwrap_or_default();
+        let since_ms = summary.waiting.as_ref().map(|waiting| waiting.since_ms);
+        let waited =
+            since_ms.map(|since| crate::ui::home::waiting_for(now_ms.saturating_sub(since) / 1000));
+        let agent_key = normalize_agent_key(&summary.agent);
+        rows.push(VirtualAgentRow {
+            id: summary.id,
+            agent: CLIAgent::from_slug(&agent_key),
+            agent_name: crate::ui::agent_session::agent_display_name(&summary.agent),
+            status: AgentStatus::Waiting,
+            title: sanitize_single_line(&summary.title, 512),
+            group: group_label(summary),
+            detail,
+            since_ms,
+            waited,
+        });
+    }
+    rows.sort_by_key(|row| {
+        (
+            row.group.clone(),
+            row.since_ms.is_none(),
+            row.since_ms.unwrap_or(u64::MAX),
+            row.id,
+        )
+    });
+    rows
 }
 
 /// The leaf to reveal next when the user asks for the agent that needs them.
@@ -154,6 +284,7 @@ pub(crate) fn reveal_pane(leaf_id: u64, cx: &mut App) {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct TraySnapshot {
     pub agents: Vec<AgentRow>,
+    pub virtual_agents: Vec<VirtualAgentRow>,
     pub notify_mode: NotifyMode,
 }
 
@@ -161,10 +292,17 @@ impl TraySnapshot {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn attention(&self) -> bool {
         self.agents.iter().any(|a| a.status == AgentStatus::Waiting)
+            || self
+                .virtual_agents
+                .iter()
+                .any(|a| a.status == AgentStatus::Waiting)
     }
 
     pub(crate) fn tooltip(&self) -> String {
-        let count = |s: AgentStatus| self.agents.iter().filter(|a| a.status == s).count();
+        let count = |s: AgentStatus| {
+            self.agents.iter().filter(|a| a.status == s).count()
+                + self.virtual_agents.iter().filter(|a| a.status == s).count()
+        };
         let mut parts = Vec::new();
         for (n, word) in [
             (
@@ -239,7 +377,46 @@ pub(crate) fn menu_spec(snap: &TraySnapshot) -> Vec<SpecItem> {
             avatar: Some((a.agent, a.status)),
         });
     }
-    if !snap.agents.is_empty() {
+    let mut had_any = !snap.agents.is_empty();
+    if !snap.virtual_agents.is_empty() {
+        if had_any {
+            items.push(SpecItem::Separator);
+        }
+        let mut groups: Vec<(String, Vec<&VirtualAgentRow>)> = Vec::new();
+        for row in &snap.virtual_agents {
+            match groups.iter_mut().find(|(group, _)| *group == row.group) {
+                Some((_, rows)) => rows.push(row),
+                None => groups.push((row.group.clone(), vec![row])),
+            }
+        }
+        for (group, rows) in groups {
+            let mut group_items = Vec::with_capacity(rows.len());
+            for row in rows {
+                let needs = t(L10nKey::TrayAgentNeedsInput);
+                let state = match &row.waited {
+                    Some(waited) => format!(" — {needs} · {waited}"),
+                    None => format!(" — {needs}"),
+                };
+                let subject = if row.detail.is_empty() {
+                    row.title.clone()
+                } else {
+                    format!("{} — {}", row.title, row.detail)
+                };
+                group_items.push(SpecItem::Item {
+                    id: format!("agent-session:{}", row.id),
+                    label: format!("{} · {subject}{state}", row.agent_name),
+                    checked: None,
+                    avatar: row.agent.map(|agent| (agent, row.status)),
+                });
+            }
+            items.push(SpecItem::Submenu {
+                label: group,
+                items: group_items,
+            });
+        }
+        had_any = true;
+    }
+    if had_any {
         items.push(SpecItem::Separator);
     }
     let notify = |id: &str, label: &str, mode: NotifyMode| SpecItem::Item {
@@ -289,6 +466,10 @@ pub(crate) fn action_from_id(id: &str) -> Option<TrayAction> {
         "notify:unfocused" => Some(TrayAction::SetNotifyMode(NotifyMode::Unfocused)),
         "notify:never" => Some(TrayAction::SetNotifyMode(NotifyMode::Never)),
         _ => {
+            if let Some(rest) = id.strip_prefix("agent-session:") {
+                let id: AgentSessionId = rest.parse().ok()?;
+                return Some(TrayAction::OpenAgentSession { id });
+            }
             let leaf_id = id.strip_prefix("agent:")?.parse().ok()?;
             Some(TrayAction::RevealPane { leaf_id })
         }
@@ -310,6 +491,7 @@ mod tests {
                 unread: false,
                 waited: None,
             }],
+            virtual_agents: Vec::new(),
             notify_mode: NotifyMode::Unfocused,
         }
     }
@@ -440,6 +622,103 @@ mod tests {
     }
 
     #[test]
+    fn virtual_waiting_rows_appear_grouped_and_clear_with_waiting() {
+        use crate::core::agent_session::{
+            AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities, SessionPhase,
+            WaitingKind, WaitingSummary,
+        };
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::session::WorkspaceId;
+        use std::collections::HashMap;
+        crate::ui::i18n::set_locale("en");
+        let ws = WorkspaceId::new();
+        let id: AgentSessionId = "00000000-0000-4000-8000-000000000077".parse().unwrap();
+        let waiting = AgentSessionSummary {
+            id,
+            workspace: ws,
+            parent: Some(ParentRef::Pane { pane: 7 }),
+            agent: "claude".into(),
+            title: "fix parser".into(),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Waiting,
+            outcome: None,
+            current: None,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("run tests?".into()),
+                request_id: Some("r1".into()),
+                since_ms: 1_000,
+            }),
+            created_at: 1_000,
+            started_at: Some(1_000),
+            last_activity_at: 1_000,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision: 1,
+        };
+        let pane_labels = HashMap::from([(7, "Tab one".to_string())]);
+        let rows = virtual_agent_rows(&[waiting.clone()], &pane_labels, 61_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group, "Tab one");
+        assert_eq!(rows[0].agent, Some(CLIAgent::Claude));
+        assert!(rows[0].detail.contains("run tests?"));
+        assert!(rows[0].waited.as_deref().unwrap().contains("1m"));
+
+        let snap = TraySnapshot {
+            agents: Vec::new(),
+            virtual_agents: rows,
+            notify_mode: NotifyMode::Unfocused,
+        };
+        assert!(snap.attention());
+        assert!(snap.tooltip().contains(t(L10nKey::PanelAgentWaiting)));
+        let menu = menu_spec(&snap);
+        fn find_virtual_id(items: &[SpecItem]) -> Vec<String> {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    SpecItem::Item { id, .. } if id.starts_with("agent-session:") => {
+                        out.push(id.clone())
+                    }
+                    SpecItem::Submenu { items, .. } => out.extend(find_virtual_id(items)),
+                    _ => {}
+                }
+            }
+            out
+        }
+        let ids = find_virtual_id(&menu);
+        assert_eq!(ids, vec![format!("agent-session:{id}")]);
+        assert_eq!(
+            action_from_id(&ids[0]),
+            Some(TrayAction::OpenAgentSession { id })
+        );
+
+        // Once the summary is no longer waiting the row drops out and so does
+        // the tray attention flag.
+        let mut ended = waiting;
+        ended.phase = SessionPhase::Ended;
+        ended.status = AgentStatus::Done;
+        ended.waiting = None;
+        let cleared = virtual_agent_rows(&[ended], &pane_labels, 61_000);
+        assert!(cleared.is_empty());
+        let cleared_snap = TraySnapshot {
+            agents: Vec::new(),
+            virtual_agents: cleared,
+            notify_mode: NotifyMode::Unfocused,
+        };
+        assert!(!cleared_snap.attention());
+        assert_eq!(cleared_snap.tooltip(), "tty7");
+    }
+
+    #[test]
     fn menu_spec_shape() {
         crate::ui::i18n::set_locale("en");
         let empty = menu_spec(&TraySnapshot::default());
@@ -479,13 +758,24 @@ mod tests {
 fn app_snapshot(cx: &mut App) -> TraySnapshot {
     let windows = crate::ui::windows::WindowRegistry::open_windows(cx);
     let mut agents = Vec::new();
+    let mut virtual_agents = Vec::new();
     for (_, weak) in windows {
         let Some(app) = weak.upgrade() else { continue };
         agents.extend(app.read(cx).agent_rows(cx));
+        virtual_agents.extend(app.read(cx).agent_session_rows(cx));
     }
     agents.sort_by_key(|a| std::cmp::Reverse(urgency(a.status)));
+    virtual_agents.sort_by_key(|a| {
+        (
+            a.group.clone(),
+            a.since_ms.is_none(),
+            a.since_ms.unwrap_or(u64::MAX),
+            a.id,
+        )
+    });
     TraySnapshot {
         agents,
+        virtual_agents,
         notify_mode: cx.global::<Config>().notify_on_command_finish,
     }
 }
@@ -499,6 +789,13 @@ fn dispatch(action: TrayAction, cx: &mut App) {
             .find(|(_, weak)| {
                 weak.upgrade()
                     .is_some_and(|app| app.read(cx).owns_leaf(leaf_id))
+            })
+            .map(|(workspace, _)| workspace),
+        TrayAction::OpenAgentSession { id } => WindowRegistry::open_windows(cx)
+            .into_iter()
+            .find(|(_, weak)| {
+                weak.upgrade()
+                    .is_some_and(|app| app.read(cx).owns_agent_session(id, cx))
             })
             .map(|(workspace, _)| workspace),
         _ => None,

@@ -3036,31 +3036,58 @@ pub(crate) fn notify_desktop_for_pane(title: Option<&str>, body: &str, pane: Opt
 
     #[cfg(target_os = "macos")]
     {
-        macos_notify::deliver(summary, body, pane.map(|p| p.as_u64()));
+        macos_notify::deliver(summary, body, pane.map(|p| ClickTarget::Pane(p.as_u64())));
     }
     #[cfg(not(target_os = "macos"))]
     {
         if let Some(pane) = pane
-            && try_clickable_notification(&summary, &body, pane.as_u64())
+            && try_clickable_notification(&summary, &body, ClickTarget::Pane(pane.as_u64()))
         {
             return;
         }
-
-        std::thread::spawn(move || {
-            let mut notif = notify_rust::Notification::new();
-            notif.summary(&summary).body(&body);
-            // Without our own AUMID, the Windows backend falls back to
-            // PowerShell's — icon and name included. Only set ours once the
-            // shell has indexed a shortcut carrying it: for an AUMID it does
-            // not know, `show()` reports success and drops the toast, so the
-            // ugly fallback beats the branded one every time we are not sure.
-            #[cfg(target_os = "windows")]
-            if let Some(app_id) = crate::core::aumid::toast_app_id() {
-                notif.app_id(app_id);
-            }
-            let _ = notif.show();
-        });
+        deliver_plain_notification(summary, body);
     }
+}
+
+/// Show a waiting notification for a virtual agent session. On platforms that
+/// support notification activation the click carries the session id and opens
+/// its read-only detail view; other platforms fall back to a plain toast.
+pub(crate) fn notify_desktop_for_agent_session(
+    title: &str,
+    body: &str,
+    id: crate::core::agent_session::AgentSessionId,
+) {
+    let summary = sanitize_notification_text(title, NOTIFY_TITLE_MAX);
+    let body = sanitize_notification_text(body, NOTIFY_BODY_MAX);
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_notify::deliver(summary, body, Some(ClickTarget::AgentSession(id)));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if try_clickable_notification(&summary, &body, ClickTarget::AgentSession(id)) {
+            return;
+        }
+        deliver_plain_notification(summary, body);
+    }
+}
+
+fn deliver_plain_notification(summary: String, body: String) {
+    std::thread::spawn(move || {
+        let mut notif = notify_rust::Notification::new();
+        notif.summary(&summary).body(&body);
+        // Without our own AUMID, the Windows backend falls back to
+        // PowerShell's — icon and name included. Only set ours once the
+        // shell has indexed a shortcut carrying it: for an AUMID it does
+        // not know, `show()` reports success and drops the toast, so the
+        // ugly fallback beats the branded one every time we are not sure.
+        #[cfg(target_os = "windows")]
+        if let Some(app_id) = crate::core::aumid::toast_app_id() {
+            notif.app_id(app_id);
+        }
+        let _ = notif.show();
+    });
 }
 
 /// Longest title / body we hand to a notification backend.
@@ -3091,13 +3118,15 @@ fn sanitize_notification_text(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// What a click on a notification has to carry back: the pane to reveal.
+/// What a click on a notification has to carry back: the pane to reveal, or
+/// the virtual agent session to open.
 ///
 /// On macOS it rides in the notification's `identifier`, which is the one
 /// field the center hands back verbatim on activation without a dictionary
 /// round trip. On Windows it is the toast's `launch` attribute, which comes
 /// back as the `invokedArgs` of a COM activation (`core::toast_activator`).
-/// Shape: `tty7-pane-<pid>-<leaf>-<seq>`.
+/// Shapes: `tty7-pane-<pid>-<leaf>-<seq>` and
+/// `tty7-agent-session-<pid>-<uuid>-<seq>`.
 ///
 /// The pid is what makes a stale identifier fail closed. Notifications outlive
 /// the process that sent them, and the center hands a click on one of those to
@@ -3106,29 +3135,96 @@ fn sanitize_notification_text(s: &str, max_chars: usize) -> String {
 /// process hands out again in the same order, so without the pid that click
 /// would reveal an unrelated pane. On Windows that is the *only* kind of click
 /// a process COM launched for the purpose can receive. The sequence number
-/// keeps two notifications for the same pane apart — the center treats a
+/// keeps two notifications for the same target apart — the center treats a
 /// repeated identifier as "replace the earlier one".
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-const NOTIFICATION_ID_PREFIX: &str = "tty7-pane-";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickTarget {
+    Pane(u64),
+    AgentSession(crate::core::agent_session::AgentSessionId),
+}
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn notification_identifier(leaf_id: u64) -> String {
+const NOTIFICATION_ID_PREFIX: &str = "tty7-pane-";
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const AGENT_SESSION_NOTIFICATION_ID_PREFIX: &str = "tty7-agent-session-";
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn notification_identifier_for(target: ClickTarget) -> String {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    format!("{NOTIFICATION_ID_PREFIX}{pid}-{leaf_id}-{seq}")
+    match target {
+        ClickTarget::Pane(leaf_id) => {
+            format!("{NOTIFICATION_ID_PREFIX}{pid}-{leaf_id}-{seq}")
+        }
+        ClickTarget::AgentSession(id) => {
+            format!("{AGENT_SESSION_NOTIFICATION_ID_PREFIX}{pid}-{id}-{seq}")
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn leaf_id_in_identifier(identifier: &str) -> Option<u64> {
-    let rest = identifier.strip_prefix(NOTIFICATION_ID_PREFIX)?;
-    let (pid, rest) = rest.split_once('-')?;
-    if pid.parse::<u32>().ok()? != std::process::id() {
-        return None;
+fn notification_identifier(leaf_id: u64) -> String {
+    notification_identifier_for(ClickTarget::Pane(leaf_id))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn agent_session_notification_identifier(id: crate::core::agent_session::AgentSessionId) -> String {
+    notification_identifier_for(ClickTarget::AgentSession(id))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn click_target_in_identifier(identifier: &str) -> Option<ClickTarget> {
+    if let Some(rest) = identifier.strip_prefix(NOTIFICATION_ID_PREFIX) {
+        let (pid, rest) = rest.split_once('-')?;
+        if pid.parse::<u32>().ok()? != std::process::id() {
+            return None;
+        }
+        let (leaf_id, seq) = rest.rsplit_once('-')?;
+        seq.parse::<u64>().ok()?;
+        return leaf_id.parse::<u64>().ok().map(ClickTarget::Pane);
     }
-    let (leaf_id, _seq) = rest.split_once('-')?;
-    leaf_id.parse().ok()
+    if let Some(rest) = identifier.strip_prefix(AGENT_SESSION_NOTIFICATION_ID_PREFIX) {
+        let (pid, rest) = rest.split_once('-')?;
+        if pid.parse::<u32>().ok()? != std::process::id() {
+            return None;
+        }
+        let (uuid, seq) = rest.rsplit_once('-')?;
+        seq.parse::<u64>().ok()?;
+        return uuid
+            .parse::<crate::core::agent_session::AgentSessionId>()
+            .ok()
+            .map(ClickTarget::AgentSession);
+    }
+    None
+}
+
+#[cfg(test)]
+fn leaf_id_in_identifier(identifier: &str) -> Option<u64> {
+    match click_target_in_identifier(identifier)? {
+        ClickTarget::Pane(leaf_id) => Some(leaf_id),
+        ClickTarget::AgentSession(_) => None,
+    }
+}
+
+#[cfg(test)]
+fn agent_session_id_in_identifier(
+    identifier: &str,
+) -> Option<crate::core::agent_session::AgentSessionId> {
+    match click_target_in_identifier(identifier)? {
+        ClickTarget::AgentSession(id) => Some(id),
+        ClickTarget::Pane(_) => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn notification_click_action(identifier: &str) -> Option<crate::ui::tray::TrayAction> {
+    use crate::ui::tray::TrayAction;
+    match click_target_in_identifier(identifier)? {
+        ClickTarget::Pane(leaf_id) => Some(TrayAction::RevealPane { leaf_id }),
+        ClickTarget::AgentSession(id) => Some(TrayAction::OpenAgentSession { id }),
+    }
 }
 
 /// macOS notifications, straight to `NSUserNotificationCenter`.
@@ -3187,11 +3283,11 @@ mod macos_notify {
                 center: &NSUserNotificationCenter,
                 notification: &NSUserNotification,
             ) {
-                if let Some(leaf_id) = notification
+                if let Some(action) = notification
                     .identifier()
-                    .and_then(|id| super::leaf_id_in_identifier(&id.to_string()))
+                    .and_then(|id| super::notification_click_action(&id.to_string()))
                 {
-                    super::reveal_pane(leaf_id);
+                    crate::ui::tray::send_or_queue(action);
                 }
                 center.removeDeliveredNotification(notification);
             }
@@ -3225,15 +3321,15 @@ mod macos_notify {
     /// Hands the notification to the center and returns. `deliverNotification:`
     /// is an XPC message, so it goes out on a short-lived thread rather than
     /// from wherever the OSC sequence was parsed — never the UI thread.
-    pub(super) fn deliver(title: String, body: String, leaf_id: Option<u64>) {
+    pub(super) fn deliver(title: String, body: String, target: Option<super::ClickTarget>) {
         std::thread::spawn(move || {
             autoreleasepool(|_| {
                 install_delegate();
                 let notification = NSUserNotification::new();
                 notification.setTitle(Some(&NSString::from_str(&title)));
                 notification.setInformativeText(Some(&NSString::from_str(&body)));
-                if let Some(leaf_id) = leaf_id {
-                    let id = super::notification_identifier(leaf_id);
+                if let Some(target) = target {
+                    let id = super::notification_identifier_for(target);
                     notification.setIdentifier(Some(&NSString::from_str(&id)));
                 }
                 NSUserNotificationCenter::defaultUserNotificationCenter()
@@ -3244,7 +3340,7 @@ mod macos_notify {
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn try_clickable_notification(title: &str, body: &str, leaf_id: u64) -> bool {
+fn try_clickable_notification(title: &str, body: &str, target: ClickTarget) -> bool {
     // An AUMID the shell has not indexed makes `Show` report success and drops
     // the toast on the floor, so without one the notify-rust path — which
     // deliberately keeps PowerShell's identity rather than lose the toast — is
@@ -3258,7 +3354,7 @@ fn try_clickable_notification(title: &str, body: &str, leaf_id: u64) -> bool {
     tx.try_send((
         title.to_string(),
         body.to_string(),
-        notification_identifier(leaf_id),
+        notification_identifier_for(target),
     ))
     .is_ok()
 }
@@ -3414,8 +3510,9 @@ fn show_windows_toast(
 #[cfg(any(target_os = "windows", test))]
 fn toast_click_action(launch: &str) -> crate::ui::tray::TrayAction {
     use crate::ui::tray::TrayAction;
-    match leaf_id_in_identifier(launch) {
-        Some(leaf_id) => TrayAction::RevealPane { leaf_id },
+    match click_target_in_identifier(launch) {
+        Some(ClickTarget::Pane(leaf_id)) => TrayAction::RevealPane { leaf_id },
+        Some(ClickTarget::AgentSession(id)) => TrayAction::OpenAgentSession { id },
         None => TrayAction::ShowWindow,
     }
 }
@@ -3473,7 +3570,7 @@ fn reveal_pane(leaf_id: u64) {
 }
 
 #[cfg(not(any(target_os = "macos", all(target_os = "windows", not(test)))))]
-fn try_clickable_notification(_title: &str, _body: &str, _leaf_id: u64) -> bool {
+fn try_clickable_notification(_title: &str, _body: &str, _target: ClickTarget) -> bool {
     // Linux notifications go through notify-rust; click-to-reveal would need a
     // D-Bus action listener of its own.
     false
@@ -3502,6 +3599,27 @@ mod notification_tests {
     fn two_notifications_for_one_pane_do_not_replace_each_other() {
         // The center replaces a delivered notification whose identifier repeats.
         assert_ne!(notification_identifier(7), notification_identifier(7));
+    }
+
+    #[test]
+    fn an_agent_session_notification_identifier_round_trips_and_carries_its_click() {
+        let id: crate::core::agent_session::AgentSessionId =
+            "00000000-0000-4000-8000-000000000042".parse().unwrap();
+        let ident = agent_session_notification_identifier(id);
+        assert_eq!(agent_session_id_in_identifier(&ident), Some(id));
+        assert_eq!(leaf_id_in_identifier(&ident), None);
+        assert_eq!(
+            notification_click_action(&ident),
+            Some(crate::ui::tray::TrayAction::OpenAgentSession { id })
+        );
+        assert_eq!(
+            toast_click_action(&ident),
+            crate::ui::tray::TrayAction::OpenAgentSession { id }
+        );
+        let other_pid = std::process::id().wrapping_add(1);
+        let stale = format!("{AGENT_SESSION_NOTIFICATION_ID_PREFIX}{other_pid}-{id}-0");
+        assert_eq!(agent_session_id_in_identifier(&stale), None);
+        assert_eq!(notification_click_action(&stale), None);
     }
 
     #[test]

@@ -2286,6 +2286,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::NotifyCommandFinishedWithCommand => "{command} — finished after {secs}s",
         L10nKey::NotifyAgentFinished => "Finished after {secs}s",
         L10nKey::NotifyAgentWaiting => "Waiting for your input",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title} — {detail}",
         L10nKey::NotifyTurnFinished => "Turn finished",
         L10nKey::TabTooltipMore => "More",
         L10nKey::TabTooltipShowSidebar => "Show Sidebar",

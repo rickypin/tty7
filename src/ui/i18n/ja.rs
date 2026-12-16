@@ -2358,6 +2358,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::NotifyCommandFinishedWithCommand => "{command} — {secs} 秒で完了しました",
         L10nKey::NotifyAgentFinished => "{secs} 秒で完了しました",
         L10nKey::NotifyAgentWaiting => "入力を待っています",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title}：{detail}",
         L10nKey::NotifyTurnFinished => "ターンが完了しました",
         L10nKey::TabTooltipMore => "その他",
         L10nKey::TabTooltipShowSidebar => "サイドバーを表示",

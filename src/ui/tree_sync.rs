@@ -1968,6 +1968,12 @@ fn finish_prime(
     crate::ui::machine_mirror::MachineMirrors::note_synced_agent_sessions(
         cx, host, machine_ws, landed.2,
     );
+    if cx.has_global::<crate::ui::windows::WindowRegistry>()
+        && let Some(app) =
+            crate::ui::windows::WindowRegistry::app_for(cx, client_ws).and_then(|a| a.upgrade())
+    {
+        app.update(cx, |app, cx| app.prime_agent_session_attention(cx));
+    }
     // The pull above is the only place this window will hear the workspace's
     // name — it is left out of the deltas its own create raises (#604).
     let name = settle_chosen_name(cx, client_ws, landed.3, landed.4);

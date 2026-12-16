@@ -689,6 +689,51 @@ pub(crate) fn tab_virtual_badges(
     badges
 }
 
+/// The virtual descendant whose detail view a parent tab's amber waiting badge
+/// opens: the waiting descendant (including nested ones) under that tab that
+/// has waited longest, with creation order and id breaking ties.
+pub(crate) fn tab_waiting_target(
+    summaries: &[AgentSessionSummary],
+    pane_tab: &HashMap<u64, usize>,
+    tab: usize,
+) -> Option<AgentSessionId> {
+    let by_id: HashMap<AgentSessionId, &AgentSessionSummary> = summaries
+        .iter()
+        .map(|summary| (summary.id, summary))
+        .collect();
+    summaries
+        .iter()
+        .filter(|summary| virtual_session_is_waiting(summary))
+        .filter(|summary| {
+            root_tab_for_virtual_session(summary.id, &by_id, pane_tab, &mut HashSet::new())
+                == Some(tab)
+        })
+        .min_by_key(|summary| {
+            (
+                summary
+                    .waiting
+                    .as_ref()
+                    .map(|waiting| waiting.since_ms)
+                    .unwrap_or(u64::MAX),
+                summary.created_at,
+                summary.id,
+            )
+        })
+        .map(|summary| summary.id)
+}
+
+/// Waiting badge click targets for every parent tab that has a waiting
+/// descendant.
+pub(crate) fn tab_virtual_waiting_targets(
+    summaries: &[AgentSessionSummary],
+    pane_tab: &HashMap<u64, usize>,
+) -> HashMap<usize, AgentSessionId> {
+    let tabs: HashSet<usize> = pane_tab.values().copied().collect();
+    tabs.into_iter()
+        .filter_map(|tab| tab_waiting_target(summaries, pane_tab, tab).map(|id| (tab, id)))
+        .collect()
+}
+
 fn walk_virtual_rows<F>(
     id: AgentSessionId,
     depth: usize,
@@ -743,7 +788,7 @@ fn collect_session_pane_ids(pane: &crate::core::session::SessionPane, out: &mut 
     }
 }
 
-fn tab_pane_ids(tab: &Tab, cx: &gpui::App) -> Vec<u64> {
+pub(crate) fn tab_pane_ids(tab: &Tab, cx: &gpui::App) -> Vec<u64> {
     let mut ids = Vec::new();
     for leaf in tab.pane.leaves() {
         match leaf {
@@ -896,6 +941,7 @@ impl Tty7App {
             }
         }
         let tab_virtual_badges = tab_virtual_badges(&virtual_sessions, &pane_tab);
+        let tab_virtual_waiting_targets = tab_virtual_waiting_targets(&virtual_sessions, &pane_tab);
         let collapsed_virtual = self.sidebar_virtual_collapsed.borrow().clone();
         let log_availability = self.agent_session_log_availability(cx);
         let now_ms = crate::core::config::unix_now().saturating_mul(1000);
@@ -1265,6 +1311,7 @@ impl Tty7App {
                 reveal_drawn |= reveal == Some(tab_tree_id);
                 let is_active = i == active;
                 let virtual_badge = tab_virtual_badges.get(&i).copied().unwrap_or_default();
+                let virtual_waiting_target = tab_virtual_waiting_targets.get(&i).copied();
                 let has_virtual_children = tab_virtual_children
                     .get(&i)
                     .is_some_and(|children| !children.is_empty());
@@ -1275,8 +1322,15 @@ impl Tty7App {
                 } else {
                     0.
                 };
+                let close_overlay = !(show_badges && badge_pos < 9);
                 let virtual_badge_extra = if virtual_badge.count > 0 {
-                    row_metrics::BADGE + row_metrics::GAP
+                    row_metrics::BADGE
+                        + row_metrics::GAP
+                        + if close_overlay {
+                            crate::ui::tab_strip::MIN_TARGET + 12.
+                        } else {
+                            0.
+                        }
                 } else {
                     0.
                 };
@@ -1810,7 +1864,14 @@ impl Tty7App {
                     .child(label_region)
                     .children(status_dot)
                     .when(virtual_badge.count > 0, |row| {
-                        row.child(self.parent_tab_virtual_badge(i, virtual_badge, is_active, cx))
+                        row.child(self.parent_tab_virtual_badge(
+                            i,
+                            virtual_badge,
+                            virtual_waiting_target,
+                            is_active,
+                            close_overlay,
+                            cx,
+                        ))
                     })
                     .when(show_badges && badge_pos < 9, |row| {
                         row.child(
@@ -3459,20 +3520,25 @@ impl Tty7App {
         &self,
         index: usize,
         badge: TabVirtualBadge,
+        waiting_target: Option<AgentSessionId>,
         selected: bool,
-        cx: &gpui::App,
+        reserve_close: bool,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let amber = gpui::rgb(
             crate::core::cli_agent::AgentStatus::Waiting
                 .dot_rgb()
                 .unwrap_or(0xF59E0B),
         );
+        let muted = cx.theme().muted;
+        let foreground = cx.theme().foreground;
+        let muted_foreground = cx.theme().muted_foreground;
         let text = if badge.count > 9 {
             "9+".to_string()
         } else {
             badge.count.to_string()
         };
-        div()
+        let mut badge_el = div()
             .id(("sidebar-agent-badge", index))
             .debug_selector(move || {
                 if badge.waiting {
@@ -3498,14 +3564,30 @@ impl Tty7App {
                     .text_color(amber)
             })
             .when(!badge.waiting, |d| {
-                d.bg(cx.theme().muted).text_color(if selected {
-                    cx.theme().foreground
+                d.bg(muted).text_color(if selected {
+                    foreground
                 } else {
-                    cx.theme().muted_foreground
+                    muted_foreground
                 })
-            })
-            .child(text)
-            .into_any_element()
+            });
+        if reserve_close {
+            // On a tab row the hover close button is an overlay at the
+            // trailing edge. Keep the clickable badge left of its hit box so
+            // a click on the badge cannot land on the invisible close button.
+            badge_el = badge_el.mr(px(crate::ui::tab_strip::MIN_TARGET + 12.));
+        }
+        if badge.waiting
+            && let Some(target) = waiting_target
+        {
+            badge_el = badge_el
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    cx.stop_propagation();
+                    let _ = this.select_agent_session(target, cx);
+                }));
+        }
+        badge_el.child(text).into_any_element()
     }
 
     fn virtual_session_status_dot(
@@ -3561,7 +3643,7 @@ impl Tty7App {
         let title = clip_single_line(&summary.title, 120);
         let action = virtual_session_action(summary);
         let elapsed = virtual_session_elapsed_text(summary, now_ms);
-        let waiting = summary.waiting.is_some();
+        let waiting = virtual_session_is_waiting(summary);
         let selector = virtual_row_selector(summary);
         let aria = SharedString::from(format!(
             "{} {} — {}",
@@ -3620,7 +3702,14 @@ impl Tty7App {
                 )
             })
             .when_some(badge.filter(|b| b.count > 0), |line, b| {
-                line.child(self.parent_tab_virtual_badge(usize::MAX, b, is_selected, cx))
+                line.child(self.parent_tab_virtual_badge(
+                    usize::MAX,
+                    b,
+                    Some(id),
+                    is_selected,
+                    false,
+                    cx,
+                ))
             })
             .child(
                 div()
@@ -4712,6 +4801,55 @@ mod virtual_session_tests {
     }
 
     #[test]
+    fn tab_waiting_target_picks_the_longest_waiting_descendant() {
+        let ws = WorkspaceId::new();
+        let pane_tab = HashMap::from([(1, 0), (2, 1)]);
+        let waiting_a = AgentSessionSummary {
+            id: sid(1),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("newer".into()),
+                request_id: None,
+                since_ms: 50,
+            }),
+            ..summary(ws, 1)
+        };
+        let nested_oldest = AgentSessionSummary {
+            id: sid(2),
+            parent: Some(ParentRef::Session { id: waiting_a.id }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Question,
+                summary: Some("oldest".into()),
+                request_id: None,
+                since_ms: 20,
+            }),
+            ..summary(ws, 2)
+        };
+        let working = summary(ws, 3);
+        let other_tab = AgentSessionSummary {
+            id: sid(4),
+            parent: Some(ParentRef::Pane { pane: 2 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Input,
+                summary: Some("other".into()),
+                request_id: None,
+                since_ms: 5,
+            }),
+            ..summary(ws, 4)
+        };
+        let summaries = [waiting_a, nested_oldest, working, other_tab];
+        assert_eq!(tab_waiting_target(&summaries, &pane_tab, 0), Some(sid(2)));
+        assert_eq!(tab_waiting_target(&summaries, &pane_tab, 1), Some(sid(4)));
+        let targets = tab_virtual_waiting_targets(&summaries, &pane_tab);
+        assert_eq!(targets.get(&0), Some(&sid(2)));
+        assert_eq!(targets.get(&1), Some(&sid(4)));
+    }
+
+    #[test]
     fn row_status_action_elapsed_and_dismiss_follow_the_contract() {
         let ws = WorkspaceId::new();
         let mut running = summary(ws, 1);
@@ -5032,6 +5170,74 @@ mod virtual_session_tests {
                 focus.is_focused(window),
                 "clicking a virtual row keeps focus"
             );
+            app.reset_agent_session_state(cx);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn parent_tab_waiting_badge_click_jumps_to_the_longest_waiting_child(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams, _dir) = harness_with_virtuals(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let younger = AgentSessionSummary {
+            id: sid(11),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Question,
+                summary: Some("newer question".into()),
+                request_id: Some("r-new".into()),
+                since_ms: 200,
+            }),
+            created_at: 200,
+            last_activity_at: 200,
+            ..summary(ws, 11)
+        };
+        let oldest = AgentSessionSummary {
+            id: sid(12),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("older question".into()),
+                request_id: Some("r-old".into()),
+                since_ms: 100,
+            }),
+            created_at: 100,
+            last_activity_at: 100,
+            ..summary(ws, 12)
+        };
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![younger, oldest.clone()]));
+        let focus = app.read_with(&vcx, |app, cx| match app.tabs[0].pane.leaves()[0].clone() {
+            crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+            _ => panic!("test pane is ready"),
+        });
+        app.update_in(&mut vcx, |_, window, cx| focus.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let badge = vcx
+            .debug_bounds("sidebar-agent-waiting-badge-0")
+            .expect("waiting parent tab badge is drawn");
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        vcx.simulate_click(badge.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(oldest.id));
+            assert_eq!(app.selected_agent_session(), Some(oldest.id));
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+            assert!(focus.is_focused(window), "badge click keeps terminal focus");
             app.reset_agent_session_state(cx);
         });
     }

@@ -1347,6 +1347,7 @@ l10n_keys! {
     NotifyCommandFinishedWithCommand,
     NotifyAgentFinished,
     NotifyAgentWaiting,
+    NotifyAgentSessionWaitingBody,
     NotifyTurnFinished,
     TabTooltipMore,
     TabTooltipShowSidebar,

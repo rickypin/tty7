@@ -24,6 +24,7 @@ use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::daemon::protocol::{RemoteKind, ShellSpec, ssh_option_takes_value};
 use crate::daemon::spawn::DaemonMismatch;
 use crate::terminal::view::{ChildExited, TerminalView};
+use crate::ui::agent_session_attention::WaitingNotificationBackend as _;
 use crate::ui::agent_session_data::{
     AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
     AgentSessionLogRequest,
@@ -1033,6 +1034,19 @@ pub struct Tty7App {
     pub(crate) main_selection: MainSelection,
     /// Debounced virtual-session log fetch state and bounded cache.
     pub(crate) agent_session_logs: crate::ui::agent_session_data::AgentSessionLogController,
+    /// Per-window Waiting episode dedup and attention state for virtual
+    /// sessions. Pure state; the backend below is pluggable for tests.
+    pub(crate) agent_session_attention:
+        crate::ui::agent_session_attention::AgentSessionAttentionState,
+    #[cfg(test)]
+    agent_session_notifications:
+        crate::ui::agent_session_attention::RecordingWaitingNotificationBackend,
+    #[cfg(not(test))]
+    agent_session_notifications:
+        crate::ui::agent_session_attention::DesktopWaitingNotificationBackend,
+    /// Whether this window is active right now, for the existing NotifyMode
+    /// policy on virtual Waiting notifications.
+    window_active: Cell<bool>,
     /// Hands out `Tab::last_used` stamps. A counter rather than a clock so two
     /// activations in the same second still order.
     tab_use_seq: std::cell::Cell<u64>,
@@ -1679,6 +1693,7 @@ impl Tty7App {
             let _ = this.update(cx, |this, cx| this.dismiss_mod_hint(cx));
         });
         let activation_watch = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active.set(window.is_window_active());
             this.dismiss_mod_hint(cx);
             this.set_link_modifier(false, cx);
             // A modifier released over another window never reports here, so a
@@ -1768,6 +1783,13 @@ impl Tty7App {
             active,
             main_selection: MainSelection::Tab,
             agent_session_logs: Default::default(),
+            agent_session_attention: Default::default(),
+            #[cfg(test)]
+            agent_session_notifications: Default::default(),
+            #[cfg(not(test))]
+            agent_session_notifications:
+                crate::ui::agent_session_attention::DesktopWaitingNotificationBackend,
+            window_active: Cell::new(window.is_window_active()),
             tab_use_seq: std::cell::Cell::new(0),
             pending_tab: None,
             font_size,
@@ -1885,6 +1907,7 @@ impl Tty7App {
             crate::ui::tray::init(cx);
         }
         app.refresh_shells(cx);
+        app.prime_agent_session_attention(cx);
         // Backstop for every other way a window goes away (a workspace
         // closed from elsewhere): its language-server documents go with it.
         let app_id = cx.entity_id();
@@ -2244,6 +2267,10 @@ impl Tty7App {
         self.active = active;
         self.main_selection = MainSelection::Tab;
         self.agent_session_logs.reset();
+        self.agent_session_attention.clear();
+        self.prime_agent_session_attention(cx);
+        self.agent_session_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
         self.maximized = None;
         self.wake_active_if_asleep(window, cx);
         self.save_session(cx);
@@ -2386,6 +2413,7 @@ impl Tty7App {
         self.agent_session_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.reset();
+        self.agent_session_attention.clear();
         if changed {
             cx.notify();
         }
@@ -2451,6 +2479,12 @@ impl Tty7App {
         if session.workspace != WorkspaceStore::machine_workspace(cx, self.workspace) {
             return;
         }
+        if crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace) {
+            let policy = self.waiting_notification_policy(session, cx);
+            if let Some(notice) = self.agent_session_attention.observe(session, policy) {
+                self.deliver_waiting_notice(&notice);
+            }
+        }
         let selected = self.main_selection == MainSelection::AgentSession(session.id);
         let availability = self.agent_session_log_availability(cx);
         let scheduled = self.agent_session_logs.summary_changed(
@@ -2470,9 +2504,81 @@ impl Tty7App {
         }
     }
 
+    fn waiting_notification_policy(
+        &self,
+        session: &AgentSessionSummary,
+        cx: &App,
+    ) -> crate::ui::agent_session_attention::WaitingNotificationPolicy {
+        let cfg = cx.global::<Config>();
+        crate::ui::agent_session_attention::WaitingNotificationPolicy {
+            enabled: cfg.notify_on_agent_session_waiting,
+            mode: cfg.notify_on_command_finish,
+            watched: self.window_active.get(),
+            parent_pane_waiting: self.agent_session_parent_pane_waiting(session, cx),
+        }
+    }
+
+    fn agent_session_parent_pane_waiting(&self, session: &AgentSessionSummary, cx: &App) -> bool {
+        let parent_pane = crate::ui::agent_session_attention::parent_pane_id(session, |id| {
+            WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id)
+                .and_then(|summary| summary.parent)
+        });
+        parent_pane.is_some_and(|pane| self.pane_agent_waiting(pane, cx))
+    }
+
+    fn pane_agent_waiting(&self, pane_id: u64, cx: &App) -> bool {
+        use crate::core::cli_agent::AgentStatus;
+        self.tabs.iter().any(|tab| {
+            tab.pane.leaves().into_iter().any(|slot| {
+                slot.terminal().is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.pane_id == pane_id
+                        && view
+                            .agent_session()
+                            .is_some_and(|session| session.status == AgentStatus::Waiting)
+                })
+            })
+        })
+    }
+
+    fn deliver_waiting_notice(
+        &mut self,
+        notice: &crate::ui::agent_session_attention::AgentSessionWaitingNotice,
+    ) {
+        let (title, body) = crate::ui::agent_session_attention::waiting_notification_text(notice);
+        self.agent_session_notifications.deliver(
+            notice,
+            &title,
+            &body,
+            crate::ui::agent_session_attention::WaitingNotificationAction::OpenAgentSession(
+                notice.id,
+            ),
+        );
+    }
+
+    /// Baseline all currently waiting summaries without notifying, for the
+    /// initial workspace pull / reconnect replay.
+    pub(crate) fn prime_agent_session_attention(&mut self, cx: &App) {
+        let summaries = WorkspaceStore::agent_sessions(cx, self.workspace);
+        self.agent_session_attention.prime(&summaries);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sent_agent_session_waiting_notices(
+        &self,
+    ) -> &[(
+        crate::ui::agent_session_attention::AgentSessionWaitingNotice,
+        String,
+        String,
+        crate::ui::agent_session_attention::WaitingNotificationAction,
+    )] {
+        &self.agent_session_notifications.sent
+    }
+
     pub(crate) fn on_agent_session_removed(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
         let was_selected = self.main_selection == MainSelection::AgentSession(id);
         let changed = self.agent_session_logs.session_removed(id);
+        let attention_changed = self.agent_session_attention.remove(id);
         if was_selected {
             // Removal clears the selection without activating another tab or
             // moving focus; the active tab is whatever it already was.
@@ -2485,6 +2591,7 @@ impl Tty7App {
         // neither selected nor holding cached log state.
         if was_selected
             || changed
+            || attention_changed
             || crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace)
         {
             cx.notify();
@@ -2744,6 +2851,33 @@ impl Tty7App {
         agents
     }
 
+    /// Waiting virtual sessions for the tray, grouped under their parent tab
+    /// title or resolved project. No pane/tab is allocated or activated.
+    pub(crate) fn agent_session_rows(&self, cx: &App) -> Vec<crate::ui::tray::VirtualAgentRow> {
+        let summaries = WorkspaceStore::agent_sessions(cx, self.workspace);
+        if summaries.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = crate::core::config::unix_now().saturating_mul(1000);
+        let mut pane_labels = std::collections::HashMap::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let label = self.full_tab_label(tab, None, cx).unwrap_or_else(|| {
+                t_fmt(
+                    L10nKey::TabUnnamedShell,
+                    &[("n", &((index + 1).to_string()))],
+                )
+            });
+            for pane in crate::ui::tab_sidebar::tab_pane_ids(tab, cx) {
+                pane_labels.insert(pane, label.clone());
+            }
+        }
+        crate::ui::tray::virtual_agent_rows(&summaries, &pane_labels, now_ms)
+    }
+
+    pub(crate) fn owns_agent_session(&self, id: AgentSessionId, cx: &App) -> bool {
+        WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id).is_some()
+    }
+
     /// Reveal the agent pane that has been waiting on the user longest, or
     /// the next one after the focused pane on a repeated press
     /// ([`crate::ui::tray::next_needing_attention`]). Every open window's
@@ -2830,6 +2964,10 @@ impl Tty7App {
                     }
                     cx.notify();
                 }
+                surface_window(window, cx);
+            }
+            TrayAction::OpenAgentSession { id } => {
+                let _ = self.select_agent_session(id, cx);
                 surface_window(window, cx);
             }
             TrayAction::SetNotifyMode(mode) => self.set_notify_mode(mode, cx),
@@ -15353,6 +15491,426 @@ mod hibernate_gpui_tests {
             assert_eq!(leaf_pane_id(&closed.pane), layout_id);
             assert!(!closed.hibernated, "reopening brings it back awake");
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod agent_session_attention_tests {
+    use super::MainSelection;
+    use super::test_window::harness_with_tabs;
+    use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+    use crate::core::config::{Config, NotifyMode};
+    use crate::core::session::{AgentSessionId, WorkspaceId};
+    use crate::ui::agent_session_attention::{
+        AgentSessionAttentionState, WaitingNotificationAction,
+    };
+    use crate::ui::local_link::LocalLink;
+    use crate::ui::machine_mirror::MachineMirrors;
+    use crate::ui::tray::TrayAction;
+    use gpui::TestAppContext;
+    use tty7_core::core::agent_session::{
+        AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities, SessionOutcome,
+        SessionPhase, WaitingKind, WaitingSummary,
+    };
+    use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::host::HostId;
+
+    fn sid(n: u128) -> AgentSessionId {
+        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+
+    fn summary(ws: WorkspaceId, n: u128) -> AgentSessionSummary {
+        AgentSessionSummary {
+            id: sid(n),
+            workspace: ws,
+            parent: None,
+            agent: "claude".into(),
+            title: format!("session {n}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at: 1_000,
+            started_at: Some(1_000),
+            last_activity_at: 1_000,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision: 1,
+        }
+    }
+
+    fn waiting(
+        ws: WorkspaceId,
+        n: u128,
+        kind: WaitingKind,
+        text: &str,
+        request_id: Option<&str>,
+        since_ms: u64,
+        revision: u64,
+    ) -> AgentSessionSummary {
+        let mut s = summary(ws, n);
+        s.phase = SessionPhase::Running;
+        s.status = AgentStatus::Waiting;
+        s.waiting = Some(WaitingSummary {
+            kind,
+            summary: Some(text.into()),
+            request_id: request_id.map(str::to_string),
+            since_ms,
+        });
+        s.revision = revision;
+        s
+    }
+
+    fn install_config(cx: &mut gpui::App, notify_enabled: bool) {
+        let mut cfg = cx.global::<Config>().clone();
+        cfg.notify_on_command_finish = NotifyMode::Always;
+        cfg.notify_on_agent_session_waiting = notify_enabled;
+        cx.set_global(cfg);
+    }
+
+    fn install_sessions(cx: &mut gpui::App, ws: WorkspaceId, sessions: Vec<AgentSessionSummary>) {
+        MachineMirrors::install(
+            cx,
+            HostId::LOCAL,
+            Machine {
+                workspaces: vec![Workspace {
+                    id: ws,
+                    agent_sessions: sessions,
+                    ..Workspace::default()
+                }],
+                panes: Vec::new(),
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn waiting_episodes_notify_once_and_done_ended_and_removal_do_not(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        vcx.update(|_, cx| install_config(cx, true));
+        let mut working = summary(ws, 1);
+        working.parent = Some(ParentRef::Pane { pane: 1 });
+        let id = working.id;
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![working.clone()]));
+        let parent_status_before = app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx));
+
+        let first = waiting(
+            ws,
+            1,
+            WaitingKind::Permission,
+            "run tests?",
+            Some("req-1"),
+            10,
+            2,
+        );
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+        });
+        let sent = app.read_with(&vcx, |app, _| {
+            app.sent_agent_session_waiting_notices().to_vec()
+        });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.id, id);
+        assert_eq!(sent[0].3, WaitingNotificationAction::OpenAgentSession(id));
+        assert!(sent[0].1.contains("Claude"), "title: {}", sent[0].1);
+        assert!(sent[0].2.contains("session 1"), "body: {}", sent[0].2);
+        assert!(sent[0].2.contains("run tests?"), "body: {}", sent[0].2);
+
+        // Identical repeat and same-request-id content update do not re-notify.
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+            let changed = waiting(ws, 1, WaitingKind::Input, "type yes", Some("req-1"), 10, 3);
+            app.on_agent_session_summary_changed(&changed, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            1
+        );
+
+        // A different request id is a new episode.
+        let second = waiting(
+            ws,
+            1,
+            WaitingKind::Question,
+            "which branch?",
+            Some("req-2"),
+            20,
+            4,
+        );
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&second, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            2
+        );
+
+        // TurnDone / Done / Ended never notify.
+        let mut done = working.clone();
+        done.status = AgentStatus::Done;
+        done.revision = 5;
+        let mut ended = working.clone();
+        ended.phase = SessionPhase::Ended;
+        ended.status = AgentStatus::Done;
+        ended.outcome = Some(SessionOutcome::Succeeded);
+        ended.revision = 6;
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&done, cx);
+            app.on_agent_session_summary_changed(&ended, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            2
+        );
+
+        // Waiting again after leaving Waiting is a fresh episode.
+        let third = waiting(
+            ws,
+            1,
+            WaitingKind::Permission,
+            "again?",
+            Some("req-2"),
+            30,
+            7,
+        );
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&third, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            3
+        );
+
+        // Removing the session clears its episode state; a later summary with
+        // the same identity notifies as a fresh episode.
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_removed(id, cx);
+            app.on_agent_session_summary_changed(&third, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            4
+        );
+        // No tab or parent pane status changed, and focus/tab selection stayed.
+        let (parent_status_after, active, tabs_len, selection) = app.read_with(&vcx, |app, cx| {
+            (
+                app.tabs[0].agent_status(cx),
+                app.active,
+                app.tabs.len(),
+                app.main_selection(),
+            )
+        });
+        assert_eq!(parent_status_after, parent_status_before);
+        assert_eq!(active, 0);
+        assert_eq!(tabs_len, 1);
+        assert_eq!(selection, MainSelection::Tab);
+    }
+
+    #[gpui::test]
+    fn config_switch_off_suppresses_and_consumes_the_waiting_episode(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        vcx.update(|_, cx| install_config(cx, false));
+        let first = waiting(ws, 2, WaitingKind::Permission, "run?", Some("req-1"), 10, 1);
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![first.clone()]));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+
+        // Turning the switch on while the same episode is still waiting does
+        // not notify retroactively.
+        vcx.update(|_, cx| install_config(cx, true));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+
+        let mut working = first.clone();
+        working.status = AgentStatus::Working;
+        working.waiting = None;
+        working.revision = 2;
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&working, cx);
+            let next = waiting(ws, 2, WaitingKind::Question, "pick", Some("req-2"), 20, 3);
+            app.on_agent_session_summary_changed(&next, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn parent_pane_waiting_updates_attention_without_an_extra_notification(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::daemon::protocol::DaemonMsg;
+        use std::io::Write as _;
+
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        vcx.update(|_, cx| install_config(cx, true));
+
+        // Put the parent pane itself into AgentStatus::Waiting.
+        DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Claude))
+            .encode(&mut streams[0])
+            .unwrap();
+        DaemonMsg::AgentStatus(Some(AgentSessionState {
+            status: AgentStatus::Waiting,
+            rich: true,
+            ..Default::default()
+        }))
+        .encode(&mut streams[0])
+        .unwrap();
+        streams[0].flush().unwrap();
+        for _ in 0..400 {
+            vcx.background_executor.run_until_parked();
+            if app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx))
+                == Some(AgentStatus::Waiting)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx)),
+            Some(AgentStatus::Waiting)
+        );
+
+        let mut child = waiting(
+            ws,
+            3,
+            WaitingKind::Permission,
+            "child asks",
+            Some("req-1"),
+            10,
+            1,
+        );
+        child.parent = Some(ParentRef::Pane { pane: 1 });
+        let child_id = child.id;
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![child.clone()]));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&child, cx);
+        });
+        // The child is tracked as waiting for amber badges/attention, but the
+        // parent pane's own notification path owns the notification.
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+        assert!(app.read_with(&vcx, |app, _| {
+            app.agent_session_attention.is_waiting(child_id)
+        }));
+        let badges = crate::ui::tab_sidebar::tab_virtual_badges(
+            &[child.clone()],
+            &std::collections::HashMap::from([(1, 0)]),
+        );
+        assert!(badges.get(&0).is_some_and(|badge| badge.waiting));
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx)),
+            Some(AgentStatus::Waiting),
+            "child attention must not alter the parent pane's AgentStatus"
+        );
+        // Doing it again does not notify even after the parent stops waiting,
+        // because this is still the same child waiting episode.
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&child, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn tray_item_opens_virtual_detail_without_changing_the_active_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        let mut child = waiting(
+            ws,
+            4,
+            WaitingKind::Question,
+            "pick a branch",
+            Some("req-1"),
+            10,
+            1,
+        );
+        child.parent = Some(ParentRef::Pane { pane: 1 });
+        let child_id = child.id;
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![child.clone()]));
+        let rows = app.read_with(&vcx, |app, cx| app.agent_session_rows(cx));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, child_id);
+        assert!(rows[0].waited.is_some());
+
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.handle_tray_action(TrayAction::OpenAgentSession { id: child_id }, window, cx);
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(child_id));
+            assert_eq!(app.selected_agent_session(), Some(child_id));
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+        });
+    }
+
+    #[test]
+    fn attention_state_is_pure_and_prime_baseline_is_silent() {
+        let ws = WorkspaceId::new();
+        let mut state = AgentSessionAttentionState::default();
+        let child = waiting(ws, 5, WaitingKind::Permission, "ask", Some("r1"), 10, 1);
+        state.prime(&[child.clone()]);
+        assert!(state.is_waiting(child.id));
+        assert!(state.tracked_len() == 1);
     }
 }
 

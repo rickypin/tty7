@@ -206,6 +206,16 @@ impl MachineMirrors {
         }
         Self::note_host_agent_sessions_synced(cx, host);
         cx.refresh_windows();
+        if cx.has_global::<crate::ui::windows::WindowRegistry>() {
+            for (workspace, weak) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+                if crate::core::session::WorkspaceStore::host_of(cx, workspace) != host {
+                    continue;
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |app, cx| app.prime_agent_session_attention(cx));
+                }
+            }
+        }
     }
 
     /// Writes into a mirror what a window knows about its own machine, and

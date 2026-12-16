@@ -293,6 +293,9 @@ pub(crate) fn waiting_line(summary: &AgentSessionSummary, now_ms: u64) -> Option
 }
 
 pub(crate) fn capabilities_label(summary: &AgentSessionSummary) -> String {
+    if !summary.capabilities.decision_via_hook && !summary.capabilities.input_channel {
+        return t(L10nKey::AgentSessionCapabilitiesNone).to_string();
+    }
     let yes_no = |on: bool| {
         if on {
             t(L10nKey::AgentSessionResumableYes)
@@ -1032,14 +1035,14 @@ impl Tty7App {
                     .text_color(muted)
                     .child(t(L10nKey::AgentSessionTimeline)),
             );
-        for notice in &model.timeline.notices {
+        for (index, notice) in model.timeline.notices.iter().enumerate() {
             let color = match notice {
                 AgentSessionTimelineNotice::Failed(_) => theme.danger,
                 _ => muted,
             };
             timeline = timeline.child(
                 div()
-                    .id("agent-session-timeline-notice")
+                    .id(("agent-session-timeline-notice", index))
                     .text_sm()
                     .text_color(color)
                     .child(notice.message()),
@@ -1409,21 +1412,7 @@ mod tests {
         assert_eq!(model.external_id.as_deref(), Some("ext-1 more"));
         assert!(model.waiting.as_deref().unwrap().contains("Question"));
         assert!(model.waiting.as_deref().unwrap().contains("pick one"));
-        assert!(
-            model
-                .capabilities
-                .contains(t(L10nKey::AgentSessionCapabilityDecision))
-        );
-        assert!(
-            model
-                .capabilities
-                .contains(t(L10nKey::AgentSessionCapabilityInput))
-        );
-        assert!(
-            model
-                .capabilities
-                .contains(t(L10nKey::AgentSessionResumableNo))
-        );
+        assert_eq!(model.capabilities, t(L10nKey::AgentSessionCapabilitiesNone));
         assert_eq!(model.parent.target, AgentSessionParentTarget::Root);
         assert_eq!(model.external_sub_id, None);
     }

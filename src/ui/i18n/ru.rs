@@ -1805,6 +1805,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::NotifyCommandFinishedWithCommand => "{command}: завершено за {secs} с",
         L10nKey::NotifyAgentFinished => "Завершено за {secs} с",
         L10nKey::NotifyAgentWaiting => "Ждёт ответа",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title}: {detail}",
         L10nKey::NotifyTurnFinished => "Ответ завершён",
         L10nKey::TabTooltipMore => "Ещё",
         L10nKey::TabTooltipShowSidebar => "Показать боковую панель",

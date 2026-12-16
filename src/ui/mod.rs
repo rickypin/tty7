@@ -1,5 +1,6 @@
 pub mod agent_launch;
 pub(crate) mod agent_session;
+pub(crate) mod agent_session_attention;
 pub(crate) mod agent_session_data;
 pub mod app;
 pub mod assets;
