@@ -22,6 +22,9 @@ pub struct RemoteHost {
     watches: Arc<WatchRegistry>,
     streams: Arc<GitStreamRegistry>,
     next_stream: AtomicU64,
+    /// Whether the hello we sent declared `feature::AGENT_SESSIONS`. The
+    /// boundary only forwards when both declarations exist.
+    agent_sessions_declared: bool,
 }
 
 impl RemoteHost {
@@ -85,6 +88,10 @@ impl RemoteHost {
             other => crate::daemon::control::observe_event(id, other),
         });
 
+        let agent_sessions_declared = hello
+            .features
+            .iter()
+            .any(|f| f == crate::daemon::control::feature::AGENT_SESSIONS);
         let client = Arc::new(ControlClient::connect_with(r, w, shutdown, hello, sink)?);
         let separator = client.hello().separator;
         let down_streams = Arc::clone(&streams);
@@ -97,6 +104,7 @@ impl RemoteHost {
             client: Arc::clone(&client),
             separator,
             watches,
+            agent_sessions_declared,
         });
         spawn_keepalive(Arc::downgrade(&client));
         Ok(host)
@@ -452,6 +460,60 @@ impl Host for RemoteHost {
 
     fn is_connected(&self) -> bool {
         self.client.is_connected()
+    }
+
+    fn supports_agent_sessions(&self) -> bool {
+        self.agent_sessions_declared
+            && self
+                .peer()
+                .has_feature(crate::daemon::control::feature::AGENT_SESSIONS)
+    }
+
+    /// One-hop forward across the authenticated peer link, only when the peer
+    /// declared `feature::AGENT_SESSIONS`. No state is cached here.
+    fn agent_session_report(
+        &self,
+        report: crate::daemon::control::AgentSessionReport,
+    ) -> io::Result<crate::daemon::control::AgentSessionReportAck> {
+        if !self.supports_agent_sessions() {
+            return Err(crate::host::agent_sessions_unsupported());
+        }
+        match self.call(ControlRequest::AgentSessionReport { report })? {
+            ReplyOk::AgentSessionReport(ack) => Ok(ack),
+            other => Err(wrong_shape(
+                "an agent session report acknowledgement",
+                &other,
+            )),
+        }
+    }
+
+    /// Fetch a log from the owning daemon. The reply is returned to the caller
+    /// and not retained, persisted, or pushed by this forwarder.
+    fn agent_session_log(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+        limit: Option<u32>,
+    ) -> io::Result<crate::daemon::control::AgentSessionLogReply> {
+        if !self.supports_agent_sessions() {
+            return Err(crate::host::agent_sessions_unsupported());
+        }
+        match self.call(ControlRequest::AgentSessionLog { id, limit })? {
+            ReplyOk::AgentSessionLog(reply) => Ok(reply),
+            other => Err(wrong_shape("an agent session log reply", &other)),
+        }
+    }
+
+    fn agent_session_dismiss(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+    ) -> io::Result<()> {
+        if !self.supports_agent_sessions() {
+            return Err(crate::host::agent_sessions_unsupported());
+        }
+        match self.call(ControlRequest::AgentSessionDismiss { id })? {
+            ReplyOk::Unit => Ok(()),
+            other => Err(wrong_shape("an acknowledgement", &other)),
+        }
     }
 }
 
@@ -1670,5 +1732,200 @@ mod tests {
             }
             other => panic!("expected SearchContent, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agent_session_requests_forward_one_hop_when_the_peer_advertises_the_feature() {
+        use crate::core::agent_session::{
+            AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, AgentSessionLogEntry,
+        };
+        use crate::daemon::control::{
+            AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck, ReplyOk, feature,
+        };
+        let id = AgentSessionId::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let (host, seen) = host_with_peer_announcing('/', &[feature::AGENT_SESSIONS], move |req| {
+            let reply = match req {
+                ControlRequest::AgentSessionReport {
+                    report: AgentSessionReport::Start { identity, .. },
+                } => {
+                    assert_eq!(identity.agent, "pi");
+                    ControlReply::Ok(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                        id,
+                        revision: 1,
+                        created: true,
+                        applied: true,
+                    }))
+                }
+                ControlRequest::AgentSessionLog { id: seen_id, limit } => {
+                    assert_eq!(*seen_id, id);
+                    let n = (counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) as u64;
+                    ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                        id,
+                        revision: n,
+                        entries: vec![AgentSessionLogEntry {
+                            seq: n,
+                            at_ms: 10,
+                            event: AgentSessionEventKind::Start,
+                        }],
+                        truncated: *limit == Some(1),
+                    }))
+                }
+                ControlRequest::AgentSessionDismiss { id: seen_id } => {
+                    assert_eq!(*seen_id, id);
+                    ControlReply::Ok(ReplyOk::Unit)
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            Some((reply, vec![]))
+        });
+        assert!(host.supports_agent_sessions());
+
+        let ack = host
+            .agent_session_report(AgentSessionReport::Start {
+                id: None,
+                identity: AgentSessionIdentity {
+                    parent: None,
+                    agent: "pi".into(),
+                    external_id: None,
+                    external_sub_id: None,
+                    instance: None,
+                },
+                title: None,
+                cwd: None,
+                project_root: None,
+                group: None,
+                workspace: None,
+                resumable: false,
+                capabilities: Default::default(),
+                reported_by: Default::default(),
+            })
+            .unwrap();
+        assert_eq!((ack.id, ack.created), (id, true));
+
+        // Each log fetch is forwarded afresh; the forwarder keeps no cache.
+        let first = host.agent_session_log(id, None).unwrap();
+        assert_eq!(first.entries[0].seq, 1);
+        let second = host.agent_session_log(id, Some(1)).unwrap();
+        assert_eq!(second.entries[0].seq, 2);
+        assert!(second.truncated);
+        host.agent_session_dismiss(id).unwrap();
+
+        assert!(matches!(
+            seen.recv().unwrap(),
+            ControlRequest::AgentSessionReport { .. }
+        ));
+        assert!(matches!(
+            seen.recv().unwrap(),
+            ControlRequest::AgentSessionLog { limit: None, .. }
+        ));
+        assert!(matches!(
+            seen.recv().unwrap(),
+            ControlRequest::AgentSessionLog { limit: Some(1), .. }
+        ));
+        assert!(matches!(
+            seen.recv().unwrap(),
+            ControlRequest::AgentSessionDismiss { .. }
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(host.is_connected());
+    }
+
+    #[test]
+    fn old_peer_never_receives_agent_session_requests() {
+        use crate::core::agent_session::AgentSessionId;
+        use crate::daemon::control::AgentSessionReport;
+        let (host, seen) = host_with_peer('/', |req| match req {
+            ControlRequest::Stat { .. } => Some((ControlReply::Ok(ReplyOk::Meta(meta())), vec![])),
+            other => panic!("old peer was sent {other:?}"),
+        });
+        assert!(!host.supports_agent_sessions());
+        let id = AgentSessionId::new();
+        let errors = [
+            host.agent_session_report(AgentSessionReport::Start {
+                id: None,
+                identity: crate::daemon::control::AgentSessionIdentity {
+                    parent: None,
+                    agent: "pi".into(),
+                    external_id: None,
+                    external_sub_id: None,
+                    instance: None,
+                },
+                title: None,
+                cwd: None,
+                project_root: None,
+                group: None,
+                workspace: None,
+                resumable: false,
+                capabilities: Default::default(),
+                reported_by: Default::default(),
+            })
+            .unwrap_err(),
+            host.agent_session_log(id, None).unwrap_err(),
+            host.agent_session_dismiss(id).unwrap_err(),
+        ];
+        for e in errors {
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert!(
+                e.to_string()
+                    .contains("server does not support virtual agent sessions")
+            );
+        }
+        assert!(
+            seen.recv_timeout(Duration::from_millis(100)).is_err(),
+            "nothing may reach a peer that does not advertise the feature"
+        );
+        // The link is still usable for its existing dialect.
+        assert!(!host.stat(Path::new("/x")).unwrap().is_dir);
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ControlRequest::Stat { .. }
+        ));
+        assert!(host.is_connected());
+    }
+
+    #[test]
+    fn no_forward_when_the_local_hello_did_not_declare_the_feature() {
+        use crate::core::agent_session::AgentSessionId;
+        use crate::daemon::control::{ControlClientMsg, ControlServerMsg, feature};
+        let (client_end, server_end) = crate::client::stream_pair();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut r = server_end.try_clone().unwrap();
+            let mut w = server_end;
+            match ControlClientMsg::read(&mut r).unwrap() {
+                ControlClientMsg::Hello(hello) => {
+                    assert!(
+                        !hello.features.iter().any(|f| f == feature::AGENT_SESSIONS),
+                        "test hello must not declare the feature: {:?}",
+                        hello.features
+                    );
+                }
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            let mut ok = hello_ok('/');
+            ok.features.push(feature::AGENT_SESSIONS.into());
+            ControlServerMsg::HelloOk(ok).encode(&mut w).unwrap();
+            // Any request arriving here would be a forbidden forward.
+            if let Ok(ControlClientMsg::Request { req, .. }) = ControlClientMsg::read(&mut r) {
+                tx.send(req).unwrap();
+            }
+        });
+        let mut hello = ControlHello::host_rpc("tok", "laptop");
+        hello.features.clear();
+        let host = RemoteHost::over_unix(client_end, "ssh:testbox", &hello).unwrap();
+        assert!(host.peer().has_feature(feature::AGENT_SESSIONS));
+        assert!(
+            !host.supports_agent_sessions(),
+            "the boundary needs the local side to declare the feature too"
+        );
+        let err = host
+            .agent_session_log(AgentSessionId::new(), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(host);
+        server.join().unwrap();
     }
 }

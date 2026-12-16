@@ -1014,7 +1014,11 @@ pub fn control_services() -> crate::host::server::Services {
         Ok(machine) => {
             startup_note!("machine tree at {}", machine.path().display());
             crate::core::machine::publish_observations(&machine);
-            crate::host::server::Services::with_machine(machine)
+            let services = crate::host::server::Services::with_machine(machine);
+            if let Some(registry) = services.agent_sessions.as_ref() {
+                registry.spawn_background_sweeper();
+            }
+            services
         }
         Err(e) => {
             startup_note!("no machine tree ({e}); serving files and panes only");

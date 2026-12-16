@@ -5,7 +5,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use crate::daemon::control::{
-    ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ControlResponse, EventSink, ReplyOk,
+    AgentSessionEventKind, AgentSessionId, AgentSessionLogReply, AgentSessionReport,
+    AgentSessionReportAck, ControlEvent, ControlHello, ControlHelloOk, ControlRequest,
+    ControlResponse, EventSink, ReplyOk, ReportedBy, SessionOutcome, feature,
 };
 use crate::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget, negotiate};
 use crate::daemon::transport;
@@ -86,6 +88,106 @@ impl ControlClient {
         self.link.call_with_deadline(req, blob, deadline)
     }
 
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.link.hello().has_feature(name)
+    }
+
+    /// Whether the peer advertised virtual agent sessions. Old daemons omit
+    /// the feature, and callers then hide the UI or skip reporting without
+    /// sending any new request.
+    pub fn supports_agent_sessions(&self) -> bool {
+        self.has_feature(feature::AGENT_SESSIONS)
+    }
+
+    fn require_agent_sessions(&self) -> io::Result<()> {
+        if self.supports_agent_sessions() {
+            Ok(())
+        } else {
+            Err(crate::host::agent_sessions_unsupported())
+        }
+    }
+
+    /// Send one lifecycle report (`Start`, `Event`, or `End`) to the daemon's
+    /// virtual-session registry.
+    pub fn agent_session_report(
+        &self,
+        report: AgentSessionReport,
+    ) -> io::Result<AgentSessionReportAck> {
+        self.require_agent_sessions()?;
+        match self.request(ControlRequest::AgentSessionReport { report })? {
+            ReplyOk::AgentSessionReport(ack) => Ok(ack),
+            other => Err(wrong_agent_session_reply(
+                "a report acknowledgement",
+                &other,
+            )),
+        }
+    }
+
+    /// Convenience for a `Start` report. Rejects non-`Start` reports locally
+    /// rather than sending them.
+    pub fn agent_session_start(
+        &self,
+        report: AgentSessionReport,
+    ) -> io::Result<AgentSessionReportAck> {
+        if !matches!(report, AgentSessionReport::Start { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agent_session_start expects a Start report",
+            ));
+        }
+        self.agent_session_report(report)
+    }
+
+    pub fn agent_session_event(
+        &self,
+        id: AgentSessionId,
+        event: AgentSessionEventKind,
+        reported_by: Option<ReportedBy>,
+    ) -> io::Result<AgentSessionReportAck> {
+        self.agent_session_report(AgentSessionReport::Event {
+            id,
+            event,
+            reported_by,
+        })
+    }
+
+    pub fn agent_session_end(
+        &self,
+        id: AgentSessionId,
+        outcome: SessionOutcome,
+        message: Option<String>,
+        reported_by: Option<ReportedBy>,
+    ) -> io::Result<AgentSessionReportAck> {
+        self.agent_session_report(AgentSessionReport::End {
+            id,
+            outcome,
+            message,
+            reported_by,
+        })
+    }
+
+    /// Read the owning daemon's in-memory ring for `id`. Never falls back to a
+    /// cache: a forwarder answers this one hop or reports unsupported.
+    pub fn agent_session_log(
+        &self,
+        id: AgentSessionId,
+        limit: Option<u32>,
+    ) -> io::Result<AgentSessionLogReply> {
+        self.require_agent_sessions()?;
+        match self.request(ControlRequest::AgentSessionLog { id, limit })? {
+            ReplyOk::AgentSessionLog(reply) => Ok(reply),
+            other => Err(wrong_agent_session_reply("a log reply", &other)),
+        }
+    }
+
+    pub fn agent_session_dismiss(&self, id: AgentSessionId) -> io::Result<()> {
+        self.require_agent_sessions()?;
+        match self.request(ControlRequest::AgentSessionDismiss { id })? {
+            ReplyOk::Unit => Ok(()),
+            other => Err(wrong_agent_session_reply("an acknowledgement", &other)),
+        }
+    }
+
     pub fn next_event(&self, wait: Duration) -> Option<ControlEvent> {
         let events = self.events.lock().ok()?;
         events.recv_timeout(wait).ok()
@@ -104,6 +206,13 @@ impl std::fmt::Debug for ControlClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.link.fmt(f)
     }
+}
+
+fn wrong_agent_session_reply(expected: &str, got: &ReplyOk) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("control peer answered with {got:?} where {expected} was required"),
+    )
 }
 
 pub struct ControlEvents<'a> {
@@ -401,5 +510,290 @@ mod tests {
             "the refusal reason was lost: {err}"
         );
         server.join().expect("server thread");
+    }
+
+    fn sample_identity() -> crate::daemon::control::AgentSessionIdentity {
+        crate::daemon::control::AgentSessionIdentity {
+            parent: None,
+            agent: "pi".into(),
+            external_id: Some("ext-1".into()),
+            external_sub_id: None,
+            instance: None,
+        }
+    }
+
+    #[test]
+    fn agent_session_helpers_require_and_use_the_negotiated_feature() {
+        use crate::daemon::control::{
+            AgentSessionEventKind, AgentSessionLogEntry, AgentSessionLogReply, AgentSessionReport,
+            AgentSessionReportAck, ReplyOk, SessionOutcome,
+        };
+
+        let (client_end, server_end) = stream_pair();
+        let id = crate::daemon::control::AgentSessionId::new();
+        let server = std::thread::spawn(move || {
+            let mut r = server_end.try_clone().expect("clone server end");
+            let mut w = server_end;
+            match ControlClientMsg::read(&mut r).expect("read hello") {
+                ControlClientMsg::Hello(hello) => assert!(
+                    hello.features.iter().any(|f| f == feature::AGENT_SESSIONS),
+                    "new clients announce the feature: {:?}",
+                    hello.features
+                ),
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            let mut ok = hello_ok();
+            ok.features.push(feature::AGENT_SESSIONS.into());
+            ControlServerMsg::HelloOk(ok).encode(&mut w).unwrap();
+
+            // Start.
+            match ControlClientMsg::read(&mut r).unwrap() {
+                ControlClientMsg::Request {
+                    req_id,
+                    req:
+                        ControlRequest::AgentSessionReport {
+                            report: AgentSessionReport::Start { identity, .. },
+                        },
+                } => {
+                    assert_eq!(identity.agent, "pi");
+                    ControlServerMsg::Response {
+                        req_id,
+                        reply: ControlReply::Ok(ReplyOk::AgentSessionReport(
+                            AgentSessionReportAck {
+                                id,
+                                revision: 1,
+                                created: true,
+                                applied: true,
+                            },
+                        )),
+                    }
+                    .encode(&mut w)
+                    .unwrap();
+                }
+                other => panic!("expected Start report, got {other:?}"),
+            }
+            // Event.
+            match ControlClientMsg::read(&mut r).unwrap() {
+                ControlClientMsg::Request {
+                    req_id,
+                    req:
+                        ControlRequest::AgentSessionReport {
+                            report:
+                                AgentSessionReport::Event {
+                                    id: seen,
+                                    event: AgentSessionEventKind::Prompt { text },
+                                    ..
+                                },
+                        },
+                } => {
+                    assert_eq!(seen, id);
+                    assert_eq!(text, "hello");
+                    ControlServerMsg::Response {
+                        req_id,
+                        reply: ControlReply::Ok(ReplyOk::AgentSessionReport(
+                            AgentSessionReportAck {
+                                id,
+                                revision: 2,
+                                created: false,
+                                applied: true,
+                            },
+                        )),
+                    }
+                    .encode(&mut w)
+                    .unwrap();
+                }
+                other => panic!("expected Event report, got {other:?}"),
+            }
+            // End.
+            match ControlClientMsg::read(&mut r).unwrap() {
+                ControlClientMsg::Request {
+                    req_id,
+                    req:
+                        ControlRequest::AgentSessionReport {
+                            report:
+                                AgentSessionReport::End {
+                                    id: seen, outcome, ..
+                                },
+                        },
+                } => {
+                    assert_eq!(seen, id);
+                    assert_eq!(outcome, SessionOutcome::Succeeded);
+                    ControlServerMsg::Response {
+                        req_id,
+                        reply: ControlReply::Ok(ReplyOk::AgentSessionReport(
+                            AgentSessionReportAck {
+                                id,
+                                revision: 3,
+                                created: false,
+                                applied: true,
+                            },
+                        )),
+                    }
+                    .encode(&mut w)
+                    .unwrap();
+                }
+                other => panic!("expected End report, got {other:?}"),
+            }
+            // Log.
+            match ControlClientMsg::read(&mut r).unwrap() {
+                ControlClientMsg::Request {
+                    req_id,
+                    req: ControlRequest::AgentSessionLog { id: seen, limit },
+                } => {
+                    assert_eq!(seen, id);
+                    assert_eq!(limit, Some(5));
+                    ControlServerMsg::Response {
+                        req_id,
+                        reply: ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                            id,
+                            revision: 3,
+                            entries: vec![AgentSessionLogEntry {
+                                seq: 1,
+                                at_ms: 42,
+                                event: AgentSessionEventKind::Start,
+                            }],
+                            truncated: false,
+                        })),
+                    }
+                    .encode(&mut w)
+                    .unwrap();
+                }
+                other => panic!("expected Log request, got {other:?}"),
+            }
+            // Dismiss.
+            match ControlClientMsg::read(&mut r).unwrap() {
+                ControlClientMsg::Request {
+                    req_id,
+                    req: ControlRequest::AgentSessionDismiss { id: seen },
+                } => {
+                    assert_eq!(seen, id);
+                    ControlServerMsg::Response {
+                        req_id,
+                        reply: ControlReply::Ok(ReplyOk::Unit),
+                    }
+                    .encode(&mut w)
+                    .unwrap();
+                }
+                other => panic!("expected Dismiss request, got {other:?}"),
+            }
+        });
+
+        let client = ControlClient::over_stream(client_end, &hello()).expect("handshake");
+        assert!(client.supports_agent_sessions());
+
+        // Rejecting a non-Start locally must not send anything.
+        let bad = client
+            .agent_session_start(AgentSessionReport::End {
+                id,
+                outcome: SessionOutcome::Unknown,
+                message: None,
+                reported_by: None,
+            })
+            .unwrap_err();
+        assert_eq!(bad.kind(), std::io::ErrorKind::InvalidInput);
+
+        let started = client
+            .agent_session_start(AgentSessionReport::Start {
+                id: None,
+                identity: sample_identity(),
+                title: None,
+                cwd: None,
+                project_root: None,
+                group: None,
+                workspace: None,
+                resumable: false,
+                capabilities: Default::default(),
+                reported_by: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(
+            (started.id, started.revision, started.created),
+            (id, 1, true)
+        );
+
+        let updated = client
+            .agent_session_event(
+                id,
+                AgentSessionEventKind::Prompt {
+                    text: "hello".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+
+        let ended = client
+            .agent_session_end(id, SessionOutcome::Succeeded, None, None)
+            .unwrap();
+        assert_eq!(ended.revision, 3);
+
+        let log = client.agent_session_log(id, Some(5)).unwrap();
+        assert_eq!(log.id, id);
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].seq, 1);
+
+        client.agent_session_dismiss(id).unwrap();
+        client.close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn old_daemon_without_the_feature_gets_no_new_request_and_link_stays_up() {
+        let (client_end, server_end) = stream_pair();
+        let server = std::thread::spawn(move || {
+            let mut r = server_end.try_clone().expect("clone server end");
+            let mut w = server_end;
+            answer_hello(&mut r, &mut w);
+            match ControlClientMsg::read(&mut r).expect("read Ping") {
+                ControlClientMsg::Request {
+                    req_id,
+                    req: ControlRequest::Ping,
+                } => {
+                    ControlServerMsg::Response {
+                        req_id,
+                        reply: ControlReply::Ok(ReplyOk::Pong),
+                    }
+                    .encode(&mut w)
+                    .unwrap();
+                }
+                other => panic!("new request reached an old daemon: {other:?}"),
+            }
+        });
+
+        let client = ControlClient::over_stream(client_end, &hello()).expect("handshake");
+        assert!(!client.supports_agent_sessions());
+        let id = crate::daemon::control::AgentSessionId::new();
+        for err in [
+            client
+                .agent_session_start(AgentSessionReport::Start {
+                    id: None,
+                    identity: sample_identity(),
+                    title: None,
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    workspace: None,
+                    resumable: false,
+                    capabilities: Default::default(),
+                    reported_by: Default::default(),
+                })
+                .unwrap_err(),
+            client.agent_session_log(id, None).unwrap_err(),
+            client.agent_session_dismiss(id).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(
+                err.to_string()
+                    .contains("server does not support virtual agent sessions"),
+                "{err}"
+            );
+        }
+        // The link still answers a request the old daemon knows.
+        assert!(matches!(
+            client.request(ControlRequest::Ping).unwrap(),
+            ReplyOk::Pong
+        ));
+        client.close();
+        server.join().unwrap();
     }
 }

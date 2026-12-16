@@ -413,6 +413,48 @@ pub trait Host: Send + Sync + 'static {
     fn pane_procs(&self, _pane_id: u64) -> Option<crate::daemon::protocol::PaneProcs> {
         None
     }
+
+    /// Whether this host is the forwarder boundary for a peer that declares
+    /// `feature::AGENT_SESSIONS`. Local hosts answer through their own daemon
+    /// registry instead, so the default is false.
+    fn supports_agent_sessions(&self) -> bool {
+        false
+    }
+
+    /// Forward one virtual-agent-session lifecycle report when this host
+    /// fronts a peer that negotiated `feature::AGENT_SESSIONS`. No caching or
+    /// persistence happens here.
+    fn agent_session_report(
+        &self,
+        _report: crate::daemon::control::AgentSessionReport,
+    ) -> io::Result<crate::daemon::control::AgentSessionReportAck> {
+        Err(agent_sessions_unsupported())
+    }
+
+    /// Forward one `AgentSessionLog` fetch to the owning daemon. A forwarder
+    /// never caches, persists, or pushes the log body.
+    fn agent_session_log(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _limit: Option<u32>,
+    ) -> io::Result<crate::daemon::control::AgentSessionLogReply> {
+        Err(agent_sessions_unsupported())
+    }
+
+    /// Forward one dismiss to the owning daemon.
+    fn agent_session_dismiss(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+    ) -> io::Result<()> {
+        Err(agent_sessions_unsupported())
+    }
+}
+
+pub fn agent_sessions_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "server does not support virtual agent sessions",
+    )
 }
 
 /// Did this watch event mean something *changed*, or only that something was

@@ -467,6 +467,19 @@ pub struct Config {
     pub hidden_agent_sessions: BTreeSet<String>,
     #[serde(default = "default_true")]
     pub restore_agent_sessions: bool,
+    /// Retention window for terminal virtual agent sessions (`ended`/`lost`),
+    /// clamped to 60–86400 seconds when the config is loaded. Active sessions
+    /// never expire.
+    #[serde(
+        default = "default_virtual_agent_session_ttl_secs",
+        deserialize_with = "de_lenient_virtual_agent_session_ttl_secs"
+    )]
+    pub virtual_agent_session_ttl_secs: u64,
+    /// Whether entering a new waiting episode of a virtual agent session is
+    /// eligible for a notification. Notifications themselves arrive in a later
+    /// phase; the switch and its default live here with the rest of the config.
+    #[serde(default = "default_true", deserialize_with = "de_lenient_true")]
+    pub notify_on_agent_session_waiting: bool,
     /// Give each pane its own shell history instead of one file every pane
     /// appends to and reads back.
     ///
@@ -887,6 +900,8 @@ impl Default for Config {
             worktree_setup_trust: HashMap::new(),
             hidden_agent_sessions: BTreeSet::new(),
             restore_agent_sessions: true,
+            virtual_agent_session_ttl_secs: default_virtual_agent_session_ttl_secs(),
+            notify_on_agent_session_waiting: true,
             per_pane_history: false,
             quarantined: false,
             servers_unreadable: false,
@@ -1112,6 +1127,10 @@ impl Config {
         }
         self.mouse_scroll_multiplier = self.mouse_scroll_multiplier.clamp(0.1, 10.0);
         self.notify_threshold_secs = self.notify_threshold_secs.clamp(1, 3600);
+        self.virtual_agent_session_ttl_secs =
+            crate::core::agent_session::clamp_virtual_agent_session_ttl_secs(
+                self.virtual_agent_session_ttl_secs,
+            );
         self.window_opacity = self
             .window_opacity
             .filter(|o| o.is_finite())
@@ -1564,6 +1583,38 @@ fn default_word_separators() -> String {
 
 fn default_notify_threshold_secs() -> u64 {
     10
+}
+
+fn default_virtual_agent_session_ttl_secs() -> u64 {
+    crate::core::agent_session::DEFAULT_VIRTUAL_AGENT_SESSION_TTL_SECS
+}
+
+fn de_lenient_virtual_agent_session_ttl_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        serde_json::from_value::<u64>(value.clone()).unwrap_or_else(|e| {
+            log::warn!(
+                "ignoring invalid virtual_agent_session_ttl_secs value {value}: {e}; using default"
+            );
+            default_virtual_agent_session_ttl_secs()
+        }),
+    )
+}
+
+fn de_lenient_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        serde_json::from_value::<bool>(value.clone()).unwrap_or_else(|e| {
+            log::warn!("ignoring invalid config boolean {value}: {e}; using true");
+            true
+        }),
+    )
 }
 
 fn default_prefix() -> String {
@@ -2311,6 +2362,51 @@ mod tests {
         assert_eq!(cfg.new_tab_position, NewTabPosition::End);
         assert_eq!(cfg.notify_on_command_finish, NotifyMode::Always);
         assert_eq!(cfg.tab_bar_position, TabBarPosition::Top);
+    }
+
+    #[test]
+    fn virtual_agent_session_settings_default_parse_and_clamp() {
+        let cfg = Config::default();
+        assert_eq!(cfg.virtual_agent_session_ttl_secs, 3600);
+        assert!(cfg.notify_on_agent_session_waiting);
+
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.virtual_agent_session_ttl_secs, 3600);
+        assert!(cfg.notify_on_agent_session_waiting);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"virtual_agent_session_ttl_secs":120,"notify_on_agent_session_waiting":false}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.virtual_agent_session_ttl_secs, 120);
+        assert!(!cfg.notify_on_agent_session_waiting);
+
+        // Wrong shapes fall back to the defaults instead of quarantining the
+        // whole config file.
+        let cfg: Config = serde_json::from_str(
+            r#"{"virtual_agent_session_ttl_secs":"soon","notify_on_agent_session_waiting":"no"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.virtual_agent_session_ttl_secs, 3600);
+        assert!(cfg.notify_on_agent_session_waiting);
+
+        let dir = TestDir::new("virtual-agent-session-config");
+        let path = dir.path().join("config.json");
+        for (raw, want) in [
+            (1u64, 60u64),
+            (60, 60),
+            (3600, 3600),
+            (86_400, 86_400),
+            (999_999, 86_400),
+        ] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"virtual_agent_session_ttl_secs":{raw}}}"#),
+            )
+            .unwrap();
+            let (loaded, _) = Config::load_from(&path);
+            assert_eq!(loaded.virtual_agent_session_ttl_secs, want, "raw {raw}");
+        }
     }
 
     #[test]

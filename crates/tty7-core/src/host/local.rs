@@ -355,6 +355,58 @@ impl Host for LocalHost {
         guard_off_ui();
         local_watch(dirs, Arc::clone(&self.gitignore))
     }
+
+    fn supports_agent_sessions(&self) -> bool {
+        guard_off_ui();
+        let Ok(client) = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        ) else {
+            return false;
+        };
+        let supported = client.supports_agent_sessions();
+        client.close();
+        supported
+    }
+
+    fn agent_session_report(
+        &self,
+        report: crate::daemon::control::AgentSessionReport,
+    ) -> io::Result<crate::daemon::control::AgentSessionReportAck> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        )?;
+        let result = client.agent_session_report(report);
+        client.close();
+        result
+    }
+
+    fn agent_session_log(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+        limit: Option<u32>,
+    ) -> io::Result<crate::daemon::control::AgentSessionLogReply> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        )?;
+        let result = client.agent_session_log(id, limit);
+        client.close();
+        result
+    }
+
+    fn agent_session_dismiss(
+        &self,
+        id: crate::core::agent_session::AgentSessionId,
+    ) -> io::Result<()> {
+        guard_off_ui();
+        let client = crate::client::ControlClient::connect(
+            &crate::daemon::control::ControlHello::host_rpc("host-rpc", "local"),
+        )?;
+        let result = client.agent_session_dismiss(id);
+        client.close();
+        result
+    }
 }
 
 /// Writes `bytes` to `p` by filling a hidden sibling temp file and renaming it

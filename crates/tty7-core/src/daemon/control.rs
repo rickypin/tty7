@@ -176,6 +176,11 @@ pub use crate::host::{
 
 pub use crate::core::shells::{DetectedShell, ShellInventory};
 
+pub use crate::core::agent_session::{
+    AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, AgentSessionLogEntry,
+    AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome,
+    WaitingKind, WaitingSummary,
+};
 pub use crate::core::machine::{
     Axis, LayoutDelta, Machine, PaneSeed, ReopenedTab, Side, Tab, TabId,
 };
@@ -255,6 +260,25 @@ pub enum ControlRequest {
     /// client's open directories there, which place Cursor's chats.
     AgentSessions {
         known_dirs: Vec<String>,
+    },
+
+    /// Lifecycle report for a virtual agent session. Gated on
+    /// [`feature::AGENT_SESSIONS`].
+    AgentSessionReport {
+        report: AgentSessionReport,
+    },
+    /// Read one session's in-memory event ring from its owning daemon. Gated on
+    /// [`feature::AGENT_SESSIONS`]; a remote client may forward it one hop
+    /// across an authenticated host/peer boundary when both ends advertise it.
+    AgentSessionLog {
+        id: AgentSessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Dismiss an ended or lost virtual session. Gated on
+    /// [`feature::AGENT_SESSIONS`].
+    AgentSessionDismiss {
+        id: AgentSessionId,
     },
 
     WatchOpen {
@@ -516,6 +540,9 @@ impl ControlRequest {
             // so a search that ran long still gets to say what it found.
             SearchContent { .. } => Duration::from_secs(30),
             Shells | AgentSessions { .. } => Duration::from_secs(20),
+            AgentSessionReport { .. } | AgentSessionLog { .. } | AgentSessionDismiss { .. } => {
+                Duration::from_secs(5)
+            }
             WorkspaceAttach { .. } | WorkspaceDetach { .. } => Duration::from_secs(10),
             GuiOpen { .. } => Duration::from_secs(5),
             MachineGet
@@ -588,6 +615,8 @@ pub enum ReplyOk {
     WatchId(u64),
     Shells(ShellInventory),
     AgentSessions(Vec<crate::core::agent_history::PastSession>),
+    AgentSessionReport(AgentSessionReportAck),
+    AgentSessionLog(AgentSessionLogReply),
     Attached {
         took_over_from: Option<String>,
     },
@@ -602,6 +631,64 @@ pub enum ReplyOk {
     PaneProcs(crate::daemon::protocol::PaneProcs),
     Routes(Vec<RouteInfo>),
     Status(ServerStatus),
+}
+
+/// The three lifecycle reports accepted by
+/// [`ControlRequest::AgentSessionReport`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentSessionReport {
+    Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<AgentSessionId>,
+        identity: AgentSessionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<SessionGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default)]
+        resumable: bool,
+        #[serde(default)]
+        capabilities: SessionCapabilities,
+        #[serde(default)]
+        reported_by: ReportedBy,
+    },
+    Event {
+        id: AgentSessionId,
+        event: AgentSessionEventKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_by: Option<ReportedBy>,
+    },
+    End {
+        id: AgentSessionId,
+        outcome: SessionOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_by: Option<ReportedBy>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionReportAck {
+    pub id: AgentSessionId,
+    pub revision: u64,
+    pub created: bool,
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionLogReply {
+    pub id: AgentSessionId,
+    pub revision: u64,
+    pub entries: Vec<AgentSessionLogEntry>,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,6 +711,7 @@ pub enum WireErrorKind {
     GitUnavailable,
     TimedOut,
     ConnectionReset,
+    LimitExceeded,
     Other,
 }
 
@@ -675,6 +763,7 @@ impl WireErrorKind {
             WireErrorKind::FileTooLarge => K::FileTooLarge,
             WireErrorKind::TimedOut => K::TimedOut,
             WireErrorKind::ConnectionReset => K::ConnectionReset,
+            WireErrorKind::LimitExceeded => K::Other,
             WireErrorKind::Other => K::Other,
         }
     }
@@ -709,6 +798,13 @@ pub enum ControlEvent {
     AgentStatus {
         pane_id: u64,
         json: serde_json::Value,
+    },
+    /// A virtual agent session's summary revision advanced. Carries ids only:
+    /// log bodies are never pushed. Gated per connection on
+    /// [`feature::AGENT_SESSIONS`].
+    AgentSessionActivity {
+        id: AgentSessionId,
+        revision: u64,
     },
     Preempted {
         workspace: String,
@@ -755,6 +851,11 @@ pub struct ControlHello {
     pub client_hostname: String,
     #[serde(default)]
     pub gui: bool,
+    /// Additive capability names this client understands. Old daemons ignore
+    /// the field; new daemons gate feature-specific variants on what the client
+    /// declared here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 impl ControlHello {
@@ -765,6 +866,7 @@ impl ControlHello {
             client_token: client_token.into(),
             client_hostname: client_hostname.into(),
             gui: false,
+            features: vec![feature::AGENT_SESSIONS.to_string()],
         }
     }
 
@@ -1730,6 +1832,57 @@ mod tests {
                 path: Some("/home/me/proj".into()),
                 workspace: None,
             },
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::Start {
+                    id: None,
+                    identity: AgentSessionIdentity {
+                        parent: Some(ParentRef::Pane { pane: 42 }),
+                        agent: "pi".into(),
+                        external_id: Some("ext-1".into()),
+                        external_sub_id: None,
+                        instance: Some("inst-1".into()),
+                    },
+                    title: Some("parser fix".into()),
+                    cwd: Some("/work/api".into()),
+                    project_root: Some("/work/api".into()),
+                    group: Some(SessionGroup::Repo {
+                        root: "/work/api".into(),
+                    }),
+                    workspace: Some(WorkspaceId::default()),
+                    resumable: true,
+                    capabilities: SessionCapabilities {
+                        decision_via_hook: true,
+                        input_channel: false,
+                    },
+                    reported_by: ReportedBy::Trace,
+                },
+            },
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::Event {
+                    id: sample_agent_session_id(),
+                    event: AgentSessionEventKind::Waiting {
+                        kind: WaitingKind::Permission,
+                        summary: Some("Bash: echo hi".into()),
+                        request_id: Some("toolu_1".into()),
+                    },
+                    reported_by: Some(ReportedBy::Hook),
+                },
+            },
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::End {
+                    id: sample_agent_session_id(),
+                    outcome: SessionOutcome::Succeeded,
+                    message: Some("done".into()),
+                    reported_by: None,
+                },
+            },
+            ControlRequest::AgentSessionLog {
+                id: sample_agent_session_id(),
+                limit: Some(200),
+            },
+            ControlRequest::AgentSessionDismiss {
+                id: sample_agent_session_id(),
+            },
             ControlRequest::AgentStates,
             ControlRequest::PaneProcs { pane_id: 7 },
             ControlRequest::Routes,
@@ -1810,6 +1963,22 @@ mod tests {
                 },
             }])),
             ControlReply::Ok(ReplyOk::AgentStates(Vec::new())),
+            ControlReply::Ok(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id: sample_agent_session_id(),
+                revision: 2,
+                created: false,
+                applied: true,
+            })),
+            ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                id: sample_agent_session_id(),
+                revision: 2,
+                entries: vec![AgentSessionLogEntry {
+                    seq: 1,
+                    at_ms: 100,
+                    event: AgentSessionEventKind::Start,
+                }],
+                truncated: false,
+            })),
             ControlReply::Ok(ReplyOk::Routes(vec![RouteInfo {
                 key: "me@build-box:22".into(),
                 kind: "ssh".into(),
@@ -1844,6 +2013,10 @@ mod tests {
             ControlReply::Err(WireError::new(WireErrorKind::GitUnavailable, "no git")),
             ControlReply::Err(WireError::new(WireErrorKind::TimedOut, "timed out")),
             ControlReply::Err(WireError::new(WireErrorKind::ConnectionReset, "reset")),
+            ControlReply::Err(WireError::new(
+                WireErrorKind::LimitExceeded,
+                "workspace full",
+            )),
             ControlReply::Err(WireError::new(WireErrorKind::Other, "something else")),
         ]
     }
@@ -1867,6 +2040,10 @@ mod tests {
                 pane_id: 9,
                 json: serde_json::json!({ "state": "thinking" }),
             },
+            ControlEvent::AgentSessionActivity {
+                id: sample_agent_session_id(),
+                revision: 3,
+            },
             ControlEvent::Preempted {
                 workspace: "w1".into(),
                 by: "other-laptop".into(),
@@ -1885,7 +2062,12 @@ mod tests {
             client_token: "tok".into(),
             client_hostname: "laptop".into(),
             gui: false,
+            features: vec![feature::AGENT_SESSIONS.into()],
         }
+    }
+
+    fn sample_agent_session_id() -> AgentSessionId {
+        "0f8fad5b-d9cb-469f-a165-70867728950e".parse().unwrap()
     }
 
     #[test]
@@ -1917,6 +2099,195 @@ mod tests {
                        "client_hostname":"laptop"}"#;
         let hello: ControlHello = serde_json::from_str(json).expect("decodes without gui role");
         assert!(!hello.gui);
+        assert!(hello.features.is_empty());
+    }
+
+    #[test]
+    fn hello_features_are_additive_and_old_daemons_ignore_them() {
+        let hello = ControlHello::host_rpc("tok", "laptop");
+        assert!(hello.features.iter().any(|f| f == feature::AGENT_SESSIONS));
+        let json = serde_json::to_string(&hello).unwrap();
+        assert!(json.contains("\"features\":[\"agent-sessions\"]"), "{json}");
+        let back: ControlHello = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, hello);
+
+        let old = ControlHello {
+            features: Vec::new(),
+            ..hello
+        };
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("\"features\""), "{json}");
+    }
+
+    #[test]
+    fn agent_session_wire_shapes_match_the_frozen_protocol() {
+        let ws = WorkspaceId::default();
+        let start = ControlRequest::AgentSessionReport {
+            report: AgentSessionReport::Start {
+                id: None,
+                identity: AgentSessionIdentity {
+                    parent: Some(ParentRef::Pane { pane: 42 }),
+                    agent: "pi".into(),
+                    external_id: None,
+                    external_sub_id: None,
+                    instance: None,
+                },
+                title: Some("parser fix".into()),
+                cwd: None,
+                project_root: None,
+                group: None,
+                workspace: Some(ws),
+                resumable: false,
+                capabilities: SessionCapabilities::default(),
+                reported_by: ReportedBy::Explicit,
+            },
+        };
+        let value = serde_json::to_value(&start).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "agent_session_report": {
+                    "report": {
+                        "kind": "start",
+                        "identity": {
+                            "parent": {"kind": "pane", "pane": 42},
+                            "agent": "pi",
+                            "external_id": null,
+                            "external_sub_id": null,
+                            "instance": null
+                        },
+                        "title": "parser fix",
+                        "workspace": ws.to_string(),
+                        "resumable": false,
+                        "capabilities": {"decision_via_hook": false, "input_channel": false},
+                        "reported_by": "explicit"
+                    }
+                }
+            })
+        );
+
+        let id = sample_agent_session_id();
+        let event = ControlRequest::AgentSessionReport {
+            report: AgentSessionReport::Event {
+                id,
+                event: AgentSessionEventKind::Prompt {
+                    text: "add tests".into(),
+                },
+                reported_by: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "agent_session_report": {
+                    "report": {
+                        "kind": "event",
+                        "id": id.to_string(),
+                        "event": {"kind": "prompt", "text": "add tests"}
+                    }
+                }
+            })
+        );
+
+        let end = ControlRequest::AgentSessionReport {
+            report: AgentSessionReport::End {
+                id,
+                outcome: SessionOutcome::Succeeded,
+                message: None,
+                reported_by: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&end).unwrap(),
+            serde_json::json!({
+                "agent_session_report": {
+                    "report": {
+                        "kind": "end",
+                        "id": id.to_string(),
+                        "outcome": "succeeded"
+                    }
+                }
+            })
+        );
+
+        let log = ControlRequest::AgentSessionLog {
+            id,
+            limit: Some(200),
+        };
+        assert_eq!(
+            serde_json::to_value(&log).unwrap(),
+            serde_json::json!({"agent_session_log": {"id": id.to_string(), "limit": 200}})
+        );
+        let dismiss = ControlRequest::AgentSessionDismiss { id };
+        assert_eq!(
+            serde_json::to_value(&dismiss).unwrap(),
+            serde_json::json!({"agent_session_dismiss": {"id": id.to_string()}})
+        );
+        assert_eq!(
+            serde_json::to_value(WireErrorKind::LimitExceeded).unwrap(),
+            serde_json::json!("limit_exceeded")
+        );
+        assert_eq!(
+            serde_json::to_value(ControlEvent::AgentSessionActivity { id, revision: 4 }).unwrap(),
+            serde_json::json!({
+                "agent_session_activity": {"id": id.to_string(), "revision": 4}
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ReplyOk::AgentSessionReport(AgentSessionReportAck {
+                id,
+                revision: 1,
+                created: true,
+                applied: true,
+            }))
+            .unwrap(),
+            serde_json::json!({
+                "agent_session_report": {
+                    "id": id.to_string(),
+                    "revision": 1,
+                    "created": true,
+                    "applied": true
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                id,
+                revision: 1,
+                entries: Vec::new(),
+                truncated: false,
+            }))
+            .unwrap(),
+            serde_json::json!({
+                "agent_session_log": {
+                    "id": id.to_string(),
+                    "revision": 1,
+                    "entries": [],
+                    "truncated": false
+                }
+            })
+        );
+
+        assert_eq!(
+            ControlRequest::AgentSessionReport {
+                report: AgentSessionReport::End {
+                    id,
+                    outcome: SessionOutcome::Failed,
+                    message: None,
+                    reported_by: None,
+                }
+            }
+            .deadline(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            ControlRequest::AgentSessionLog { id, limit: None }.deadline(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            ControlRequest::AgentSessionDismiss { id }.deadline(),
+            Duration::from_secs(5)
+        );
     }
 
     fn hello_ok() -> ControlHelloOk {
@@ -2482,6 +2853,63 @@ mod tests {
                 R::GuiOpen {
                     path: None,
                     workspace: None,
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionReport {
+                    report: AgentSessionReport::Start {
+                        id: None,
+                        identity: AgentSessionIdentity {
+                            parent: Some(ParentRef::Pane { pane: 42 }),
+                            agent: "pi".into(),
+                            external_id: Some("ext-1".into()),
+                            external_sub_id: None,
+                            instance: None,
+                        },
+                        title: None,
+                        cwd: None,
+                        project_root: None,
+                        group: None,
+                        workspace: Some(WorkspaceId::default()),
+                        resumable: false,
+                        capabilities: SessionCapabilities::default(),
+                        reported_by: ReportedBy::Explicit,
+                    },
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionReport {
+                    report: AgentSessionReport::Event {
+                        id: sample_agent_session_id(),
+                        event: AgentSessionEventKind::Start,
+                        reported_by: None,
+                    },
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionReport {
+                    report: AgentSessionReport::End {
+                        id: sample_agent_session_id(),
+                        outcome: SessionOutcome::Unknown,
+                        message: None,
+                        reported_by: None,
+                    },
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionLog {
+                    id: sample_agent_session_id(),
+                    limit: None,
+                },
+                s(5),
+            ),
+            (
+                R::AgentSessionDismiss {
+                    id: sample_agent_session_id(),
                 },
                 s(5),
             ),
