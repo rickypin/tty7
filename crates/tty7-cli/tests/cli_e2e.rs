@@ -3524,26 +3524,23 @@ fn trace_adapter_fails_open_and_reports_flag_errors(daemon: &Daemon) {
 }
 
 fn trace_ptrek_isolated_home_explicit_ownership(daemon: &Daemon) {
-    let neutral_dir = tempfile::tempdir().unwrap();
-    let neutral = std::fs::canonicalize(neutral_dir.path()).unwrap();
-    let neutral_str = neutral.to_string_lossy().into_owned();
-    let project_dir = tempfile::tempdir().unwrap();
-    let project = std::fs::canonicalize(project_dir.path()).unwrap();
-    let project_str = project.to_string_lossy().into_owned();
-    let isolated_home = tempfile::tempdir().unwrap();
-    let fixture = trace_fixture_path();
-
-    let created = daemon.run_json(&["new", &neutral_str]);
-    let ws_id = created["id"].as_str().expect("ws id").to_string();
-    let pane = created["pane"].as_u64().expect("pane");
-
-    #[cfg(unix)]
-    let agent_dir = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    let pi = fake_agent(agent_dir.path(), "pi");
-
     #[cfg(unix)]
     {
+        let neutral_dir = tempfile::tempdir().unwrap();
+        let neutral = std::fs::canonicalize(neutral_dir.path()).unwrap();
+        let neutral_str = neutral.to_string_lossy().into_owned();
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(project_dir.path()).unwrap();
+        let project_str = project.to_string_lossy().into_owned();
+        let isolated_home = tempfile::tempdir().unwrap();
+        let fixture = trace_fixture_path();
+
+        let created = daemon.run_json(&["new", &neutral_str]);
+        let ws_id = created["id"].as_str().expect("ws id").to_string();
+        let pane = created["pane"].as_u64().expect("pane");
+
+        let agent_dir = tempfile::tempdir().unwrap();
+        let pi = fake_agent(agent_dir.path(), "pi");
         let mut cmd = daemon.cli(&[
             "trace",
             "--agent",
@@ -3604,8 +3601,10 @@ fn trace_ptrek_isolated_home_explicit_ownership(daemon: &Daemon) {
         assert_eq!(direct.status.code(), Some(0));
         assert_eq!(direct.stdout, PI_FIXTURE.as_bytes());
         assert_eq!(direct.stderr, b"AGENT-STDERR:pi");
+        let _ = fixture;
     }
-    let _ = fixture;
+    #[cfg(not(unix))]
+    let _ = daemon;
 }
 
 fn trace_fails_open_without_daemon(daemon: &Daemon) {

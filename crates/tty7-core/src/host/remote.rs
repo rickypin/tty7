@@ -1998,6 +1998,7 @@ mod tests {
         assert!(host.is_connected());
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_forward_when_the_local_hello_did_not_declare_the_feature() {
         use crate::core::agent_session::AgentSessionId;
