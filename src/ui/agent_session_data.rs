@@ -58,6 +58,22 @@ pub(crate) struct CachedAgentSessionLog {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl CachedAgentSessionLog {
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        id: AgentSessionId,
+        revision: u64,
+        entries: Vec<AgentSessionLogEntry>,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            id,
+            revision,
+            entries,
+            truncated,
+            last_used: 0,
+        }
+    }
+
     /// Whether the retained tail starts past the first event of the ring (or
     /// the reply itself was clipped). The detail view shows the older-events
     /// notice in that case.
@@ -538,6 +554,18 @@ impl AgentSessionLogController {
                     self.status = AgentSessionLogStatus::Unsupported;
                     return true;
                 }
+                if error_is_link_down(&error) {
+                    // A dropped control link is an availability problem, not a
+                    // bad log: show the offline state instead of a generic
+                    // load failure. Availability recovery reschedules.
+                    self.availability = AgentSessionLogAvailability::Offline;
+                    self.failed = None;
+                    self.failure_message.clear();
+                    self.invalidate_pending();
+                    self.inflight.clear();
+                    self.status = AgentSessionLogStatus::Offline;
+                    return true;
+                }
                 self.failed = Some((flight.id, flight.revision));
                 self.failure_message = error.to_string();
                 self.status = AgentSessionLogStatus::Failed {
@@ -597,6 +625,17 @@ impl AgentSessionLogController {
             }
         }
     }
+}
+
+fn error_is_link_down(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn sanitize_entries(mut entries: Vec<AgentSessionLogEntry>) -> (Vec<AgentSessionLogEntry>, bool) {
@@ -1059,6 +1098,55 @@ mod tests {
         assert_eq!(logs.status(), &AgentSessionLogStatus::Idle);
         assert!(logs.cached_log(session).is_some());
         assert_eq!(logs.poll_due(now + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_dropped_control_link_degrades_to_offline_and_recovers_on_reconnect() {
+        let mut logs = AgentSessionLogController::default();
+        let session = id(14);
+        let now = t0();
+        logs.select(session, 1, now, AgentSessionLogAvailability::Supported);
+        let request = logs
+            .poll_due(now + AGENT_SESSION_LOG_DEBOUNCE)
+            .expect("request due");
+        assert!(logs.complete(
+            request.token,
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "control connection is down"
+            )),
+            now + AGENT_SESSION_LOG_DEBOUNCE
+        ));
+        assert_eq!(logs.status(), &AgentSessionLogStatus::Offline);
+        assert_eq!(
+            logs.status_message().as_deref(),
+            Some(t(L10nKey::AgentSessionLogOffline))
+        );
+        assert!(!logs.summary_changed(
+            session,
+            1,
+            now + AGENT_SESSION_LOG_DEBOUNCE,
+            AgentSessionLogAvailability::Offline
+        ));
+        assert!(!logs.has_pending());
+
+        // Reconnect restores Supported and schedules a fresh fetch.
+        assert!(logs.set_availability(
+            AgentSessionLogAvailability::Supported,
+            now + AGENT_SESSION_LOG_DEBOUNCE
+        ));
+        let retry = logs
+            .poll_due(now + 2 * AGENT_SESSION_LOG_DEBOUNCE)
+            .expect("fetch resumes after reconnect");
+        assert!(logs.complete(
+            retry.token,
+            reply(session, 1, &[1]),
+            now + 2 * AGENT_SESSION_LOG_DEBOUNCE
+        ));
+        assert!(matches!(
+            logs.status(),
+            AgentSessionLogStatus::Ready { revision: 1, .. }
+        ));
     }
 
     #[test]

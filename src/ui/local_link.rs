@@ -69,6 +69,14 @@ impl LocalLink {
         link.client.as_ref().filter(|c| c.is_connected()).cloned()
     }
 
+    /// Install a live control link in tests without touching the local socket.
+    #[cfg(test)]
+    pub(crate) fn set_client_for_test(cx: &mut App, client: Arc<ControlClient>) {
+        let link = cx.default_global::<LocalLink>();
+        link.client = Some(client);
+        link.instance_since = Some(std::time::Instant::now());
+    }
+
     /// Whether the local daemon advertised `feature` on its control hello —
     /// [`HostLinks::peer_supports`](crate::ui::remote_connect::HostLinks::peer_supports)
     /// for this machine. `false` while the link is down, for the same reason.

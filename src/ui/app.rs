@@ -1130,6 +1130,8 @@ pub struct Tty7App {
     pub(crate) right_panel_tab: RightPanelTab,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) sidebar_scroll: gpui::ScrollHandle,
+    /// Scroll position for the read-only virtual-session activity timeline.
+    pub(crate) agent_session_scroll: gpui::ScrollHandle,
     /// The tab whose sidebar row is brought into view the next time it is
     /// drawn. Read by the row, not by `activate`: a new tab has no row yet,
     /// and the list's children are groups, so a tab index is no child index.
@@ -1839,6 +1841,7 @@ impl Tty7App {
             right_panel_tab,
             sidebar_collapsed,
             sidebar_scroll: gpui::ScrollHandle::new(),
+            agent_session_scroll: gpui::ScrollHandle::new(),
             sidebar_reveal: Rc::new(Cell::new(None)),
             reorder: Rc::new(RefCell::new(None)),
             pane_hover: Rc::new(Cell::new(None)),
@@ -2290,7 +2293,6 @@ impl Tty7App {
     /// A remote node whose link/workspace status is not attached keeps its
     /// last synced summaries with a derived stale marker; local workspaces are
     /// never stale (a takeover is not a remote node going offline).
-    #[allow(dead_code)]
     pub(crate) fn agent_sessions_stale(&self, cx: &App) -> bool {
         if WorkspaceStore::remote_ref(cx, self.workspace).is_none() {
             return false;
@@ -2304,9 +2306,13 @@ impl Tty7App {
     /// Dismiss one virtual session through its owning host. The daemon also
     /// sends `AgentSessionRemoved`; clearing here makes the state correct as
     /// soon as the dismiss is acknowledged, without waiting for that delta.
-    #[allow(dead_code)]
     pub(crate) fn dismiss_agent_session(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
-        if self.agent_session_log_availability(cx) != AgentSessionLogAvailability::Supported {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return;
+        };
+        let availability = self.agent_session_log_availability(cx);
+        let stale = self.agent_sessions_stale(cx);
+        if crate::ui::agent_session::dismiss_blocker(&summary, availability, stale).is_some() {
             return;
         }
         let host_id = WorkspaceStore::host_of(cx, self.workspace);
@@ -2329,6 +2335,8 @@ impl Tty7App {
     pub(crate) fn clear_virtual_selection(&mut self) -> bool {
         let had = self.main_selection != MainSelection::Tab;
         self.main_selection = MainSelection::Tab;
+        self.agent_session_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.deselect(std::time::Instant::now());
         had
     }
@@ -2341,6 +2349,8 @@ impl Tty7App {
             || self.agent_session_logs.cache_len() > 0
             || self.agent_session_logs.has_pending();
         self.main_selection = MainSelection::Tab;
+        self.agent_session_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
         self.agent_session_logs.reset();
         if changed {
             cx.notify();
@@ -2349,7 +2359,6 @@ impl Tty7App {
 
     /// Select a virtual session in the current workspace. Selecting does not
     /// activate a tab, add anything to `self.tabs`, or move keyboard focus.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn select_agent_session(
         &mut self,
         id: AgentSessionId,
@@ -2365,6 +2374,8 @@ impl Tty7App {
                 .summary_changed(id, summary.revision, now, availability)
         } else {
             self.main_selection = MainSelection::AgentSession(id);
+            self.agent_session_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
             self.agent_session_logs
                 .select(id, summary.revision, now, availability)
         };
@@ -2426,6 +2437,8 @@ impl Tty7App {
             // Removal clears the selection without activating another tab or
             // moving focus; the active tab is whatever it already was.
             self.main_selection = MainSelection::Tab;
+            self.agent_session_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
         }
         cx.notify();
     }
@@ -5653,14 +5666,19 @@ impl Tty7App {
     /// window's tracked set, which is exactly what the registry routes
     /// around.
     fn declare_displayed_panes(&self, cx: &App) {
-        let active = self.active;
+        // A selected virtual session replaces the tab body with a read-only
+        // detail page; no terminal is on screen for that frame.
+        let active = match self.main_selection {
+            MainSelection::Tab => Some(self.active),
+            MainSelection::AgentSession(_) => None,
+        };
         crate::terminal::view::declare_displayed(
             cx,
             self.tabs.iter().enumerate().flat_map(|(i, tab)| {
                 tab.pane
                     .leaves()
                     .into_iter()
-                    .filter_map(move |slot| Some((slot.terminal()?.entity_id(), i == active)))
+                    .filter_map(move |slot| Some((slot.terminal()?.entity_id(), Some(i) == active)))
             }),
         );
     }
@@ -10004,37 +10022,40 @@ impl Render for Tty7App {
             .get(self.active)
             .and_then(|t| t.pane.focused_or_first(window, cx))
             .and_then(|leaf| self.render_ssh_status_strip(&leaf, cx));
-        let body = match self.tabs.get(self.active) {
-            None => self.render_home(cx).into_any_element(),
-            Some(active_tab) => {
-                let maximized = self.maximized.as_ref().filter(|leaf| {
-                    active_tab
-                        .pane
-                        .leaves()
-                        .iter()
-                        .any(|l| l.entity_id() == leaf.entity_id())
-                });
-                match maximized {
-                    Some(leaf) => div()
-                        .relative()
-                        .size_full()
-                        .overflow_hidden()
-                        .child(leaf.clone())
-                        .child(self.render_zoom_badge(active_tab.pane.leaves().len(), cx))
-                        .into_any_element(),
-                    None => {
-                        let several = active_tab.pane.leaves().len() > 1;
-                        let chrome = crate::ui::pane::PaneChrome {
-                            dim_inactive: several && cx.global::<Config>().dim_inactive_panes,
-                            rearrangeable: several,
-                            hovered: self.pane_hover.clone(),
-                            lifted: crate::ui::pane_drag::lifted(&self.pane_drag),
-                            drag: self.pane_drag.clone(),
-                        };
-                        active_tab.pane.render(&chrome, window, cx)
+        let body = match self.main_selection {
+            MainSelection::AgentSession(id) => self.render_agent_session_detail(id, window, cx),
+            MainSelection::Tab => match self.tabs.get(self.active) {
+                None => self.render_home(cx).into_any_element(),
+                Some(active_tab) => {
+                    let maximized = self.maximized.as_ref().filter(|leaf| {
+                        active_tab
+                            .pane
+                            .leaves()
+                            .iter()
+                            .any(|l| l.entity_id() == leaf.entity_id())
+                    });
+                    match maximized {
+                        Some(leaf) => div()
+                            .relative()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(leaf.clone())
+                            .child(self.render_zoom_badge(active_tab.pane.leaves().len(), cx))
+                            .into_any_element(),
+                        None => {
+                            let several = active_tab.pane.leaves().len() > 1;
+                            let chrome = crate::ui::pane::PaneChrome {
+                                dim_inactive: several && cx.global::<Config>().dim_inactive_panes,
+                                rearrangeable: several,
+                                hovered: self.pane_hover.clone(),
+                                lifted: crate::ui::pane_drag::lifted(&self.pane_drag),
+                                drag: self.pane_drag.clone(),
+                            };
+                            active_tab.pane.render(&chrome, window, cx)
+                        }
                     }
                 }
-            }
+            },
         };
 
         // No window buttons in fullscreen, where they cannot work: the window
@@ -15497,6 +15518,605 @@ mod agent_session_selection_tests {
             assert_eq!(app.tabs.len(), 2);
             assert_eq!(app.agent_session_logs.cache_len(), 0);
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod agent_session_fetch_tests {
+    use super::MainSelection;
+    use super::test_window::harness_with_tabs;
+    use crate::core::session::{AgentSessionId, WorkspaceId};
+    use crate::ui::agent_session_data::{
+        AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogAvailability, AgentSessionLogStatus,
+    };
+    use crate::ui::host_ops::SharedHost;
+    use crate::ui::machine_mirror::MachineMirrors;
+    use gpui::TestAppContext;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tty7_core::core::agent_session::{
+        AgentSessionEventKind, AgentSessionLogEntry, AgentSessionSummary, ReportedBy,
+        SessionCapabilities, SessionOutcome, SessionPhase,
+    };
+    use tty7_core::core::cli_agent::AgentStatus;
+    use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::daemon::control::{AgentSessionLogReply, ControlClient, ControlHello};
+    use tty7_core::host::{Host, HostId};
+
+    #[derive(Clone)]
+    enum FakeReply {
+        Ok(AgentSessionLogReply),
+        Err(io::ErrorKind, String),
+    }
+
+    struct FakeState {
+        reply: FakeReply,
+        calls: usize,
+        limits: Vec<Option<u32>>,
+        dismissed: Vec<AgentSessionId>,
+    }
+
+    struct FakeHost {
+        id: HostId,
+        inner: SharedHost,
+        supports: bool,
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeHost {
+        fn shared(
+            id: HostId,
+            supports: bool,
+            reply: FakeReply,
+        ) -> (SharedHost, Arc<Mutex<FakeState>>) {
+            let state = Arc::new(Mutex::new(FakeState {
+                reply,
+                calls: 0,
+                limits: Vec::new(),
+                dismissed: Vec::new(),
+            }));
+            let host: SharedHost = Arc::new(FakeHost {
+                id,
+                inner: tty7_core::host::local::LocalHost::shared(),
+                supports,
+                state: Arc::clone(&state),
+            });
+            (host, state)
+        }
+    }
+
+    impl Host for FakeHost {
+        fn id(&self) -> HostId {
+            self.id
+        }
+
+        fn separator(&self) -> char {
+            self.inner.separator()
+        }
+
+        fn is_absolute(&self, p: &Path) -> bool {
+            self.inner.is_absolute(p)
+        }
+
+        fn read_dir(
+            &self,
+            dir: &Path,
+            root: Option<&Path>,
+        ) -> io::Result<Vec<tty7_core::host::Entry>> {
+            self.inner.read_dir(dir, root)
+        }
+
+        fn stat(&self, p: &Path) -> io::Result<tty7_core::host::Meta> {
+            self.inner.stat(p)
+        }
+
+        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+            self.inner.read_file(p, max_bytes)
+        }
+
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+
+        fn search(
+            &self,
+            roots: &[PathBuf],
+            query: &str,
+            limit: usize,
+            max_dirs: usize,
+            show_hidden: bool,
+        ) -> io::Result<Vec<tty7_core::host::SearchHit>> {
+            self.inner
+                .search(roots, query, limit, max_dirs, show_hidden)
+        }
+
+        fn search_content(
+            &self,
+            roots: &[PathBuf],
+            query: &tty7_core::host::ContentQuery,
+            limits: &tty7_core::host::ContentLimits,
+        ) -> io::Result<tty7_core::host::ContentResults> {
+            self.inner.search_content(roots, query, limits)
+        }
+
+        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<tty7_core::host::Meta> {
+            self.inner.write_file(p, bytes)
+        }
+
+        fn create_file_new(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_file_new(p)
+        }
+
+        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.create_dir(p, recursive)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.remove(p, recursive)
+        }
+
+        fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+            self.inner.repo_root(p)
+        }
+
+        fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<tty7_core::host::Output> {
+            self.inner.git(cwd, args)
+        }
+
+        fn shells(&self) -> io::Result<tty7_core::host::ShellInventory> {
+            self.inner.shells()
+        }
+
+        fn watch(&self, dirs: &[PathBuf]) -> io::Result<tty7_core::host::WatchSub> {
+            self.inner.watch(dirs)
+        }
+
+        fn supports_agent_sessions(&self) -> bool {
+            self.supports
+        }
+
+        fn agent_session_log(
+            &self,
+            _id: AgentSessionId,
+            limit: Option<u32>,
+        ) -> io::Result<AgentSessionLogReply> {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.calls += 1;
+            state.limits.push(limit);
+            match &state.reply {
+                FakeReply::Ok(reply) => Ok(reply.clone()),
+                FakeReply::Err(kind, message) => Err(io::Error::new(*kind, message.clone())),
+            }
+        }
+
+        fn agent_session_dismiss(&self, id: AgentSessionId) -> io::Result<()> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dismissed
+                .push(id);
+            Ok(())
+        }
+    }
+
+    fn connected_control_client(host: SharedHost) -> Arc<ControlClient> {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = tty7_core::host::server::serve_with(
+                server,
+                host,
+                tty7_core::host::server::Services::none(),
+            );
+        });
+        let hello = ControlHello::gui("agent-session-fetch-test", "test-host");
+        Arc::new(ControlClient::over_unix(client, &hello, Box::new(|_| {})).unwrap())
+    }
+
+    fn summary(
+        workspace: WorkspaceId,
+        n: u128,
+        revision: u64,
+        phase: SessionPhase,
+        resumable: bool,
+    ) -> AgentSessionSummary {
+        let id: AgentSessionId = format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap();
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "pi".into(),
+            title: "parser fix".into(),
+            cwd: Some("/repo".into()),
+            project_root: Some("/repo".into()),
+            group: None,
+            phase,
+            status: if phase == SessionPhase::Ended {
+                AgentStatus::Done
+            } else {
+                AgentStatus::Working
+            },
+            outcome: (phase == SessionPhase::Ended).then_some(SessionOutcome::Succeeded),
+            current: None,
+            waiting: None,
+            created_at: 1_000_000,
+            started_at: Some(1_000_000),
+            last_activity_at: 1_000_000,
+            ended_at: (phase == SessionPhase::Ended).then_some(1_001_000),
+            lost_at: None,
+            external_id: resumable.then(|| "pi-session-1".to_string()),
+            external_sub_id: None,
+            instance: None,
+            resumable,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Trace,
+            revision,
+        }
+    }
+
+    fn log_reply(
+        session: &AgentSessionSummary,
+        revision: u64,
+        entries: Vec<AgentSessionLogEntry>,
+    ) -> AgentSessionLogReply {
+        AgentSessionLogReply {
+            id: session.id,
+            revision,
+            entries,
+            truncated: false,
+        }
+    }
+
+    fn install_mirror(cx: &mut gpui::App, ws: WorkspaceId, session: &AgentSessionSummary) {
+        MachineMirrors::install(
+            cx,
+            HostId::LOCAL,
+            Machine {
+                workspaces: vec![Workspace {
+                    id: ws,
+                    agent_sessions: vec![session.clone()],
+                    ..Workspace::default()
+                }],
+                panes: Vec::new(),
+            },
+        );
+    }
+
+    fn install_host_and_feature(
+        cx: &mut gpui::App,
+        local_host: SharedHost,
+        feature_host: SharedHost,
+    ) {
+        crate::ui::host_registry::HostRegistry::insert(cx, local_host);
+        let client = connected_control_client(feature_host);
+        crate::ui::local_link::LocalLink::set_client_for_test(cx, client);
+    }
+
+    fn advance_fetch_timer(vcx: &mut gpui::VisualTestContext) {
+        vcx.executor()
+            .advance_clock(AGENT_SESSION_LOG_DEBOUNCE + Duration::from_millis(1));
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn going_to_a_parent_pane_activates_its_tab_and_focuses_it(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let parent_pane = app.read_with(&vcx, |app, cx| {
+            app.tabs[1].pane.leaves()[0]
+                .terminal()
+                .expect("quiet pane")
+                .read(cx)
+                .pane_id
+        });
+        let mut child = summary(ws, 21, 1, SessionPhase::Running, false);
+        child.parent = Some(tty7_core::core::agent_session::ParentRef::Pane { pane: parent_pane });
+        let missing = summary(ws, 22, 1, SessionPhase::Running, false);
+        let mut missing_child = missing.clone();
+        missing_child.parent =
+            Some(tty7_core::core::agent_session::ParentRef::Pane { pane: 999_999 });
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![child.clone(), missing_child.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(child.id, cx));
+            assert!(app.go_to_agent_session_parent_by_id(child.id, window, cx));
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            let parent = app.tabs[1].pane.leaves()[0].clone();
+            assert!(parent.focus_handle(cx).is_focused(window));
+
+            // A parent that is gone leaves the current selection untouched.
+            assert!(app.select_agent_session(missing_child.id, cx));
+            assert!(!app.go_to_agent_session_parent_by_id(missing_child.id, window, cx));
+            assert_eq!(
+                app.main_selection(),
+                MainSelection::AgentSession(missing_child.id)
+            );
+            assert_eq!(app.active, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn resume_with_ephemeral_launch_is_blocked_and_opens_no_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let ended = summary(ws, 23, 1, SessionPhase::Ended, true);
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<crate::core::config::Config>().clone();
+            cfg.agent_launch
+                .insert("pi".into(), "pi --no-session".into());
+            cx.set_global(cfg);
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![ended.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(ended.id, cx));
+            assert!(!app.resume_agent_session_by_id(ended.id, window, cx));
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(ended.id));
+        });
+    }
+
+    fn wait_for(
+        app: &gpui::Entity<crate::ui::app::Tty7App>,
+        vcx: &mut gpui::VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&crate::ui::app::Tty7App) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if app.read_with(vcx, |app, _| done(app)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[gpui::test]
+    fn timer_to_host_ops_fetches_log_and_link_reset_degrades_offline_then_recovers(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let session = summary(ws, 1, 2, SessionPhase::Running, true);
+        let entries = vec![
+            AgentSessionLogEntry {
+                seq: 1,
+                at_ms: 1_000_000,
+                event: AgentSessionEventKind::Start,
+            },
+            AgentSessionLogEntry {
+                seq: 2,
+                at_ms: 1_000_010,
+                event: AgentSessionEventKind::Prompt {
+                    text: "fix the parser".into(),
+                },
+            },
+        ];
+        let (local_host, state) = FakeHost::shared(
+            HostId::LOCAL,
+            true,
+            FakeReply::Ok(log_reply(&session, 2, entries.clone())),
+        );
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-fetch"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        vcx.update(|_, cx| {
+            install_host_and_feature(cx, local_host, feature_host);
+            install_mirror(cx, ws, &session);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.agent_session_log_availability(cx)),
+            AgentSessionLogAvailability::Supported
+        );
+
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.select_agent_session(session.id, cx));
+            assert_eq!(
+                app.agent_session_log_status(),
+                &AgentSessionLogStatus::Loading { revision: 2 }
+            );
+        });
+        // The debounce timer fires, HostOps runs on a worker thread, and its
+        // reply lands back in the controller.
+        advance_fetch_timer(&mut vcx);
+        wait_for(&app, &mut vcx, "the fetched log", |app| {
+            matches!(
+                app.agent_session_log_status(),
+                AgentSessionLogStatus::Ready { revision: 2, .. }
+            )
+        });
+        let status = app.read_with(&vcx, |app, _| app.agent_session_log_status().clone());
+        assert_eq!(
+            status,
+            AgentSessionLogStatus::Ready {
+                revision: 2,
+                truncated: false
+            }
+        );
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.calls, 1);
+            assert_eq!(state.limits, vec![Some(200)]);
+        }
+        let cached = app.read_with(&vcx, |app, _| {
+            app.cached_agent_session_log(session.id).cloned()
+        });
+        assert_eq!(cached.unwrap().entries.len(), 2);
+
+        // A dropped control link is reported as Offline with the retained rows,
+        // never as a generic Failed load.
+        let mut changed = session.clone();
+        changed.revision = 3;
+        {
+            let mut state = state.lock().unwrap();
+            state.reply = FakeReply::Err(
+                io::ErrorKind::ConnectionReset,
+                "control connection is down".into(),
+            );
+        }
+        vcx.update(|_, cx| install_mirror(cx, ws, &changed));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&changed, cx);
+        });
+        advance_fetch_timer(&mut vcx);
+        wait_for(&app, &mut vcx, "the offline degradation", |app| {
+            matches!(
+                app.agent_session_log_status(),
+                AgentSessionLogStatus::Offline
+            )
+        });
+        let (status, cached) = app.read_with(&vcx, |app, _| {
+            (
+                app.agent_session_log_status().clone(),
+                app.cached_agent_session_log(session.id).cloned(),
+            )
+        });
+        assert_eq!(status, AgentSessionLogStatus::Offline);
+        assert_eq!(
+            cached.as_ref().map(|log| log.revision),
+            Some(2),
+            "the last successful rows stay visible while offline"
+        );
+        let detail = app.read_with(&vcx, |app, cx| {
+            let cached = app.cached_agent_session_log(session.id).cloned();
+            crate::ui::agent_session::detail_view(
+                &changed,
+                u64::MAX,
+                app.agent_session_log_availability(cx),
+                app.agent_sessions_stale(cx),
+                false,
+                false,
+                app.agent_session_log_status(),
+                cached.as_ref(),
+            )
+        });
+        assert!(
+            detail.timeline.notices.iter().any(|notice| matches!(
+                notice,
+                crate::ui::agent_session::AgentSessionTimelineNotice::Offline
+            )),
+            "detail shows Offline, got {:?}",
+            detail.timeline.notices
+        );
+        assert!(!detail.timeline.notices.iter().any(|notice| matches!(
+            notice,
+            crate::ui::agent_session::AgentSessionTimelineNotice::Failed(_)
+        )));
+
+        // Reconnect/recovery: a new summary revision re-arms the fetch and
+        // replaces the cached log.
+        let mut recovered = changed.clone();
+        recovered.revision = 4;
+        let mut more_entries = entries;
+        more_entries.push(AgentSessionLogEntry {
+            seq: 3,
+            at_ms: 1_000_020,
+            event: AgentSessionEventKind::Reply {
+                text: "done".into(),
+            },
+        });
+        {
+            let mut state = state.lock().unwrap();
+            state.reply = FakeReply::Ok(log_reply(&recovered, 4, more_entries));
+        }
+        vcx.update(|_, cx| install_mirror(cx, ws, &recovered));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&recovered, cx);
+        });
+        advance_fetch_timer(&mut vcx);
+        wait_for(&app, &mut vcx, "the recovered log", |app| {
+            matches!(
+                app.agent_session_log_status(),
+                AgentSessionLogStatus::Ready { revision: 4, .. }
+            )
+        });
+        assert_eq!(state.lock().unwrap().calls, 3);
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .cached_agent_session_log(session.id)
+                .map(|log| log.entries.len())),
+            Some(3)
+        );
+    }
+
+    #[gpui::test]
+    fn dismiss_is_gated_for_active_sessions_and_calls_the_host_for_ended_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let active = summary(ws, 10, 1, SessionPhase::Running, false);
+        let ended = summary(ws, 11, 1, SessionPhase::Ended, true);
+        let reply = log_reply(&ended, 1, Vec::new());
+        let (local_host, state) = FakeHost::shared(HostId::LOCAL, true, FakeReply::Ok(reply));
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-dismiss"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        vcx.update(|_, cx| {
+            install_host_and_feature(cx, local_host, feature_host);
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![active.clone(), ended.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.select_agent_session(active.id, cx));
+            app.dismiss_agent_session(active.id, cx);
+            assert_eq!(app.selected_agent_session(), Some(active.id));
+            assert!(app.select_agent_session(ended.id, cx));
+            app.dismiss_agent_session(ended.id, cx);
+        });
+        wait_for(&app, &mut vcx, "the dismiss to land", |app| {
+            app.selected_agent_session().is_none()
+        });
+        let state = state.lock().unwrap();
+        assert_eq!(state.dismissed, vec![ended.id]);
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app.main_selection()),
+            MainSelection::Tab
+        );
     }
 }
 

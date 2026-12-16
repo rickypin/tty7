@@ -2413,6 +2413,75 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionLogError => "Could not load the timeline: {error}",
         L10nKey::AgentSessionLogEmpty => "No timeline was retained for this session.",
         L10nKey::AgentSessionLogOlderDropped => "Older events were dropped.",
+        L10nKey::AgentSessionNotFound => "This session is no longer available.",
+        L10nKey::AgentSessionReadOnly => {
+            "Read-only view. This virtual session has no terminal and does not accept input."
+        }
+        L10nKey::AgentSessionPhaseStarting => "Starting",
+        L10nKey::AgentSessionPhaseRunning => "Running",
+        L10nKey::AgentSessionPhaseEnded => "Ended",
+        L10nKey::AgentSessionPhaseLost => "Lost",
+        L10nKey::AgentSessionStatusIdle => "Idle",
+        L10nKey::AgentSessionOutcomeSucceeded => "Succeeded",
+        L10nKey::AgentSessionOutcomeFailed => "Failed",
+        L10nKey::AgentSessionOutcomeCancelled => "Cancelled",
+        L10nKey::AgentSessionOutcomeUnknown => "Unknown",
+        L10nKey::AgentSessionWaitingKindPermission => "Permission",
+        L10nKey::AgentSessionWaitingKindQuestion => "Question",
+        L10nKey::AgentSessionWaitingKindInput => "Input",
+        L10nKey::AgentSessionWaitingKindOther => "Other",
+        L10nKey::AgentSessionDuration => "Duration",
+        L10nKey::AgentSessionParent => "Parent",
+        L10nKey::AgentSessionParentPane => "Pane %{pane}",
+        L10nKey::AgentSessionParentSession => "Session {id}",
+        L10nKey::AgentSessionRootSession => "Root session",
+        L10nKey::AgentSessionParentClosed => "The parent is no longer open.",
+        L10nKey::AgentSessionCwd => "Working directory",
+        L10nKey::AgentSessionProject => "Project",
+        L10nKey::AgentSessionExternalId => "External session ID",
+        L10nKey::AgentSessionExternalSubId => "External subagent ID",
+        L10nKey::AgentSessionResumable => "Resumable",
+        L10nKey::AgentSessionResumableYes => "Yes",
+        L10nKey::AgentSessionResumableNo => "No",
+        L10nKey::AgentSessionCapabilities => "Capabilities",
+        L10nKey::AgentSessionCapabilitiesNone => "None reported",
+        L10nKey::AgentSessionCapabilityDecision => "Decision via hook",
+        L10nKey::AgentSessionCapabilityInput => "Input channel",
+        L10nKey::AgentSessionActionGoToParent => "Go to parent",
+        L10nKey::AgentSessionActionDismiss => "Dismiss",
+        L10nKey::AgentSessionActionContinue => "Continue in a pane",
+        L10nKey::AgentSessionTimeline => "Activity",
+        L10nKey::AgentSessionCurrent => "Current activity",
+        L10nKey::AgentSessionWaiting => "Waiting",
+        L10nKey::AgentSessionEventStart => "Session started",
+        L10nKey::AgentSessionEventPrompt => "Prompt",
+        L10nKey::AgentSessionEventActivityStart => "Tool started",
+        L10nKey::AgentSessionEventActivityEnd => "Tool finished",
+        L10nKey::AgentSessionEventWaiting => "Waiting",
+        L10nKey::AgentSessionEventReply => "Reply",
+        L10nKey::AgentSessionEventTurnDone => "Turn finished",
+        L10nKey::AgentSessionEventError => "Error",
+        L10nKey::AgentSessionEventEnd => "Session ended",
+        L10nKey::AgentSessionDismissActive => "Only ended or lost sessions can be dismissed.",
+        L10nKey::AgentSessionDismissOffline => {
+            "The remote node is offline; dismiss is unavailable until it reconnects."
+        }
+        L10nKey::AgentSessionDismissUnsupported => {
+            "This server does not support dismissing virtual agent sessions."
+        }
+        L10nKey::AgentSessionResumeStillRunning => "The session is still running.",
+        L10nKey::AgentSessionResumeNotResumable => {
+            "This session cannot be resumed (for example, it ran with --no-session)."
+        }
+        L10nKey::AgentSessionResumeNoExternalId => "No external session ID is available to resume.",
+        L10nKey::AgentSessionResumeRemote => {
+            "Sessions on a remote workspace cannot be continued in a local pane."
+        }
+        L10nKey::AgentSessionResumeOffline => {
+            "The remote node is offline; continue is unavailable until it reconnects."
+        }
+        L10nKey::AgentSessionResumeUnsupportedAgent => "This agent has no resume command.",
+        L10nKey::AgentSessionResumeInvalidId => "This session ID cannot be resumed safely.",
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"

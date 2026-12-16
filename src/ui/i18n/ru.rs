@@ -2507,6 +2507,77 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionLogError => "Не удалось загрузить хронологию: {error}",
         L10nKey::AgentSessionLogEmpty => "Для этой сессии хронология не сохранена.",
         L10nKey::AgentSessionLogOlderDropped => "Старые события были удалены.",
+        L10nKey::AgentSessionNotFound => "Эта сессия больше недоступна.",
+        L10nKey::AgentSessionReadOnly => {
+            "Представление только для чтения. У этой виртуальной сессии нет терминала, и она не принимает ввод."
+        }
+        L10nKey::AgentSessionPhaseStarting => "Запуск",
+        L10nKey::AgentSessionPhaseRunning => "Выполняется",
+        L10nKey::AgentSessionPhaseEnded => "Завершена",
+        L10nKey::AgentSessionPhaseLost => "Потеряна",
+        L10nKey::AgentSessionStatusIdle => "Ожидание",
+        L10nKey::AgentSessionOutcomeSucceeded => "Успешно",
+        L10nKey::AgentSessionOutcomeFailed => "Ошибка",
+        L10nKey::AgentSessionOutcomeCancelled => "Отменено",
+        L10nKey::AgentSessionOutcomeUnknown => "Неизвестно",
+        L10nKey::AgentSessionWaitingKindPermission => "Разрешение",
+        L10nKey::AgentSessionWaitingKindQuestion => "Вопрос",
+        L10nKey::AgentSessionWaitingKindInput => "Ввод",
+        L10nKey::AgentSessionWaitingKindOther => "Другое",
+        L10nKey::AgentSessionDuration => "Длительность",
+        L10nKey::AgentSessionParent => "Родитель",
+        L10nKey::AgentSessionParentPane => "Панель %{pane}",
+        L10nKey::AgentSessionParentSession => "Сессия {id}",
+        L10nKey::AgentSessionRootSession => "Корневая сессия",
+        L10nKey::AgentSessionParentClosed => "Родитель больше не открыт.",
+        L10nKey::AgentSessionCwd => "Рабочий каталог",
+        L10nKey::AgentSessionProject => "Проект",
+        L10nKey::AgentSessionExternalId => "Внешний ID сессии",
+        L10nKey::AgentSessionExternalSubId => "Внешний ID субагента",
+        L10nKey::AgentSessionResumable => "Возобновляемая",
+        L10nKey::AgentSessionResumableYes => "Да",
+        L10nKey::AgentSessionResumableNo => "Нет",
+        L10nKey::AgentSessionCapabilities => "Возможности",
+        L10nKey::AgentSessionCapabilitiesNone => "Не указаны",
+        L10nKey::AgentSessionCapabilityDecision => "Решение через hook",
+        L10nKey::AgentSessionCapabilityInput => "Канал ввода",
+        L10nKey::AgentSessionActionGoToParent => "Перейти к родителю",
+        L10nKey::AgentSessionActionDismiss => "Удалить",
+        L10nKey::AgentSessionActionContinue => "Продолжить в панели",
+        L10nKey::AgentSessionTimeline => "Активность",
+        L10nKey::AgentSessionCurrent => "Текущее действие",
+        L10nKey::AgentSessionWaiting => "Ожидание",
+        L10nKey::AgentSessionEventStart => "Сессия начата",
+        L10nKey::AgentSessionEventPrompt => "Запрос",
+        L10nKey::AgentSessionEventActivityStart => "Инструмент запущен",
+        L10nKey::AgentSessionEventActivityEnd => "Инструмент завершён",
+        L10nKey::AgentSessionEventWaiting => "Ожидание",
+        L10nKey::AgentSessionEventReply => "Ответ",
+        L10nKey::AgentSessionEventTurnDone => "Ход завершён",
+        L10nKey::AgentSessionEventError => "Ошибка",
+        L10nKey::AgentSessionEventEnd => "Сессия завершена",
+        L10nKey::AgentSessionDismissActive => {
+            "Удалить можно только завершённые или потерянные сессии."
+        }
+        L10nKey::AgentSessionDismissOffline => {
+            "Удалённый узел недоступен; удаление станет доступно после переподключения."
+        }
+        L10nKey::AgentSessionDismissUnsupported => {
+            "Этот сервер не поддерживает удаление виртуальных сессий агентов."
+        }
+        L10nKey::AgentSessionResumeStillRunning => "Сессия всё ещё выполняется.",
+        L10nKey::AgentSessionResumeNotResumable => {
+            "Эту сессию нельзя возобновить (например, она запущена с --no-session)."
+        }
+        L10nKey::AgentSessionResumeNoExternalId => "Нет внешнего ID сессии для возобновления.",
+        L10nKey::AgentSessionResumeRemote => {
+            "Сессии удалённого рабочего пространства нельзя продолжить в локальной панели."
+        }
+        L10nKey::AgentSessionResumeOffline => {
+            "Удалённый узел недоступен; продолжение станет доступно после переподключения."
+        }
+        L10nKey::AgentSessionResumeUnsupportedAgent => "У этого агента нет команды возобновления.",
+        L10nKey::AgentSessionResumeInvalidId => "Этот ID сессии нельзя безопасно возобновить.",
         L10nKey::CmdCopyRaw => "Копировать как есть",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "буфер обмена копирование перенос склеить строки claude clipboard copy wrap unwrap join lines raw"

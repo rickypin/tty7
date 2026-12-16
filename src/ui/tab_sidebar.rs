@@ -19,7 +19,7 @@ use crate::core::group_key::{
     place,
 };
 use crate::terminal::git_status::GitStatusCache;
-use crate::ui::app::{TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
+use crate::ui::app::{MainSelection, TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
 use crate::ui::hints::tab_badge_label;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::reorder::{self, Reorder, Surface};
@@ -221,8 +221,10 @@ impl Tty7App {
     /// Whether the tab rail is on screen — the same three conditions `render`
     /// assembles the layout from, in one place the panel opposite can ask.
     pub(crate) fn sidebar_open(&self, cx: &gpui::App) -> bool {
+        let has_virtual =
+            !crate::core::session::WorkspaceStore::agent_sessions(cx, self.workspace).is_empty();
         cx.global::<Config>().tab_bar_position == crate::core::config::TabBarPosition::Left
-            && !self.tabs.is_empty()
+            && (!self.tabs.is_empty() || has_virtual)
             && !self.sidebar_collapsed
     }
 
@@ -305,7 +307,16 @@ impl Tty7App {
 
         let keys: Rc<Vec<Option<GroupKey>>> = Rc::new(self.sidebar_group_keys(cx));
         let groups = &self.sidebar_groups;
-        let sections = sidebar_sections(&keys, groups);
+        // Virtual agent sessions are not tabs, but they do appear as rows in
+        // the same sidebar groups and can be selected from there.
+        let virtual_sessions =
+            crate::core::session::WorkspaceStore::agent_sessions(cx, self.workspace);
+        let auto_grouping = cx.global::<Config>().sidebar_auto_grouping;
+        let virtual_keys: Vec<Option<GroupKey>> = virtual_sessions
+            .iter()
+            .map(|s| crate::ui::agent_session::virtual_session_group_key(s, groups, auto_grouping))
+            .collect();
+        let sections = sidebar_sections_with_extra(&keys, groups, &virtual_keys);
         // A search outranks a fold. Typing something that matches a row inside
         // a folded group has to show that row — a box that says nothing
         // matches while the match sits behind a chevron is just lying.
@@ -348,6 +359,35 @@ impl Tty7App {
                             || self.tabs[i]
                                 .git_status(Some(window), cx)
                                 .is_some_and(|g| g.branch.to_lowercase().contains(&query))
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let visible_virtual_by_section: Vec<Vec<usize>> = sections
+            .iter()
+            .map(|section| {
+                virtual_sessions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        if virtual_keys.get(i) != Some(&section.key) {
+                            return None;
+                        }
+                        if !query.is_empty() {
+                            let hay = format!(
+                                "{} {} {} {}",
+                                s.title,
+                                s.agent,
+                                s.cwd.as_deref().unwrap_or(""),
+                                s.current.as_deref().unwrap_or("")
+                            )
+                            .to_lowercase();
+                            if !hay.contains(&query) {
+                                return None;
+                            }
+                        }
+                        Some(i)
                     })
                     .collect()
             })
@@ -407,6 +447,7 @@ impl Tty7App {
         // narrowing the list, where a group with nothing matching is noise.
         let rendered = |ix: &usize| {
             !visible_by_section[*ix].is_empty()
+                || !visible_virtual_by_section[*ix].is_empty()
                 || (query.is_empty() && sections[*ix].pinned().is_some())
         };
         // Pinned headers reorder among themselves, by hand; that order is the
@@ -547,10 +588,15 @@ impl Tty7App {
             // the new tab with the group it came from — puts the new tab
             // behind the chevron: the pane area shows the fresh shell and the
             // header count goes up, but the row waits for the group to open.
-            let row_count = visible_by_section[group_ix].len();
+            let row_count =
+                visible_by_section[group_ix].len() + visible_virtual_by_section[group_ix].len();
             let visible: Vec<usize> = match folded {
                 true => Vec::new(),
                 false => visible_by_section[group_ix].clone(),
+            };
+            let visible_virtual: Vec<usize> = match folded {
+                true => Vec::new(),
+                false => visible_virtual_by_section[group_ix].clone(),
             };
             let visible_tabs: Vec<usize> = visible.clone();
             let row_slots: Rc<RefCell<Vec<Bounds<Pixels>>>> =
@@ -1580,6 +1626,19 @@ impl Tty7App {
             };
             // An empty pinned group says how to fill it, in the place its
             // rows would be: a tab can be dragged onto it, or opened here.
+            let virtual_rows: Vec<AnyElement> = visible_virtual
+                .into_iter()
+                .map(|vi| {
+                    let depth = self.virtual_session_sidebar_depth(
+                        &virtual_sessions,
+                        &virtual_keys,
+                        vi,
+                        &section.key,
+                        cx,
+                    );
+                    self.virtual_session_sidebar_row(&virtual_sessions[vi], vi, depth, cx)
+                })
+                .collect();
             let empty_row = (row_count == 0 && !folded)
                 .then_some(pinned_id)
                 .flatten()
@@ -1626,6 +1685,7 @@ impl Tty7App {
                 )
                 .children(header)
                 .children(rows)
+                .children(virtual_rows)
                 .children(empty_row)
                 .child(
                     canvas(
@@ -2762,6 +2822,123 @@ impl Tty7App {
         tab.auto_group.borrow().clone()
     }
 
+    /// Indentation depth of a virtual session row inside its sidebar section,
+    /// following a same-section parent session chain or a same-section parent
+    /// pane tab.
+    fn virtual_session_sidebar_depth(
+        &self,
+        sessions: &[tty7_core::core::agent_session::AgentSessionSummary],
+        keys: &[Option<GroupKey>],
+        index: usize,
+        section_key: &Option<GroupKey>,
+        cx: &gpui::App,
+    ) -> usize {
+        use tty7_core::core::agent_session::ParentRef;
+        let mut depth = 0usize;
+        let mut current = index;
+        let mut seen = std::collections::HashSet::new();
+        while depth < 8 && seen.insert(current) {
+            match &sessions[current].parent {
+                Some(ParentRef::Session { id }) => {
+                    let Some(parent_idx) = sessions.iter().position(|s| s.id == *id) else {
+                        break;
+                    };
+                    if keys.get(parent_idx) != Some(section_key) {
+                        break;
+                    }
+                    depth += 1;
+                    current = parent_idx;
+                }
+                Some(ParentRef::Pane { pane }) => {
+                    let in_section = self.tabs.iter().enumerate().any(|(tab_index, tab)| {
+                        keys.get(tab_index) == Some(section_key)
+                            && tab.pane.leaves().iter().any(|slot| {
+                                slot.terminal()
+                                    .is_some_and(|view| view.read(cx).pane_id == *pane)
+                            })
+                    });
+                    if in_section {
+                        depth += 1;
+                    }
+                    break;
+                }
+                None => break,
+            }
+        }
+        depth
+    }
+
+    /// One read-only virtual-session row in the sidebar. Clicking selects it
+    /// in the main area; it never becomes a tab, never gets an @N badge, and
+    /// never moves keyboard focus.
+    fn virtual_session_sidebar_row(
+        &self,
+        summary: &tty7_core::core::agent_session::AgentSessionSummary,
+        index: usize,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use tty7_core::core::agent_session::{SessionPhase, normalize_agent_key, normalize_title};
+        use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
+        let theme = cx.theme();
+        let sf = cx.global::<crate::ui::presets::Surfaces>().rail;
+        let selected = self.main_selection == MainSelection::AgentSession(summary.id);
+        let ended = matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost);
+        let status = if summary.waiting.is_some() {
+            AgentStatus::Waiting
+        } else {
+            summary.status
+        };
+        let agent_key = normalize_agent_key(&summary.agent);
+        let agent = CLIAgent::from_slug(&agent_key);
+        let title = normalize_title(&summary.title);
+        let rail_fill: gpui::Hsla = gpui::rgb(sf.base).into();
+        let mut row = h_flex()
+            .id(("virtual-session-row", index))
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .items_center()
+            .gap_2()
+            .pl(px(8. + depth as f32 * 14.))
+            .pr(px(8.))
+            .rounded(crate::ui::rounding::CARD_RADIUS)
+            .cursor_pointer()
+            .when(selected, |b| b.bg(gpui::rgb(sf.selected)))
+            .hover(move |s| s.bg(gpui::rgb(sf.hover)))
+            .when(ended && !selected, |b| b.opacity(0.65))
+            .child(self.tab_avatar_plain(
+                ("virtual-session-avatar", index),
+                agent,
+                Some(status),
+                None,
+                row_metrics::AVATAR,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.sidebar_foreground
+                    })
+                    .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(title),
+            );
+        if let Some(dot) = self.row_status_dot(Some(status), 0, rail_fill) {
+            row = row.child(dot);
+        }
+        let id = summary.id;
+        row.on_click(cx.listener(move |this, _, _window, cx| {
+            cx.stop_propagation();
+            this.select_agent_session(id, cx);
+        }))
+        .into_any_element()
+    }
+
     /// Where each tab is drawn, in `self.tabs` order: its pinned group, its
     /// auto group, or `None` for Ungrouped (or for the flat list below the
     /// pinned groups, with auto grouping off).
@@ -3060,18 +3237,32 @@ fn reveal_shift(row: (Pixels, Pixels), lead: Pixels, view: (Pixels, Pixels)) -> 
 /// label on nothing. The same goes for a sidebar with no groups at all, which
 /// comes out as one headerless section holding every tab.
 fn sidebar_sections(keys: &[Option<GroupKey>], groups: &WorkspaceGroups) -> Vec<Section> {
+    sidebar_sections_with_extra(keys, groups, &[])
+}
+
+fn sidebar_sections_with_extra(
+    keys: &[Option<GroupKey>],
+    groups: &WorkspaceGroups,
+    extra_keys: &[Option<GroupKey>],
+) -> Vec<Section> {
     let members = |key: &GroupKey| -> Vec<usize> {
         (0..keys.len())
             .filter(|&i| keys[i].as_ref() == Some(key))
             .collect()
     };
     let mut auto_order: Vec<&AutoKey> = Vec::new();
-    for k in keys.iter().flatten().filter_map(GroupKey::auto) {
+    for k in keys
+        .iter()
+        .chain(extra_keys.iter())
+        .flatten()
+        .filter_map(GroupKey::auto)
+    {
         if !auto_order.contains(&k) {
             auto_order.push(k);
         }
     }
     let rest: Vec<usize> = (0..keys.len()).filter(|&i| keys[i].is_none()).collect();
+    let has_extra_ungrouped = extra_keys.iter().any(Option::is_none);
     if groups.pinned.is_empty() && auto_order.is_empty() {
         return vec![Section {
             key: None,
@@ -3102,7 +3293,7 @@ fn sidebar_sections(keys: &[Option<GroupKey>], groups: &WorkspaceGroups) -> Vec<
             name: Some(name),
         }
     }));
-    if !rest.is_empty() {
+    if !rest.is_empty() || has_extra_ungrouped {
         sections.push(Section {
             key: None,
             name: (!auto_order.is_empty()).then(|| t(L10nKey::SidebarUngroupedGroup).to_string()),

@@ -2489,6 +2489,77 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionLogError => "タイムラインを読み込めませんでした：{error}",
         L10nKey::AgentSessionLogEmpty => "このセッションのタイムラインは保持されていません。",
         L10nKey::AgentSessionLogOlderDropped => "古いイベントは破棄されました。",
+        L10nKey::AgentSessionNotFound => "このセッションは利用できなくなりました。",
+        L10nKey::AgentSessionReadOnly => {
+            "読み取り専用ビューです。この仮想セッションには端末がなく、入力を受け付けません。"
+        }
+        L10nKey::AgentSessionPhaseStarting => "開始中",
+        L10nKey::AgentSessionPhaseRunning => "実行中",
+        L10nKey::AgentSessionPhaseEnded => "終了",
+        L10nKey::AgentSessionPhaseLost => "切断",
+        L10nKey::AgentSessionStatusIdle => "待機",
+        L10nKey::AgentSessionOutcomeSucceeded => "成功",
+        L10nKey::AgentSessionOutcomeFailed => "失敗",
+        L10nKey::AgentSessionOutcomeCancelled => "キャンセル",
+        L10nKey::AgentSessionOutcomeUnknown => "不明",
+        L10nKey::AgentSessionWaitingKindPermission => "権限",
+        L10nKey::AgentSessionWaitingKindQuestion => "質問",
+        L10nKey::AgentSessionWaitingKindInput => "入力",
+        L10nKey::AgentSessionWaitingKindOther => "その他",
+        L10nKey::AgentSessionDuration => "経過時間",
+        L10nKey::AgentSessionParent => "親",
+        L10nKey::AgentSessionParentPane => "ペイン %{pane}",
+        L10nKey::AgentSessionParentSession => "セッション {id}",
+        L10nKey::AgentSessionRootSession => "ルートセッション",
+        L10nKey::AgentSessionParentClosed => "親はすでに開いていません。",
+        L10nKey::AgentSessionCwd => "作業ディレクトリ",
+        L10nKey::AgentSessionProject => "プロジェクト",
+        L10nKey::AgentSessionExternalId => "外部セッション ID",
+        L10nKey::AgentSessionExternalSubId => "外部サブエージェント ID",
+        L10nKey::AgentSessionResumable => "再開可能",
+        L10nKey::AgentSessionResumableYes => "はい",
+        L10nKey::AgentSessionResumableNo => "いいえ",
+        L10nKey::AgentSessionCapabilities => "機能",
+        L10nKey::AgentSessionCapabilitiesNone => "報告なし",
+        L10nKey::AgentSessionCapabilityDecision => "フックによる決定",
+        L10nKey::AgentSessionCapabilityInput => "入力チャネル",
+        L10nKey::AgentSessionActionGoToParent => "親へ移動",
+        L10nKey::AgentSessionActionDismiss => "破棄",
+        L10nKey::AgentSessionActionContinue => "ペインで続ける",
+        L10nKey::AgentSessionTimeline => "アクティビティ",
+        L10nKey::AgentSessionCurrent => "現在のアクティビティ",
+        L10nKey::AgentSessionWaiting => "待機",
+        L10nKey::AgentSessionEventStart => "セッション開始",
+        L10nKey::AgentSessionEventPrompt => "プロンプト",
+        L10nKey::AgentSessionEventActivityStart => "ツール開始",
+        L10nKey::AgentSessionEventActivityEnd => "ツール終了",
+        L10nKey::AgentSessionEventWaiting => "待機中",
+        L10nKey::AgentSessionEventReply => "返信",
+        L10nKey::AgentSessionEventTurnDone => "ターン完了",
+        L10nKey::AgentSessionEventError => "エラー",
+        L10nKey::AgentSessionEventEnd => "セッション終了",
+        L10nKey::AgentSessionDismissActive => "終了または切断されたセッションのみ破棄できます。",
+        L10nKey::AgentSessionDismissOffline => {
+            "リモートノードがオフラインです。再接続するまで破棄できません。"
+        }
+        L10nKey::AgentSessionDismissUnsupported => {
+            "このサーバーは仮想エージェントセッションの破棄に対応していません。"
+        }
+        L10nKey::AgentSessionResumeStillRunning => "セッションはまだ実行中です。",
+        L10nKey::AgentSessionResumeNotResumable => {
+            "このセッションは再開できません（たとえば --no-session で実行されました）。"
+        }
+        L10nKey::AgentSessionResumeNoExternalId => "再開に使える外部セッション ID がありません。",
+        L10nKey::AgentSessionResumeRemote => {
+            "リモートワークスペースのセッションはローカルペインで続けられません。"
+        }
+        L10nKey::AgentSessionResumeOffline => {
+            "リモートノードがオフラインです。再接続するまで続けられません。"
+        }
+        L10nKey::AgentSessionResumeUnsupportedAgent => {
+            "このエージェントには再開コマンドがありません。"
+        }
+        L10nKey::AgentSessionResumeInvalidId => "このセッション ID は安全に再開できません。",
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"
