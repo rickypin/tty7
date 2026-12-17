@@ -44,6 +44,12 @@ impl TestControlServer {
             while !accept_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // Accepted from a non-blocking listener, which a BSD
+                        // socket passes on; serve_with needs a blocking stream
+                        // (the same guard transport.rs's test helper carries).
+                        stream
+                            .set_nonblocking(false)
+                            .expect("the accepted socket must block");
                         let host = LocalHost::new();
                         let services = services.clone();
                         let handle = thread::spawn(move || {
