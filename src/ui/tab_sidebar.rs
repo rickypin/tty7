@@ -322,15 +322,6 @@ pub(crate) fn virtual_session_is_waiting(summary: &AgentSessionSummary) -> bool 
             || summary.status == crate::core::cli_agent::AgentStatus::Waiting)
 }
 
-fn outcome_label_key(outcome: SessionOutcome) -> L10nKey {
-    match outcome {
-        SessionOutcome::Succeeded => L10nKey::AgentSessionOutcomeSucceeded,
-        SessionOutcome::Failed => L10nKey::AgentSessionOutcomeFailed,
-        SessionOutcome::Cancelled => L10nKey::AgentSessionOutcomeCancelled,
-        SessionOutcome::Unknown => L10nKey::AgentSessionOutcomeUnknown,
-    }
-}
-
 /// Truncate a single-line UI string by scalar values, never splitting UTF-8.
 pub(crate) fn clip_single_line(input: &str, max_chars: usize) -> String {
     let cleaned = sanitize_single_line(input, 512);
@@ -346,52 +337,6 @@ pub(crate) fn clip_single_line(input: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-/// The row's second line: waiting/current action when present, otherwise the
-/// phase/status/outcome that explains what the session is doing.
-pub(crate) fn virtual_session_action(summary: &AgentSessionSummary) -> String {
-    match summary.phase {
-        SessionPhase::Ended => {
-            let key = summary
-                .outcome
-                .map(outcome_label_key)
-                .unwrap_or(L10nKey::AgentSessionPhaseEnded);
-            return clip_single_line(t(key), 80);
-        }
-        SessionPhase::Lost => return clip_single_line(t(L10nKey::AgentSessionPhaseLost), 80),
-        SessionPhase::Starting => {
-            if summary
-                .current
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                return clip_single_line(t(L10nKey::AgentSessionPhaseStarting), 80);
-            }
-        }
-        SessionPhase::Running => {}
-    }
-    if let Some(waiting) = &summary.waiting
-        && let Some(text) = waiting
-            .summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return clip_single_line(text, 80);
-    }
-    if let Some(current) = summary
-        .current
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return clip_single_line(current, 80);
-    }
-    clip_single_line(
-        virtual_session_status_label(virtual_session_status(summary)),
-        80,
-    )
 }
 
 /// Elapsed time from `started_at`/`created_at` to `ended_at`/`lost_at` for a
@@ -689,7 +634,7 @@ pub(crate) fn tab_virtual_badges(
     badges
 }
 
-/// The virtual descendant whose detail view a parent tab's amber waiting badge
+/// The virtual descendant whose detail view a parent tab's waiting badge
 /// opens: the waiting descendant (including nested ones) under that tab that
 /// has waited longest, with creation order and id breaking ties.
 pub(crate) fn tab_waiting_target(
@@ -1317,23 +1262,7 @@ impl Tty7App {
                     .is_some_and(|children| !children.is_empty());
                 let tab_virtual_collapsed =
                     collapsed_virtual.contains(&VirtualCollapseKey::Tab(tab_tree_id));
-                let virtual_toggle_extra = if has_virtual_children {
-                    row_metrics::ZOOM + row_metrics::GAP
-                } else {
-                    0.
-                };
                 let close_overlay = !(show_badges && badge_pos < 9);
-                let virtual_badge_extra = if virtual_badge.count > 0 {
-                    row_metrics::BADGE
-                        + row_metrics::GAP
-                        + if close_overlay {
-                            crate::ui::tab_strip::MIN_TARGET + 12.
-                        } else {
-                            0.
-                        }
-                } else {
-                    0.
-                };
                 let ssh_dot = self.tab_ssh_dot(tab, cx);
                 let asleep = tab.is_asleep();
                 let agent = tab.agent(cx).or_else(|| tab.asleep_agent());
@@ -1368,13 +1297,26 @@ impl Tty7App {
                     true => row_metrics::STATUS + row_metrics::GAP,
                     false => 0.,
                 };
+                let virtual_badge_shown = has_virtual_children || virtual_badge.count > 0;
+                let virtual_badge_reserve = close_overlay && status_dot.is_none();
+                let virtual_badge_extra = if virtual_badge_shown {
+                    row_metrics::ZOOM
+                        + row_metrics::BADGE
+                        + row_metrics::GAP
+                        + if virtual_badge_reserve {
+                            crate::ui::tab_strip::MIN_TARGET + 12.
+                        } else {
+                            0.
+                        }
+                } else {
+                    0.
+                };
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
                 let label_avail = (row_metrics::text_budget(width)
                     - badge_extra
                     - zoom_extra
                     - status_extra
-                    - virtual_toggle_extra
                     - virtual_badge_extra)
                     .max(48.);
                 let title_size = 0.875 * rem;
@@ -1836,15 +1778,6 @@ impl Tty7App {
                             this.close_tab(i, window, cx);
                         }),
                     )
-                    .when(has_virtual_children, |row| {
-                        row.child(self.virtual_collapse_button(
-                            ("sidebar-agent-toggle", i),
-                            SharedString::from(format!("sidebar-agent-toggle-{i}")),
-                            tab_virtual_collapsed,
-                            VirtualCollapseKey::Tab(tab_tree_id),
-                            cx,
-                        ))
-                    })
                     .child(self.tab_avatar_plain(
                         ("sidebar-avatar", i),
                         agent,
@@ -1862,17 +1795,18 @@ impl Tty7App {
                         row.child(self.sleep_mark(("sidebar-asleep", i), cx))
                     })
                     .child(label_region)
-                    .children(status_dot)
-                    .when(virtual_badge.count > 0, |row| {
+                    .when(virtual_badge_shown, |row| {
                         row.child(self.parent_tab_virtual_badge(
                             i,
                             virtual_badge,
                             virtual_waiting_target,
+                            Some((tab_virtual_collapsed, VirtualCollapseKey::Tab(tab_tree_id))),
                             is_active,
-                            close_overlay,
+                            virtual_badge_reserve,
                             cx,
                         ))
                     })
+                    .children(status_dot)
                     .when(show_badges && badge_pos < 9, |row| {
                         row.child(
                             div()
@@ -3521,15 +3455,11 @@ impl Tty7App {
         index: usize,
         badge: TabVirtualBadge,
         waiting_target: Option<AgentSessionId>,
+        collapse: Option<(bool, VirtualCollapseKey)>,
         selected: bool,
         reserve_close: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let amber = gpui::rgb(
-            crate::core::cli_agent::AgentStatus::Waiting
-                .dot_rgb()
-                .unwrap_or(0xF59E0B),
-        );
         let muted = cx.theme().muted;
         let foreground = cx.theme().foreground;
         let muted_foreground = cx.theme().muted_foreground;
@@ -3538,7 +3468,7 @@ impl Tty7App {
         } else {
             badge.count.to_string()
         };
-        let mut badge_el = div()
+        let mut count = div()
             .id(("sidebar-agent-badge", index))
             .debug_selector(move || {
                 if badge.waiting {
@@ -3548,38 +3478,23 @@ impl Tty7App {
                 }
             })
             .flex_shrink_0()
-            .h(px(15.))
-            .min_w(px(15.))
-            .px(px(4.))
-            .rounded_full()
+            .h(px(17.))
+            .min_w(px(12.))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(9.))
             .font_weight(FontWeight::MEDIUM)
-            .when(badge.waiting, |d| {
-                d.bg(amber.opacity(0.16))
-                    .border_1()
-                    .border_color(amber.opacity(0.45))
-                    .text_color(amber)
+            .text_color(if selected {
+                foreground
+            } else {
+                muted_foreground
             })
-            .when(!badge.waiting, |d| {
-                d.bg(muted).text_color(if selected {
-                    foreground
-                } else {
-                    muted_foreground
-                })
-            });
-        if reserve_close {
-            // On a tab row the hover close button is an overlay at the
-            // trailing edge. Keep the clickable badge left of its hit box so
-            // a click on the badge cannot land on the invisible close button.
-            badge_el = badge_el.mr(px(crate::ui::tab_strip::MIN_TARGET + 12.));
-        }
+            .child(text);
         if badge.waiting
             && let Some(target) = waiting_target
         {
-            badge_el = badge_el
+            count = count
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _window, cx| {
@@ -3587,7 +3502,52 @@ impl Tty7App {
                     let _ = this.select_agent_session(target, cx);
                 }));
         }
-        badge_el.child(text).into_any_element()
+        let mut pill = h_flex()
+            .flex_shrink_0()
+            .h(px(17.))
+            .rounded_full()
+            .bg(muted)
+            .items_center()
+            .gap(px(1.))
+            .pl(px(2.))
+            .pr(px(5.));
+        if let Some((collapsed, key)) = collapse {
+            pill = pill.child(
+                div()
+                    .id(("sidebar-agent-toggle", index))
+                    .debug_selector(move || format!("sidebar-agent-toggle-{index}"))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(14.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().muted_foreground.opacity(0.12)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_virtual_row_collapsed(key, cx);
+                    }))
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(9.)),
+                    ),
+            );
+        }
+        if badge.count > 0 {
+            pill = pill.child(count);
+        }
+        if reserve_close {
+            // Without a status dot after it, this pill is the last child of
+            // the row. Keep it left of the hover close button's hit box.
+            pill = pill.mr(px(crate::ui::tab_strip::MIN_TARGET + 12.));
+        }
+        pill.into_any_element()
     }
 
     fn virtual_session_status_dot(
@@ -3641,7 +3601,6 @@ impl Tty7App {
         let avatar_agent = virtual_session_agent(summary);
         let avatar_status = if ended { None } else { Some(summary.status) };
         let title = clip_single_line(&summary.title, 120);
-        let action = virtual_session_action(summary);
         let elapsed = virtual_session_elapsed_text(summary, now_ms);
         let waiting = virtual_session_is_waiting(summary);
         let selector = virtual_row_selector(summary);
@@ -3656,15 +3615,15 @@ impl Tty7App {
         } else {
             gpui::rgb(sf.base).into()
         };
-        // Standalone rows align with tab rows; each nested level adds one
-        // indent step under its parent.
-        let indent = 8. + depth as f32 * 14.;
+        // Standalone rows align with tab rows; each nested level indents the
+        // whole row (its hover/selected background included) by 16px.
+        let indent = depth as f32 * 16.;
         let menu_summary = summary.clone();
         let menu_app = cx.entity().downgrade();
         let key = VirtualCollapseKey::Session(id);
 
         let title_line = h_flex()
-            .w_full()
+            .flex_1()
             .min_w_0()
             .items_center()
             .gap_1p5()
@@ -3678,26 +3637,16 @@ impl Tty7App {
                     .child(title),
             )
             .when(waiting, |line| {
-                let amber: gpui::Hsla = gpui::rgb(
-                    crate::core::cli_agent::AgentStatus::Waiting
-                        .dot_rgb()
-                        .unwrap_or(0xF59E0B),
-                )
-                .into();
                 line.child(
                     div()
                         .id(SharedString::from(format!("agent-session-waiting-{id}")))
                         .debug_selector(move || format!("agent-session-waiting-{id}"))
                         .flex_shrink_0()
-                        .h(px(14.))
-                        .px(px(4.))
-                        .rounded(px(3.))
                         .flex()
                         .items_center()
-                        .text_size(px(9.))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .bg(amber.opacity(0.16))
-                        .text_color(amber)
+                        .text_color(cx.theme().muted_foreground)
                         .child(t(L10nKey::AgentSessionWaiting)),
                 )
             })
@@ -3706,6 +3655,7 @@ impl Tty7App {
                     usize::MAX,
                     b,
                     Some(id),
+                    None,
                     is_selected,
                     false,
                     cx,
@@ -3728,12 +3678,11 @@ impl Tty7App {
             .aria_selected(is_selected)
             .cursor_pointer()
             .w_full()
-            .h(px(ROW_HEIGHT_TWO_LINE))
+            .h(px(ROW_HEIGHT))
             .flex_shrink_0()
             .items_center()
             .gap(px(row_metrics::GAP))
-            .pl(px(indent))
-            .pr(px(8.))
+            .px(px(8.))
             .rounded(crate::ui::rounding::ROW_RADIUS)
             .when(is_selected, |s| {
                 s.bg(gpui::rgb(sf.selected))
@@ -3749,6 +3698,15 @@ impl Tty7App {
                 cx.stop_propagation();
                 let _ = this.select_agent_session(id, cx);
             }))
+            .child(self.tab_avatar_plain(
+                SharedString::from(format!("agent-session-avatar-{id}")),
+                avatar_agent,
+                avatar_status,
+                None,
+                row_metrics::AVATAR,
+                cx,
+            ))
+            .child(title_line)
             .when(has_children, |row| {
                 row.child(self.virtual_collapse_button(
                     SharedString::from(format!("agent-session-toggle-{id}")),
@@ -3758,36 +3716,16 @@ impl Tty7App {
                     cx,
                 ))
             })
-            .child(self.tab_avatar_plain(
-                SharedString::from(format!("agent-session-avatar-{id}")),
-                avatar_agent,
-                avatar_status,
-                None,
-                row_metrics::AVATAR,
-                cx,
-            ))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(1.))
-                    .child(title_line)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(action),
-                    ),
-            )
             .child(self.virtual_session_status_dot(status, row_surface, cx));
 
-        row.context_menu(move |menu, _window, cx| {
+        let row = row.context_menu(move |menu, _window, cx| {
             virtual_session_context_menu(menu, menu_summary.clone(), availability, &menu_app, cx)
-        })
-        .into_any_element()
+        });
+        div()
+            .w_full()
+            .when(indent > 0., |d| d.pl(px(indent)))
+            .child(row)
+            .into_any_element()
     }
 
     /// Rule 2: a tab whose cwd walks into a pinned folder joins that group.
@@ -4850,7 +4788,7 @@ mod virtual_session_tests {
     }
 
     #[test]
-    fn row_status_action_elapsed_and_dismiss_follow_the_contract() {
+    fn row_status_elapsed_and_dismiss_follow_the_contract() {
         let ws = WorkspaceId::new();
         let mut running = summary(ws, 1);
         running.status = AgentStatus::Working;
@@ -4860,7 +4798,6 @@ mod virtual_session_tests {
             virtual_session_status(&running),
             VirtualSessionStatus::Running
         );
-        assert_eq!(virtual_session_action(&running), "cargo test next line");
         assert!(!virtual_session_dimmed(&running));
         assert_eq!(virtual_session_elapsed_text(&running, 66_000), "1m 5s");
         assert_eq!(
@@ -4881,7 +4818,6 @@ mod virtual_session_tests {
             VirtualSessionStatus::Waiting
         );
         assert!(virtual_session_is_waiting(&waiting));
-        assert_eq!(virtual_session_action(&waiting), "Which branch?");
         assert_eq!(
             virtual_dismiss_state(&waiting, AgentSessionLogAvailability::Supported),
             VirtualDismissState::Active
@@ -4895,10 +4831,6 @@ mod virtual_session_tests {
         ended.started_at = Some(1_000);
         ended.ended_at = Some(61_000);
         assert_eq!(virtual_session_status(&ended), VirtualSessionStatus::Error);
-        assert_eq!(
-            virtual_session_action(&ended),
-            t(L10nKey::AgentSessionOutcomeFailed)
-        );
         assert!(virtual_session_dimmed(&ended));
         assert_eq!(virtual_session_elapsed_text(&ended, 999_999), "1m");
         assert_eq!(
@@ -4920,10 +4852,6 @@ mod virtual_session_tests {
         lost.started_at = Some(20_000);
         lost.lost_at = Some(50_000);
         assert_eq!(virtual_session_status(&lost), VirtualSessionStatus::Lost);
-        assert_eq!(
-            virtual_session_action(&lost),
-            t(L10nKey::AgentSessionPhaseLost)
-        );
         assert!(virtual_session_dimmed(&lost));
         assert_eq!(virtual_session_elapsed_text(&lost, 99_000), "30s");
         assert_eq!(
@@ -5090,8 +5018,28 @@ mod virtual_session_tests {
         assert!(child_bounds.origin.y < ended_bounds.origin.y);
         assert!(
             bounds(&mut vcx, &format!("agent-session-waiting-{}", child.id)).is_some(),
-            "the waiting child shows its amber Waiting badge"
+            "the waiting child shows its Waiting label"
         );
+        // Virtual rows are one-line, indent the whole row (background included),
+        // and keep the same right edge as their parent tab row.
+        assert_eq!(parent_bounds.size.height, px(ROW_HEIGHT));
+        assert_eq!(child_bounds.size.height, px(ROW_HEIGHT));
+        assert_eq!(ended_bounds.size.height, px(ROW_HEIGHT));
+        assert_eq!(
+            parent_bounds.origin.x - tab_bounds.origin.x,
+            px(16.),
+            "a virtual child indents the whole row 16px under its tab"
+        );
+        assert_eq!(
+            child_bounds.origin.x - parent_bounds.origin.x,
+            px(16.),
+            "each further nesting level indents the whole row 16px"
+        );
+        let parent_right = parent_bounds.origin.x + parent_bounds.size.width;
+        let child_right = child_bounds.origin.x + child_bounds.size.width;
+        let tab_right = tab_bounds.origin.x + tab_bounds.size.width;
+        assert_eq!(parent_right, tab_right);
+        assert_eq!(child_right, tab_right);
         assert!(
             vcx.debug_bounds("sidebar-agent-waiting-badge-0").is_some(),
             "the parent tab carries a waiting child badge"
@@ -5105,6 +5053,10 @@ mod virtual_session_tests {
         let toggle = vcx
             .debug_bounds("sidebar-agent-toggle-0")
             .expect("parent tab has a virtual child toggle");
+        assert!(
+            toggle.origin.x > tab_bounds.origin.x + tab_bounds.size.width / 2.,
+            "the parent tab's collapse control sits in the trailing badge, not before its avatar"
+        );
         vcx.simulate_click(toggle.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         vcx.update(|window, cx| {
