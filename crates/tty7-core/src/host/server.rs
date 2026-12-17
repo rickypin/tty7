@@ -51,6 +51,10 @@ pub struct Services {
     pub machine: Option<Arc<MachineStore>>,
     pub attachments: Arc<AttachRegistry>,
     pub panes: Option<Arc<dyn PaneDirectory>>,
+    /// Daemon-owned virtual agent-session registry. Present with a machine
+    /// tree, so a server serving a tree advertises and handles
+    /// `feature::AGENT_SESSIONS`; absent for a bare files-only server.
+    pub agent_sessions: Option<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
 }
 
 impl Services {
@@ -59,10 +63,25 @@ impl Services {
     }
 
     pub fn with_machine(store: Arc<MachineStore>) -> Services {
+        let agent_sessions =
+            crate::daemon::agent_sessions::AgentSessionRegistry::from_config(Arc::clone(&store));
         Services {
             machine: Some(store),
             attachments: Arc::new(AttachRegistry::default()),
             panes: None,
+            agent_sessions: Some(agent_sessions),
+        }
+    }
+
+    pub fn with_machine_and_agent_sessions(
+        store: Arc<MachineStore>,
+        agent_sessions: Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,
+    ) -> Services {
+        Services {
+            machine: Some(store),
+            attachments: Arc::new(AttachRegistry::default()),
+            panes: None,
+            agent_sessions: Some(agent_sessions),
         }
     }
 }
@@ -288,7 +307,18 @@ where
         }
     };
 
-    let machine_sub = subscribe_machine(&services, &sink);
+    let agent_sessions_enabled = hello.features.iter().any(|f| f == feature::AGENT_SESSIONS);
+    let agent_session_decisions_enabled = agent_sessions_enabled
+        && hello
+            .features
+            .iter()
+            .any(|f| f == feature::AGENT_SESSION_DECISIONS);
+    let agent_session_input_enabled = agent_sessions_enabled
+        && hello
+            .features
+            .iter()
+            .any(|f| f == feature::AGENT_SESSION_INPUT);
+    let machine_sub = subscribe_machine(&services, &sink, agent_sessions_enabled);
 
     let conn = Arc::new(Conn {
         host,
@@ -303,6 +333,10 @@ where
         machine_origin: machine_sub.as_ref().map(machine::Subscription::id),
         attachments: Arc::clone(&services.attachments),
         panes: services.panes.clone(),
+        agent_sessions: services.agent_sessions.clone(),
+        agent_sessions_enabled,
+        agent_session_decisions_enabled,
+        agent_session_input_enabled,
         id: NEXT_CONN.fetch_add(1, Ordering::Relaxed),
         holder: Holder {
             token: hello.client_token.clone(),
@@ -311,6 +345,19 @@ where
             shutdown: Arc::clone(&shutdown),
         },
     });
+
+    let activity_sub = if agent_sessions_enabled {
+        services.agent_sessions.as_ref().map(|registry| {
+            let sink = Arc::clone(&sink);
+            registry.subscribe_activity(move |id, revision| {
+                let _ = sink.send(&ControlServerMsg::Event(
+                    ControlEvent::AgentSessionActivity { id, revision },
+                ));
+            })
+        })
+    } else {
+        None
+    };
 
     if hello.gui {
         // GUI registration starts only after a successful version handshake,
@@ -336,6 +383,7 @@ where
     conn.release_all_workspaces();
     // Every exit path converges here, including EOF and protocol errors.
     conn.attachments.unregister_gui(conn.id);
+    drop(activity_sub);
     drop(machine_sub);
     sink.retire();
     let _ = shutdown.shutdown_link();
@@ -405,6 +453,28 @@ fn handshake<R: Read>(
         // The same pair for the same reason: a closed tab is an entry in the
         // tree *and* screens kept by whoever stops the panes.
         features.push(feature::CLOSED_TABS.to_string());
+    }
+    // Virtual agent sessions need a registry (or a peer forwarder) that owns
+    // the summaries and memory rings. Advertised only when that machinery is
+    // actually present, so an old or files-only server sends no new variant.
+    // A bare local host without a registry in this process cannot answer new
+    // requests (and probing the local socket here would recurse into this
+    // server); only a registry or a peer-forwarding host advertises it.
+    if services.agent_sessions.is_some()
+        || (!host.id().is_local() && host.supports_agent_sessions())
+    {
+        features.push(feature::AGENT_SESSIONS.to_string());
+        if services.agent_sessions.is_some()
+            || (!host.id().is_local() && host.supports_agent_session_decisions())
+        {
+            features.push(feature::AGENT_SESSION_DECISIONS.to_string());
+        }
+    }
+    // Text input needs the local registry that owns the 0600 queue. A peer
+    // forwarder or a bare host does not advertise it, and input is never
+    // forwarded across a remote/mobile boundary.
+    if services.agent_sessions.is_some() {
+        features.push(feature::AGENT_SESSION_INPUT.to_string());
     }
     // The pane daemon's features ride along, same as `protocol_version` above:
     // a pane connection answers exactly one message, so a client that wanted
@@ -558,9 +628,50 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
     }
 
     let wants_blob = req.returns_blob();
+    let agent_session_request = crate::daemon::agent_sessions::is_agent_session_request(&req);
+    let agent_session_input_request =
+        crate::daemon::agent_sessions::is_agent_session_input_request(&req);
     let (reply, out_blob) = match run_request(conn, req_id, req, blob) {
         Ok((ok, bytes)) => (ControlReply::Ok(ok), bytes),
-        Err(e) => (ControlReply::Err(WireError::from_io(&e)), Vec::new()),
+        Err(e) => {
+            let wire = if let Some(err) =
+                crate::daemon::agent_sessions::AgentSessionError::from_io(&e)
+            {
+                match err {
+                    crate::daemon::agent_sessions::AgentSessionError::LimitExceeded { message }
+                        if agent_session_request
+                            && conn.agent_sessions_enabled
+                            && (!agent_session_input_request
+                                || conn.agent_session_input_enabled) =>
+                    {
+                        WireError::new(WireErrorKind::LimitExceeded, message.clone())
+                    }
+                    crate::daemon::agent_sessions::AgentSessionError::LimitExceeded { message } => {
+                        // Never leak the new error kind to an old/unfeatured
+                        // connection.
+                        WireError::new(WireErrorKind::InvalidInput, message.clone())
+                    }
+                    other => WireError::new(other.wire_kind(), other.message().to_string()),
+                }
+            } else if agent_session_request
+                && conn.agent_sessions_enabled
+                && let Some(limit) = machine::AgentSessionLimitError::from_io(&e)
+            {
+                WireError::new(WireErrorKind::LimitExceeded, limit.to_string())
+            } else {
+                let mut wire = WireError::from_io(&e);
+                // Preserve a forwarded peer's LimitExceeded on a negotiated
+                // connection, but never let it reach an old/unfeatured one
+                // outside the three new requests.
+                if wire.kind == WireErrorKind::LimitExceeded
+                    && !(agent_session_request && conn.agent_sessions_enabled)
+                {
+                    wire.kind = WireErrorKind::Other;
+                }
+                wire
+            };
+            (ControlReply::Err(wire), Vec::new())
+        }
     };
     conn.finish(req_id, reply, out_blob, wants_blob);
 }
@@ -619,6 +730,37 @@ fn run_request(
 ) -> io::Result<(ReplyOk, Vec<u8>)> {
     let h: &dyn Host = &*conn.host;
     let p = |s: &str| PathBuf::from(s);
+
+    if crate::daemon::agent_sessions::is_agent_session_request(&req) && !conn.agent_sessions_enabled
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agent sessions feature was not negotiated for this connection",
+        ));
+    }
+    if crate::daemon::agent_sessions::is_agent_session_decision_request(&req)
+        && !conn.agent_session_decisions_enabled
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agent session decisions feature was not negotiated for this connection",
+        ));
+    }
+    if crate::daemon::agent_sessions::is_agent_session_input_request(&req)
+        && !conn.agent_session_input_enabled
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agent session input feature was not negotiated for this connection",
+        ));
+    }
+    if matches!(
+        req,
+        ControlRequest::MachineGet | ControlRequest::WorkspaceTree { .. }
+    ) && let Some(registry) = conn.agent_sessions.as_ref()
+    {
+        registry.sweep_expired();
+    }
 
     Ok(match req {
         ControlRequest::Ping => (ReplyOk::Pong, Vec::new()),
@@ -713,6 +855,92 @@ fn run_request(
             ReplyOk::AgentSessions(h.agent_sessions(&paths(&known_dirs))?),
             Vec::new(),
         ),
+        ControlRequest::AgentSessionReport { report } => {
+            let ack = if let Some(registry) = conn.agent_sessions.as_ref() {
+                registry.report(report, h)?
+            } else if !h.id().is_local() && h.supports_agent_sessions() {
+                h.agent_session_report(report)?
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            (ReplyOk::AgentSessionReport(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionLog { id, limit } => {
+            let reply = if let Some(registry) = conn.agent_sessions.as_ref() {
+                registry.log(id, limit)?
+            } else if !h.id().is_local() && h.supports_agent_sessions() {
+                h.agent_session_log(id, limit)?
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            (ReplyOk::AgentSessionLog(reply), Vec::new())
+        }
+        ControlRequest::AgentSessionDismiss { id } => {
+            if let Some(registry) = conn.agent_sessions.as_ref() {
+                registry.dismiss(id)?;
+            } else if !h.id().is_local() && h.supports_agent_sessions() {
+                h.agent_session_dismiss(id)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            }
+            (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::AgentSessionDecision {
+            id,
+            request_id,
+            decision,
+        } => {
+            let ack = if let Some(registry) = conn.agent_sessions.as_ref() {
+                registry.decide(id, &request_id, decision)?
+            } else if !h.id().is_local() && h.supports_agent_session_decisions() {
+                h.agent_session_decision(id, request_id, decision)?
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            (ReplyOk::AgentSessionDecision(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionInputCapability { id, version } => {
+            let Some(registry) = conn.agent_sessions.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            let ack = registry.register_input_capability(id, version)?;
+            (ReplyOk::AgentSessionInputCapability(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionInput { id, text } => {
+            let Some(registry) = conn.agent_sessions.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            let ack = registry.send_input(id, &text)?;
+            (ReplyOk::AgentSessionInput(ack), Vec::new())
+        }
+        ControlRequest::AgentSessionInputStatus { id, message_id } => {
+            let Some(registry) = conn.agent_sessions.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this server has no virtual agent-session registry",
+                ));
+            };
+            let reply = registry.input_status(id, &message_id)?;
+            (ReplyOk::AgentSessionInputStatus(reply), Vec::new())
+        }
 
         ControlRequest::WatchOpen { dirs } => {
             let id = conn.open_watch(req_id, &paths(&dirs))?;
@@ -771,6 +999,9 @@ fn run_request(
                 conn.attachments.forget_workspace(&workspace.to_string());
                 panes
             };
+            if let Some(registry) = conn.agent_sessions.as_ref() {
+                registry.forget_workspace(workspace);
+            }
             (ReplyOk::Panes(panes), Vec::new())
         }
         ControlRequest::WorkspaceTouch { workspace } => {
@@ -1040,6 +1271,10 @@ struct Conn {
     machine_origin: Option<machine::SubscriberId>,
     attachments: Arc<AttachRegistry>,
     panes: Option<Arc<dyn PaneDirectory>>,
+    agent_sessions: Option<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
+    agent_sessions_enabled: bool,
+    agent_session_decisions_enabled: bool,
+    agent_session_input_enabled: bool,
     id: u64,
     holder: Holder,
 }
@@ -1265,7 +1500,11 @@ impl Conn {
     }
 }
 
-fn subscribe_machine(services: &Services, sink: &Arc<Sink>) -> Option<machine::Subscription> {
+fn subscribe_machine(
+    services: &Services,
+    sink: &Arc<Sink>,
+    agent_sessions_enabled: bool,
+) -> Option<machine::Subscription> {
     let store = services.machine.as_ref()?;
     let (tx, rx) = smol::channel::bounded::<(String, machine::LayoutDelta)>(LAYOUT_EVENT_QUEUE);
     let lagged = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1281,7 +1520,7 @@ fn subscribe_machine(services: &Services, sink: &Arc<Sink>) -> Option<machine::S
             }
         },
     ));
-    spawn_layout_forwarder(rx, Arc::clone(sink), lagged);
+    spawn_layout_forwarder(rx, Arc::clone(sink), lagged, agent_sessions_enabled);
     Some(subscription)
 }
 
@@ -1289,6 +1528,7 @@ fn spawn_layout_forwarder(
     rx: smol::channel::Receiver<(String, machine::LayoutDelta)>,
     sink: Arc<Sink>,
     lagged: Arc<std::sync::atomic::AtomicBool>,
+    agent_sessions_enabled: bool,
 ) {
     let spawned = std::thread::Builder::new()
         .name("tty7-control-layout".into())
@@ -1309,6 +1549,11 @@ fn spawn_layout_forwarder(
                     {
                         return;
                     }
+                    continue;
+                }
+                if !agent_sessions_enabled
+                    && crate::daemon::agent_sessions::is_agent_session_delta(&delta)
+                {
                     continue;
                 }
                 let event = ControlEvent::Layout { workspace, delta };
@@ -2021,6 +2266,7 @@ mod aggregate_tests {
         let services = Services {
             machine: Some(store),
             attachments: Arc::new(AttachRegistry::default()),
+            agent_sessions: None,
             panes: Some(Arc::new(ThreePanesOneAgent {
                 panes: vec![PaneInfo {
                     pane_id: 7,
@@ -2142,6 +2388,7 @@ mod aggregate_tests {
             machine: Some(Arc::clone(&store)),
             attachments: Arc::new(AttachRegistry::default()),
             panes: Some(recorder.clone()),
+            agent_sessions: None,
         });
         assert!(client.hello().has_feature(feature::TAB_HIBERNATE));
 
@@ -2275,6 +2522,7 @@ mod aggregate_tests {
             machine: Some(Arc::clone(&store)),
             attachments: Arc::new(AttachRegistry::default()),
             panes: Some(recorder.clone()),
+            agent_sessions: None,
         });
         assert!(client.hello().has_feature(feature::CLOSED_TABS));
 
@@ -2625,6 +2873,7 @@ mod tests {
             client_token: token.to_string(),
             client_hostname: hostname.to_string(),
             gui: false,
+            features: Vec::new(),
         }
     }
 
@@ -3757,7 +4006,7 @@ mod tests {
                 .unwrap();
         }
         lagged.store(true, Ordering::Release);
-        spawn_layout_forwarder(rx, sink, Arc::clone(&lagged));
+        spawn_layout_forwarder(rx, sink, Arc::clone(&lagged), true);
 
         assert_eq!(
             ControlServerMsg::read(&mut client_end).unwrap(),

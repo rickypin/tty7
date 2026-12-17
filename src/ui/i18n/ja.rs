@@ -2358,6 +2358,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::NotifyCommandFinishedWithCommand => "{command} — {secs} 秒で完了しました",
         L10nKey::NotifyAgentFinished => "{secs} 秒で完了しました",
         L10nKey::NotifyAgentWaiting => "入力を待っています",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title}：{detail}",
         L10nKey::NotifyTurnFinished => "ターンが完了しました",
         L10nKey::TabTooltipMore => "その他",
         L10nKey::TabTooltipShowSidebar => "サイドバーを表示",
@@ -2478,6 +2479,152 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "全文を表示",
         L10nKey::GitHubShowHiddenComments => "ほか {count} 件のコメントを表示",
         L10nKey::GitHubShowAllReviewers => "{count} 人のレビュアーをすべて表示",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => {
+            "このサーバーは仮想エージェントセッションに対応していません。"
+        }
+        L10nKey::AgentSessionLogOffline => {
+            "リモートノードがオフラインです。最後に同期した要約を表示しています。ログは利用できません。"
+        }
+        L10nKey::AgentSessionLogLoading => "タイムラインを読み込み中…",
+        L10nKey::AgentSessionLogError => "タイムラインを読み込めませんでした：{error}",
+        L10nKey::AgentSessionLogEmpty => "このセッションのタイムラインは保持されていません。",
+        L10nKey::AgentSessionLogOlderDropped => "古いイベントは破棄されました。",
+        L10nKey::AgentSessionNotFound => "このセッションは利用できなくなりました。",
+        L10nKey::AgentSessionReadOnly => {
+            "読み取り専用ビューです。この仮想セッションには端末がなく、入力を受け付けません。"
+        }
+        L10nKey::AgentSessionPhaseStarting => "開始中",
+        L10nKey::AgentSessionPhaseRunning => "実行中",
+        L10nKey::AgentSessionPhaseEnded => "終了",
+        L10nKey::AgentSessionPhaseLost => "切断",
+        L10nKey::AgentSessionStatusIdle => "待機",
+        L10nKey::AgentSessionOutcomeSucceeded => "成功",
+        L10nKey::AgentSessionOutcomeFailed => "失敗",
+        L10nKey::AgentSessionOutcomeCancelled => "キャンセル",
+        L10nKey::AgentSessionOutcomeUnknown => "不明",
+        L10nKey::AgentSessionWaitingKindPermission => "権限",
+        L10nKey::AgentSessionWaitingKindQuestion => "質問",
+        L10nKey::AgentSessionWaitingKindInput => "入力",
+        L10nKey::AgentSessionWaitingKindOther => "その他",
+        L10nKey::AgentSessionDuration => "経過時間",
+        L10nKey::AgentSessionParent => "親",
+        L10nKey::AgentSessionParentPane => "ペイン %{pane}",
+        L10nKey::AgentSessionParentSession => "セッション {id}",
+        L10nKey::AgentSessionRootSession => "ルートセッション",
+        L10nKey::AgentSessionParentClosed => "親はすでに開いていません。",
+        L10nKey::AgentSessionCwd => "作業ディレクトリ",
+        L10nKey::AgentSessionProject => "プロジェクト",
+        L10nKey::AgentSessionExternalId => "外部セッション ID",
+        L10nKey::AgentSessionExternalSubId => "外部サブエージェント ID",
+        L10nKey::AgentSessionResumable => "再開可能",
+        L10nKey::AgentSessionResumableYes => "はい",
+        L10nKey::AgentSessionResumableNo => "いいえ",
+        L10nKey::AgentSessionCapabilities => "機能",
+        L10nKey::AgentSessionCapabilitiesNone => "報告なし",
+        L10nKey::AgentSessionCapabilityDecision => "フックによる決定",
+        L10nKey::AgentSessionCapabilityInput => "入力チャネル",
+        L10nKey::AgentSessionActionGoToParent => "親へ移動",
+        L10nKey::AgentSessionActionDismiss => "破棄",
+        L10nKey::AgentSessionActionContinue => "ペインで続ける",
+        L10nKey::AgentSessionActionFork => "ペインでフォーク",
+        L10nKey::AgentSessionTimeline => "アクティビティ",
+        L10nKey::AgentSessionCurrent => "現在のアクティビティ",
+        L10nKey::AgentSessionWaiting => "待機",
+        L10nKey::AgentSessionEventStart => "セッション開始",
+        L10nKey::AgentSessionEventPrompt => "プロンプト",
+        L10nKey::AgentSessionEventActivityStart => "ツール開始",
+        L10nKey::AgentSessionEventActivityEnd => "ツール終了",
+        L10nKey::AgentSessionEventWaiting => "待機中",
+        L10nKey::AgentSessionEventReply => "返信",
+        L10nKey::AgentSessionEventTurnDone => "ターン完了",
+        L10nKey::AgentSessionEventError => "エラー",
+        L10nKey::AgentSessionEventEnd => "セッション終了",
+        L10nKey::AgentSessionDismissActive => "終了または切断されたセッションのみ破棄できます。",
+        L10nKey::AgentSessionDismissOffline => {
+            "リモートノードがオフラインです。再接続するまで破棄できません。"
+        }
+        L10nKey::AgentSessionDismissUnsupported => {
+            "このサーバーは仮想エージェントセッションの破棄に対応していません。"
+        }
+        L10nKey::AgentSessionResumeStillRunning => "セッションはまだ実行中です。",
+        L10nKey::AgentSessionResumeNotResumable => {
+            "このセッションは再開できません（たとえば --no-session で実行されました）。"
+        }
+        L10nKey::AgentSessionResumeNoExternalId => "再開に使える外部セッション ID がありません。",
+        L10nKey::AgentSessionResumeRemote => {
+            "リモートワークスペースのセッションはローカルペインで続けられません。"
+        }
+        L10nKey::AgentSessionResumeOffline => {
+            "リモートノードがオフラインです。再接続するまで続けられません。"
+        }
+        L10nKey::AgentSessionResumeUnsupportedAgent => {
+            "このエージェントには再開コマンドがありません。"
+        }
+        L10nKey::AgentSessionResumeUnsupportedFork => {
+            "このエージェントにはフォークコマンドがありません。"
+        }
+        L10nKey::AgentSessionResumeInvalidId => "このセッション ID は安全に再開できません。",
+        L10nKey::AgentSessionDecisionTitle => "決定",
+        L10nKey::AgentSessionDecisionRequestId => "リクエスト ID",
+        L10nKey::AgentSessionDecisionAllow => "許可",
+        L10nKey::AgentSessionDecisionDeny => "拒否",
+        L10nKey::AgentSessionDecisionSending => "決定を送信中…",
+        L10nKey::AgentSessionDecisionSent => {
+            "決定を送信しました。エージェントの続行を待っています。"
+        }
+        L10nKey::AgentSessionDecisionFailed => "決定を送信できませんでした：{error}",
+        L10nKey::AgentSessionDecisionTimedOut => "決定の送信がタイムアウトしました。",
+        L10nKey::AgentSessionDecisionGone => "このリクエストはもう決定を待っていません。",
+        L10nKey::AgentSessionDecisionResolved => "リクエストは解決されました。",
+        L10nKey::AgentSessionDecisionUnsupportedCapability => {
+            "このエージェントはフックによる決定に対応していません。"
+        }
+        L10nKey::AgentSessionDecisionUnsupportedServer => {
+            "このサーバーは決定の返信に対応していません。"
+        }
+        L10nKey::AgentSessionDecisionOffline => {
+            "ノードがオフラインです。再接続するまで決定できません。"
+        }
+        L10nKey::AgentSessionDecisionUnsupportedKind => {
+            "ここで答えられるのは権限と質問の待機のみです。"
+        }
+        L10nKey::AgentSessionDecisionMissingRequestId => {
+            "この待機には有効な決定リクエスト ID がありません。"
+        }
+        L10nKey::AgentSessionDecisionNotWaiting => {
+            "決定はセッションが待機中のときだけ利用できます。"
+        }
+        L10nKey::AgentSessionInputNotice => {
+            "入力はセッションの宿主にキューされます。宿主が受け取ってもタスクの完了を意味しません。"
+        }
+        L10nKey::AgentSessionInputPlaceholder => "このセッションにメッセージ…",
+        L10nKey::AgentSessionInputSend => "送信",
+        L10nKey::AgentSessionInputSending => "キューに追加中…",
+        L10nKey::AgentSessionInputQueued => "キュー済み — エージェント宿主の取得待ち…",
+        L10nKey::AgentSessionInputAccepted => {
+            "エージェント宿主が受け取りました。タスクの完了を意味しません。"
+        }
+        L10nKey::AgentSessionInputExpired => "宿主が受け取る前に期限切れになりました。",
+        L10nKey::AgentSessionInputTimeout => {
+            "時間内に受け取りを確認できませんでした。メッセージはまだキューにある可能性があります。"
+        }
+        L10nKey::AgentSessionInputError => "入力をキューできませんでした：{error}",
+        L10nKey::AgentSessionInputStatusError => "入力状態を確認できませんでした：{error}",
+        L10nKey::AgentSessionInputStatusUnknown => "入力状態が不明です。",
+        L10nKey::AgentSessionInputTooLong => "メッセージが長すぎます（最大 {max} バイト）。",
+        L10nKey::AgentSessionInputEmpty => "送信する前にメッセージを入力してください。",
+        L10nKey::AgentSessionInputNoCapability => {
+            "このセッションは宿主入力チャネルを報告していません。"
+        }
+        L10nKey::AgentSessionInputUnsupported => {
+            "このサーバーは仮想セッション入力をサポートしていません。"
+        }
+        L10nKey::AgentSessionInputRemote => {
+            "入力はローカルのみです。リモートワークスペースのセッションはここで受け取れません。"
+        }
+        L10nKey::AgentSessionInputOffline => "オフラインの間は入力できません。",
+        L10nKey::AgentSessionInputInactive => "入力できるのはアクティブなセッションのみです。",
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use gpui::{App, Global};
 use gpui_component::WindowExt as _;
+use tty7_core::core::agent_session::{AgentSessionId, AgentSessionSummary};
 use tty7_core::core::machine::{
     AgentFacts, Axis as TreeAxis, LayoutDelta, Machine, PaneNode, PaneRecord, PaneSeed, Side,
     Tab as TreeTab, TabId, Workspace,
@@ -74,6 +75,49 @@ pub(crate) fn keeps_closed_tabs_on(cx: &App, client_ws: WorkspaceId) -> bool {
         true => crate::ui::local_link::LocalLink::supports(cx, feature),
         false => crate::ui::remote_connect::HostLinks::peer_supports(cx, host, feature),
     }
+}
+
+/// Whether the machine holding `client_ws` negotiated virtual agent sessions.
+/// No feature means no summaries are shown and no log request is issued.
+pub(crate) fn supports_agent_sessions_on(cx: &App, client_ws: WorkspaceId) -> bool {
+    let feature = tty7_core::daemon::control::feature::AGENT_SESSIONS;
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    match host.is_local() {
+        true => crate::ui::local_link::LocalLink::supports(cx, feature),
+        // Offline keeps the last negotiated answer so synced summaries stay
+        // readable (with a derived stale marker); log fetches still require a
+        // live attach via the remote status check.
+        false => crate::ui::remote_connect::HostLinks::peer_supports_remembered(cx, host, feature),
+    }
+}
+
+/// Whether the machine holding `client_ws` negotiated allow/deny decision
+/// replies. Without this additive feature the UI hides the decision buttons
+/// and never sends the new request to an older daemon or peer.
+pub(crate) fn supports_agent_session_decisions_on(cx: &App, client_ws: WorkspaceId) -> bool {
+    let feature = tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS;
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    match host.is_local() {
+        true => crate::ui::local_link::LocalLink::supports(cx, feature),
+        false => crate::ui::remote_connect::HostLinks::peer_supports(cx, host, feature),
+    }
+}
+
+/// Whether the local daemon holding `client_ws` negotiated the text input
+/// channel. Remote workspaces always answer false: sensitive input is not
+/// forwarded or synced across a peer or mobile boundary.
+pub(crate) fn supports_agent_session_input_on(cx: &App, client_ws: WorkspaceId) -> bool {
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    if !host.is_local() {
+        return false;
+    }
+    crate::ui::local_link::LocalLink::supports(
+        cx,
+        tty7_core::daemon::control::feature::AGENT_SESSIONS,
+    ) && crate::ui::local_link::LocalLink::supports(
+        cx,
+        tty7_core::daemon::control::feature::AGENT_SESSION_INPUT,
+    )
 }
 
 /// Whether closing `tab` can go to the machine's recently-closed list: the
@@ -572,6 +616,9 @@ pub(crate) struct WsMirror {
     pub tabs: Vec<TreeTab>,
     pub active: Option<TabId>,
     pub groups: WorkspaceGroups,
+    /// Virtual-session summaries, in `(created_at, id)` order. Kept beside the
+    /// tabs so a delta can update them without re-pulling the workspace.
+    pub agent_sessions: Vec<AgentSessionSummary>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1437,11 +1484,29 @@ pub(crate) fn sync_window(app: &Tty7App, cx: &mut App) {
     }
 }
 
+/// Drops a window's virtual-session selection and log state after a reconnect,
+/// preemption, or tree resync. Deferred because a resync can be ordered from
+/// inside an update of that window.
+pub(crate) fn reset_agent_sessions_for(cx: &mut App, client_ws: WorkspaceId) {
+    if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
+        return;
+    }
+    cx.defer(move |cx| {
+        let Some(app) =
+            crate::ui::windows::WindowRegistry::app_for(cx, client_ws).and_then(|a| a.upgrade())
+        else {
+            return;
+        };
+        let _ = app.update(cx, |app, cx| app.reset_agent_session_state(cx));
+    });
+}
+
 pub(crate) fn on_link_up(cx: &mut App, host: HostId) {
     for (workspace, app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
         if WorkspaceStore::host_of(cx, workspace) != host {
             continue;
         }
+        reset_agent_sessions_for(cx, workspace);
         if let Some(app) = app.upgrade() {
             app.update(cx, |app, cx| sync_window(app, cx));
         }
@@ -1547,6 +1612,7 @@ fn adopt_tab_ids(app: &Tty7App, cx: &App) {
 }
 
 pub(crate) fn on_preempted(cx: &mut App, client_ws: WorkspaceId) {
+    reset_agent_sessions_for(cx, client_ws);
     clear_queue(cx, client_ws);
     let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&client_ws) else {
         return;
@@ -1876,6 +1942,7 @@ fn primed(ws: Workspace, arrival: Arrival) -> (WsMirror, Option<String>, Arrival
             tabs: ws.tabs,
             active: ws.active_tab,
             groups: ws.groups,
+            agent_sessions: ws.agent_sessions,
         },
         ws.name,
         arrival,
@@ -1902,7 +1969,13 @@ fn finish_prime(
             // The machine answered, which is the only thing the retry was
             // waiting to find out, so the next failure starts its backoff over.
             state.rehydrate_attempts = 0;
-            let landed = (mirror.tabs.clone(), mirror.active, name, arrival);
+            let landed = (
+                mirror.tabs.clone(),
+                mirror.active,
+                mirror.agent_sessions.clone(),
+                name,
+                arrival,
+            );
             state.sync = SyncPhase::Primed(mirror);
             landed
         }
@@ -1921,9 +1994,18 @@ fn finish_prime(
     crate::ui::machine_mirror::MachineMirrors::note_synced_workspace(
         cx, host, machine_ws, landed.0, landed.1,
     );
+    crate::ui::machine_mirror::MachineMirrors::note_synced_agent_sessions(
+        cx, host, machine_ws, landed.2,
+    );
+    if cx.has_global::<crate::ui::windows::WindowRegistry>()
+        && let Some(app) =
+            crate::ui::windows::WindowRegistry::app_for(cx, client_ws).and_then(|a| a.upgrade())
+    {
+        app.update(cx, |app, cx| app.prime_agent_session_attention(cx));
+    }
     // The pull above is the only place this window will hear the workspace's
     // name — it is left out of the deltas its own create raises (#604).
-    let name = settle_chosen_name(cx, client_ws, landed.2, landed.3);
+    let name = settle_chosen_name(cx, client_ws, landed.3, landed.4);
     crate::ui::machine_mirror::MachineMirrors::note_workspace_name(cx, host, machine_ws, name);
     if !was_dirty {
         return;
@@ -2718,6 +2800,7 @@ fn layout_of(
         tabs: ws.tabs.clone(),
         active: ws.active_tab,
         groups: ws.groups.clone(),
+        agent_sessions: ws.agent_sessions.clone(),
     };
     let session = session_from_tree(ws, &machine.panes);
     Ok((machine, mirror, session))
@@ -2991,10 +3074,15 @@ fn on_workspace_deleted(cx: &mut App, client_ws: WorkspaceId) {
         "workspace {client_ws} was deleted on its machine while a window still had it open; \
          putting it back under the same id"
     );
+    reset_agent_sessions_for(cx, client_ws);
     hydrate(cx, client_ws, Adopt::IfEmpty);
 }
 
 pub(crate) fn on_layout_delta(cx: &mut App, host: HostId, key: &str, delta: LayoutDelta) {
+    if matches!(delta, LayoutDelta::Unknown) {
+        log::debug!("ignoring unknown layout delta from workspace {key} on {host:?}");
+        return;
+    }
     // Asked while the mirror still holds the pane as it was.
     let nothing_shown =
         crate::ui::machine_mirror::MachineMirrors::delta_changes_nothing_shown(cx, host, &delta);
@@ -3026,13 +3114,14 @@ pub(crate) fn on_layout_delta(cx: &mut App, host: HostId, key: &str, delta: Layo
         return;
     }
 
+    let machine_ws = tree_workspace_id(cx, client_ws);
     let mirror_ok = match cx
         .default_global::<TreeSync>()
         .windows
         .get_mut(&client_ws)
         .map(|s| &mut s.sync)
     {
-        Some(SyncPhase::Primed(mirror)) => apply_to_mirror(mirror, &delta),
+        Some(SyncPhase::Primed(mirror)) => apply_to_mirror(mirror, machine_ws, &delta),
         _ => return,
     };
 
@@ -3063,7 +3152,7 @@ pub(crate) fn on_layout_delta(cx: &mut App, host: HostId, key: &str, delta: Layo
     app.update(cx, |app, cx| sync_window(app, cx));
 }
 
-fn apply_to_mirror(mirror: &mut WsMirror, delta: &LayoutDelta) -> bool {
+fn apply_to_mirror(mirror: &mut WsMirror, workspace: WorkspaceId, delta: &LayoutDelta) -> bool {
     match delta {
         // Nothing here is about a workspace's tab list, so the mirror is
         // already right. `WorkspaceDeleted` never reaches this far —
@@ -3073,7 +3162,27 @@ fn apply_to_mirror(mirror: &mut WsMirror, delta: &LayoutDelta) -> bool {
         | LayoutDelta::WorkspaceRenamed { .. }
         | LayoutDelta::WorkspaceTouched { .. }
         | LayoutDelta::WorkspaceDeleted
-        | LayoutDelta::PaneFacts { .. } => true,
+        | LayoutDelta::PaneFacts { .. }
+        | LayoutDelta::Unknown => true,
+        LayoutDelta::AgentSessionChanged { session } => {
+            if session.workspace != workspace {
+                return false;
+            }
+            match mirror
+                .agent_sessions
+                .iter_mut()
+                .find(|s| s.id == session.id)
+            {
+                Some(existing) => *existing = session.clone(),
+                None => mirror.agent_sessions.push(session.clone()),
+            }
+            mirror.agent_sessions.sort_by_key(|s| (s.created_at, s.id));
+            true
+        }
+        LayoutDelta::AgentSessionRemoved { id } => {
+            mirror.agent_sessions.retain(|s| s.id != *id);
+            true
+        }
         LayoutDelta::ActiveTabChanged { tab } => {
             mirror.active = Some(*tab);
             true
@@ -3145,7 +3254,57 @@ fn apply_to_mirror(mirror: &mut WsMirror, delta: &LayoutDelta) -> bool {
     }
 }
 
+/// Applies a revision-only activity event to the window selected on its
+/// workspace. The event names no workspace, so the mirror must hold the id;
+/// an event for a session this client never saw — or one that arrived before
+/// its layout delta — is ignored rather than guessed at.
+pub(crate) fn on_agent_session_activity(
+    cx: &mut App,
+    host: HostId,
+    id: AgentSessionId,
+    revision: u64,
+) {
+    let Some((machine_ws, summary)) =
+        crate::ui::machine_mirror::MachineMirrors::agent_session_owner(cx, host, id)
+    else {
+        log::debug!("agent session activity for unknown session {id} from {host:?}");
+        return;
+    };
+    if summary.workspace != machine_ws {
+        log::debug!(
+            "agent session {id} activity names workspace {} but the mirror holds it in {}",
+            summary.workspace,
+            machine_ws
+        );
+        return;
+    }
+    let client_ws = if host.is_local() {
+        machine_ws
+    } else {
+        match WorkspaceStore::all(cx).views.iter().find(|w| {
+            w.host
+                .as_ref()
+                .is_some_and(|r| r.host_id() == host && r.workspace == machine_ws)
+        }) {
+            Some(view) => view.id,
+            None => return,
+        }
+    };
+    if !supports_agent_sessions_on(cx, client_ws) {
+        return;
+    }
+    let Some(app) =
+        crate::ui::windows::WindowRegistry::app_for(cx, client_ws).and_then(|a| a.upgrade())
+    else {
+        return;
+    };
+    let _ = app.update(cx, |app, cx| {
+        app.on_agent_session_activity(client_ws, id, revision, cx);
+    });
+}
+
 pub(crate) fn resync_window_from_tree(cx: &mut App, client_ws: WorkspaceId) {
+    reset_agent_sessions_for(cx, client_ws);
     hydrate(cx, client_ws, Adopt::Replace);
 }
 
@@ -3226,11 +3385,23 @@ impl Tty7App {
         let index_of = |tabs: &[crate::ui::app::Tab], id: TabId| {
             tabs.iter().position(|t| t.tree_id.get() == id)
         };
+        let mut notify = true;
         let applied = match delta {
             LayoutDelta::WorkspaceCreated { .. }
             | LayoutDelta::WorkspaceTouched { .. }
             | LayoutDelta::WorkspaceRenamed { .. }
-            | LayoutDelta::PaneFacts { .. } => true,
+            | LayoutDelta::PaneFacts { .. }
+            | LayoutDelta::Unknown => true,
+            LayoutDelta::AgentSessionChanged { session } => {
+                self.on_agent_session_summary_changed(session, cx);
+                notify = false;
+                true
+            }
+            LayoutDelta::AgentSessionRemoved { id } => {
+                self.on_agent_session_removed(*id, cx);
+                notify = false;
+                true
+            }
             // Unreachable: `on_layout_delta` hands a deletion to
             // `on_workspace_deleted` and returns before any window is asked. A
             // deletion is about whether this workspace still exists here at
@@ -3320,7 +3491,9 @@ impl Tty7App {
                 }
             }
         };
-        cx.notify();
+        if notify {
+            cx.notify();
+        }
         applied
     }
 
@@ -3330,11 +3503,17 @@ impl Tty7App {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        let clearing_virtual = self.main_selection != crate::ui::app::MainSelection::Tab;
         if self.active == index {
+            if clearing_virtual {
+                self.clear_virtual_selection();
+                cx.notify();
+            }
             return;
         }
         self.maximized = None;
         self.active = index;
+        self.clear_virtual_selection();
         self.wake_active_if_asleep(window, cx);
         self.focus_active(window, cx);
     }
@@ -5037,12 +5216,13 @@ mod tests {
     #[test]
     fn a_tab_created_delta_that_straddled_a_repull_lands_once_in_the_window_mirror() {
         let mut mirror = WsMirror::default();
+        let ws = WorkspaceId::new();
         let delta = LayoutDelta::TabCreated {
             at: 0,
             tab: TreeTab::leaf(1),
         };
-        assert!(apply_to_mirror(&mut mirror, &delta));
-        assert!(apply_to_mirror(&mut mirror, &delta));
+        assert!(apply_to_mirror(&mut mirror, ws, &delta));
+        assert!(apply_to_mirror(&mut mirror, ws, &delta));
         assert_eq!(mirror.tabs.len(), 1);
     }
 
@@ -5798,6 +5978,7 @@ mod tests {
         };
         assert!(apply_to_mirror(
             &mut watcher,
+            ws,
             &LayoutDelta::TabCreated {
                 at: 0,
                 tab: tree_tab,
@@ -5805,10 +5986,12 @@ mod tests {
         ));
         assert!(apply_to_mirror(
             &mut watcher,
+            ws,
             &LayoutDelta::ActiveTabChanged { tab: id },
         ));
         assert!(apply_to_mirror(
             &mut watcher,
+            ws,
             &LayoutDelta::TabRestructured {
                 tab: TreeTab {
                     id,
@@ -5828,6 +6011,7 @@ mod tests {
         ));
         assert!(apply_to_mirror(
             &mut watcher,
+            ws,
             &LayoutDelta::RatioChanged {
                 tab: id,
                 path: Vec::new(),
@@ -5860,9 +6044,11 @@ mod tests {
     #[test]
     fn a_delta_about_a_tab_the_mirror_does_not_hold_reports_itself() {
         let mut mirror = WsMirror::default();
+        let ws = WorkspaceId::new();
         assert!(
             !apply_to_mirror(
                 &mut mirror,
+                ws,
                 &LayoutDelta::TabRenamed {
                     tab: TabId::new(),
                     name: Some("x".into()),
@@ -5872,6 +6058,7 @@ mod tests {
         );
         assert!(!apply_to_mirror(
             &mut mirror,
+            ws,
             &LayoutDelta::TabClosed { tab: TabId::new() },
         ),);
     }
@@ -6294,5 +6481,114 @@ mod tests {
         let view = tab.asleep_view.as_ref().expect("a sleeping tab is named");
         assert_eq!(view.osc_title.as_deref(), Some("fixing the switcher"));
         assert!(!view.live);
+    }
+
+    fn agent_summary(
+        workspace: WorkspaceId,
+        created_at: u64,
+        n: u128,
+        revision: u64,
+    ) -> AgentSessionSummary {
+        use tty7_core::core::agent_session::{ReportedBy, SessionCapabilities, SessionPhase};
+        use tty7_core::core::cli_agent::AgentStatus;
+        let id = format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap();
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "claude".into(),
+            title: format!("session {created_at}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at,
+            started_at: None,
+            last_activity_at: created_at,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision,
+        }
+    }
+
+    #[test]
+    fn agent_session_deltas_advance_the_window_mirror_sorted_and_checked() {
+        let ws = WorkspaceId::new();
+        let mut mirror = WsMirror::default();
+        let late = agent_summary(ws, 30, 2, 1);
+        let early = agent_summary(ws, 10, 1, 1);
+        assert!(apply_to_mirror(
+            &mut mirror,
+            ws,
+            &LayoutDelta::AgentSessionChanged {
+                session: late.clone()
+            }
+        ));
+        assert!(apply_to_mirror(
+            &mut mirror,
+            ws,
+            &LayoutDelta::AgentSessionChanged {
+                session: early.clone()
+            }
+        ));
+        assert_eq!(mirror.agent_sessions, vec![early.clone(), late.clone()]);
+
+        let mut changed = late.clone();
+        changed.revision = 2;
+        assert!(apply_to_mirror(
+            &mut mirror,
+            ws,
+            &LayoutDelta::AgentSessionChanged {
+                session: changed.clone()
+            }
+        ));
+        assert_eq!(mirror.agent_sessions, vec![early.clone(), changed.clone()]);
+
+        // A summary for another workspace is rejected so the caller re-pulls.
+        let wrong = agent_summary(WorkspaceId::new(), 1, 3, 1);
+        assert!(!apply_to_mirror(
+            &mut mirror,
+            ws,
+            &LayoutDelta::AgentSessionChanged { session: wrong }
+        ));
+        assert_eq!(mirror.agent_sessions.len(), 2);
+
+        assert!(apply_to_mirror(
+            &mut mirror,
+            ws,
+            &LayoutDelta::AgentSessionRemoved { id: early.id }
+        ));
+        assert!(apply_to_mirror(
+            &mut mirror,
+            ws,
+            &LayoutDelta::AgentSessionRemoved { id: early.id }
+        ));
+        assert_eq!(mirror.agent_sessions, vec![changed]);
+
+        // An unknown delta says nothing about the mirror and must not force a
+        // re-pull.
+        let before = mirror.clone();
+        assert!(apply_to_mirror(&mut mirror, ws, &LayoutDelta::Unknown));
+        assert_eq!(mirror, before);
+    }
+
+    #[gpui::test]
+    fn an_old_daemon_without_the_feature_degrades_to_no_summaries(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let ws = WorkspaceId::new();
+            assert!(!supports_agent_sessions_on(cx, ws));
+            assert!(WorkspaceStore::agent_sessions(cx, ws).is_empty());
+            assert!(WorkspaceStore::agent_session(cx, ws, agent_summary(ws, 1, 1, 1).id).is_none());
+        });
     }
 }

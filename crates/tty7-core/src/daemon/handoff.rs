@@ -97,6 +97,8 @@ struct PaneRecord {
     last_exit: Option<i32>,
     remote: Option<crate::daemon::protocol::RemoteContext>,
     agent: Option<crate::core::cli_agent::CLIAgent>,
+    #[serde(default)]
+    agent_pid: Option<u32>,
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     #[serde(default)]
@@ -276,6 +278,7 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
             last_exit: pane.last_exit,
             remote: pane.remote.clone(),
             agent: pane.agent,
+            agent_pid: pane.agent_pid,
             agent_argv: pane.agent_argv.clone(),
             agent_session: pane.agent_session.clone(),
             head_modes: pane.head_modes.clone(),
@@ -414,6 +417,7 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
             last_exit: record.last_exit,
             remote: record.remote,
             agent: record.agent,
+            agent_pid: record.agent_pid,
             agent_argv: record.agent_argv,
             agent_session: record.agent_session,
             head_modes: record.head_modes,
@@ -459,6 +463,7 @@ mod tests {
             last_exit: Some(0),
             remote: None,
             agent: None,
+            agent_pid: None,
             agent_argv: None,
             agent_session: None,
             head_modes: None,
@@ -492,6 +497,58 @@ mod tests {
         assert_eq!(
             adopted.panes[1].ring[0].bytes, b"second pane",
             "each pane's ring has to be read back at its own offset, not the first one's"
+        );
+    }
+
+    #[test]
+    fn a_handed_off_pane_keeps_its_agent_pid_and_routes_the_first_child() {
+        use crate::core::agent_hook_route::{
+            ForegroundDetection, HookEventName, HookOwnershipInput, HookRoute, PaneHookFacts,
+            route_hook,
+        };
+        use crate::core::cli_agent::{AgentSessionState, CLIAgent};
+
+        let mut pane = carried(7, 31, b"");
+        pane.agent = Some(CLIAgent::Pi);
+        pane.agent_pid = Some(5151);
+        pane.agent_session = Some(AgentSessionState {
+            session_id: Some("main".into()),
+            ..Default::default()
+        });
+        let staged = stage(&[pane], 8).expect("stage");
+        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("adopt");
+        let restored = &adopted.panes[0];
+        assert_eq!(
+            restored.agent_pid,
+            Some(5151),
+            "the handoff must carry the cached foreground agent pid"
+        );
+        let facts = PaneHookFacts {
+            pane: restored.id,
+            pane_agent: restored.agent,
+            pane_session_id: restored
+                .agent_session
+                .as_ref()
+                .and_then(|session| session.session_id.clone()),
+            cached_agent_pid: restored.agent_pid,
+            pane_cwd: None,
+            detection: ForegroundDetection::Unavailable,
+        };
+        let input = HookOwnershipInput {
+            agent_key: "pi".into(),
+            event: HookEventName::PromptSubmit,
+            session_id: Some("child".into()),
+            agent_pid: Some(6262),
+            agent_id: None,
+            agent_type: None,
+            is_sidechain: false,
+            cwd: None,
+            agent_pid_descends_from_shell: false,
+            matched_virtual_session: None,
+        };
+        assert!(
+            matches!(route_hook(&facts, &input), HookRoute::Child(_)),
+            "fallback routing after handoff must still use the restored cached pid"
         );
     }
 

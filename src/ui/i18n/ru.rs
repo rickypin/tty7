@@ -1805,6 +1805,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::NotifyCommandFinishedWithCommand => "{command}: завершено за {secs} с",
         L10nKey::NotifyAgentFinished => "Завершено за {secs} с",
         L10nKey::NotifyAgentWaiting => "Ждёт ответа",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title}: {detail}",
         L10nKey::NotifyTurnFinished => "Ответ завершён",
         L10nKey::TabTooltipMore => "Ещё",
         L10nKey::TabTooltipShowSidebar => "Показать боковую панель",
@@ -2496,6 +2497,146 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "Показать полный текст",
         L10nKey::GitHubShowHiddenComments => "Показать ещё комментарии ({count})",
         L10nKey::GitHubShowAllReviewers => "Показать всех рецензентов ({count})",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => {
+            "Этот сервер не поддерживает виртуальные сессии агентов."
+        }
+        L10nKey::AgentSessionLogOffline => {
+            "Удалённый узел недоступен. Показана последняя синхронизированная сводка; журналы недоступны."
+        }
+        L10nKey::AgentSessionLogLoading => "Загрузка хронологии…",
+        L10nKey::AgentSessionLogError => "Не удалось загрузить хронологию: {error}",
+        L10nKey::AgentSessionLogEmpty => "Для этой сессии хронология не сохранена.",
+        L10nKey::AgentSessionLogOlderDropped => "Старые события были удалены.",
+        L10nKey::AgentSessionNotFound => "Эта сессия больше недоступна.",
+        L10nKey::AgentSessionReadOnly => {
+            "Представление только для чтения. У этой виртуальной сессии нет терминала, и она не принимает ввод."
+        }
+        L10nKey::AgentSessionPhaseStarting => "Запуск",
+        L10nKey::AgentSessionPhaseRunning => "Выполняется",
+        L10nKey::AgentSessionPhaseEnded => "Завершена",
+        L10nKey::AgentSessionPhaseLost => "Потеряна",
+        L10nKey::AgentSessionStatusIdle => "Ожидание",
+        L10nKey::AgentSessionOutcomeSucceeded => "Успешно",
+        L10nKey::AgentSessionOutcomeFailed => "Ошибка",
+        L10nKey::AgentSessionOutcomeCancelled => "Отменено",
+        L10nKey::AgentSessionOutcomeUnknown => "Неизвестно",
+        L10nKey::AgentSessionWaitingKindPermission => "Разрешение",
+        L10nKey::AgentSessionWaitingKindQuestion => "Вопрос",
+        L10nKey::AgentSessionWaitingKindInput => "Ввод",
+        L10nKey::AgentSessionWaitingKindOther => "Другое",
+        L10nKey::AgentSessionDuration => "Длительность",
+        L10nKey::AgentSessionParent => "Родитель",
+        L10nKey::AgentSessionParentPane => "Панель %{pane}",
+        L10nKey::AgentSessionParentSession => "Сессия {id}",
+        L10nKey::AgentSessionRootSession => "Корневая сессия",
+        L10nKey::AgentSessionParentClosed => "Родитель больше не открыт.",
+        L10nKey::AgentSessionCwd => "Рабочий каталог",
+        L10nKey::AgentSessionProject => "Проект",
+        L10nKey::AgentSessionExternalId => "Внешний ID сессии",
+        L10nKey::AgentSessionExternalSubId => "Внешний ID субагента",
+        L10nKey::AgentSessionResumable => "Возобновляемая",
+        L10nKey::AgentSessionResumableYes => "Да",
+        L10nKey::AgentSessionResumableNo => "Нет",
+        L10nKey::AgentSessionCapabilities => "Возможности",
+        L10nKey::AgentSessionCapabilitiesNone => "Не указаны",
+        L10nKey::AgentSessionCapabilityDecision => "Решение через hook",
+        L10nKey::AgentSessionCapabilityInput => "Канал ввода",
+        L10nKey::AgentSessionActionGoToParent => "Перейти к родителю",
+        L10nKey::AgentSessionActionDismiss => "Удалить",
+        L10nKey::AgentSessionActionContinue => "Продолжить в панели",
+        L10nKey::AgentSessionActionFork => "Форк в панели",
+        L10nKey::AgentSessionTimeline => "Активность",
+        L10nKey::AgentSessionCurrent => "Текущее действие",
+        L10nKey::AgentSessionWaiting => "Ожидание",
+        L10nKey::AgentSessionEventStart => "Сессия начата",
+        L10nKey::AgentSessionEventPrompt => "Запрос",
+        L10nKey::AgentSessionEventActivityStart => "Инструмент запущен",
+        L10nKey::AgentSessionEventActivityEnd => "Инструмент завершён",
+        L10nKey::AgentSessionEventWaiting => "Ожидание",
+        L10nKey::AgentSessionEventReply => "Ответ",
+        L10nKey::AgentSessionEventTurnDone => "Ход завершён",
+        L10nKey::AgentSessionEventError => "Ошибка",
+        L10nKey::AgentSessionEventEnd => "Сессия завершена",
+        L10nKey::AgentSessionDismissActive => {
+            "Удалить можно только завершённые или потерянные сессии."
+        }
+        L10nKey::AgentSessionDismissOffline => {
+            "Удалённый узел недоступен; удаление станет доступно после переподключения."
+        }
+        L10nKey::AgentSessionDismissUnsupported => {
+            "Этот сервер не поддерживает удаление виртуальных сессий агентов."
+        }
+        L10nKey::AgentSessionResumeStillRunning => "Сессия всё ещё выполняется.",
+        L10nKey::AgentSessionResumeNotResumable => {
+            "Эту сессию нельзя возобновить (например, она запущена с --no-session)."
+        }
+        L10nKey::AgentSessionResumeNoExternalId => "Нет внешнего ID сессии для возобновления.",
+        L10nKey::AgentSessionResumeRemote => {
+            "Сессии удалённого рабочего пространства нельзя продолжить в локальной панели."
+        }
+        L10nKey::AgentSessionResumeOffline => {
+            "Удалённый узел недоступен; продолжение станет доступно после переподключения."
+        }
+        L10nKey::AgentSessionResumeUnsupportedAgent => "У этого агента нет команды возобновления.",
+        L10nKey::AgentSessionResumeInvalidId => "Этот ID сессии нельзя безопасно возобновить.",
+        L10nKey::AgentSessionDecisionTitle => "Решение",
+        L10nKey::AgentSessionDecisionRequestId => "ID запроса",
+        L10nKey::AgentSessionDecisionAllow => "Разрешить",
+        L10nKey::AgentSessionDecisionDeny => "Запретить",
+        L10nKey::AgentSessionDecisionSending => "Отправка решения…",
+        L10nKey::AgentSessionDecisionSent => "Решение отправлено. Ожидаем продолжения агента.",
+        L10nKey::AgentSessionDecisionFailed => "Не удалось отправить решение: {error}",
+        L10nKey::AgentSessionDecisionTimedOut => "Время отправки решения истекло.",
+        L10nKey::AgentSessionDecisionGone => "Этот запрос больше не ожидает решения.",
+        L10nKey::AgentSessionDecisionResolved => "Запрос решён.",
+        L10nKey::AgentSessionDecisionUnsupportedCapability => {
+            "Этот агент не поддерживает решения через hook."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedServer => {
+            "Этот сервер не поддерживает ответы с решением."
+        }
+        L10nKey::AgentSessionDecisionOffline => {
+            "Узел недоступен; решения недоступны до переподключения."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedKind => {
+            "Здесь можно ответить только на ожидание разрешения или вопроса."
+        }
+        L10nKey::AgentSessionDecisionMissingRequestId => {
+            "У этого ожидания нет действительного ID запроса решения."
+        }
+        L10nKey::AgentSessionDecisionNotWaiting => "Решения доступны только пока сессия ожидает.",
+        L10nKey::AgentSessionResumeUnsupportedFork => "У этого агента нет команды форка.",
+        L10nKey::AgentSessionInputNotice => {
+            "Ввод ставится в очередь хоста сессии. Принятие хостом не означает завершение задачи."
+        }
+        L10nKey::AgentSessionInputPlaceholder => "Сообщение этой сессии…",
+        L10nKey::AgentSessionInputSend => "Отправить",
+        L10nKey::AgentSessionInputSending => "Постановка в очередь…",
+        L10nKey::AgentSessionInputQueued => "В очереди — ожидание хоста агента…",
+        L10nKey::AgentSessionInputAccepted => {
+            "Принято хостом агента. Принятие не означает завершение задачи."
+        }
+        L10nKey::AgentSessionInputExpired => {
+            "Срок истёк до того, как хост агента принял сообщение."
+        }
+        L10nKey::AgentSessionInputTimeout => {
+            "Не удалось подтвердить принятие вовремя. Сообщение может всё ещё быть в очереди."
+        }
+        L10nKey::AgentSessionInputError => "Не удалось поставить ввод в очередь: {error}",
+        L10nKey::AgentSessionInputStatusError => "Не удалось проверить состояние ввода: {error}",
+        L10nKey::AgentSessionInputStatusUnknown => "Состояние ввода неизвестно.",
+        L10nKey::AgentSessionInputTooLong => "Сообщение слишком длинное (максимум {max} байт).",
+        L10nKey::AgentSessionInputEmpty => "Введите сообщение перед отправкой.",
+        L10nKey::AgentSessionInputNoCapability => "Эта сессия не сообщила о канале ввода хоста.",
+        L10nKey::AgentSessionInputUnsupported => {
+            "Этот сервер не поддерживает ввод виртуальных сессий."
+        }
+        L10nKey::AgentSessionInputRemote => {
+            "Ввод доступен только локально; сессии удалённого рабочего пространства не могут его получить здесь."
+        }
+        L10nKey::AgentSessionInputOffline => "Ввод недоступен без подключения.",
+        L10nKey::AgentSessionInputInactive => "Ввод доступен только для активных сессий.",
         L10nKey::CmdCopyRaw => "Копировать как есть",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "буфер обмена копирование перенос склеить строки claude clipboard copy wrap unwrap join lines raw"

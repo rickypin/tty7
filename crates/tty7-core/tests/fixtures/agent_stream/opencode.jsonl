@@ -1,0 +1,6 @@
+{"type":"step_start","timestamp":1730000000000,"sessionID":"ses_fixture_001","part":{"id":"prt_1","type":"step-start"}}
+{"type":"text","timestamp":1730000000001,"sessionID":"ses_fixture_001","part":{"id":"prt_2","type":"text","text":"Checking the repo. 你好"}}
+{"type":"tool_use","timestamp":1730000000002,"sessionID":"ses_fixture_001","part":{"id":"prt_3","type":"tool","callID":"call_1","tool":"bash","state":{"status":"running","input":{"command":"git status","env":{"API_KEY":"FIXTURE_OPENCODE_SECRET_DO_NOT_LEAK"}}}}}
+{"type":"tool_use","timestamp":1730000000003,"sessionID":"ses_fixture_001","part":{"id":"prt_4","type":"tool","callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"git status"},"output":"On branch main","title":"git status","raw":{"token":"FIXTURE_OPENCODE_SECRET_DO_NOT_LEAK"}}}}
+{"type":"text","timestamp":1730000000004,"sessionID":"ses_fixture_001","part":{"id":"prt_5","type":"text","text":"Working tree is clean."}}
+{"type":"step_finish","timestamp":1730000000005,"sessionID":"ses_fixture_001","part":{"id":"prt_6","type":"step-finish","reason":"stop","debug":"FIXTURE_OPENCODE_SECRET_DO_NOT_LEAK"}}

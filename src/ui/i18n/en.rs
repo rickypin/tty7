@@ -2286,6 +2286,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::NotifyCommandFinishedWithCommand => "{command} — finished after {secs}s",
         L10nKey::NotifyAgentFinished => "Finished after {secs}s",
         L10nKey::NotifyAgentWaiting => "Waiting for your input",
+        L10nKey::NotifyAgentSessionWaitingBody => "{title} — {detail}",
         L10nKey::NotifyTurnFinished => "Turn finished",
         L10nKey::TabTooltipMore => "More",
         L10nKey::TabTooltipShowSidebar => "Show Sidebar",
@@ -2402,6 +2403,148 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::GitHubShowFullText => "Show full text",
         L10nKey::GitHubShowHiddenComments => "Show {count} more comments",
         L10nKey::GitHubShowAllReviewers => "Show all {count} reviewers",
+        // ---- Virtual agent sessions ----
+        L10nKey::AgentSessionLogUnsupported => {
+            "This server does not support virtual agent sessions."
+        }
+        L10nKey::AgentSessionLogOffline => {
+            "The remote node is offline. Showing the last synced summary; logs are unavailable."
+        }
+        L10nKey::AgentSessionLogLoading => "Loading timeline…",
+        L10nKey::AgentSessionLogError => "Could not load the timeline: {error}",
+        L10nKey::AgentSessionLogEmpty => "No timeline was retained for this session.",
+        L10nKey::AgentSessionLogOlderDropped => "Older events were dropped.",
+        L10nKey::AgentSessionNotFound => "This session is no longer available.",
+        L10nKey::AgentSessionReadOnly => {
+            "Read-only view. This virtual session has no terminal and does not accept input."
+        }
+        L10nKey::AgentSessionPhaseStarting => "Starting",
+        L10nKey::AgentSessionPhaseRunning => "Running",
+        L10nKey::AgentSessionPhaseEnded => "Ended",
+        L10nKey::AgentSessionPhaseLost => "Lost",
+        L10nKey::AgentSessionStatusIdle => "Idle",
+        L10nKey::AgentSessionOutcomeSucceeded => "Succeeded",
+        L10nKey::AgentSessionOutcomeFailed => "Failed",
+        L10nKey::AgentSessionOutcomeCancelled => "Cancelled",
+        L10nKey::AgentSessionOutcomeUnknown => "Unknown",
+        L10nKey::AgentSessionWaitingKindPermission => "Permission",
+        L10nKey::AgentSessionWaitingKindQuestion => "Question",
+        L10nKey::AgentSessionWaitingKindInput => "Input",
+        L10nKey::AgentSessionWaitingKindOther => "Other",
+        L10nKey::AgentSessionDuration => "Duration",
+        L10nKey::AgentSessionParent => "Parent",
+        L10nKey::AgentSessionParentPane => "Pane %{pane}",
+        L10nKey::AgentSessionParentSession => "Session {id}",
+        L10nKey::AgentSessionRootSession => "Root session",
+        L10nKey::AgentSessionParentClosed => "The parent is no longer open.",
+        L10nKey::AgentSessionCwd => "Working directory",
+        L10nKey::AgentSessionProject => "Project",
+        L10nKey::AgentSessionExternalId => "External session ID",
+        L10nKey::AgentSessionExternalSubId => "External subagent ID",
+        L10nKey::AgentSessionResumable => "Resumable",
+        L10nKey::AgentSessionResumableYes => "Yes",
+        L10nKey::AgentSessionResumableNo => "No",
+        L10nKey::AgentSessionCapabilities => "Capabilities",
+        L10nKey::AgentSessionCapabilitiesNone => "None reported",
+        L10nKey::AgentSessionCapabilityDecision => "Decision via hook",
+        L10nKey::AgentSessionCapabilityInput => "Input channel",
+        L10nKey::AgentSessionActionGoToParent => "Go to parent",
+        L10nKey::AgentSessionActionDismiss => "Dismiss",
+        L10nKey::AgentSessionActionContinue => "Continue in a pane",
+        L10nKey::AgentSessionActionFork => "Fork into a pane",
+        L10nKey::AgentSessionTimeline => "Activity",
+        L10nKey::AgentSessionCurrent => "Current activity",
+        L10nKey::AgentSessionWaiting => "Waiting",
+        L10nKey::AgentSessionEventStart => "Session started",
+        L10nKey::AgentSessionEventPrompt => "Prompt",
+        L10nKey::AgentSessionEventActivityStart => "Tool started",
+        L10nKey::AgentSessionEventActivityEnd => "Tool finished",
+        L10nKey::AgentSessionEventWaiting => "Waiting",
+        L10nKey::AgentSessionEventReply => "Reply",
+        L10nKey::AgentSessionEventTurnDone => "Turn finished",
+        L10nKey::AgentSessionEventError => "Error",
+        L10nKey::AgentSessionEventEnd => "Session ended",
+        L10nKey::AgentSessionDismissActive => "Only ended or lost sessions can be dismissed.",
+        L10nKey::AgentSessionDismissOffline => {
+            "The remote node is offline; dismiss is unavailable until it reconnects."
+        }
+        L10nKey::AgentSessionDismissUnsupported => {
+            "This server does not support dismissing virtual agent sessions."
+        }
+        L10nKey::AgentSessionResumeStillRunning => "The session is still running.",
+        L10nKey::AgentSessionResumeNotResumable => {
+            "This session cannot be resumed (for example, it ran with --no-session)."
+        }
+        L10nKey::AgentSessionResumeNoExternalId => "No external session ID is available to resume.",
+        L10nKey::AgentSessionResumeRemote => {
+            "Sessions on a remote workspace cannot be continued in a local pane."
+        }
+        L10nKey::AgentSessionResumeOffline => {
+            "The remote node is offline; continue is unavailable until it reconnects."
+        }
+        L10nKey::AgentSessionResumeUnsupportedAgent => "This agent has no resume command.",
+        L10nKey::AgentSessionResumeInvalidId => "This session ID cannot be resumed safely.",
+        L10nKey::AgentSessionDecisionTitle => "Decision",
+        L10nKey::AgentSessionDecisionRequestId => "Request ID",
+        L10nKey::AgentSessionDecisionAllow => "Allow",
+        L10nKey::AgentSessionDecisionDeny => "Deny",
+        L10nKey::AgentSessionDecisionSending => "Sending decision…",
+        L10nKey::AgentSessionDecisionSent => "Decision sent. Waiting for the agent to continue.",
+        L10nKey::AgentSessionDecisionFailed => "Could not send the decision: {error}",
+        L10nKey::AgentSessionDecisionTimedOut => "Sending the decision timed out.",
+        L10nKey::AgentSessionDecisionGone => "This request is no longer waiting for a decision.",
+        L10nKey::AgentSessionDecisionResolved => "The request was resolved.",
+        L10nKey::AgentSessionDecisionUnsupportedCapability => {
+            "This agent does not support decisions through hooks."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedServer => {
+            "This server does not support decision replies."
+        }
+        L10nKey::AgentSessionDecisionOffline => {
+            "The node is offline; decisions are unavailable until it reconnects."
+        }
+        L10nKey::AgentSessionDecisionUnsupportedKind => {
+            "Only permission and question waits can be answered here."
+        }
+        L10nKey::AgentSessionDecisionMissingRequestId => {
+            "This wait has no valid decision request ID."
+        }
+        L10nKey::AgentSessionDecisionNotWaiting => {
+            "Decisions are only available while the session is waiting."
+        }
+        L10nKey::AgentSessionResumeUnsupportedFork => "This agent has no fork command.",
+        L10nKey::AgentSessionInputNotice => {
+            "Input is queued to the session's host. Acceptance does not mean the task is finished."
+        }
+        L10nKey::AgentSessionInputPlaceholder => "Message this session…",
+        L10nKey::AgentSessionInputSend => "Send",
+        L10nKey::AgentSessionInputSending => "Queueing…",
+        L10nKey::AgentSessionInputQueued => "Queued — waiting for the agent host…",
+        L10nKey::AgentSessionInputAccepted => {
+            "Accepted by the agent host. Acceptance does not mean the task finished."
+        }
+        L10nKey::AgentSessionInputExpired => "Expired before the agent host accepted it.",
+        L10nKey::AgentSessionInputTimeout => {
+            "Could not confirm acceptance in time. The message may still be queued."
+        }
+        L10nKey::AgentSessionInputError => "Could not queue input: {error}",
+        L10nKey::AgentSessionInputStatusError => "Could not check input status: {error}",
+        L10nKey::AgentSessionInputStatusUnknown => "Input status is unknown.",
+        L10nKey::AgentSessionInputTooLong => "Message is too long ({max} bytes maximum).",
+        L10nKey::AgentSessionInputEmpty => "Type a message before sending.",
+        L10nKey::AgentSessionInputNoCapability => {
+            "This session did not report a host input channel."
+        }
+        L10nKey::AgentSessionInputUnsupported => {
+            "This server does not support virtual-session input."
+        }
+        L10nKey::AgentSessionInputRemote => {
+            "Input is local-only; remote workspace sessions cannot receive it here."
+        }
+        L10nKey::AgentSessionInputOffline => "Input is unavailable while offline.",
+        L10nKey::AgentSessionInputInactive => {
+            "Input is only available while the session is active."
+        }
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"

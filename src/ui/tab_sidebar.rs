@@ -9,24 +9,32 @@ use gpui_component::input::{Input, InputEvent};
 use gpui_component::menu::{ContextMenu, ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use std::path::{Path, PathBuf};
+
+use tty7_core::core::agent_session::{
+    AgentSessionId, AgentSessionSummary, ParentRef, SessionGroup, SessionOutcome, SessionPhase,
+    normalize_agent_key, sanitize_single_line,
+};
 
 use crate::core::config::Config;
 use crate::core::group_key::{
     AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
     place,
 };
+use crate::core::session::WorkspaceStore;
 use crate::terminal::git_status::GitStatusCache;
-use crate::ui::app::{TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
+use crate::ui::agent_session_data::AgentSessionLogAvailability;
+use crate::ui::app::{MainSelection, TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
 use crate::ui::hints::tab_badge_label;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::reorder::{self, Reorder, Surface};
 use crate::ui::right_panel::RESIZE_HANDLE_WIDTH;
 use crate::ui::tab_strip::{
-    DragTab, REORDER_SLIDE_MS, abbreviate_home, elide_end_clusters, elide_label,
-    elide_path_keep_tail, measure_text,
+    DragTab, REORDER_SLIDE_MS, ROW_STATUS_DOT, UNKNOWN_DOT, abbreviate_home, elide_end_clusters,
+    elide_label, elide_path_keep_tail, measure_text,
 };
 
 pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 180.;
@@ -217,12 +225,596 @@ struct SidebarInfo {
     host: Option<SharedString>,
 }
 
+/// Which parent's virtual-session subtree is folded shut. Kept in window
+/// memory only; tab and session ids survive reordering and refreshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum VirtualCollapseKey {
+    Tab(tty7_core::core::machine::TabId),
+    Session(AgentSessionId),
+}
+
+/// The visible state of a virtual-session row, derived from its phase,
+/// status, waiting summary, and outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualSessionStatus {
+    Starting,
+    Running,
+    Waiting,
+    Done,
+    Error,
+    Ended,
+    Lost,
+}
+
+impl VirtualSessionStatus {
+    pub(crate) fn label_key(self) -> L10nKey {
+        match self {
+            Self::Starting => L10nKey::AgentSessionPhaseStarting,
+            Self::Running => L10nKey::AgentSessionPhaseRunning,
+            Self::Waiting => L10nKey::AgentSessionWaiting,
+            Self::Done => L10nKey::AgentStatusDone,
+            Self::Error => L10nKey::AgentSessionEventError,
+            Self::Ended => L10nKey::AgentSessionPhaseEnded,
+            Self::Lost => L10nKey::AgentSessionPhaseLost,
+        }
+    }
+
+    pub(crate) fn dot_rgb(self) -> u32 {
+        match self {
+            Self::Running => crate::core::cli_agent::AgentStatus::Working
+                .dot_rgb()
+                .unwrap_or(UNKNOWN_DOT),
+            Self::Waiting => crate::core::cli_agent::AgentStatus::Waiting
+                .dot_rgb()
+                .unwrap_or(0xF59E0B),
+            Self::Done => crate::core::cli_agent::AgentStatus::Done
+                .dot_rgb()
+                .unwrap_or(0x22C55E),
+            Self::Error => 0xEF4444,
+            Self::Starting | Self::Ended | Self::Lost => UNKNOWN_DOT,
+        }
+    }
+
+    pub(crate) fn hollow(self) -> bool {
+        matches!(self, Self::Waiting)
+    }
+}
+
+/// What a virtual-session row paints as its status dot and reads aloud.
+pub(crate) fn virtual_session_status(summary: &AgentSessionSummary) -> VirtualSessionStatus {
+    use crate::core::cli_agent::AgentStatus;
+    match summary.phase {
+        SessionPhase::Starting => VirtualSessionStatus::Starting,
+        SessionPhase::Running => {
+            if summary.waiting.is_some() || summary.status == AgentStatus::Waiting {
+                VirtualSessionStatus::Waiting
+            } else {
+                match summary.status {
+                    AgentStatus::Working | AgentStatus::Idle => VirtualSessionStatus::Running,
+                    AgentStatus::Done => VirtualSessionStatus::Done,
+                    AgentStatus::Waiting => VirtualSessionStatus::Waiting,
+                }
+            }
+        }
+        SessionPhase::Ended => match summary.outcome {
+            Some(SessionOutcome::Succeeded) => VirtualSessionStatus::Done,
+            Some(SessionOutcome::Failed) => VirtualSessionStatus::Error,
+            Some(SessionOutcome::Cancelled | SessionOutcome::Unknown) | None => {
+                VirtualSessionStatus::Ended
+            }
+        },
+        SessionPhase::Lost => VirtualSessionStatus::Lost,
+    }
+}
+
+pub(crate) fn virtual_session_status_label(status: VirtualSessionStatus) -> &'static str {
+    t(status.label_key())
+}
+
+/// Ended and lost rows stay on screen but recede until TTL or dismissal.
+pub(crate) fn virtual_session_dimmed(summary: &AgentSessionSummary) -> bool {
+    matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost)
+}
+
+pub(crate) fn virtual_session_is_waiting(summary: &AgentSessionSummary) -> bool {
+    matches!(summary.phase, SessionPhase::Running)
+        && (summary.waiting.is_some()
+            || summary.status == crate::core::cli_agent::AgentStatus::Waiting)
+}
+
+fn outcome_label_key(outcome: SessionOutcome) -> L10nKey {
+    match outcome {
+        SessionOutcome::Succeeded => L10nKey::AgentSessionOutcomeSucceeded,
+        SessionOutcome::Failed => L10nKey::AgentSessionOutcomeFailed,
+        SessionOutcome::Cancelled => L10nKey::AgentSessionOutcomeCancelled,
+        SessionOutcome::Unknown => L10nKey::AgentSessionOutcomeUnknown,
+    }
+}
+
+/// Truncate a single-line UI string by scalar values, never splitting UTF-8.
+pub(crate) fn clip_single_line(input: &str, max_chars: usize) -> String {
+    let cleaned = sanitize_single_line(input, 512);
+    let mut out = String::new();
+    let mut chars = cleaned.chars();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(ch) => out.push(ch),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// The row's second line: waiting/current action when present, otherwise the
+/// phase/status/outcome that explains what the session is doing.
+pub(crate) fn virtual_session_action(summary: &AgentSessionSummary) -> String {
+    match summary.phase {
+        SessionPhase::Ended => {
+            let key = summary
+                .outcome
+                .map(outcome_label_key)
+                .unwrap_or(L10nKey::AgentSessionPhaseEnded);
+            return clip_single_line(t(key), 80);
+        }
+        SessionPhase::Lost => return clip_single_line(t(L10nKey::AgentSessionPhaseLost), 80),
+        SessionPhase::Starting => {
+            if summary
+                .current
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return clip_single_line(t(L10nKey::AgentSessionPhaseStarting), 80);
+            }
+        }
+        SessionPhase::Running => {}
+    }
+    if let Some(waiting) = &summary.waiting
+        && let Some(text) = waiting
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return clip_single_line(text, 80);
+    }
+    if let Some(current) = summary
+        .current
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return clip_single_line(current, 80);
+    }
+    clip_single_line(
+        virtual_session_status_label(virtual_session_status(summary)),
+        80,
+    )
+}
+
+/// Elapsed time from `started_at`/`created_at` to `ended_at`/`lost_at` for a
+/// finished session, or to the supplied wall-clock milliseconds while active.
+pub(crate) fn virtual_session_elapsed_ms(summary: &AgentSessionSummary, now_ms: u64) -> u64 {
+    let start = summary.started_at.unwrap_or(summary.created_at);
+    let end = match summary.phase {
+        SessionPhase::Ended => summary.ended_at.unwrap_or(summary.last_activity_at),
+        SessionPhase::Lost => summary.lost_at.unwrap_or(summary.last_activity_at),
+        SessionPhase::Starting | SessionPhase::Running => now_ms,
+    };
+    end.max(start).saturating_sub(start)
+}
+
+pub(crate) fn virtual_session_elapsed_text(summary: &AgentSessionSummary, now_ms: u64) -> String {
+    let secs = (virtual_session_elapsed_ms(summary, now_ms) / 1000) as i64;
+    crate::ui::github::detail::short_duration(secs)
+}
+
+pub(crate) fn virtual_session_agent(
+    summary: &AgentSessionSummary,
+) -> Option<crate::core::cli_agent::CLIAgent> {
+    crate::core::cli_agent::CLIAgent::from_slug(&normalize_agent_key(&summary.agent))
+}
+
+/// Whether the dismiss item can run, or why it is disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualDismissState {
+    Enabled,
+    Active,
+    Offline,
+    Unsupported,
+}
+
+pub(crate) fn virtual_dismiss_state(
+    summary: &AgentSessionSummary,
+    availability: AgentSessionLogAvailability,
+) -> VirtualDismissState {
+    if !matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost) {
+        return VirtualDismissState::Active;
+    }
+    match availability {
+        AgentSessionLogAvailability::Supported => VirtualDismissState::Enabled,
+        AgentSessionLogAvailability::Offline => VirtualDismissState::Offline,
+        AgentSessionLogAvailability::Unsupported => VirtualDismissState::Unsupported,
+    }
+}
+
+/// Where a virtual-session row is drawn inside its sidebar group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualRowParent {
+    Root,
+    Tab(usize),
+    Session(AgentSessionId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlacedVirtualSession {
+    pub id: AgentSessionId,
+    pub group: Option<GroupKey>,
+    pub parent: VirtualRowParent,
+}
+
+/// The sidebar group a summary names without inheriting from a parent tab,
+/// using the shared `group_key` placement rules. `None` means the summary had
+/// no explicit project or group attribution, so the caller may inherit its
+/// parent tab's group.
+pub(crate) fn virtual_group_attribution(
+    summary: &AgentSessionSummary,
+    groups: &WorkspaceGroups,
+    auto_grouping: bool,
+) -> Option<Option<GroupKey>> {
+    if let Some(group) = &summary.group {
+        let project_auto = || {
+            summary
+                .project_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|root| !root.is_empty())
+                .map(|root| AutoKey::Repo(PathBuf::from(root)))
+        };
+        let (stated, auto) = match group {
+            SessionGroup::Pinned { id } => (Some(*id), project_auto()),
+            SessionGroup::Repo { root } if !root.trim().is_empty() => {
+                (None, Some(AutoKey::Repo(PathBuf::from(root))))
+            }
+            SessionGroup::SshHost { host } if !host.trim().is_empty() => {
+                (None, Some(AutoKey::SshHost(host.clone())))
+            }
+            SessionGroup::Repo { .. } | SessionGroup::SshHost { .. } => (None, project_auto()),
+        };
+        return Some(place(stated, groups, auto_grouping, auto));
+    }
+    if let Some(root) = summary
+        .project_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+    {
+        let root_path = Path::new(root);
+        let cwd = summary
+            .cwd
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(Path::new);
+        let pinned = groups.folder_for(cwd, Some(root_path));
+        let auto = Some(AutoKey::Repo(root_path.to_path_buf()));
+        return Some(place(pinned, groups, auto_grouping, auto));
+    }
+    None
+}
+
+/// Flattened group key for a standalone summary. Kept as the compatibility
+/// helper for the detail-view grouping test; sidebar placement uses
+/// [`virtual_group_attribution`] so it can distinguish "inherit parent" from
+/// "explicitly ungrouped".
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn virtual_session_group_key(
+    summary: &AgentSessionSummary,
+    groups: &WorkspaceGroups,
+    auto_grouping: bool,
+) -> Option<GroupKey> {
+    virtual_group_attribution(summary, groups, auto_grouping).flatten()
+}
+
+fn resolve_virtual_group(
+    id: AgentSessionId,
+    by_id: &HashMap<AgentSessionId, &AgentSessionSummary>,
+    tab_keys: &[Option<GroupKey>],
+    pane_tab: &HashMap<u64, usize>,
+    groups: &WorkspaceGroups,
+    auto_grouping: bool,
+    memo: &mut HashMap<AgentSessionId, Option<GroupKey>>,
+    visiting: &mut HashSet<AgentSessionId>,
+) -> Option<GroupKey> {
+    if let Some(group) = memo.get(&id) {
+        return group.clone();
+    }
+    if !visiting.insert(id) {
+        return None;
+    }
+    let resolved = match by_id.get(&id).copied() {
+        Some(summary) => match virtual_group_attribution(summary, groups, auto_grouping) {
+            Some(group) => group,
+            None => match &summary.parent {
+                Some(ParentRef::Pane { pane }) => pane_tab
+                    .get(pane)
+                    .and_then(|&tab| tab_keys.get(tab))
+                    .cloned()
+                    .flatten(),
+                Some(ParentRef::Session { id: parent }) if *parent != id => resolve_virtual_group(
+                    *parent,
+                    by_id,
+                    tab_keys,
+                    pane_tab,
+                    groups,
+                    auto_grouping,
+                    memo,
+                    visiting,
+                ),
+                _ => None,
+            },
+        },
+        None => None,
+    };
+    visiting.remove(&id);
+    memo.insert(id, resolved.clone());
+    resolved
+}
+
+fn session_parent_cycle(
+    start: AgentSessionId,
+    by_id: &HashMap<AgentSessionId, &AgentSessionSummary>,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut current = Some(start);
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            return true;
+        }
+        current = match by_id.get(&id).and_then(|summary| summary.parent.as_ref()) {
+            Some(ParentRef::Session { id }) => Some(*id),
+            _ => None,
+        };
+    }
+    false
+}
+
+/// Place every summary in a sidebar group and decide whether it nests under
+/// its parent tab/session or stands as a root row in its resolved group.
+pub(crate) fn place_virtual_sessions(
+    summaries: &[AgentSessionSummary],
+    tab_keys: &[Option<GroupKey>],
+    pane_tab: &HashMap<u64, usize>,
+    groups: &WorkspaceGroups,
+    auto_grouping: bool,
+) -> Vec<PlacedVirtualSession> {
+    let by_id: HashMap<AgentSessionId, &AgentSessionSummary> = summaries
+        .iter()
+        .map(|summary| (summary.id, summary))
+        .collect();
+    let mut memo = HashMap::new();
+    let mut groups_by_id = HashMap::new();
+    for summary in summaries {
+        let group = resolve_virtual_group(
+            summary.id,
+            &by_id,
+            tab_keys,
+            pane_tab,
+            groups,
+            auto_grouping,
+            &mut memo,
+            &mut HashSet::new(),
+        );
+        groups_by_id.insert(summary.id, group);
+    }
+    summaries
+        .iter()
+        .map(|summary| {
+            let group = groups_by_id.get(&summary.id).cloned().flatten();
+            let parent = match &summary.parent {
+                Some(ParentRef::Pane { pane }) => match pane_tab.get(pane) {
+                    Some(&tab)
+                        if tab_keys.get(tab).and_then(|key| key.as_ref()) == group.as_ref() =>
+                    {
+                        VirtualRowParent::Tab(tab)
+                    }
+                    _ => VirtualRowParent::Root,
+                },
+                Some(ParentRef::Session { id: parent })
+                    if *parent != summary.id
+                        && by_id.contains_key(parent)
+                        && groups_by_id.get(parent).and_then(|g| g.as_ref()) == group.as_ref()
+                        && !session_parent_cycle(summary.id, &by_id) =>
+                {
+                    VirtualRowParent::Session(*parent)
+                }
+                _ => VirtualRowParent::Root,
+            };
+            PlacedVirtualSession {
+                id: summary.id,
+                group,
+                parent,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabVirtualBadge {
+    pub count: usize,
+    pub waiting: bool,
+}
+
+fn root_tab_for_virtual_session(
+    id: AgentSessionId,
+    by_id: &HashMap<AgentSessionId, &AgentSessionSummary>,
+    pane_tab: &HashMap<u64, usize>,
+    visiting: &mut HashSet<AgentSessionId>,
+) -> Option<usize> {
+    if !visiting.insert(id) {
+        return None;
+    }
+    let result = match by_id.get(&id).and_then(|summary| summary.parent.as_ref()) {
+        Some(ParentRef::Pane { pane }) => pane_tab.get(pane).copied(),
+        Some(ParentRef::Session { id: parent }) => {
+            root_tab_for_virtual_session(*parent, by_id, pane_tab, visiting)
+        }
+        None => None,
+    };
+    visiting.remove(&id);
+    result
+}
+
+/// Child count and waiting state each parent tab row badges, including
+/// virtual descendants nested under another virtual session.
+pub(crate) fn tab_virtual_badges(
+    summaries: &[AgentSessionSummary],
+    pane_tab: &HashMap<u64, usize>,
+) -> HashMap<usize, TabVirtualBadge> {
+    let by_id: HashMap<AgentSessionId, &AgentSessionSummary> = summaries
+        .iter()
+        .map(|summary| (summary.id, summary))
+        .collect();
+    let mut badges: HashMap<usize, TabVirtualBadge> = HashMap::new();
+    for summary in summaries {
+        let Some(tab) =
+            root_tab_for_virtual_session(summary.id, &by_id, pane_tab, &mut HashSet::new())
+        else {
+            continue;
+        };
+        let badge = badges.entry(tab).or_default();
+        badge.count += 1;
+        badge.waiting |= virtual_session_is_waiting(summary);
+    }
+    badges
+}
+
+/// The virtual descendant whose detail view a parent tab's amber waiting badge
+/// opens: the waiting descendant (including nested ones) under that tab that
+/// has waited longest, with creation order and id breaking ties.
+pub(crate) fn tab_waiting_target(
+    summaries: &[AgentSessionSummary],
+    pane_tab: &HashMap<u64, usize>,
+    tab: usize,
+) -> Option<AgentSessionId> {
+    let by_id: HashMap<AgentSessionId, &AgentSessionSummary> = summaries
+        .iter()
+        .map(|summary| (summary.id, summary))
+        .collect();
+    summaries
+        .iter()
+        .filter(|summary| virtual_session_is_waiting(summary))
+        .filter(|summary| {
+            root_tab_for_virtual_session(summary.id, &by_id, pane_tab, &mut HashSet::new())
+                == Some(tab)
+        })
+        .min_by_key(|summary| {
+            (
+                summary
+                    .waiting
+                    .as_ref()
+                    .map(|waiting| waiting.since_ms)
+                    .unwrap_or(u64::MAX),
+                summary.created_at,
+                summary.id,
+            )
+        })
+        .map(|summary| summary.id)
+}
+
+/// Waiting badge click targets for every parent tab that has a waiting
+/// descendant.
+pub(crate) fn tab_virtual_waiting_targets(
+    summaries: &[AgentSessionSummary],
+    pane_tab: &HashMap<u64, usize>,
+) -> HashMap<usize, AgentSessionId> {
+    let tabs: HashSet<usize> = pane_tab.values().copied().collect();
+    tabs.into_iter()
+        .filter_map(|tab| tab_waiting_target(summaries, pane_tab, tab).map(|id| (tab, id)))
+        .collect()
+}
+
+fn walk_virtual_rows<F>(
+    id: AgentSessionId,
+    depth: usize,
+    children: &HashMap<AgentSessionId, Vec<AgentSessionId>>,
+    collapsed: &HashSet<VirtualCollapseKey>,
+    include: &F,
+    out: &mut Vec<(AgentSessionId, usize)>,
+) where
+    F: Fn(AgentSessionId) -> bool,
+{
+    if !include(id) {
+        return;
+    }
+    out.push((id, depth));
+    if collapsed.contains(&VirtualCollapseKey::Session(id)) {
+        return;
+    }
+    if let Some(kids) = children.get(&id) {
+        for &kid in kids {
+            walk_virtual_rows(kid, depth + 1, children, collapsed, include, out);
+        }
+    }
+}
+
+fn flatten_virtual_rows<F>(
+    roots: &[AgentSessionId],
+    start_depth: usize,
+    children: &HashMap<AgentSessionId, Vec<AgentSessionId>>,
+    collapsed: &HashSet<VirtualCollapseKey>,
+    include: &F,
+) -> Vec<(AgentSessionId, usize)>
+where
+    F: Fn(AgentSessionId) -> bool,
+{
+    let mut out = Vec::new();
+    for &root in roots {
+        walk_virtual_rows(root, start_depth, children, collapsed, include, &mut out);
+    }
+    out
+}
+
+fn collect_session_pane_ids(pane: &crate::core::session::SessionPane, out: &mut Vec<u64>) {
+    match pane {
+        crate::core::session::SessionPane::Leaf {
+            pane_id: Some(id), ..
+        } => out.push(*id),
+        crate::core::session::SessionPane::Leaf { .. } => {}
+        crate::core::session::SessionPane::Split { a, b, .. } => {
+            collect_session_pane_ids(a, out);
+            collect_session_pane_ids(b, out);
+        }
+    }
+}
+
+pub(crate) fn tab_pane_ids(tab: &Tab, cx: &gpui::App) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for leaf in tab.pane.leaves() {
+        match leaf {
+            crate::ui::pane::PaneSlot::Ready(view) => ids.push(view.read(cx).pane_id),
+            crate::ui::pane::PaneSlot::Connecting(pending) => {
+                if let Some(id) = pending.read(cx).spawn.restore_pane {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if let Some(layout) = tab.asleep_layout() {
+        collect_session_pane_ids(layout, &mut ids);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 impl Tty7App {
     /// Whether the tab rail is on screen — the same three conditions `render`
     /// assembles the layout from, in one place the panel opposite can ask.
     pub(crate) fn sidebar_open(&self, cx: &gpui::App) -> bool {
+        let has_virtual = !WorkspaceStore::agent_sessions(cx, self.workspace).is_empty();
         cx.global::<Config>().tab_bar_position == crate::core::config::TabBarPosition::Left
-            && !self.tabs.is_empty()
+            && (!self.tabs.is_empty() || has_virtual)
             && !self.sidebar_collapsed
     }
 
@@ -305,7 +897,54 @@ impl Tty7App {
 
         let keys: Rc<Vec<Option<GroupKey>>> = Rc::new(self.sidebar_group_keys(cx));
         let groups = &self.sidebar_groups;
-        let sections = sidebar_sections(&keys, groups);
+        let auto_grouping = cx.global::<Config>().sidebar_auto_grouping;
+        let virtual_sessions = WorkspaceStore::agent_sessions(cx, self.workspace);
+        let summary_by_id: HashMap<AgentSessionId, AgentSessionSummary> = virtual_sessions
+            .iter()
+            .cloned()
+            .map(|summary| (summary.id, summary))
+            .collect();
+        let pane_tab: HashMap<u64, usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(index, tab)| {
+                tab_pane_ids(tab, cx)
+                    .into_iter()
+                    .map(move |pane| (pane, index))
+            })
+            .collect();
+        let placements =
+            place_virtual_sessions(&virtual_sessions, &keys, &pane_tab, groups, auto_grouping);
+        let virtual_keys: Vec<Option<GroupKey>> = placements
+            .iter()
+            .map(|placed| placed.group.clone())
+            .collect();
+        let sections = sidebar_sections_with_virtual(&keys, groups, &virtual_keys);
+        let mut tab_virtual_children: HashMap<usize, Vec<AgentSessionId>> = HashMap::new();
+        let mut session_virtual_children: HashMap<AgentSessionId, Vec<AgentSessionId>> =
+            HashMap::new();
+        let mut virtual_roots: HashMap<Option<GroupKey>, Vec<AgentSessionId>> = HashMap::new();
+        for placed in &placements {
+            match placed.parent {
+                VirtualRowParent::Root => virtual_roots
+                    .entry(placed.group.clone())
+                    .or_default()
+                    .push(placed.id),
+                VirtualRowParent::Tab(tab) => {
+                    tab_virtual_children.entry(tab).or_default().push(placed.id)
+                }
+                VirtualRowParent::Session(parent) => session_virtual_children
+                    .entry(parent)
+                    .or_default()
+                    .push(placed.id),
+            }
+        }
+        let tab_virtual_badges = tab_virtual_badges(&virtual_sessions, &pane_tab);
+        let tab_virtual_waiting_targets = tab_virtual_waiting_targets(&virtual_sessions, &pane_tab);
+        let collapsed_virtual = self.sidebar_virtual_collapsed.borrow().clone();
+        let log_availability = self.agent_session_log_availability(cx);
+        let now_ms = crate::core::config::unix_now().saturating_mul(1000);
         // A search outranks a fold. Typing something that matches a row inside
         // a folded group has to show that row — a box that says nothing
         // matches while the match sits behind a chevron is just lying.
@@ -349,6 +988,32 @@ impl Tty7App {
                                 .git_status(Some(window), cx)
                                 .is_some_and(|g| g.branch.to_lowercase().contains(&query))
                     })
+                    .collect()
+            })
+            .collect();
+
+        let virtual_matches = |summary: &AgentSessionSummary| -> bool {
+            query.is_empty()
+                || summary.title.to_lowercase().contains(&query)
+                || summary.agent.to_lowercase().contains(&query)
+                || summary
+                    .current
+                    .as_deref()
+                    .is_some_and(|text| text.to_lowercase().contains(&query))
+                || summary.id.to_string().contains(&query)
+        };
+        let virtual_visible_by_section: Vec<Vec<AgentSessionId>> = sections
+            .iter()
+            .map(|section| {
+                placements
+                    .iter()
+                    .filter(|placed| placed.group.as_ref() == section.key.as_ref())
+                    .filter(|placed| {
+                        summary_by_id
+                            .get(&placed.id)
+                            .is_some_and(|summary| virtual_matches(summary))
+                    })
+                    .map(|placed| placed.id)
                     .collect()
             })
             .collect();
@@ -407,6 +1072,7 @@ impl Tty7App {
         // narrowing the list, where a group with nothing matching is noise.
         let rendered = |ix: &usize| {
             !visible_by_section[*ix].is_empty()
+                || !virtual_visible_by_section[*ix].is_empty()
                 || (query.is_empty() && sections[*ix].pinned().is_some())
         };
         // Pinned headers reorder among themselves, by hand; that order is the
@@ -547,7 +1213,8 @@ impl Tty7App {
             // the new tab with the group it came from — puts the new tab
             // behind the chevron: the pane area shows the fresh shell and the
             // header count goes up, but the row waits for the group to open.
-            let row_count = visible_by_section[group_ix].len();
+            let row_count =
+                visible_by_section[group_ix].len() + virtual_visible_by_section[group_ix].len();
             let visible: Vec<usize> = match folded {
                 true => Vec::new(),
                 false => visible_by_section[group_ix].clone(),
@@ -555,6 +1222,47 @@ impl Tty7App {
             let visible_tabs: Vec<usize> = visible.clone();
             let row_slots: Rc<RefCell<Vec<Bounds<Pixels>>>> =
                 Rc::new(RefCell::new(vec![Bounds::default(); visible.len()]));
+            let virtual_included = |id: AgentSessionId| -> bool {
+                summary_by_id
+                    .get(&id)
+                    .is_some_and(|summary| virtual_matches(summary))
+            };
+            let root_virtual_rows: Vec<(AgentSessionId, usize)> = if folded {
+                Vec::new()
+            } else {
+                flatten_virtual_rows(
+                    virtual_roots
+                        .get(&group_key)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    0,
+                    &session_virtual_children,
+                    &collapsed_virtual,
+                    &virtual_included,
+                )
+            };
+            let mut tab_virtual_rows: HashMap<usize, Vec<(AgentSessionId, usize)>> = HashMap::new();
+            if !folded {
+                for &tab_index in &visible {
+                    let Some(kids) = tab_virtual_children.get(&tab_index) else {
+                        continue;
+                    };
+                    let tab_id = self.tabs[tab_index].tree_id.get();
+                    if collapsed_virtual.contains(&VirtualCollapseKey::Tab(tab_id)) {
+                        continue;
+                    }
+                    let rows = flatten_virtual_rows(
+                        kids,
+                        1,
+                        &session_virtual_children,
+                        &collapsed_virtual,
+                        &virtual_included,
+                    );
+                    if !rows.is_empty() {
+                        tab_virtual_rows.insert(tab_index, rows);
+                    }
+                }
+            }
             let row_preview = reorder::preview(
                 &self.reorder,
                 &Surface::SidebarRows(group_key.clone()),
@@ -599,8 +1307,33 @@ impl Tty7App {
             for (slot, i) in visible.into_iter().enumerate() {
                 let badge_pos = badge_pos[i];
                 let tab = &self.tabs[i];
-                reveal_drawn |= reveal == Some(tab.tree_id.get());
+                let tab_tree_id = tab.tree_id.get();
+                reveal_drawn |= reveal == Some(tab_tree_id);
                 let is_active = i == active;
+                let virtual_badge = tab_virtual_badges.get(&i).copied().unwrap_or_default();
+                let virtual_waiting_target = tab_virtual_waiting_targets.get(&i).copied();
+                let has_virtual_children = tab_virtual_children
+                    .get(&i)
+                    .is_some_and(|children| !children.is_empty());
+                let tab_virtual_collapsed =
+                    collapsed_virtual.contains(&VirtualCollapseKey::Tab(tab_tree_id));
+                let virtual_toggle_extra = if has_virtual_children {
+                    row_metrics::ZOOM + row_metrics::GAP
+                } else {
+                    0.
+                };
+                let close_overlay = !(show_badges && badge_pos < 9);
+                let virtual_badge_extra = if virtual_badge.count > 0 {
+                    row_metrics::BADGE
+                        + row_metrics::GAP
+                        + if close_overlay {
+                            crate::ui::tab_strip::MIN_TARGET + 12.
+                        } else {
+                            0.
+                        }
+                } else {
+                    0.
+                };
                 let ssh_dot = self.tab_ssh_dot(tab, cx);
                 let asleep = tab.is_asleep();
                 let agent = tab.agent(cx).or_else(|| tab.asleep_agent());
@@ -637,9 +1370,13 @@ impl Tty7App {
                 };
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
-                let label_avail =
-                    (row_metrics::text_budget(width) - badge_extra - zoom_extra - status_extra)
-                        .max(48.);
+                let label_avail = (row_metrics::text_budget(width)
+                    - badge_extra
+                    - zoom_extra
+                    - status_extra
+                    - virtual_toggle_extra
+                    - virtual_badge_extra)
+                    .max(48.);
                 let title_size = 0.875 * rem;
                 let meta_size = META_REM * rem;
                 let title_font = if is_active { &title_font_active } else { &font };
@@ -1099,6 +1836,15 @@ impl Tty7App {
                             this.close_tab(i, window, cx);
                         }),
                     )
+                    .when(has_virtual_children, |row| {
+                        row.child(self.virtual_collapse_button(
+                            ("sidebar-agent-toggle", i),
+                            SharedString::from(format!("sidebar-agent-toggle-{i}")),
+                            tab_virtual_collapsed,
+                            VirtualCollapseKey::Tab(tab_tree_id),
+                            cx,
+                        ))
+                    })
                     .child(self.tab_avatar_plain(
                         ("sidebar-avatar", i),
                         agent,
@@ -1117,6 +1863,16 @@ impl Tty7App {
                     })
                     .child(label_region)
                     .children(status_dot)
+                    .when(virtual_badge.count > 0, |row| {
+                        row.child(self.parent_tab_virtual_badge(
+                            i,
+                            virtual_badge,
+                            virtual_waiting_target,
+                            is_active,
+                            close_overlay,
+                            cx,
+                        ))
+                    })
                     .when(show_badges && badge_pos < 9, |row| {
                         row.child(
                             div()
@@ -1215,9 +1971,9 @@ impl Tty7App {
             };
             let mut rows: Vec<Option<ContextMenu<Stateful<Div>>>> =
                 rows.into_iter().map(Some).collect();
-            let rows: Vec<AnyElement> = row_display
-                .into_iter()
-                .map(|slot| match &row_preview {
+            let mut ordered_rows: Vec<AnyElement> = Vec::new();
+            for slot in row_display {
+                ordered_rows.push(match &row_preview {
                     Some(p) if p.from == slot => deferred(
                         rows[slot]
                             .take()
@@ -1246,8 +2002,51 @@ impl Tty7App {
                         .take()
                         .expect("each slot emitted once")
                         .into_any_element(),
-                })
-                .collect();
+                });
+                let Some(&tab_index) = visible_tabs.get(slot) else {
+                    continue;
+                };
+                if let Some(children) = tab_virtual_rows.get(&tab_index) {
+                    for &(id, depth) in children {
+                        let Some(summary) = summary_by_id.get(&id) else {
+                            continue;
+                        };
+                        ordered_rows.push(
+                            self.virtual_session_row(
+                                summary,
+                                depth,
+                                session_virtual_children
+                                    .get(&id)
+                                    .is_some_and(|kids| !kids.is_empty()),
+                                collapsed_virtual.contains(&VirtualCollapseKey::Session(id)),
+                                None,
+                                log_availability,
+                                now_ms,
+                                cx,
+                            ),
+                        );
+                    }
+                }
+            }
+            for &(id, depth) in &root_virtual_rows {
+                let Some(summary) = summary_by_id.get(&id) else {
+                    continue;
+                };
+                ordered_rows.push(
+                    self.virtual_session_row(
+                        summary,
+                        depth,
+                        session_virtual_children
+                            .get(&id)
+                            .is_some_and(|kids| !kids.is_empty()),
+                        collapsed_virtual.contains(&VirtualCollapseKey::Session(id)),
+                        None,
+                        log_availability,
+                        now_ms,
+                        cx,
+                    ),
+                );
+            }
             // A pinned group carries a mark. It is the only thing separating
             // it on sight from a derived one — they behave differently (a
             // `cd` moves a tab out of a repo group and never out of this
@@ -1625,7 +2424,7 @@ impl Tty7App {
                     |b| b.rounded_md().bg(cx.theme().drag_border.opacity(0.15)),
                 )
                 .children(header)
-                .children(rows)
+                .children(ordered_rows)
                 .children(empty_row)
                 .child(
                     canvas(
@@ -2668,6 +3467,329 @@ impl Tty7App {
         self.edit_groups(cx, |groups| groups.toggle_folded(key));
     }
 
+    /// Fold or unfold the virtual-session subtree under a parent tab or row.
+    pub(crate) fn toggle_virtual_row_collapsed(
+        &mut self,
+        key: VirtualCollapseKey,
+        cx: &mut Context<Self>,
+    ) {
+        let mut collapsed = self.sidebar_virtual_collapsed.borrow_mut();
+        if !collapsed.insert(key) {
+            collapsed.remove(&key);
+        }
+        drop(collapsed);
+        cx.notify();
+    }
+
+    fn virtual_collapse_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        selector: SharedString,
+        collapsed: bool,
+        key: VirtualCollapseKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().muted))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                cx.stop_propagation();
+                this.toggle_virtual_row_collapsed(key, cx);
+            }))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(px(10.)),
+            )
+            .into_any_element()
+    }
+
+    fn parent_tab_virtual_badge(
+        &self,
+        index: usize,
+        badge: TabVirtualBadge,
+        waiting_target: Option<AgentSessionId>,
+        selected: bool,
+        reserve_close: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let amber = gpui::rgb(
+            crate::core::cli_agent::AgentStatus::Waiting
+                .dot_rgb()
+                .unwrap_or(0xF59E0B),
+        );
+        let muted = cx.theme().muted;
+        let foreground = cx.theme().foreground;
+        let muted_foreground = cx.theme().muted_foreground;
+        let text = if badge.count > 9 {
+            "9+".to_string()
+        } else {
+            badge.count.to_string()
+        };
+        let mut badge_el = div()
+            .id(("sidebar-agent-badge", index))
+            .debug_selector(move || {
+                if badge.waiting {
+                    format!("sidebar-agent-waiting-badge-{index}")
+                } else {
+                    format!("sidebar-agent-count-badge-{index}")
+                }
+            })
+            .flex_shrink_0()
+            .h(px(15.))
+            .min_w(px(15.))
+            .px(px(4.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(9.))
+            .font_weight(FontWeight::MEDIUM)
+            .when(badge.waiting, |d| {
+                d.bg(amber.opacity(0.16))
+                    .border_1()
+                    .border_color(amber.opacity(0.45))
+                    .text_color(amber)
+            })
+            .when(!badge.waiting, |d| {
+                d.bg(muted).text_color(if selected {
+                    foreground
+                } else {
+                    muted_foreground
+                })
+            });
+        if reserve_close {
+            // On a tab row the hover close button is an overlay at the
+            // trailing edge. Keep the clickable badge left of its hit box so
+            // a click on the badge cannot land on the invisible close button.
+            badge_el = badge_el.mr(px(crate::ui::tab_strip::MIN_TARGET + 12.));
+        }
+        if badge.waiting
+            && let Some(target) = waiting_target
+        {
+            badge_el = badge_el
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    cx.stop_propagation();
+                    let _ = this.select_agent_session(target, cx);
+                }));
+        }
+        badge_el.child(text).into_any_element()
+    }
+
+    fn virtual_session_status_dot(
+        &self,
+        status: VirtualSessionStatus,
+        surface: gpui::Hsla,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        let _ = cx;
+        let ink: gpui::Hsla = gpui::rgb(status.dot_rgb()).into();
+        let faded = status == VirtualSessionStatus::Running && !self.working_dot_on;
+        let fill = if faded {
+            surface.blend(ink.opacity(0.4))
+        } else {
+            ink
+        };
+        let hollow = status.hollow();
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(row_metrics::STATUS))
+            .child(
+                div()
+                    .size(px(ROW_STATUS_DOT))
+                    .rounded_full()
+                    .when(!hollow, |d| d.bg(fill))
+                    .when(hollow, |d| d.border_1().border_color(fill)),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn virtual_session_row(
+        &self,
+        summary: &AgentSessionSummary,
+        depth: usize,
+        has_children: bool,
+        collapsed: bool,
+        badge: Option<TabVirtualBadge>,
+        availability: AgentSessionLogAvailability,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = summary.id;
+        let sf = cx.global::<crate::ui::presets::Surfaces>().rail;
+        let is_selected = self.main_selection == MainSelection::AgentSession(id);
+        let ended = virtual_session_dimmed(summary);
+        let status = virtual_session_status(summary);
+        let avatar_agent = virtual_session_agent(summary);
+        let avatar_status = if ended { None } else { Some(summary.status) };
+        let title = clip_single_line(&summary.title, 120);
+        let action = virtual_session_action(summary);
+        let elapsed = virtual_session_elapsed_text(summary, now_ms);
+        let waiting = virtual_session_is_waiting(summary);
+        let selector = virtual_row_selector(summary);
+        let aria = SharedString::from(format!(
+            "{} {} — {}",
+            summary.agent,
+            title,
+            virtual_session_status_label(status)
+        ));
+        let row_surface: gpui::Hsla = if is_selected {
+            gpui::rgb(sf.selected).into()
+        } else {
+            gpui::rgb(sf.base).into()
+        };
+        // Standalone rows align with tab rows; each nested level adds one
+        // indent step under its parent.
+        let indent = 8. + depth as f32 * 14.;
+        let menu_summary = summary.clone();
+        let menu_app = cx.entity().downgrade();
+        let key = VirtualCollapseKey::Session(id);
+
+        let title_line = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .when(is_selected, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(title),
+            )
+            .when(waiting, |line| {
+                let amber: gpui::Hsla = gpui::rgb(
+                    crate::core::cli_agent::AgentStatus::Waiting
+                        .dot_rgb()
+                        .unwrap_or(0xF59E0B),
+                )
+                .into();
+                line.child(
+                    div()
+                        .id(SharedString::from(format!("agent-session-waiting-{id}")))
+                        .debug_selector(move || format!("agent-session-waiting-{id}"))
+                        .flex_shrink_0()
+                        .h(px(14.))
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(amber.opacity(0.16))
+                        .text_color(amber)
+                        .child(t(L10nKey::AgentSessionWaiting)),
+                )
+            })
+            .when_some(badge.filter(|b| b.count > 0), |line, b| {
+                line.child(self.parent_tab_virtual_badge(
+                    usize::MAX,
+                    b,
+                    Some(id),
+                    is_selected,
+                    false,
+                    cx,
+                ))
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(META_REM * 16.))
+                    .text_color(cx.theme().muted_foreground)
+                    .font_features(tabular())
+                    .child(elapsed),
+            );
+
+        let row = h_flex()
+            .id(SharedString::from(format!("agent-session-row-{id}")))
+            .debug_selector(move || selector.clone())
+            .role(gpui::Role::Button)
+            .aria_label(aria)
+            .aria_selected(is_selected)
+            .cursor_pointer()
+            .w_full()
+            .h(px(ROW_HEIGHT_TWO_LINE))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(row_metrics::GAP))
+            .pl(px(indent))
+            .pr(px(8.))
+            .rounded(crate::ui::rounding::ROW_RADIUS)
+            .when(is_selected, |s| {
+                s.bg(gpui::rgb(sf.selected))
+                    .text_color(gpui::rgb(sf.text_selected))
+            })
+            .when(!is_selected, |s| {
+                s.text_color(gpui::rgb(sf.text_resting))
+                    .hover(|s| s.bg(gpui::rgb(sf.hover)))
+            })
+            .when(ended, |s| s.opacity(0.55))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                cx.stop_propagation();
+                let _ = this.select_agent_session(id, cx);
+            }))
+            .when(has_children, |row| {
+                row.child(self.virtual_collapse_button(
+                    SharedString::from(format!("agent-session-toggle-{id}")),
+                    SharedString::from(format!("agent-session-toggle-{id}")),
+                    collapsed,
+                    key,
+                    cx,
+                ))
+            })
+            .child(self.tab_avatar_plain(
+                SharedString::from(format!("agent-session-avatar-{id}")),
+                avatar_agent,
+                avatar_status,
+                None,
+                row_metrics::AVATAR,
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(title_line)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(action),
+                    ),
+            )
+            .child(self.virtual_session_status_dot(status, row_surface, cx));
+
+        row.context_menu(move |menu, _window, cx| {
+            virtual_session_context_menu(menu, menu_summary.clone(), availability, &menu_app, cx)
+        })
+        .into_any_element()
+    }
+
     /// Rule 2: a tab whose cwd walks into a pinned folder joins that group.
     ///
     /// Run once per frame, before anything asks where a tab is drawn. Every
@@ -2862,6 +3984,53 @@ enum HeaderSlot {
     Pinned(usize),
     /// Slot `n` among the auto headers, below it.
     Auto(usize),
+}
+
+/// Stable test selector for a rendered virtual-session row, including whether
+/// it is dimmed as ended/lost.
+pub(crate) fn virtual_row_selector(summary: &AgentSessionSummary) -> String {
+    format!(
+        "agent-session-row-{}-{}",
+        summary.id,
+        if virtual_session_dimmed(summary) {
+            "ended"
+        } else {
+            "active"
+        }
+    )
+}
+
+fn virtual_session_context_menu(
+    menu: gpui_component::menu::PopupMenu,
+    summary: AgentSessionSummary,
+    availability: AgentSessionLogAvailability,
+    app: &gpui::WeakEntity<Tty7App>,
+    _cx: &gpui::App,
+) -> gpui_component::menu::PopupMenu {
+    let dismiss = virtual_dismiss_state(&summary, availability);
+    let dismiss_label = match dismiss {
+        VirtualDismissState::Enabled => L10nKey::Dismiss,
+        VirtualDismissState::Active => L10nKey::AgentSessionDismissActive,
+        VirtualDismissState::Offline => L10nKey::AgentSessionDismissOffline,
+        VirtualDismissState::Unsupported => L10nKey::AgentSessionDismissUnsupported,
+    };
+    let copy_id = summary.id.to_string();
+    let app = app.clone();
+    let id = summary.id;
+    menu.min_w(px(200.))
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuCopySessionId)).on_click(move |_, _window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_id.clone()));
+            }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t(dismiss_label))
+                .disabled(dismiss != VirtualDismissState::Enabled)
+                .on_click(move |_, _window, cx| {
+                    let _ = app.update(cx, |this, cx| this.dismiss_agent_session(id, cx));
+                }),
+        )
 }
 
 /// One item of a group header's menu, acting on the app when it is chosen.
@@ -3060,18 +4229,34 @@ fn reveal_shift(row: (Pixels, Pixels), lead: Pixels, view: (Pixels, Pixels)) -> 
 /// label on nothing. The same goes for a sidebar with no groups at all, which
 /// comes out as one headerless section holding every tab.
 fn sidebar_sections(keys: &[Option<GroupKey>], groups: &WorkspaceGroups) -> Vec<Section> {
+    sidebar_sections_with_virtual(keys, groups, &[])
+}
+
+/// Tab sections plus any group that exists only because virtual sessions
+/// resolve to it. Tab membership, ordering, and numbering are unchanged.
+fn sidebar_sections_with_virtual(
+    keys: &[Option<GroupKey>],
+    groups: &WorkspaceGroups,
+    virtual_keys: &[Option<GroupKey>],
+) -> Vec<Section> {
     let members = |key: &GroupKey| -> Vec<usize> {
         (0..keys.len())
             .filter(|&i| keys[i].as_ref() == Some(key))
             .collect()
     };
     let mut auto_order: Vec<&AutoKey> = Vec::new();
-    for k in keys.iter().flatten().filter_map(GroupKey::auto) {
+    for k in keys
+        .iter()
+        .chain(virtual_keys.iter())
+        .flatten()
+        .filter_map(GroupKey::auto)
+    {
         if !auto_order.contains(&k) {
             auto_order.push(k);
         }
     }
     let rest: Vec<usize> = (0..keys.len()).filter(|&i| keys[i].is_none()).collect();
+    let has_virtual_rest = virtual_keys.iter().any(Option::is_none);
     if groups.pinned.is_empty() && auto_order.is_empty() {
         return vec![Section {
             key: None,
@@ -3102,7 +4287,7 @@ fn sidebar_sections(keys: &[Option<GroupKey>], groups: &WorkspaceGroups) -> Vec<
             name: Some(name),
         }
     }));
-    if !rest.is_empty() {
+    if !rest.is_empty() || has_virtual_rest {
         sections.push(Section {
             key: None,
             name: (!auto_order.is_empty()).then(|| t(L10nKey::SidebarUngroupedGroup).to_string()),
@@ -3233,6 +4418,892 @@ fn git_click(
         let cwd = view.git_status_cwd()?.to_path_buf();
         Some((view.host_id(), cwd))
     })
+}
+
+#[cfg(test)]
+mod virtual_session_tests {
+    use super::*;
+    use crate::core::session::WorkspaceId;
+    #[cfg(unix)]
+    use crate::ui::app::test_window::harness_with_tabs;
+    #[cfg(unix)]
+    use crate::ui::host_ops::HostId;
+    #[cfg(unix)]
+    use crate::ui::local_link::LocalLink;
+    #[cfg(unix)]
+    use crate::ui::machine_mirror::MachineMirrors;
+    #[cfg(unix)]
+    use gpui::TestAppContext;
+    use tty7_core::core::agent_session::{
+        ReportedBy, SessionCapabilities, WaitingKind, WaitingSummary,
+    };
+    use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
+    #[cfg(unix)]
+    use tty7_core::core::machine::{Machine, Workspace};
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    fn repo(s: &str) -> Option<GroupKey> {
+        Some(GroupKey::Auto(AutoKey::Repo(p(s))))
+    }
+
+    fn sid(n: u128) -> AgentSessionId {
+        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+
+    fn summary(ws: WorkspaceId, n: u128) -> AgentSessionSummary {
+        AgentSessionSummary {
+            id: sid(n),
+            workspace: ws,
+            parent: None,
+            agent: "claude".into(),
+            title: format!("session {n}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at: 1_000 + n as u64,
+            started_at: None,
+            last_activity_at: 1_000 + n as u64,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision: 1,
+        }
+    }
+
+    fn placement<'a>(
+        placed: &'a [PlacedVirtualSession],
+        id: AgentSessionId,
+    ) -> &'a PlacedVirtualSession {
+        placed
+            .iter()
+            .find(|p| p.id == id)
+            .expect("session placed once")
+    }
+
+    #[test]
+    fn pane_children_nest_only_when_they_resolve_to_the_parent_tab_group() {
+        let ws = WorkspaceId::new();
+        let keys = vec![repo("/w/a"), repo("/w/b"), None];
+        let pane_tab = HashMap::from([(1, 0), (2, 1), (3, 2)]);
+        let groups = WorkspaceGroups::default();
+        let inherited = AgentSessionSummary {
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            ..summary(ws, 1)
+        };
+        let cross = AgentSessionSummary {
+            id: sid(2),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            project_root: Some("/w/b".into()),
+            group: Some(SessionGroup::Repo {
+                root: "/w/b".into(),
+            }),
+            ..summary(ws, 2)
+        };
+        let root = AgentSessionSummary {
+            id: sid(3),
+            project_root: Some("/w/a".into()),
+            ..summary(ws, 3)
+        };
+        let explicit_same = AgentSessionSummary {
+            id: sid(4),
+            parent: Some(ParentRef::Pane { pane: 2 }),
+            project_root: Some("/w/b".into()),
+            ..summary(ws, 4)
+        };
+        let closed_parent = AgentSessionSummary {
+            id: sid(5),
+            parent: Some(ParentRef::Pane { pane: 4 }),
+            project_root: Some("/w/a".into()),
+            ..summary(ws, 5)
+        };
+        let summaries = vec![inherited, cross, root, explicit_same, closed_parent];
+        let placed = place_virtual_sessions(&summaries, &keys, &pane_tab, &groups, true);
+
+        assert_eq!(
+            placement(&placed, sid(1)).group.as_ref(),
+            repo("/w/a").as_ref(),
+            "no explicit project/group inherits the parent tab's group"
+        );
+        assert_eq!(placement(&placed, sid(1)).parent, VirtualRowParent::Tab(0));
+        assert_eq!(
+            placement(&placed, sid(2)).group.as_ref(),
+            repo("/w/b").as_ref(),
+            "an explicit project resolves its own group"
+        );
+        assert_eq!(
+            placement(&placed, sid(2)).parent,
+            VirtualRowParent::Root,
+            "a different group stands alone"
+        );
+        assert_eq!(
+            placement(&placed, sid(3)).group.as_ref(),
+            repo("/w/a").as_ref()
+        );
+        assert_eq!(placement(&placed, sid(3)).parent, VirtualRowParent::Root);
+        assert_eq!(
+            placement(&placed, sid(4)).group.as_ref(),
+            repo("/w/b").as_ref()
+        );
+        assert_eq!(
+            placement(&placed, sid(4)).parent,
+            VirtualRowParent::Tab(1),
+            "a matching explicit group still nests under its parent tab"
+        );
+        assert_eq!(
+            placement(&placed, sid(5)).group.as_ref(),
+            repo("/w/a").as_ref()
+        );
+        assert_eq!(
+            placement(&placed, sid(5)).parent,
+            VirtualRowParent::Root,
+            "a closed parent tab leaves a standalone project row"
+        );
+    }
+
+    #[test]
+    fn virtual_children_nest_recursively_and_cross_group_or_cycles_stand_alone() {
+        let ws = WorkspaceId::new();
+        let keys = vec![repo("/w/a")];
+        let pane_tab = HashMap::from([(1, 0)]);
+        let groups = WorkspaceGroups::default();
+        let root = AgentSessionSummary {
+            id: sid(1),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            ..summary(ws, 1)
+        };
+        let child = AgentSessionSummary {
+            id: sid(2),
+            parent: Some(ParentRef::Session { id: root.id }),
+            ..summary(ws, 2)
+        };
+        let grandchild = AgentSessionSummary {
+            id: sid(3),
+            parent: Some(ParentRef::Session { id: child.id }),
+            ..summary(ws, 3)
+        };
+        let other_group = AgentSessionSummary {
+            id: sid(4),
+            parent: Some(ParentRef::Session { id: root.id }),
+            project_root: Some("/w/b".into()),
+            group: Some(SessionGroup::Repo {
+                root: "/w/b".into(),
+            }),
+            ..summary(ws, 4)
+        };
+        let missing_parent = AgentSessionSummary {
+            id: sid(5),
+            parent: Some(ParentRef::Session { id: sid(99) }),
+            ..summary(ws, 5)
+        };
+        let cycle_a = AgentSessionSummary {
+            id: sid(6),
+            parent: Some(ParentRef::Session { id: sid(7) }),
+            group: Some(SessionGroup::Repo {
+                root: "/w/a".into(),
+            }),
+            ..summary(ws, 6)
+        };
+        let cycle_b = AgentSessionSummary {
+            id: sid(7),
+            parent: Some(ParentRef::Session { id: sid(6) }),
+            group: Some(SessionGroup::Repo {
+                root: "/w/a".into(),
+            }),
+            ..summary(ws, 7)
+        };
+        let summaries = vec![
+            root,
+            child,
+            grandchild,
+            other_group,
+            missing_parent,
+            cycle_a,
+            cycle_b,
+        ];
+        let placed = place_virtual_sessions(&summaries, &keys, &pane_tab, &groups, true);
+
+        assert_eq!(placement(&placed, sid(1)).parent, VirtualRowParent::Tab(0));
+        assert_eq!(
+            placement(&placed, sid(2)).parent,
+            VirtualRowParent::Session(sid(1))
+        );
+        assert_eq!(
+            placement(&placed, sid(3)).parent,
+            VirtualRowParent::Session(sid(2))
+        );
+        assert_eq!(
+            placement(&placed, sid(4)).parent,
+            VirtualRowParent::Root,
+            "a child in another group is not nested under a virtual parent"
+        );
+        assert_eq!(
+            placement(&placed, sid(4)).group.as_ref(),
+            repo("/w/b").as_ref()
+        );
+        assert_eq!(
+            placement(&placed, sid(5)).parent,
+            VirtualRowParent::Root,
+            "a missing virtual parent falls back to a standalone row"
+        );
+        assert_eq!(placement(&placed, sid(6)).parent, VirtualRowParent::Root);
+        assert_eq!(
+            placement(&placed, sid(7)).parent,
+            VirtualRowParent::Root,
+            "cyclic parents never nest under each other"
+        );
+    }
+
+    #[test]
+    fn pinned_folder_and_snapshot_group_rules_follow_the_shared_placement() {
+        let ws = WorkspaceId::new();
+        let kept = PinnedGroup::folder(Path::new("/w/project"));
+        let kept_id = kept.id;
+        let mut groups = WorkspaceGroups::default();
+        groups.pinned.push(kept);
+        let keys = vec![Some(GroupKey::Pinned(kept_id))];
+        let pane_tab = HashMap::from([(1, 0)]);
+        let explicit_pinned = AgentSessionSummary {
+            id: sid(1),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            project_root: Some("/w/project".into()),
+            cwd: Some("/w/project/sub".into()),
+            group: Some(SessionGroup::Pinned { id: kept_id }),
+            ..summary(ws, 1)
+        };
+        let stale_pinned = AgentSessionSummary {
+            id: sid(2),
+            project_root: Some("/w/project".into()),
+            group: Some(SessionGroup::Pinned { id: GroupId::new() }),
+            ..summary(ws, 2)
+        };
+        let computed_from_folder = AgentSessionSummary {
+            id: sid(3),
+            project_root: Some("/w/project".into()),
+            cwd: Some("/w/project/sub".into()),
+            ..summary(ws, 3)
+        };
+        let ssh = AgentSessionSummary {
+            id: sid(4),
+            group: Some(SessionGroup::SshHost {
+                host: "me@box".into(),
+            }),
+            ..summary(ws, 4)
+        };
+        let summaries = vec![explicit_pinned, stale_pinned, computed_from_folder, ssh];
+        let placed = place_virtual_sessions(&summaries, &keys, &pane_tab, &groups, true);
+
+        assert_eq!(
+            placement(&placed, sid(1)).group,
+            Some(GroupKey::Pinned(kept_id))
+        );
+        assert_eq!(
+            placement(&placed, sid(1)).parent,
+            VirtualRowParent::Tab(0),
+            "the resolved pinned group matches the parent tab"
+        );
+        assert_eq!(
+            placement(&placed, sid(2)).group.as_ref(),
+            repo("/w/project").as_ref(),
+            "a deleted pinned id falls back to the auto repo group"
+        );
+        assert_eq!(
+            placement(&placed, sid(3)).group,
+            Some(GroupKey::Pinned(kept_id)),
+            "the pinned folder outranks the auto repo group"
+        );
+        assert_eq!(
+            placement(&placed, sid(4)).group,
+            Some(GroupKey::Auto(AutoKey::SshHost("me@box".into())))
+        );
+
+        let placed_no_auto = place_virtual_sessions(&summaries, &keys, &pane_tab, &groups, false);
+        assert_eq!(
+            placement(&placed_no_auto, sid(1)).group,
+            Some(GroupKey::Pinned(kept_id))
+        );
+        assert_eq!(placement(&placed_no_auto, sid(2)).group, None);
+        assert_eq!(placement(&placed_no_auto, sid(4)).group, None);
+    }
+
+    #[test]
+    fn virtual_only_groups_extend_the_sections_without_touching_tab_membership() {
+        let keys = vec![repo("/w/a"), repo("/w/a")];
+        let groups = WorkspaceGroups::default();
+        let virtual_keys = vec![repo("/w/b"), None];
+        let sections = sidebar_sections_with_virtual(&keys, &groups, &virtual_keys);
+        let shape: Vec<(Option<GroupKey>, Vec<usize>)> =
+            sections.into_iter().map(|s| (s.key, s.tabs)).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (repo("/w/a"), vec![0, 1]),
+                (repo("/w/b"), vec![]),
+                (None, vec![]),
+            ],
+            "the virtual-only group appends after existing groups; tab membership and order stay put"
+        );
+    }
+
+    #[test]
+    fn tab_badges_count_nested_descendants_and_carry_waiting_state() {
+        let ws = WorkspaceId::new();
+        let pane_tab = HashMap::from([(1, 0), (2, 1)]);
+        let root = AgentSessionSummary {
+            id: sid(1),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            ..summary(ws, 1)
+        };
+        let waiting_child = AgentSessionSummary {
+            id: sid(2),
+            parent: Some(ParentRef::Session { id: root.id }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("run command?".into()),
+                request_id: None,
+                since_ms: 5,
+            }),
+            ..summary(ws, 2)
+        };
+        let other_tab = AgentSessionSummary {
+            id: sid(3),
+            parent: Some(ParentRef::Pane { pane: 2 }),
+            ..summary(ws, 3)
+        };
+        let badges = tab_virtual_badges(&[root, waiting_child, other_tab], &pane_tab);
+        assert_eq!(
+            badges.get(&0),
+            Some(&TabVirtualBadge {
+                count: 2,
+                waiting: true
+            })
+        );
+        assert_eq!(
+            badges.get(&1),
+            Some(&TabVirtualBadge {
+                count: 1,
+                waiting: false
+            })
+        );
+    }
+
+    #[test]
+    fn tab_waiting_target_picks_the_longest_waiting_descendant() {
+        let ws = WorkspaceId::new();
+        let pane_tab = HashMap::from([(1, 0), (2, 1)]);
+        let waiting_a = AgentSessionSummary {
+            id: sid(1),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("newer".into()),
+                request_id: None,
+                since_ms: 50,
+            }),
+            ..summary(ws, 1)
+        };
+        let nested_oldest = AgentSessionSummary {
+            id: sid(2),
+            parent: Some(ParentRef::Session { id: waiting_a.id }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Question,
+                summary: Some("oldest".into()),
+                request_id: None,
+                since_ms: 20,
+            }),
+            ..summary(ws, 2)
+        };
+        let working = summary(ws, 3);
+        let other_tab = AgentSessionSummary {
+            id: sid(4),
+            parent: Some(ParentRef::Pane { pane: 2 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Input,
+                summary: Some("other".into()),
+                request_id: None,
+                since_ms: 5,
+            }),
+            ..summary(ws, 4)
+        };
+        let summaries = [waiting_a, nested_oldest, working, other_tab];
+        assert_eq!(tab_waiting_target(&summaries, &pane_tab, 0), Some(sid(2)));
+        assert_eq!(tab_waiting_target(&summaries, &pane_tab, 1), Some(sid(4)));
+        let targets = tab_virtual_waiting_targets(&summaries, &pane_tab);
+        assert_eq!(targets.get(&0), Some(&sid(2)));
+        assert_eq!(targets.get(&1), Some(&sid(4)));
+    }
+
+    #[test]
+    fn row_status_action_elapsed_and_dismiss_follow_the_contract() {
+        let ws = WorkspaceId::new();
+        let mut running = summary(ws, 1);
+        running.status = AgentStatus::Working;
+        running.started_at = Some(1_000);
+        running.current = Some("cargo test\nnext line".into());
+        assert_eq!(
+            virtual_session_status(&running),
+            VirtualSessionStatus::Running
+        );
+        assert_eq!(virtual_session_action(&running), "cargo test next line");
+        assert!(!virtual_session_dimmed(&running));
+        assert_eq!(virtual_session_elapsed_text(&running, 66_000), "1m 5s");
+        assert_eq!(
+            virtual_dismiss_state(&running, AgentSessionLogAvailability::Supported),
+            VirtualDismissState::Active
+        );
+
+        let mut waiting = summary(ws, 2);
+        waiting.status = AgentStatus::Waiting;
+        waiting.waiting = Some(WaitingSummary {
+            kind: WaitingKind::Question,
+            summary: Some("Which branch?".into()),
+            request_id: Some("req".into()),
+            since_ms: 9,
+        });
+        assert_eq!(
+            virtual_session_status(&waiting),
+            VirtualSessionStatus::Waiting
+        );
+        assert!(virtual_session_is_waiting(&waiting));
+        assert_eq!(virtual_session_action(&waiting), "Which branch?");
+        assert_eq!(
+            virtual_dismiss_state(&waiting, AgentSessionLogAvailability::Supported),
+            VirtualDismissState::Active
+        );
+
+        let mut ended = summary(ws, 3);
+        ended.phase = SessionPhase::Ended;
+        ended.status = AgentStatus::Done;
+        ended.outcome = Some(SessionOutcome::Failed);
+        ended.current = Some("stale action".into());
+        ended.started_at = Some(1_000);
+        ended.ended_at = Some(61_000);
+        assert_eq!(virtual_session_status(&ended), VirtualSessionStatus::Error);
+        assert_eq!(
+            virtual_session_action(&ended),
+            t(L10nKey::AgentSessionOutcomeFailed)
+        );
+        assert!(virtual_session_dimmed(&ended));
+        assert_eq!(virtual_session_elapsed_text(&ended, 999_999), "1m");
+        assert_eq!(
+            virtual_dismiss_state(&ended, AgentSessionLogAvailability::Supported),
+            VirtualDismissState::Enabled
+        );
+        assert_eq!(
+            virtual_dismiss_state(&ended, AgentSessionLogAvailability::Offline),
+            VirtualDismissState::Offline
+        );
+        assert_eq!(
+            virtual_dismiss_state(&ended, AgentSessionLogAvailability::Unsupported),
+            VirtualDismissState::Unsupported
+        );
+
+        let mut lost = summary(ws, 4);
+        lost.phase = SessionPhase::Lost;
+        lost.status = AgentStatus::Idle;
+        lost.started_at = Some(20_000);
+        lost.lost_at = Some(50_000);
+        assert_eq!(virtual_session_status(&lost), VirtualSessionStatus::Lost);
+        assert_eq!(
+            virtual_session_action(&lost),
+            t(L10nKey::AgentSessionPhaseLost)
+        );
+        assert!(virtual_session_dimmed(&lost));
+        assert_eq!(virtual_session_elapsed_text(&lost, 99_000), "30s");
+        assert_eq!(
+            virtual_dismiss_state(&lost, AgentSessionLogAvailability::Supported),
+            VirtualDismissState::Enabled
+        );
+
+        let mut succeeded = summary(ws, 5);
+        succeeded.phase = SessionPhase::Ended;
+        succeeded.outcome = Some(SessionOutcome::Succeeded);
+        assert_eq!(
+            virtual_session_status(&succeeded),
+            VirtualSessionStatus::Done
+        );
+        let mut cancelled = summary(ws, 6);
+        cancelled.phase = SessionPhase::Ended;
+        cancelled.outcome = Some(SessionOutcome::Cancelled);
+        assert_eq!(
+            virtual_session_status(&cancelled),
+            VirtualSessionStatus::Ended
+        );
+
+        assert_eq!(clip_single_line("a\nb\tc", 64), "a b c");
+        assert_eq!(clip_single_line("abcdef", 3), "abc…");
+        assert_eq!(
+            virtual_session_agent(&running),
+            CLIAgent::from_slug("claude")
+        );
+    }
+
+    #[test]
+    fn collapsed_parents_hide_their_virtual_descendants() {
+        let parent = sid(1);
+        let child = sid(2);
+        let grandchild = sid(3);
+        let roots = vec![parent];
+        let children = HashMap::from([(parent, vec![child]), (child, vec![grandchild])]);
+        let include = |_id| true;
+        assert_eq!(
+            flatten_virtual_rows(&roots, 0, &children, &HashSet::new(), &include),
+            vec![(parent, 0), (child, 1), (grandchild, 2)]
+        );
+        let collapsed = HashSet::from([VirtualCollapseKey::Session(parent)]);
+        assert_eq!(
+            flatten_virtual_rows(&roots, 0, &children, &collapsed, &include),
+            vec![(parent, 0)]
+        );
+        let collapsed_child = HashSet::from([VirtualCollapseKey::Session(child)]);
+        assert_eq!(
+            flatten_virtual_rows(&roots, 0, &children, &collapsed_child, &include),
+            vec![(parent, 0), (child, 1)]
+        );
+    }
+
+    #[cfg(unix)]
+    fn install_sessions(cx: &mut gpui::App, ws: WorkspaceId, sessions: Vec<AgentSessionSummary>) {
+        MachineMirrors::install(
+            cx,
+            HostId::LOCAL,
+            Machine {
+                workspaces: vec![Workspace {
+                    id: ws,
+                    agent_sessions: sessions,
+                    ..Workspace::default()
+                }],
+                panes: Vec::new(),
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    fn bounds(vcx: &mut gpui::VisualTestContext, selector: &str) -> Option<gpui::Bounds<Pixels>> {
+        vcx.debug_bounds(Box::leak(selector.to_string().into_boxed_str()))
+    }
+
+    #[cfg(unix)]
+    fn harness_with_virtuals(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Entity<Tty7App>,
+        gpui::VisualTestContext,
+        Vec<crate::daemon::transport::Stream>,
+        tempfile::TempDir,
+    ) {
+        let (app, mut vcx, streams) = harness_with_tabs(cx, 2);
+        let dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        (app, vcx, streams, dir)
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn virtual_rows_render_nested_under_their_tab_click_selects_and_collapse_works(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams, _dir) = harness_with_virtuals(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let parent = AgentSessionSummary {
+            id: sid(1),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            title: "fix sidebar".into(),
+            current: Some("cargo test".into()),
+            created_at: 10,
+            last_activity_at: 10,
+            ..summary(ws, 1)
+        };
+        let child = AgentSessionSummary {
+            id: sid(2),
+            parent: Some(ParentRef::Session { id: parent.id }),
+            title: "review tests".into(),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("run cargo test?".into()),
+                request_id: Some("req-1".into()),
+                since_ms: 30,
+            }),
+            created_at: 20,
+            last_activity_at: 20,
+            ..summary(ws, 2)
+        };
+        let ended = AgentSessionSummary {
+            id: sid(3),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            title: "old run".into(),
+            phase: SessionPhase::Ended,
+            status: AgentStatus::Done,
+            outcome: Some(SessionOutcome::Succeeded),
+            created_at: 30,
+            last_activity_at: 30,
+            ended_at: Some(40),
+            ..summary(ws, 3)
+        };
+        let all = vec![parent.clone(), child.clone(), ended.clone()];
+        vcx.update(|_, cx| install_sessions(cx, ws, all.clone()));
+        let focus = app.read_with(&vcx, |app, cx| match app.tabs[0].pane.leaves()[0].clone() {
+            crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+            _ => panic!("test pane is ready"),
+        });
+        app.update_in(&mut vcx, |_, window, cx| focus.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let parent_sel = virtual_row_selector(&parent);
+        let child_sel = virtual_row_selector(&child);
+        let ended_sel = virtual_row_selector(&ended);
+        let parent_bounds = bounds(&mut vcx, &parent_sel)
+            .unwrap_or_else(|| panic!("parent virtual row is drawn: {parent_sel}"));
+        let child_bounds = bounds(&mut vcx, &child_sel)
+            .unwrap_or_else(|| panic!("child virtual row is drawn: {child_sel}"));
+        let ended_bounds = bounds(&mut vcx, &ended_sel)
+            .unwrap_or_else(|| panic!("ended row is drawn dimmed: {ended_sel}"));
+        let tab_bounds = app.read_with(&vcx, |app, _| app.sidebar_slots.borrow()[0]);
+        assert!(
+            tab_bounds.size.height > px(0.),
+            "the parent tab's own row is still drawn"
+        );
+        assert!(
+            tab_bounds.origin.y < parent_bounds.origin.y,
+            "virtual children draw under their parent tab row"
+        );
+        assert!(parent_bounds.origin.y < child_bounds.origin.y);
+        assert!(child_bounds.origin.y < ended_bounds.origin.y);
+        assert!(
+            bounds(&mut vcx, &format!("agent-session-waiting-{}", child.id)).is_some(),
+            "the waiting child shows its amber Waiting badge"
+        );
+        assert!(
+            vcx.debug_bounds("sidebar-agent-waiting-badge-0").is_some(),
+            "the parent tab carries a waiting child badge"
+        );
+        assert!(
+            bounds(&mut vcx, &format!("agent-session-toggle-{}", parent.id)).is_some(),
+            "a virtual parent with children is collapsible"
+        );
+
+        // Folding the parent tab hides every nested virtual row.
+        let toggle = vcx
+            .debug_bounds("sidebar-agent-toggle-0")
+            .expect("parent tab has a virtual child toggle");
+        vcx.simulate_click(toggle.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(bounds(&mut vcx, &parent_sel).is_none());
+        assert!(bounds(&mut vcx, &child_sel).is_none());
+        assert!(bounds(&mut vcx, &ended_sel).is_none());
+        assert!(
+            vcx.debug_bounds("sidebar-agent-toggle-0").is_some(),
+            "the tab row itself stays on screen"
+        );
+        let toggle = vcx.debug_bounds("sidebar-agent-toggle-0").unwrap();
+        vcx.simulate_click(toggle.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(bounds(&mut vcx, &parent_sel).is_some());
+
+        // A virtual parent row folds its own subtree without hiding siblings
+        // or the parent tab row.
+        let session_toggle = bounds(&mut vcx, &format!("agent-session-toggle-{}", parent.id))
+            .expect("virtual parent toggle is drawn");
+        vcx.simulate_click(session_toggle.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(bounds(&mut vcx, &parent_sel).is_some());
+        assert!(bounds(&mut vcx, &child_sel).is_none());
+        assert!(bounds(&mut vcx, &ended_sel).is_some());
+        let session_toggle = bounds(&mut vcx, &format!("agent-session-toggle-{}", parent.id))
+            .expect("virtual parent toggle stays drawn");
+        vcx.simulate_click(session_toggle.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(bounds(&mut vcx, &child_sel).is_some());
+        let parent_bounds = bounds(&mut vcx, &parent_sel).expect("row is back");
+
+        // Clicking a virtual row selects only that session: no tab change, no
+        // focus theft, and the tab array stays exactly as it was.
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        vcx.simulate_click(parent_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(parent.id));
+            assert_eq!(app.selected_agent_session(), Some(parent.id));
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+            assert!(
+                focus.is_focused(window),
+                "clicking a virtual row keeps focus"
+            );
+            app.reset_agent_session_state(cx);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn parent_tab_waiting_badge_click_jumps_to_the_longest_waiting_child(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams, _dir) = harness_with_virtuals(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let younger = AgentSessionSummary {
+            id: sid(11),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Question,
+                summary: Some("newer question".into()),
+                request_id: Some("r-new".into()),
+                since_ms: 200,
+            }),
+            created_at: 200,
+            last_activity_at: 200,
+            ..summary(ws, 11)
+        };
+        let oldest = AgentSessionSummary {
+            id: sid(12),
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            status: AgentStatus::Waiting,
+            waiting: Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: Some("older question".into()),
+                request_id: Some("r-old".into()),
+                since_ms: 100,
+            }),
+            created_at: 100,
+            last_activity_at: 100,
+            ..summary(ws, 12)
+        };
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![younger, oldest.clone()]));
+        let focus = app.read_with(&vcx, |app, cx| match app.tabs[0].pane.leaves()[0].clone() {
+            crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+            _ => panic!("test pane is ready"),
+        });
+        app.update_in(&mut vcx, |_, window, cx| focus.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let badge = vcx
+            .debug_bounds("sidebar-agent-waiting-badge-0")
+            .expect("waiting parent tab badge is drawn");
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        vcx.simulate_click(badge.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(oldest.id));
+            assert_eq!(app.selected_agent_session(), Some(oldest.id));
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+            assert!(focus.is_focused(window), "badge click keeps terminal focus");
+            app.reset_agent_session_state(cx);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_virtual_only_workspace_opens_the_sidebar_without_tabs(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams, _dir) = harness_with_virtuals(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        app.update(&mut vcx, |app, cx| {
+            app.tabs.clear();
+            app.active = 0;
+            cx.notify();
+        });
+        let root = AgentSessionSummary {
+            id: sid(8),
+            project_root: Some("/w/only-virtual".into()),
+            title: "no tab work".into(),
+            ..summary(ws, 8)
+        };
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![root.clone()]));
+        vcx.background_executor.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(app.read_with(&vcx, |app, cx| app.sidebar_open(cx)));
+        let row = bounds(&mut vcx, &virtual_row_selector(&root))
+            .expect("a workspace with only virtual sessions still draws its sidebar row");
+        vcx.simulate_click(row.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, _window, cx| {
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(root.id));
+            assert_eq!(app.selected_agent_session(), Some(root.id));
+            assert!(app.tabs.is_empty());
+            app.reset_agent_session_state(cx);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_virtual_only_project_group_renders_without_changing_tab_rows(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams, _dir) = harness_with_virtuals(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let root = AgentSessionSummary {
+            id: sid(9),
+            project_root: Some("/w/only-virtual".into()),
+            title: "standalone work".into(),
+            ..summary(ws, 9)
+        };
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![root.clone()]));
+        vcx.background_executor.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            bounds(&mut vcx, &virtual_row_selector(&root)).is_some(),
+            "a project group with no tabs still draws its virtual row"
+        );
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.tabs.len(), 2);
+            assert!(
+                app.sidebar_slots.borrow()[0].size.height > px(0.),
+                "the unrelated tab rows remain drawn"
+            );
+        });
+    }
 }
 
 #[cfg(test)]

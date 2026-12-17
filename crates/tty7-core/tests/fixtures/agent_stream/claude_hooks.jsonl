@@ -1,0 +1,11 @@
+{"type":"system","subtype":"init","cwd":"/workspace/demo","session_id":"claude-hook-001","CLAUDE_PID":4242}
+{"hook_event_name":"UserPromptSubmit","prompt":"Use a subagent","session_id":"claude-hook-001","CLAUDE_PID":4242}
+{"type":"user","message":{"role":"user","content":"Use a subagent"},"session_id":"claude-hook-001"}
+{"hook_event_name":"SubagentStart","session_id":"claude-hook-001","agent_id":"agent-001","agent_type":"Explore","cwd":"/workspace/demo","CLAUDE_PID":4242}
+{"hook_event_name":"PreToolUse","session_id":"claude-hook-001","agent_id":"agent-001","isSidechain":true,"tool_name":"Read","tool_input":{"file_path":"/workspace/demo/src/lib.rs"},"tool_use_id":"toolu_child_1","CLAUDE_PID":4242}
+{"hook_event_name":"PostToolUse","session_id":"claude-hook-001","agent_id":"agent-001","isSidechain":true,"tool_name":"Read","tool_use_id":"toolu_child_1","tool_response":"pub fn demo() {}","CLAUDE_PID":4242}
+{"type":"assistant","isSidechain":true,"agent_id":"agent-001","message":{"role":"assistant","content":[{"type":"thinking","text":"hidden"},{"type":"text","text":"Subagent reply"}]},"session_id":"claude-hook-001"}
+{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"ignored sidechain without id"}]},"session_id":"claude-hook-001"}
+{"hook_event_name":"PermissionRequest","session_id":"claude-hook-001","agent_id":"agent-001","isSidechain":true,"tool_name":"Bash","tool_input":{"command":"rm -rf /workspace/demo/old"},"tool_use_id":"toolu_child_2","CLAUDE_PID":4242}
+{"hook_event_name":"SubagentStop","session_id":"claude-hook-001","agent_id":"agent-001","CLAUDE_PID":4242}
+{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"claude-hook-001"}

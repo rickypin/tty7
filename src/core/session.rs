@@ -1,3 +1,4 @@
+pub use tty7_core::core::agent_session::{AgentSessionId, AgentSessionSummary};
 pub use tty7_core::core::session::{
     RemoteRef, RemoteTarget, Session, SessionAxis, SessionPane, SessionTab, WindowView,
     WindowViews, WorkspaceId,
@@ -185,6 +186,63 @@ impl WorkspaceStore {
 
     pub fn remote_ref(cx: &gpui::App, id: WorkspaceId) -> Option<RemoteRef> {
         Self::all(cx).get(id).and_then(|w| w.host.clone())
+    }
+
+    /// The workspace id a client workspace has on its machine: the remote
+    /// workspace id for a remote view, and the view's own id locally.
+    pub fn machine_workspace(cx: &gpui::App, id: WorkspaceId) -> WorkspaceId {
+        Self::all(cx)
+            .get(id)
+            .and_then(|w| w.host.as_ref())
+            .map(|r| r.workspace)
+            .unwrap_or(id)
+    }
+
+    /// Virtual-session summaries for `id` as the mirror of its machine holds
+    /// them. Gated on the negotiated `agent-sessions` feature: an old daemon
+    /// or unfeatured peer degrades to an empty list without issuing a request.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn agent_sessions(cx: &gpui::App, id: WorkspaceId) -> Vec<AgentSessionSummary> {
+        if !crate::ui::tree_sync::supports_agent_sessions_on(cx, id) {
+            return Vec::new();
+        }
+        let mut sessions = Self::agent_sessions_in_mirror(cx, id);
+        sessions.sort_by_key(|summary| (summary.created_at, summary.id));
+        sessions
+    }
+
+    /// The same summaries without the feature check, for the selection layer
+    /// and tests that validate an id against the mirrored tree.
+    pub(crate) fn agent_sessions_in_mirror(
+        cx: &gpui::App,
+        id: WorkspaceId,
+    ) -> Vec<AgentSessionSummary> {
+        let host = Self::host_of(cx, id);
+        let machine_ws = Self::machine_workspace(cx, id);
+        crate::ui::machine_mirror::MachineMirrors::workspace_agent_sessions(cx, host, machine_ws)
+            .to_vec()
+    }
+
+    pub(crate) fn agent_session_in_mirror(
+        cx: &gpui::App,
+        id: WorkspaceId,
+        session_id: AgentSessionId,
+    ) -> Option<AgentSessionSummary> {
+        Self::agent_sessions_in_mirror(cx, id)
+            .into_iter()
+            .find(|summary| summary.id == session_id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn agent_session(
+        cx: &gpui::App,
+        id: WorkspaceId,
+        session_id: AgentSessionId,
+    ) -> Option<AgentSessionSummary> {
+        if !crate::ui::tree_sync::supports_agent_sessions_on(cx, id) {
+            return None;
+        }
+        Self::agent_session_in_mirror(cx, id, session_id)
     }
 
     pub fn machine_is_connected(cx: &mut gpui::App, id: WorkspaceId) -> bool {

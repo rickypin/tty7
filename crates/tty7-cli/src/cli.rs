@@ -118,6 +118,18 @@ pub enum Command {
     Agents,
 
     #[command(
+        subcommand,
+        about = "Virtual agent sessions: report, inspect, log, and dismiss them"
+    )]
+    AgentSession(AgentSessionCmd),
+
+    #[command(
+        about = "Wrap a headless command as a virtual agent session, transparently: \
+                 stdout/stderr and exit status pass through"
+    )]
+    Trace(TraceArgs),
+
+    #[command(
         about = "Block until a pane's agent needs input, finishes its turn, or the pane \
                  exits — the orchestration primitive: `tty7 wait %3 && tty7 capture %3 --plain`"
     )]
@@ -433,6 +445,387 @@ pub struct WaitArgs {
         help = "Poll every this many milliseconds"
     )]
     pub interval: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "auto",
+        help = "auto | generic | pi | claude | codex | gemini | qwen | opencode | <other \
+                slug>; auto detects the wrapped command, otherwise falls back to generic"
+    )]
+    pub agent: String,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "generic | pi | claude | codex | gemini | qwen | opencode; overrides the \
+                adapter chosen from --agent"
+    )]
+    pub adapter: Option<TraceAdapterArg>,
+
+    #[arg(
+        long = "name",
+        visible_alias = "title",
+        value_name = "TITLE",
+        help = "Human title for the session"
+    )]
+    pub name: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "REF",
+        help = "Parent: %N or N for a pane, or an agent-session UUID"
+    )]
+    pub parent: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "UUID",
+        help = "Shorthand for a virtual-session parent"
+    )]
+    pub session: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Explicit project root for the session"
+    )]
+    pub project: Option<String>,
+
+    #[arg(
+        long = "workspace",
+        visible_alias = "ws",
+        value_name = "ID",
+        help = "Workspace for the session"
+    )]
+    pub workspace: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Explicit concurrency token; defaults to a fresh per-invocation token"
+    )]
+    pub instance: Option<String>,
+
+    #[arg(
+        long = "external-id",
+        value_name = "ID",
+        help = "Native host session id"
+    )]
+    pub external_id: Option<String>,
+
+    #[arg(
+        long = "external-sub-id",
+        value_name = "ID",
+        help = "Native host subagent id"
+    )]
+    pub external_sub_id: Option<String>,
+
+    #[arg(long, help = "Mark the session resumable")]
+    pub resumable: bool,
+
+    #[arg(
+        last = true,
+        required = true,
+        value_name = "CMD",
+        help = "The command to wrap, after `--`: tty7 trace -- pi -p --mode json ..."
+    )]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TraceAdapterArg {
+    Generic,
+    Pi,
+    Claude,
+    Codex,
+    Gemini,
+    Qwen,
+    #[value(name = "opencode")]
+    OpenCode,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentSessionCmd {
+    #[command(about = "Start (or reattach) a virtual agent session and print its id")]
+    Start(AgentSessionStartArgs),
+
+    #[command(about = "Report one normalized event for a virtual agent session")]
+    Event(AgentSessionEventArgs),
+
+    #[command(about = "Report the end of a virtual agent session")]
+    End(AgentSessionEndArgs),
+
+    #[command(about = "List virtual agent sessions from the machine tree")]
+    Ls(AgentSessionLsArgs),
+
+    #[command(about = "Show one virtual agent session")]
+    Show(AgentSessionShowArgs),
+
+    #[command(about = "Read one virtual agent session's in-memory event log or local history")]
+    Log(AgentSessionLogArgs),
+
+    #[command(about = "Open a new real pane that resumes a resumable virtual session")]
+    Resume(AgentSessionActionArgs),
+
+    #[command(about = "Open a new real pane that forks a resumable virtual session")]
+    Fork(AgentSessionActionArgs),
+
+    #[command(about = "Dismiss an ended or lost virtual agent session")]
+    Dismiss(AgentSessionDismissArgs),
+
+    #[command(about = "Queue raw text for a virtual session's host input channel")]
+    Input(AgentSessionInputArgs),
+
+    #[command(about = "Read the queued/accepted/expired state of submitted input")]
+    InputStatus(AgentSessionInputStatusArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionStartArgs {
+    #[arg(
+        long,
+        value_name = "SLUG",
+        help = "Agent key (aliases normalize canonically)"
+    )]
+    pub agent: String,
+
+    #[arg(
+        long = "name",
+        visible_alias = "title",
+        value_name = "TITLE",
+        help = "Human title for the session"
+    )]
+    pub name: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "REF",
+        help = "Parent: %N or N for a pane, or an agent-session UUID"
+    )]
+    pub parent: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "UUID",
+        help = "Shorthand for a virtual-session parent"
+    )]
+    pub session: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Explicit project root for the session"
+    )]
+    pub project: Option<String>,
+
+    #[arg(
+        long = "workspace",
+        visible_alias = "ws",
+        value_name = "ID",
+        help = "Workspace for the session"
+    )]
+    pub workspace: Option<String>,
+
+    #[arg(long, value_name = "DIR", help = "Working directory to record")]
+    pub cwd: Option<String>,
+
+    #[arg(
+        long = "external-id",
+        value_name = "ID",
+        help = "Native host session id"
+    )]
+    pub external_id: Option<String>,
+
+    #[arg(
+        long = "external-sub-id",
+        value_name = "ID",
+        help = "Native host subagent id"
+    )]
+    pub external_sub_id: Option<String>,
+
+    #[arg(long, value_name = "ID", help = "Explicit concurrency token")]
+    pub instance: Option<String>,
+
+    #[arg(long, help = "Mark the session resumable")]
+    pub resumable: bool,
+
+    #[arg(
+        long = "reported-by",
+        value_name = "SOURCE",
+        help = "trace | hook | explicit (default explicit)"
+    )]
+    pub reported_by: Option<ReportedByArg>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionEventArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(value_name = "KIND")]
+    pub kind: AgentSessionEventArg,
+
+    #[arg(long, value_name = "TEXT", help = "Prompt or reply text")]
+    pub text: Option<String>,
+
+    #[arg(long, value_name = "PHASE", help = "Activity phase: start | end")]
+    pub phase: Option<ActivityPhaseArg>,
+
+    #[arg(long, value_name = "NAME", help = "Activity tool name")]
+    pub tool: Option<String>,
+
+    #[arg(long, value_name = "TEXT", help = "Activity or waiting summary")]
+    pub summary: Option<String>,
+
+    #[arg(
+        long = "waiting-kind",
+        value_name = "KIND",
+        help = "permission | question | input | other"
+    )]
+    pub waiting_kind: Option<WaitingKindArg>,
+
+    #[arg(long = "request-id", value_name = "ID", help = "Waiting request id")]
+    pub request_id: Option<String>,
+
+    #[arg(long, value_name = "TEXT", help = "Error message")]
+    pub message: Option<String>,
+
+    #[arg(long, value_name = "OUTCOME", help = "End outcome (default unknown)")]
+    pub outcome: Option<OutcomeArg>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionEndArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(long, value_name = "OUTCOME", help = "End outcome (default unknown)")]
+    pub outcome: Option<OutcomeArg>,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "Optional error message recorded before End"
+    )]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionLsArgs {
+    #[arg(
+        long = "workspace",
+        visible_alias = "ws",
+        value_name = "ID",
+        help = "Only sessions in this workspace"
+    )]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionShowArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionLogArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Newest N entries (1..=200); all when omitted"
+    )]
+    pub limit: Option<u32>,
+
+    #[arg(
+        long,
+        visible_alias = "history",
+        help = "Read the bounded local history file instead of the daemon's in-memory ring"
+    )]
+    pub local: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionActionArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionDismissArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionInputArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "Raw text to queue; reads stdin when omitted"
+    )]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSessionInputStatusArgs {
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[arg(value_name = "MESSAGE_ID")]
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AgentSessionEventArg {
+    Start,
+    Prompt,
+    Activity,
+    Waiting,
+    Reply,
+    #[value(name = "turn-done")]
+    TurnDone,
+    Error,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ActivityPhaseArg {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum WaitingKindArg {
+    Permission,
+    Question,
+    Input,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OutcomeArg {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReportedByArg {
+    Trace,
+    Hook,
+    Explicit,
 }
 
 #[derive(Debug, Args)]
@@ -1177,6 +1570,218 @@ mod tests {
             vec!["tty7", "send", "%3", "text", "--stdin"],
             vec!["tty7", "send", "%3", "text", "--from-file", "f"],
             vec!["tty7", "send", "%3", "--stdin", "--from-file", "f"],
+        ] {
+            let err = Cli::try_parse_from(&bad).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");
+        }
+    }
+
+    #[test]
+    fn agent_session_verbs_parse_with_their_flags_and_aliases() {
+        let Some(Command::AgentSession(AgentSessionCmd::Start(start))) = parse(&[
+            "tty7",
+            "agent-session",
+            "start",
+            "--agent",
+            "Claude-Code",
+            "--title",
+            "fix parser",
+            "--parent",
+            "%7",
+            "--project",
+            "/tmp/proj",
+            "--ws",
+            "api",
+            "--cwd",
+            "/tmp/work",
+            "--external-id",
+            "ext-1",
+            "--external-sub-id",
+            "sub-1",
+            "--instance",
+            "inst-1",
+            "--resumable",
+            "--reported-by",
+            "trace",
+        ])
+        .command
+        else {
+            panic!("agent-session start did not parse");
+        };
+        assert_eq!(start.agent, "Claude-Code");
+        assert_eq!(start.name.as_deref(), Some("fix parser"));
+        assert_eq!(start.parent.as_deref(), Some("%7"));
+        assert_eq!(start.project.as_deref(), Some("/tmp/proj"));
+        assert_eq!(start.workspace.as_deref(), Some("api"));
+        assert_eq!(start.cwd.as_deref(), Some("/tmp/work"));
+        assert_eq!(start.external_id.as_deref(), Some("ext-1"));
+        assert_eq!(start.external_sub_id.as_deref(), Some("sub-1"));
+        assert_eq!(start.instance.as_deref(), Some("inst-1"));
+        assert!(start.resumable);
+        assert!(matches!(start.reported_by, Some(ReportedByArg::Trace)));
+
+        let Some(Command::AgentSession(AgentSessionCmd::Event(event))) = parse(&[
+            "tty7",
+            "agent-session",
+            "event",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "waiting",
+            "--waiting-kind",
+            "permission",
+            "--summary",
+            "Bash: ls",
+            "--request-id",
+            "r1",
+        ])
+        .command
+        else {
+            panic!("agent-session event did not parse");
+        };
+        assert_eq!(event.kind, AgentSessionEventArg::Waiting);
+        assert_eq!(event.waiting_kind, Some(WaitingKindArg::Permission));
+        assert_eq!(event.summary.as_deref(), Some("Bash: ls"));
+        assert_eq!(event.request_id.as_deref(), Some("r1"));
+
+        let Some(Command::AgentSession(AgentSessionCmd::Event(event))) = parse(&[
+            "tty7",
+            "agent-session",
+            "event",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "turn-done",
+        ])
+        .command
+        else {
+            panic!("agent-session event turn-done did not parse");
+        };
+        assert_eq!(event.kind, AgentSessionEventArg::TurnDone);
+
+        let Some(Command::AgentSession(AgentSessionCmd::End(end))) = parse(&[
+            "tty7",
+            "agent-session",
+            "end",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "--outcome",
+            "cancelled",
+            "--message",
+            "interrupted",
+        ])
+        .command
+        else {
+            panic!("agent-session end did not parse");
+        };
+        assert!(matches!(end.outcome, Some(OutcomeArg::Cancelled)));
+        assert_eq!(end.message.as_deref(), Some("interrupted"));
+
+        let Some(Command::AgentSession(AgentSessionCmd::Ls(ls))) =
+            parse(&["tty7", "agent-session", "ls", "--workspace", "api"]).command
+        else {
+            panic!("agent-session ls did not parse");
+        };
+        assert_eq!(ls.workspace.as_deref(), Some("api"));
+
+        let Some(Command::AgentSession(AgentSessionCmd::Log(log))) = parse(&[
+            "tty7",
+            "agent-session",
+            "log",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "--limit",
+            "20",
+        ])
+        .command
+        else {
+            panic!("agent-session log did not parse");
+        };
+        assert_eq!(log.limit, Some(20));
+
+        assert!(matches!(
+            parse(&["tty7", "agent-session", "show", "id"]).command,
+            Some(Command::AgentSession(AgentSessionCmd::Show(_)))
+        ));
+        assert!(matches!(
+            parse(&["tty7", "agent-session", "dismiss", "id"]).command,
+            Some(Command::AgentSession(AgentSessionCmd::Dismiss(_)))
+        ));
+        for bad in [
+            vec!["tty7", "agent-session", "start"],
+            vec!["tty7", "agent-session", "event", "id", "bogus"],
+            vec![
+                "tty7",
+                "agent-session",
+                "start",
+                "--agent",
+                "x",
+                "--reported-by",
+                "bogus",
+            ],
+        ] {
+            let err = Cli::try_parse_from(&bad).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");
+        }
+    }
+
+    #[test]
+    fn trace_takes_options_then_the_command_after_a_separator() {
+        let Some(Command::Trace(trace)) = parse(&[
+            "tty7",
+            "trace",
+            "--agent",
+            "auto",
+            "--adapter",
+            "generic",
+            "--title",
+            "run it",
+            "--parent",
+            "%3",
+            "--project",
+            "/tmp/p",
+            "--ws",
+            "api",
+            "--instance",
+            "i",
+            "--external-id",
+            "e",
+            "--external-sub-id",
+            "s",
+            "--resumable",
+            "--",
+            "pi",
+            "--mode",
+            "json",
+        ])
+        .command
+        else {
+            panic!("trace did not parse");
+        };
+        assert_eq!(trace.agent, "auto");
+        assert!(matches!(trace.adapter, Some(TraceAdapterArg::Generic)));
+        assert_eq!(trace.name.as_deref(), Some("run it"));
+        assert_eq!(trace.parent.as_deref(), Some("%3"));
+        assert_eq!(trace.project.as_deref(), Some("/tmp/p"));
+        assert_eq!(trace.workspace.as_deref(), Some("api"));
+        assert_eq!(trace.instance.as_deref(), Some("i"));
+        assert_eq!(trace.external_id.as_deref(), Some("e"));
+        assert_eq!(trace.external_sub_id.as_deref(), Some("s"));
+        assert!(trace.resumable);
+        assert_eq!(trace.cmd, ["pi", "--mode", "json"]);
+
+        let Some(Command::Trace(trace)) =
+            parse(&["tty7", "trace", "--", "echo", "--agent"]).command
+        else {
+            panic!("trace did not parse");
+        };
+        assert_eq!(trace.agent, "auto", "default is auto");
+        assert!(trace.adapter.is_none());
+        assert_eq!(
+            trace.cmd,
+            ["echo", "--agent"],
+            "flags after `--` belong to the child"
+        );
+
+        for bad in [
+            vec!["tty7", "trace"],
+            vec!["tty7", "trace", "--"],
+            vec!["tty7", "trace", "echo", "hi"],
+            vec!["tty7", "trace", "--adapter", "bogus", "--", "echo"],
         ] {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");

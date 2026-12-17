@@ -15,7 +15,8 @@ use crate::core::config::{
     ShellConfig, TabBarPosition, WindowBackdrop,
 };
 use crate::core::session::{
-    Session, SessionAxis, SessionPane, SessionTab, WorkspaceId, WorkspaceStore,
+    AgentSessionId, AgentSessionSummary, Session, SessionAxis, SessionPane, SessionTab,
+    WorkspaceId, WorkspaceStore,
 };
 use crate::core::shells::ShellInventory;
 use crate::core::ssh_config;
@@ -23,6 +24,11 @@ use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::daemon::protocol::{RemoteKind, ShellSpec, ssh_option_takes_value};
 use crate::daemon::spawn::DaemonMismatch;
 use crate::terminal::view::{ChildExited, TerminalView};
+use crate::ui::agent_session_attention::WaitingNotificationBackend as _;
+use crate::ui::agent_session_data::{
+    AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
+    AgentSessionLogRequest,
+};
 use crate::ui::forwards::{ForwardFields, added_forward, rule_of};
 use crate::ui::host_registry::HostId;
 use crate::ui::i18n::{L10nKey, set_locale, t, t_fmt, t_plural};
@@ -1011,9 +1017,48 @@ pub(crate) struct LoopbackForwardPanelState {
     pub(crate) mf_advanced: bool,
 }
 
+/// What the main view is showing. A virtual agent session is never a tab:
+/// selecting one leaves the tab array and `active` untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MainSelection {
+    #[default]
+    Tab,
+    AgentSession(AgentSessionId),
+}
+
 pub struct Tty7App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
+    /// Tab or virtual-session selection, kept apart from `active` so a virtual
+    /// session never enters the tab strip, Alt+N, or `@N`.
+    pub(crate) main_selection: MainSelection,
+    /// Debounced virtual-session log fetch state and bounded cache.
+    pub(crate) agent_session_logs: crate::ui::agent_session_data::AgentSessionLogController,
+    /// Per-window Waiting episode dedup and attention state for virtual
+    /// sessions. Pure state; the backend below is pluggable for tests.
+    pub(crate) agent_session_attention:
+        crate::ui::agent_session_attention::AgentSessionAttentionState,
+    #[cfg(test)]
+    agent_session_notifications:
+        crate::ui::agent_session_attention::RecordingWaitingNotificationBackend,
+    #[cfg(not(test))]
+    agent_session_notifications:
+        crate::ui::agent_session_attention::DesktopWaitingNotificationBackend,
+    /// Whether this window is active right now, for the existing NotifyMode
+    /// policy on virtual Waiting notifications.
+    window_active: Cell<bool>,
+    /// One in-flight/acknowledged decision reply for the selected detail view.
+    pub(crate) agent_session_decisions:
+        crate::ui::agent_session_data::AgentSessionDecisionController,
+    /// Draft text for the optional virtual-session input channel. Created with
+    /// the window so it can render but is never focused automatically.
+    pub(crate) agent_session_input: Entity<InputState>,
+    /// Selected-session input submission/status state.
+    pub(crate) agent_session_input_ui: crate::ui::agent_session_input::AgentSessionInputUiState,
+    /// A draft from a session that was left/ended/removed is cleared at the
+    /// next render or before another session can submit it.
+    pub(crate) agent_session_input_clear_pending: bool,
+    _agent_session_input_sub: Subscription,
     /// Hands out `Tab::last_used` stamps. A counter rather than a clock so two
     /// activations in the same second still order.
     tab_use_seq: std::cell::Cell<u64>,
@@ -1111,6 +1156,8 @@ pub struct Tty7App {
     pub(crate) right_panel_tab: RightPanelTab,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) sidebar_scroll: gpui::ScrollHandle,
+    /// Scroll position for the read-only virtual-session activity timeline.
+    pub(crate) agent_session_scroll: gpui::ScrollHandle,
     /// The tab whose sidebar row is brought into view the next time it is
     /// drawn. Read by the row, not by `activate`: a new tab has no row yet,
     /// and the list's children are groups, so a tab index is no child index.
@@ -1157,6 +1204,10 @@ pub struct Tty7App {
     /// there leaves its pinned group, and an auto group's header lifted
     /// above it is pinned.
     pub(crate) sidebar_divider: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Pinned virtual-session subtrees folded shut in this window. Keyed by
+    /// the parent tab or virtual session, never persisted in the machine tree.
+    pub(crate) sidebar_virtual_collapsed:
+        RefCell<std::collections::HashSet<crate::ui::tab_sidebar::VirtualCollapseKey>>,
     /// This workspace's pinned groups and folds, as the machine tree holds
     /// them. Adopted from every pull and every `GroupsChanged`, and pushed
     /// back as one `WorkspaceSetGroups` whenever this window edits it.
@@ -1654,6 +1705,7 @@ impl Tty7App {
             let _ = this.update(cx, |this, cx| this.dismiss_mod_hint(cx));
         });
         let activation_watch = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active.set(window.is_window_active());
             this.dismiss_mod_hint(cx);
             this.set_link_modifier(false, cx);
             // A modifier released over another window never reports here, so a
@@ -1734,6 +1786,19 @@ impl Tty7App {
                 cx.notify();
             }
         });
+        let agent_session_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(crate::ui::i18n::L10nKey::AgentSessionInputPlaceholder))
+        });
+        let agent_session_input_sub = cx.subscribe_in(
+            &agent_session_input,
+            window,
+            |this, _input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.submit_agent_session_input(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
         // The Files tab's one field drives both of its searches: names here,
         // and what the files say through the content search.
         let panel_search =
@@ -1741,6 +1806,20 @@ impl Tty7App {
         let mut app = Self {
             tabs,
             active,
+            main_selection: MainSelection::Tab,
+            agent_session_logs: Default::default(),
+            agent_session_attention: Default::default(),
+            #[cfg(test)]
+            agent_session_notifications: Default::default(),
+            #[cfg(not(test))]
+            agent_session_notifications:
+                crate::ui::agent_session_attention::DesktopWaitingNotificationBackend,
+            window_active: Cell::new(window.is_window_active()),
+            agent_session_decisions: Default::default(),
+            agent_session_input,
+            agent_session_input_ui: Default::default(),
+            agent_session_input_clear_pending: false,
+            _agent_session_input_sub: agent_session_input_sub,
             tab_use_seq: std::cell::Cell::new(0),
             pending_tab: None,
             font_size,
@@ -1818,6 +1897,7 @@ impl Tty7App {
             right_panel_tab,
             sidebar_collapsed,
             sidebar_scroll: gpui::ScrollHandle::new(),
+            agent_session_scroll: gpui::ScrollHandle::new(),
             sidebar_reveal: Rc::new(Cell::new(None)),
             reorder: Rc::new(RefCell::new(None)),
             pane_hover: Rc::new(Cell::new(None)),
@@ -1828,6 +1908,7 @@ impl Tty7App {
             sidebar_slots: Rc::new(RefCell::new(Vec::new())),
             sidebar_group_slots: Rc::new(RefCell::new(Vec::new())),
             sidebar_divider: Rc::new(Cell::new(None)),
+            sidebar_virtual_collapsed: RefCell::new(std::collections::HashSet::new()),
             sidebar_groups: Default::default(),
             pane_area: Rc::new(Cell::new(None)),
             sidebar_search,
@@ -1856,6 +1937,7 @@ impl Tty7App {
             crate::ui::tray::init(cx);
         }
         app.refresh_shells(cx);
+        app.prime_agent_session_attention(cx);
         // Backstop for every other way a window goes away (a workspace
         // closed from elsewhere): its language-server documents go with it.
         let app_id = cx.entity_id();
@@ -2213,12 +2295,531 @@ impl Tty7App {
         }
         self.tabs = tabs;
         self.active = active;
+        self.main_selection = MainSelection::Tab;
+        self.agent_session_logs.reset();
+        self.agent_session_attention.clear();
+        self.prime_agent_session_attention(cx);
+        if self.agent_session_input_ui.session_id().is_some() {
+            self.agent_session_input_clear_pending = true;
+        }
+        self.agent_session_input_ui.reset();
+        self.agent_session_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        self.agent_session_decisions.reset();
         self.maximized = None;
         self.wake_active_if_asleep(window, cx);
         self.save_session(cx);
         crate::ui::windows::refresh_menu(cx);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn main_selection(&self) -> MainSelection {
+        self.main_selection
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn selected_agent_session(&self) -> Option<AgentSessionId> {
+        match self.main_selection {
+            MainSelection::Tab => None,
+            MainSelection::AgentSession(id) => Some(id),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn agent_session_log_status(
+        &self,
+    ) -> &crate::ui::agent_session_data::AgentSessionLogStatus {
+        self.agent_session_logs.status()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cached_agent_session_log(
+        &self,
+        id: AgentSessionId,
+    ) -> Option<&crate::ui::agent_session_data::CachedAgentSessionLog> {
+        self.agent_session_logs.cached_log(id)
+    }
+
+    /// Whether virtual-session logs may be fetched right now. The feature must
+    /// have been negotiated and a remote workspace must be attached and have
+    /// synced since it was last offline; an old daemon therefore degrades to
+    /// Unsupported and gets no new request.
+    pub(crate) fn agent_session_log_availability(&self, cx: &App) -> AgentSessionLogAvailability {
+        if !crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace) {
+            return AgentSessionLogAvailability::Unsupported;
+        }
+        let status = self.remote_status(cx);
+        if let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace) {
+            let host = remote.host_id();
+            let machine_ws = WorkspaceStore::machine_workspace(cx, self.workspace);
+            if !matches!(
+                status,
+                Some(crate::ui::remote_workspace::RemoteStatus::Attached)
+            ) {
+                crate::ui::machine_mirror::MachineMirrors::mark_agent_sessions_stale(
+                    cx, host, machine_ws,
+                );
+                return AgentSessionLogAvailability::Offline;
+            }
+            if crate::ui::machine_mirror::MachineMirrors::agent_sessions_stale(cx, host, machine_ws)
+            {
+                return AgentSessionLogAvailability::Offline;
+            }
+        }
+        match status {
+            None | Some(crate::ui::remote_workspace::RemoteStatus::Attached) => {
+                AgentSessionLogAvailability::Supported
+            }
+            Some(_) => AgentSessionLogAvailability::Offline,
+        }
+    }
+
+    /// Whether decision replies may be sent right now. Old daemons and peers
+    /// lack the additive feature and are never sent the request.
+    pub(crate) fn agent_session_decision_availability(
+        &self,
+        cx: &App,
+    ) -> AgentSessionLogAvailability {
+        if !crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace)
+            || !crate::ui::tree_sync::supports_agent_session_decisions_on(cx, self.workspace)
+        {
+            return AgentSessionLogAvailability::Unsupported;
+        }
+        match self.remote_status(cx) {
+            None | Some(crate::ui::remote_workspace::RemoteStatus::Attached) => {
+                AgentSessionLogAvailability::Supported
+            }
+            Some(_) => AgentSessionLogAvailability::Offline,
+        }
+    }
+
+    /// A remote node whose link/workspace status is not attached keeps its
+    /// last synced summaries with a derived stale marker; local workspaces are
+    /// never stale (a takeover is not a remote node going offline). Once the
+    /// link is Attached again, stale stays set until a successful tree sync
+    /// replaces the mirrored summaries.
+    pub(crate) fn agent_sessions_stale(&self, cx: &App) -> bool {
+        let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace) else {
+            return false;
+        };
+        let host = remote.host_id();
+        let machine_ws = WorkspaceStore::machine_workspace(cx, self.workspace);
+        if !matches!(
+            self.remote_status(cx),
+            Some(crate::ui::remote_workspace::RemoteStatus::Attached)
+        ) {
+            crate::ui::machine_mirror::MachineMirrors::mark_agent_sessions_stale(
+                cx, host, machine_ws,
+            );
+            return true;
+        }
+        crate::ui::machine_mirror::MachineMirrors::agent_sessions_stale(cx, host, machine_ws)
+    }
+
+    /// Dismiss one virtual session through its owning host. The daemon also
+    /// sends `AgentSessionRemoved`; clearing here makes the state correct as
+    /// soon as the dismiss is acknowledged, without waiting for that delta.
+    pub(crate) fn dismiss_agent_session(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return;
+        };
+        let availability = self.agent_session_log_availability(cx);
+        let stale = self.agent_sessions_stale(cx);
+        if crate::ui::agent_session::dismiss_blocker(&summary, availability, stale).is_some() {
+            return;
+        }
+        let host_id = WorkspaceStore::host_of(cx, self.workspace);
+        let Some(host) = crate::ui::host_registry::HostRegistry::get(cx, host_id) else {
+            return;
+        };
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| host.agent_session_dismiss(id),
+            move |app, result, cx| match result {
+                Ok(()) => app.on_agent_session_removed(id, cx),
+                Err(error) => log::debug!("could not dismiss agent session {id}: {error}"),
+            },
+        );
+    }
+
+    /// Send one allow/deny reply for the selected virtual session. The click
+    /// only starts the host call; buttons and status update from the reply and
+    /// from the daemon's summary delta, never from an optimistic local edit.
+    pub(crate) fn decide_agent_session(
+        &mut self,
+        id: AgentSessionId,
+        request_id: String,
+        decision: tty7_core::core::agent_session::AgentSessionDecision,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return false;
+        };
+        let availability = self.agent_session_decision_availability(cx);
+        let stale = self.agent_sessions_stale(cx);
+        let view = crate::ui::agent_session::decision_view(&summary, availability, stale, None);
+        if !view.available || view.request_id.as_deref() != Some(request_id.as_str()) {
+            return false;
+        }
+        let Some(token) = self
+            .agent_session_decisions
+            .begin(id, &request_id, decision)
+        else {
+            return false;
+        };
+        let host_id = WorkspaceStore::host_of(cx, self.workspace);
+        let Some(host) = crate::ui::host_registry::HostRegistry::get(cx, host_id) else {
+            let error = std::io::Error::other("no host for workspace");
+            self.agent_session_decisions.fail(token, &error);
+            cx.notify();
+            return false;
+        };
+        let sent_request_id = request_id.clone();
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| host.agent_session_decision(id, sent_request_id, decision),
+            move |app, result, cx| {
+                let changed = match result {
+                    Ok(_) => app.agent_session_decisions.acknowledge(token),
+                    Err(error) => app.agent_session_decisions.fail(token, &error),
+                };
+                if changed {
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
+        true
+    }
+
+    /// Return selection to the tab the window was already showing. The virtual
+    /// session is cleared; it is not a tab and `active` does not move.
+    pub(crate) fn clear_virtual_selection(&mut self) -> bool {
+        let had = self.main_selection != MainSelection::Tab;
+        if had || self.agent_session_input_ui.session_id().is_some() {
+            self.agent_session_input_clear_pending = true;
+        }
+        self.main_selection = MainSelection::Tab;
+        self.agent_session_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        self.agent_session_logs.deselect(std::time::Instant::now());
+        self.agent_session_decisions.deselect();
+        self.agent_session_input_ui.reset();
+        had
+    }
+
+    /// Clear any draft left over from another/ended virtual session. Runs at
+    /// the start of a frame, before the input can be submitted to the newly
+    /// selected session.
+    pub(crate) fn flush_agent_session_input_clear(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_session_input_clear_pending {
+            self.agent_session_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.agent_session_input_clear_pending = false;
+        }
+    }
+
+    /// Drop all virtual-session selection and cached log state, used on a
+    /// workspace switch, preemption, reconnect or tree resync.
+    pub(crate) fn reset_agent_session_state(&mut self, cx: &mut Context<Self>) {
+        let changed = self.main_selection != MainSelection::Tab
+            || self.agent_session_logs.selected().is_some()
+            || self.agent_session_logs.cache_len() > 0
+            || self.agent_session_logs.has_pending()
+            || self.agent_session_input_ui.session_id().is_some();
+        if changed {
+            self.agent_session_input_clear_pending = true;
+        }
+        self.main_selection = MainSelection::Tab;
+        self.agent_session_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        self.agent_session_logs.reset();
+        self.agent_session_attention.clear();
+        self.agent_session_decisions.reset();
+        self.agent_session_input_ui.reset();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Select a virtual session in the current workspace. Selecting does not
+    /// activate a tab, add anything to `self.tabs`, or move keyboard focus.
+    pub(crate) fn select_agent_session(
+        &mut self,
+        id: AgentSessionId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
+            return false;
+        };
+        let availability = self.agent_session_log_availability(cx);
+        let now = std::time::Instant::now();
+        if self
+            .agent_session_input_ui
+            .session_id()
+            .is_some_and(|old| old != id)
+        {
+            self.agent_session_input_clear_pending = true;
+        }
+        self.agent_session_input_ui.select(id);
+        let scheduled = if self.main_selection == MainSelection::AgentSession(id) {
+            self.agent_session_logs
+                .summary_changed(id, summary.revision, now, availability)
+        } else {
+            self.main_selection = MainSelection::AgentSession(id);
+            self.agent_session_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            self.agent_session_logs
+                .select(id, summary.revision, now, availability)
+        };
+        if scheduled {
+            self.spawn_agent_session_log_timer(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn on_agent_session_activity(
+        &mut self,
+        workspace: WorkspaceId,
+        id: AgentSessionId,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace != self.workspace || self.main_selection != MainSelection::AgentSession(id) {
+            return;
+        }
+        if WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id).is_none() {
+            return;
+        }
+        let availability = self.agent_session_log_availability(cx);
+        let scheduled =
+            self.agent_session_logs
+                .activity(id, revision, std::time::Instant::now(), availability);
+        if scheduled {
+            self.spawn_agent_session_log_timer(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_agent_session_summary_changed(
+        &mut self,
+        session: &AgentSessionSummary,
+        cx: &mut Context<Self>,
+    ) {
+        if session.workspace != WorkspaceStore::machine_workspace(cx, self.workspace) {
+            return;
+        }
+        if crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace) {
+            let policy = self.waiting_notification_policy(session, cx);
+            if let Some(notice) = self.agent_session_attention.observe(session, policy) {
+                self.deliver_waiting_notice(&notice);
+            }
+        }
+        let selected = self.main_selection == MainSelection::AgentSession(session.id);
+        let availability = self.agent_session_log_availability(cx);
+        let scheduled = self.agent_session_logs.summary_changed(
+            session.id,
+            session.revision,
+            std::time::Instant::now(),
+            availability,
+        );
+        if scheduled {
+            self.spawn_agent_session_log_timer(cx);
+        }
+        let decision_changed = self.agent_session_decisions.summary_changed(session);
+        let input_changed = if self.agent_session_input_ui.session_id() == Some(session.id)
+            && !matches!(
+                session.phase,
+                tty7_core::core::agent_session::SessionPhase::Starting
+                    | tty7_core::core::agent_session::SessionPhase::Running
+            ) {
+            self.agent_session_input_clear_pending = true;
+            self.agent_session_input_ui.reset();
+            true
+        } else {
+            false
+        };
+        // A summary delta for this workspace changes the sidebar row when the
+        // feature is available; in the unsupported state it is invisible
+        // unless it also touches the selected detail/log state.
+        if scheduled
+            || decision_changed
+            || input_changed
+            || selected
+            || availability != AgentSessionLogAvailability::Unsupported
+        {
+            cx.notify();
+        }
+    }
+
+    fn waiting_notification_policy(
+        &self,
+        session: &AgentSessionSummary,
+        cx: &App,
+    ) -> crate::ui::agent_session_attention::WaitingNotificationPolicy {
+        let cfg = cx.global::<Config>();
+        crate::ui::agent_session_attention::WaitingNotificationPolicy {
+            enabled: cfg.notify_on_agent_session_waiting,
+            mode: cfg.notify_on_command_finish,
+            watched: self.window_active.get(),
+            parent_pane_waiting: self.agent_session_parent_pane_waiting(session, cx),
+        }
+    }
+
+    fn agent_session_parent_pane_waiting(&self, session: &AgentSessionSummary, cx: &App) -> bool {
+        let parent_pane = crate::ui::agent_session_attention::parent_pane_id(session, |id| {
+            WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id)
+                .and_then(|summary| summary.parent)
+        });
+        parent_pane.is_some_and(|pane| self.pane_agent_waiting(pane, cx))
+    }
+
+    fn pane_agent_waiting(&self, pane_id: u64, cx: &App) -> bool {
+        use crate::core::cli_agent::AgentStatus;
+        self.tabs.iter().any(|tab| {
+            tab.pane.leaves().into_iter().any(|slot| {
+                slot.terminal().is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.pane_id == pane_id
+                        && view
+                            .agent_session()
+                            .is_some_and(|session| session.status == AgentStatus::Waiting)
+                })
+            })
+        })
+    }
+
+    fn deliver_waiting_notice(
+        &mut self,
+        notice: &crate::ui::agent_session_attention::AgentSessionWaitingNotice,
+    ) {
+        let (title, body) = crate::ui::agent_session_attention::waiting_notification_text(notice);
+        self.agent_session_notifications.deliver(
+            notice,
+            &title,
+            &body,
+            crate::ui::agent_session_attention::WaitingNotificationAction::OpenAgentSession(
+                notice.id,
+            ),
+        );
+    }
+
+    /// Baseline all currently waiting summaries without notifying, for the
+    /// initial workspace pull / reconnect replay.
+    pub(crate) fn prime_agent_session_attention(&mut self, cx: &App) {
+        let summaries = WorkspaceStore::agent_sessions(cx, self.workspace);
+        self.agent_session_attention.prime(&summaries);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sent_agent_session_waiting_notices(
+        &self,
+    ) -> &[(
+        crate::ui::agent_session_attention::AgentSessionWaitingNotice,
+        String,
+        String,
+        crate::ui::agent_session_attention::WaitingNotificationAction,
+    )] {
+        &self.agent_session_notifications.sent
+    }
+
+    pub(crate) fn on_agent_session_removed(&mut self, id: AgentSessionId, cx: &mut Context<Self>) {
+        let was_selected = self.main_selection == MainSelection::AgentSession(id);
+        let changed = self.agent_session_logs.session_removed(id)
+            || self.agent_session_decisions.session_removed(id);
+        let attention_changed = self.agent_session_attention.remove(id);
+        if was_selected {
+            // Removal clears the selection without activating another tab or
+            // moving focus; the active tab is whatever it already was.
+            self.main_selection = MainSelection::Tab;
+            self.agent_session_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            self.agent_session_input_clear_pending = true;
+            self.agent_session_input_ui.reset();
+        }
+        // The sidebar draws retained summaries whenever the feature is
+        // available, so a removed row still needs a repaint even when it was
+        // neither selected nor holding cached log state.
+        if was_selected
+            || changed
+            || attention_changed
+            || crate::ui::tree_sync::supports_agent_sessions_on(cx, self.workspace)
+        {
+            cx.notify();
+        }
+    }
+
+    fn spawn_agent_session_log_timer(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self.agent_session_logs.pending_generation() else {
+            return;
+        };
+        cx.spawn(async move |app, cx| {
+            cx.background_executor()
+                .timer(AGENT_SESSION_LOG_DEBOUNCE)
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.agent_session_log_timer_fired(generation, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn agent_session_log_timer_fired(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let availability = self.agent_session_log_availability(cx);
+        if availability != AgentSessionLogAvailability::Supported {
+            self.agent_session_logs
+                .set_availability(availability, std::time::Instant::now());
+            cx.notify();
+            return;
+        }
+        let Some(request) = self.agent_session_logs.poll_timer(generation) else {
+            return;
+        };
+        self.issue_agent_session_log_fetch(request, cx);
+        cx.notify();
+    }
+
+    fn issue_agent_session_log_fetch(
+        &mut self,
+        request: AgentSessionLogRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = WorkspaceStore::host_of(cx, self.workspace);
+        let Some(host) = crate::ui::host_registry::HostRegistry::get(cx, host_id) else {
+            let changed = self.agent_session_logs.complete(
+                request.token,
+                Err(std::io::Error::other("no host for workspace")),
+                std::time::Instant::now(),
+            );
+            if changed {
+                cx.notify();
+            }
+            return;
+        };
+        let token = request.token;
+        let id = request.id;
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| host.agent_session_log(id, Some(AGENT_SESSION_LOG_LIMIT)),
+            move |app, result, cx| {
+                let changed =
+                    app.agent_session_logs
+                        .complete(token, result, std::time::Instant::now());
+                if changed {
+                    cx.notify();
+                }
+            },
+        );
     }
 
     /// ⌘⇧T. Asks the machine first, where it keeps closed tabs: that list
@@ -2354,6 +2955,7 @@ impl Tty7App {
                 asleep: None,
             },
         );
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -2407,6 +3009,33 @@ impl Tty7App {
             }
         }
         agents
+    }
+
+    /// Waiting virtual sessions for the tray, grouped under their parent tab
+    /// title or resolved project. No pane/tab is allocated or activated.
+    pub(crate) fn agent_session_rows(&self, cx: &App) -> Vec<crate::ui::tray::VirtualAgentRow> {
+        let summaries = WorkspaceStore::agent_sessions(cx, self.workspace);
+        if summaries.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = crate::core::config::unix_now().saturating_mul(1000);
+        let mut pane_labels = std::collections::HashMap::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let label = self.full_tab_label(tab, None, cx).unwrap_or_else(|| {
+                t_fmt(
+                    L10nKey::TabUnnamedShell,
+                    &[("n", &((index + 1).to_string()))],
+                )
+            });
+            for pane in crate::ui::tab_sidebar::tab_pane_ids(tab, cx) {
+                pane_labels.insert(pane, label.clone());
+            }
+        }
+        crate::ui::tray::virtual_agent_rows(&summaries, &pane_labels, now_ms)
+    }
+
+    pub(crate) fn owns_agent_session(&self, id: AgentSessionId, cx: &App) -> bool {
+        WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id).is_some()
     }
 
     /// Reveal the agent pane that has been waiting on the user longest, or
@@ -2495,6 +3124,10 @@ impl Tty7App {
                     }
                     cx.notify();
                 }
+                surface_window(window, cx);
+            }
+            TrayAction::OpenAgentSession { id } => {
+                let _ = self.select_agent_session(id, cx);
                 surface_window(window, cx);
             }
             TrayAction::SetNotifyMode(mode) => self.set_notify_mode(mode, cx),
@@ -2681,6 +3314,7 @@ impl Tty7App {
                     this.maximized = None;
                     this.tabs.clear();
                     this.active = 0;
+                    this.reset_agent_session_state(cx);
                     cx.notify();
                 })
                 .is_err()
@@ -4574,6 +5208,7 @@ impl Tty7App {
         let new_tab = Tab::new(Pane::leaf(tab.clone()));
         group.seat(&new_tab);
         self.tabs.insert(insert_at, new_tab);
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -4614,6 +5249,7 @@ impl Tty7App {
         let insert_at = self.new_tab_insert_at(cx);
         self.tabs
             .insert(insert_at, Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -5306,6 +5942,7 @@ impl Tty7App {
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, fresh);
         self.maximized = None;
+        self.clear_virtual_selection();
         self.active = at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -5375,14 +6012,19 @@ impl Tty7App {
     /// window's tracked set, which is exactly what the registry routes
     /// around.
     fn declare_displayed_panes(&self, cx: &App) {
-        let active = self.active;
+        // A selected virtual session replaces the tab body with a read-only
+        // detail page; no terminal is on screen for that frame.
+        let active = match self.main_selection {
+            MainSelection::Tab => Some(self.active),
+            MainSelection::AgentSession(_) => None,
+        };
         crate::terminal::view::declare_displayed(
             cx,
             self.tabs.iter().enumerate().flat_map(|(i, tab)| {
                 tab.pane
                     .leaves()
                     .into_iter()
-                    .filter_map(move |slot| Some((slot.terminal()?.entity_id(), i == active)))
+                    .filter_map(move |slot| Some((slot.terminal()?.entity_id(), Some(i) == active)))
             }),
         );
     }
@@ -5442,7 +6084,15 @@ impl Tty7App {
         if self.tabs.get(index).is_some_and(Tab::is_asleep) && !self.wake_tab(index, window, cx) {
             return;
         }
-        if index < self.tabs.len() && index != self.active {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let switching_tab = index != self.active;
+        let clearing_virtual = self.main_selection != MainSelection::Tab;
+        if !switching_tab && !clearing_virtual {
+            return;
+        }
+        if switching_tab {
             self.remember_active_pane(window, cx);
             // Zoom rides with its tab (#599): stash the outgoing tab's zoom
             // and bring the incoming tab's back. The clears elsewhere (drag,
@@ -5464,15 +6114,21 @@ impl Tty7App {
             self.maybe_refresh_diff_overlay(cx);
             self.sidebar_reveal
                 .set(Some(self.tabs[index].tree_id.get()));
-            if self.code_panel_visible() {
-                self.file_tree_refresh_roots(window, cx);
-                self.file_tree.focus_handle.focus(window, cx);
-            } else {
-                self.focus_active(window, cx);
-            }
-            self.save_session(cx);
-            cx.notify();
         }
+        // Choosing a tab is the other half of the exclusive tab-or-session
+        // selection: the virtual selection goes away, and `active` is the
+        // only tab state involved.
+        self.clear_virtual_selection();
+        if self.code_panel_visible() {
+            if switching_tab {
+                self.file_tree_refresh_roots(window, cx);
+            }
+            self.file_tree.focus_handle.focus(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
+        self.save_session(cx);
+        cx.notify();
     }
 
     /// Whether tab `index` can be put to sleep right now (#762).
@@ -6234,6 +6890,7 @@ impl Tty7App {
                 let tab = Tab::new(Pane::leaf(new));
                 group.seat(&tab);
                 self.tabs.insert(insert_at, tab);
+                self.clear_virtual_selection();
                 self.active = insert_at;
                 self.focus_active(window, cx);
             }
@@ -6429,6 +7086,7 @@ impl Tty7App {
         let mut tab = Tab::new(Pane::leaf(view));
         tab.name = Some(wt.branch);
         self.tabs.insert(insert_at, tab);
+        self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
         self.save_session(cx);
@@ -9616,6 +10274,7 @@ impl Render for Tty7App {
         // terminal grid, sized in absolute px from `font_size`, does not move.
         window.set_rem_size(px(cx.global::<Config>().ui_font_size));
         self.claim_pending_tab(window, cx);
+        self.flush_agent_session_input_clear(window, cx);
         // Before anything asks where a tab is drawn: a tab that walked into a
         // pinned folder since the last frame is filed there on this one.
         self.settle_sidebar_groups(cx);
@@ -9710,37 +10369,40 @@ impl Render for Tty7App {
             .get(self.active)
             .and_then(|t| t.pane.focused_or_first(window, cx))
             .and_then(|leaf| self.render_ssh_status_strip(&leaf, cx));
-        let body = match self.tabs.get(self.active) {
-            None => self.render_home(cx).into_any_element(),
-            Some(active_tab) => {
-                let maximized = self.maximized.as_ref().filter(|leaf| {
-                    active_tab
-                        .pane
-                        .leaves()
-                        .iter()
-                        .any(|l| l.entity_id() == leaf.entity_id())
-                });
-                match maximized {
-                    Some(leaf) => div()
-                        .relative()
-                        .size_full()
-                        .overflow_hidden()
-                        .child(leaf.clone())
-                        .child(self.render_zoom_badge(active_tab.pane.leaves().len(), cx))
-                        .into_any_element(),
-                    None => {
-                        let several = active_tab.pane.leaves().len() > 1;
-                        let chrome = crate::ui::pane::PaneChrome {
-                            dim_inactive: several && cx.global::<Config>().dim_inactive_panes,
-                            rearrangeable: several,
-                            hovered: self.pane_hover.clone(),
-                            lifted: crate::ui::pane_drag::lifted(&self.pane_drag),
-                            drag: self.pane_drag.clone(),
-                        };
-                        active_tab.pane.render(&chrome, window, cx)
+        let body = match self.main_selection {
+            MainSelection::AgentSession(id) => self.render_agent_session_detail(id, window, cx),
+            MainSelection::Tab => match self.tabs.get(self.active) {
+                None => self.render_home(cx).into_any_element(),
+                Some(active_tab) => {
+                    let maximized = self.maximized.as_ref().filter(|leaf| {
+                        active_tab
+                            .pane
+                            .leaves()
+                            .iter()
+                            .any(|l| l.entity_id() == leaf.entity_id())
+                    });
+                    match maximized {
+                        Some(leaf) => div()
+                            .relative()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(leaf.clone())
+                            .child(self.render_zoom_badge(active_tab.pane.leaves().len(), cx))
+                            .into_any_element(),
+                        None => {
+                            let several = active_tab.pane.leaves().len() > 1;
+                            let chrome = crate::ui::pane::PaneChrome {
+                                dim_inactive: several && cx.global::<Config>().dim_inactive_panes,
+                                rearrangeable: several,
+                                hovered: self.pane_hover.clone(),
+                                lifted: crate::ui::pane_drag::lifted(&self.pane_drag),
+                                drag: self.pane_drag.clone(),
+                            };
+                            active_tab.pane.render(&chrome, window, cx)
+                        }
                     }
                 }
-            }
+            },
         };
 
         // No window buttons in fullscreen, where they cannot work: the window
@@ -14990,6 +15652,1763 @@ mod hibernate_gpui_tests {
             assert_eq!(leaf_pane_id(&closed.pane), layout_id);
             assert!(!closed.hibernated, "reopening brings it back awake");
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod agent_session_attention_tests {
+    use super::MainSelection;
+    use super::test_window::harness_with_tabs;
+    use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+    use crate::core::config::{Config, NotifyMode};
+    use crate::core::session::{AgentSessionId, WorkspaceId};
+    use crate::ui::agent_session_attention::{
+        AgentSessionAttentionState, WaitingNotificationAction,
+    };
+    use crate::ui::local_link::LocalLink;
+    use crate::ui::machine_mirror::MachineMirrors;
+    use crate::ui::tray::TrayAction;
+    use gpui::TestAppContext;
+    use tty7_core::core::agent_session::{
+        AgentSessionSummary, ParentRef, ReportedBy, SessionCapabilities, SessionOutcome,
+        SessionPhase, WaitingKind, WaitingSummary,
+    };
+    use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::host::HostId;
+
+    fn sid(n: u128) -> AgentSessionId {
+        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+
+    fn summary(ws: WorkspaceId, n: u128) -> AgentSessionSummary {
+        AgentSessionSummary {
+            id: sid(n),
+            workspace: ws,
+            parent: None,
+            agent: "claude".into(),
+            title: format!("session {n}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at: 1_000,
+            started_at: Some(1_000),
+            last_activity_at: 1_000,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision: 1,
+        }
+    }
+
+    fn waiting(
+        ws: WorkspaceId,
+        n: u128,
+        kind: WaitingKind,
+        text: &str,
+        request_id: Option<&str>,
+        since_ms: u64,
+        revision: u64,
+    ) -> AgentSessionSummary {
+        let mut s = summary(ws, n);
+        s.phase = SessionPhase::Running;
+        s.status = AgentStatus::Waiting;
+        s.waiting = Some(WaitingSummary {
+            kind,
+            summary: Some(text.into()),
+            request_id: request_id.map(str::to_string),
+            since_ms,
+        });
+        s.revision = revision;
+        s
+    }
+
+    fn install_config(cx: &mut gpui::App, notify_enabled: bool) {
+        let mut cfg = cx.global::<Config>().clone();
+        cfg.notify_on_command_finish = NotifyMode::Always;
+        cfg.notify_on_agent_session_waiting = notify_enabled;
+        cx.set_global(cfg);
+    }
+
+    fn install_sessions(cx: &mut gpui::App, ws: WorkspaceId, sessions: Vec<AgentSessionSummary>) {
+        MachineMirrors::install(
+            cx,
+            HostId::LOCAL,
+            Machine {
+                workspaces: vec![Workspace {
+                    id: ws,
+                    agent_sessions: sessions,
+                    ..Workspace::default()
+                }],
+                panes: Vec::new(),
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn waiting_episodes_notify_once_and_done_ended_and_removal_do_not(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        vcx.update(|_, cx| install_config(cx, true));
+        let mut working = summary(ws, 1);
+        working.parent = Some(ParentRef::Pane { pane: 1 });
+        let id = working.id;
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![working.clone()]));
+        let parent_status_before = app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx));
+
+        let first = waiting(
+            ws,
+            1,
+            WaitingKind::Permission,
+            "run tests?",
+            Some("req-1"),
+            10,
+            2,
+        );
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+        });
+        let sent = app.read_with(&vcx, |app, _| {
+            app.sent_agent_session_waiting_notices().to_vec()
+        });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.id, id);
+        assert_eq!(sent[0].3, WaitingNotificationAction::OpenAgentSession(id));
+        assert!(sent[0].1.contains("Claude"), "title: {}", sent[0].1);
+        assert!(sent[0].2.contains("session 1"), "body: {}", sent[0].2);
+        assert!(sent[0].2.contains("run tests?"), "body: {}", sent[0].2);
+
+        // Identical repeat and same-request-id content update do not re-notify.
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+            let changed = waiting(ws, 1, WaitingKind::Input, "type yes", Some("req-1"), 10, 3);
+            app.on_agent_session_summary_changed(&changed, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            1
+        );
+
+        // A different request id is a new episode.
+        let second = waiting(
+            ws,
+            1,
+            WaitingKind::Question,
+            "which branch?",
+            Some("req-2"),
+            20,
+            4,
+        );
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&second, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            2
+        );
+
+        // TurnDone / Done / Ended never notify.
+        let mut done = working.clone();
+        done.status = AgentStatus::Done;
+        done.revision = 5;
+        let mut ended = working.clone();
+        ended.phase = SessionPhase::Ended;
+        ended.status = AgentStatus::Done;
+        ended.outcome = Some(SessionOutcome::Succeeded);
+        ended.revision = 6;
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&done, cx);
+            app.on_agent_session_summary_changed(&ended, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            2
+        );
+
+        // Waiting again after leaving Waiting is a fresh episode.
+        let third = waiting(
+            ws,
+            1,
+            WaitingKind::Permission,
+            "again?",
+            Some("req-2"),
+            30,
+            7,
+        );
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&third, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            3
+        );
+
+        // Removing the session clears its episode state; a later summary with
+        // the same identity notifies as a fresh episode.
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_removed(id, cx);
+            app.on_agent_session_summary_changed(&third, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            4
+        );
+        // No tab or parent pane status changed, and focus/tab selection stayed.
+        let (parent_status_after, active, tabs_len, selection) = app.read_with(&vcx, |app, cx| {
+            (
+                app.tabs[0].agent_status(cx),
+                app.active,
+                app.tabs.len(),
+                app.main_selection(),
+            )
+        });
+        assert_eq!(parent_status_after, parent_status_before);
+        assert_eq!(active, 0);
+        assert_eq!(tabs_len, 1);
+        assert_eq!(selection, MainSelection::Tab);
+    }
+
+    #[gpui::test]
+    fn config_switch_off_suppresses_and_consumes_the_waiting_episode(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        vcx.update(|_, cx| install_config(cx, false));
+        let first = waiting(ws, 2, WaitingKind::Permission, "run?", Some("req-1"), 10, 1);
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![first.clone()]));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+
+        // Turning the switch on while the same episode is still waiting does
+        // not notify retroactively.
+        vcx.update(|_, cx| install_config(cx, true));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&first, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+
+        let mut working = first.clone();
+        working.status = AgentStatus::Working;
+        working.waiting = None;
+        working.revision = 2;
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&working, cx);
+            let next = waiting(ws, 2, WaitingKind::Question, "pick", Some("req-2"), 20, 3);
+            app.on_agent_session_summary_changed(&next, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn parent_pane_waiting_updates_attention_without_an_extra_notification(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::daemon::protocol::DaemonMsg;
+        use std::io::Write as _;
+
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        vcx.update(|_, cx| install_config(cx, true));
+
+        // Put the parent pane itself into AgentStatus::Waiting.
+        DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Claude))
+            .encode(&mut streams[0])
+            .unwrap();
+        DaemonMsg::AgentStatus(Some(AgentSessionState {
+            status: AgentStatus::Waiting,
+            rich: true,
+            ..Default::default()
+        }))
+        .encode(&mut streams[0])
+        .unwrap();
+        streams[0].flush().unwrap();
+        for _ in 0..400 {
+            vcx.background_executor.run_until_parked();
+            if app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx))
+                == Some(AgentStatus::Waiting)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx)),
+            Some(AgentStatus::Waiting)
+        );
+
+        let mut child = waiting(
+            ws,
+            3,
+            WaitingKind::Permission,
+            "child asks",
+            Some("req-1"),
+            10,
+            1,
+        );
+        child.parent = Some(ParentRef::Pane { pane: 1 });
+        let child_id = child.id;
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![child.clone()]));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&child, cx);
+        });
+        // The child is tracked as waiting for amber badges/attention, but the
+        // parent pane's own notification path owns the notification.
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+        assert!(app.read_with(&vcx, |app, _| {
+            app.agent_session_attention.is_waiting(child_id)
+        }));
+        let badges = crate::ui::tab_sidebar::tab_virtual_badges(
+            &[child.clone()],
+            &std::collections::HashMap::from([(1, 0)]),
+        );
+        assert!(badges.get(&0).is_some_and(|badge| badge.waiting));
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.tabs[0].agent_status(cx)),
+            Some(AgentStatus::Waiting),
+            "child attention must not alter the parent pane's AgentStatus"
+        );
+        // Doing it again does not notify even after the parent stops waiting,
+        // because this is still the same child waiting episode.
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&child, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .sent_agent_session_waiting_notices()
+                .len()),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn tray_item_opens_virtual_detail_without_changing_the_active_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let _dir = vcx.update(|_, cx| LocalLink::install_test_agent_sessions_link(cx));
+        let mut child = waiting(
+            ws,
+            4,
+            WaitingKind::Question,
+            "pick a branch",
+            Some("req-1"),
+            10,
+            1,
+        );
+        child.parent = Some(ParentRef::Pane { pane: 1 });
+        let child_id = child.id;
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![child.clone()]));
+        let rows = app.read_with(&vcx, |app, cx| app.agent_session_rows(cx));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, child_id);
+        assert!(rows[0].waited.is_some());
+
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.handle_tray_action(TrayAction::OpenAgentSession { id: child_id }, window, cx);
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(child_id));
+            assert_eq!(app.selected_agent_session(), Some(child_id));
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+        });
+    }
+
+    #[test]
+    fn attention_state_is_pure_and_prime_baseline_is_silent() {
+        let ws = WorkspaceId::new();
+        let mut state = AgentSessionAttentionState::default();
+        let child = waiting(ws, 5, WaitingKind::Permission, "ask", Some("r1"), 10, 1);
+        state.prime(&[child.clone()]);
+        assert!(state.is_waiting(child.id));
+        assert!(state.tracked_len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod agent_session_selection_tests {
+    use super::MainSelection;
+    use super::test_window::harness_with_tabs;
+    use crate::core::session::{AgentSessionId, WorkspaceId};
+    use crate::ui::agent_session_data::AgentSessionLogStatus;
+    use crate::ui::machine_mirror::MachineMirrors;
+    use gpui::TestAppContext;
+    use tty7_core::core::agent_session::{
+        AgentSessionSummary, ReportedBy, SessionCapabilities, SessionPhase,
+    };
+    use tty7_core::core::cli_agent::AgentStatus;
+    use tty7_core::core::machine::{LayoutDelta, Machine, Workspace};
+    use tty7_core::host::HostId;
+
+    fn summary(
+        workspace: WorkspaceId,
+        created_at: u64,
+        n: u128,
+        revision: u64,
+    ) -> AgentSessionSummary {
+        let id: AgentSessionId = format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap();
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "claude".into(),
+            title: format!("session {created_at}"),
+            cwd: None,
+            project_root: None,
+            group: None,
+            phase: SessionPhase::Running,
+            status: AgentStatus::Working,
+            outcome: None,
+            current: None,
+            waiting: None,
+            created_at,
+            started_at: None,
+            last_activity_at: created_at,
+            ended_at: None,
+            lost_at: None,
+            external_id: None,
+            external_sub_id: None,
+            instance: None,
+            resumable: false,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Explicit,
+            revision,
+        }
+    }
+
+    #[gpui::test]
+    fn virtual_selection_is_exclusive_with_tabs_and_never_touches_the_tab_array_or_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let first = summary(ws, 10, 1, 1);
+        let second = summary(ws, 20, 2, 1);
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        // Deliberately unsorted; the mirror sorts on sync.
+                        agent_sessions: vec![second.clone(), first.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        let elsewhere = app.read_with(&vcx, |app, cx| {
+            let leaf = app.tabs[0].pane.leaves()[0].clone();
+            match leaf {
+                crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+                _ => panic!("the quiet pane is ready"),
+            }
+        });
+        app.update_in(&mut vcx, |_, window, cx| elsewhere.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.active, 0);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert!(elsewhere.is_focused(window), "focus starts off the panes");
+            assert!(app.select_agent_session(first.id, cx));
+            assert!(elsewhere.is_focused(window), "after first select");
+            assert!(
+                !app.select_agent_session(
+                    "00000000-0000-4000-8000-000000000099".parse().unwrap(),
+                    cx
+                )
+            );
+            assert!(elsewhere.is_focused(window), "after failed select");
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(first.id));
+            assert_eq!(app.selected_agent_session(), Some(first.id));
+            // The point of the selection: the tab on screen, its index, and
+            // the tab strip are all exactly where they were.
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 3);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+            assert!(
+                elsewhere.is_focused(window),
+                "selection does not steal focus"
+            );
+
+            // A summary update for the selected session while the daemon has
+            // not negotiated the feature stays in the unsupported state; no
+            // log fetch is armed.
+            let mut changed = first.clone();
+            changed.revision = 2;
+            changed.title = "updated".into();
+            app.on_agent_session_summary_changed(&changed, cx);
+            assert_eq!(
+                app.agent_session_log_status(),
+                &AgentSessionLogStatus::Unsupported
+            );
+            assert!(app.cached_agent_session_log(first.id).is_none());
+            assert!(!app.agent_session_logs.has_pending());
+
+            // Clicking the tab that is already active leaves it active and
+            // gives the selection back to it.
+            app.activate(0, window, cx);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(app.active, 0);
+            assert_eq!(app.tabs.len(), 3);
+            assert!(elsewhere.is_focused(window));
+        });
+
+        // Selecting another session and clicking a different tab switches the
+        // tab and clears the virtual selection in one step.
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(second.id, cx));
+            assert_eq!(app.active, 0);
+            app.activate(1, window, cx);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids,
+                "a virtual session never enters the tab strip or @N order"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_the_selected_session_or_resetting_clears_only_virtual_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let session = summary(ws, 10, 1, 1);
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![session.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.activate(1, window, cx);
+            assert_eq!(app.active, 1);
+            assert!(app.select_agent_session(session.id, cx));
+            assert_eq!(
+                app.main_selection(),
+                MainSelection::AgentSession(session.id)
+            );
+
+            // Removing the selected session clears the selection without
+            // choosing another tab or moving focus.
+            app.on_agent_session_removed(session.id, cx);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.agent_session_log_status(), &AgentSessionLogStatus::Idle);
+            assert!(app.cached_agent_session_log(session.id).is_none());
+
+            // Same for a preemption/reconnect/resync reset.
+            assert!(app.select_agent_session(session.id, cx));
+            app.reset_agent_session_state(cx);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.agent_session_logs.cache_len(), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn an_external_active_tab_delta_clears_virtual_selection(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let session = summary(ws, 10, 1, 1);
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![session.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        let tab_ids: Vec<_> = app.read_with(&vcx, |app, _| {
+            app.tabs.iter().map(|tab| tab.tree_id.get()).collect()
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(session.id, cx));
+            assert_eq!(app.active, 0);
+            // Another client switching the active tab lands as a layout delta,
+            // not through this window's activate().
+            app.apply_layout_delta(
+                &LayoutDelta::ActiveTabChanged { tab: tab_ids[1] },
+                window,
+                cx,
+            );
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(app.agent_session_log_status(), &AgentSessionLogStatus::Idle);
+            assert!(app.cached_agent_session_log(session.id).is_none());
+
+            // Even a delta naming the already-active tab returns selection to
+            // that tab instead of leaving the virtual row selected.
+            assert!(app.select_agent_session(session.id, cx));
+            app.apply_layout_delta(
+                &LayoutDelta::ActiveTabChanged { tab: tab_ids[1] },
+                window,
+                cx,
+            );
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            assert_eq!(app.selected_agent_session(), None);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .map(|tab| tab.tree_id.get())
+                    .collect::<Vec<_>>(),
+                tab_ids
+            );
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod agent_session_fetch_tests {
+    use super::MainSelection;
+    use super::test_window::harness_with_tabs;
+    use crate::core::session::WorkspaceStore;
+    use crate::core::session::{AgentSessionId, WorkspaceId};
+    use crate::ui::agent_session_data::{
+        AGENT_SESSION_LOG_DEBOUNCE, AgentSessionDecisionStatus, AgentSessionLogAvailability,
+        AgentSessionLogStatus,
+    };
+    use crate::ui::agent_session_input::{
+        AgentSessionInputAvailability, AgentSessionInputPhase, MAX_INPUT_BYTES,
+    };
+    use crate::ui::host_ops::SharedHost;
+    use crate::ui::machine_mirror::MachineMirrors;
+    use gpui::TestAppContext;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tty7_core::core::agent_session::{
+        AgentSessionEventKind, AgentSessionLogEntry, AgentSessionSummary, ReportedBy,
+        SessionCapabilities, SessionOutcome, SessionPhase,
+    };
+    use tty7_core::core::cli_agent::AgentStatus;
+    use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::daemon::control::{
+        AgentSessionInputAck, AgentSessionInputState, AgentSessionInputStatusReply,
+        AgentSessionLogReply, ControlClient, ControlHello,
+    };
+    use tty7_core::host::{Host, HostId};
+
+    #[derive(Clone)]
+    enum FakeReply {
+        Ok(AgentSessionLogReply),
+        Err(io::ErrorKind, String),
+    }
+
+    struct FakeState {
+        reply: FakeReply,
+        calls: usize,
+        limits: Vec<Option<u32>>,
+        dismissed: Vec<AgentSessionId>,
+        decision_calls: Vec<(
+            AgentSessionId,
+            String,
+            tty7_core::core::agent_session::AgentSessionDecision,
+        )>,
+        decision_error: Option<(io::ErrorKind, String)>,
+        input_calls: Vec<(AgentSessionId, String)>,
+        status_calls: Vec<(AgentSessionId, String)>,
+    }
+
+    struct FakeHost {
+        id: HostId,
+        inner: SharedHost,
+        supports: bool,
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeHost {
+        fn shared(
+            id: HostId,
+            supports: bool,
+            reply: FakeReply,
+        ) -> (SharedHost, Arc<Mutex<FakeState>>) {
+            let state = Arc::new(Mutex::new(FakeState {
+                reply,
+                calls: 0,
+                limits: Vec::new(),
+                dismissed: Vec::new(),
+                decision_calls: Vec::new(),
+                decision_error: None,
+                input_calls: Vec::new(),
+                status_calls: Vec::new(),
+            }));
+            let host: SharedHost = Arc::new(FakeHost {
+                id,
+                inner: tty7_core::host::local::LocalHost::shared(),
+                supports,
+                state: Arc::clone(&state),
+            });
+            (host, state)
+        }
+    }
+
+    impl Host for FakeHost {
+        fn id(&self) -> HostId {
+            self.id
+        }
+
+        fn separator(&self) -> char {
+            self.inner.separator()
+        }
+
+        fn is_absolute(&self, p: &Path) -> bool {
+            self.inner.is_absolute(p)
+        }
+
+        fn read_dir(
+            &self,
+            dir: &Path,
+            root: Option<&Path>,
+        ) -> io::Result<Vec<tty7_core::host::Entry>> {
+            self.inner.read_dir(dir, root)
+        }
+
+        fn stat(&self, p: &Path) -> io::Result<tty7_core::host::Meta> {
+            self.inner.stat(p)
+        }
+
+        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+            self.inner.read_file(p, max_bytes)
+        }
+
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+
+        fn search(
+            &self,
+            roots: &[PathBuf],
+            query: &str,
+            limit: usize,
+            max_dirs: usize,
+            show_hidden: bool,
+        ) -> io::Result<Vec<tty7_core::host::SearchHit>> {
+            self.inner
+                .search(roots, query, limit, max_dirs, show_hidden)
+        }
+
+        fn search_content(
+            &self,
+            roots: &[PathBuf],
+            query: &tty7_core::host::ContentQuery,
+            limits: &tty7_core::host::ContentLimits,
+        ) -> io::Result<tty7_core::host::ContentResults> {
+            self.inner.search_content(roots, query, limits)
+        }
+
+        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<tty7_core::host::Meta> {
+            self.inner.write_file(p, bytes)
+        }
+
+        fn create_file_new(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_file_new(p)
+        }
+
+        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.create_dir(p, recursive)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.remove(p, recursive)
+        }
+
+        fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+            self.inner.repo_root(p)
+        }
+
+        fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<tty7_core::host::Output> {
+            self.inner.git(cwd, args)
+        }
+
+        fn shells(&self) -> io::Result<tty7_core::host::ShellInventory> {
+            self.inner.shells()
+        }
+
+        fn watch(&self, dirs: &[PathBuf]) -> io::Result<tty7_core::host::WatchSub> {
+            self.inner.watch(dirs)
+        }
+
+        fn supports_agent_sessions(&self) -> bool {
+            self.supports
+        }
+
+        fn agent_session_log(
+            &self,
+            _id: AgentSessionId,
+            limit: Option<u32>,
+        ) -> io::Result<AgentSessionLogReply> {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.calls += 1;
+            state.limits.push(limit);
+            match &state.reply {
+                FakeReply::Ok(reply) => Ok(reply.clone()),
+                FakeReply::Err(kind, message) => Err(io::Error::new(*kind, message.clone())),
+            }
+        }
+
+        fn agent_session_dismiss(&self, id: AgentSessionId) -> io::Result<()> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dismissed
+                .push(id);
+            Ok(())
+        }
+
+        fn supports_agent_session_decisions(&self) -> bool {
+            self.supports
+        }
+
+        fn agent_session_decision(
+            &self,
+            id: AgentSessionId,
+            request_id: String,
+            decision: tty7_core::core::agent_session::AgentSessionDecision,
+        ) -> io::Result<tty7_core::daemon::control::AgentSessionDecisionAck> {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .decision_calls
+                .push((id, request_id.clone(), decision));
+            if let Some((kind, message)) = &state.decision_error {
+                return Err(io::Error::new(*kind, message.clone()));
+            }
+            Ok(tty7_core::daemon::control::AgentSessionDecisionAck {
+                id,
+                request_id,
+                revision: 2,
+            })
+        }
+
+        fn supports_agent_session_input(&self) -> bool {
+            self.supports
+        }
+
+        fn agent_session_input(
+            &self,
+            id: AgentSessionId,
+            text: String,
+        ) -> io::Result<AgentSessionInputAck> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .input_calls
+                .push((id, text));
+            let now = crate::core::config::unix_now().saturating_mul(1000);
+            Ok(AgentSessionInputAck {
+                id,
+                message_id: "11111111-1111-4111-8111-111111111111".into(),
+                created_at_ms: now,
+                expires_at_ms: now.saturating_add(300_000),
+                queue_len: 1,
+            })
+        }
+
+        fn agent_session_input_status(
+            &self,
+            id: AgentSessionId,
+            message_id: String,
+        ) -> io::Result<AgentSessionInputStatusReply> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status_calls
+                .push((id, message_id.clone()));
+            Ok(AgentSessionInputStatusReply {
+                id,
+                message_id,
+                state: AgentSessionInputState::Accepted,
+                acked_at_ms: Some(2),
+                expires_at_ms: Some(u64::MAX / 2),
+            })
+        }
+    }
+
+    fn connected_control_client_with_services(
+        host: SharedHost,
+        services: tty7_core::host::server::Services,
+    ) -> Arc<ControlClient> {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = tty7_core::host::server::serve_with(server, host, services);
+        });
+        let hello = ControlHello::gui("agent-session-fetch-test", "test-host");
+        Arc::new(ControlClient::over_unix(client, &hello, Box::new(|_| {})).unwrap())
+    }
+
+    fn connected_control_client(host: SharedHost) -> Arc<ControlClient> {
+        connected_control_client_with_services(host, tty7_core::host::server::Services::none())
+    }
+
+    fn summary(
+        workspace: WorkspaceId,
+        n: u128,
+        revision: u64,
+        phase: SessionPhase,
+        resumable: bool,
+    ) -> AgentSessionSummary {
+        let id: AgentSessionId = format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap();
+        AgentSessionSummary {
+            id,
+            workspace,
+            parent: None,
+            agent: "pi".into(),
+            title: "parser fix".into(),
+            cwd: Some("/repo".into()),
+            project_root: Some("/repo".into()),
+            group: None,
+            phase,
+            status: if phase == SessionPhase::Ended {
+                AgentStatus::Done
+            } else {
+                AgentStatus::Working
+            },
+            outcome: (phase == SessionPhase::Ended).then_some(SessionOutcome::Succeeded),
+            current: None,
+            waiting: None,
+            created_at: 1_000_000,
+            started_at: Some(1_000_000),
+            last_activity_at: 1_000_000,
+            ended_at: (phase == SessionPhase::Ended).then_some(1_001_000),
+            lost_at: None,
+            external_id: resumable.then(|| "pi-session-1".to_string()),
+            external_sub_id: None,
+            instance: None,
+            resumable,
+            capabilities: SessionCapabilities::default(),
+            reported_by: ReportedBy::Trace,
+            revision,
+        }
+    }
+
+    fn log_reply(
+        session: &AgentSessionSummary,
+        revision: u64,
+        entries: Vec<AgentSessionLogEntry>,
+    ) -> AgentSessionLogReply {
+        AgentSessionLogReply {
+            id: session.id,
+            revision,
+            entries,
+            truncated: false,
+        }
+    }
+
+    fn install_mirror(cx: &mut gpui::App, ws: WorkspaceId, session: &AgentSessionSummary) {
+        MachineMirrors::install(
+            cx,
+            HostId::LOCAL,
+            Machine {
+                workspaces: vec![Workspace {
+                    id: ws,
+                    agent_sessions: vec![session.clone()],
+                    ..Workspace::default()
+                }],
+                panes: Vec::new(),
+            },
+        );
+    }
+
+    fn install_host_and_feature(
+        cx: &mut gpui::App,
+        local_host: SharedHost,
+        feature_host: SharedHost,
+    ) {
+        crate::ui::host_registry::HostRegistry::insert(cx, local_host);
+        let client = connected_control_client(feature_host);
+        crate::ui::local_link::LocalLink::set_client_for_test(cx, client);
+    }
+
+    fn advance_fetch_timer(vcx: &mut gpui::VisualTestContext) {
+        vcx.executor()
+            .advance_clock(AGENT_SESSION_LOG_DEBOUNCE + Duration::from_millis(1));
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn going_to_a_parent_pane_activates_its_tab_and_focuses_it(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let parent_pane = app.read_with(&vcx, |app, cx| {
+            app.tabs[1].pane.leaves()[0]
+                .terminal()
+                .expect("quiet pane")
+                .read(cx)
+                .pane_id
+        });
+        let mut child = summary(ws, 21, 1, SessionPhase::Running, false);
+        child.parent = Some(tty7_core::core::agent_session::ParentRef::Pane { pane: parent_pane });
+        let missing = summary(ws, 22, 1, SessionPhase::Running, false);
+        let mut missing_child = missing.clone();
+        missing_child.parent =
+            Some(tty7_core::core::agent_session::ParentRef::Pane { pane: 999_999 });
+        vcx.update(|_, cx| {
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![child.clone(), missing_child.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(child.id, cx));
+            assert!(app.go_to_agent_session_parent_by_id(child.id, window, cx));
+            assert_eq!(app.active, 1);
+            assert_eq!(app.main_selection(), MainSelection::Tab);
+            let parent = app.tabs[1].pane.leaves()[0].clone();
+            assert!(parent.focus_handle(cx).is_focused(window));
+
+            // A parent that is gone leaves the current selection untouched.
+            assert!(app.select_agent_session(missing_child.id, cx));
+            assert!(!app.go_to_agent_session_parent_by_id(missing_child.id, window, cx));
+            assert_eq!(
+                app.main_selection(),
+                MainSelection::AgentSession(missing_child.id)
+            );
+            assert_eq!(app.active, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn resume_with_ephemeral_launch_is_blocked_and_opens_no_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let ended = summary(ws, 23, 1, SessionPhase::Ended, true);
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<crate::core::config::Config>().clone();
+            cfg.agent_launch
+                .insert("pi".into(), "pi --no-session".into());
+            cx.set_global(cfg);
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![ended.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(ended.id, cx));
+            assert!(!app.resume_agent_session_by_id(ended.id, window, cx));
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.main_selection(), MainSelection::AgentSession(ended.id));
+        });
+    }
+
+    fn wait_for(
+        app: &gpui::Entity<crate::ui::app::Tty7App>,
+        vcx: &mut gpui::VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&crate::ui::app::Tty7App) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if app.read_with(vcx, |app, _| done(app)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[gpui::test]
+    fn timer_to_host_ops_fetches_log_and_link_reset_degrades_offline_then_recovers(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let session = summary(ws, 1, 2, SessionPhase::Running, true);
+        let entries = vec![
+            AgentSessionLogEntry {
+                seq: 1,
+                at_ms: 1_000_000,
+                event: AgentSessionEventKind::Start,
+            },
+            AgentSessionLogEntry {
+                seq: 2,
+                at_ms: 1_000_010,
+                event: AgentSessionEventKind::Prompt {
+                    text: "fix the parser".into(),
+                },
+            },
+        ];
+        let (local_host, state) = FakeHost::shared(
+            HostId::LOCAL,
+            true,
+            FakeReply::Ok(log_reply(&session, 2, entries.clone())),
+        );
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-fetch"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        vcx.update(|_, cx| {
+            install_host_and_feature(cx, local_host, feature_host);
+            install_mirror(cx, ws, &session);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.agent_session_log_availability(cx)),
+            AgentSessionLogAvailability::Supported
+        );
+
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.select_agent_session(session.id, cx));
+            assert_eq!(
+                app.agent_session_log_status(),
+                &AgentSessionLogStatus::Loading { revision: 2 }
+            );
+        });
+        // The debounce timer fires, HostOps runs on a worker thread, and its
+        // reply lands back in the controller.
+        advance_fetch_timer(&mut vcx);
+        wait_for(&app, &mut vcx, "the fetched log", |app| {
+            matches!(
+                app.agent_session_log_status(),
+                AgentSessionLogStatus::Ready { revision: 2, .. }
+            )
+        });
+        let status = app.read_with(&vcx, |app, _| app.agent_session_log_status().clone());
+        assert_eq!(
+            status,
+            AgentSessionLogStatus::Ready {
+                revision: 2,
+                truncated: false
+            }
+        );
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.calls, 1);
+            assert_eq!(state.limits, vec![Some(200)]);
+        }
+        let cached = app.read_with(&vcx, |app, _| {
+            app.cached_agent_session_log(session.id).cloned()
+        });
+        assert_eq!(cached.unwrap().entries.len(), 2);
+
+        // A dropped control link is reported as Offline with the retained rows,
+        // never as a generic Failed load.
+        let mut changed = session.clone();
+        changed.revision = 3;
+        {
+            let mut state = state.lock().unwrap();
+            state.reply = FakeReply::Err(
+                io::ErrorKind::ConnectionReset,
+                "control connection is down".into(),
+            );
+        }
+        vcx.update(|_, cx| install_mirror(cx, ws, &changed));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&changed, cx);
+        });
+        advance_fetch_timer(&mut vcx);
+        wait_for(&app, &mut vcx, "the offline degradation", |app| {
+            matches!(
+                app.agent_session_log_status(),
+                AgentSessionLogStatus::Offline
+            )
+        });
+        let (status, cached) = app.read_with(&vcx, |app, _| {
+            (
+                app.agent_session_log_status().clone(),
+                app.cached_agent_session_log(session.id).cloned(),
+            )
+        });
+        assert_eq!(status, AgentSessionLogStatus::Offline);
+        assert_eq!(
+            cached.as_ref().map(|log| log.revision),
+            Some(2),
+            "the last successful rows stay visible while offline"
+        );
+        let detail = app.read_with(&vcx, |app, cx| {
+            let cached = app.cached_agent_session_log(session.id).cloned();
+            crate::ui::agent_session::detail_view(
+                &changed,
+                u64::MAX,
+                app.agent_session_log_availability(cx),
+                app.agent_sessions_stale(cx),
+                false,
+                false,
+                app.agent_session_log_status(),
+                cached.as_ref(),
+            )
+        });
+        assert!(
+            detail.timeline.notices.iter().any(|notice| matches!(
+                notice,
+                crate::ui::agent_session::AgentSessionTimelineNotice::Offline
+            )),
+            "detail shows Offline, got {:?}",
+            detail.timeline.notices
+        );
+        assert!(!detail.timeline.notices.iter().any(|notice| matches!(
+            notice,
+            crate::ui::agent_session::AgentSessionTimelineNotice::Failed(_)
+        )));
+
+        // Reconnect/recovery: a new summary revision re-arms the fetch and
+        // replaces the cached log.
+        let mut recovered = changed.clone();
+        recovered.revision = 4;
+        let mut more_entries = entries;
+        more_entries.push(AgentSessionLogEntry {
+            seq: 3,
+            at_ms: 1_000_020,
+            event: AgentSessionEventKind::Reply {
+                text: "done".into(),
+            },
+        });
+        {
+            let mut state = state.lock().unwrap();
+            state.reply = FakeReply::Ok(log_reply(&recovered, 4, more_entries));
+        }
+        vcx.update(|_, cx| install_mirror(cx, ws, &recovered));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&recovered, cx);
+        });
+        advance_fetch_timer(&mut vcx);
+        wait_for(&app, &mut vcx, "the recovered log", |app| {
+            matches!(
+                app.agent_session_log_status(),
+                AgentSessionLogStatus::Ready { revision: 4, .. }
+            )
+        });
+        assert_eq!(state.lock().unwrap().calls, 3);
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app
+                .cached_agent_session_log(session.id)
+                .map(|log| log.entries.len())),
+            Some(3)
+        );
+    }
+
+    #[gpui::test]
+    fn dismiss_is_gated_for_active_sessions_and_calls_the_host_for_ended_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let active = summary(ws, 10, 1, SessionPhase::Running, false);
+        let ended = summary(ws, 11, 1, SessionPhase::Ended, true);
+        let reply = log_reply(&ended, 1, Vec::new());
+        let (local_host, state) = FakeHost::shared(HostId::LOCAL, true, FakeReply::Ok(reply));
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-dismiss"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        vcx.update(|_, cx| {
+            install_host_and_feature(cx, local_host, feature_host);
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![active.clone(), ended.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.select_agent_session(active.id, cx));
+            app.dismiss_agent_session(active.id, cx);
+            assert_eq!(app.selected_agent_session(), Some(active.id));
+            assert!(app.select_agent_session(ended.id, cx));
+            app.dismiss_agent_session(ended.id, cx);
+        });
+        wait_for(&app, &mut vcx, "the dismiss to land", |app| {
+            app.selected_agent_session().is_none()
+        });
+        let state = state.lock().unwrap();
+        assert_eq!(state.dismissed, vec![ended.id]);
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app.main_selection()),
+            MainSelection::Tab
+        );
+    }
+
+    #[gpui::test]
+    fn decision_buttons_send_once_wait_for_authoritative_resolution_and_never_mutate_summary(
+        cx: &mut TestAppContext,
+    ) {
+        use tty7_core::core::agent_session::{AgentSessionDecision, WaitingKind, WaitingSummary};
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let mut session = summary(ws, 50, 2, SessionPhase::Running, true);
+        session.agent = "claude".into();
+        session.status = AgentStatus::Waiting;
+        session.capabilities.decision_via_hook = true;
+        session.waiting = Some(WaitingSummary {
+            kind: WaitingKind::Permission,
+            summary: Some("Bash: cargo test".into()),
+            request_id: Some("req-app-1".into()),
+            since_ms: 1_000_010,
+        });
+        let (local_host, state) = FakeHost::shared(
+            HostId::LOCAL,
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-decisions"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        vcx.update(|_, cx| {
+            install_host_and_feature(cx, local_host, feature_host);
+            install_mirror(cx, ws, &session);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.agent_session_decision_availability(cx)),
+            AgentSessionLogAvailability::Supported
+        );
+
+        // Mismatched request id and unsupported capability are refused before
+        // any host call.
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.decide_agent_session(
+                session.id,
+                "req-wrong".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        let mut unsupported = session.clone();
+        unsupported.capabilities.decision_via_hook = false;
+        vcx.update(|_, cx| install_mirror(cx, ws, &unsupported));
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.decide_agent_session(
+                session.id,
+                "req-app-1".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        assert!(state.lock().unwrap().decision_calls.is_empty());
+
+        vcx.update(|_, cx| install_mirror(cx, ws, &session));
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                session.id,
+                "req-app-1".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+            // Loading state appears at once, duplicate clicks are ignored, and
+            // the summary is never optimistically cleared.
+            assert!(matches!(
+                app.agent_session_decisions
+                    .status_for(session.id, "req-app-1"),
+                Some(AgentSessionDecisionStatus::Sending { .. })
+            ));
+            assert!(!app.decide_agent_session(
+                session.id,
+                "req-app-1".into(),
+                AgentSessionDecision::Deny,
+                cx,
+            ));
+            assert_eq!(
+                WorkspaceStore::agent_session_in_mirror(cx, ws, session.id)
+                    .unwrap()
+                    .waiting
+                    .as_ref()
+                    .and_then(|waiting| waiting.request_id.as_deref()),
+                Some("req-app-1")
+            );
+        });
+        wait_for(&app, &mut vcx, "the decision acknowledgement", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(session.id, "req-app-1"),
+                Some(AgentSessionDecisionStatus::Sent { .. })
+            )
+        });
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.decision_calls.len(), 1);
+            assert_eq!(state.decision_calls[0].1, "req-app-1");
+            assert_eq!(state.decision_calls[0].2, AgentSessionDecision::Allow);
+        }
+        // Sent is not completion; the mirror still has the waiting request.
+        assert!(app.read_with(&vcx, |_app, cx| {
+            WorkspaceStore::agent_session_in_mirror(cx, ws, session.id)
+                .unwrap()
+                .waiting
+                .is_some()
+        }));
+
+        // The authoritative summary delta clears waiting and resolves the UI.
+        let mut cleared = session.clone();
+        cleared.status = AgentStatus::Working;
+        cleared.waiting = None;
+        cleared.revision = 3;
+        vcx.update(|_, cx| install_mirror(cx, ws, &cleared));
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&cleared, cx);
+            assert!(matches!(
+                app.agent_session_decisions
+                    .status_for(session.id, "req-app-1"),
+                Some(AgentSessionDecisionStatus::Resolved { .. })
+            ));
+        });
+
+        // Already-resolved/expired (NotFound) and timeout failures are
+        // surfaced without changing the summary; only Failed is retryable.
+        let mut second = cleared.clone();
+        second.status = AgentStatus::Waiting;
+        second.waiting = Some(WaitingSummary {
+            kind: WaitingKind::Question,
+            summary: Some("Which one?".into()),
+            request_id: Some("req-app-2".into()),
+            since_ms: 1_000_020,
+        });
+        second.revision = 4;
+        vcx.update(|_, cx| install_mirror(cx, ws, &second));
+        state.lock().unwrap().decision_error =
+            Some((io::ErrorKind::NotFound, "no such pending".into()));
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                second.id,
+                "req-app-2".into(),
+                AgentSessionDecision::Deny,
+                cx,
+            ));
+        });
+        wait_for(&app, &mut vcx, "the gone failure", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(second.id, "req-app-2"),
+                Some(AgentSessionDecisionStatus::Gone { .. })
+            )
+        });
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.decide_agent_session(
+                second.id,
+                "req-app-2".into(),
+                AgentSessionDecision::Deny,
+                cx,
+            ));
+            assert!(
+                WorkspaceStore::agent_session_in_mirror(cx, ws, second.id)
+                    .unwrap()
+                    .waiting
+                    .is_some(),
+                "a failed reply does not clear waiting optimistically"
+            );
+        });
+        let mut third = second.clone();
+        third.waiting.as_mut().unwrap().request_id = Some("req-app-3".into());
+        third.status = AgentStatus::Waiting;
+        third.waiting.as_mut().unwrap().kind = WaitingKind::Permission;
+        vcx.update(|_, cx| install_mirror(cx, ws, &third));
+        state.lock().unwrap().decision_error = Some((io::ErrorKind::TimedOut, "timed out".into()));
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                third.id,
+                "req-app-3".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        wait_for(&app, &mut vcx, "the timeout failure", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(third.id, "req-app-3"),
+                Some(AgentSessionDecisionStatus::Failed {
+                    timed_out: true,
+                    ..
+                })
+            )
+        });
+        state.lock().unwrap().decision_error = None;
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.decide_agent_session(
+                third.id,
+                "req-app-3".into(),
+                AgentSessionDecision::Allow,
+                cx,
+            ));
+        });
+        wait_for(&app, &mut vcx, "the retried acknowledgement", |app| {
+            matches!(
+                app.agent_session_decisions
+                    .status_for(third.id, "req-app-3"),
+                Some(AgentSessionDecisionStatus::Sent { .. })
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn input_panel_requires_capability_and_feature_and_never_steals_focus(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let mut capable = summary(ws, 30, 1, SessionPhase::Running, false);
+        capable.capabilities.input_channel = true;
+        let plain = summary(ws, 31, 1, SessionPhase::Running, false);
+        let (local_host, state) = FakeHost::shared(
+            HostId::LOCAL,
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        let (feature_host, _) = FakeHost::shared(
+            HostId::from_connection_key("fake:agent-session-input"),
+            true,
+            FakeReply::Err(io::ErrorKind::Other, "unused".into()),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = tty7_core::core::machine::MachineStore::open(dir.path().join("machine.json"));
+        let services = tty7_core::host::server::Services::with_machine(store);
+        vcx.update(|_, cx| {
+            crate::ui::host_registry::HostRegistry::insert(cx, local_host);
+            let client = connected_control_client_with_services(feature_host, services);
+            crate::ui::local_link::LocalLink::set_client_for_test(cx, client);
+            MachineMirrors::install(
+                cx,
+                HostId::LOCAL,
+                Machine {
+                    workspaces: vec![Workspace {
+                        id: ws,
+                        agent_sessions: vec![capable.clone(), plain.clone()],
+                        ..Workspace::default()
+                    }],
+                    panes: Vec::new(),
+                },
+            );
+        });
+        let elsewhere = app.read_with(&vcx, |app, cx| match &app.tabs[0].pane.leaves()[0] {
+            crate::ui::pane::PaneSlot::Ready(view) => view.read(cx).focus_handle.clone(),
+            _ => panic!("quiet pane ready"),
+        });
+        app.update_in(&mut vcx, |_, window, cx| elsewhere.focus(window, cx));
+        vcx.background_executor.run_until_parked();
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(capable.id, cx));
+            assert_eq!(
+                app.agent_session_input_availability(&capable, cx),
+                AgentSessionInputAvailability::Available
+            );
+            assert!(
+                elsewhere.is_focused(window),
+                "selecting a capable session must not focus the input"
+            );
+            app.agent_session_input
+                .update(cx, |input, cx| input.set_value("/raw é", window, cx));
+            app.submit_agent_session_input(window, cx);
+            assert!(matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Sending
+            ));
+            assert!(elsewhere.is_focused(window), "submitting keeps focus");
+        });
+        wait_for(&app, &mut vcx, "the input ack", |app| {
+            matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Queued { .. }
+            )
+        });
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.input_calls.len(), 1);
+            assert_eq!(state.input_calls[0].0, capable.id);
+            assert_eq!(state.input_calls[0].1, "/raw é");
+            assert!(state.status_calls.is_empty());
+        }
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app
+                .agent_session_input
+                .read(cx)
+                .value()
+                .to_string()),
+            "",
+            "the draft clears only after the daemon ack"
+        );
+        app.update_in(&mut vcx, |_, window, _cx| {
+            assert!(elsewhere.is_focused(window), "ack does not focus input");
+        });
+
+        // The status poll turns a host acceptance into "Accepted", never a
+        // fabricated task completion.
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+        wait_for(&app, &mut vcx, "the accepted status", |app| {
+            matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Accepted { .. }
+            )
+        });
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.status_calls.len(), 1);
+            assert_eq!(
+                state.status_calls[0].1,
+                "11111111-1111-4111-8111-111111111111"
+            );
+        }
+        let status = app.read_with(&vcx, |app, cx| {
+            crate::ui::agent_session_input::view(
+                &capable,
+                crate::ui::tree_sync::supports_agent_session_input_on(cx, app.workspace),
+                false,
+                false,
+                &app.agent_session_input_ui,
+            )
+            .status
+            .expect("accepted status shown")
+        });
+        assert!(status.text.contains("Accepted"), "{}", status.text);
+        assert!(
+            !status.text.to_lowercase().contains("completed"),
+            "{}",
+            status.text
+        );
+
+        // A session without the capability is hidden with a reason.
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(plain.id, cx));
+            assert_eq!(
+                app.agent_session_input_availability(&plain, cx),
+                AgentSessionInputAvailability::NoCapability
+            );
+            assert_eq!(
+                app.agent_session_input_ui.session_id(),
+                Some(plain.id),
+                "selection moves the input state to the selected session"
+            );
+            // Leaving the capable session schedules a draft clear; the next
+            // frame flushes it before any new session can submit it.
+            app.flush_agent_session_input_clear(window, cx);
+        });
+
+        // Overlong text is rejected before reaching the host, with the draft
+        // left intact and no truncation.
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.select_agent_session(capable.id, cx));
+            app.flush_agent_session_input_clear(window, cx);
+            let too_long = "x".repeat(MAX_INPUT_BYTES + 1);
+            app.agent_session_input
+                .update(cx, |input, cx| input.set_value(&too_long, window, cx));
+            app.submit_agent_session_input(window, cx);
+            assert!(matches!(
+                app.agent_session_input_phase(),
+                AgentSessionInputPhase::Failed { .. }
+            ));
+            assert_eq!(
+                app.agent_session_input.read(cx).value().to_string(),
+                too_long
+            );
+            assert!(elsewhere.is_focused(window));
+        });
+        assert_eq!(state.lock().unwrap().input_calls.len(), 1);
     }
 }
 

@@ -1,0 +1,12 @@
+{"type":"session","version":3,"id":"pi-session-001","cwd":"/workspace/demo"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"修复 parser 🚀\nand run tests"}]}}
+{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{"command":"cargo test","env":{"TOKEN":"do-not-copy"}}}
+{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","isError":false}
+{"type":"tool_execution_start","toolCallId":"call-2","toolName":"read","args":{"file_path":"/workspace/demo/src/parser.rs"}}
+{"type":"tool_execution_end","toolCallId":"call-2","toolName":"read","isError":true,"error":"No such file"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","text":"hidden"},{"type":"text","text":"All tests pass."},{"type":"toolCall","name":"bash"}]}}
+{"type":"agent_settled"}
+{"type":"agent_end","messages":[]}
+{"type":"unknown_future_event","payload":{"ignored":true}}
+not json at all

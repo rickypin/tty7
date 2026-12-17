@@ -72,7 +72,7 @@ impl CLIAgent {
         CLIAgent::Jcode,
     ];
 
-    fn aliases(self) -> &'static [&'static str] {
+    pub(crate) fn aliases(self) -> &'static [&'static str] {
         match self {
             CLIAgent::Claude => &["claude", "claude-code"],
             CLIAgent::Codex => &["codex", "codex-cli"],
@@ -248,7 +248,9 @@ impl CLIAgent {
         }
     }
 
-    fn opts_out_of_sessions(self, argv: &[String]) -> bool {
+    /// Whether a launch argv opts out of saved sessions (for example Pi's
+    /// `--no-session`), leaving nothing for resume or fork to reopen.
+    pub fn opts_out_of_sessions(self, argv: &[String]) -> bool {
         let ephemeral: &[&str] = match self {
             CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent => &["--no-session"],
             // "Do not save conversation history" — nothing is persisted, so
@@ -1224,6 +1226,11 @@ impl AgentSessionState {
     }
 
     pub fn apply_event(&mut self, ev: &AgentEvent) {
+        // Phase 2d hook events that only describe a child session must not
+        // change the pane's own turn or readout.
+        if ev.kind.is_pane_noop() {
+            return;
+        }
         // A status set before the first hook came from a desktop notification
         // — Crush's "turn completed", say — which says the pane wants a look,
         // not that a question is open. Taken for one, the first tool report
@@ -1285,11 +1292,17 @@ impl AgentSessionState {
                 self.status = AgentStatus::Done;
                 self.message = ev.message.clone();
             }
-            AgentEventKind::SessionEnd => {
+            AgentEventKind::SessionEnd | AgentEventKind::SessionShutdown => {
                 self.status = AgentStatus::Idle;
                 self.message = None;
                 self.cwd = None;
             }
+            AgentEventKind::ToolStart
+            | AgentEventKind::ToolEnd
+            | AgentEventKind::SubagentStart
+            | AgentEventKind::SubagentStop
+            | AgentEventKind::UiPromptStart
+            | AgentEventKind::UiPromptEnd => {}
         }
         // Whatever moved the pane off waiting answered or abandoned the
         // prompt: the tool ran (`PostToolUse`), a new prompt went in, the
@@ -1315,9 +1328,34 @@ pub enum AgentEventKind {
     PermissionRequest,
     QuestionAsked,
     ToolComplete,
+    ToolStart,
+    ToolEnd,
     Notification,
     Stop,
     SessionEnd,
+    SessionShutdown,
+    SubagentStart,
+    SubagentStop,
+    #[serde(rename = "ui_prompt_start")]
+    UiPromptStart,
+    #[serde(rename = "ui_prompt_end")]
+    UiPromptEnd,
+}
+
+impl AgentEventKind {
+    /// Events added for virtual-session hook reporting. The pane keeps its own
+    /// turn state untouched when one of these arrives through the pane path.
+    pub fn is_pane_noop(self) -> bool {
+        matches!(
+            self,
+            AgentEventKind::ToolStart
+                | AgentEventKind::ToolEnd
+                | AgentEventKind::SubagentStart
+                | AgentEventKind::SubagentStop
+                | AgentEventKind::UiPromptStart
+                | AgentEventKind::UiPromptEnd
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1340,6 +1378,35 @@ pub fn parse_agent_event(payload: &[u8]) -> Option<AgentEvent> {
     let rest = payload.strip_prefix(b"777;notify;")?;
     let rest = rest.strip_prefix(AGENT_EVENT_SENTINEL.as_bytes())?;
     parse_agent_event_body(rest.strip_prefix(b";")?)
+}
+
+fn parse_event_kind(event: &str, json: &[u8]) -> Option<AgentEventKind> {
+    let kind = match event {
+        "before_agent_start" | "before-agent-start" | "beforeAgentStart" => {
+            AgentEventKind::PromptSubmit
+        }
+        "session_shutdown" | "session-shutdown" => AgentEventKind::SessionShutdown,
+        "tool_execution_start" => AgentEventKind::ToolStart,
+        "tool_execution_end" => AgentEventKind::ToolEnd,
+        "agent_settled" => AgentEventKind::Stop,
+        "ui_prompt_start" => {
+            let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+            let confirm = value.get("kind").and_then(|v| v.as_str()).is_some_and(|k| {
+                k.eq_ignore_ascii_case("confirm") || k.eq_ignore_ascii_case("permission")
+            });
+            if confirm {
+                AgentEventKind::PermissionRequest
+            } else {
+                AgentEventKind::QuestionAsked
+            }
+        }
+        "ui_prompt_end" => AgentEventKind::UiPromptEnd,
+        other => {
+            serde_json::from_value::<AgentEventKind>(serde_json::Value::String(other.to_string()))
+                .ok()?
+        }
+    };
+    Some(kind)
 }
 
 /// The JSON body of an agent event, without the OSC around it — what a hook
@@ -1368,7 +1435,7 @@ pub fn parse_agent_event_body(json: &[u8]) -> Option<AgentEvent> {
     }
 
     let w: Wire = serde_json::from_slice(json).ok()?;
-    let kind = serde_json::from_value::<AgentEventKind>(serde_json::Value::String(w.event)).ok()?;
+    let kind = parse_event_kind(&w.event, json)?;
     let nonempty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
     Some(AgentEvent {
         agent: w.agent.as_deref().and_then(CLIAgent::from_slug),

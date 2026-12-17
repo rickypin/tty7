@@ -1,0 +1,903 @@
+//! Phase 2d synthetic hook integration: Pi/Claude children after foreground
+//! agent detection, Claude subagent nesting, parent pane isolation, traced
+//! suppression, and ambiguous-report drops.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tty7_core::client::{ControlClient, PaneClient};
+use tty7_core::core::agent_session::{
+    AgentSessionEventKind, AgentSessionIdentity, AgentSessionSummary, ParentRef, ReportedBy,
+    SessionOutcome, SessionPhase, WaitingKind,
+};
+use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
+use tty7_core::core::machine::{MACHINE_FILE, Machine, PaneSeed};
+use tty7_core::core::session::WorkspaceId;
+use tty7_core::daemon::control::{AgentSessionReport, ControlHello, ControlRequest, ReplyOk};
+use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Daemon {
+    child: Child,
+    dir: tempfile::TempDir,
+    control_sock: PathBuf,
+    pane_sock: PathBuf,
+}
+
+impl Daemon {
+    fn start() -> Daemon {
+        let dir = tempfile::TempDir::new().unwrap();
+        let control_sock = dir.path().join("control.sock");
+        let pane_sock = dir.path().join("daemon.sock");
+        let binary = PathBuf::from(env!("CARGO_BIN_EXE_tty7-server"));
+        let mut cmd = Command::new(&binary);
+        cmd.arg("--daemon")
+            .arg("--config-dir")
+            .arg(dir.path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .env("TTY7_DATA_DIR", dir.path())
+            .env("TTY7_CONTROL_SOCK", &control_sock)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        let child = cmd.spawn().expect("start tty7-server --daemon");
+        let daemon = Daemon {
+            child,
+            dir,
+            control_sock,
+            pane_sock,
+        };
+        daemon.await_ready();
+        daemon
+    }
+
+    fn await_ready(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let control = ControlClient::connect_at(
+                &self.control_sock,
+                &ControlHello::host_rpc("ready", "test"),
+            )
+            .is_ok();
+            let pane = PaneClient::at(&self.pane_sock).version().is_ok();
+            if control && pane {
+                return;
+            }
+            assert!(Instant::now() < deadline, "daemon did not become ready");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn control(&self) -> ControlClient {
+        ControlClient::connect_at(
+            &self.control_sock,
+            &ControlHello::host_rpc("phase2d", "test"),
+        )
+        .expect("control handshake")
+    }
+
+    fn panes(&self) -> PaneClient {
+        PaneClient::at(&self.pane_sock)
+    }
+
+    fn machine_file(&self) -> PathBuf {
+        self.dir.path().join(MACHINE_FILE)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn create_workspace(client: &ControlClient, name: &str) -> tty7_core::core::machine::Workspace {
+    match client
+        .request(ControlRequest::WorkspaceCreate {
+            name: Some(name.into()),
+            workspace: None,
+        })
+        .expect("create workspace")
+    {
+        ReplyOk::WorkspaceTree(workspace) => *workspace,
+        other => panic!("expected WorkspaceTree, got {other:?}"),
+    }
+}
+
+fn create_tab(client: &ControlClient, workspace: WorkspaceId, pane: u64, cwd: &Path) {
+    let mut seed = PaneSeed::bare(pane);
+    seed.cwd = Some(cwd.to_string_lossy().into_owned());
+    match client
+        .request(ControlRequest::TabCreate {
+            workspace,
+            at: None,
+            pane: seed,
+            tab: None,
+        })
+        .expect("create tab")
+    {
+        ReplyOk::TabTree(_) => {}
+        other => panic!("expected TabTree, got {other:?}"),
+    }
+}
+
+fn machine(client: &ControlClient) -> Machine {
+    match client
+        .request(ControlRequest::MachineGet)
+        .expect("MachineGet")
+    {
+        ReplyOk::MachineTree(tree) => *tree,
+        other => panic!("expected MachineTree, got {other:?}"),
+    }
+}
+
+fn agent_states(client: &ControlClient) -> Vec<tty7_core::daemon::control::PaneAgentState> {
+    match client
+        .request(ControlRequest::AgentStates)
+        .expect("AgentStates")
+    {
+        ReplyOk::AgentStates(states) => states,
+        other => panic!("expected AgentStates, got {other:?}"),
+    }
+}
+
+fn wait_file(path: &Path, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn sessions(tree: &Machine) -> Vec<AgentSessionSummary> {
+    let mut out: Vec<_> = tree
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.agent_sessions.iter().cloned())
+        .collect();
+    out.sort_by_key(|session| (session.created_at, session.id));
+    out
+}
+
+fn by_external<'a>(
+    rows: &'a [AgentSessionSummary],
+    external: &str,
+    sub: Option<&str>,
+) -> &'a AgentSessionSummary {
+    rows.iter()
+        .find(|session| {
+            session.external_id.as_deref() == Some(external)
+                && session.external_sub_id.as_deref() == sub
+        })
+        .unwrap_or_else(|| panic!("missing session {external}/{sub:?} in {rows:#?}"))
+}
+
+fn main_script(
+    go: &Path,
+    pi_go: &Path,
+    sub_go: &Path,
+    pi_script: &Path,
+    claude_script: &Path,
+) -> String {
+    format!(
+        r#"#!/bin/bash
+HOOK={hook}
+PI_SCRIPT={pi_script}
+CLAUDE_SCRIPT={claude_script}
+echo READY
+while [[ ! -f {go} ]]; do sleep 0.05; done
+printf '{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
+touch {go}.main
+while [[ ! -f {pi_go} ]]; do sleep 0.05; done
+/bin/bash "$PI_SCRIPT" "$HOOK"
+touch {pi_go}.done
+while [[ ! -f {sub_go} ]]; do sleep 0.05; done
+/bin/bash "$CLAUDE_SCRIPT" "$HOOK"
+touch {sub_go}.done
+while :; do sleep 0.2; done
+"#,
+        hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
+        pi_script = quote(pi_script),
+        claude_script = quote(claude_script),
+        go = quote(go),
+        pi_go = quote(pi_go),
+        sub_go = quote(sub_go),
+    )
+}
+
+fn pi_child_script() -> String {
+    r#"#!/bin/bash
+HOOK="$1"
+child="$$"
+emit() { printf '%s' "$3" | "$HOOK" agent-hook "$1" "$2"; }
+emit pi prompt-submit "$(printf '{"v":1,"agent":"pi","event":"prompt-submit","session_id":"pi-child","agent_pid":%d,"prompt":"child task"}' "$child")"
+emit pi tool-start "$(printf '{"v":1,"agent":"pi","event":"tool-start","session_id":"pi-child","agent_pid":%d,"tool_name":"Run","tool_summary":"child tool"}' "$child")"
+emit pi tool-end "$(printf '{"v":1,"agent":"pi","event":"tool-end","session_id":"pi-child","agent_pid":%d,"tool_name":"Run","tool_summary":"child tool end"}' "$child")"
+emit pi stop "$(printf '{"v":1,"agent":"pi","event":"stop","session_id":"pi-child","agent_pid":%d,"summary":"child reply"}' "$child")"
+emit pi session_shutdown "$(printf '{"v":1,"agent":"pi","event":"session_shutdown","session_id":"pi-child","agent_pid":%d}' "$child")"
+# Ambiguous: a non-descendant agent_pid with a new session id on an established pane.
+emit pi prompt-submit '{"v":1,"agent":"pi","event":"prompt-submit","session_id":"pi-ambiguous","agent_pid":999999,"prompt":"must not create"}'
+# Traced bridge suppresses before reading stdin or reporting.
+printf '{"v":1,"agent":"pi","event":"prompt-submit","session_id":"pi-traced","agent_pid":123}' | TTY7_TRACED=1 "$HOOK" agent-hook pi prompt-submit
+"#
+    .to_string()
+}
+
+fn claude_child_script() -> String {
+    r#"#!/bin/bash
+HOOK="$1"
+child="$$"
+emit() { printf '%s' "$3" | "$HOOK" agent-hook "$1" "$2"; }
+emit claude subagent-start "$(printf '{"v":1,"agent":"claude","event":"subagent-start","session_id":"main-session","agent_id":"side-1","agent_type":"Explore","is_sidechain":true,"isSidechain":true,"agent_pid":%d}' "$child")"
+emit claude tool-start "$(printf '{"v":1,"agent":"claude","event":"tool-start","session_id":"main-session","agent_id":"side-1","is_sidechain":true,"tool_name":"Read","tool_summary":"read README","agent_pid":%d}' "$child")"
+emit claude permission-request "$(printf '{"v":1,"agent":"claude","event":"permission-request","session_id":"main-session","agent_id":"side-1","is_sidechain":true,"tool_name":"Read","tool_summary":"allow read","agent_pid":%d}' "$child")"
+emit claude stop "$(printf '{"v":1,"agent":"claude","event":"stop","session_id":"main-session","agent_id":"side-1","is_sidechain":true,"agent_pid":%d}' "$child")"
+emit claude subagent-stop "$(printf '{"v":1,"agent":"claude","event":"subagent-stop","session_id":"main-session","agent_id":"side-1","is_sidechain":true,"agent_pid":%d}' "$child")"
+emit claude subagent-start "$(printf '{"v":1,"agent":"claude","event":"subagent-start","session_id":"main-session","agent_id":"side-2","agent_type":"Plan","is_sidechain":true,"agent_pid":%d}' "$child")"
+emit claude subagent-stop "$(printf '{"v":1,"agent":"claude","event":"subagent-stop","session_id":"main-session","agent_id":"side-2","is_sidechain":true,"agent_pid":%d}' "$child")"
+# Overlong identity: rejected and acknowledged, never clipped into a row.
+long_id="$(printf 'x%.0s' {1..300})"
+emit claude subagent-start "$(printf '{"v":1,"agent":"claude","event":"subagent-start","session_id":"main-session","agent_id":"%s","agent_type":"Collide","is_sidechain":true,"agent_pid":%d}' "$long_id" "$child")"
+"#
+    .to_string()
+}
+
+#[test]
+fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    assert!(client.supports_agent_sessions());
+    let ws = create_workspace(&client, "work");
+
+    let go = daemon.dir.path().join("go");
+    let pi_go = daemon.dir.path().join("pi-go");
+    let sub_go = daemon.dir.path().join("sub-go");
+    let pi_script = daemon.dir.path().join("pi-child.sh");
+    let claude_script = daemon.dir.path().join("claude-child.sh");
+    let main_script_path = daemon.dir.path().join("main.sh");
+    std::fs::write(&pi_script, pi_child_script()).unwrap();
+    std::fs::write(&claude_script, claude_child_script()).unwrap();
+    std::fs::write(
+        &main_script_path,
+        main_script(&go, &pi_go, &sub_go, &pi_script, &claude_script),
+    )
+    .unwrap();
+
+    let size = WinSize {
+        cols: 100,
+        rows: 30,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let shell = ShellSpec {
+        program: "/bin/bash".into(),
+        args: vec![
+            "-c".into(),
+            format!("exec -a claude /bin/bash {}", quote(&main_script_path)),
+        ],
+        args_are_tty7_defaults: false,
+    };
+    let mut pane_session = daemon
+        .panes()
+        .spawn(
+            Some(daemon.dir.path().to_path_buf()),
+            size,
+            Some(shell),
+            None,
+            Some(ws.id.to_string()),
+        )
+        .expect("spawn fake pane agent");
+    let pane_id = pane_session.pane_id();
+    create_tab(&client, ws.id, pane_id, daemon.dir.path());
+
+    // Let the fake main agent start its turn. The daemon detects `claude` as
+    // the foreground process and caches its pid from the pty.
+    std::fs::write(&go, "go").unwrap();
+    wait_file(
+        &daemon.dir.path().join("go.main"),
+        "the main pane hook report",
+    );
+    wait_until(
+        || {
+            agent_states(&client).iter().any(|state| {
+                state.pane_id == pane_id
+                    && state.state.session_id.as_deref() == Some("main-session")
+                    && state.state.status == AgentStatus::Working
+            })
+        },
+        "the pane's own hook state",
+    );
+    wait_until(
+        || {
+            machine(&client).panes.iter().any(|pane| {
+                pane.id == pane_id
+                    && pane.agent.as_ref().is_some_and(|facts| {
+                        facts.agent == CLIAgent::Claude
+                            && facts.session_id.as_deref() == Some("main-session")
+                            && facts.launch_argv.is_some()
+                    })
+            })
+        },
+        "the pane's foreground agent facts",
+    );
+
+    let pane_state_before = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane agent state");
+    let pane_record_before = machine(&client)
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .expect("pane record");
+    let tabs_before = machine(&client)
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.tabs.iter().cloned())
+        .collect::<Vec<_>>();
+    let pane_ids_before = machine(&client)
+        .panes
+        .iter()
+        .map(|pane| pane.id)
+        .collect::<Vec<_>>();
+
+    // Stand in for `tty7 trace`'s main virtual row of the same Claude session;
+    // a subagent with the same session_id must nest under it.
+    let parent_trace = client
+        .agent_session_start(AgentSessionReport::Start {
+            id: None,
+            identity: AgentSessionIdentity {
+                parent: Some(ParentRef::Pane { pane: pane_id }),
+                agent: "claude".into(),
+                external_id: Some("main-session".into()),
+                external_sub_id: None,
+                instance: None,
+            },
+            title: Some("trace main".into()),
+            cwd: Some(daemon.dir.path().to_string_lossy().into_owned()),
+            project_root: None,
+            group: None,
+            workspace: None,
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        })
+        .expect("start trace parent row");
+
+    // Pi child process hooks.
+    std::fs::write(&pi_go, "go").unwrap();
+    wait_file(
+        &daemon.dir.path().join("pi-go.done"),
+        "the Pi child hook batch",
+    );
+    let tree = machine(&client);
+    let rows = sessions(&tree);
+    assert_eq!(
+        rows.len(),
+        2,
+        "one Pi child and the trace parent: {rows:#?}"
+    );
+    let pi_child = by_external(&rows, "pi-child", None);
+    assert_eq!(pi_child.parent, Some(ParentRef::Pane { pane: pane_id }));
+    assert_eq!(pi_child.agent, "pi");
+    assert_eq!(pi_child.title, "child task");
+    assert_eq!(pi_child.reported_by, ReportedBy::Hook);
+    assert_eq!(pi_child.phase, SessionPhase::Ended);
+    assert_eq!(pi_child.outcome, Some(SessionOutcome::Unknown));
+    assert_eq!(
+        pi_child.cwd.as_deref(),
+        Some(daemon.dir.path().to_string_lossy().as_ref()),
+        "Pi bridge sends no cwd; child falls back to the pane cwd"
+    );
+    let pi_log = client.agent_session_log(pi_child.id, None).unwrap();
+    let kinds: Vec<_> = pi_log.entries.iter().map(|entry| &entry.event).collect();
+    assert!(matches!(kinds.first(), Some(AgentSessionEventKind::Start)));
+    assert!(kinds.iter().any(|event| matches!(
+        event,
+        AgentSessionEventKind::Prompt { text } if text == "child task"
+    )));
+    assert!(kinds.iter().any(|event| matches!(
+        event,
+        AgentSessionEventKind::Activity {
+            phase: tty7_core::core::agent_session::ActivityPhase::Start,
+            tool: Some(tool),
+            summary,
+        } if tool == "Run" && summary == "child tool"
+    )));
+    assert!(kinds.iter().any(|event| matches!(
+        event,
+        AgentSessionEventKind::Activity {
+            phase: tty7_core::core::agent_session::ActivityPhase::End,
+            ..
+        }
+    )));
+    assert!(kinds.iter().any(|event| matches!(
+        event,
+        AgentSessionEventKind::Reply { text } if text == "child reply"
+    )));
+    assert!(
+        kinds
+            .iter()
+            .any(|event| matches!(event, AgentSessionEventKind::TurnDone))
+    );
+    assert!(matches!(
+        kinds.last(),
+        Some(AgentSessionEventKind::End {
+            outcome: SessionOutcome::Unknown
+        })
+    ));
+    assert!(
+        rows.iter()
+            .all(|session| session.external_id.as_deref() != Some("pi-ambiguous")),
+        "ambiguous report created a row"
+    );
+    assert!(
+        rows.iter()
+            .all(|session| session.external_id.as_deref() != Some("pi-traced")),
+        "TTY7_TRACED report created a row"
+    );
+
+    // Pre-create side-2 as a trace row to prove the hook merges by identity.
+    let side2_trace = client
+        .agent_session_start(AgentSessionReport::Start {
+            id: None,
+            identity: AgentSessionIdentity {
+                parent: Some(ParentRef::Session {
+                    id: parent_trace.id,
+                }),
+                agent: "claude".into(),
+                external_id: Some("main-session".into()),
+                external_sub_id: Some("side-2".into()),
+                instance: None,
+            },
+            title: Some("trace side 2".into()),
+            cwd: Some(daemon.dir.path().to_string_lossy().into_owned()),
+            project_root: None,
+            group: None,
+            workspace: None,
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        })
+        .expect("start side-2 trace row");
+
+    // Claude subagent hooks.
+    std::fs::write(&sub_go, "go").unwrap();
+    wait_file(
+        &daemon.dir.path().join("sub-go.done"),
+        "the Claude subagent hook batch",
+    );
+    // Child hook reports take the daemon socket path, never the pane's tty
+    // OSC fallback. Drain the pane's output to prove none was written.
+    let mut pane_output = Vec::new();
+    pane_session
+        .set_recv_timeout(Some(Duration::from_millis(300)))
+        .expect("bound pane reads");
+    loop {
+        match pane_session.recv() {
+            Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
+                pane_output.extend(bytes)
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        !pane_output
+            .windows(16)
+            .any(|window| window == b"tty7://cli-agent"),
+        "a child hook fell back to the tty: {:?}",
+        String::from_utf8_lossy(&pane_output)
+    );
+    // MachineGet is the summary view `tty7 agents --json` reads, so these
+    // hook-created rows are visible there as well.
+    let tree = machine(&client);
+    let rows = sessions(&tree);
+    assert_eq!(
+        rows.len(),
+        4,
+        "parent + Pi child + two Claude children: {rows:#?}"
+    );
+    let side1 = by_external(&rows, "main-session", Some("side-1"));
+    assert_eq!(
+        side1.parent,
+        Some(ParentRef::Session {
+            id: parent_trace.id
+        }),
+        "Claude subagent nests under the existing virtual session"
+    );
+    assert_eq!(side1.agent, "claude");
+    assert_eq!(side1.title, "Explore");
+    assert_eq!(side1.reported_by, ReportedBy::Hook);
+    assert_eq!(side1.phase, SessionPhase::Ended);
+    assert_eq!(side1.outcome, Some(SessionOutcome::Unknown));
+    let side1_log = client.agent_session_log(side1.id, None).unwrap();
+    let side1_kinds: Vec<_> = side1_log.entries.iter().map(|entry| &entry.event).collect();
+    assert!(side1_kinds.iter().any(|event| matches!(
+        event,
+        AgentSessionEventKind::Activity {
+            phase: tty7_core::core::agent_session::ActivityPhase::Start,
+            tool: Some(tool),
+            summary,
+        } if tool == "Read" && summary == "read README"
+    )));
+    assert!(side1_kinds.iter().any(|event| matches!(
+        event,
+        AgentSessionEventKind::Waiting {
+            kind: WaitingKind::Permission,
+            summary: Some(summary),
+            ..
+        } if summary == "allow read"
+    )));
+    assert!(
+        side1_kinds
+            .iter()
+            .any(|event| matches!(event, AgentSessionEventKind::TurnDone))
+    );
+    assert!(matches!(
+        side1_kinds.last(),
+        Some(AgentSessionEventKind::End {
+            outcome: SessionOutcome::Unknown
+        })
+    ));
+
+    let side2 = by_external(&rows, "main-session", Some("side-2"));
+    assert_eq!(
+        side2.id, side2_trace.id,
+        "hook report must merge into the trace row, not duplicate it"
+    );
+    assert_eq!(side2.title, "Plan");
+    assert_eq!(side2.phase, SessionPhase::Ended);
+    assert_eq!(side2.reported_by, ReportedBy::Hook);
+
+    // Parent pane isolation: no agent state, session id, launch argv, status,
+    // tabs, or pane ids changed because of any child event.
+    let pane_state_after = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane agent state after child hooks");
+    assert_eq!(
+        pane_state_after, pane_state_before,
+        "child hook events changed the parent pane's AgentSessionState"
+    );
+    let tree_after = machine(&client);
+    let pane_record_after = tree_after
+        .panes
+        .iter()
+        .find(|pane| pane.id == pane_id)
+        .cloned()
+        .expect("pane record after child hooks");
+    assert_eq!(pane_record_after.agent, pane_record_before.agent);
+    assert_eq!(
+        pane_record_after
+            .agent
+            .as_ref()
+            .and_then(|facts| facts.launch_argv.as_deref()),
+        pane_record_before
+            .agent
+            .as_ref()
+            .and_then(|facts| facts.launch_argv.as_deref()),
+        "child hooks changed the parent pane's launch argv"
+    );
+    assert_eq!(pane_record_after.cwd, pane_record_before.cwd);
+    let tabs_after = tree_after
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.tabs.iter().cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tabs_after, tabs_before,
+        "child hooks created or changed tabs"
+    );
+    let pane_ids_after = tree_after
+        .panes
+        .iter()
+        .map(|pane| pane.id)
+        .collect::<Vec<_>>();
+    assert_eq!(pane_ids_after, pane_ids_before, "child hooks created panes");
+
+    // The original trace parent row stayed intact.
+    let parent_after = tree_after
+        .agent_session(parent_trace.id)
+        .cloned()
+        .expect("trace parent row survives");
+    assert_eq!(parent_after.phase, SessionPhase::Starting);
+    assert_eq!(parent_after.parent, Some(ParentRef::Pane { pane: pane_id }));
+
+    // The daemon's machine file never stores hook payload bodies or log text.
+    wait_until(
+        || {
+            std::fs::read_to_string(daemon.machine_file())
+                .is_ok_and(|text| text.contains("side-1") && text.contains("pi-child"))
+        },
+        "summary persistence",
+    );
+    let persisted = std::fs::read_to_string(daemon.machine_file()).unwrap();
+    assert!(!persisted.contains("child reply"), "reply leaked to disk");
+    assert!(
+        !persisted.contains("read README"),
+        "tool summary leaked to disk"
+    );
+}
+
+#[test]
+fn synthetic_claude_decision_hook_allows_denies_and_requires_negotiated_feature() {
+    use tty7_core::core::agent_session::{AgentSessionIdentity, WaitingKind};
+    use tty7_core::daemon::protocol::WinSize;
+
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    assert!(!client.supports_agent_session_decisions());
+    let ws = create_workspace(&client, "decisions");
+
+    let setup = daemon.dir.path().join("setup");
+    let go1 = daemon.dir.path().join("go1");
+    let go2 = daemon.dir.path().join("go2");
+    let done1 = daemon.dir.path().join("done1");
+    let done2 = daemon.dir.path().join("done2");
+    let out1 = daemon.dir.path().join("out1.json");
+    let out2 = daemon.dir.path().join("out2.json");
+    let script = daemon.dir.path().join("decision-main.sh");
+    let hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server")));
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+HOOK={hook}
+printf '{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
+touch {setup}
+while [[ ! -f {go1} ]]; do sleep 0.05; done
+printf '%s' '{{"session_id":"main-session","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"cargo test"}}}}' \
+  | "$HOOK" agent-hook claude permission-request > {out1}
+touch {done1}
+while [[ ! -f {go2} ]]; do sleep 0.05; done
+printf '%s' '{{"session_id":"main-session","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"rm -rf /tmp/x"}}}}' \
+  | "$HOOK" agent-hook claude permission-request > {out2}
+touch {done2}
+while :; do sleep 0.2; done
+"#,
+            hook = hook,
+            setup = quote(&setup),
+            go1 = quote(&go1),
+            go2 = quote(&go2),
+            out1 = quote(&out1),
+            out2 = quote(&out2),
+            done1 = quote(&done1),
+            done2 = quote(&done2),
+        ),
+    )
+    .unwrap();
+
+    let size = WinSize {
+        cols: 100,
+        rows: 30,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let shell = ShellSpec {
+        program: "/bin/bash".into(),
+        args: vec![
+            "-c".into(),
+            format!("exec -a claude /bin/bash {}", quote(&script)),
+        ],
+        args_are_tty7_defaults: false,
+    };
+    let _pane_session = daemon
+        .panes()
+        .spawn(
+            Some(daemon.dir.path().to_path_buf()),
+            size,
+            Some(shell),
+            None,
+            Some(ws.id.to_string()),
+        )
+        .expect("spawn fake Claude pane");
+    let pane_id = _pane_session.pane_id();
+    create_tab(&client, ws.id, pane_id, daemon.dir.path());
+
+    wait_file(&setup, "the Claude prompt-submit hook");
+    wait_until(
+        || {
+            agent_states(&client).iter().any(|state| {
+                state.pane_id == pane_id
+                    && state.state.session_id.as_deref() == Some("main-session")
+            })
+        },
+        "the pane's Claude session id",
+    );
+
+    // A main-pane virtual row (as trace creates) is the target of the
+    // permission decision hook.
+    let row = client
+        .agent_session_start(AgentSessionReport::Start {
+            id: None,
+            identity: AgentSessionIdentity {
+                parent: Some(ParentRef::Pane { pane: pane_id }),
+                agent: "claude".into(),
+                external_id: Some("main-session".into()),
+                external_sub_id: None,
+                instance: None,
+            },
+            title: Some("decision main".into()),
+            cwd: Some(daemon.dir.path().to_string_lossy().into_owned()),
+            project_root: None,
+            group: None,
+            workspace: Some(ws.id),
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        })
+        .expect("start main virtual row");
+
+    std::fs::write(&go1, "go").unwrap();
+    let mut request1 = String::new();
+    wait_until(
+        || {
+            if let Some(summary) = machine(&client).agent_session(row.id).cloned()
+                && summary.status == AgentStatus::Waiting
+                && summary.capabilities.decision_via_hook
+                && let Some(waiting) = summary.waiting.as_ref()
+                && waiting.kind == WaitingKind::Permission
+                && let Some(request_id) = waiting.request_id.as_ref()
+                && !request_id.is_empty()
+            {
+                request1 = request_id.clone();
+                return true;
+            }
+            false
+        },
+        "the pending permission request on the virtual row",
+    );
+
+    // Default host_rpc connection has agent-sessions but not the additive
+    // decision feature: the server refuses without closing the link and the
+    // hook stays suspended waiting.
+    let err = client
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request1.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Allow,
+        })
+        .expect_err("unnegotiated decision must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("not negotiated"),
+        "unexpected refusal: {err}"
+    );
+    match client.request(ControlRequest::Ping).unwrap() {
+        ReplyOk::Pong => {}
+        other => panic!("default link dropped after refusal: {other:?}"),
+    }
+    assert!(!done1.exists(), "unauthorized decision released the hook");
+    assert!(
+        machine(&client)
+            .agent_session(row.id)
+            .unwrap()
+            .waiting
+            .is_some()
+    );
+
+    let pane_before = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane state before allow");
+
+    let decider = ControlClient::connect_at(
+        &daemon.control_sock,
+        &ControlHello::host_rpc("decider", "test").with_agent_session_decisions(),
+    )
+    .expect("decision-enabled handshake");
+    assert!(decider.supports_agent_session_decisions());
+    let reply = decider
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request1.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Allow,
+        })
+        .expect("allow decision");
+    let ack = match reply {
+        ReplyOk::AgentSessionDecision(ack) => ack,
+        other => panic!("expected AgentSessionDecision ack, got {other:?}"),
+    };
+    assert_eq!(ack.id, row.id);
+    assert_eq!(ack.request_id, request1);
+    let summary = machine(&client).agent_session(row.id).cloned().unwrap();
+    assert!(summary.waiting.is_none());
+    assert_eq!(summary.status, AgentStatus::Working);
+    wait_file(&done1, "the allowed hook returning");
+    let allowed = std::fs::read_to_string(&out1).unwrap();
+    assert!(
+        allowed.contains("\"hookEventName\":\"PermissionRequest\""),
+        "{allowed}"
+    );
+    assert!(allowed.contains("\"behavior\":\"allow\""), "{allowed}");
+    assert!(!allowed.contains("\"message\""), "{allowed}");
+    let pane_after = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane state after allow");
+    assert_eq!(
+        pane_after, pane_before,
+        "returning a decision changed pane agent state or injected input"
+    );
+    // Replaying the resolved request id is rejected, not applied twice.
+    let err = decider
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request1.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Deny,
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+    // Second hook blocks for deny; the hook gets the deny shape with reason.
+    std::fs::write(&go2, "go").unwrap();
+    let mut request2 = String::new();
+    wait_until(
+        || {
+            if let Some(summary) = machine(&client).agent_session(row.id).cloned()
+                && summary.status == AgentStatus::Waiting
+                && let Some(waiting) = summary.waiting.as_ref()
+                && let Some(request_id) = waiting.request_id.as_ref()
+                && request_id != &request1
+            {
+                request2 = request_id.clone();
+                return true;
+            }
+            false
+        },
+        "the second pending permission request",
+    );
+    let pane_before_deny = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane state before deny");
+    match decider
+        .request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request2.clone(),
+            decision: tty7_core::core::agent_session::AgentSessionDecision::Deny,
+        })
+        .expect("deny decision")
+    {
+        ReplyOk::AgentSessionDecision(ack) => assert_eq!(ack.request_id, request2),
+        other => panic!("expected ack, got {other:?}"),
+    }
+    wait_file(&done2, "the denied hook returning");
+    let denied = std::fs::read_to_string(&out2).unwrap();
+    assert!(denied.contains("\"behavior\":\"deny\""), "{denied}");
+    assert!(
+        denied.contains("\"message\":\"Denied by tty7 user.\""),
+        "{denied}"
+    );
+    assert_eq!(
+        agent_states(&client)
+            .into_iter()
+            .find(|state| state.pane_id == pane_id)
+            .unwrap(),
+        pane_before_deny,
+        "deny decision changed pane state or injected input"
+    );
+}

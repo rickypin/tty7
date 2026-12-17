@@ -54,7 +54,8 @@
               "agents/overview",
               "agents/status",
               "agents/sessions",
-              "agents/orchestration"
+              "agents/orchestration",
+              "agents/virtual-agent-sessions"
             ]
           },
           {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind};
@@ -26,6 +26,9 @@ use crate::daemon::transport::{self, Stream};
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
     next_id: AtomicU64,
+    /// Virtual-session registry attached by the daemon startup once the
+    /// machine tree exists; hook child routing writes through it.
+    sessions: OnceLock<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
 }
 
 impl Registry {
@@ -33,7 +36,19 @@ impl Registry {
         Self {
             panes: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            sessions: OnceLock::new(),
         }
+    }
+
+    fn set_agent_sessions(
+        &self,
+        sessions: Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,
+    ) {
+        let _ = self.sessions.set(sessions);
+    }
+
+    fn agent_sessions(&self) -> Option<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>> {
+        self.sessions.get().cloned()
     }
 
     fn alloc_id(&self) -> u64 {
@@ -737,6 +752,9 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     {
         let mut services = control_services();
         services.panes = Some(registry.clone());
+        if let Some(sessions) = services.agent_sessions.clone() {
+            registry.set_agent_sessions(sessions);
+        }
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::LocalHost::shared(),
             services,
@@ -831,6 +849,9 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
     {
         let mut services = control_services();
         services.panes = Some(registry.clone());
+        if let Some(sessions) = services.agent_sessions.clone() {
+            registry.set_agent_sessions(sessions);
+        }
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::LocalHost::shared(),
             services,
@@ -907,6 +928,12 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     // the reconnect happens milliseconds from now.
     if let Some(store) = crate::core::machine::observed_store() {
         store.flush();
+    }
+
+    // Pending decisions are memory-only and cannot cross exec; wake their
+    // hook waiters with "no decision" so they fail open instead of hanging.
+    if let Some(sessions) = registry.agent_sessions() {
+        sessions.cancel_all_pending_decisions();
     }
 
     // The new image cannot reap a child it did not start; it starts its own.
@@ -1014,7 +1041,11 @@ pub fn control_services() -> crate::host::server::Services {
         Ok(machine) => {
             startup_note!("machine tree at {}", machine.path().display());
             crate::core::machine::publish_observations(&machine);
-            crate::host::server::Services::with_machine(machine)
+            let services = crate::host::server::Services::with_machine(machine);
+            if let Some(registry) = services.agent_sessions.as_ref() {
+                registry.spawn_background_sweeper();
+            }
+            services
         }
         Err(e) => {
             startup_note!("no machine tree ({e}); serving files and panes only");
@@ -1639,15 +1670,45 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             event,
         } => {
             let mut w = write_stream;
+            let sessions = registry.agent_sessions();
+            let parsed_decision =
+                crate::core::agent_hook_route::parse_hook_payload_checked(event.as_bytes())
+                    .ok()
+                    .filter(|payload| payload.decision_via_hook);
+            let wants_decision = parsed_decision.is_some();
             let applied = match codex_report_pane(&registry, pane_id, &event) {
-                Some((pane, parsed)) => pane.apply_reported_agent_event(parsed),
+                Some((pane, parsed)) => {
+                    let result = pane.apply_reported_agent_event(parsed);
+                    let pending = if result.is_ok() && wants_decision {
+                        parsed_decision.and_then(|payload| {
+                            sessions.as_ref().and_then(|registry| {
+                                let host = crate::host::local::LocalHost::shared();
+                                registry
+                                    .apply_pane_hook_decision(pane.id, &payload, pid, &*host)
+                                    .ok()
+                                    .flatten()
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    result.map(|_| pending)
+                }
                 None => match registry.get(pane_id) {
-                    Some(pane) => pane.report_agent_event(pid, &event),
+                    Some(pane) => {
+                        pane.report_agent_event_routed_with_decision(pid, &event, sessions.as_ref())
+                    }
                     None => Err(format!("no such pane {pane_id}")),
                 },
             };
             match applied {
-                Ok(()) => DaemonMsg::InputAck { pane_id }.encode(&mut w)?,
+                Ok(Some(wait)) if wants_decision => {
+                    let decision = sessions
+                        .as_ref()
+                        .and_then(|registry| registry.await_decision(wait));
+                    DaemonMsg::AgentDecision { decision }.encode(&mut w)?;
+                }
+                Ok(_) => DaemonMsg::InputAck { pane_id }.encode(&mut w)?,
                 Err(message) => DaemonMsg::Error(message).encode(&mut w)?,
             }
             Ok(())

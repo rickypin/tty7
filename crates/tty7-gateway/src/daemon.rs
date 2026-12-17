@@ -69,10 +69,20 @@ impl Default for Daemon {
 
 impl Daemon {
     fn hello(&self) -> ControlHello {
-        ControlHello::host_rpc(
+        let mut hello = ControlHello::host_rpc(
             format!("tty7-gateway-{}", std::process::id()),
             self.host.clone(),
-        )
+        );
+        // The gateway reads neither summaries nor logs, and the phone protocol
+        // has no fields for them. Leave agent sessions, decision replies, and
+        // the local input channel unnegotiated so a new daemon keeps sending
+        // only baseline events on this control link.
+        hello.features.retain(|f| {
+            f != tty7_core::daemon::control::feature::AGENT_SESSIONS
+                && f != tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS
+                && f != tty7_core::daemon::control::feature::AGENT_SESSION_INPUT
+        });
+        hello
     }
 
     fn request(&self, req: ControlRequest) -> io::Result<ReplyOk> {
@@ -488,4 +498,44 @@ impl PaneLeases for Leases {
 
 fn unexpected(req: &str, reply: &ReplyOk) -> io::Error {
     io::Error::other(format!("unexpected answer to {req}: {reply:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_control_hello_does_not_opt_into_agent_sessions() {
+        let hello = Daemon::default().hello();
+        assert!(
+            !hello
+                .features
+                .iter()
+                .any(|f| f == tty7_core::daemon::control::feature::AGENT_SESSIONS),
+            "the gateway does not consume summaries or forward logs: {:?}",
+            hello.features
+        );
+        let json = serde_json::to_value(&hello).unwrap();
+        assert!(json.get("features").is_none(), "{json}");
+    }
+
+    #[test]
+    fn mobile_gateway_hello_does_not_request_decision_forwarding() {
+        let hello = Daemon::default().hello();
+        assert!(
+            !hello
+                .features
+                .iter()
+                .any(|f| f == tty7_core::daemon::control::feature::AGENT_SESSION_DECISIONS),
+            "the phone gateway must not opt into remote decision replies"
+        );
+        assert!(
+            !hello
+                .features
+                .iter()
+                .any(|f| f == tty7_core::daemon::control::feature::AGENT_SESSIONS),
+            "the gateway also keeps agent sessions unnegotiated: {:?}",
+            hello.features
+        );
+    }
 }

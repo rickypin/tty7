@@ -1,5 +1,10 @@
 pub mod agent_history;
+pub mod agent_hook_route;
 pub mod agent_hooks;
+pub mod agent_input;
+pub mod agent_session;
+pub mod agent_session_history;
+pub mod agent_stream;
 pub mod build_info;
 pub mod cli_agent;
 pub mod clipboard;

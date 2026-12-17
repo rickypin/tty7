@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use tty7_core::client::{ControlClient, PaneClient, PaneSession};
 use tty7_core::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
+use tty7_core::core::cli_agent::program_on_path;
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::daemon::control::{
     ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo,
@@ -158,6 +159,49 @@ impl Backend for RealBackend {
         let pane = session.pane_id();
         session.detach()?;
         Ok(pane)
+    }
+
+    fn spawn_command(
+        &mut self,
+        workspace: WorkspaceId,
+        cwd: Option<String>,
+        command: &str,
+    ) -> Result<u64> {
+        let mut argv = tty7_core::core::cli_agent::command_argv(command);
+        let program = argv
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow!("resume command is empty"))?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if !program_on_path(&program, &path) {
+            bail!(
+                "`{program}` is not on PATH; install it or fix the agent launch command before resuming"
+            );
+        }
+        argv.remove(0);
+        let shell = ShellSpec {
+            program,
+            args: argv,
+            args_are_tty7_defaults: false,
+        };
+        let workspace = workspace.to_string();
+        let session = self
+            .pane_client()?
+            .spawn(
+                cwd.map(PathBuf::from),
+                SESSION_SIZE,
+                Some(shell),
+                Some(workspace.clone()),
+                Some(workspace),
+            )
+            .map_err(|e| anyhow!(e).context(format!("spawning `{command}`")))?;
+        let pane = session.pane_id();
+        session.detach()?;
+        Ok(pane)
+    }
+
+    fn is_remote(&self) -> bool {
+        self.machine.is_some()
     }
 
     fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()> {

@@ -36,6 +36,21 @@ pub trait Backend {
 
     fn spawn_shell(&mut self, workspace: WorkspaceId, cwd: Option<String>) -> Result<u64>;
 
+    /// Spawn a new pane that runs `command` directly (program + args, no
+    /// shell keystrokes typed into an existing pane). Used by resume/fork.
+    fn spawn_command(
+        &mut self,
+        workspace: WorkspaceId,
+        cwd: Option<String>,
+        command: &str,
+    ) -> Result<u64>;
+
+    /// Whether this backend addresses a linked remote machine rather than the
+    /// local daemon. Resume/fork only open local panes.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()>;
 
     /// The pane's replay: the newest segment, or every one with `scrollback`.
@@ -96,6 +111,8 @@ pub mod mock {
         pub replies: VecDeque<ReplyOk>,
         pub control_calls: Vec<ControlRequest>,
         pub spawned: Vec<(WorkspaceId, Option<String>)>,
+        pub spawned_commands: Vec<(WorkspaceId, Option<String>, String, Vec<String>)>,
+        pub remote: bool,
         pub next_spawn_id: u64,
         pub sent: Vec<(u64, Vec<u8>)>,
         pub captured: Vec<(u64, bool)>,
@@ -115,8 +132,13 @@ pub mod mock {
         pub events: Vec<ControlEvent>,
         /// Set to make `hello` fail — doctor's unreachable-server branch.
         pub unreachable: bool,
+        /// Features the mock daemon advertises in its hello.
+        pub features: Vec<String>,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
         pub exec_run: ExecRun,
+        /// Errors returned by successive non-tree `control` calls, before
+        /// falling back to `replies`.
+        pub control_errors: VecDeque<anyhow::Error>,
     }
 
     impl Default for MockBackend {
@@ -126,6 +148,8 @@ pub mod mock {
                 replies: VecDeque::new(),
                 control_calls: Vec::new(),
                 spawned: Vec::new(),
+                spawned_commands: Vec::new(),
+                remote: false,
                 next_spawn_id: 6,
                 sent: Vec::new(),
                 captured: Vec::new(),
@@ -141,7 +165,14 @@ pub mod mock {
                 run_exit: Some(0),
                 events: Vec::new(),
                 unreachable: false,
+                features: vec![
+                    feature::CONTROL.into(),
+                    feature::MACHINE_TREE.into(),
+                    feature::AGENT_SESSIONS.into(),
+                    feature::AGENT_SESSION_INPUT.into(),
+                ],
                 execs: Vec::new(),
+                control_errors: VecDeque::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
                         exit: Some(0),
@@ -176,6 +207,9 @@ pub mod mock {
             if is_machine_get {
                 return Ok(ReplyOk::MachineTree(Box::new(self.machine.clone())));
             }
+            if let Some(error) = self.control_errors.pop_front() {
+                return Err(error);
+            }
             Ok(self.replies.pop_front().unwrap_or(ReplyOk::Unit))
         }
 
@@ -189,7 +223,7 @@ pub mod mock {
                 build: "mock".into(),
                 separator: '\\',
                 home: "C:\\Users\\mock".into(),
-                features: vec![feature::CONTROL.into(), feature::MACHINE_TREE.into()],
+                features: self.features.clone(),
                 instance: "mock-instance".into(),
             })
         }
@@ -199,6 +233,27 @@ pub mod mock {
             let id = self.next_spawn_id;
             self.next_spawn_id += 1;
             Ok(id)
+        }
+
+        fn spawn_command(
+            &mut self,
+            workspace: WorkspaceId,
+            cwd: Option<String>,
+            command: &str,
+        ) -> Result<u64> {
+            let mut argv = tty7_core::core::cli_agent::command_argv(command);
+            if argv.is_empty() {
+                anyhow::bail!("empty command");
+            }
+            let program = argv.remove(0);
+            self.spawned_commands.push((workspace, cwd, program, argv));
+            let id = self.next_spawn_id;
+            self.next_spawn_id += 1;
+            Ok(id)
+        }
+
+        fn is_remote(&self) -> bool {
+            self.remote
         }
 
         fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()> {

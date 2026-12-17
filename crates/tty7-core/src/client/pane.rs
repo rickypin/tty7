@@ -14,6 +14,10 @@ const OPEN_REPLY_WAIT: Duration = Duration::from_secs(15);
 /// How long a hook waits on the daemon before it falls back to the tty. The
 /// agent waits on the hook, so this is time the agent stands still.
 const AGENT_EVENT_REPLY_WAIT: Duration = Duration::from_secs(2);
+/// The daemon holds a decision wait for up to its pending decision timeout
+/// (default 60s); stay slightly past that so the daemon's own timeout answer
+/// arrives rather than a client-side socket timeout.
+const AGENT_DECISION_REPLY_WAIT: Duration = Duration::from_secs(65);
 
 #[derive(Clone, Debug, Default)]
 enum PaneEndpoint {
@@ -150,6 +154,51 @@ impl PaneClient {
             DaemonMsg::InputAck { .. } => Ok(()),
             DaemonMsg::Error(message) => Err(io::Error::other(message)),
             other => Err(unexpected_reply("AgentEvent", &other)),
+        }
+    }
+
+    /// Report a decision-capable hook event and wait for allow/deny. An old
+    /// daemon without [`FEATURE_AGENT_DECISIONS`] still receives the same
+    /// additive `AgentEvent` body, ignores its new fields, and answers
+    /// `InputAck`; that is treated as "no decision" so the hook fails open.
+    pub fn report_agent_event_decision(
+        &self,
+        pane_id: u64,
+        pid: u32,
+        event: &str,
+    ) -> io::Result<Option<crate::core::agent_session::AgentSessionDecision>> {
+        // Bound the feature probe too: a daemon that accepts a connection but
+        // stops answering must fail open instead of stalling the agent hook.
+        let mut version_stream = self.open()?;
+        let _ = version_stream.set_read_timeout(Some(AGENT_EVENT_REPLY_WAIT));
+        let _ = version_stream.set_write_timeout(Some(AGENT_EVENT_REPLY_WAIT));
+        ClientMsg::Version.encode(&mut version_stream)?;
+        let supports_decision = match DaemonMsg::read(&mut version_stream)? {
+            DaemonMsg::Version(version) => {
+                version.has_feature(crate::daemon::protocol::FEATURE_AGENT_DECISIONS)
+            }
+            DaemonMsg::Error(_) => false,
+            other => return Err(unexpected_reply("AgentEvent decision version", &other)),
+        };
+        let wait = if supports_decision {
+            AGENT_DECISION_REPLY_WAIT
+        } else {
+            AGENT_EVENT_REPLY_WAIT
+        };
+        let mut stream = self.open()?;
+        let _ = stream.set_read_timeout(Some(wait));
+        let _ = stream.set_write_timeout(Some(AGENT_EVENT_REPLY_WAIT));
+        ClientMsg::AgentEvent {
+            pane_id,
+            pid,
+            event: event.to_string(),
+        }
+        .encode(&mut stream)?;
+        match DaemonMsg::read(&mut stream)? {
+            DaemonMsg::InputAck { .. } => Ok(None),
+            DaemonMsg::AgentDecision { decision } => Ok(decision),
+            DaemonMsg::Error(message) => Err(io::Error::other(message)),
+            other => Err(unexpected_reply("AgentEvent decision", &other)),
         }
     }
 
@@ -688,5 +737,105 @@ mod tests {
             other => panic!("expected Snapshot, got {other:?}"),
         }
         server.join().expect("server thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decision_event_fails_open_on_an_old_daemon_and_reads_the_new_reply() {
+        use crate::core::agent_session::AgentSessionDecision;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("fake.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let old_features: Vec<String> = DaemonVersion::current()
+            .features
+            .into_iter()
+            .filter(|f| f != crate::daemon::protocol::FEATURE_AGENT_DECISIONS)
+            .collect();
+        let old_version = DaemonVersion {
+            protocol: 6,
+            build: "old".into(),
+            features: old_features,
+            instance: String::new(),
+        };
+        let server = std::thread::spawn(move || {
+            // Old daemon: version without the additive feature, then InputAck
+            // for AgentEvent carrying decision fields.
+            for _ in 0..1 {
+                let (mut stream, _) = listener.accept().unwrap();
+                match ClientMsg::read(&mut stream).unwrap() {
+                    ClientMsg::Version => {}
+                    other => panic!("expected Version, got {other:?}"),
+                }
+                DaemonMsg::Version(old_version.clone())
+                    .encode(&mut stream)
+                    .unwrap();
+                let (mut stream, _) = listener.accept().unwrap();
+                match ClientMsg::read(&mut stream).unwrap() {
+                    ClientMsg::AgentEvent { pane_id, event, .. } => {
+                        assert_eq!(pane_id, 7);
+                        assert!(event.contains("decision_via_hook"));
+                    }
+                    other => panic!("expected AgentEvent, got {other:?}"),
+                }
+                DaemonMsg::InputAck { pane_id: 7 }
+                    .encode(&mut stream)
+                    .unwrap();
+            }
+            // New daemon: feature advertised, decision allow returned.
+            for reply in [Some(AgentSessionDecision::Allow), None] {
+                let (mut stream, _) = listener.accept().unwrap();
+                match ClientMsg::read(&mut stream).unwrap() {
+                    ClientMsg::Version => {}
+                    other => panic!("expected Version, got {other:?}"),
+                }
+                DaemonMsg::Version(DaemonVersion::current())
+                    .encode(&mut stream)
+                    .unwrap();
+                let (mut stream, _) = listener.accept().unwrap();
+                match ClientMsg::read(&mut stream).unwrap() {
+                    ClientMsg::AgentEvent { .. } => {}
+                    other => panic!("expected AgentEvent, got {other:?}"),
+                }
+                DaemonMsg::AgentDecision { decision: reply }
+                    .encode(&mut stream)
+                    .unwrap();
+            }
+            // Old daemon that somehow answers with a future unknown frame is
+            // an error, which the hook treats as fail-open too. Here just
+            // close one event connection to cover broken links.
+            let (mut stream, _) = listener.accept().unwrap();
+            match ClientMsg::read(&mut stream).unwrap() {
+                ClientMsg::Version => {}
+                other => panic!("expected Version, got {other:?}"),
+            }
+            DaemonMsg::Version(DaemonVersion::current())
+                .encode(&mut stream)
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+        let client = PaneClient::at(&sock);
+        let body = r#"{"v":1,"agent":"claude","event":"permission-request","decision_via_hook":true,"request_id":"r1"}"#;
+        assert_eq!(
+            client.report_agent_event_decision(7, 9, body).unwrap(),
+            None,
+            "old daemon InputAck means no decision (fail-open)"
+        );
+        assert_eq!(
+            client.report_agent_event_decision(7, 9, body).unwrap(),
+            Some(AgentSessionDecision::Allow)
+        );
+        assert_eq!(
+            client.report_agent_event_decision(7, 9, body).unwrap(),
+            None,
+            "explicit None decision is fail-open"
+        );
+        assert!(
+            client.report_agent_event_decision(7, 9, body).is_err(),
+            "broken connection errors and the hook returns to normal flow"
+        );
+        server.join().unwrap();
     }
 }

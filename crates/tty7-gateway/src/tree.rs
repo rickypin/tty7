@@ -47,6 +47,9 @@ pub fn build_with(
             .into_iter()
             .map(|ws| {
                 let views = tab_views_of(ws, &machine.panes);
+                // `Workspace.agent_sessions` is deliberately not read here:
+                // the mobile tree stays summary-free and log-free, exactly as
+                // older gateways and phones expect.
                 WorkspaceView {
                     id: ws.id.to_string(),
                     name: ws
@@ -546,6 +549,83 @@ mod tests {
         assert_eq!(view.groups.len(), 1);
         assert_eq!(view.groups[0].name, None);
         assert_eq!(view.groups[0].tabs.len(), 2);
+    }
+
+    #[test]
+    fn virtual_agent_sessions_do_not_change_the_phone_tree() {
+        let workspace_id = tty7_core::core::session::WorkspaceId::new();
+        let mut ws = workspace("w", 1, vec![Tab::leaf(1), Tab::leaf(2)]);
+        ws.id = workspace_id;
+        let summary: tty7_core::core::agent_session::AgentSessionSummary =
+            serde_json::from_value(serde_json::json!({
+                "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                "workspace": workspace_id,
+                "agent": "pi",
+                "title": "parser fix",
+                "phase": "running",
+                "status": "working",
+                "created_at": 1,
+                "last_activity_at": 2,
+                "revision": 3
+            }))
+            .unwrap();
+        let machine = Machine {
+            workspaces: vec![ws.clone()],
+            panes: vec![
+                record(1, "zsh", None, "/src/a"),
+                record(2, "zsh", None, "/src/b"),
+            ],
+        };
+        let mut with_sessions = machine.clone();
+        with_sessions.workspaces[0].agent_sessions.push(summary);
+
+        let plain = build("h", &machine, &[]);
+        let virtual_tree = build("h", &with_sessions, &[]);
+        assert_eq!(virtual_tree, plain);
+        let json = serde_json::to_string(&virtual_tree).unwrap();
+        assert!(!json.contains("agent_sessions"), "{json}");
+        assert!(!json.contains("parser fix"), "{json}");
+    }
+
+    #[test]
+    fn a_new_daemon_tree_with_agent_sessions_decodes_without_changing_the_phone_tree() {
+        let workspace_id = tty7_core::core::session::WorkspaceId::new();
+        let raw = serde_json::json!({
+            "workspaces": [{
+                "id": workspace_id.to_string(),
+                "name": "work",
+                "last_active": 7,
+                "tabs": [],
+                "agent_sessions": [{
+                    "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                    "workspace": workspace_id.to_string(),
+                    "agent": "pi",
+                    "title": "private parser fix",
+                    "phase": "running",
+                    "status": "working",
+                    "created_at": 1,
+                    "last_activity_at": 2,
+                    "revision": 3
+                }],
+                "agent_logs": [{"event": "secret log body"}]
+            }],
+            "panes": []
+        });
+        let machine: Machine =
+            serde_json::from_value(raw).expect("new daemon tree still deserializes");
+        assert_eq!(machine.workspaces[0].agent_sessions.len(), 1);
+
+        let tree = build("h", &machine, &[]);
+        assert_eq!(tree.workspaces.len(), 1);
+        assert_eq!(tree.workspaces[0].id, workspace_id.to_string());
+        assert!(tree.workspaces[0].tabs.is_empty());
+
+        let event = tty7_mobile_proto::ControlEvent::Tree(tree);
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("agent_sessions"), "{json}");
+        assert!(!json.contains("agent_logs"), "{json}");
+        assert!(!json.contains("private parser fix"), "{json}");
+        assert!(!json.contains("secret log body"), "{json}");
     }
 
     #[test]

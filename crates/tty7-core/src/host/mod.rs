@@ -413,6 +413,107 @@ pub trait Host: Send + Sync + 'static {
     fn pane_procs(&self, _pane_id: u64) -> Option<crate::daemon::protocol::PaneProcs> {
         None
     }
+
+    /// Whether this host is the forwarder boundary for a peer that declares
+    /// `feature::AGENT_SESSIONS`. Local hosts answer through their own daemon
+    /// registry instead, so the default is false.
+    fn supports_agent_sessions(&self) -> bool {
+        false
+    }
+
+    /// Forward one virtual-agent-session lifecycle report when this host
+    /// fronts a peer that negotiated `feature::AGENT_SESSIONS`. No caching or
+    /// persistence happens here.
+    fn agent_session_report(
+        &self,
+        _report: crate::daemon::control::AgentSessionReport,
+    ) -> io::Result<crate::daemon::control::AgentSessionReportAck> {
+        Err(agent_sessions_unsupported())
+    }
+
+    /// Forward one `AgentSessionLog` fetch to the owning daemon. A forwarder
+    /// never caches, persists, or pushes the log body.
+    fn agent_session_log(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _limit: Option<u32>,
+    ) -> io::Result<crate::daemon::control::AgentSessionLogReply> {
+        Err(agent_sessions_unsupported())
+    }
+
+    /// Forward one dismiss to the owning daemon.
+    fn agent_session_dismiss(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+    ) -> io::Result<()> {
+        Err(agent_sessions_unsupported())
+    }
+
+    /// Whether this host forwards decision replies to an authenticated peer
+    /// that also declared the additive decision feature.
+    fn supports_agent_session_decisions(&self) -> bool {
+        false
+    }
+
+    /// Forward one allow/deny decision to the owning daemon. Never cached and
+    /// never applied locally; peers without both features are refused before
+    /// any request is sent.
+    fn agent_session_decision(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _request_id: String,
+        _decision: crate::core::agent_session::AgentSessionDecision,
+    ) -> io::Result<crate::daemon::control::AgentSessionDecisionAck> {
+        Err(agent_sessions_unsupported())
+    }
+
+    /// Whether this host can deliver text to a virtual session's host-owned
+    /// input channel. Only a local daemon with the feature negotiated says
+    /// yes; input is never forwarded across a remote/mobile boundary.
+    fn supports_agent_session_input(&self) -> bool {
+        false
+    }
+
+    /// Report host input-channel readiness for one virtual session.
+    fn agent_session_input_capability(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _version: u32,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputCapabilityAck> {
+        Err(agent_session_input_unsupported())
+    }
+
+    /// Queue raw user text for one virtual session on the local daemon.
+    fn agent_session_input(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _text: String,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputAck> {
+        Err(agent_session_input_unsupported())
+    }
+
+    /// Read the queued/accepted/expired state of one submitted message.
+    fn agent_session_input_status(
+        &self,
+        _id: crate::core::agent_session::AgentSessionId,
+        _message_id: String,
+    ) -> io::Result<crate::core::agent_input::AgentSessionInputStatusReply> {
+        Err(agent_session_input_unsupported())
+    }
+}
+
+pub fn agent_sessions_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "server does not support virtual agent sessions",
+    )
+}
+
+pub fn agent_session_input_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "server does not support virtual agent session input",
+    )
 }
 
 /// Did this watch event mean something *changed*, or only that something was
