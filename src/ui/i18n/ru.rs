@@ -2096,6 +2096,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherTabCountOne => "1 вкладка",
         L10nKey::SwitcherActiveTab => "Текущая",
         L10nKey::SwitcherHoldToSwitch => "Tab: выбор · отпустите, чтобы перейти",
+        L10nKey::SwitcherHoldToSwitchWorkspace => {
+            "Нажмите ещё раз: выбор · отпустите, чтобы перейти"
+        }
         L10nKey::SwitcherTabToCrossColumns => "Tab: переход между столбцами",
         L10nKey::SwitcherHintNavigate => "Навигация",
         L10nKey::SwitcherHintOpen => "Открыть",
@@ -2207,6 +2210,8 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdReopenClosedTab => "Снова открыть закрытую вкладку",
         L10nKey::CmdNewWorkspace => "Новая рабочая область…",
         L10nKey::CmdSwitchWorkspace => "Сменить рабочую область…",
+        L10nKey::CmdNextWorkspace => "Следующая рабочая область",
+        L10nKey::CmdPreviousWorkspace => "Предыдущая рабочая область",
         L10nKey::CmdRenameWorkspace => "Переименовать рабочую область…",
         L10nKey::CmdStopWorkspace => "Остановить рабочую область…",
         L10nKey::CmdStopWorkspaceSubtitle => "завершить оболочки, сохранить расположение",
