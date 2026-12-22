@@ -381,6 +381,7 @@ fn build_event(args: &AgentSessionEventArgs) -> std::result::Result<AgentSession
                 phase: activity_phase(phase),
                 tool: args.tool.clone(),
                 summary: args.summary.clone().unwrap_or_default(),
+                call: None,
             })
         }
         AgentSessionEventArg::Waiting => {
@@ -518,6 +519,7 @@ fn log_local(id: AgentSessionId, limit: Option<u32>, ctx: &Context) -> Result<Ou
         }
     }
     let reply = AgentSessionLogReply {
+        task: None,
         id,
         revision: 0,
         entries,
@@ -746,10 +748,14 @@ fn show_human(summary: &AgentSessionSummary) -> String {
 }
 
 fn log_human(reply: &AgentSessionLogReply) -> String {
-    if reply.entries.is_empty() {
-        return "no log entries\n".to_string();
-    }
     let mut out = String::new();
+    if let Some(task) = &reply.task {
+        out.push_str(&format!("task: {}\n", task.replace('\n', " ")));
+    }
+    if reply.entries.is_empty() {
+        out.push_str("no log entries\n");
+        return out;
+    }
     for entry in &reply.entries {
         out.push_str(&format!(
             "#{} {} {}\n",
@@ -771,18 +777,25 @@ fn event_text(event: &AgentSessionEventKind) -> String {
             phase,
             tool,
             summary,
+            call,
         } => {
+            let failed = call.as_ref().and_then(|call| call.failed) == Some(true);
             let phase = match phase {
                 ActivityPhase::Start => "start",
+                ActivityPhase::End if failed => "failed",
                 ActivityPhase::End => "end",
             };
-            match tool {
+            let text = match tool {
                 Some(tool) if !summary.is_empty() => {
                     format!("activity {phase} {tool}: {summary}")
                 }
                 Some(tool) => format!("activity {phase} {tool}"),
                 None if !summary.is_empty() => format!("activity {phase}: {summary}"),
                 None => format!("activity {phase}"),
+            };
+            match call.as_ref().and_then(|call| call.error.as_deref()) {
+                Some(error) => format!("{text} ({})", error.replace('\n', " ")),
+                None => text,
             }
         }
         AgentSessionEventKind::Waiting {
@@ -1182,6 +1195,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".into()),
                     summary: "cargo test".into(),
+                    call: None,
                 },
             ),
             (
@@ -1431,6 +1445,7 @@ mod tests {
         assert!(err.to_string().contains("no such agent session"));
 
         let log_reply = AgentSessionLogReply {
+            task: None,
             id: late,
             revision: 3,
             entries: vec![AgentSessionLogEntry {

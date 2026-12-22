@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tty7_core::core::agent_session::{
     AgentSessionDecision, AgentSessionId, AgentSessionLogEntry, AgentSessionSummary,
     MAX_AGENT_SESSION_LOG_BYTES, MAX_AGENT_SESSION_LOG_ENTRIES, agent_session_log_bytes,
+    normalize_task,
 };
 
 use crate::ui::i18n::{L10nKey, t, t_fmt};
@@ -53,6 +54,8 @@ pub(crate) struct CachedAgentSessionLog {
     pub revision: u64,
     pub entries: Vec<AgentSessionLogEntry>,
     pub truncated: bool,
+    /// The task the session was given, when the daemon knows it.
+    pub task: Option<String>,
     last_used: u64,
 }
 
@@ -70,6 +73,7 @@ impl CachedAgentSessionLog {
             revision,
             entries,
             truncated,
+            task: None,
             last_used: 0,
         }
     }
@@ -529,6 +533,11 @@ impl AgentSessionLogController {
                     revision,
                     entries,
                     truncated,
+                    task: reply
+                        .task
+                        .as_deref()
+                        .map(normalize_task)
+                        .filter(|task| !task.trim().is_empty()),
                     last_used: 0,
                 });
                 self.status = AgentSessionLogStatus::Ready {
@@ -864,6 +873,7 @@ mod tests {
 
     fn reply(id: AgentSessionId, revision: u64, seqs: &[u64]) -> io::Result<ControlLogReply> {
         Ok(ControlLogReply {
+            task: None,
             id,
             revision,
             entries: seqs.iter().copied().map(entry).collect(),
@@ -1346,6 +1356,7 @@ mod tests {
             .expect("request due");
         let big = "x".repeat(200_000);
         let reply = Ok(ControlLogReply {
+            task: None,
             id: session,
             revision: 1,
             entries: vec![

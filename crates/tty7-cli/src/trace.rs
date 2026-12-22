@@ -1532,6 +1532,7 @@ mod tests {
                 phase: ActivityPhase::Start,
                 tool: Some("Bash".into()),
                 summary: "ls".into(),
+                call: None,
             }),
         );
         reporter.handle_event(

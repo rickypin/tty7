@@ -1,9 +1,9 @@
 //! Runtime registry for virtual agent sessions.
 //!
 //! Summaries live in the machine tree ([`MachineStore`]); this registry owns
-//! the per-session in-memory log rings, the normalized dedup index, lifecycle
-//! and TTL cleanup, and the report reducers. Rings are memory-only and never
-//! written to disk. Virtual-session operations never touch panes or tabs and
+//! the per-session in-memory log rings and tasks, the normalized dedup index,
+//! lifecycle and TTL cleanup, and the report reducers. Rings and tasks are
+//! memory-only and never written to disk. Virtual-session operations never touch panes or tabs and
 //! never modify a parent pane's agent state.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
-    HookChildRoute, HookEventName, HookPayload, HookSessionPlan, plan_hook_session,
+    HookChildRoute, HookEventName, HookLaunch, HookPayload, HookSessionPlan, plan_hook_session,
 };
 use crate::core::agent_input::{
     AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputAck, AgentSessionInputCapabilityAck,
@@ -27,7 +27,8 @@ use crate::core::agent_session::{
     ParentRef, ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome, SessionPhase,
     WaitingKind, agent_supports_hook_decisions, append_agent_session_log_entry,
     clamp_virtual_agent_session_ttl_secs, initial_agent_session_title, normalize_agent_key,
-    normalize_title, validate_agent_session_path, validate_decision_request_id,
+    normalize_prompt, normalize_reply, normalize_title, title_is_unset,
+    validate_agent_session_path, validate_decision_request_id,
 };
 use crate::core::agent_session_history::{
     AgentSessionHistorySettings, AgentSessionHistoryState, AgentSessionHistoryStore,
@@ -247,8 +248,20 @@ struct InputReceipt {
 
 const MAX_INPUT_RECEIPTS_PER_SESSION: usize = 16;
 
+/// The task a session was given. In memory only, like the rings, and kept
+/// beside them because the oldest log entry is the first to be evicted.
+struct SessionTask {
+    text: String,
+    /// It came with the launch, so it stays the task when the session is woken
+    /// again. Otherwise it is the first prompt of the run that is on record.
+    launched: bool,
+}
+
 struct Inner {
     rings: HashMap<AgentSessionId, Vec<AgentSessionLogEntry>>,
+    tasks: HashMap<AgentSessionId, SessionTask>,
+    /// Every row under its own key. A subagent that moved under the one that
+    /// launched it is also under the key its own reports go on naming.
     dedup: HashMap<AgentSessionDedupKey, AgentSessionId>,
     workspaces: HashMap<AgentSessionId, WorkspaceId>,
     activity: HashMap<u64, ActivitySink>,
@@ -460,6 +473,7 @@ impl AgentSessionRegistry {
             queue_dir,
             inner: Mutex::new(Inner {
                 rings: HashMap::new(),
+                tasks: HashMap::new(),
                 dedup: HashMap::new(),
                 workspaces: HashMap::new(),
                 activity: HashMap::new(),
@@ -524,6 +538,11 @@ impl AgentSessionRegistry {
                     );
                     inner.dedup.insert(summary_dedup_key(summary), other);
                 }
+            }
+        }
+        for summary in machine.workspaces.iter().flat_map(|ws| &ws.agent_sessions) {
+            if let Some(key) = reported_dedup_key(&machine, summary) {
+                inner.dedup.entry(key).or_insert(summary.id);
             }
         }
         // Every previously active session is lost at boot/handoff, and even
@@ -609,7 +628,7 @@ impl AgentSessionRegistry {
                     active_inputs.insert(summary.id);
                 }
                 if expired_at(summary, self.ttl_ms, now_ms) {
-                    expired.push((ws.id, summary.id));
+                    expired.push(summary.id);
                 }
             }
         }
@@ -629,7 +648,8 @@ impl AgentSessionRegistry {
         }
 
         let mut removed = Vec::new();
-        for (_workspace, id) in expired {
+        for id in expired {
+            self.lift_subagents_locked(inner, id);
             match self.store.remove_agent_session(id, None) {
                 Ok(_) => {
                     self.forget_history(id);
@@ -651,6 +671,47 @@ impl AgentSessionRegistry {
         self.sweep_history(now_ms);
         self.sweep_input_queues_locked(inner, &active_inputs, now_ms);
         removed
+    }
+
+    /// Before the row of a subagent goes, put the ones it launched where it was.
+    /// They may still be at work, and a row whose parent is gone belongs to no
+    /// tab: nobody would be told that it waits.
+    fn lift_subagents_locked(&self, inner: &mut Inner, id: AgentSessionId) {
+        let Some(removed) = self.store.agent_session(id) else {
+            return;
+        };
+        if removed.external_sub_id.is_none() {
+            return;
+        }
+        let machine = self.store.machine();
+        let below = machine
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.agent_sessions)
+            .filter(|summary| summary.parent == Some(ParentRef::Session { id }));
+        for summary in below {
+            let mut summary = summary.clone();
+            summary.parent = removed.parent.clone();
+            summary.revision = summary.revision.saturating_add(1);
+            let key = summary_dedup_key(&summary);
+            if inner
+                .dedup
+                .get(&key)
+                .is_some_and(|other| *other != summary.id)
+            {
+                continue;
+            }
+            let child = summary.id;
+            match self
+                .store
+                .agent_session_upsert(summary.workspace, summary, None)
+            {
+                Ok(_) => {
+                    inner.dedup.insert(key, child);
+                }
+                Err(e) => log::warn!("could not move agent session {child} up: {e}"),
+            }
+        }
     }
 
     fn remove_input_session_files(&self, inner: &mut Inner, id: AgentSessionId) {
@@ -956,9 +1017,8 @@ impl AgentSessionRegistry {
     /// Look up an existing virtual session by its normalized identity tuple.
     pub fn find_by_identity(&self, identity: &AgentSessionIdentity) -> Option<AgentSessionId> {
         let normalized = identity.normalize().ok()?;
-        let key = normalized.dedup_key();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.dedup.get(&key).copied()
+        inner.dedup.get(&normalized.dedup_key()).copied()
     }
 
     /// Find the main virtual session a Claude subagent belongs under: a row
@@ -1014,65 +1074,271 @@ impl AgentSessionRegistry {
         let identity = child
             .normalized_identity()
             .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
-        let start_report = |title: Option<String>| AgentSessionReport::Start {
-            id: None,
-            identity: identity.clone(),
-            title,
-            cwd: child.cwd.clone(),
-            project_root: None,
-            group: None,
-            workspace: None,
-            resumable: false,
-            capabilities: capabilities.clone(),
-            reported_by: ReportedBy::Hook,
-        };
-        let existing = self.find_by_identity(&identity);
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        // One report is one step: a second one about the same subagent, sent
+        // by another hook process, comes before or after all of it.
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut inner, now);
+        let result = self.hook_plan_locked(
+            &mut inner,
+            child,
+            identity,
+            plan,
+            capabilities,
+            host,
+            now,
+            &mut notifications,
+        );
+        // Also after an error: what came before it in the report is in the log.
+        if let Some((id, _)) = notifications.last() {
+            self.persist_history_locked(&inner, *id);
+        }
+        drop(inner);
+        self.notify_activity(&notifications);
+        result
+    }
+
+    /// Only ever changes the one row the report is about.
+    #[allow(clippy::too_many_arguments)]
+    fn hook_plan_locked(
+        &self,
+        inner: &mut Inner,
+        child: &HookChildRoute,
+        identity: AgentSessionIdentity,
+        plan: &HookSessionPlan,
+        capabilities: SessionCapabilities,
+        host: &dyn Host,
+        now: u64,
+        notifications: &mut Vec<(AgentSessionId, u64)>,
+    ) -> Result<(), AgentSessionError> {
+        let by = Some(ReportedBy::Hook);
+        let existing = inner.dedup.get(&identity.dedup_key()).copied();
         match plan {
             HookSessionPlan::Ignore => Ok(()),
-            HookSessionPlan::Start { title } => {
-                self.report(start_report(title.clone()), host)?;
-                Ok(())
-            }
+            HookSessionPlan::Start { kind_title } => self
+                .start_hook_child_locked(
+                    inner,
+                    identity,
+                    kind_title.as_deref(),
+                    child.cwd.clone(),
+                    capabilities,
+                    host,
+                    now,
+                    notifications,
+                )
+                .map(|_| ()),
             HookSessionPlan::Events {
                 events,
                 create_if_missing,
             } => {
                 let id = match existing {
-                    Some(id) => Some(id),
-                    None if *create_if_missing => {
-                        Some(self.report(start_report(child.title.clone()), host)?.id)
-                    }
-                    None => None,
+                    Some(id) => id,
+                    None if *create_if_missing => self.start_hook_child_locked(
+                        inner,
+                        identity,
+                        child.title.as_deref(),
+                        child.cwd.clone(),
+                        capabilities,
+                        host,
+                        now,
+                        notifications,
+                    )?,
+                    None => return Ok(()),
                 };
-                if let Some(id) = id {
-                    for event in events {
-                        self.report(
-                            AgentSessionReport::Event {
-                                id,
-                                event: event.clone(),
-                                reported_by: Some(ReportedBy::Hook),
-                            },
-                            host,
-                        )?;
-                    }
+                for event in events {
+                    self.event_locked(inner, id, event.clone(), by, now, notifications)?;
                 }
                 Ok(())
             }
-            HookSessionPlan::End { outcome } => {
-                if let Some(id) = existing {
-                    self.report(
-                        AgentSessionReport::End {
-                            id,
-                            outcome: *outcome,
-                            message: None,
-                            reported_by: Some(ReportedBy::Hook),
-                        },
+            HookSessionPlan::End { outcome, reply } => {
+                let Some(id) = existing else {
+                    return Ok(());
+                };
+                // A lost row takes no reply, and this one is not lost after all.
+                if reply.is_some()
+                    && self
+                        .store
+                        .agent_session(id)
+                        .is_some_and(|summary| summary.phase == SessionPhase::Lost)
+                {
+                    self.start_hook_child_locked(
+                        inner,
+                        identity,
+                        None,
+                        child.cwd.clone(),
+                        capabilities,
                         host,
+                        now,
+                        notifications,
                     )?;
                 }
+                // The result may already be there, handed back by a tool.
+                if let Some(text) = reply
+                    && !last_reply_is(inner, id, text)
+                {
+                    let event = AgentSessionEventKind::Reply { text: text.clone() };
+                    self.event_locked(inner, id, event, by, now, notifications)?;
+                }
+                self.end_locked(inner, id, *outcome, None, by, now, notifications)?;
                 Ok(())
             }
         }
+    }
+
+    /// `Start` for a row a hook reports about. `kind_title` only says what kind
+    /// of agent it is, so it names a row without a name and leaves a name alone,
+    /// which `Start`'s own title does not.
+    #[allow(clippy::too_many_arguments)]
+    fn start_hook_child_locked(
+        &self,
+        inner: &mut Inner,
+        identity: AgentSessionIdentity,
+        kind_title: Option<&str>,
+        cwd: Option<String>,
+        capabilities: SessionCapabilities,
+        host: &dyn Host,
+        now: u64,
+        notifications: &mut Vec<(AgentSessionId, u64)>,
+    ) -> Result<AgentSessionId, AgentSessionError> {
+        let title = kind_title
+            .filter(|_| {
+                inner
+                    .dedup
+                    .get(&identity.dedup_key())
+                    .and_then(|id| self.store.agent_session(*id))
+                    .is_none_or(|summary| title_is_unset(&summary))
+            })
+            .map(|kind| numbered_title(&self.store.machine(), identity.parent.as_ref(), kind));
+        self.start_resolve_locked(
+            inner,
+            host,
+            identity,
+            title,
+            cwd,
+            None,
+            None,
+            None,
+            false,
+            capabilities,
+            ReportedBy::Hook,
+            None,
+            now,
+            notifications,
+        )
+        .map(|ack| ack.id)
+    }
+
+    /// Give a subagent's row what its launch says and its own reports do not:
+    /// a name, the task, and the subagent that launched it when one did
+    /// (`caller_sub_id`). The launch and the subagent's own start come from two
+    /// hook processes, so either may be here first; a launch that is first
+    /// creates the row. A row that has ended is described but not woken.
+    pub fn apply_hook_launch(
+        &self,
+        child: &HookChildRoute,
+        caller_sub_id: Option<&str>,
+        launch: &HookLaunch,
+        host: &dyn Host,
+    ) -> Result<(), AgentSessionError> {
+        let identity = child
+            .normalized_identity()
+            .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut inner, now);
+        let caller = caller_sub_id
+            .and_then(|sub_id| {
+                let caller = AgentSessionIdentity {
+                    external_sub_id: Some(sub_id.to_string()),
+                    ..identity.clone()
+                };
+                let key = caller.normalize().ok()?.dedup_key();
+                inner.dedup.get(&key).copied()
+            })
+            .map(|id| ParentRef::Session { id });
+        let task = launch.task.as_ref().map(|text| SessionTask {
+            text: text.clone(),
+            launched: true,
+        });
+
+        // What the subagent's own reports are looked up by.
+        let reported_key = identity.dedup_key();
+        let Some(id) = inner.dedup.get(&reported_key).copied() else {
+            if !launch.running {
+                return Ok(());
+            }
+            let ack = self.start_resolve_locked(
+                &mut inner,
+                host,
+                AgentSessionIdentity {
+                    parent: caller.or_else(|| identity.parent.clone()),
+                    ..identity
+                },
+                launch.name.clone(),
+                child.cwd.clone(),
+                None,
+                None,
+                None,
+                false,
+                SessionCapabilities::default(),
+                ReportedBy::Hook,
+                None,
+                now,
+                &mut notifications,
+            )?;
+            inner.dedup.insert(reported_key, ack.id);
+            if let Some(task) = task {
+                inner.tasks.insert(ack.id, task);
+            }
+            self.persist_history_locked(&inner, ack.id);
+            drop(inner);
+            self.notify_activity(&notifications);
+            return Ok(());
+        };
+
+        let Some(mut summary) = self.store.agent_session(id) else {
+            return Err(AgentSessionError::not_found());
+        };
+        let before = summary.clone();
+        if let Some(name) = &launch.name {
+            summary.title = name.clone();
+        }
+        if caller.is_some()
+            && caller != summary.parent
+            && validate_parent_cycle(&self.store.machine(), Some(id), caller.as_ref()).is_ok()
+        {
+            summary.parent = caller;
+        }
+        let new_key = summary_dedup_key(&summary);
+        if inner.dedup.get(&new_key).is_some_and(|other| *other != id) {
+            return Err(AgentSessionError::invalid(
+                "agent session identity collision",
+            ));
+        }
+        let new_task = task.filter(|task| {
+            inner
+                .tasks
+                .get(&id)
+                .is_none_or(|known| known.text != task.text || !known.launched)
+        });
+        if summary == before && new_task.is_none() {
+            return Ok(());
+        }
+        // Not activity: the subagent did nothing, there is more to say about it.
+        summary.revision = summary.revision.saturating_add(1);
+        self.store
+            .agent_session_upsert(summary.workspace, summary.clone(), None)
+            .map_err(|e| AgentSessionError::internal(e.to_string()))?;
+        inner.dedup.insert(new_key, id);
+        if let Some(task) = new_task {
+            inner.tasks.insert(id, task);
+        }
+        notifications.push((id, summary.revision));
+        drop(inner);
+        self.notify_activity(&notifications);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1133,6 +1399,13 @@ impl AgentSessionRegistry {
                     .agent_session_upsert(summary.workspace, summary.clone(), None)
                     .map_err(|e| AgentSessionError::internal(e.to_string()))?;
                 inner.rings.insert(existing_id, ring);
+                if inner
+                    .tasks
+                    .get(&existing_id)
+                    .is_some_and(|task| !task.launched)
+                {
+                    inner.tasks.remove(&existing_id);
+                }
                 notifications.push((existing_id, summary.revision));
                 return Ok(AgentSessionReportAck {
                     id: existing_id,
@@ -1358,9 +1631,8 @@ impl AgentSessionRegistry {
             });
         }
         if new_key != old_key {
-            if inner.dedup.get(&old_key) == Some(&id) {
-                inner.dedup.remove(&old_key);
-            }
+            // All of them: a row that moved is found by two.
+            inner.dedup.retain(|_, row| *row != id);
             inner.dedup.insert(new_key, id);
         }
         notifications.push((id, summary.revision));
@@ -1395,6 +1667,15 @@ impl AgentSessionRegistry {
                 return Err(AgentSessionError::internal(e.to_string()));
             }
             reconcile_pending_for_summary_locked(inner, &summary);
+            if let AgentSessionEventKind::Prompt { text } = &event {
+                let text = normalize_prompt(text);
+                if !text.trim().is_empty() {
+                    inner.tasks.entry(id).or_insert(SessionTask {
+                        text,
+                        launched: false,
+                    });
+                }
+            }
             notifications.push((id, result.revision));
         }
         inner.rings.insert(id, ring);
@@ -1475,6 +1756,7 @@ impl AgentSessionRegistry {
             revision: summary.revision,
             entries,
             truncated,
+            task: inner.tasks.get(&id).map(|task| task.text.clone()),
         })
     }
 
@@ -1691,6 +1973,7 @@ impl AgentSessionRegistry {
             }
             SessionPhase::Ended | SessionPhase::Lost => {}
         }
+        self.lift_subagents_locked(&mut inner, id);
         self.store.remove_agent_session(id, None).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 AgentSessionError::not_found()
@@ -2160,8 +2443,77 @@ impl AgentSessionRegistry {
 fn remove_session_state(inner: &mut Inner, id: AgentSessionId) {
     cancel_pending_for_session_locked(inner, id);
     inner.rings.remove(&id);
+    inner.tasks.remove(&id);
     inner.workspaces.remove(&id);
     inner.dedup.retain(|_, value| *value != id);
+}
+
+/// The key under which a subagent's own reports look for its row, when that is
+/// not the row's own key: they name the parent of the outermost subagent of
+/// their session, and know nothing of a row that moved under the subagent that
+/// launched it. `None` as well when a row in between is gone, for then nothing
+/// says where they come from.
+fn reported_dedup_key(
+    machine: &Machine,
+    summary: &AgentSessionSummary,
+) -> Option<AgentSessionDedupKey> {
+    summary.external_sub_id.as_ref()?;
+    let mut top = summary;
+    let mut seen = HashSet::from([summary.id]);
+    while let Some(ParentRef::Session { id }) = &top.parent {
+        let above = machine.agent_session(*id)?;
+        if above.external_sub_id.is_none()
+            || above.agent != summary.agent
+            || above.external_id != summary.external_id
+        {
+            break;
+        }
+        if !seen.insert(above.id) {
+            return None;
+        }
+        top = above;
+    }
+    (top.id != summary.id).then(|| {
+        let mut key = summary_dedup_key(summary);
+        key.0 = top.parent.clone();
+        key
+    })
+}
+
+/// Whether the newest reply on record is this text already.
+fn last_reply_is(inner: &Inner, id: AgentSessionId, text: &str) -> bool {
+    let text = normalize_reply(text);
+    inner.rings.get(&id).is_some_and(|ring| {
+        ring.iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                AgentSessionEventKind::Reply { text } => Some(text),
+                _ => None,
+            })
+            .is_some_and(|last| *last == text)
+    })
+}
+
+/// `kind` as a title no other row under `parent` has: several subagents of one
+/// kind are told apart by a number until their names are known. It comes first
+/// because the sidebar cuts a title off at its end.
+fn numbered_title(machine: &Machine, parent: Option<&ParentRef>, kind: &str) -> String {
+    let taken: HashSet<&str> = machine
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.agent_sessions.iter())
+        .filter(|summary| summary.parent.as_ref() == parent)
+        .map(|summary| summary.title.as_str())
+        .collect();
+    let kind = normalize_title(kind);
+    if !taken.contains(kind.as_str()) {
+        return kind;
+    }
+    // One more number than there are titles, so one of them is free.
+    (2..=taken.len() + 2)
+        .map(|n| normalize_title(&format!("#{n} {kind}")))
+        .find(|title| !taken.contains(title.as_str()))
+        .unwrap_or(kind)
 }
 
 fn summary_waiting_matches(
@@ -2628,6 +2980,484 @@ mod tests {
                 &*host,
             )
             .unwrap()
+    }
+
+    /// Claude in pane 42 of a fresh registry, reporting about its subagents the
+    /// way its hooks do.
+    struct Subagents {
+        registry: Arc<AgentSessionRegistry>,
+        store: Arc<MachineStore>,
+        now: Arc<AtomicU64>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Subagents {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = store_at(&dir);
+            let ws = workspace(&store, "one");
+            for pane in [42, 43, 44] {
+                store
+                    .tab_create(ws.id, None, PaneSeed::bare(pane), None, None)
+                    .unwrap();
+            }
+            let now = Arc::new(AtomicU64::new(100));
+            Self {
+                registry: make_registry(Arc::clone(&store), 60, Arc::clone(&now)),
+                store,
+                now,
+                _dir: dir,
+            }
+        }
+
+        fn child(pane: u64, sub_id: &str) -> HookChildRoute {
+            HookChildRoute {
+                parent: ParentRef::Pane { pane },
+                agent: "claude".into(),
+                external_id: Some("main".into()),
+                external_sub_id: Some(sub_id.into()),
+                title: Some("general-purpose".into()),
+                cwd: None,
+            }
+        }
+
+        fn apply(&self, pane: u64, sub_id: &str, plan: HookSessionPlan) {
+            self.registry
+                .apply_hook_child(&Self::child(pane, sub_id), &plan, &*LocalHost::shared())
+                .unwrap();
+        }
+
+        fn start(&self, sub_id: &str) {
+            self.apply(
+                42,
+                sub_id,
+                HookSessionPlan::Start {
+                    kind_title: Some("general-purpose".into()),
+                },
+            );
+        }
+
+        fn tool(&self, sub_id: &str, summary: &str) {
+            self.apply(
+                42,
+                sub_id,
+                HookSessionPlan::Events {
+                    events: vec![AgentSessionEventKind::Activity {
+                        phase: ActivityPhase::Start,
+                        tool: Some("Bash".into()),
+                        summary: summary.into(),
+                        call: None,
+                    }],
+                    create_if_missing: true,
+                },
+            );
+        }
+
+        fn stop(&self, sub_id: &str, reply: Option<&str>) {
+            self.apply(
+                42,
+                sub_id,
+                HookSessionPlan::End {
+                    outcome: SessionOutcome::Unknown,
+                    reply: reply.map(str::to_string),
+                },
+            );
+        }
+
+        fn launch(&self, sub_id: &str, by: Option<&str>, name: &str, running: bool) {
+            let launch = HookLaunch {
+                agent_id: sub_id.into(),
+                name: Some(name.into()),
+                task: Some(format!("the task of {name}")),
+                running,
+            };
+            self.registry
+                .apply_hook_launch(&Self::child(42, sub_id), by, &launch, &*LocalHost::shared())
+                .unwrap();
+        }
+
+        fn rows(&self, sub_id: &str) -> Vec<AgentSessionSummary> {
+            self.store
+                .machine()
+                .workspaces
+                .iter()
+                .flat_map(|ws| ws.agent_sessions.iter())
+                .filter(|row| row.external_sub_id.as_deref() == Some(sub_id))
+                .cloned()
+                .collect()
+        }
+
+        fn row(&self, sub_id: &str) -> AgentSessionSummary {
+            let mut rows = self.rows(sub_id);
+            assert_eq!(rows.len(), 1, "one row for {sub_id}: {rows:#?}");
+            rows.remove(0)
+        }
+
+        fn log(&self, sub_id: &str) -> AgentSessionLogReply {
+            self.registry.log(self.row(sub_id).id, None).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_launch_names_a_subagent_whichever_report_is_first() {
+        let first = Subagents::new();
+        first.start("a1");
+        assert_eq!(first.row("a1").title, "general-purpose");
+        assert_eq!(first.log("a1").task, None);
+        let before = first.row("a1").revision;
+        first.launch("a1", None, "Check the parser", true);
+        assert!(first.row("a1").revision > before, "a reader asks again");
+
+        let last = Subagents::new();
+        last.launch("a1", None, "Check the parser", true);
+        last.start("a1");
+
+        for agents in [first, last] {
+            agents.tool("a1", "make");
+            let row = agents.row("a1");
+            assert_eq!(row.title, "Check the parser");
+            assert_eq!(row.parent, Some(ParentRef::Pane { pane: 42 }));
+            assert_eq!(row.phase, SessionPhase::Running);
+            let log = agents.log("a1");
+            assert_eq!(log.task.as_deref(), Some("the task of Check the parser"));
+            assert!(
+                log.entries
+                    .iter()
+                    .all(|entry| !matches!(entry.event, AgentSessionEventKind::Prompt { .. })),
+                "the task is beside the log, not in it"
+            );
+            // Told the same again, nothing changed.
+            agents.launch("a1", None, "Check the parser", true);
+            assert_eq!(agents.row("a1").revision, row.revision);
+        }
+    }
+
+    #[test]
+    fn a_subagent_that_is_over_is_named_but_not_woken() {
+        let agents = Subagents::new();
+        // In the foreground the launching tool returns after the subagent.
+        agents.start("a1");
+        agents.stop("a1", Some("done"));
+        let ended = agents.row("a1");
+        agents.now.store(500, Ordering::SeqCst);
+        agents.launch("a1", None, "Check the parser", false);
+        let row = agents.row("a1");
+        assert_eq!(row.title, "Check the parser");
+        assert_eq!(row.phase, SessionPhase::Ended);
+        assert_eq!(row.ended_at, ended.ended_at);
+        assert_eq!(row.last_activity_at, ended.last_activity_at);
+        assert!(agents.log("a1").task.is_some());
+
+        // Nothing is made up for one that was never seen, and is over.
+        agents.launch("a2", None, "Gone", false);
+        assert!(agents.rows("a2").is_empty());
+    }
+
+    #[test]
+    fn a_subagent_of_a_subagent_moves_under_it_and_stays_one_row() {
+        let agents = Subagents::new();
+        agents.start("a1");
+        agents.start("a2");
+        agents.launch("a2", Some("a1"), "Nested", true);
+        agents.launch("a3", Some("a2"), "Nested deeper", true);
+        let parent_of = |sub_id: &str| agents.row(sub_id).parent.unwrap();
+        let session = |sub_id: &str| ParentRef::Session {
+            id: agents.row(sub_id).id,
+        };
+        assert_eq!(parent_of("a1"), ParentRef::Pane { pane: 42 });
+        assert_eq!(parent_of("a2"), session("a1"));
+        assert_eq!(parent_of("a3"), session("a2"));
+
+        // Their own reports still name the pane.
+        for sub_id in ["a2", "a3"] {
+            agents.start(sub_id);
+            agents.tool(sub_id, "make");
+            assert_eq!(agents.row(sub_id).phase, SessionPhase::Running);
+        }
+        // The same session resumed in another pane is not this one.
+        agents.apply(43, "a2", HookSessionPlan::Start { kind_title: None });
+        assert_eq!(agents.rows("a2").len(), 2);
+
+        // A row above it goes: the subagent takes its place, and is still found
+        // by reports from its own pane only.
+        agents.stop("a2", None);
+        let removed = agents
+            .rows("a2")
+            .into_iter()
+            .find(|row| row.phase == SessionPhase::Ended)
+            .unwrap();
+        agents.registry.dismiss(removed.id).unwrap();
+        assert_eq!(parent_of("a3"), session("a1"));
+        agents.stop("a1", None);
+        agents.now.store(1_000_000, Ordering::SeqCst);
+        agents.registry.sweep_expired();
+        assert!(agents.rows("a1").is_empty());
+        assert_eq!(parent_of("a3"), ParentRef::Pane { pane: 42 });
+        agents.apply(44, "a3", HookSessionPlan::Start { kind_title: None });
+        assert_eq!(agents.rows("a3").len(), 2);
+        agents.stop("a3", Some("found it"));
+        let ended: Vec<_> = agents
+            .rows("a3")
+            .into_iter()
+            .filter(|row| row.phase == SessionPhase::Ended)
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].title, "Nested deeper");
+    }
+
+    #[test]
+    fn a_subagent_that_moved_is_found_by_its_reports_after_a_restart() {
+        let mut agents = Subagents::new();
+        agents.start("a1");
+        agents.launch("a2", Some("a1"), "Nested", true);
+        agents.launch("a3", Some("a2"), "Nested deeper", true);
+        agents.registry = make_registry(Arc::clone(&agents.store), 60, Arc::clone(&agents.now));
+        for sub_id in ["a2", "a3"] {
+            assert_eq!(agents.row(sub_id).phase, SessionPhase::Lost);
+            agents.start(sub_id);
+            assert_eq!(agents.row(sub_id).phase, SessionPhase::Starting);
+        }
+        assert_eq!(agents.row("a3").title, "Nested deeper");
+
+        // One that only had its answer left to give still gives it.
+        assert_eq!(agents.row("a1").phase, SessionPhase::Lost);
+        agents.stop("a1", Some("the answer"));
+        assert_eq!(agents.row("a1").phase, SessionPhase::Ended);
+        assert!(
+            agents
+                .log("a1")
+                .entries
+                .iter()
+                .any(|entry| matches!(&entry.event, AgentSessionEventKind::Reply { text } if text == "the answer"))
+        );
+    }
+
+    #[test]
+    fn a_moved_subagent_that_got_another_id_is_not_found_by_the_old_one() {
+        let agents = Subagents::new();
+        agents.start("a1");
+        agents.launch("a2", Some("a1"), "Nested", true);
+        let renamed = agents.row("a2");
+        agents
+            .registry
+            .report(
+                AgentSessionReport::Start {
+                    id: Some(renamed.id),
+                    identity: AgentSessionIdentity {
+                        parent: renamed.parent.clone(),
+                        agent: "claude".into(),
+                        external_id: Some("main".into()),
+                        external_sub_id: Some("a2-new".into()),
+                        instance: None,
+                    },
+                    workspace: None,
+                    title: None,
+                    cwd: None,
+                    project_root: None,
+                    group: None,
+                    resumable: false,
+                    capabilities: SessionCapabilities::default(),
+                    reported_by: ReportedBy::Explicit,
+                },
+                &*LocalHost::shared(),
+            )
+            .unwrap();
+        agents.start("a2");
+        assert_ne!(agents.row("a2").id, renamed.id);
+        assert_eq!(agents.row("a2-new").id, renamed.id);
+    }
+
+    #[test]
+    fn a_launch_that_would_close_a_circle_leaves_the_parents_alone() {
+        let agents = Subagents::new();
+        agents.start("a1");
+        agents.launch("a2", Some("a1"), "Below", true);
+        agents.launch("a1", Some("a2"), "Above", true);
+        agents.launch("a1", Some("a1"), "Itself", true);
+        assert_eq!(agents.row("a1").parent, Some(ParentRef::Pane { pane: 42 }));
+        assert_eq!(agents.row("a1").title, "Itself");
+    }
+
+    #[test]
+    fn a_kind_is_a_title_only_until_there_is_a_name() {
+        let agents = Subagents::new();
+        for sub_id in ["a1", "a2", "a3"] {
+            agents.start(sub_id);
+        }
+        let titles = || ["a1", "a2", "a3"].map(|sub_id| agents.row(sub_id).title);
+        assert_eq!(
+            titles(),
+            [
+                "general-purpose",
+                "#2 general-purpose",
+                "#3 general-purpose"
+            ]
+        );
+        agents.launch("a2", None, "Check the parser", true);
+        agents.stop("a2", None);
+        agents.stop("a3", None);
+        // Woken again, each keeps what it was called.
+        agents.start("a2");
+        agents.start("a3");
+        assert_eq!(
+            titles(),
+            ["general-purpose", "Check the parser", "#3 general-purpose"]
+        );
+        assert_eq!(agents.row("a2").phase, SessionPhase::Starting);
+        assert!(
+            agents.log("a2").task.is_some(),
+            "what it was launched for stays its task"
+        );
+    }
+
+    #[test]
+    fn kinds_as_long_as_a_title_are_told_apart_as_well() {
+        let agents = Subagents::new();
+        let titles = ["a1", "a2", "a3"].map(|sub_id| {
+            let kind_title = Some("k".repeat(200));
+            agents.apply(42, sub_id, HookSessionPlan::Start { kind_title });
+            agents.row(sub_id).title
+        });
+        assert!(titles[1].starts_with("#2 k") && titles[2].starts_with("#3 k"));
+    }
+
+    /// The tool that hands the result back and the end of the subagent are two
+    /// hook processes, and the daemon has a thread for each report.
+    #[test]
+    fn two_reports_of_one_answer_at_once_leave_one_reply() {
+        let mut agents = Subagents::new();
+        // Whatever steps a report is taken in, each looks at the clock: time
+        // enough there for the other one to get in between.
+        agents.registry = AgentSessionRegistry::with_clock(Arc::clone(&agents.store), 60, || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            100
+        });
+        for n in 0..10 {
+            let sub_id = format!("a{n}");
+            agents.start(&sub_id);
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        both.wait();
+                        agents.stop(&sub_id, Some("the answer"));
+                    });
+                }
+            });
+            let replies = agents
+                .log(&sub_id)
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry.event, AgentSessionEventKind::Reply { .. }))
+                .count();
+            assert_eq!(replies, 1, "{sub_id}");
+            agents.registry.dismiss(agents.row(&sub_id).id).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_a_subagent_hands_back_is_its_last_reply_once() {
+        let agents = Subagents::new();
+        agents.start("a1");
+        agents.apply(
+            42,
+            "a1",
+            HookSessionPlan::Events {
+                events: vec![AgentSessionEventKind::Reply {
+                    text: "the report".into(),
+                }],
+                create_if_missing: false,
+            },
+        );
+        agents.stop("a1", Some("the report"));
+        agents.start("a2");
+        agents.stop("a2", Some("the report"));
+        for sub_id in ["a1", "a2"] {
+            let kinds: Vec<_> = agents
+                .log(sub_id)
+                .entries
+                .into_iter()
+                .map(|entry| entry.event)
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    AgentSessionEventKind::Start,
+                    AgentSessionEventKind::Reply {
+                        text: "the report".into()
+                    },
+                    AgentSessionEventKind::End {
+                        outcome: SessionOutcome::Unknown
+                    },
+                ],
+                "{sub_id}"
+            );
+        }
+        // A stop reported twice adds nothing to a session that is over.
+        agents.stop("a2", Some("something else"));
+        assert_eq!(agents.log("a2").entries.len(), 3);
+    }
+
+    #[test]
+    fn the_first_prompt_is_the_task_of_a_session_nobody_announced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "one");
+        let registry = make_registry(Arc::clone(&store), 60, Arc::new(AtomicU64::new(1)));
+        let host = LocalHost::shared();
+        let start = || {
+            registry
+                .report(
+                    start_report(identity("pi", Some("s"), None), Some(ws.id)),
+                    &*host,
+                )
+                .unwrap()
+                .id
+        };
+        let prompt = |id, text: &str| {
+            event(
+                &registry,
+                id,
+                AgentSessionEventKind::Prompt { text: text.into() },
+            )
+        };
+        let id = start();
+        prompt(id, "first\nline two");
+        prompt(id, "second");
+        for n in 0..MAX_AGENT_SESSION_LOG_ENTRIES {
+            event(
+                &registry,
+                id,
+                AgentSessionEventKind::Reply {
+                    text: format!("{n}"),
+                },
+            );
+        }
+        let log = registry.log(id, Some(1)).unwrap();
+        assert_eq!(
+            log.task.as_deref(),
+            Some("first\nline two"),
+            "however much of the log is gone"
+        );
+        // Another run is another task.
+        end(&registry, id, SessionOutcome::Succeeded, None);
+        assert_eq!(start(), id);
+        assert_eq!(registry.log(id, None).unwrap().task, None);
+        prompt(id, &"third ".repeat(1_000));
+        let task = registry.log(id, None).unwrap().task.unwrap();
+        assert!(
+            task.starts_with("third third") && task.ends_with("\n…"),
+            "one that was cut says so"
+        );
+        assert!(
+            !std::fs::read_to_string(dir.path().join("machine.json"))
+                .unwrap_or_default()
+                .contains("line two"),
+            "in memory only"
+        );
+        end(&registry, id, SessionOutcome::Succeeded, None);
+        registry.dismiss(id).unwrap();
+        assert!(registry.inner.lock().unwrap().tasks.is_empty());
     }
 
     #[test]
@@ -3595,6 +4425,7 @@ mod tests {
                 phase: ActivityPhase::Start,
                 tool: Some("bash".into()),
                 summary: "cargo test".into(),
+                call: None,
             },
         );
         event(

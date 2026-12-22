@@ -2525,6 +2525,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionWaitingKindInput => "Ввод",
         L10nKey::AgentSessionWaitingKindOther => "Другое",
         L10nKey::AgentSessionDetails => "Подробности",
+        L10nKey::AgentSessionTask => "Задача",
         L10nKey::AgentSessionParent => "Родитель",
         L10nKey::AgentSessionParentPane => "Панель %{pane}",
         L10nKey::AgentSessionParentSession => "Сессия {id}",

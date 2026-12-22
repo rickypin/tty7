@@ -531,6 +531,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".into()),
                     summary: "cargo test".into(),
+                    call: None,
                 },
             ),
             entry(

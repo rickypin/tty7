@@ -481,6 +481,7 @@ fn lifecycle_reports_events_log_dismiss_activity_and_parent_isolation() {
                 phase: tty7_core::core::agent_session::ActivityPhase::Start,
                 tool: Some("bash".into()),
                 summary: "cargo test".into(),
+                call: None,
             },
             None,
         )
@@ -931,6 +932,7 @@ fn handoff_exec_applies_same_recovery_and_reattach_works() {
                 phase: tty7_core::core::agent_session::ActivityPhase::Start,
                 tool: Some("bash".into()),
                 summary: "build".into(),
+                call: None,
             },
             None,
         )
@@ -1634,6 +1636,7 @@ fn wire_clips_text_and_rejects_overlong_identity_and_paths() {
                 phase: tty7_core::core::agent_session::ActivityPhase::Start,
                 tool: Some("😀".repeat(150)),
                 summary: "x".repeat(1000),
+                call: None,
             },
             None,
         )
@@ -1775,6 +1778,7 @@ fn wire_ring_evicts_at_entry_and_byte_limits_without_dropping_the_session() {
                     phase: tty7_core::core::agent_session::ActivityPhase::Start,
                     tool: Some("bash".into()),
                     summary: format!("step {n}"),
+                    call: None,
                 },
                 None,
             )
@@ -1886,6 +1890,7 @@ fn remote_forwarder_forwards_log_one_hop_without_cache_and_respects_feature() {
                             assert_eq!(*seen, id);
                             n += 1;
                             ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                                task: None,
                                 id,
                                 revision: n,
                                 entries: vec![AgentSessionLogEntry {
@@ -2053,6 +2058,7 @@ fn remote_forwarder_preserves_limit_exceeded_and_reports_dead_peer_without_cache
                             } else {
                                 revision += 1;
                                 ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                                    task: None,
                                     id,
                                     revision,
                                     entries: vec![AgentSessionLogEntry {

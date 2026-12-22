@@ -1925,6 +1925,7 @@ l10n_keys! {
     AgentSessionWaitingKindInput,
     AgentSessionWaitingKindOther,
     AgentSessionDetails,
+    AgentSessionTask,
     AgentSessionParent,
     AgentSessionParentPane,
     AgentSessionParentSession,

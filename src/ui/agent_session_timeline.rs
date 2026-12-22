@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px, rems};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
-    ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry,
+    ActivityCall, ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry,
     normalize_agent_session_event, normalize_error_message, normalize_prompt, normalize_reply,
     sanitize_single_line,
 };
@@ -48,6 +48,7 @@ pub(crate) enum AgentSessionTimelineKind {
 pub(crate) enum ToolState {
     Running,
     Finished,
+    Failed,
     /// The log moved on without an end for this call. Some agents report no
     /// end for a call that failed, so this is not called a failure or success.
     Unreported,
@@ -56,10 +57,14 @@ pub(crate) enum ToolState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToolCall {
     pub state: ToolState,
-    /// Only when the end surely belongs to this start.
+    /// As the agent reports it, else from start to end when the two surely
+    /// belong together.
     pub duration_ms: Option<u64>,
-    /// What the end said, when that is not just the call again.
+    /// What the end said, when that is not just the call again. The error when
+    /// the call failed.
     pub result: Option<String>,
+    /// What the agent says the call is for.
+    pub purpose: Option<String>,
     /// `body` without the `cd` a shell command often opens with.
     pub line: String,
 }
@@ -108,6 +113,18 @@ pub(crate) struct AgentSessionTimelineView {
 }
 
 impl AgentSessionTimelineView {
+    /// Leave out the prompt that is `task` word for word: the page shows the
+    /// task at its top.
+    pub(crate) fn drop_prompt(&mut self, task: &str) {
+        let first = self
+            .rows
+            .iter()
+            .position(|row| row.kind == AgentSessionTimelineKind::Prompt);
+        if let Some(first) = first.filter(|at| self.rows[*at].body == task) {
+            self.rows.remove(first);
+        }
+    }
+
     /// The newest tool call still running.
     pub(crate) fn running_tool(&self) -> Option<&AgentSessionTimelineRow> {
         self.rows.iter().rev().find(|row| {
@@ -127,6 +144,8 @@ pub(crate) struct AgentSessionDetailUi {
     session: Option<AgentSessionId>,
     /// Rows switched away from how they start, by log sequence number.
     toggled: HashSet<u64>,
+    /// The whole task is shown, not just how it begins.
+    task_open: bool,
     /// The reader scrolled away from the end, so new rows must not take them
     /// back to it.
     paused: bool,
@@ -137,11 +156,21 @@ impl AgentSessionDetailUi {
     pub(crate) fn reset(&mut self) {
         self.session = None;
         self.toggled.clear();
+        self.task_open = false;
         self.paused = false;
     }
 
     fn is_toggled(&self, id: AgentSessionId, seq: u64) -> bool {
         self.session == Some(id) && self.toggled.contains(&seq)
+    }
+
+    pub(crate) fn is_task_open(&self, id: AgentSessionId) -> bool {
+        self.session == Some(id) && self.task_open
+    }
+
+    pub(crate) fn toggle_task(&mut self, id: AgentSessionId) {
+        let ui = self.on(id);
+        ui.task_open = !ui.task_open;
     }
 
     fn follows(&self, id: AgentSessionId) -> bool {
@@ -283,6 +312,7 @@ fn tool_row(
     tool: Option<&str>,
     body: String,
     state: ToolState,
+    call: Option<&ActivityCall>,
 ) -> AgentSessionTimelineRow {
     AgentSessionTimelineRow {
         seq: entry.seq,
@@ -294,8 +324,9 @@ fn tool_row(
         detail: None,
         tool: Some(ToolCall {
             state,
-            duration_ms: None,
-            result: None,
+            duration_ms: call.and_then(|call| call.duration_ms),
+            result: call.and_then(|call| call.error.clone()),
+            purpose: call.and_then(|call| call.description.clone()),
             line: tool_line(tool, &body),
         }),
         body,
@@ -305,6 +336,8 @@ fn tool_row(
 /// A start whose end has not been seen.
 struct OpenCall {
     row: usize,
+    /// The agent's own id for the call, when it reports one.
+    id: Option<String>,
     tool: Option<String>,
     /// Some other call ended after this one started.
     others_ended: bool,
@@ -312,17 +345,26 @@ struct OpenCall {
     doubtful: bool,
 }
 
-/// The start an end belongs to. Events carry no call id, so a match is by tool
-/// and text; `sure` is false when several calls would fit.
+/// The start an end belongs to. The call's id settles it where the agent
+/// reports one. Otherwise a match is by tool and text; `sure` is false when
+/// several calls would fit.
 fn matching_start(
     open: &[OpenCall],
     rows: &[AgentSessionTimelineRow],
+    id: Option<&str>,
     tool: Option<&str>,
     summary: &str,
 ) -> Option<(usize, bool)> {
-    let fits = |call: &OpenCall| match (call.tool.as_deref(), tool) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
+    if let Some(at) = id.and_then(|id| open.iter().position(|c| c.id.as_deref() == Some(id))) {
+        return Some((at, true));
+    }
+    // Two ids that differ are two calls, however alike.
+    let fits = |call: &OpenCall| {
+        (id.is_none() || call.id.is_none())
+            && match (call.tool.as_deref(), tool) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
     };
     let running = |call: &OpenCall| {
         rows[call.row]
@@ -405,6 +447,7 @@ pub(crate) fn timeline_rows(
                 phase: ActivityPhase::Start,
                 tool,
                 summary,
+                call,
             } => {
                 let tool = named(tool);
                 // A new call after another ended: a call from before both was
@@ -417,9 +460,11 @@ pub(crate) fn timeline_rows(
                     tool.as_deref(),
                     summary,
                     ToolState::Running,
+                    call.as_ref(),
                 ));
                 open.push(OpenCall {
                     row: rows.len() - 1,
+                    id: call.and_then(|call| call.id),
                     tool,
                     others_ended: false,
                     doubtful: false,
@@ -429,9 +474,15 @@ pub(crate) fn timeline_rows(
                 phase: ActivityPhase::End,
                 tool,
                 summary,
+                call: told,
             } => {
                 let tool = named(tool);
-                match matching_start(&open, &rows, tool.as_deref(), &summary) {
+                let state = match told.as_ref().and_then(|told| told.failed) {
+                    Some(true) => ToolState::Failed,
+                    _ => ToolState::Finished,
+                };
+                let id = told.as_ref().and_then(|told| told.id.as_deref());
+                match matching_start(&open, &rows, id, tool.as_deref(), &summary) {
                     Some((at, sure)) => {
                         let call = open.remove(at);
                         if !sure {
@@ -446,12 +497,17 @@ pub(crate) fn timeline_rows(
                         }
                         let row = &mut rows[call.row];
                         let started = row.at_ms;
-                        let result =
-                            (!summary.is_empty() && summary != row.body).then_some(summary);
+                        let told = told.unwrap_or_default();
+                        let result = told.error.or_else(|| {
+                            (!summary.is_empty() && summary != row.body).then_some(summary)
+                        });
                         if let Some(tool) = row.tool.as_mut() {
-                            tool.state = ToolState::Finished;
-                            tool.duration_ms = sure.then(|| entry.at_ms.saturating_sub(started));
+                            tool.state = state;
+                            tool.duration_ms = told
+                                .duration_ms
+                                .or_else(|| sure.then(|| entry.at_ms.saturating_sub(started)));
                             tool.result = result;
+                            tool.purpose = tool.purpose.take().or(told.description);
                         }
                     }
                     // Its start was evicted from the ring, or is anyone's.
@@ -459,7 +515,8 @@ pub(crate) fn timeline_rows(
                         entry,
                         tool.as_deref(),
                         summary,
-                        ToolState::Finished,
+                        state,
+                        told.as_ref(),
                     )),
                 }
                 for call in &mut open {
@@ -589,11 +646,16 @@ fn tool_status_text(tool: &ToolCall, at_ms: u64, now_ms: u64) -> String {
             }
         }
         // Under a second is not worth a number.
-        ToolState::Finished => tool
-            .duration_ms
-            .filter(|ms| *ms >= 1000)
-            .map(seconds)
-            .unwrap_or_default(),
+        ToolState::Finished | ToolState::Failed => {
+            let took = tool.duration_ms.filter(|ms| *ms >= 1000).map(seconds);
+            let failed = (tool.state == ToolState::Failed)
+                .then(|| t(L10nKey::AgentSessionOutcomeFailed).to_string());
+            [failed, took]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
         ToolState::Unreported => t(L10nKey::AgentSessionToolNoResult).to_string(),
     }
 }
@@ -777,6 +839,7 @@ impl Tty7App {
         };
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
+        let danger = cx.theme().danger;
         let mono = cx.theme().mono_font_family.clone();
         let hover = cx.global::<crate::ui::presets::Surfaces>().window.hover;
         let seq = row.seq;
@@ -785,6 +848,7 @@ impl Tty7App {
         let opens = !row.body.is_empty() || tool.result.is_some() || long_name;
         let open = opens && self.agent_session_detail_ui.is_toggled(id, seq);
         let running = tool.state == ToolState::Running;
+        let failed = tool.state == ToolState::Failed;
         let status = tool_status_text(tool, row.at_ms, now_ms);
         let line = h_flex()
             .w_full()
@@ -809,6 +873,17 @@ impl Tty7App {
                     .text_color(muted)
                     .child(row.heading.clone()),
             )
+            // What the call is for says more than its command, which is then
+            // there to recognize it by.
+            .children(tool.purpose.clone().map(|purpose| {
+                div()
+                    .debug_selector(move || format!("agent-session-timeline-purpose-{seq}"))
+                    .flex_none()
+                    .max_w(gpui::relative(0.6))
+                    .truncate()
+                    .text_color(foreground)
+                    .child(purpose)
+            }))
             .child(
                 div()
                     .debug_selector(move || format!("agent-session-timeline-command-{seq}"))
@@ -816,7 +891,11 @@ impl Tty7App {
                     .min_w_0()
                     .truncate()
                     .font_family(mono.clone())
-                    .text_color(foreground)
+                    .text_color(if tool.purpose.is_some() {
+                        muted
+                    } else {
+                        foreground
+                    })
                     .child(tool.line.clone()),
             )
             .when(running, |line| {
@@ -832,7 +911,7 @@ impl Tty7App {
                 line.child(
                     div()
                         .flex_none()
-                        .text_color(muted)
+                        .text_color(if failed { danger } else { muted })
                         .font_features(tabular())
                         .child(status.clone()),
                 )
@@ -847,11 +926,16 @@ impl Tty7App {
                 .child(text)
         };
         let aria = SharedString::from(
-            [row.heading.as_str(), tool.line.as_str(), status.as_str()]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" — "),
+            [
+                row.heading.as_str(),
+                tool.purpose.as_deref().unwrap_or_default(),
+                tool.line.as_str(),
+                status.as_str(),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" — "),
         );
         v_flex()
             .id(("agent-session-timeline-row", seq))
@@ -877,11 +961,9 @@ impl Tty7App {
                             b.child(block(row.heading.clone()).text_color(muted))
                         })
                         .when(!row.body.is_empty(), |b| b.child(block(row.body.clone())))
-                        .children(
-                            tool.result
-                                .clone()
-                                .map(|text| block(text).text_color(muted)),
-                        ),
+                        .children(tool.result.clone().map(|text| {
+                            block(text).text_color(if failed { danger } else { muted })
+                        })),
                 )
             })
             .when(opens, |column| {
@@ -998,6 +1080,7 @@ mod tests {
                 phase,
                 tool: (!tool.is_empty()).then(|| tool.to_string()),
                 summary: summary.into(),
+                call: None,
             },
         )
     }
@@ -1008,6 +1091,31 @@ mod tests {
 
     fn end(seq: u64, tool: &str, summary: &str) -> AgentSessionLogEntry {
         activity(seq, ActivityPhase::End, tool, summary)
+    }
+
+    /// `activity` with what the agent says about the call itself.
+    fn told(
+        seq: u64,
+        phase: ActivityPhase,
+        summary: &str,
+        call: ActivityCall,
+    ) -> AgentSessionLogEntry {
+        entry(
+            seq,
+            AgentSessionEventKind::Activity {
+                phase,
+                tool: Some("Bash".into()),
+                summary: summary.into(),
+                call: Some(call),
+            },
+        )
+    }
+
+    fn call_id(id: &str) -> ActivityCall {
+        ActivityCall {
+            id: Some(id.into()),
+            ..ActivityCall::default()
+        }
     }
 
     fn reply(seq: u64, text: &str) -> AgentSessionLogEntry {
@@ -1047,6 +1155,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".into()),
                     summary: "cargo test".into(),
+                    call: None,
                 },
             ),
             entry(
@@ -1055,6 +1164,7 @@ mod tests {
                     phase: ActivityPhase::End,
                     tool: Some("Bash".into()),
                     summary: "exit 0".into(),
+                    call: None,
                 },
             ),
             entry(
@@ -1127,6 +1237,7 @@ mod tests {
                 state: ToolState::Finished,
                 duration_ms: Some(1000),
                 result: Some("exit 0".into()),
+                purpose: None,
                 line: "cargo test".into(),
             }),
             "the end is part of the call's row"
@@ -1357,6 +1468,96 @@ mod tests {
     }
 
     #[test]
+    fn a_calls_id_settles_which_end_is_whose() {
+        use ActivityPhase::{End, Start};
+        let rows = timeline_rows(
+            &[
+                told(1, Start, "make", call_id("a")),
+                told(2, Start, "make", call_id("b")),
+                told(3, Start, "make", call_id("c")),
+                // Out of order, and the other's text does not mislead.
+                told(4, End, "make", call_id("a")),
+                told(
+                    9,
+                    End,
+                    "",
+                    ActivityCall {
+                        duration_ms: Some(6500),
+                        ..call_id("b")
+                    },
+                ),
+                // Its start is gone: no other call takes it.
+                told(10, End, "make", call_id("z")),
+            ],
+            true,
+        );
+        assert_eq!(
+            calls(&rows),
+            vec![
+                ("make", ToolState::Finished, Some(3000)),
+                ("make", ToolState::Finished, Some(6500)),
+                ("make", ToolState::Running, None),
+                ("make", ToolState::Finished, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_call_says_so_and_why() {
+        use ActivityPhase::{End, Start};
+        let failure = |id: &str| ActivityCall {
+            failed: Some(true),
+            error: Some("Exit code 2".into()),
+            duration_ms: Some(2000),
+            description: Some("Build it".into()),
+            ..call_id(id)
+        };
+        let rows = timeline_rows(
+            &[
+                told(1, Start, "make", call_id("a")),
+                told(3, End, "make", failure("a")),
+                // An end alone tells as much.
+                told(4, End, "make", failure("evicted")),
+            ],
+            true,
+        );
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let tool = row.tool.as_ref().unwrap();
+            assert_eq!(tool.state, ToolState::Failed);
+            assert_eq!(tool.result.as_deref(), Some("Exit code 2"));
+            assert_eq!(tool.purpose.as_deref(), Some("Build it"));
+            assert_eq!(
+                tool_status_text(tool, row.at_ms, 99_000),
+                format!("{} · 2s", t(L10nKey::AgentSessionOutcomeFailed))
+            );
+        }
+    }
+
+    #[test]
+    fn the_task_is_not_shown_again_as_the_first_prompt() {
+        let prompt =
+            |seq, text: &str| entry(seq, AgentSessionEventKind::Prompt { text: text.into() });
+        let view = |entries: Vec<_>| {
+            timeline_view(
+                &AgentSessionLogStatus::Idle,
+                Some(&cached(session_id(1), 1, entries, false)),
+                false,
+                true,
+            )
+        };
+        let bodies = |view: &AgentSessionTimelineView| -> Vec<String> {
+            view.rows.iter().map(|row| row.body.clone()).collect()
+        };
+        let mut same = view(vec![prompt(1, "do it"), reply(2, "ok"), prompt(3, "do it")]);
+        same.drop_prompt("do it");
+        assert_eq!(bodies(&same), ["ok", "do it"], "asked again is asked again");
+        let mut other = view(vec![prompt(1, "go on"), prompt(2, "do it")]);
+        other.drop_prompt("do it");
+        assert_eq!(bodies(&other), ["go on", "do it"]);
+    }
+
+    #[test]
     fn two_runs_of_one_command_side_by_side_have_no_duration() {
         // Which end is whose is unknown at the first end, and so at the second.
         let rows = timeline_rows(
@@ -1573,6 +1774,7 @@ mod tests {
             state,
             duration_ms,
             result: None,
+            purpose: None,
             line: String::new(),
         };
         let text = |tool: ToolCall| tool_status_text(&tool, 1000, 66_000);
@@ -1642,6 +1844,15 @@ mod tests {
 
         /// Put a log on the page as a fetch would.
         fn load(&mut self, revision: u64, entries: Vec<AgentSessionLogEntry>) {
+            self.load_with_task(revision, entries, None);
+        }
+
+        fn load_with_task(
+            &mut self,
+            revision: u64,
+            entries: Vec<AgentSessionLogEntry>,
+            task: Option<&str>,
+        ) {
             use crate::ui::agent_session_data::{
                 AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogAvailability,
             };
@@ -1661,6 +1872,7 @@ mod tests {
                 assert!(app.agent_session_logs.complete(
                     request.token,
                     Ok(tty7_core::daemon::control::AgentSessionLogReply {
+                        task: task.map(str::to_string),
                         id,
                         revision,
                         entries,
@@ -1769,6 +1981,51 @@ mod tests {
         assert!(open.right() <= timeline.right() + px(1.));
         page.click("agent-session-timeline-command-1");
         assert!(page.bounds("agent-session-timeline-open-1").is_none());
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_task_opens_in_a_box_that_leaves_room_for_the_timeline(cx: &mut gpui::TestAppContext) {
+        let log = || vec![start(1, "Bash", "make")];
+        let mut page = Page::open(cx, log());
+        assert!(page.bounds("agent-session-task").is_none(), "none is known");
+
+        let task = "a line of the task that goes on for a while\n".repeat(150);
+        page.load_with_task(2, log(), Some(&task));
+        let line = page.drawn("agent-session-task");
+        assert!(line.size.height < px(32.), "one line: {line:?}");
+        assert!(page.bounds("agent-session-task-text").is_none());
+
+        page.click("agent-session-task");
+        let text = page.drawn("agent-session-task-text");
+        assert!(text.size.height > px(100.), "{text:?}");
+        let timeline = page.drawn("agent-session-timeline");
+        let row = page.drawn("agent-session-timeline-row-1");
+        assert!(
+            text.bottom() <= timeline.top(),
+            "{text:?} over {timeline:?}"
+        );
+        assert!(row.bottom() <= timeline.bottom() && timeline.size.height > px(32.));
+        page.click("agent-session-task");
+        assert!(page.bounds("agent-session-task-text").is_none());
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn what_a_call_is_for_leaves_room_for_its_command(cx: &mut gpui::TestAppContext) {
+        let call = ActivityCall {
+            description: Some("Say at length what this is for ".repeat(8)),
+            ..call_id("a")
+        };
+        let command = "run --with a long list of arguments ".repeat(8);
+        let mut page = Page::open(cx, vec![told(1, ActivityPhase::Start, &command, call)]);
+        let row = page.drawn("agent-session-timeline-row-1");
+        let purpose = page.drawn("agent-session-timeline-purpose-1");
+        let command = page.drawn("agent-session-timeline-command-1");
+        assert!(row.size.height < px(32.), "one line: {row:?}");
+        assert!(purpose.right() <= command.left(), "{purpose:?} {command:?}");
+        assert!(command.size.width > px(60.), "{command:?} in {row:?}");
+        assert!(command.right() <= row.right());
     }
 
     #[cfg(unix)]

@@ -2905,7 +2905,7 @@ impl DaemonPane {
     ) -> Result<Option<crate::daemon::agent_sessions::PendingDecisionWait>, String> {
         use crate::core::agent_hook_route::{
             ForegroundDetection, HookOwnershipInput, HookParseError, HookRoute, PaneHookFacts,
-            parse_hook_payload_checked, plan_hook_session, route_hook,
+            launched_child_route, parse_hook_payload_checked, plan_hook_session, route_hook,
         };
         let shell = self
             .pty()
@@ -2969,7 +2969,7 @@ impl DaemonPane {
             .agent_pid
             .is_some_and(|agent_pid| crate::daemon::procinfo::descends_from(agent_pid, shell));
         let matched_parent = if payload.agent == Some(crate::core::cli_agent::CLIAgent::Claude)
-            && payload.agent_id.is_some()
+            && (payload.agent_id.is_some() || payload.launched.is_some())
         {
             payload.session_id.as_deref().and_then(|session_id| {
                 sessions.and_then(|registry| registry.find_parent_session(session_id))
@@ -2978,6 +2978,26 @@ impl DaemonPane {
             None
         };
         let ownership = HookOwnershipInput::from_payload(&payload, pid_descends, matched_parent);
+        // Whoever the report is about, a subagent it says was launched gets its
+        // name and task from it. This comes on top of the report's own effect.
+        let describe_launched = || {
+            let (Some(launch), Some(registry)) = (&payload.launched, sessions) else {
+                return;
+            };
+            if broken || !alive {
+                return;
+            }
+            let child = launched_child_route(&facts, &ownership, launch);
+            let host = crate::host::local::LocalHost::shared();
+            if let Err(error) =
+                registry.apply_hook_launch(&child, payload.agent_id.as_deref(), launch, &*host)
+            {
+                log::debug!(
+                    "pane {}: a launched subagent keeps the name it has: {error}",
+                    self.id
+                );
+            }
+        };
         match route_hook(&facts, &ownership) {
             HookRoute::Ignore(_) => Ok(None),
             HookRoute::Child(child) => {
@@ -3013,6 +3033,7 @@ impl DaemonPane {
                     );
                     return Ok(None);
                 }
+                describe_launched();
                 if !payload.decision_via_hook {
                     return Ok(None);
                 }
@@ -3038,6 +3059,7 @@ impl DaemonPane {
                     st.agent_pid = Some(agent_pid);
                 }
                 self.apply_reported_agent_event(event)?;
+                describe_launched();
                 if !payload.decision_via_hook || broken {
                     return Ok(None);
                 }
