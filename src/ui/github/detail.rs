@@ -14,6 +14,7 @@ use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px, rems}
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use tty7_core::core::git::diff::{CommitLabel, DiffBudget, DiffSnapshot, DiffSource};
+use tty7_core::core::github::markdown::Images;
 use tty7_core::core::github::{
     Check, CheckState, Checks, Comment, Detail, PrFile, Readiness, RepoSlug, ReviewState, Reviewer,
     readiness,
@@ -1035,34 +1036,43 @@ fn markdown_block(id: String, source: &str, empty: &str, cx: &gpui::App) -> AnyE
             .child(empty.to_string())
             .into_any_element();
     }
-    let safe = tty7_core::core::github::markdown::sanitize(source, t(L10nKey::GitHubImage));
     div()
         .px(px(TEXT_INSET))
         .min_w_0()
         .text_size(rems(TEXT))
-        .child(
-            gpui_component::text::TextView::markdown(SharedString::from(id), safe)
-                .style(panel_markdown_style(cx))
-                .selectable(true)
-                // The rewrite above works on lines of source; this checks what
-                // the parser actually made of them. A block holding anything
-                // the rewrite should have removed is drawn as its plain source
-                // instead, so a construct the two read differently can never
-                // load a third-party image or hand the OS a `file:` link.
-                .markdown_block_parser(|node, parse| {
-                    (!renders_safely(node)).then(|| {
-                        let text = parse.node_source(node).unwrap_or_default().to_string();
-                        gpui_component::text::MarkdownNode::new(UNSAFE_BLOCK, text.clone())
-                            .text(text)
-                    })
-                })
-                .markdown_block_renderer(UNSAFE_BLOCK, |node, _window, cx| {
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .whitespace_normal()
-                        .child(node.data::<String>().cloned().unwrap_or_default())
-                }),
-        )
+        .child(safe_markdown(id, source, Images::GitHubHosted, cx))
+        .into_any_element()
+}
+
+/// Markdown somebody else wrote, with nothing in it that loads an image other
+/// than `images` or hands the OS a `file:` link.
+pub(crate) fn safe_markdown(
+    id: String,
+    source: &str,
+    images: Images,
+    cx: &gpui::App,
+) -> AnyElement {
+    let safe = tty7_core::core::github::markdown::sanitize(source, t(L10nKey::GitHubImage), images);
+    gpui_component::text::TextView::markdown(SharedString::from(id), safe)
+        .style(panel_markdown_style(cx))
+        .selectable(true)
+        // The rewrite above works on lines of source; this checks what
+        // the parser actually made of them. A block holding anything
+        // the rewrite should have removed is drawn as its plain source
+        // instead, so a construct the two read differently can never
+        // load a third-party image or hand the OS a `file:` link.
+        .markdown_block_parser(move |node, parse| {
+            (!renders_safely(node, images)).then(|| {
+                let text = parse.node_source(node).unwrap_or_default().to_string();
+                gpui_component::text::MarkdownNode::new(UNSAFE_BLOCK, text.clone()).text(text)
+            })
+        })
+        .markdown_block_renderer(UNSAFE_BLOCK, |node, _window, cx| {
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .whitespace_normal()
+                .child(node.data::<String>().cloned().unwrap_or_default())
+        })
         .into_any_element()
 }
 
@@ -1070,14 +1080,14 @@ fn markdown_block(id: String, source: &str, empty: &str, cx: &gpui::App) -> AnyE
 const UNSAFE_BLOCK: &str = "tty7-github-unsafe-block";
 
 /// Whether `node` and everything under it is what
-/// `core::github::markdown::sanitize` promises: images only from GitHub's own
-/// hosts, links (and link definitions) only to web and mail targets, and raw
-/// HTML with no `<img>` or unsafe `href`/`src`.
-fn renders_safely(node: &gpui_component::text::markdown_ast::Node) -> bool {
+/// `core::github::markdown::sanitize` promises: no images but `images`, links
+/// (and link definitions) only to web and mail targets, and raw HTML with no
+/// `<img>` or unsafe `href`/`src`.
+fn renders_safely(node: &gpui_component::text::markdown_ast::Node, images: Images) -> bool {
     use gpui_component::text::markdown_ast::Node;
-    use tty7_core::core::github::markdown::{html_is_safe, is_github_hosted, is_safe_target};
+    use tty7_core::core::github::markdown::{html_is_safe, is_safe_target};
     let here = match node {
-        Node::Image(image) => is_github_hosted(&image.url),
+        Node::Image(image) => images.allow(&image.url),
         // Never written by the rewrite (it makes every `![…][…]` a link).
         Node::ImageReference(_) => false,
         Node::Link(link) => is_safe_target(&link.url),
@@ -1087,7 +1097,7 @@ fn renders_safely(node: &gpui_component::text::markdown_ast::Node) -> bool {
     };
     here && node
         .children()
-        .is_none_or(|children| children.iter().all(renders_safely))
+        .is_none_or(|children| children.iter().all(|child| renders_safely(child, images)))
 }
 
 fn comment_block(

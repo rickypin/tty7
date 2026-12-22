@@ -99,6 +99,10 @@ lsp-types = { version = "0.97.0", features = ["proposed"] }
 # pin no new code.
 encoding_rs = "0.8.35"
 globset = "0.4.20"
+# The local clock time beside each row of an agent session's timeline
+# (`ui::agent_session_timeline`). Already in the tree via gpui, so this pins no
+# new code.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # SSH profile ids in the connection manager UI (`ui::ssh_connect`,
 # `ui::settings`, the command palette). The profiles themselves — and the

@@ -10,13 +10,12 @@ use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Window, div, prelude::*, px, rems};
 use gpui_component::input::Input;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
-    ActivityPhase, AgentSessionAction, AgentSessionActionBlocker, AgentSessionDecision,
-    AgentSessionEventKind, AgentSessionId, AgentSessionLogEntry, AgentSessionSummary, ParentRef,
-    SessionOutcome, SessionPhase, WaitingKind, agent_supports_hook_decisions, normalize_agent_key,
-    normalize_agent_session_event, normalize_error_message, normalize_prompt, normalize_reply,
-    normalize_title, plan_agent_session_action, sanitize_single_line, validate_decision_request_id,
+    AgentSessionAction, AgentSessionActionBlocker, AgentSessionDecision, AgentSessionId,
+    AgentSessionSummary, ParentRef, SessionOutcome, SessionPhase, WaitingKind,
+    agent_supports_hook_decisions, normalize_agent_key, normalize_title, plan_agent_session_action,
+    sanitize_single_line, validate_decision_request_id,
 };
 use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
 
@@ -25,9 +24,13 @@ use crate::ui::agent_session_data::{
     AgentSessionDecisionStatus, AgentSessionLogAvailability, AgentSessionLogStatus,
     CachedAgentSessionLog,
 };
+use crate::ui::agent_session_timeline::{AgentSessionTimelineView, timeline_view};
 use crate::ui::app::Tty7App;
 use crate::ui::home::compact_age;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::tab_sidebar::{
+    virtual_session_elapsed_text, virtual_session_status, virtual_session_status_label,
+};
 
 /// Maximum bytes the detail view will render for a header identity/summary
 /// field even if a peer sent something unexpected. The daemon already clips
@@ -53,66 +56,6 @@ pub(crate) struct AgentSessionParentView {
     pub label: String,
     pub available: bool,
     pub reason: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AgentSessionTimelineKind {
-    Start,
-    Prompt,
-    ActivityStart,
-    ActivityEnd,
-    Waiting,
-    Reply,
-    TurnDone,
-    Error,
-    End,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AgentSessionTimelineRow {
-    pub seq: u64,
-    pub at_ms: u64,
-    pub kind: AgentSessionTimelineKind,
-    pub heading: String,
-    /// Tool name or waiting kind, when the event carries one.
-    pub detail: Option<String>,
-    /// Sanitized, clipped event text (or the outcome label for `End`).
-    pub body: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AgentSessionTimelineNotice {
-    Loading,
-    Unsupported,
-    Offline,
-    Failed(String),
-    Empty,
-    OlderDropped,
-}
-
-impl AgentSessionTimelineNotice {
-    pub(crate) fn message(&self) -> String {
-        match self {
-            AgentSessionTimelineNotice::Loading => t(L10nKey::AgentSessionLogLoading).to_string(),
-            AgentSessionTimelineNotice::Unsupported => {
-                t(L10nKey::AgentSessionLogUnsupported).to_string()
-            }
-            AgentSessionTimelineNotice::Offline => t(L10nKey::AgentSessionLogOffline).to_string(),
-            AgentSessionTimelineNotice::Failed(error) => {
-                t_fmt(L10nKey::AgentSessionLogError, &[("error", error)])
-            }
-            AgentSessionTimelineNotice::Empty => t(L10nKey::AgentSessionLogEmpty).to_string(),
-            AgentSessionTimelineNotice::OlderDropped => {
-                t(L10nKey::AgentSessionLogOlderDropped).to_string()
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AgentSessionTimelineView {
-    pub rows: Vec<AgentSessionTimelineRow>,
-    pub notices: Vec<AgentSessionTimelineNotice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,9 +164,8 @@ pub(crate) struct AgentSessionDetailModel {
     pub agent: String,
     pub agent_key: String,
     pub title: String,
-    pub phase: String,
-    pub status: String,
-    pub outcome: Option<String>,
+    /// How the session stands, in one word: its outcome once it has one.
+    pub state: String,
     pub duration: String,
     pub waiting: Option<String>,
     pub current: Option<String>,
@@ -241,31 +183,23 @@ pub(crate) struct AgentSessionDetailModel {
     pub decision: AgentSessionDecisionView,
 }
 
-pub(crate) fn phase_label(phase: SessionPhase) -> &'static str {
-    match phase {
-        SessionPhase::Starting => t(L10nKey::AgentSessionPhaseStarting),
-        SessionPhase::Running => t(L10nKey::AgentSessionPhaseRunning),
-        SessionPhase::Ended => t(L10nKey::AgentSessionPhaseEnded),
-        SessionPhase::Lost => t(L10nKey::AgentSessionPhaseLost),
-    }
+/// The sidebar's word for the session, or what became of it when that is known.
+pub(crate) fn state_label(summary: &AgentSessionSummary) -> &'static str {
+    summary
+        .outcome
+        .filter(|_| summary.phase == SessionPhase::Ended)
+        .and_then(outcome_label)
+        .unwrap_or_else(|| virtual_session_status_label(virtual_session_status(summary)))
 }
 
-pub(crate) fn status_label(status: AgentStatus) -> &'static str {
-    match status {
-        AgentStatus::Idle => t(L10nKey::AgentSessionStatusIdle),
-        AgentStatus::Working => t(L10nKey::AgentStatusWorking),
-        AgentStatus::Waiting => t(L10nKey::AgentStatusWaiting),
-        AgentStatus::Done => t(L10nKey::AgentStatusDone),
-    }
-}
-
-pub(crate) fn outcome_label(outcome: SessionOutcome) -> &'static str {
-    match outcome {
+/// `None` when nobody said how it ended, which is no news to the reader.
+pub(crate) fn outcome_label(outcome: SessionOutcome) -> Option<&'static str> {
+    Some(match outcome {
         SessionOutcome::Succeeded => t(L10nKey::AgentSessionOutcomeSucceeded),
         SessionOutcome::Failed => t(L10nKey::AgentSessionOutcomeFailed),
         SessionOutcome::Cancelled => t(L10nKey::AgentSessionOutcomeCancelled),
-        SessionOutcome::Unknown => t(L10nKey::AgentSessionOutcomeUnknown),
-    }
+        SessionOutcome::Unknown => return None,
+    })
 }
 
 pub(crate) fn waiting_kind_label(kind: WaitingKind) -> &'static str {
@@ -321,15 +255,6 @@ pub(crate) fn parent_view(
             reason: (!parent_available).then(|| t(L10nKey::AgentSessionParentClosed).to_string()),
         },
     }
-}
-
-pub(crate) fn duration_label(summary: &AgentSessionSummary, now_ms: u64) -> String {
-    let start = summary.started_at.unwrap_or(summary.created_at);
-    let end = summary
-        .ended_at
-        .or(summary.lost_at)
-        .unwrap_or(now_ms.max(start));
-    compact_age(end.saturating_sub(start) / 1000)
 }
 
 pub(crate) fn waiting_line(summary: &AgentSessionSummary, now_ms: u64) -> Option<String> {
@@ -498,148 +423,6 @@ pub(crate) fn fork_view_with_launch(
     )
 }
 
-pub(crate) fn timeline_row(entry: &AgentSessionLogEntry) -> AgentSessionTimelineRow {
-    let event = normalize_agent_session_event(&entry.event);
-    let (kind, heading, detail, body) = match event {
-        AgentSessionEventKind::Start => (
-            AgentSessionTimelineKind::Start,
-            t(L10nKey::AgentSessionEventStart),
-            None,
-            String::new(),
-        ),
-        AgentSessionEventKind::Prompt { text } => (
-            AgentSessionTimelineKind::Prompt,
-            t(L10nKey::AgentSessionEventPrompt),
-            None,
-            normalize_prompt(&text),
-        ),
-        AgentSessionEventKind::Activity {
-            phase,
-            tool,
-            summary,
-        } => {
-            let (kind, heading) = match phase {
-                ActivityPhase::Start => (
-                    AgentSessionTimelineKind::ActivityStart,
-                    t(L10nKey::AgentSessionEventActivityStart),
-                ),
-                ActivityPhase::End => (
-                    AgentSessionTimelineKind::ActivityEnd,
-                    t(L10nKey::AgentSessionEventActivityEnd),
-                ),
-            };
-            (kind, heading, tool, summary)
-        }
-        AgentSessionEventKind::Waiting {
-            kind,
-            summary,
-            request_id: _,
-        } => (
-            AgentSessionTimelineKind::Waiting,
-            t(L10nKey::AgentSessionEventWaiting),
-            Some(waiting_kind_label(kind).to_string()),
-            summary
-                .map(|s| sanitize_single_line(&s, HEADER_TEXT_BYTES))
-                .unwrap_or_default(),
-        ),
-        AgentSessionEventKind::Reply { text } => (
-            AgentSessionTimelineKind::Reply,
-            t(L10nKey::AgentSessionEventReply),
-            None,
-            normalize_reply(&text),
-        ),
-        AgentSessionEventKind::TurnDone => (
-            AgentSessionTimelineKind::TurnDone,
-            t(L10nKey::AgentSessionEventTurnDone),
-            None,
-            String::new(),
-        ),
-        AgentSessionEventKind::Error { message } => (
-            AgentSessionTimelineKind::Error,
-            t(L10nKey::AgentSessionEventError),
-            None,
-            normalize_error_message(&message),
-        ),
-        AgentSessionEventKind::End { outcome } => (
-            AgentSessionTimelineKind::End,
-            t(L10nKey::AgentSessionEventEnd),
-            None,
-            outcome_label(outcome).to_string(),
-        ),
-    };
-    AgentSessionTimelineRow {
-        seq: entry.seq,
-        at_ms: entry.at_ms,
-        kind,
-        heading: heading.to_string(),
-        detail: detail
-            .map(|d| sanitize_single_line(&d, HEADER_TEXT_BYTES))
-            .filter(|d| !d.is_empty()),
-        body,
-    }
-}
-
-fn rows_from_cached(cached: &CachedAgentSessionLog) -> Vec<AgentSessionTimelineRow> {
-    let mut entries = cached.entries.clone();
-    entries.sort_by_key(|entry| entry.seq);
-    entries.iter().map(timeline_row).collect()
-}
-
-pub(crate) fn timeline_view(
-    status: &AgentSessionLogStatus,
-    cached: Option<&CachedAgentSessionLog>,
-    stale: bool,
-) -> AgentSessionTimelineView {
-    if stale || matches!(status, AgentSessionLogStatus::Offline) {
-        let mut view = AgentSessionTimelineView {
-            rows: cached.map(rows_from_cached).unwrap_or_default(),
-            notices: vec![AgentSessionTimelineNotice::Offline],
-        };
-        if let Some(cached) = cached {
-            if !cached.entries.is_empty() && cached.older_entries_dropped() {
-                view.notices.push(AgentSessionTimelineNotice::OlderDropped);
-            }
-        }
-        return view;
-    }
-    match status {
-        AgentSessionLogStatus::Idle | AgentSessionLogStatus::Loading { .. } => {
-            AgentSessionTimelineView {
-                rows: Vec::new(),
-                notices: vec![AgentSessionTimelineNotice::Loading],
-            }
-        }
-        AgentSessionLogStatus::Unsupported => AgentSessionTimelineView {
-            rows: Vec::new(),
-            notices: vec![AgentSessionTimelineNotice::Unsupported],
-        },
-        AgentSessionLogStatus::Offline => unreachable!("handled above"),
-        AgentSessionLogStatus::Failed { message, .. } => AgentSessionTimelineView {
-            rows: cached.map(rows_from_cached).unwrap_or_default(),
-            notices: vec![AgentSessionTimelineNotice::Failed(sanitize_single_line(
-                message,
-                HEADER_TEXT_BYTES,
-            ))],
-        },
-        AgentSessionLogStatus::Ready { .. } => {
-            let Some(cached) = cached else {
-                return AgentSessionTimelineView {
-                    rows: Vec::new(),
-                    notices: vec![AgentSessionTimelineNotice::Empty],
-                };
-            };
-            let rows = rows_from_cached(cached);
-            let mut notices = Vec::new();
-            if rows.is_empty() {
-                notices.push(AgentSessionTimelineNotice::Empty);
-            } else if cached.older_entries_dropped() {
-                notices.push(AgentSessionTimelineNotice::OlderDropped);
-            }
-            AgentSessionTimelineView { rows, notices }
-        }
-    }
-}
-
 /// Whether Allow/Deny controls can be offered for the summary, and the
 /// waiting details they apply to. Buttons appear only when the session is
 /// actively Waiting, the summary declares `decision_via_hook`, the agent has a
@@ -778,20 +561,32 @@ pub(crate) fn detail_view_with_launch(
     let resume = resume_view_with_launch(summary, remote_workspace, offline, launch_argv);
     let fork = fork_view_with_launch(summary, remote_workspace, offline, launch_argv);
     let waiting = waiting_line(summary, now_ms);
-    let current = summary
-        .current
-        .as_deref()
-        .map(|s| sanitize_single_line(s, HEADER_TEXT_BYTES))
-        .filter(|s| !s.is_empty());
+    let active = matches!(
+        summary.phase,
+        SessionPhase::Starting | SessionPhase::Running
+    );
+    let timeline = timeline_view(log_status, cached_log, stale, active);
+    // `summary.current` still names the last tool after it ended, so with a
+    // log to go by only a call that is running counts as current.
+    let current = match timeline.running_tool() {
+        Some(row) => Some(match row.tool.as_ref() {
+            Some(tool) if !tool.line.is_empty() => tool.line.clone(),
+            _ => row.heading.clone(),
+        }),
+        None if timeline.rows.is_empty() => summary
+            .current
+            .as_deref()
+            .map(|s| sanitize_single_line(s, HEADER_TEXT_BYTES))
+            .filter(|s| !s.is_empty()),
+        None => None,
+    };
     AgentSessionDetailModel {
         id: summary.id,
         agent: agent_display_name(&agent_key),
         agent_key,
         title: normalize_title(&summary.title),
-        phase: phase_label(summary.phase).to_string(),
-        status: status_label(summary.status).to_string(),
-        outcome: summary.outcome.map(|o| outcome_label(o).to_string()),
-        duration: duration_label(summary, now_ms),
+        state: state_label(summary).to_string(),
+        duration: virtual_session_elapsed_text(summary, now_ms),
         waiting,
         current,
         parent: parent_view(summary, parent_available),
@@ -817,7 +612,7 @@ pub(crate) fn detail_view_with_launch(
             .filter(|s| !s.is_empty()),
         resumable: summary.resumable,
         capabilities: capabilities_label(summary),
-        timeline: timeline_view(log_status, cached_log, stale),
+        timeline,
         dismiss: AgentSessionDismissView {
             enabled: dismiss_reason.is_none(),
             reason: dismiss_reason,
@@ -1002,51 +797,137 @@ impl Tty7App {
             .and_then(|request_id| self.agent_session_decisions.status_for(id, request_id));
         model.decision = decision_view(&summary, decision_availability, stale, decision_status);
 
-        let mut meta = h_flex().flex_wrap().items_center().gap_3();
-        meta = meta.child(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .child(div().text_color(muted).child(model.phase.clone()))
-                .child(div().text_color(foreground).child(model.status.clone())),
-        );
-        if let Some(outcome) = model.outcome.clone() {
-            meta = meta.child(div().text_xs().text_color(foreground).child(outcome));
-        }
-        meta = meta.child(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .child(
-                    div()
-                        .text_color(muted)
-                        .child(t(L10nKey::AgentSessionDuration)),
-                )
-                .child(div().text_color(foreground).child(model.duration.clone())),
-        );
+        let status = virtual_session_status(&summary);
+        let details_open = self.agent_session_detail_ui.details_open;
 
-        let mut header = v_flex().gap_2().child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(muted)
-                        .child(model.agent.clone()),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(foreground)
-                        .child(model.title.clone()),
-                ),
+        // One line for what it is, one for how it stands and what can be done
+        // about it. The rest is behind "Details".
+        let mut header = v_flex().flex_none().gap_2().child(
+            div()
+                .debug_selector(|| "agent-session-title".into())
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(rems(1.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(foreground)
+                .child(model.title.clone()),
         );
-        header = header.child(meta);
+        let meta = h_flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(muted)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(gpui::rgb(status.dot_rgb())),
+                    )
+                    .child(div().text_color(foreground).child(model.state.clone())),
+            )
+            .child("·")
+            .child(
+                div()
+                    .font_features(crate::ui::diff_overlay::tabular())
+                    .child(model.duration.clone()),
+            )
+            .child("·")
+            .child(model.agent.clone());
+
+        // Only what can be done now. An action that cannot is under "Details"
+        // with the reason.
+        let mut actions = h_flex().flex_wrap().items_center().gap_2();
+        if model.parent.available {
+            actions = actions.child(
+                action_button(
+                    "agent-session-go-parent",
+                    t(L10nKey::AgentSessionActionGoToParent).to_string(),
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.go_to_agent_session_parent_by_id(id, window, cx);
+                })),
+            );
+        }
+        if model.resume.enabled {
+            actions = actions.child(
+                action_button(
+                    "agent-session-resume",
+                    t(L10nKey::AgentSessionActionContinue).to_string(),
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.resume_agent_session_by_id(id, window, cx);
+                })),
+            );
+        }
+        if model.fork.enabled {
+            actions = actions.child(
+                action_button(
+                    "agent-session-fork",
+                    t(L10nKey::AgentSessionActionFork).to_string(),
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.fork_agent_session_by_id(id, window, cx);
+                })),
+            );
+        }
+        if model.dismiss.enabled {
+            actions = actions.child(
+                action_button(
+                    "agent-session-dismiss",
+                    t(L10nKey::AgentSessionActionDismiss).to_string(),
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.dismiss_agent_session(id, cx);
+                })),
+            );
+        }
+        actions = actions.child(
+            action_button(
+                "agent-session-details-toggle",
+                t(L10nKey::AgentSessionDetails).to_string(),
+                true,
+                cx,
+            )
+            .debug_selector(|| "agent-session-details-toggle".into())
+            .role(gpui::Role::Button)
+            .aria_expanded(details_open)
+            .gap(px(4.))
+            .child(
+                Icon::new(if details_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(10.)),
+            )
+            .on_click(cx.listener(|this, _, _window, cx| {
+                let ui = &mut this.agent_session_detail_ui;
+                ui.details_open = !ui.details_open;
+                cx.notify();
+            })),
+        );
+        header = header.child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(meta)
+                .child(actions),
+        );
         if let Some(waiting) = model.waiting.clone() {
             header = header.child(
                 div()
@@ -1165,137 +1046,29 @@ impl Tty7App {
         if let Some(current) = model.current.clone() {
             header = header.child(
                 h_flex()
+                    .debug_selector(|| "agent-session-current".into())
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
-                    .text_sm()
+                    .text_xs()
                     .child(
                         div()
+                            .flex_none()
                             .text_color(muted)
                             .child(t(L10nKey::AgentSessionCurrent)),
                     )
-                    .child(div().text_color(foreground).child(current)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(foreground)
+                            .child(current),
+                    ),
             );
         }
 
-        // Parent link.
-        let mut parent_row = h_flex().items_center().gap_2().text_sm();
-        parent_row = parent_row.child(
-            div()
-                .text_color(muted)
-                .child(t(L10nKey::AgentSessionParent)),
-        );
-        parent_row = parent_row.child(
-            div()
-                .text_color(foreground)
-                .child(model.parent.label.clone()),
-        );
-        if model.parent.target != AgentSessionParentTarget::Root {
-            let parent_enabled = model.parent.available;
-            let click_id = id;
-            let mut button = action_button(
-                "agent-session-go-parent",
-                t(L10nKey::AgentSessionActionGoToParent).to_string(),
-                parent_enabled,
-                cx,
-            );
-            if parent_enabled {
-                button = button.on_click(cx.listener(move |this, _, window, cx| {
-                    this.go_to_agent_session_parent_by_id(click_id, window, cx);
-                }));
-            }
-            parent_row = parent_row.child(button);
-            if let Some(reason) = model.parent.reason.clone() {
-                parent_row = parent_row.child(div().text_xs().text_color(muted).child(reason));
-            }
-        }
-        header = header.child(parent_row);
-
-        // Paths and external ids.
-        if let Some(cwd) = model.cwd.clone() {
-            header = header.child(header_line(
-                t(L10nKey::AgentSessionCwd),
-                cwd,
-                false,
-                muted,
-                foreground,
-            ));
-        }
-        if let Some(project) = model.project_root.clone() {
-            header = header.child(header_line(
-                t(L10nKey::AgentSessionProject),
-                project,
-                false,
-                muted,
-                foreground,
-            ));
-        }
-        if let Some(external_id) = model.external_id.clone() {
-            let copy_text = external_id.clone();
-            let copy = action_button(
-                "agent-session-copy-external",
-                t(L10nKey::CmdCopy).to_string(),
-                true,
-                cx,
-            )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-            }));
-            header = header.child(
-                header_line(
-                    t(L10nKey::AgentSessionExternalId),
-                    external_id,
-                    true,
-                    muted,
-                    foreground,
-                )
-                .child(copy),
-            );
-        }
-        if let Some(external_sub_id) = model.external_sub_id.clone() {
-            let copy_text = external_sub_id.clone();
-            let copy = action_button(
-                "agent-session-copy-external-sub",
-                t(L10nKey::CmdCopy).to_string(),
-                true,
-                cx,
-            )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-            }));
-            header = header.child(
-                header_line(
-                    t(L10nKey::AgentSessionExternalSubId),
-                    external_sub_id,
-                    true,
-                    muted,
-                    foreground,
-                )
-                .child(copy),
-            );
-        }
-
-        // Resumable/capabilities state.
-        header = header.child(
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap_4()
-                .text_xs()
-                .text_color(muted)
-                .child(format!(
-                    "{}: {}",
-                    t(L10nKey::AgentSessionResumable),
-                    if model.resumable {
-                        t(L10nKey::AgentSessionResumableYes)
-                    } else {
-                        t(L10nKey::AgentSessionResumableNo)
-                    }
-                ))
-                .child(format!(
-                    "{}: {}",
-                    t(L10nKey::AgentSessionCapabilities),
-                    model.capabilities
-                )),
-        );
         // Input channel: shown only when the session advertised it and the
         // local daemon negotiated the feature. The field is never focused
         // automatically and never writes to a pane/PTY.
@@ -1353,126 +1126,14 @@ impl Tty7App {
                 );
             }
             header = header.child(input_panel);
-        } else if let Some(reason) = input_view.notice.clone() {
-            header = header.child(
-                div()
-                    .id("agent-session-input-unavailable")
-                    .text_xs()
-                    .text_color(muted)
-                    .child(reason),
-            );
         }
 
-        // Actions.
-        let dismiss_enabled = model.dismiss.enabled;
-        let resume_enabled = model.resume.enabled;
-        let fork_enabled = model.fork.enabled;
-        let dismiss_id = id;
-        let mut dismiss = action_button(
-            "agent-session-dismiss",
-            t(L10nKey::AgentSessionActionDismiss).to_string(),
-            dismiss_enabled,
-            cx,
-        );
-        if dismiss_enabled {
-            dismiss = dismiss.on_click(cx.listener(move |this, _, _window, cx| {
-                this.dismiss_agent_session(dismiss_id, cx);
-            }));
-        }
-        let resume_id = id;
-        let mut resume = action_button(
-            "agent-session-resume",
-            t(L10nKey::AgentSessionActionContinue).to_string(),
-            resume_enabled,
-            cx,
-        );
-        if resume_enabled {
-            resume = resume.on_click(cx.listener(move |this, _, window, cx| {
-                this.resume_agent_session_by_id(resume_id, window, cx);
-            }));
-        }
-        let fork_id = id;
-        let mut fork = action_button(
-            "agent-session-fork",
-            t(L10nKey::AgentSessionActionFork).to_string(),
-            fork_enabled,
-            cx,
-        );
-        if fork_enabled {
-            fork = fork.on_click(cx.listener(move |this, _, window, cx| {
-                this.fork_agent_session_by_id(fork_id, window, cx);
-            }));
-        }
-        let mut actions = h_flex().flex_wrap().items_center().gap_2().child(dismiss);
-        if let Some(reason) = model.dismiss.reason.clone() {
-            actions = actions.child(div().text_xs().text_color(muted).child(reason));
-        }
-        actions = actions.child(resume);
-        if let Some(reason) = model.resume.reason.clone() {
-            actions = actions.child(div().text_xs().text_color(muted).child(reason));
-        }
-        actions = actions.child(fork);
-        if let Some(reason) = model.fork.reason.clone() {
-            actions = actions.child(div().text_xs().text_color(muted).child(reason));
-        }
-        header = header.child(actions);
-
-        // Timeline.
-        let mut timeline = v_flex()
-            .id("agent-session-timeline")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.agent_session_scroll)
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .child(t(L10nKey::AgentSessionTimeline)),
-            );
-        for (index, notice) in model.timeline.notices.iter().enumerate() {
-            let color = match notice {
-                AgentSessionTimelineNotice::Failed(_) => theme.danger,
-                _ => muted,
-            };
-            timeline = timeline.child(
-                div()
-                    .id(("agent-session-timeline-notice", index))
-                    .text_sm()
-                    .text_color(color)
-                    .child(notice.message()),
-            );
-        }
-        for (index, row) in model.timeline.rows.iter().enumerate() {
-            let mut row_el = v_flex()
-                .id(("agent-session-timeline-row", index))
-                .w_full()
-                .gap_1()
-                .p_2()
-                .rounded(crate::ui::rounding::ROW_RADIUS)
-                .bg(theme.secondary.opacity(0.35))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(row.heading.clone())
-                        .when_some(row.detail.clone(), |line, detail| line.child(detail)),
-                );
-            if !row.body.is_empty() {
-                row_el = row_el.child(
-                    div()
-                        .text_sm()
-                        .text_color(foreground)
-                        .whitespace_normal()
-                        .child(row.body.clone()),
-                );
-            }
-            timeline = timeline.child(row_el);
+        if details_open {
+            header = header.child(self.render_agent_session_facts(
+                &model,
+                input_view.notice.clone().filter(|_| !input_view.visible),
+                cx,
+            ));
         }
 
         v_flex()
@@ -1483,8 +1144,102 @@ impl Tty7App {
             .p(px(24.))
             .gap_4()
             .child(header)
-            .child(timeline)
+            .child(self.render_agent_session_timeline(id, &model.timeline, now_ms, cx))
             .into_any_element()
+    }
+
+    /// Where the session runs, what it is called elsewhere, and why an action
+    /// is not on offer.
+    fn render_agent_session_facts(
+        &self,
+        model: &AgentSessionDetailModel,
+        input_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let line = |label, value| header_line(label, value, false, muted, foreground);
+        let mut facts = v_flex()
+            .id("agent-session-facts")
+            .debug_selector(|| "agent-session-facts".into())
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .p_2()
+            .rounded(crate::ui::rounding::ROW_RADIUS)
+            .bg(theme.secondary.opacity(0.35))
+            .child(line(
+                t(L10nKey::AgentSessionParent),
+                match &model.parent.reason {
+                    Some(reason) => format!("{} · {reason}", model.parent.label),
+                    None => model.parent.label.clone(),
+                },
+            ));
+        if let Some(cwd) = model.cwd.clone() {
+            facts = facts.child(line(t(L10nKey::AgentSessionCwd), cwd));
+        }
+        // Nearly always the same directory; saying it twice says nothing.
+        if let Some(project) = model.project_root.clone()
+            && model.cwd.as_ref() != Some(&project)
+        {
+            facts = facts.child(line(t(L10nKey::AgentSessionProject), project));
+        }
+        for (button, label, value) in [
+            (
+                "agent-session-copy-external",
+                L10nKey::AgentSessionExternalId,
+                model.external_id.clone(),
+            ),
+            (
+                "agent-session-copy-external-sub",
+                L10nKey::AgentSessionExternalSubId,
+                model.external_sub_id.clone(),
+            ),
+        ] {
+            let Some(value) = value else { continue };
+            let copy_text = value.clone();
+            facts = facts.child(header_line(t(label), value, true, muted, foreground).child(
+                action_button(button, t(L10nKey::CmdCopy).to_string(), true, cx).on_click(
+                    cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
+                    }),
+                ),
+            ));
+        }
+        facts = facts
+            .child(line(
+                t(L10nKey::AgentSessionResumable),
+                t(if model.resumable {
+                    L10nKey::AgentSessionResumableYes
+                } else {
+                    L10nKey::AgentSessionResumableNo
+                })
+                .to_string(),
+            ))
+            .child(line(
+                t(L10nKey::AgentSessionCapabilities),
+                model.capabilities.clone(),
+            ));
+        for (action, reason) in [
+            (L10nKey::AgentSessionActionContinue, &model.resume.reason),
+            (L10nKey::AgentSessionActionFork, &model.fork.reason),
+            (L10nKey::AgentSessionActionDismiss, &model.dismiss.reason),
+        ] {
+            if let Some(reason) = reason.clone() {
+                facts = facts.child(line(t(action), reason));
+            }
+        }
+        if let Some(notice) = input_notice {
+            facts = facts.child(
+                div()
+                    .id("agent-session-input-unavailable")
+                    .text_xs()
+                    .text_color(muted)
+                    .child(notice),
+            );
+        }
+        facts.into_any_element()
     }
 }
 
@@ -1552,11 +1307,11 @@ mod tests {
     use super::*;
     use crate::core::group_key::{AutoKey, GroupKey, WorkspaceGroups};
     use crate::ui::agent_session_data::{AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogController};
+    use crate::ui::agent_session_timeline::AgentSessionTimelineNotice;
     use crate::ui::tab_sidebar::virtual_session_group_key;
     use std::time::Instant;
     use tty7_core::core::agent_session::{
-        MAX_AGENT_SESSION_PROMPT_BYTES, ReportedBy, SessionCapabilities, SessionGroup,
-        WaitingSummary,
+        ReportedBy, SessionCapabilities, SessionGroup, WaitingSummary,
     };
     use tty7_core::core::session::WorkspaceId;
 
@@ -1594,185 +1349,6 @@ mod tests {
         }
     }
 
-    fn entry(seq: u64, event: AgentSessionEventKind) -> AgentSessionLogEntry {
-        AgentSessionLogEntry {
-            seq,
-            at_ms: seq * 1000,
-            event,
-        }
-    }
-
-    fn cached(
-        id: AgentSessionId,
-        revision: u64,
-        entries: Vec<AgentSessionLogEntry>,
-        truncated: bool,
-    ) -> CachedAgentSessionLog {
-        CachedAgentSessionLog::from_parts(id, revision, entries, truncated)
-    }
-
-    #[test]
-    fn timeline_renders_every_normalized_event_kind_and_clips_untrusted_text() {
-        let long_prompt = format!("{} \x1b[31msecret\x1b[0m {}", "p".repeat(10_000), "tail");
-        let long_reply = format!("\x1b]0;title\x07{}", "r".repeat(20_000));
-        let entries = vec![
-            entry(1, AgentSessionEventKind::Start),
-            entry(2, AgentSessionEventKind::Prompt { text: long_prompt }),
-            entry(
-                3,
-                AgentSessionEventKind::Activity {
-                    phase: ActivityPhase::Start,
-                    tool: Some("Bash".into()),
-                    summary: "cargo test".into(),
-                },
-            ),
-            entry(
-                4,
-                AgentSessionEventKind::Activity {
-                    phase: ActivityPhase::End,
-                    tool: Some("Bash".into()),
-                    summary: "exit 0".into(),
-                },
-            ),
-            entry(
-                5,
-                AgentSessionEventKind::Waiting {
-                    kind: WaitingKind::Permission,
-                    summary: Some("Bash: rm -rf target".into()),
-                    request_id: Some("req-1".into()),
-                },
-            ),
-            entry(6, AgentSessionEventKind::Reply { text: long_reply }),
-            entry(7, AgentSessionEventKind::TurnDone),
-            entry(
-                8,
-                AgentSessionEventKind::Error {
-                    message: "tool failed".into(),
-                },
-            ),
-            entry(
-                9,
-                AgentSessionEventKind::End {
-                    outcome: SessionOutcome::Succeeded,
-                },
-            ),
-        ];
-        let view = timeline_view(
-            &AgentSessionLogStatus::Ready {
-                revision: 9,
-                truncated: false,
-            },
-            Some(&cached(session_id(1), 9, entries, false)),
-            false,
-        );
-        assert!(view.notices.is_empty());
-        let kinds: Vec<_> = view.rows.iter().map(|r| r.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                AgentSessionTimelineKind::Start,
-                AgentSessionTimelineKind::Prompt,
-                AgentSessionTimelineKind::ActivityStart,
-                AgentSessionTimelineKind::ActivityEnd,
-                AgentSessionTimelineKind::Waiting,
-                AgentSessionTimelineKind::Reply,
-                AgentSessionTimelineKind::TurnDone,
-                AgentSessionTimelineKind::Error,
-                AgentSessionTimelineKind::End,
-            ]
-        );
-        let prompt = &view.rows[1];
-        assert!(
-            !prompt.body.contains('\x1b'),
-            "ANSI is stripped: {:?}",
-            prompt.body
-        );
-        assert!(prompt.body.len() <= MAX_AGENT_SESSION_PROMPT_BYTES);
-        assert_eq!(view.rows[2].detail.as_deref(), Some("Bash"));
-        assert_eq!(view.rows[2].body, "cargo test");
-        assert_eq!(view.rows[3].body, "exit 0");
-        assert_eq!(view.rows[4].detail.as_deref(), Some("Permission"));
-        assert_eq!(view.rows[4].body, "Bash: rm -rf target");
-        assert!(view.rows[5].body.len() <= 8192);
-        assert!(!view.rows[5].body.contains('\x1b'));
-        assert_eq!(view.rows[7].body, "tool failed");
-        assert_eq!(view.rows[8].body, "Succeeded");
-    }
-
-    #[test]
-    fn timeline_empty_loading_error_and_unsupported_states_are_distinct() {
-        let id = session_id(2);
-        let empty = timeline_view(
-            &AgentSessionLogStatus::Ready {
-                revision: 1,
-                truncated: false,
-            },
-            Some(&cached(id, 1, Vec::new(), false)),
-            false,
-        );
-        assert!(empty.rows.is_empty());
-        assert_eq!(empty.notices, vec![AgentSessionTimelineNotice::Empty]);
-        assert_eq!(empty.notices[0].message(), t(L10nKey::AgentSessionLogEmpty));
-
-        let loading = timeline_view(&AgentSessionLogStatus::Loading { revision: 2 }, None, false);
-        assert_eq!(loading.notices, vec![AgentSessionTimelineNotice::Loading]);
-
-        let unsupported = timeline_view(&AgentSessionLogStatus::Unsupported, None, false);
-        assert_eq!(
-            unsupported.notices,
-            vec![AgentSessionTimelineNotice::Unsupported]
-        );
-        assert_eq!(
-            unsupported.notices[0].message(),
-            t(L10nKey::AgentSessionLogUnsupported)
-        );
-
-        let offline = timeline_view(&AgentSessionLogStatus::Offline, None, false);
-        assert_eq!(offline.notices, vec![AgentSessionTimelineNotice::Offline]);
-        assert_eq!(
-            offline.notices[0].message(),
-            t(L10nKey::AgentSessionLogOffline)
-        );
-
-        let failed = timeline_view(
-            &AgentSessionLogStatus::Failed {
-                revision: 3,
-                message: "timed out".into(),
-            },
-            None,
-            false,
-        );
-        assert_eq!(
-            failed.notices,
-            vec![AgentSessionTimelineNotice::Failed("timed out".into())]
-        );
-        assert!(failed.notices[0].message().contains("timed out"));
-    }
-
-    #[test]
-    fn evicted_ring_and_truncated_reply_show_the_older_events_notice() {
-        let id = session_id(3);
-        let view = timeline_view(
-            &AgentSessionLogStatus::Ready {
-                revision: 2,
-                truncated: true,
-            },
-            Some(&cached(
-                id,
-                2,
-                vec![entry(6, AgentSessionEventKind::TurnDone)],
-                true,
-            )),
-            false,
-        );
-        assert_eq!(view.rows.len(), 1);
-        assert_eq!(view.notices, vec![AgentSessionTimelineNotice::OlderDropped]);
-        assert_eq!(
-            view.notices[0].message(),
-            t(L10nKey::AgentSessionLogOlderDropped)
-        );
-    }
-
     #[test]
     fn detail_header_contains_facts_and_sanitized_identity() {
         let mut s = summary(4);
@@ -1800,9 +1376,7 @@ mod tests {
             None,
         );
         assert_eq!(model.agent, "Pi");
-        assert_eq!(model.phase, "Ended");
-        assert_eq!(model.status, "Done");
-        assert_eq!(model.outcome.as_deref(), Some("Failed"));
+        assert_eq!(model.state, "Failed", "one word, and the outcome wins");
         assert_eq!(model.duration, "1m");
         assert!(model.title.chars().count() <= 120);
         assert!(!model.title.contains('\x1b'));
@@ -2089,35 +1663,12 @@ mod tests {
     }
 
     #[test]
-    fn stale_parent_and_offline_cache_still_show_summary_and_last_rows() {
-        let s = summary(10);
-        let id = s.id;
-        let log = cached(
-            id,
-            3,
-            vec![entry(4, AgentSessionEventKind::TurnDone)],
-            false,
-        );
-        let view = timeline_view(
-            &AgentSessionLogStatus::Ready {
-                revision: 3,
-                truncated: false,
-            },
-            Some(&log),
-            true,
-        );
-        assert_eq!(view.rows.len(), 1);
-        assert!(view.notices.contains(&AgentSessionTimelineNotice::Offline));
-        assert!(
-            view.notices
-                .contains(&AgentSessionTimelineNotice::OlderDropped)
-        );
-    }
-
-    #[test]
     fn detail_view_has_no_terminal_or_keyboard_injection_code() {
-        let source = include_str!("agent_session.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
+        let header = include_str!("agent_session.rs");
+        let timeline = include_str!("agent_session_timeline.rs");
+        let production = [header, timeline]
+            .map(|source| source.split("#[cfg(test)]").next().unwrap())
+            .concat();
         for forbidden in [
             "TerminalView",
             ".track_focus(",
@@ -2245,7 +1796,7 @@ mod tests {
         let now = Instant::now();
         assert!(!logs.select(id, 1, now, AgentSessionLogAvailability::Unsupported));
         let status = logs.status().clone();
-        let view = timeline_view(&status, None, false);
+        let view = timeline_view(&status, None, false, true);
         assert_eq!(view.notices, vec![AgentSessionTimelineNotice::Unsupported]);
         assert_eq!(logs.poll_due(now + AGENT_SESSION_LOG_DEBOUNCE), None);
     }

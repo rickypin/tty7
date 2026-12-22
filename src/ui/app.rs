@@ -1158,6 +1158,8 @@ pub struct Tty7App {
     pub(crate) sidebar_scroll: gpui::ScrollHandle,
     /// Scroll position for the read-only virtual-session activity timeline.
     pub(crate) agent_session_scroll: gpui::ScrollHandle,
+    /// What the reader opened on that page, and whether it follows the end.
+    pub(crate) agent_session_detail_ui: crate::ui::agent_session_timeline::AgentSessionDetailUi,
     /// The tab whose sidebar row is brought into view the next time it is
     /// drawn. Read by the row, not by `activate`: a new tab has no row yet,
     /// and the list's children are groups, so a tab index is no child index.
@@ -1898,6 +1900,7 @@ impl Tty7App {
             sidebar_collapsed,
             sidebar_scroll: gpui::ScrollHandle::new(),
             agent_session_scroll: gpui::ScrollHandle::new(),
+            agent_session_detail_ui: Default::default(),
             sidebar_reveal: Rc::new(Cell::new(None)),
             reorder: Rc::new(RefCell::new(None)),
             pane_hover: Rc::new(Cell::new(None)),
@@ -1987,7 +1990,7 @@ impl Tty7App {
                         let working = this.tabs.iter().any(|tab| {
                             tab.agent_status(cx)
                                 == Some(crate::core::cli_agent::AgentStatus::Working)
-                        });
+                        }) || this.agent_session_ticks(cx);
                         // Keep blinking while an agent works; once none does,
                         // settle on "on" with one last frame and go quiet.
                         if working || !this.working_dot_on {
@@ -2303,8 +2306,7 @@ impl Tty7App {
             self.agent_session_input_clear_pending = true;
         }
         self.agent_session_input_ui.reset();
-        self.agent_session_scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        self.reset_agent_session_view();
         self.agent_session_decisions.reset();
         self.maximized = None;
         self.wake_active_if_asleep(window, cx);
@@ -2504,8 +2506,7 @@ impl Tty7App {
             self.agent_session_input_clear_pending = true;
         }
         self.main_selection = MainSelection::Tab;
-        self.agent_session_scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        self.reset_agent_session_view();
         self.agent_session_logs.deselect(std::time::Instant::now());
         self.agent_session_decisions.deselect();
         self.agent_session_input_ui.reset();
@@ -2539,8 +2540,7 @@ impl Tty7App {
             self.agent_session_input_clear_pending = true;
         }
         self.main_selection = MainSelection::Tab;
-        self.agent_session_scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        self.reset_agent_session_view();
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
         self.agent_session_decisions.reset();
@@ -2575,8 +2575,7 @@ impl Tty7App {
                 .summary_changed(id, summary.revision, now, availability)
         } else {
             self.main_selection = MainSelection::AgentSession(id);
-            self.agent_session_scroll
-                .set_offset(gpui::point(px(0.), px(0.)));
+            self.reset_agent_session_view();
             self.agent_session_logs
                 .select(id, summary.revision, now, availability)
         };
@@ -2713,6 +2712,23 @@ impl Tty7App {
         );
     }
 
+    /// Whether some virtual session is not over: its row, and its page, show for
+    /// how long it has been going on. Its parent's tab may well be idle, waiting
+    /// for it. While the machine it runs on is out of reach nobody knows how it
+    /// stands, so its time is left alone.
+    fn agent_session_ticks(&self, cx: &App) -> bool {
+        use tty7_core::core::agent_session::SessionPhase;
+        !self.agent_sessions_stale(cx)
+            && WorkspaceStore::agent_sessions(cx, self.workspace)
+                .iter()
+                .any(|session| {
+                    matches!(
+                        session.phase,
+                        SessionPhase::Starting | SessionPhase::Running
+                    )
+                })
+    }
+
     /// Baseline all currently waiting summaries without notifying, for the
     /// initial workspace pull / reconnect replay.
     pub(crate) fn prime_agent_session_attention(&mut self, cx: &App) {
@@ -2741,8 +2757,7 @@ impl Tty7App {
             // Removal clears the selection without activating another tab or
             // moving focus; the active tab is whatever it already was.
             self.main_selection = MainSelection::Tab;
-            self.agent_session_scroll
-                .set_offset(gpui::point(px(0.), px(0.)));
+            self.reset_agent_session_view();
             self.agent_session_input_clear_pending = true;
             self.agent_session_input_ui.reset();
         }
@@ -16801,6 +16816,76 @@ mod agent_session_fetch_tests {
         });
     }
 
+    /// A row says for how long its session has been going on, also while the tab
+    /// that started the session has nothing to do itself.
+    #[gpui::test]
+    fn a_session_that_is_not_over_keeps_its_clock_running_beside_an_idle_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        // Sessions are read only from a daemon that says it has them.
+        let host = |id| {
+            FakeHost::shared(
+                id,
+                true,
+                FakeReply::Err(io::ErrorKind::Other, "no log here".into()),
+            )
+            .0
+        };
+        let (local, peer) = (
+            host(HostId::LOCAL),
+            host(HostId::from_connection_key("fake:agent-session-clock")),
+        );
+        vcx.update(|_, cx| install_host_and_feature(cx, local, peer));
+        let mut draws = |session: Option<AgentSessionSummary>| {
+            vcx.update(|_, cx| {
+                MachineMirrors::install(
+                    cx,
+                    HostId::LOCAL,
+                    Machine {
+                        workspaces: vec![Workspace {
+                            id: ws,
+                            agent_sessions: session.into_iter().collect(),
+                            ..Workspace::default()
+                        }],
+                        panes: Vec::new(),
+                    },
+                );
+            });
+            // Let whatever the change itself asked for pass.
+            for _ in 0..3 {
+                vcx.executor()
+                    .advance_clock(Duration::from_millis(super::HOME_CURSOR_BLINK_MS));
+                vcx.run_until_parked();
+            }
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = count.clone();
+            let watch = vcx.update(|_, cx| cx.observe(&app, move |_, _| seen.set(seen.get() + 1)));
+            for _ in 0..4 {
+                vcx.executor()
+                    .advance_clock(Duration::from_millis(super::HOME_CURSOR_BLINK_MS));
+                vcx.run_until_parked();
+            }
+            drop(watch);
+            count.get()
+        };
+        assert_eq!(draws(None), 0, "nothing runs, nothing is drawn");
+        let mut session = summary(ws, 1, 1, SessionPhase::Starting, true);
+        assert_eq!(draws(Some(session.clone())), 4);
+        session.phase = SessionPhase::Running;
+        for status in [
+            AgentStatus::Working,
+            AgentStatus::Waiting,
+            AgentStatus::Done,
+        ] {
+            session.status = status;
+            assert_eq!(draws(Some(session.clone())), 4, "{status:?}");
+        }
+        let ended = summary(ws, 1, 2, SessionPhase::Ended, true);
+        assert_eq!(draws(Some(ended)), 0);
+    }
+
     fn wait_for(
         app: &gpui::Entity<crate::ui::app::Tty7App>,
         vcx: &mut gpui::VisualTestContext,
@@ -16942,14 +17027,14 @@ mod agent_session_fetch_tests {
         assert!(
             detail.timeline.notices.iter().any(|notice| matches!(
                 notice,
-                crate::ui::agent_session::AgentSessionTimelineNotice::Offline
+                crate::ui::agent_session_timeline::AgentSessionTimelineNotice::Offline
             )),
             "detail shows Offline, got {:?}",
             detail.timeline.notices
         );
         assert!(!detail.timeline.notices.iter().any(|notice| matches!(
             notice,
-            crate::ui::agent_session::AgentSessionTimelineNotice::Failed(_)
+            crate::ui::agent_session_timeline::AgentSessionTimelineNotice::Failed(_)
         )));
 
         // Reconnect/recovery: a new summary revision re-arms the fetch and
