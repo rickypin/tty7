@@ -2452,7 +2452,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionActionDismiss => "Dismiss",
         L10nKey::AgentSessionActionContinue => "Continue in a pane",
         L10nKey::AgentSessionActionFork => "Fork into a pane",
-        L10nKey::AgentSessionTimeline => "Activity",
         L10nKey::AgentSessionCurrent => "Current activity",
         L10nKey::AgentSessionWaiting => "Waiting",
         L10nKey::AgentSessionEventStart => "Session started",

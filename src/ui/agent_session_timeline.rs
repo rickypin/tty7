@@ -27,6 +27,8 @@ const LINE_BYTES: usize = 512;
 /// Prose longer than this starts folded.
 const FOLD_CHARS: usize = 600;
 const FOLD_LINES: usize = 8;
+/// A tool name longer than this may not fit its column.
+const NAME_CHARS: usize = 20;
 /// How close to the end still counts as reading the end.
 const FOLLOW_SLACK: f32 = 24.;
 
@@ -222,7 +224,8 @@ fn shell_word_len(text: &str) -> Option<usize> {
 
 /// A command without the `cd <dir>` it opens with, which says where rather
 /// than what and hides the rest of the line. Unchanged when there is nothing
-/// after the `cd`, or when the `cd` decides whether the rest runs (`||`).
+/// after the `cd`, when the `cd` decides whether the rest runs (`||`), and when
+/// there is more to the `cd` than a directory: an option or a redirection.
 ///
 /// The daemon joins lines with a space, so `cd /repo git status` is two lines.
 fn without_leading_cd(command: &str) -> &str {
@@ -230,6 +233,9 @@ fn without_leading_cd(command: &str) -> &str {
         return command;
     };
     let rest = rest.trim_start();
+    if rest.starts_with('-') {
+        return command;
+    }
     let Some(word) = shell_word_len(rest) else {
         return command;
     };
@@ -239,7 +245,9 @@ fn without_leading_cd(command: &str) -> &str {
         .or_else(|| after.strip_prefix(';'))
         .unwrap_or(after)
         .trim_start();
-    if after.is_empty() || after.starts_with(['|', '&', ';', '>', '<']) {
+    // `2>` redirects as well as `>` does.
+    let past_fd = after.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after.is_empty() || after.starts_with(['|', '&', ';']) || past_fd.starts_with(['>', '<']) {
         return command;
     }
     after
@@ -328,7 +336,8 @@ fn matching_start(
     // one still running before one given up on.
     let newest = |pred: &dyn Fn(&OpenCall) -> bool| {
         let at = open.iter().rposition(pred)?;
-        Some((at, open.iter().filter(|call| pred(call)).count() == 1))
+        let only = open.iter().filter(|call| pred(call)).count() == 1;
+        Some((at, only && !open[at].doubtful))
     };
     if let Some(found) = newest(&|c| fits(c) && same_text(c) && running(c))
         .or_else(|| newest(&|c| fits(c) && same_text(c)))
@@ -426,7 +435,14 @@ pub(crate) fn timeline_rows(
                     Some((at, sure)) => {
                         let call = open.remove(at);
                         if !sure {
-                            open.iter_mut().for_each(|call| call.doubtful = true);
+                            for other in &mut open {
+                                let same_tool = match (&other.tool, &tool) {
+                                    (Some(a), Some(b)) => a == b,
+                                    _ => true,
+                                };
+                                other.doubtful |= same_tool
+                                    && (summary.is_empty() || rows[other.row].body == summary);
+                            }
                         }
                         let row = &mut rows[call.row];
                         let started = row.at_ms;
@@ -628,7 +644,9 @@ impl Tty7App {
                 move |this, event: &gpui::ScrollWheelEvent, window, _cx| {
                     let handle = &this.agent_session_scroll;
                     let dy = event.delta.pixel_delta(window.line_height()).y;
-                    let left = handle.max_offset().y + handle.offset().y + dy;
+                    // The list has moved by `dy` already: its own listener is
+                    // registered after this one, and the last one runs first.
+                    let left = handle.max_offset().y + handle.offset().y;
                     let at_end = left <= px(FOLLOW_SLACK) && dy <= px(0.);
                     // Nothing to scroll: still at the end.
                     let fits = handle.max_offset().y <= px(0.);
@@ -762,7 +780,9 @@ impl Tty7App {
         let mono = cx.theme().mono_font_family.clone();
         let hover = cx.global::<crate::ui::presets::Surfaces>().window.hover;
         let seq = row.seq;
-        let opens = !row.body.is_empty() || tool.result.is_some();
+        // The line cuts a long tool name; the names of MCP tools often are.
+        let long_name = row.heading.chars().count() > NAME_CHARS;
+        let opens = !row.body.is_empty() || tool.result.is_some() || long_name;
         let open = opens && self.agent_session_detail_ui.is_toggled(id, seq);
         let running = tool.state == ToolState::Running;
         let status = tool_status_text(tool, row.at_ms, now_ms);
@@ -853,6 +873,9 @@ impl Tty7App {
                         .pt_1()
                         .pb_1()
                         .gap_1()
+                        .when(long_name, |b| {
+                            b.child(block(row.heading.clone()).text_color(muted))
+                        })
                         .when(!row.body.is_empty(), |b| b.child(block(row.body.clone())))
                         .children(
                             tool.result
@@ -1325,6 +1348,31 @@ mod tests {
     }
 
     #[test]
+    fn two_runs_of_one_command_side_by_side_have_no_duration() {
+        // Which end is whose is unknown at the first end, and so at the second.
+        let rows = timeline_rows(
+            &[
+                start(1, "Read", "a.rs"),
+                start(2, "Bash", "make"),
+                start(3, "Bash", "make"),
+                end(4, "Bash", "make"),
+                end(9, "Bash", "make"),
+                end(10, "Read", "a.rs"),
+            ],
+            true,
+        );
+        assert_eq!(
+            calls(&rows),
+            vec![
+                ("a.rs", ToolState::Finished, Some(9000)),
+                ("make", ToolState::Finished, None),
+                ("make", ToolState::Finished, None),
+            ],
+            "the other tool's call is not in doubt"
+        );
+    }
+
+    #[test]
     fn a_call_the_log_moved_past_is_neither_running_nor_done() {
         // Claude reports no end for a call that failed.
         let rows = timeline_rows(
@@ -1439,6 +1487,15 @@ mod tests {
             ("cd /repo &&", "cd /repo &&"),
             ("cd /repo || exit 1", "cd /repo || exit 1"),
             ("cd /repo | cat", "cd /repo | cat"),
+            // More to it than a directory.
+            ("cd -P /srv/app && make", "cd -P /srv/app && make"),
+            ("cd -- /srv/app && make", "cd -- /srv/app && make"),
+            (
+                "cd /repo 2>/dev/null || exit 1",
+                "cd /repo 2>/dev/null || exit 1",
+            ),
+            ("cd /repo >/dev/null && ls", "cd /repo >/dev/null && ls"),
+            ("cd /repo && 7z x a.7z", "7z x a.7z"),
             // Not read, so not cut.
             ("cd $(git root) && ls", "cd $(git root) && ls"),
             ("cd `pwd` && ls", "cd `pwd` && ls"),
@@ -1751,6 +1808,21 @@ mod tests {
         page.load(3, log(140));
         assert_eq!(page.drawn("agent-session-timeline-row-100"), before);
 
+        // Nearly back is not back: what is still below is what they skipped.
+        let to_end = page.app.read_with(&page.vcx, |app, _| {
+            let handle = &app.agent_session_scroll;
+            handle.max_offset().y + handle.offset().y
+        });
+        page.vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(60.) - to_end)),
+            ..Default::default()
+        });
+        page.draw();
+        let before = page.drawn("agent-session-timeline-row-120");
+        page.load(4, log(145));
+        assert_eq!(page.drawn("agent-session-timeline-row-120"), before);
+
         // Back at the end, it follows again.
         page.vcx.simulate_event(gpui::ScrollWheelEvent {
             position: at,
@@ -1758,7 +1830,7 @@ mod tests {
             ..Default::default()
         });
         page.draw();
-        page.load(4, log(150));
+        page.load(5, log(150));
         assert!(shown(&mut page, 150));
     }
 }

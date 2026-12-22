@@ -1946,7 +1946,6 @@ l10n_keys! {
     AgentSessionActionDismiss,
     AgentSessionActionContinue,
     AgentSessionActionFork,
-    AgentSessionTimeline,
     AgentSessionCurrent,
     AgentSessionWaiting,
     AgentSessionEventStart,

@@ -2286,7 +2286,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionActionDismiss => "移除",
         L10nKey::AgentSessionActionContinue => "在窗格中继续",
         L10nKey::AgentSessionActionFork => "在窗格中 Fork",
-        L10nKey::AgentSessionTimeline => "活动",
         L10nKey::AgentSessionCurrent => "当前活动",
         L10nKey::AgentSessionWaiting => "等待",
         L10nKey::AgentSessionEventStart => "会话已开始",

@@ -2546,7 +2546,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionActionDismiss => "Удалить",
         L10nKey::AgentSessionActionContinue => "Продолжить в панели",
         L10nKey::AgentSessionActionFork => "Форк в панели",
-        L10nKey::AgentSessionTimeline => "Активность",
         L10nKey::AgentSessionCurrent => "Текущее действие",
         L10nKey::AgentSessionWaiting => "Ожидание",
         L10nKey::AgentSessionEventStart => "Сессия начата",

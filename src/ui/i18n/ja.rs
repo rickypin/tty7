@@ -2528,7 +2528,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionActionDismiss => "破棄",
         L10nKey::AgentSessionActionContinue => "ペインで続ける",
         L10nKey::AgentSessionActionFork => "ペインでフォーク",
-        L10nKey::AgentSessionTimeline => "アクティビティ",
         L10nKey::AgentSessionCurrent => "現在のアクティビティ",
         L10nKey::AgentSessionWaiting => "待機",
         L10nKey::AgentSessionEventStart => "セッション開始",
