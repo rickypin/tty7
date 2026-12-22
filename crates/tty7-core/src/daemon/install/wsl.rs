@@ -889,13 +889,33 @@ mod tests {
         dir
     }
 
+    /// A server that exits with `code`, and keeps count of its runs for
+    /// [`times_asked`]. It has run once already: macOS takes from a quarter of
+    /// a second to several to start an executable it has not seen before, and
+    /// that would count as the script's own time.
     #[cfg(unix)]
     fn fake_server(dir: &std::path::Path, name: &str, code: u8) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho asked >> \"$0.asked\"\nexit {code}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_str().unwrap().to_string()
+        let path = path.to_str().unwrap().to_string();
+        real_sh(&format!("{}\n", shell_quote(&path)));
+        assert_eq!(times_asked(&path), 1, "the fake server does not run");
+        std::fs::remove_file(format!("{path}.asked")).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn times_asked(server: &str) -> usize {
+        std::fs::read_to_string(format!("{server}.asked"))
+            .unwrap_or_default()
+            .lines()
+            .count()
     }
 
     #[test]
@@ -925,8 +945,11 @@ mod tests {
             elapsed >= Duration::from_millis(250),
             "the grace after the answer did not happen: {elapsed:?}"
         );
-        assert!(
-            elapsed < Duration::from_millis(1500),
+        // Counted, not timed: how long a loaded machine takes says nothing
+        // about whether the script went on asking.
+        assert_eq!(
+            times_asked(&serving),
+            1,
             "it kept waiting after the daemon had answered: {elapsed:?}"
         );
     }
@@ -942,13 +965,10 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(ok, "{out}");
+        assert_eq!(times_asked(&silent), 3, "it gives up after three tries");
         assert!(
             elapsed >= Duration::from_millis(350),
-            "it did not ask three times: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "it never gave up: {elapsed:?}"
+            "it did not wait between the tries: {elapsed:?}"
         );
     }
 
