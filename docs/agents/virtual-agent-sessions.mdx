@@ -712,7 +712,10 @@ Routing rules:
    - a report's `launched` says `finished`: the subagent ran in the foreground,
      and its tool has returned;
    - a report by the session's own agent has an empty `background`, or is its
-     `SessionEnd`: every row of that session ends;
+     `SessionEnd`: every row of that session ends. That goes for `/clear` and
+     `/resume` too, which a background subagent outlives: it then reports under
+     the new session id and gets a row there, and nothing would ever end the old
+     one;
    - `background` is not empty and does not name the row, and its `launched` said
      `running`. A subagent that another one waits for is at work without being
      listed, so any other row stays as it is until one of the first two.

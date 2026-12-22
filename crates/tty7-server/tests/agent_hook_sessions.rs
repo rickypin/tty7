@@ -937,6 +937,64 @@ fn claude_subagents_that_never_report_their_end_do_not_stay_at_work() {
     );
 }
 
+/// The order in which Claude Code 2.1.355 reports around a `/clear`: a subagent
+/// in the background goes on, and is one of the new session from then on.
+/// Nothing is ever said about it under the old id again.
+#[test]
+fn a_claude_subagent_that_outlives_a_clear_is_at_work_once() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let call = |event: &'static str, session: &str, n: u32| {
+        (
+            event,
+            format!(
+                r#"{{"session_id":"{session}","agent_id":"a1","agent_type":"general-purpose",
+                "tool_name":"Bash","tool_use_id":"call-{n}",
+                "tool_input":{{"command":"sleep {n}"}}}}"#
+            ),
+        )
+    };
+    let reports = [
+        (
+            "tool-complete",
+            r#"{"session_id":"main-session","tool_name":"Agent","tool_use_id":"toolu_a1",
+            "tool_input":{"description":"Wait","prompt":"Sleep.",
+            "subagent_type":"general-purpose","run_in_background":true},
+            "tool_response":{"status":"async_launched","agentId":"a1"}}"#
+                .to_string(),
+        ),
+        call("tool-start", "main-session", 1),
+        (
+            "stop",
+            r#"{"session_id":"main-session","background_tasks":[
+            {"id":"a1","type":"subagent","status":"running"}]}"#
+                .to_string(),
+        ),
+        (
+            "session-end",
+            r#"{"session_id":"main-session","reason":"clear"}"#.to_string(),
+        ),
+        (
+            "session-start",
+            r#"{"session_id":"next-session","source":"clear"}"#.to_string(),
+        ),
+        call("tool-complete", "next-session", 1),
+        call("tool-start", "next-session", 2),
+    ];
+    report_from_a_pane(&daemon, &client, ws.id, &reports);
+
+    let rows = sessions(&machine(&client));
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let phases =
+        ["main-session", "next-session"].map(|id| by_external(&rows, id, Some("a1")).phase);
+    assert_eq!(
+        phases,
+        [SessionPhase::Ended, SessionPhase::Running],
+        "{rows:#?}"
+    );
+}
+
 /// Codex runs the hooks of all its sessions in one server, here started from
 /// another pane than the one whose session it reports about. The hooks are
 /// those a real Codex ran, with other ids and paths.

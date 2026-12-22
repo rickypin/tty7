@@ -4850,6 +4850,7 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             "agent_id": "a1", "background_tasks": [task("a1", "subagent")],
         }));
         assert_eq!(claude_report("subagent-stop", &subagent).background, None);
+        assert_eq!(claude_report("stop", &subagent).background, None);
     }
 
     #[test]

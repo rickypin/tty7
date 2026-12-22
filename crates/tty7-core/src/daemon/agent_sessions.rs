@@ -3373,15 +3373,30 @@ mod tests {
         says("stop", "main", Some(&["a2"]));
         assert_eq!(agents.row("a1").revision, ended.revision);
 
-        // More to do for one that was over.
+        // More to do for one that was over. It still is one that would be
+        // listed.
         agents.tool("a1", "make install");
         assert_eq!(phases(), [Running, Running, Running]);
+        says("stop", "main", Some(&["a2"]));
+        assert_eq!(phases(), [Ended, Running, Running]);
+        agents.tool("a1", "make install");
         says("stop", "main", Some(&[]));
         assert_eq!(phases(), [Ended, Ended, Ended]);
 
+        // Another agent can have a session of the same name.
+        let codex = HookChildRoute {
+            agent: "codex".into(),
+            ..Subagents::child(42, "c1")
+        };
+        let start = HookSessionPlan::Start { kind_title: None };
+        agents
+            .registry
+            .apply_hook_child(&codex, &start, &*LocalHost::shared())
+            .unwrap();
         agents.tool("a3", "make install");
         says("session-end", "main", None);
         assert_eq!(phases(), [Ended, Ended, Ended]);
+        assert_eq!(agents.row("c1").phase, SessionPhase::Starting);
     }
 
     /// Codex starts a subagent once: one that is done and gets more to do goes

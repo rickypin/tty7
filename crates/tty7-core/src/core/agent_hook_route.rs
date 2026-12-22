@@ -149,8 +149,10 @@ pub struct HookPayload {
 impl HookPayload {
     /// The background work a session still has, from a report that speaks for
     /// all of it: the end of a turn that says so, or the end of the session,
-    /// which leaves none. Only Claude's, whose subagents do not all report
-    /// their own end.
+    /// which leaves none under its id. After a `/clear` or a `/resume` as well:
+    /// a subagent in the background goes on, and reports under the id of the
+    /// session that comes next. Only Claude's, whose subagents do not all
+    /// report their own end.
     pub fn session_background(&self) -> Option<&[String]> {
         if self.agent != Some(CLIAgent::Claude) || self.agent_id.is_some() || self.is_sidechain {
             return None;
