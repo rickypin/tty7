@@ -833,10 +833,15 @@ impl Drop for Subscription {
 
 pub type LivenessProbe = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
+/// Told the id of each pane that has just entered the tree, with none of the
+/// store's locks held.
+pub type RegisteredHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub struct MachineStore {
     path: PathBuf,
     state: Mutex<Machine>,
     liveness: Mutex<Option<LivenessProbe>>,
+    registered: Mutex<Option<RegisteredHook>>,
     notify_order: Mutex<()>,
     subscribers: Mutex<Vec<(SubscriberId, Notify)>>,
     next_subscriber: AtomicU64,
@@ -916,6 +921,7 @@ impl MachineStore {
             path,
             state: Mutex::new(machine),
             liveness: Mutex::new(None),
+            registered: Mutex::new(None),
             notify_order: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
             next_subscriber: AtomicU64::new(1),
@@ -926,6 +932,25 @@ impl MachineStore {
 
     pub fn set_liveness_probe(&self, probe: LivenessProbe) {
         *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    }
+
+    /// Facts about a pane the tree does not hold yet are dropped by
+    /// [`Self::note_pane_facts`], and a pane reports a fact only when it
+    /// changes. `hook` is where whoever runs the panes says again what it had
+    /// already learned about one by the time it was registered.
+    pub fn set_registered_hook(&self, hook: RegisteredHook) {
+        *self.registered.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn pane_registered(&self, pane: u64) {
+        let hook = self
+            .registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(pane);
+        }
     }
 
     fn seed_is_live(&self, pane: u64) -> bool {
@@ -1074,7 +1099,8 @@ impl MachineStore {
         origin: Option<SubscriberId>,
     ) -> io::Result<Tab> {
         let live = self.seed_is_live(pane.pane);
-        self.mutate(origin, |m| {
+        let registered = pane.pane;
+        let done = self.mutate(origin, |m| {
             if let Some(id) = id
                 && m.workspaces
                     .iter()
@@ -1100,7 +1126,9 @@ impl MachineStore {
                     (workspace, LayoutDelta::ActiveTabChanged { tab: active }),
                 ],
             ))
-        })
+        })?;
+        self.pane_registered(registered);
+        Ok(done)
     }
 
     pub fn tab_close(
@@ -1428,6 +1456,7 @@ impl MachineStore {
     ) -> io::Result<()> {
         let ratio = clamp_ratio(ratio)?;
         let live = self.seed_is_live(new.pane);
+        let id = new.pane;
         self.mutate(origin, |m| {
             register_pane(m, new.clone(), live)?;
             let record = m
@@ -1450,7 +1479,9 @@ impl MachineStore {
                 pane: Some(record),
             };
             Ok(((), vec![(workspace, delta)]))
-        })
+        })?;
+        self.pane_registered(id);
+        Ok(())
     }
 
     pub fn pane_close(
@@ -1589,6 +1620,7 @@ impl MachineStore {
         origin: Option<SubscriberId>,
     ) -> io::Result<()> {
         let live = self.seed_is_live(new.pane);
+        let id = new.pane;
         self.mutate(origin, |m| {
             register_pane(m, new.clone(), live)?;
             let record = m
@@ -1610,7 +1642,9 @@ impl MachineStore {
             };
             m.panes.retain(|p| p.id != old);
             Ok(((), vec![(workspace, delta)]))
-        })
+        })?;
+        self.pane_registered(id);
+        Ok(())
     }
 
     pub fn note_pane_facts(self: &Arc<Self>, pane: u64, update: impl FnOnce(&mut PaneRecord)) {
@@ -2778,6 +2812,38 @@ mod tests {
             !store.pane(2).unwrap().live,
             "pane 2 died before its adopting op; its record must be born revivable"
         );
+    }
+
+    #[test]
+    fn every_way_into_the_tree_tells_the_registered_hook() {
+        let (store, _dir) = store();
+        let ws = store.workspace_create(None, None, None).unwrap();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        store.set_registered_hook({
+            let (told, store) = (told.clone(), Arc::downgrade(&store));
+            Arc::new(move |id| {
+                // The record is there, and the store can be written to.
+                let store = store.upgrade().unwrap();
+                store.note_pane_facts(id, |p| p.osc_title = Some(format!("pane {id}")));
+                told.lock().unwrap().push(id);
+            })
+        });
+
+        let split = |of, new| {
+            let new = PaneSeed::bare(new);
+            store.pane_split(ws.id, of, Axis::Vertical, 0.5, new, false, None)
+        };
+        store
+            .tab_create(ws.id, None, PaneSeed::bare(1), None, None)
+            .unwrap();
+        split(1, 2).unwrap();
+        store
+            .pane_replace(ws.id, 2, PaneSeed::bare(3), None)
+            .unwrap();
+        split(99, 4).unwrap_err();
+
+        assert_eq!(*told.lock().unwrap(), [1, 2, 3], "and not a refused one");
+        assert_eq!(store.pane(3).unwrap().osc_title.as_deref(), Some("pane 3"));
     }
 
     #[test]

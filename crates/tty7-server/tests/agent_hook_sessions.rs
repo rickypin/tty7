@@ -1390,3 +1390,59 @@ while :; do sleep 0.2; done
         "deny decision changed pane state or injected input"
     );
 }
+
+/// A pane is spawned first and put in the tree after, and what runs in it can
+/// be recognized in between. It is recognized once: the tree has to be told
+/// again when it takes the pane in.
+#[test]
+fn an_agent_recognized_before_its_pane_is_registered_reaches_the_tree() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let mut pane = daemon
+        .panes()
+        .spawn(
+            Some(daemon.dir.path().to_path_buf()),
+            WinSize {
+                cols: 100,
+                rows: 30,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            Some(ShellSpec {
+                program: "/bin/bash".into(),
+                args: vec![
+                    "-c".into(),
+                    "exec -a codex /bin/bash -c 'while :; do echo READY; sleep 0.05; done'".into(),
+                ],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            Some(ws.id.to_string()),
+        )
+        .expect("spawn fake pane agent");
+
+    // Output read after the agent was announced: by then the report of it to
+    // the tree, made at the end of the read that found it, is over.
+    pane.set_recv_timeout(Some(WAIT)).unwrap();
+    let mut recognized = false;
+    loop {
+        match pane.recv().expect("the pane's stream") {
+            DaemonMsg::Agent(Some(CLIAgent::Codex)) => recognized = true,
+            DaemonMsg::Output(_) if recognized => break,
+            _ => {}
+        }
+    }
+    let before = machine(&client);
+    assert!(
+        before.panes.iter().all(|pane| pane.agent.is_none()),
+        "the tree has no record of the pane to have kept the agent in: {before:#?}"
+    );
+
+    create_tab(&client, ws.id, pane.pane_id(), daemon.dir.path());
+    let tree = machine(&client);
+    assert_eq!(
+        tree.panes[0].agent.as_ref().map(|facts| facts.agent),
+        Some(CLIAgent::Codex)
+    );
+}
