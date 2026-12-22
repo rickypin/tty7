@@ -654,10 +654,10 @@ subagents and are used for nothing else:
   it; `name` and `task` (≤8192 bytes) are the only two texts taken from that
   tool's input or result. A Codex subagent reports its own, with its start and
   without a task (see [the mapping](#generic-trace-and-hook-bridge-mapping)).
-- `background`: the ids of what Claude still has running in the background when
-  a turn of its own ends, without its shells, monitors and MCP tasks. Only ids:
-  no description or command. Left out when Claude does not say, or when an
-  entry has no usable id.
+- `background`: `{ids, at_ms}`, what Claude still has running in the background
+  when a turn of its own ends, without its shells, monitors and MCP tasks, and
+  when the hook got that list. Only ids: no description or command. Left out
+  when Claude does not say, or when an entry has no usable id.
 
 They go to the daemon's socket only. The fallback that writes a report to the
 pane's terminal strips all four, and from a report with an `agent_id` the
@@ -711,16 +711,26 @@ Routing rules:
    not ended also ends (`outcome: unknown`) when
    - a report's `launched` says `finished`: the subagent ran in the foreground,
      and its tool has returned;
-   - a report by the session's own agent has an empty `background`, or is its
-     `SessionEnd`: every row of that session ends. That goes for `/clear` and
+   - the session's own agent reports its `SessionEnd`. That goes for `/clear` and
      `/resume` too, which a background subagent outlives: it then reports under
      the new session id and gets a row there, and nothing would ever end the old
      one;
-   - `background` is not empty and does not name the row, and its `launched` said
-     `running`. A subagent that another one waits for is at work without being
-     listed, so any other row stays as it is until one of the first two.
+   - the session's own agent reports an empty `background`;
+   - `background` is not empty and does not name the row, and its latest
+     `launched` said `running`. A subagent that another one waits for is at work
+     without being listed, so any other row stays as it is until one of the
+     others.
 
-   One that was ended too early is reattached by its next tool call.
+   Only `starting` and `running` rows end this way: a `lost` one keeps its
+   history and expires. The last three end subagent rows only, and only those in
+   the pane that reports, since the same session can be open in another pane and
+   be at work there. A row that was heard of at or after `at_ms` is not ended by
+   that `background`: the report can arrive after that of a later launch. After a
+   daemon restart nothing says any more which rows run in the background, so
+   those wait for an empty list.
+
+   One that was ended too early is reattached by the start of its next tool call,
+   with an empty log.
 4. Otherwise, when Phase 2d foreground detection has a confirmed foreground
    agent pid: a payload `agent_pid` (Pi `process.pid`; Claude `CLAUDE_PID`
    fallback) equal to the pane's foreground agent pid, or a `session_id` equal
@@ -1567,7 +1577,8 @@ Required automated coverage:
   one row with the same title, task, and parent; a nested subagent moves under
   its launcher and its later reports still find it; a Claude subagent that never
   reports its end ends with its launch, its session's background list, or its
-  session, and one that is awaited by another is left alone;
+  session, and one that is awaited by another, is in another pane, or was heard
+  of after the list was made is left alone;
   `build_hook_body` allows new fields while preserving existing pane fields and
   truncation; hook state/template tests assert old templates become `Outdated`
   and reinstall updates them.

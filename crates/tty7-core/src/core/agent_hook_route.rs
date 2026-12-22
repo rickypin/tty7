@@ -69,6 +69,29 @@ pub struct HookLaunch {
     pub finished: bool,
 }
 
+/// What Claude still has running in the background when a turn of its own ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookBackground {
+    pub ids: Vec<String>,
+    /// When the hook got the list, in Unix milliseconds. The report can take a
+    /// while to arrive, and says nothing about what has started since.
+    pub at_ms: u64,
+}
+
+impl HookBackground {
+    /// All of it or nothing: whoever is missing from it is taken to be over.
+    pub fn normalized(&self) -> Option<Self> {
+        Some(Self {
+            ids: self
+                .ids
+                .iter()
+                .map(|id| hook_subagent_id(id))
+                .collect::<Option<_>>()?,
+            at_ms: self.at_ms,
+        })
+    }
+}
+
 /// A subagent's id as rows are looked up by. `None` when it breaks the identity
 /// rules: it is never clipped, since two ids clipped alike would be one row.
 pub fn hook_subagent_id(id: &str) -> Option<String> {
@@ -141,25 +164,27 @@ pub struct HookPayload {
     /// What the agent handed back, in full rather than as a summary.
     pub reply: Option<String>,
     pub launched: Option<HookLaunch>,
-    /// What Claude still has running in the background when a turn of its own
-    /// ends, by id. `None` when the report does not say.
-    pub background: Option<Vec<String>>,
+    /// `None` when the report does not say.
+    pub background: Option<HookBackground>,
 }
 
 impl HookPayload {
-    /// The background work a session still has, from a report that speaks for
-    /// all of it: the end of a turn that says so, or the end of the session,
-    /// which leaves none under its id. After a `/clear` or a `/resume` as well:
+    /// The background work a session still has, by id, and as of when, from a
+    /// report that speaks for all of it: the end of a turn that says so, or the
+    /// end of the session, which leaves none under its id for good. After a `/clear` or a `/resume` as well:
     /// a subagent in the background goes on, and reports under the id of the
     /// session that comes next. Only Claude's, whose subagents do not all
     /// report their own end.
-    pub fn session_background(&self) -> Option<&[String]> {
+    pub fn session_background(&self) -> Option<(&[String], u64)> {
         if self.agent != Some(CLIAgent::Claude) || self.agent_id.is_some() || self.is_sidechain {
             return None;
         }
         match self.event {
-            HookEventName::Stop => self.background.as_deref(),
-            HookEventName::SessionEnd => Some(&[]),
+            HookEventName::Stop => self
+                .background
+                .as_ref()
+                .map(|background| (background.ids.as_slice(), background.at_ms)),
+            HookEventName::SessionEnd => Some((&[], u64::MAX)),
             _ => None,
         }
     }
@@ -350,16 +375,19 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
     let launched = value
         .get("launched")
         .and_then(|launched| HookLaunch::deserialize(launched).ok())
-        .and_then(|launched| launched.normalized());
-    // All of it or nothing: whoever is missing from it is taken to be over.
+        .and_then(|launched| launched.normalized())
+        .map(|launched| HookLaunch {
+            // Only the result of the tool that launched it says so.
+            finished: launched.finished
+                && !launched.running
+                && agent == Some(CLIAgent::Claude)
+                && event == HookEventName::ToolComplete,
+            ..launched
+        });
     let background = value
         .get("background")
-        .and_then(Value::as_array)
-        .and_then(|ids| {
-            ids.iter()
-                .map(|id| hook_subagent_id(id.as_str()?))
-                .collect()
-        });
+        .and_then(|background| HookBackground::deserialize(background).ok())
+        .and_then(|background| background.normalized());
     let reply = str_field(&value, &["reply"])
         .map(normalize_reply)
         .filter(|text| !text.trim().is_empty());
@@ -1078,47 +1106,80 @@ mod tests {
         let says = |event: &str, fields: serde_json::Value| {
             read(event, fields)
                 .session_background()
-                .map(<[String]>::to_vec)
+                .map(|(ids, at)| (ids.to_vec(), at))
         };
+        let list = |ids: serde_json::Value| serde_json::json!({ "background": { "ids": ids, "at_ms": 7 } });
         assert_eq!(
-            says("stop", serde_json::json!({ "background": ["a1", " a2 "] })),
-            Some(vec!["a1".to_string(), "a2".to_string()])
+            says("stop", list(serde_json::json!(["a1", " a2 "]))),
+            Some((vec!["a1".to_string(), "a2".to_string()], 7))
         );
+        assert_eq!(says("stop", list(serde_json::json!([]))), Some((vec![], 7)));
         assert_eq!(
-            says("stop", serde_json::json!({ "background": [] })),
-            Some(vec![])
+            says("session-end", serde_json::json!({})),
+            Some((vec![], u64::MAX))
         );
-        assert_eq!(says("session-end", serde_json::json!({})), Some(vec![]));
 
         // An older hook does not say, and a list that cannot be read whole is
         // no list: who is missing from it would be taken to be over.
-        for background in [
-            serde_json::json!(null),
-            serde_json::json!("a1"),
-            serde_json::json!(["a1", 2]),
-            serde_json::json!(["a1", ""]),
-            serde_json::json!(["a1", "x".repeat(HOOK_AGENT_ID_MAX_BYTES + 1)]),
+        for fields in [
+            serde_json::json!({}),
+            serde_json::json!({ "background": null }),
+            serde_json::json!({ "background": [] }),
+            serde_json::json!({ "background": { "ids": [] } }),
+            list(serde_json::json!("a1")),
+            list(serde_json::json!(["a1", 2])),
+            list(serde_json::json!(["a1", ""])),
+            list(serde_json::json!([
+                "a1",
+                "x".repeat(HOOK_AGENT_ID_MAX_BYTES + 1)
+            ])),
         ] {
-            assert_eq!(
-                says("stop", serde_json::json!({ "background": background })),
-                None,
-                "{background}"
-            );
+            assert_eq!(says("stop", fields.clone()), None, "{fields}");
         }
         // Nor does anybody else speak for the session.
+        let none = serde_json::json!({ "ids": [], "at_ms": 7 });
         for (event, fields) in [
-            ("tool-complete", serde_json::json!({ "background": [] })),
+            ("tool-complete", serde_json::json!({ "background": none })),
             (
                 "stop",
-                serde_json::json!({ "background": [], "agent_id": "a1" }),
+                serde_json::json!({ "background": none, "agent_id": "a1" }),
             ),
             (
                 "stop",
-                serde_json::json!({ "background": [], "is_sidechain": true }),
+                serde_json::json!({ "background": none, "is_sidechain": true }),
+            ),
+            (
+                "stop",
+                serde_json::json!({ "background": none, "agent": "codex" }),
             ),
             ("session-end", serde_json::json!({ "agent": "pi" })),
         ] {
             assert_eq!(says(event, fields.clone()), None, "{event} {fields}");
+        }
+    }
+
+    #[test]
+    fn only_the_tool_that_launched_a_claude_subagent_says_that_it_is_over() {
+        for (agent, event, running, finished) in [
+            ("claude", "tool-complete", false, true),
+            ("claude", "tool-complete", true, false),
+            ("claude", "tool-start", false, false),
+            ("claude", "stop", false, false),
+            ("codex", "tool-complete", false, false),
+        ] {
+            let body = serde_json::json!({
+                "event": event, "agent": agent, "session_id": "main",
+                "launched": { "agent_id": "a1", "running": running, "finished": true },
+            });
+            let launched = parse_hook_payload(body.to_string().as_bytes())
+                .unwrap()
+                .launched
+                .expect("the rest of it stays");
+            assert_eq!(
+                (launched.running, launched.finished),
+                (running, finished),
+                "{body}"
+            );
         }
     }
 

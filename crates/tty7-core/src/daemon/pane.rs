@@ -3090,7 +3090,7 @@ impl DaemonPane {
         if !matches!(route, HookRoute::Ignore(_))
             && let Some(registry) = sessions
         {
-            registry.end_finished_subagents(&payload);
+            registry.end_finished_subagents(self.id, &payload);
         }
         match route {
             HookRoute::Ignore(_) => Ok(None),

@@ -2,7 +2,7 @@ use std::io;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::core::agent_hook_route::{HookLaunch, hook_subagent_id};
+use crate::core::agent_hook_route::{HookBackground, HookLaunch, hook_subagent_id};
 use crate::core::agent_session::{normalize_activity_summary, normalize_reply};
 use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
 use crate::host::Host;
@@ -556,8 +556,11 @@ fn claude_launch(payload: &serde_json::Value) -> Option<HookLaunch> {
 /// some of its subagents (`web-fetch`) never report an end of their own. What
 /// cannot be a subagent or have one is left out. `None` when Claude does not
 /// say, or not in a way that can be passed on whole.
-fn claude_background(payload: &serde_json::Value) -> Option<Vec<String>> {
-    payload
+fn claude_background(payload: &serde_json::Value) -> Option<HookBackground> {
+    // Claude writes the list right before it runs the hook, and the hook may
+    // go on to wait for the transcript.
+    let at_ms = crate::daemon::agent_sessions::system_now_ms();
+    let ids = payload
         .get("background_tasks")?
         .as_array()?
         .iter()
@@ -568,7 +571,8 @@ fn claude_background(payload: &serde_json::Value) -> Option<Vec<String>> {
             )
         })
         .map(|task| hook_subagent_id(payload_str(task, &["id"])?))
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(HookBackground { ids, at_ms })
 }
 
 /// The name Codex gave a subagent, for the subagent's own start. The start says
@@ -755,8 +759,9 @@ fn add_hook_child_fields(
         if (agent, event) == ("claude", "stop")
             && !subagent
             && let Some(background) = claude_background(payload)
+            && let Ok(background) = serde_json::to_value(background)
         {
-            body["background"] = background.into();
+            body["background"] = background;
         }
     }
     // Pi's `before_agent_start` carries the user's prompt. It is clipped and
@@ -4817,16 +4822,19 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             task("w1", "workflow"),
         ]);
         let all = stop(serde_json::json!({ "background_tasks": tasks }));
-        let expected = Some(vec!["a1".to_string(), "w1".to_string()]);
-        assert_eq!(claude_report("stop", &all).background, expected);
+        let before = crate::daemon::agent_sessions::system_now_ms();
+        let background = claude_report("stop", &all).background.unwrap();
+        assert_eq!(background.ids, ["a1", "w1"]);
+        let after = crate::daemon::agent_sessions::system_now_ms();
+        assert!((before..=after).contains(&background.at_ms));
         let body = build_hook_body("claude", "stop", &all.to_string());
         assert!(!body.contains("SECRET"), "{body}");
         let tty = tty_body("stop", &body).unwrap();
         assert!(!tty.contains("background"), "{tty}");
 
         for (tasks, expected) in [
-            (serde_json::json!([]), Some(vec![])),
-            (serde_json::json!([task("b1", "shell")]), Some(vec![])),
+            (serde_json::json!([]), Some(0)),
+            (serde_json::json!([task("b1", "shell")]), Some(0)),
             // One that cannot be named: the rest is not all there is.
             (
                 serde_json::json!([task("a1", "subagent"), { "type": "subagent" }]),
@@ -4836,7 +4844,9 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         ] {
             let payload = stop(serde_json::json!({ "background_tasks": tasks }));
             assert_eq!(
-                claude_report("stop", &payload).background,
+                claude_report("stop", &payload)
+                    .background
+                    .map(|background| background.ids.len()),
                 expected,
                 "{payload}"
             );
