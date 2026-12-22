@@ -647,6 +647,74 @@ fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane
     );
 }
 
+/// A Claude in a pane of its own that makes these reports, one after the other,
+/// through the real hook binary. The pane, once all of them are made.
+fn report_from_a_pane(
+    daemon: &Daemon,
+    client: &ControlClient,
+    workspace: WorkspaceId,
+    reports: &[(&str, String)],
+) -> u64 {
+    // Its own files: a shell goes on reading the script it runs.
+    let dir = tempfile::TempDir::new_in(daemon.dir.path()).unwrap().keep();
+    let mut lines = String::new();
+    for (n, (event, payload)) in reports.iter().enumerate() {
+        let input = dir.join(format!("report-{n}.json"));
+        std::fs::write(&input, payload).unwrap();
+        lines.push_str(&format!(
+            "\"$HOOK\" agent-hook claude {event} < {}\n",
+            quote(&input)
+        ));
+    }
+    let script = dir.join("main.sh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+HOOK={hook}
+printf '{{"session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
+touch {ready}
+while [[ ! -f {go} ]]; do sleep 0.05; done
+{lines}touch {done}
+while :; do sleep 0.2; done
+"#,
+            hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
+            ready = quote(&dir.join("ready")),
+            go = quote(&dir.join("go")),
+            done = quote(&dir.join("done")),
+        ),
+    )
+    .unwrap();
+    let pane = daemon
+        .panes()
+        .spawn(
+            Some(dir.clone()),
+            WinSize {
+                cols: 100,
+                rows: 30,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            Some(ShellSpec {
+                program: "/bin/bash".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("exec -a claude /bin/bash {}", quote(&script)),
+                ],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            Some(workspace.to_string()),
+        )
+        .expect("spawn fake pane agent");
+    let pane_id = pane.pane_id();
+    create_tab(client, workspace, pane_id, &dir);
+    wait_file(&dir.join("ready"), "the main agent's first report");
+    std::fs::write(dir.join("go"), "go").unwrap();
+    wait_file(&dir.join("done"), "the subagents' reports");
+    pane_id
+}
+
 /// Claude's own payloads, as its documentation gives them, through the real
 /// hook binary: what a subagent was asked, what its calls did, what it
 /// answered, and which subagent launched which.
@@ -655,7 +723,6 @@ fn claude_subagents_come_with_their_task_their_failures_and_their_answer() {
     let daemon = Daemon::start();
     let client = daemon.control();
     let ws = create_workspace(&client, "work");
-    let dir = daemon.dir.path().to_path_buf();
 
     let launch = |caller: &str, id: &str, name: &str, task: &str| {
         (
@@ -715,61 +782,7 @@ fn claude_subagents_come_with_their_task_their_failures_and_their_answer() {
             r##","last_assistant_message":"# Answer\n\nLine 7 is wrong.""##,
         ),
     ];
-    let mut lines = String::new();
-    for (n, (event, payload)) in reports.iter().enumerate() {
-        let input = dir.join(format!("report-{n}.json"));
-        std::fs::write(&input, payload).unwrap();
-        lines.push_str(&format!(
-            "\"$HOOK\" agent-hook claude {event} < {}\n",
-            quote(&input)
-        ));
-    }
-    let script = dir.join("main.sh");
-    std::fs::write(
-        &script,
-        format!(
-            r#"#!/bin/bash
-HOOK={hook}
-printf '{{"session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
-touch {ready}
-while [[ ! -f {go} ]]; do sleep 0.05; done
-{lines}touch {done}
-while :; do sleep 0.2; done
-"#,
-            hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
-            ready = quote(&dir.join("ready")),
-            go = quote(&dir.join("go")),
-            done = quote(&dir.join("done")),
-        ),
-    )
-    .unwrap();
-    let pane = daemon
-        .panes()
-        .spawn(
-            Some(dir.clone()),
-            WinSize {
-                cols: 100,
-                rows: 30,
-                cell_w: 8,
-                cell_h: 16,
-            },
-            Some(ShellSpec {
-                program: "/bin/bash".into(),
-                args: vec![
-                    "-c".into(),
-                    format!("exec -a claude /bin/bash {}", quote(&script)),
-                ],
-                args_are_tty7_defaults: false,
-            }),
-            None,
-            Some(ws.id.to_string()),
-        )
-        .expect("spawn fake pane agent");
-    let pane_id = pane.pane_id();
-    create_tab(&client, ws.id, pane_id, &dir);
-    wait_file(&dir.join("ready"), "the main agent's first report");
-    std::fs::write(dir.join("go"), "go").unwrap();
-    wait_file(&dir.join("done"), "the subagents' reports");
+    let pane_id = report_from_a_pane(&daemon, &client, ws.id, &reports);
 
     let rows = sessions(&machine(&client));
     assert_eq!(rows.len(), 2, "{rows:#?}");
@@ -838,6 +851,90 @@ while :; do sleep 0.2; done
     ] {
         assert!(!persisted.contains(text), "{text} is on disk");
     }
+}
+
+/// What Claude Code 2.1.355 reports about its own `web-fetch` subagents: their
+/// calls, and neither that they start nor that they are over.
+#[test]
+fn claude_subagents_that_never_report_their_end_do_not_stay_at_work() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let call = |id: &str| {
+        ["tool-start", "tool-complete"].map(|event| {
+            (
+                event,
+                format!(
+                    r#"{{"session_id":"main-session","agent_id":"{id}","agent_type":"web-fetch",
+                    "tool_name":"WebFetch","tool_use_id":"call-{id}",
+                    "tool_input":{{"url":"https://example.com","prompt":"The title?"}}}}"#
+                ),
+            )
+        })
+    };
+    let returned = |id: &str, status: &str| {
+        (
+            "tool-complete",
+            format!(
+                r#"{{"session_id":"main-session","tool_name":"Agent","tool_use_id":"toolu_{id}",
+                "tool_input":{{"description":"Read {id}","prompt":"Fetch it.",
+                "subagent_type":"web-fetch"}},
+                "tool_response":{{"status":"{status}","agentId":"{id}"}}}}"#
+            ),
+        )
+    };
+    let turn_ends = |running: &str| {
+        (
+            "stop",
+            format!(
+                r#"{{"session_id":"main-session","stop_hook_active":false,"background_tasks":[
+                {{"id":"b1","type":"shell","status":"running","command":"make"}}{running}]}}"#
+            ),
+        )
+    };
+    let listed = |id: &str| format!(r#",{{"id":"{id}","type":"subagent","status":"running"}}"#);
+
+    let mut reports = Vec::new();
+    // In the foreground: over when the tool returns.
+    reports.extend(call("fg"));
+    reports.push(returned("fg", "completed"));
+    // In the background: over when the end of a turn lists it no more. One
+    // that somebody waits for is never listed.
+    for id in ["bg1", "bg2"] {
+        reports.push(returned(id, "async_launched"));
+        reports.extend(call(id));
+    }
+    reports.extend(call("inner"));
+    reports.push(turn_ends(&listed("bg2")));
+    report_from_a_pane(&daemon, &client, ws.id, &reports);
+
+    let rows = sessions(&machine(&client));
+    let phases =
+        ["fg", "bg1", "bg2", "inner"].map(|id| by_external(&rows, "main-session", Some(id)).phase);
+    assert_eq!(
+        phases,
+        [
+            SessionPhase::Ended,
+            SessionPhase::Ended,
+            SessionPhase::Running,
+            SessionPhase::Running,
+        ],
+        "{rows:#?}"
+    );
+    assert_eq!(
+        by_external(&rows, "main-session", Some("fg")).title,
+        "Read fg"
+    );
+
+    // Another Claude in another pane has the session now, as after a resume:
+    // only its shell is left running.
+    report_from_a_pane(&daemon, &client, ws.id, &[turn_ends("")]);
+    let rows = sessions(&machine(&client));
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    assert!(
+        rows.iter().all(|row| row.phase == SessionPhase::Ended),
+        "{rows:#?}"
+    );
 }
 
 /// Codex runs the hooks of all its sessions in one server, here started from

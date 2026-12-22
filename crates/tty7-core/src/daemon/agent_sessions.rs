@@ -250,11 +250,15 @@ const MAX_INPUT_RECEIPTS_PER_SESSION: usize = 16;
 
 /// The task a session was given. In memory only, like the rings, and kept
 /// beside them because the oldest log entry is the first to be evicted.
+#[derive(PartialEq, Eq)]
 struct SessionTask {
     text: String,
     /// It came with the launch, so it stays the task when the session is woken
     /// again. Otherwise it is the first prompt of the run that is on record.
     launched: bool,
+    /// The launch said that it runs in the background, so for as long as it
+    /// does, the agent of its session lists it when a turn ends.
+    in_background: bool,
 }
 
 struct Inner {
@@ -1289,7 +1293,9 @@ impl AgentSessionRegistry {
     /// a name, the task, and the subagent that launched it when one did
     /// (`caller_sub_id`). The launch and the subagent's own start come from two
     /// hook processes, so either may be here first; a launch that is first
-    /// creates the row. A row that has ended is described but not woken.
+    /// creates the row. A row that has ended is described but not woken, and one
+    /// that has not is ended by a launch that says the subagent is over: not
+    /// every subagent of Claude's reports that itself.
     pub fn apply_hook_launch(
         &self,
         child: &HookChildRoute,
@@ -1317,6 +1323,7 @@ impl AgentSessionRegistry {
         let task = launch.task.as_ref().map(|text| SessionTask {
             text: text.clone(),
             launched: true,
+            in_background: launch.running,
         });
 
         // What the subagent's own reports are looked up by.
@@ -1373,27 +1380,103 @@ impl AgentSessionRegistry {
                 "agent session identity collision",
             ));
         }
-        let new_task = task.filter(|task| {
-            inner
-                .tasks
-                .get(&id)
-                .is_none_or(|known| known.text != task.text || !known.launched)
-        });
-        if summary == before && new_task.is_none() {
-            return Ok(());
+        let new_task = task.filter(|task| inner.tasks.get(&id).is_none_or(|known| known != task));
+        if summary != before || new_task.is_some() {
+            // Not activity: the subagent did nothing, there is more to say
+            // about it.
+            summary.revision = summary.revision.saturating_add(1);
+            self.store
+                .agent_session_upsert(summary.workspace, summary.clone(), None)
+                .map_err(|e| AgentSessionError::internal(e.to_string()))?;
+            inner.dedup.insert(new_key, id);
+            if let Some(task) = new_task {
+                inner.tasks.insert(id, task);
+            }
+            notifications.push((id, summary.revision));
         }
-        // Not activity: the subagent did nothing, there is more to say about it.
-        summary.revision = summary.revision.saturating_add(1);
-        self.store
-            .agent_session_upsert(summary.workspace, summary.clone(), None)
-            .map_err(|e| AgentSessionError::internal(e.to_string()))?;
-        inner.dedup.insert(new_key, id);
-        if let Some(task) = new_task {
-            inner.tasks.insert(id, task);
-        }
-        notifications.push((id, summary.revision));
+        let ended = if launch.finished {
+            self.end_silent_locked(&mut inner, id, now, &mut notifications)
+        } else {
+            Ok(())
+        };
         drop(inner);
         self.notify_activity(&notifications);
+        ended
+    }
+
+    /// End the subagents that are over by what the agent of their session says
+    /// ([`HookPayload::session_background`]), for those that do not say so
+    /// themselves: Claude's `web-fetch` reports its calls and nothing else, and
+    /// one that was interrupted may not report either.
+    ///
+    /// A subagent that another one waits for is at work and not on the list. So
+    /// while anything is, only a subagent that would be there is over: one whose
+    /// launch said that it runs in the background. The rest waits for the end
+    /// of a turn that leaves nothing running. One ended too early is woken by
+    /// its next call.
+    pub fn end_finished_subagents(&self, payload: &HookPayload) {
+        let (Some(background), Some(session_id)) =
+            (payload.session_background(), payload.session_id.as_deref())
+        else {
+            return;
+        };
+        let agent = normalize_agent_key(&payload.agent_key);
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut inner, now);
+        let over: Vec<_> = self
+            .store
+            .machine()
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.agent_sessions)
+            .filter(|row| {
+                matches!(row.phase, SessionPhase::Starting | SessionPhase::Running)
+                    && row.agent == agent
+                    && row.external_id.as_deref() == Some(session_id)
+                    && row.external_sub_id.as_ref().is_some_and(|sub_id| {
+                        background.is_empty()
+                            || !background.contains(sub_id)
+                                && inner
+                                    .tasks
+                                    .get(&row.id)
+                                    .is_some_and(|task| task.in_background)
+                    })
+            })
+            .map(|row| row.id)
+            .collect();
+        for id in over {
+            if let Err(error) = self.end_silent_locked(&mut inner, id, now, &mut notifications) {
+                log::warn!("could not end agent session {id}, which is over: {error}");
+            }
+        }
+        drop(inner);
+        self.notify_activity(&notifications);
+    }
+
+    /// The end of a subagent that did not report it, with nothing to say about
+    /// how it went. Nothing for a row that has ended.
+    fn end_silent_locked(
+        &self,
+        inner: &mut Inner,
+        id: AgentSessionId,
+        now: u64,
+        notifications: &mut Vec<(AgentSessionId, u64)>,
+    ) -> Result<(), AgentSessionError> {
+        let by = Some(ReportedBy::Hook);
+        let ack = self.end_locked(
+            inner,
+            id,
+            SessionOutcome::Unknown,
+            None,
+            by,
+            now,
+            notifications,
+        )?;
+        if ack.applied {
+            self.persist_history_locked(inner, id);
+        }
         Ok(())
     }
 
@@ -1729,6 +1812,7 @@ impl AgentSessionRegistry {
                     inner.tasks.entry(id).or_insert(SessionTask {
                         text,
                         launched: false,
+                        in_background: false,
                     });
                 }
             }
@@ -3128,6 +3212,7 @@ mod tests {
                 name: Some(name.into()),
                 task: Some(format!("the task of {name}")),
                 running,
+                finished: !running,
             };
             self.registry
                 .apply_hook_launch(&Self::child(42, sub_id), by, &launch, &*LocalHost::shared())
@@ -3209,6 +3294,94 @@ mod tests {
         // Nothing is made up for one that was never seen, and is over.
         agents.launch("a2", None, "Gone", false);
         assert!(agents.rows("a2").is_empty());
+    }
+
+    /// Claude's `web-fetch` reports its calls and neither its start nor its end.
+    #[test]
+    fn a_launch_that_is_over_ends_a_subagent_that_did_not_say_so() {
+        let agents = Subagents::new();
+        agents.tool("a1", "https://example.com");
+        assert_eq!(agents.row("a1").phase, SessionPhase::Running);
+        agents.now.store(500, Ordering::SeqCst);
+        agents.launch("a1", None, "Read the page", false);
+        let row = agents.row("a1");
+        assert_eq!(row.phase, SessionPhase::Ended);
+        assert_eq!(row.outcome, Some(SessionOutcome::Unknown));
+        assert_eq!((row.ended_at, row.current), (Some(500), None));
+        assert_eq!(row.title, "Read the page");
+        agents.registry.dismiss(row.id).unwrap();
+
+        // A result that says neither changes nothing about that.
+        agents.tool("a2", "https://example.com");
+        let launch = HookLaunch {
+            agent_id: "a2".into(),
+            name: Some("Elsewhere".into()),
+            task: None,
+            running: false,
+            finished: false,
+        };
+        agents
+            .registry
+            .apply_hook_launch(
+                &Subagents::child(42, "a2"),
+                None,
+                &launch,
+                &*LocalHost::shared(),
+            )
+            .unwrap();
+        assert_eq!(agents.row("a2").title, "Elsewhere");
+        assert_eq!(agents.row("a2").phase, SessionPhase::Running);
+    }
+
+    #[test]
+    fn the_end_of_a_turn_ends_the_subagents_that_nothing_runs_for_any_more() {
+        let agents = Subagents::new();
+        let says = |event: &str, session: &str, background: Option<&[&str]>| {
+            let mut body = serde_json::json!({
+                "event": event, "agent": "claude", "session_id": session,
+            });
+            if let Some(background) = background {
+                body["background"] = serde_json::json!(background);
+            }
+            let payload =
+                crate::core::agent_hook_route::parse_hook_payload(body.to_string().as_bytes())
+                    .unwrap();
+            agents.registry.end_finished_subagents(&payload);
+        };
+        let phases = || ["a1", "a2", "a3"].map(|sub_id| agents.row(sub_id).phase);
+        use SessionPhase::{Ended, Running};
+
+        for sub_id in ["a1", "a2"] {
+            agents.launch(sub_id, None, sub_id, true);
+            agents.tool(sub_id, "make");
+        }
+        // One that `a2` launched and waits for: Claude does not list it, and
+        // the launch is reported when it is over.
+        agents.tool("a3", "make");
+        assert_eq!(phases(), [Running, Running, Running]);
+
+        // Nobody says anything about these.
+        says("stop", "main", None);
+        says("stop", "another", Some(&[]));
+        says("session-end", "another", None);
+        assert_eq!(phases(), [Running, Running, Running]);
+
+        says("stop", "main", Some(&["a2"]));
+        assert_eq!(phases(), [Ended, Running, Running]);
+        let ended = agents.row("a1");
+        assert_eq!(ended.outcome, Some(SessionOutcome::Unknown));
+        says("stop", "main", Some(&["a2"]));
+        assert_eq!(agents.row("a1").revision, ended.revision);
+
+        // More to do for one that was over.
+        agents.tool("a1", "make install");
+        assert_eq!(phases(), [Running, Running, Running]);
+        says("stop", "main", Some(&[]));
+        assert_eq!(phases(), [Ended, Ended, Ended]);
+
+        agents.tool("a3", "make install");
+        says("session-end", "main", None);
+        assert_eq!(phases(), [Ended, Ended, Ended]);
     }
 
     /// Codex starts a subagent once: one that is done and gets more to do goes

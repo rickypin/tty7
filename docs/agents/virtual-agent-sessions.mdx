@@ -642,21 +642,25 @@ stay unchanged in name, semantics, and truncation: `agent`, `event`,
 `agent_pid` fallback/field when present), `agent_id`, `agent_type`,
 `is_sidechain`/`isSidechain`, `tool_name`, and `tool_summary`/`summary`
 (clipped). `before_agent_start` carries a clipped prompt (≤4096 bytes), and
-tool/reply summaries are clipped (≤512 bytes). Three more fields describe
+tool/reply summaries are clipped (≤512 bytes). Four more fields describe
 subagents and are used for nothing else:
 
 - `call`: an [`ActivityCall`](#normalized-events) for a tool report made by a
   subagent.
 - `reply` (≤8192 bytes): what a subagent handed back when it finished, or what a
   turn of a Pi came to.
-- `launched`: `{agent_id, name, task, running}`. For Claude it is in the report
-  of the tool call that launched a subagent, made by whoever launched it; `name`
-  and `task` (≤8192 bytes) are the only two texts taken from that tool's input
-  or result. A Codex subagent reports its own, with its start and without a
-  task (see [the mapping](#generic-trace-and-hook-bridge-mapping)).
+- `launched`: `{agent_id, name, task, running, finished}`. For Claude it is in
+  the report of the tool call that launched a subagent, made by whoever launched
+  it; `name` and `task` (≤8192 bytes) are the only two texts taken from that
+  tool's input or result. A Codex subagent reports its own, with its start and
+  without a task (see [the mapping](#generic-trace-and-hook-bridge-mapping)).
+- `background`: the ids of what Claude still has running in the background when
+  a turn of its own ends, without its shells, monitors and MCP tasks. Only ids:
+  no description or command. Left out when Claude does not say, or when an
+  entry has no usable id.
 
 They go to the daemon's socket only. The fallback that writes a report to the
-pane's terminal strips all three, and from a report with an `agent_id` the
+pane's terminal strips all four, and from a report with an `agent_id` the
 summaries as well; the failed call of a subagent is not written there at all,
 since the pane would take it for a call of its own. The reports of a Pi have no
 `agent_id` and keep their summaries there. A question or a permission request is
@@ -701,6 +705,19 @@ Routing rules:
    so the dedup index keeps the row under that identity too. After a restart that
    entry is made again from the parents: it names the parent of the outermost
    subagent of the same session above the row.
+
+   Not every Claude subagent reports its end: the built-in `web-fetch` sends its
+   tool events and neither `SubagentStart` nor `SubagentStop`. So a row that has
+   not ended also ends (`outcome: unknown`) when
+   - a report's `launched` says `finished`: the subagent ran in the foreground,
+     and its tool has returned;
+   - a report by the session's own agent has an empty `background`, or is its
+     `SessionEnd`: every row of that session ends;
+   - `background` is not empty and does not name the row, and its `launched` said
+     `running`. A subagent that another one waits for is at work without being
+     listed, so any other row stays as it is until one of the first two.
+
+   One that was ended too early is reattached by its next tool call.
 4. Otherwise, when Phase 2d foreground detection has a confirmed foreground
    agent pid: a payload `agent_pid` (Pi `process.pid`; Claude `CLAUDE_PID`
    fallback) equal to the pane's foreground agent pid, or a `session_id` equal
@@ -1332,9 +1349,9 @@ reported thread/session id.
 - What a Claude subagent's page is made of:
   - `PostToolUse` of `Agent`/`Task` → `launched`: `agent_id` from
     `tool_response.agentId`, `name` from `description`, `task` from `prompt`,
-    `running` when `tool_response.status` is `async_launched`. A subagent in the
-    foreground is over when this event comes, so until then its row shows its
-    kind as the title.
+    `running` when `tool_response.status` is `async_launched`, `finished` when it
+    is `completed`. A subagent in the foreground is over when this event comes,
+    so until then its row shows its kind as the title.
   - `PreToolUse`/`PostToolUse`/`PostToolUseFailure` with an `agent_id` → `call`:
     `tool_use_id`, `tool_input.description`, `duration_ms`, and `failed` with
     `error` for the last one. A failure is sent as `tool-complete` with
@@ -1343,6 +1360,8 @@ reported thread/session id.
     never depended on it.
   - `SubagentStop.last_assistant_message`, or the message a subagent passes to
     `SubagentHandback` → `Reply`, once.
+  - `Stop.background_tasks` without an `agent_id` → `background`: the `id` of
+    each entry whose `type` is not `shell`, `monitor`, or `MCP task`.
 - What a Codex subagent's page is made of:
   - `SubagentStart` → the row, and `launched` with the name. Codex tells nobody
     the subagent's id when it launches one, so the name comes from the
@@ -1543,7 +1562,9 @@ Required automated coverage:
   pane's own agent where they are subagent-only, stripped from the terminal
   fallback, and read leniently; launch before start and start before launch give
   one row with the same title, task, and parent; a nested subagent moves under
-  its launcher and its later reports still find it;
+  its launcher and its later reports still find it; a Claude subagent that never
+  reports its end ends with its launch, its session's background list, or its
+  session, and one that is awaited by another is left alone;
   `build_hook_body` allows new fields while preserving existing pane fields and
   truncation; hook state/template tests assert old templates become `Outdated`
   and reinstall updates them.

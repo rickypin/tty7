@@ -61,27 +61,30 @@ pub struct HookLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     /// The subagent is still at work, so a missing row may be created for it.
-    /// One that ran in the foreground is over by the time the tool returns.
     #[serde(default)]
     pub running: bool,
+    /// The subagent ran in the foreground, so it is over now that the tool
+    /// returns. Neither of the two when the result says something else.
+    #[serde(default)]
+    pub finished: bool,
+}
+
+/// A subagent's id as rows are looked up by. `None` when it breaks the identity
+/// rules: it is never clipped, since two ids clipped alike would be one row.
+pub fn hook_subagent_id(id: &str) -> Option<String> {
+    if id.trim().len() > HOOK_AGENT_ID_MAX_BYTES {
+        return None;
+    }
+    let id = crate::core::agent_session::sanitize_single_line(id, HOOK_AGENT_ID_MAX_BYTES);
+    (!id.is_empty()).then_some(id)
 }
 
 impl HookLaunch {
     /// Every text sanitized and clipped. `None` when the id breaks the identity
-    /// rules: it is never clipped, for the reason `agent_id` is not.
+    /// rules.
     pub fn normalized(&self) -> Option<Self> {
-        if self.agent_id.trim().len() > HOOK_AGENT_ID_MAX_BYTES {
-            return None;
-        }
-        let agent_id = crate::core::agent_session::sanitize_single_line(
-            &self.agent_id,
-            HOOK_AGENT_ID_MAX_BYTES,
-        );
-        if agent_id.is_empty() {
-            return None;
-        }
         Some(Self {
-            agent_id,
+            agent_id: hook_subagent_id(&self.agent_id)?,
             name: self
                 .name
                 .as_deref()
@@ -93,6 +96,7 @@ impl HookLaunch {
                 .map(normalize_task)
                 .filter(|task| !task.trim().is_empty()),
             running: self.running,
+            finished: self.finished,
         })
     }
 }
@@ -137,6 +141,26 @@ pub struct HookPayload {
     /// What the agent handed back, in full rather than as a summary.
     pub reply: Option<String>,
     pub launched: Option<HookLaunch>,
+    /// What Claude still has running in the background when a turn of its own
+    /// ends, by id. `None` when the report does not say.
+    pub background: Option<Vec<String>>,
+}
+
+impl HookPayload {
+    /// The background work a session still has, from a report that speaks for
+    /// all of it: the end of a turn that says so, or the end of the session,
+    /// which leaves none. Only Claude's, whose subagents do not all report
+    /// their own end.
+    pub fn session_background(&self) -> Option<&[String]> {
+        if self.agent != Some(CLIAgent::Claude) || self.agent_id.is_some() || self.is_sidechain {
+            return None;
+        }
+        match self.event {
+            HookEventName::Stop => self.background.as_deref(),
+            HookEventName::SessionEnd => Some(&[]),
+            _ => None,
+        }
+    }
 }
 
 fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -325,6 +349,15 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         .get("launched")
         .and_then(|launched| HookLaunch::deserialize(launched).ok())
         .and_then(|launched| launched.normalized());
+    // All of it or nothing: whoever is missing from it is taken to be over.
+    let background = value
+        .get("background")
+        .and_then(Value::as_array)
+        .and_then(|ids| {
+            ids.iter()
+                .map(|id| hook_subagent_id(id.as_str()?))
+                .collect()
+        });
     let reply = str_field(&value, &["reply"])
         .map(normalize_reply)
         .filter(|text| !text.trim().is_empty());
@@ -354,6 +387,7 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         call,
         reply,
         launched,
+        background,
     })
 }
 
@@ -1025,6 +1059,65 @@ mod tests {
             "the task stays in memory, a name does not"
         );
         assert!(!launch.running, "only a launch that says so is running");
+        assert!(!launch.finished, "and only one that says so is over");
+    }
+
+    #[test]
+    fn a_session_speaks_for_its_background_work_at_the_end_of_a_turn_and_its_own() {
+        let read = |event: &str, fields: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "event": event, "agent": "claude", "session_id": "main",
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            parse_hook_payload(body.to_string().as_bytes()).expect("the report stays")
+        };
+        let says = |event: &str, fields: serde_json::Value| {
+            read(event, fields)
+                .session_background()
+                .map(<[String]>::to_vec)
+        };
+        assert_eq!(
+            says("stop", serde_json::json!({ "background": ["a1", " a2 "] })),
+            Some(vec!["a1".to_string(), "a2".to_string()])
+        );
+        assert_eq!(
+            says("stop", serde_json::json!({ "background": [] })),
+            Some(vec![])
+        );
+        assert_eq!(says("session-end", serde_json::json!({})), Some(vec![]));
+
+        // An older hook does not say, and a list that cannot be read whole is
+        // no list: who is missing from it would be taken to be over.
+        for background in [
+            serde_json::json!(null),
+            serde_json::json!("a1"),
+            serde_json::json!(["a1", 2]),
+            serde_json::json!(["a1", ""]),
+            serde_json::json!(["a1", "x".repeat(HOOK_AGENT_ID_MAX_BYTES + 1)]),
+        ] {
+            assert_eq!(
+                says("stop", serde_json::json!({ "background": background })),
+                None,
+                "{background}"
+            );
+        }
+        // Nor does anybody else speak for the session.
+        for (event, fields) in [
+            ("tool-complete", serde_json::json!({ "background": [] })),
+            (
+                "stop",
+                serde_json::json!({ "background": [], "agent_id": "a1" }),
+            ),
+            (
+                "stop",
+                serde_json::json!({ "background": [], "is_sidechain": true }),
+            ),
+            ("session-end", serde_json::json!({ "agent": "pi" })),
+        ] {
+            assert_eq!(says(event, fields.clone()), None, "{event} {fields}");
+        }
     }
 
     #[test]
