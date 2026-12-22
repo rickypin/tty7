@@ -82,10 +82,11 @@ jobs:
   #
   # A standalone job, cheap enough (a checkout and a scan) that it needs no
   # caching or toolchain. main requires it, by its name `host boundary`, along
-  # with `rustfmt`, `cargo deny` and the two `build & test (<target>)` names:
-  # renaming any of these jobs or matrix rows means updating main's branch
+  # with `rustfmt`, `cargo deny` and `build & test (x86_64-unknown-linux-gnu)`:
+  # renaming any of these jobs or that matrix row means updating main's branch
   # protection in the same change, or every open PR waits on a check that
-  # never reports.
+  # never reports. The macOS row is not required; AGENTS.md says when to look
+  # at it.
   host-boundary:
     name: host boundary
     runs-on: ubuntu-latest

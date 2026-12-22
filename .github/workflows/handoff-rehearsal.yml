@@ -76,6 +76,9 @@ jobs:
             x86_64-unknown-linux-gnu)
               ASSET=tty7-server-linux-x86_64-musl
               SHA256=1b6c1a32d0d3f3334300f5433041a5786c89b1d643a87a3151e578477444f8e3 ;;
+            *)
+              echo "no upstream server is named for $TARGET" >&2
+              exit 1 ;;
           esac
           dir=$RUNNER_TEMP/upstream
           mkdir -p "$dir"
