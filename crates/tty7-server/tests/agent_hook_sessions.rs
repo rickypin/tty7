@@ -840,6 +840,297 @@ while :; do sleep 0.2; done
     }
 }
 
+/// Codex runs the hooks of all its sessions in one server, here started from
+/// another pane than the one whose session it reports about. The hooks are
+/// those a real Codex ran, with other ids and paths.
+#[test]
+fn a_codex_subagent_is_found_by_its_session_through_a_server_in_another_pane() {
+    const HOOKS: &str =
+        include_str!("../../tty7-core/tests/fixtures/agent_stream/codex_subagent_hooks.jsonl");
+    const ROLLOUT: &str =
+        include_str!("../../tty7-core/tests/fixtures/agent_stream/codex_subagent_rollout.jsonl");
+    const MAIN: &str = "01a00000-0000-7000-8000-00000000aaaa";
+    const CHILD: &str = "01a00000-0000-7000-8000-00000000cccc";
+
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let dir = daemon.dir.path().to_path_buf();
+    std::fs::write(dir.join("child.jsonl"), ROLLOUT).unwrap();
+
+    let run = |n: usize, event: &str, payload: &str| {
+        let input = dir.join(format!("report-{n}.json"));
+        std::fs::write(&input, payload).unwrap();
+        format!("\"$HOOK\" agent-hook codex {event} < {}\n", quote(&input))
+    };
+    let mut lines = String::new();
+    for (n, line) in HOOKS.lines().enumerate() {
+        // `{"event":"…","payload":{…}}`
+        let (event, payload) = line
+            .strip_prefix(r#"{"event":""#)
+            .and_then(|line| line.strip_suffix('}'))
+            .and_then(|line| line.split_once(r#"","payload":"#))
+            .expect("a line of the fixture");
+        let payload = payload.replace("@DIR@", dir.to_str().unwrap());
+        lines.push_str(&run(n, event, &payload));
+    }
+    // A second one, that Codex keeps no record of and that has to ask.
+    let second = |more: &str| {
+        format!(r#"{{"session_id":"{MAIN}","agent_id":"thread-2","agent_type":"default"{more}}}"#)
+    };
+    let asks = second(
+        r#","tool_name":"Bash","tool_input":{"command":"make install","description":"Let it?"}"#,
+    );
+    let asking = [
+        run(101, "subagent-start", &second("")),
+        run(102, "permission-request", &asks),
+        // Not of a session any pane is known to run.
+        run(
+            103,
+            "subagent-start",
+            &second("").replace(MAIN, "another-session"),
+        ),
+        // From hooks that do not report the start of a subagent.
+        run(104, "tool-start", &asks.replace("thread-2", "thread-3")),
+        // A name too long to be kept, in the session of the server's own pane.
+        run(
+            105,
+            "permission-request",
+            &asks
+                .replace(MAIN, "server-session")
+                .replace("thread-2", &"x".repeat(300)),
+        ),
+    ]
+    .concat();
+    let stops = run(
+        106,
+        "subagent-stop",
+        &second(r#","last_assistant_message":"Installed.""#),
+    );
+    let new_session = run(
+        107,
+        "session-start",
+        &format!(
+            r#"{{"session_id":"after-new","source":"clear","cwd":"{}"}}"#,
+            dir.display()
+        ),
+    );
+
+    let codex = |name: &str, session: &str, rest: &str| {
+        let script = dir.join(format!("{name}.sh"));
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+HOOK={hook}
+# What a pane runs is looked at when it prints something.
+while [[ ! -f {start} ]]; do echo READY; sleep 0.05; done
+printf '{{"session_id":"{session}","source":"startup"}}' | "$HOOK" agent-hook codex session-start
+{rest}while :; do sleep 0.2; done
+"#,
+                hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
+                start = quote(&dir.join("start")),
+            ),
+        )
+        .unwrap();
+        let pane = daemon
+            .panes()
+            .spawn(
+                Some(dir.clone()),
+                WinSize {
+                    cols: 100,
+                    rows: 30,
+                    cell_w: 8,
+                    cell_h: 16,
+                },
+                Some(ShellSpec {
+                    program: "/bin/bash".into(),
+                    args: vec![
+                        "-c".into(),
+                        format!("exec -a codex /bin/bash {}", quote(&script)),
+                    ],
+                    args_are_tty7_defaults: false,
+                }),
+                None,
+                Some(ws.id.to_string()),
+            )
+            .expect("spawn fake pane agent");
+        create_tab(&client, ws.id, pane.pane_id(), &dir);
+        pane
+    };
+    let (go, done, ask, asked) = (
+        dir.join("go"),
+        dir.join("done"),
+        dir.join("ask"),
+        dir.join("asked"),
+    );
+    let (new, stop, stopped) = (dir.join("new"), dir.join("stop"), dir.join("stopped"));
+    let owner = codex(
+        "owner",
+        MAIN,
+        &format!(
+            "while [[ ! -f {new} ]]; do sleep 0.05; done\n{new_session}",
+            new = quote(&new),
+        ),
+    );
+    let server = codex(
+        "server",
+        "server-session",
+        &format!(
+            "while [[ ! -f {go} ]]; do sleep 0.05; done\n{lines}touch {done}\n\
+             while [[ ! -f {ask} ]]; do sleep 0.05; done\nSECONDS=0\n{asking}\
+             echo $SECONDS > {asked}.tmp; mv {asked}.tmp {asked}\n\
+             while [[ ! -f {stop} ]]; do sleep 0.05; done\n{stops}touch {stopped}\n",
+            stop = quote(&stop),
+            stopped = quote(&stopped),
+            go = quote(&go),
+            done = quote(&done),
+            ask = quote(&ask),
+            asked = quote(&asked),
+        ),
+    );
+    let state = |pane: u64| {
+        agent_states(&client)
+            .into_iter()
+            .find(|state| state.pane_id == pane)
+    };
+    // Which pane a session is in is told by which panes run Codex.
+    wait_until(
+        || {
+            let panes = machine(&client).panes;
+            [owner.pane_id(), server.pane_id()].iter().all(|id| {
+                panes.iter().any(|pane| {
+                    pane.id == *id
+                        && pane.agent.as_ref().map(|facts| facts.agent) == Some(CLIAgent::Codex)
+                })
+            })
+        },
+        "both panes seen to run Codex",
+    );
+    std::fs::write(dir.join("start"), "start").unwrap();
+    let session = |pane: u64| state(pane).and_then(|state| state.state.session_id);
+    wait_until(
+        || {
+            session(owner.pane_id()).as_deref() == Some(MAIN)
+                && session(server.pane_id()).as_deref() == Some("server-session")
+        },
+        "both sessions",
+    );
+
+    std::fs::write(&go, "go").unwrap();
+    wait_file(&done, "the subagent's reports");
+    let rows = sessions(&machine(&client));
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let row = by_external(&rows, MAIN, Some(CHILD));
+    assert_eq!(row.agent, "codex");
+    assert_eq!(row.title, "first_step");
+    assert_eq!(
+        row.parent,
+        Some(ParentRef::Pane {
+            pane: owner.pane_id()
+        })
+    );
+    assert_eq!(row.phase, SessionPhase::Ended);
+    // It was done, was given more to do, and is done again.
+    let log = client.agent_session_log(row.id, None).unwrap();
+    assert_eq!(log.task, None);
+    let events: Vec<_> = log
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            AgentSessionEventKind::Activity { summary, call, .. } => {
+                let call = call.as_ref().expect("Codex numbers its calls");
+                assert_eq!(call.failed, None, "Codex does not say");
+                Some(summary.clone())
+            }
+            AgentSessionEventKind::Reply { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        ["cat b.txt", "cat b.txt", "`b.txt` returned `second file`."]
+    );
+    assert_eq!(
+        state(owner.pane_id()).unwrap().state.status,
+        AgentStatus::Done,
+        "the pane has what its own agent reported"
+    );
+
+    // Codex asks in its own window, so the hook does not wait for an answer.
+    std::fs::write(&ask, "ask").unwrap();
+    wait_file(&asked, "the subagent's question");
+    let waited: u64 = std::fs::read_to_string(&asked)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(waited < 20, "the hook was held for {waited} s");
+    let rows = sessions(&machine(&client));
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let second = by_external(&rows, MAIN, Some("thread-2"));
+    let waiting = second.waiting.as_ref().expect("it waits for the user");
+    assert_eq!(waiting.kind, WaitingKind::Permission);
+    assert!(!second.capabilities.decision_via_hook);
+    assert_eq!(
+        state(owner.pane_id()).unwrap().state.status,
+        AgentStatus::Done
+    );
+    let untouched = state(server.pane_id()).unwrap().state;
+    assert_eq!(untouched.session_id.as_deref(), Some("server-session"));
+    assert_eq!(untouched.status, AgentStatus::Idle);
+
+    // `/new` in its pane does not take the subagent's row away from it.
+    std::fs::write(&new, "new").unwrap();
+    wait_until(
+        || session(owner.pane_id()).as_deref() == Some("after-new"),
+        "the pane's next session",
+    );
+    std::fs::write(&stop, "stop").unwrap();
+    wait_file(&stopped, "the subagent's end");
+    let rows = sessions(&machine(&client));
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let second = by_external(&rows, MAIN, Some("thread-2"));
+    assert_eq!(second.phase, SessionPhase::Ended);
+
+    // Nor does closing every pane: Codex's server goes on without them.
+    let report = |pane: u64, event: &str| {
+        let body = format!(
+            r#"{{"v":1,"agent":"codex","event":"{event}","session_id":"after-new","agent_id":"thread-4"}}"#
+        );
+        daemon.panes().report_agent_event(pane, 1, &body).unwrap();
+        sessions(&machine(&client))
+            .into_iter()
+            .find(|row| row.external_sub_id.as_deref() == Some("thread-4"))
+            .map(|row| row.phase)
+    };
+    let closed = owner.pane_id();
+    assert_eq!(
+        report(closed, "subagent-start"),
+        Some(SessionPhase::Starting)
+    );
+    for pane in [closed, server.pane_id()] {
+        daemon.panes().kill(pane).unwrap();
+    }
+    wait_until(
+        || daemon.panes().list().unwrap().is_empty(),
+        "the panes to be gone",
+    );
+    assert_eq!(report(closed, "subagent-stop"), Some(SessionPhase::Ended));
+
+    wait_until(
+        || {
+            std::fs::read_to_string(daemon.machine_file())
+                .is_ok_and(|text| text.contains("first_step"))
+        },
+        "summary persistence",
+    );
+    let persisted = std::fs::read_to_string(daemon.machine_file()).unwrap();
+    for text in ["ciphertext", "second file", "cat a.txt", "INSTRUCTIONS"] {
+        assert!(!persisted.contains(text), "{text} is on disk");
+    }
+}
+
 #[test]
 fn synthetic_claude_decision_hook_allows_denies_and_requires_negotiated_feature() {
     use tty7_core::core::agent_session::{AgentSessionIdentity, WaitingKind};
