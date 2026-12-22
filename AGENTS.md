@@ -11,8 +11,12 @@ core library (`tty7-core`), the session daemon (`tty7-server`), the CLI
 - `main` is the trunk. Work on a branch and open pull requests against `main`
   of this fork (`gh pr create -R rickypin/tty7 -B main`). Never open pull
   requests against the upstream repository.
-- Pull requests are squash-merged once CI is green and someone other than the
-  author has reviewed them. Never force-push.
+- Pull requests are squash-merged once the required checks are green and someone
+  other than the author has reviewed them. Never force-push.
+- The macOS job is not a required check, since GitHub often has no runner for
+  it. After a merge, look at that job in the run on `main`, and fix a failure
+  before other work. Do not package a commit for the Mac until the job has
+  passed on it.
 
 ## Do not disturb live sessions
 
