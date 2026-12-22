@@ -2903,6 +2903,30 @@ impl DaemonPane {
         body: &str,
         sessions: Option<&Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
     ) -> Result<Option<crate::daemon::agent_sessions::PendingDecisionWait>, String> {
+        self.route_agent_report(pid, body, sessions, false)
+    }
+
+    /// A report about a subagent of a Codex, whose pane was found by the row the
+    /// subagent has or by the session the report names ([`codex_report_target`]).
+    /// It comes from Codex's shared server, so where that runs is no reason to
+    /// refuse it.
+    pub fn report_shared_subagent_event(
+        &self,
+        pid: u32,
+        body: &str,
+        sessions: Option<&Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
+    ) -> Result<(), String> {
+        self.route_agent_report(pid, body, sessions, true)
+            .map(|_| ())
+    }
+
+    fn route_agent_report(
+        &self,
+        pid: u32,
+        body: &str,
+        sessions: Option<&Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
+        from_shared_server: bool,
+    ) -> Result<Option<crate::daemon::agent_sessions::PendingDecisionWait>, String> {
         use crate::core::agent_hook_route::{
             ForegroundDetection, HookOwnershipInput, HookParseError, HookRoute, PaneHookFacts,
             launched_child_route, parse_hook_payload_checked, plan_hook_session, route_hook,
@@ -2948,7 +2972,7 @@ impl DaemonPane {
                     .map(|cwd| cwd.to_string_lossy().into_owned()),
             )
         };
-        if !inside && !owns_detached_report(reported_agent, running) {
+        if !inside && !from_shared_server && !owns_detached_report(reported_agent, running) {
             return Err(format!("process {pid} does not run in pane {}", self.id));
         }
 
@@ -2968,7 +2992,8 @@ impl DaemonPane {
         let pid_descends = payload
             .agent_pid
             .is_some_and(|agent_pid| crate::daemon::procinfo::descends_from(agent_pid, shell));
-        let matched_parent = if payload.agent == Some(crate::core::cli_agent::CLIAgent::Claude)
+        use crate::core::cli_agent::CLIAgent;
+        let matched_parent = if matches!(payload.agent, Some(CLIAgent::Claude | CLIAgent::Codex))
             && (payload.agent_id.is_some() || payload.launched.is_some())
         {
             payload.session_id.as_deref().and_then(|session_id| {
@@ -2977,7 +3002,13 @@ impl DaemonPane {
         } else {
             None
         };
-        let ownership = HookOwnershipInput::from_payload(&payload, pid_descends, matched_parent);
+        let mut ownership =
+            HookOwnershipInput::from_payload(&payload, pid_descends, matched_parent);
+        if payload.agent == Some(CLIAgent::Codex) {
+            ownership.known_parent = sessions
+                .and_then(|registry| registry.find_subagent(&payload))
+                .and_then(|row| row.parent);
+        }
         // Whoever the report is about, a subagent it says was launched gets its
         // name and task from it. This comes on top of the report's own effect.
         let describe_launched = || {
@@ -2989,9 +3020,12 @@ impl DaemonPane {
             }
             let child = launched_child_route(&facts, &ownership, launch);
             let host = crate::host::local::LocalHost::shared();
-            if let Err(error) =
-                registry.apply_hook_launch(&child, payload.agent_id.as_deref(), launch, &*host)
-            {
+            // One that names itself does not say who launched it.
+            let caller = payload
+                .agent_id
+                .as_deref()
+                .filter(|caller| *caller != launch.agent_id);
+            if let Err(error) = registry.apply_hook_launch(&child, caller, launch, &*host) {
                 log::debug!(
                     "pane {}: a launched subagent keeps the name it has: {error}",
                     self.id
@@ -3001,7 +3035,9 @@ impl DaemonPane {
         match route_hook(&facts, &ownership) {
             HookRoute::Ignore(_) => Ok(None),
             HookRoute::Child(child) => {
-                if broken || !alive {
+                // Codex's server goes on when the pane's process is gone, and so
+                // does a subagent that has a row there.
+                if (broken || !alive) && ownership.known_parent.is_none() {
                     return Ok(None);
                 }
                 let Some(registry) = sessions else {
@@ -3009,8 +3045,13 @@ impl DaemonPane {
                 };
                 let plan = plan_hook_session(&payload);
                 let host = crate::host::local::LocalHost::shared();
+                // Codex asks in its own window once the hook returns, and that
+                // window is the pane: holding the hook for an answer from here
+                // would only keep the question from showing up there.
+                let may_decide =
+                    payload.decision_via_hook && payload.agent != Some(CLIAgent::Codex);
                 let capabilities = crate::core::agent_session::SessionCapabilities {
-                    decision_via_hook: payload.decision_via_hook
+                    decision_via_hook: may_decide
                         && matches!(
                             payload.event,
                             crate::core::agent_hook_route::HookEventName::PermissionRequest
@@ -3034,7 +3075,16 @@ impl DaemonPane {
                     return Ok(None);
                 }
                 describe_launched();
-                if !payload.decision_via_hook {
+                // A turn that waits for its subagent says nothing itself, and is
+                // not given up on while the subagent does.
+                if payload.agent_id.is_some()
+                    && payload.session_id.is_some()
+                    && payload.session_id == facts.pane_session_id
+                    && let Ok(mut st) = self.state.lock()
+                {
+                    st.agent_clock.last_event = Some(std::time::Instant::now());
+                }
+                if !may_decide {
                     return Ok(None);
                 }
                 let session_id = child
@@ -5570,6 +5620,7 @@ mod tests {
             cwd: None,
             agent_pid_descends_from_shell: true,
             matched_virtual_session: None,
+            known_parent: None,
         };
         assert_eq!(
             route_hook(&facts, &first),
@@ -5578,8 +5629,28 @@ mod tests {
         );
     }
 
+    /// The rows of a machine whose one workspace has pane 1.
+    fn sessions_of_pane_one() -> (
+        tempfile::TempDir,
+        Arc<crate::core::machine::MachineStore>,
+        Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,
+    ) {
+        use crate::core::machine::{MACHINE_FILE, MachineStore, PaneSeed};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+        let tree = store
+            .workspace_create(None, Some("one".into()), None)
+            .unwrap();
+        store
+            .tab_create(tree.id, None, PaneSeed::bare(1), None, None)
+            .unwrap();
+        let sessions = crate::daemon::agent_sessions::AgentSessionRegistry::new(store.clone(), 60);
+        (dir, store, sessions)
+    }
+
     #[test]
-    fn child_hook_reports_do_not_touch_pane_agent_clock_or_session() {
+    fn child_hook_reports_are_a_sign_of_life_and_leave_the_pane_alone_otherwise() {
+        let (_dir, store, sessions) = sessions_of_pane_one();
         let pane = DaemonPane::spawn(
             1,
             Some(PathBuf::from("/")),
@@ -5602,26 +5673,29 @@ mod tests {
         );
         assert_eq!(pane.report_agent_event_routed(shell, &main, None), Ok(()));
         let before = {
-            let st = pane.state.lock().unwrap();
+            let mut st = pane.state.lock().unwrap();
+            assert!(st.agent_clock.last_event.take().is_some());
             (
                 st.agent_clock.generation,
-                st.agent_clock.last_event,
                 st.agent_pid,
                 st.agent,
                 st.agent_session.clone(),
             )
         };
-        assert!(before.1.is_some());
 
         let child = format!(
             r#"{{"v":1,"agent":"claude","event":"permission-request","session_id":"main","agent_id":"side-1","is_sidechain":true,"tool_name":"Bash","tool_summary":"do not touch parent","agent_pid":{shell}}}"#
         );
-        assert_eq!(pane.report_agent_event_routed(shell, &child, None), Ok(()));
+        assert_eq!(
+            pane.report_agent_event_routed(shell, &child, Some(&sessions)),
+            Ok(())
+        );
+        assert_eq!(store.machine().workspaces[0].agent_sessions.len(), 1);
         let after = {
             let st = pane.state.lock().unwrap();
+            assert!(st.agent_clock.last_event.is_some(), "a sign of life");
             (
                 st.agent_clock.generation,
-                st.agent_clock.last_event,
                 st.agent_pid,
                 st.agent,
                 st.agent_session.clone(),
@@ -5629,7 +5703,7 @@ mod tests {
         };
         assert_eq!(
             after, before,
-            "a child hook report must not change the parent pane's agent clock, pid, agent or session state"
+            "a child hook report must not change the parent pane's turn, pid, agent or session state"
         );
         pane.kill();
     }
@@ -5662,6 +5736,59 @@ mod tests {
         assert!(st.agent_session.is_none());
         assert_eq!(st.agent_clock.generation, 0);
         drop(st);
+        pane.kill();
+    }
+
+    #[test]
+    fn a_codex_subagent_is_a_sign_of_life_and_ends_its_row_in_a_pane_that_is_gone() {
+        use crate::core::agent_session::SessionPhase;
+        use crate::core::cli_agent::AgentStatus;
+
+        let (_dir, store, sessions) = sessions_of_pane_one();
+        let pane = DaemonPane::spawn(
+            1,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
+        let report = |event: &str, more: &str| {
+            let body =
+                format!(r#"{{"v":1,"agent":"codex","event":"{event}","session_id":"main"{more}}}"#);
+            pane.report_shared_subagent_event(shell, &body, Some(&sessions))
+                .unwrap();
+        };
+        let phase = || {
+            let machine = store.machine();
+            let rows = &machine.workspaces[0].agent_sessions;
+            assert_eq!(rows.len(), 1);
+            rows[0].phase
+        };
+
+        report("prompt-submit", "");
+        report("subagent-start", r#","agent_id":"a1""#);
+        pane.state.lock().unwrap().agent_clock.last_event = None;
+        report("tool-start", r#","agent_id":"a1","tool_name":"Bash""#);
+        {
+            let mut st = pane.state.lock().unwrap();
+            assert!(st.agent_clock.last_event.is_some());
+            let session = st.agent_session.as_ref().unwrap();
+            assert_eq!(session.status, AgentStatus::Working);
+            st.alive = false;
+        }
+        assert_eq!(phase(), SessionPhase::Running);
+        report("subagent-stop", r#","agent_id":"a1""#);
+        assert_eq!(phase(), SessionPhase::Ended);
         pane.kill();
     }
 

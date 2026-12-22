@@ -1,5 +1,5 @@
 use std::io;
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::core::agent_hook_route::HookLaunch;
@@ -289,8 +289,8 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
     };
     // `tool-start` is not an event of its own for Claude/Codex: it fires
     // before every tool call, and only the ones that ask the user something
-    // change the status. Pi reports tool activity through it for virtual
-    // sessions, leaving the pane status alone.
+    // change the status. A subagent's are for its own page, and Pi's for
+    // virtual sessions; those leave the pane's status alone.
     if event == "tool-start" {
         let payload = serde_json::from_str::<serde_json::Value>(stdin_json).ok();
         if let Some(tool) = payload
@@ -301,7 +301,7 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
         {
             return Some("question-asked");
         }
-        let claude_child = agent == "claude"
+        let subagent = matches!(agent, "claude" | "codex")
             && payload.as_ref().is_some_and(|payload| {
                 payload
                     .get("agent_id")
@@ -314,7 +314,7 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false)
             });
-        if matches!(agent, "pi" | "omp" | "prime-agent") || claude_child {
+        if matches!(agent, "pi" | "omp" | "prime-agent") || subagent {
             return Some("tool-start");
         }
         return None;
@@ -549,9 +549,52 @@ fn claude_launch(payload: &serde_json::Value) -> Option<HookLaunch> {
     .normalized()
 }
 
-/// What a Claude subagent hands back: its last message when it stops, or the
-/// report it passes to the tool that ends it.
-fn claude_reply(event: &str, payload: &serde_json::Value) -> Option<String> {
+/// The name Codex gave a subagent, for the subagent's own start. The start says
+/// which file the subagent's thread is recorded in, and the first line of that
+/// file who it is. The task is not to be had: Codex records it encrypted.
+fn codex_launch(payload: &serde_json::Value) -> Option<HookLaunch> {
+    let agent_id = payload_str(payload, &["agent_id"])?;
+    let first = first_line(Path::new(payload_str(payload, &["transcript_path"])?))?;
+    let meta = first.get("payload")?;
+    if payload_str(&first, &["type"]) != Some("session_meta")
+        || payload_str(meta, &["id"]) != Some(agent_id)
+    {
+        return None;
+    }
+    let spawn = meta
+        .pointer("/source/subagent/thread_spawn")
+        .unwrap_or(&serde_json::Value::Null);
+    let text = |key: &str| payload_str(meta, &[key]).or_else(|| payload_str(spawn, &[key]));
+    let name = text("agent_path")
+        .and_then(|path| path.rsplit('/').find(|part| !part.is_empty()))
+        .or_else(|| text("agent_nickname"))?;
+    HookLaunch {
+        agent_id: agent_id.to_string(),
+        name: Some(name.to_string()),
+        task: None,
+        running: true,
+    }
+    .normalized()
+}
+
+/// The first line of a JSON lines file. The instructions an agent runs with are
+/// in it, so it is long, but not without limit.
+fn first_line(path: &Path) -> Option<serde_json::Value> {
+    const MAX: u64 = 4 * 1024 * 1024;
+    // Opening a pipe would wait for whoever writes to it.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut line = Vec::new();
+    std::io::BufReader::new(std::fs::File::open(path).ok()?.take(MAX))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    serde_json::from_slice(&line).ok()
+}
+
+/// What a subagent hands back: its last message when it stops, or the report it
+/// passes to the tool that ends it.
+fn subagent_reply(event: &str, payload: &serde_json::Value) -> Option<String> {
     let text = match event {
         "subagent-stop" => payload_str(payload, &["last_assistant_message"])?,
         "tool-complete" if payload_str(payload, &["tool_name"])? == "SubagentHandback" => {
@@ -593,7 +636,10 @@ fn add_hook_child_fields(
             body["agent_id"] = serde_json::Value::String(agent_id);
         }
     }
-    if let Some(agent_type) = payload_str(payload, &["agent_type", "agentType"]) {
+    if let Some(agent_type) = payload_str(payload, &["agent_type", "agentType"])
+        // What Codex calls a subagent nobody gave a type.
+        .filter(|kind| agent != "codex" || *kind != "default")
+    {
         let agent_type = sanitize_single_line(agent_type, MAX_AGENT_SESSION_SUMMARY_BYTES);
         if !agent_type.is_empty() {
             body["agent_type"] = serde_json::Value::String(agent_type);
@@ -652,7 +698,7 @@ fn add_hook_child_fields(
     }
     // More about a subagent, for the page the user reads it on. The pane's own
     // agent shows all of this in the pane, so nothing of its is sent along.
-    if agent == "claude" {
+    if matches!(agent, "claude" | "codex") {
         let subagent = body.get("agent_id").is_some();
         if subagent
             && matches!(event, "tool-start" | "tool-complete" | TOOL_FAILED)
@@ -661,12 +707,17 @@ fn add_hook_child_fields(
         {
             body["call"] = call;
         }
-        if subagent && let Some(reply) = claude_reply(event, payload) {
+        if subagent && let Some(reply) = subagent_reply(event, payload) {
             body["reply"] = serde_json::Value::String(reply);
         }
-        // Whoever launched it: the pane's agent, or a subagent of its own.
-        if event == "tool-complete"
-            && let Some(launched) = claude_launch(payload)
+        // Claude's is told by whoever launched it, the pane's agent or a
+        // subagent of its own; Codex's by the subagent itself.
+        let launched = match (agent, event) {
+            ("claude", "tool-complete") => claude_launch(payload),
+            ("codex", "subagent-start") => codex_launch(payload),
+            _ => None,
+        };
+        if let Some(launched) = launched
             && let Ok(launched) = serde_json::to_value(launched)
         {
             body["launched"] = launched;
@@ -1950,6 +2001,8 @@ const CODEX_HOOK_EVENTS: &[(&str, &str)] = &[
     ("PermissionRequest", "permission-request"),
     ("PreToolUse", "tool-start"),
     ("PostToolUse", "tool-complete"),
+    ("SubagentStart", "subagent-start"),
+    ("SubagentStop", "subagent-stop"),
     ("Stop", "stop"),
 ];
 
@@ -2214,16 +2267,22 @@ fn hook_map_install(
         let Some(list) = entries.as_array_mut() else {
             continue;
         };
+        // It stays where it was: Codex knows a hook the user trusts by its place
+        // in the list, and that goes for the hooks of others behind it too.
+        let place = list
+            .iter()
+            .position(|matcher| marker_command(matcher, &marker).is_some());
         list.retain(|matcher| marker_command(matcher, &marker).is_none());
-        if agent.flat_hook_map() {
-            list.push(serde_json::json!({ "command": command }));
+        let entry = if agent.flat_hook_map() {
+            serde_json::json!({ "command": command })
         } else {
             let mut hook = serde_json::json!({ "type": "command", "command": command });
             if let Some(name) = agent.hook_entry_name() {
                 hook["name"] = serde_json::Value::String(name.to_string());
             }
-            list.push(serde_json::json!({ "hooks": [hook] }));
-        }
+            serde_json::json!({ "hooks": [hook] })
+        };
+        list.insert(place.unwrap_or(list.len()), entry);
     }
 
     target.write(path, serde_json::to_string_pretty(&root)?.as_bytes())
@@ -4218,14 +4277,179 @@ mod tests {
     }
 
     /// What the daemon reads from the report of a hook with this input.
-    fn claude_report(
+    fn report_of(
+        agent: &str,
         event: &str,
         payload: &serde_json::Value,
     ) -> crate::core::agent_hook_route::HookPayload {
         let payload = payload.to_string();
-        let event = effective_event("claude", event, &payload).expect("reported");
-        let body = build_hook_body("claude", event, &payload);
+        let event = effective_event(agent, event, &payload).expect("reported");
+        let body = build_hook_body(agent, event, &payload);
         crate::core::agent_hook_route::parse_hook_payload(body.as_bytes()).expect("parses")
+    }
+
+    fn claude_report(
+        event: &str,
+        payload: &serde_json::Value,
+    ) -> crate::core::agent_hook_route::HookPayload {
+        report_of("claude", event, payload)
+    }
+
+    /// Hooks as Codex 0.179 ran them, with other ids and paths: a subagent does
+    /// two things, is done, and gets more to do.
+    const CODEX_SUBAGENT_HOOKS: &str =
+        include_str!("../../tests/fixtures/agent_stream/codex_subagent_hooks.jsonl");
+    /// The start of the file that subagent's thread is recorded in.
+    const CODEX_SUBAGENT_ROLLOUT: &str =
+        include_str!("../../tests/fixtures/agent_stream/codex_subagent_rollout.jsonl");
+
+    #[test]
+    fn a_codex_subagent_says_its_name_what_it_does_and_what_it_answers() {
+        use crate::core::agent_session::ActivityCall;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("child.jsonl"), CODEX_SUBAGENT_ROLLOUT).unwrap();
+        // As JSON, for a path with backslashes in it.
+        let at = serde_json::to_string(&dir.path().display().to_string()).unwrap();
+        let hooks = CODEX_SUBAGENT_HOOKS.replace("@DIR@", at.trim_matches('"'));
+        let (mut calls, mut replies, mut named) = (Vec::new(), Vec::new(), Vec::new());
+        for line in hooks.lines() {
+            let hook: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (event, payload) = (hook["event"].as_str().unwrap(), &hook["payload"]);
+            let subagent = payload.get("agent_id").is_some();
+            let Some(effective) = effective_event("codex", event, &payload.to_string()) else {
+                assert!(event == "tool-start" && !subagent, "{line}");
+                continue;
+            };
+            let body = build_hook_body("codex", effective, &payload.to_string());
+            for secret in ["ciphertext", "hello world\\n", "INSTRUCTIONS"] {
+                assert!(!body.contains(secret), "{secret} in {body}");
+            }
+            let report = report_of("codex", event, payload);
+            assert_eq!(report.agent_id.is_some(), subagent);
+            assert_eq!(report.agent_type, None, "`default` says nothing");
+            named.extend(report.launched);
+            replies.extend(report.reply);
+            if let Some(call) = report.call {
+                calls.push((report.tool_summary.unwrap(), call));
+            }
+        }
+        assert_eq!(
+            named,
+            vec![HookLaunch {
+                agent_id: "01a00000-0000-7000-8000-00000000cccc".into(),
+                name: Some("first_step".into()),
+                task: None,
+                running: true,
+            }]
+        );
+        // Codex does not say whether a call failed, so neither does its report.
+        let call = |command: &str, id: &str| {
+            (
+                command.to_string(),
+                ActivityCall {
+                    id: Some(id.into()),
+                    ..ActivityCall::default()
+                },
+            )
+        };
+        assert_eq!(
+            calls,
+            vec![
+                call("cat a.txt", "call-3"),
+                call("cat a.txt", "call-3"),
+                call("cat missing.txt", "call-4"),
+                call("cat missing.txt", "call-4"),
+                call("cat b.txt", "call-6"),
+                call("cat b.txt", "call-6"),
+            ]
+        );
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[1], "`b.txt` returned `second file`.");
+    }
+
+    #[test]
+    fn a_codex_subagents_name_is_read_only_from_a_record_of_that_subagent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("child.jsonl");
+        let name_with = |record: &str| {
+            std::fs::write(&file, record).unwrap();
+            let start = serde_json::json!({
+                "session_id": "main",
+                "agent_id": "a1",
+                "agent_type": "reviewer",
+                "transcript_path": file,
+            });
+            let report = report_of("codex", "subagent-start", &start);
+            assert_eq!(report.agent_type.as_deref(), Some("reviewer"));
+            report.launched.and_then(|launched| launched.name)
+        };
+        let record = |meta: serde_json::Value| {
+            serde_json::json!({ "type": "session_meta", "payload": meta }).to_string()
+        };
+        let named = record(serde_json::json!({ "id": "a1", "agent_path": "/root/look/closer/" }));
+        assert_eq!(name_with(&named).as_deref(), Some("closer"));
+        // Only the first line counts, and it is enough without a newline too.
+        assert_eq!(
+            name_with(&format!("{named}\n{{\"cut off")).as_deref(),
+            Some("closer")
+        );
+        // Older or newer records may have it in the other place, or no path.
+        let nested = |more: serde_json::Value| {
+            record(serde_json::json!({
+                "id": "a1",
+                "source": { "subagent": { "thread_spawn": more } },
+            }))
+        };
+        assert_eq!(
+            name_with(&nested(serde_json::json!({ "agent_path": "/root/deep" }))).as_deref(),
+            Some("deep")
+        );
+        assert_eq!(
+            name_with(&nested(
+                serde_json::json!({ "agent_path": "/", "agent_nickname": "Huygens" })
+            ))
+            .as_deref(),
+            Some("Huygens")
+        );
+        for other in [
+            record(serde_json::json!({ "id": "a2", "agent_path": "/root/other" })),
+            record(serde_json::json!({ "agent_path": "/root/nobody" })),
+            record(serde_json::json!({ "id": "a1" })),
+            named.replace("session_meta", "response_item"),
+            format!("\n{named}"),
+            String::new(),
+            "not json".into(),
+        ] {
+            assert_eq!(name_with(&other), None, "{other}");
+        }
+
+        // The start is reported whatever becomes of the file.
+        for path in [
+            serde_json::json!(dir.path().join("missing.jsonl")),
+            serde_json::json!(dir.path()),
+            serde_json::json!(null),
+        ] {
+            let start = serde_json::json!({
+                "session_id": "main", "agent_id": "a1", "transcript_path": path,
+            });
+            let report = report_of("codex", "subagent-start", &start);
+            assert_eq!(report.agent_id.as_deref(), Some("a1"));
+            assert_eq!(report.launched, None, "{path}");
+        }
+    }
+
+    /// Nobody may ever write to a pipe, and Codex waits for its hooks.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_record_that_is_a_pipe_does_not_hold_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("child.jsonl");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(first_line(&pipe)));
+        let read = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(read.expect("it came back"), None);
     }
 
     #[test]
@@ -6856,6 +7080,42 @@ mod tests {
         }
     }
 
+    /// Codex trusts a hook by its event and its place there, so one that moves
+    /// has to be trusted again.
+    #[test]
+    fn an_update_leaves_every_codex_hook_at_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeRemote::shared();
+        let target = HookTarget::remote(&*host, dir.path().to_path_buf());
+        let path = HookAgent::Codex.target_path(&target);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        install_hooks(&target, HookAgent::Codex).unwrap();
+
+        // As an older tty7 left it, between two hooks of the user's.
+        let mut before: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hooks = before["hooks"].as_object_mut().unwrap();
+        hooks.remove("SubagentStart");
+        hooks.remove("SubagentStop");
+        let own = |command: &str| serde_json::json!({ "hooks": [{ "type": "command", "command": command }] });
+        let stop = hooks["Stop"].as_array_mut().unwrap();
+        stop.insert(0, own("say done"));
+        stop.push(own("afplay ding.aiff"));
+        std::fs::write(&path, before.to_string()).unwrap();
+        assert_eq!(hooks_state(&target, HookAgent::Codex), HooksState::Outdated);
+
+        install_hooks(&target, HookAgent::Codex).unwrap();
+        assert_eq!(
+            hooks_state(&target, HookAgent::Codex),
+            HooksState::Installed
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (event, list) in before["hooks"].as_object().unwrap() {
+            assert_eq!(&after["hooks"][event], list, "{event}");
+        }
+    }
+
     #[test]
     fn install_is_idempotent_and_preserves_user_hooks() {
         let dir = std::env::temp_dir().join(format!("tty7-hooks-test-{}", std::process::id()));
@@ -7427,6 +7687,8 @@ mod tests {
             for (hook, sentinel) in [
                 ("PermissionRequest", "permission-request"),
                 ("PreToolUse", "tool-start"),
+                ("SubagentStart", "subagent-start"),
+                ("SubagentStop", "subagent-stop"),
             ] {
                 assert!(
                     events.contains(&(hook, sentinel)),

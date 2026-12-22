@@ -545,6 +545,7 @@ mod tests {
             cwd: None,
             agent_pid_descends_from_shell: false,
             matched_virtual_session: None,
+            known_parent: None,
         };
         assert!(
             matches!(route_hook(&facts, &input), HookRoute::Child(_)),

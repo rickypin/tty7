@@ -34,7 +34,7 @@ use crate::core::agent_session_history::{
     AgentSessionHistorySettings, AgentSessionHistoryState, AgentSessionHistoryStore,
     HISTORY_DIR_NAME,
 };
-use crate::core::cli_agent::AgentStatus;
+use crate::core::cli_agent::{AgentStatus, CLIAgent};
 use crate::core::config::Config;
 use crate::core::group_key::{AutoKey, pinned_folder_for};
 use crate::core::machine::{
@@ -1021,7 +1021,7 @@ impl AgentSessionRegistry {
         inner.dedup.get(&normalized.dedup_key()).copied()
     }
 
-    /// Find the main virtual session a Claude subagent belongs under: a row
+    /// Find the main virtual session a subagent belongs under: a row
     /// whose external_id is the subagent's session_id and which is not itself a
     /// subagent row. Active rows win over ended/lost ones, then the newest.
     pub fn find_parent_session(&self, external_id: &str) -> Option<AgentSessionId> {
@@ -1029,27 +1029,67 @@ impl AgentSessionRegistry {
         if needle.is_empty() {
             return None;
         }
-        let machine = self.store.machine();
-        let mut candidates: Vec<&AgentSessionSummary> = machine
+        self.newest_row(|summary| {
+            summary.external_sub_id.is_none()
+                && summary
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim() == needle)
+        })
+        .map(|summary| summary.id)
+    }
+
+    /// The row of the subagent a report is about, in whatever pane that is: for
+    /// an agent whose reports do not say which pane they come from.
+    pub fn find_subagent(&self, payload: &HookPayload) -> Option<AgentSessionSummary> {
+        let session_id = payload.session_id.as_deref()?;
+        let sub_id = payload.agent_id.as_deref()?;
+        let agent = normalize_agent_key(&payload.agent_key);
+        self.newest_row(|summary| {
+            summary.external_sub_id.as_deref() == Some(sub_id)
+                && summary.external_id.as_deref() == Some(session_id)
+                && summary.agent == agent
+        })
+    }
+
+    /// A report about the subagent of a row, when no pane is there to take it.
+    pub fn report_to_row(&self, row: AgentSessionSummary, payload: &HookPayload, host: &dyn Host) {
+        let Some(parent) = row.parent else {
+            return;
+        };
+        let child = HookChildRoute {
+            parent,
+            agent: row.agent,
+            external_id: row.external_id,
+            external_sub_id: row.external_sub_id,
+            title: payload.agent_type.clone(),
+            cwd: payload.cwd.clone(),
+        };
+        if let Err(error) = self.apply_hook_child(&child, &plan_hook_session(payload), host) {
+            log::debug!("dropped a report about a subagent without a pane: {error}");
+        }
+    }
+
+    /// Of the rows that match, an active one before an ended or lost one, then
+    /// the newest.
+    fn newest_row(
+        &self,
+        matches: impl Fn(&AgentSessionSummary) -> bool,
+    ) -> Option<AgentSessionSummary> {
+        self.store
+            .machine()
             .workspaces
             .iter()
-            .flat_map(|workspace| workspace.agent_sessions.iter())
-            .filter(|summary| {
-                summary.external_sub_id.is_none()
-                    && summary
-                        .external_id
-                        .as_deref()
-                        .is_some_and(|id| id.trim() == needle)
+            .flat_map(|workspace| &workspace.agent_sessions)
+            .filter(|summary| matches(summary))
+            .min_by_key(|summary| {
+                (
+                    matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost),
+                    std::cmp::Reverse(summary.last_activity_at),
+                    summary.id,
+                )
             })
-            .collect();
-        candidates.sort_by_key(|summary| {
-            (
-                matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost),
-                std::cmp::Reverse(summary.last_activity_at),
-                summary.id,
-            )
-        });
-        candidates.first().map(|summary| summary.id)
+            .cloned()
     }
 
     /// Apply a confirmed child hook plan. Identity merging and the reducer's
@@ -1114,6 +1154,7 @@ impl AgentSessionRegistry {
     ) -> Result<(), AgentSessionError> {
         let by = Some(ReportedBy::Hook);
         let existing = inner.dedup.get(&identity.dedup_key()).copied();
+        let phase_of = |id| self.store.agent_session(id).map(|summary| summary.phase);
         match plan {
             HookSessionPlan::Ignore => Ok(()),
             HookSessionPlan::Start { kind_title } => self
@@ -1132,9 +1173,26 @@ impl AgentSessionRegistry {
                 events,
                 create_if_missing,
             } => {
-                let id = match existing {
-                    Some(id) => id,
-                    None if *create_if_missing => self.start_hook_child_locked(
+                // Only the start of a Codex subagent makes a row (`route_hook`).
+                // This one had a row, and it expired in the sweep just now.
+                if existing.is_none()
+                    && child.external_sub_id.is_some()
+                    && child.agent == CLIAgent::Codex.slug()
+                {
+                    return Ok(());
+                }
+                // What would create a row also wakes one that has ended or was
+                // lost. An agent waits for the hooks that report these, so one
+                // after the end is new work, unless this daemon hung meanwhile.
+                // Codex says nothing else when a subagent that was done gets
+                // more to do, and after a restart of this daemon nothing else
+                // says that a subagent is still at work.
+                let start = *create_if_missing
+                    && existing.and_then(phase_of).is_none_or(|phase| {
+                        matches!(phase, SessionPhase::Ended | SessionPhase::Lost)
+                    });
+                let id = if start {
+                    self.start_hook_child_locked(
                         inner,
                         identity,
                         child.title.as_deref(),
@@ -1143,8 +1201,11 @@ impl AgentSessionRegistry {
                         host,
                         now,
                         notifications,
-                    )?,
-                    None => return Ok(()),
+                    )?
+                } else if let Some(id) = existing {
+                    id
+                } else {
+                    return Ok(());
                 };
                 for event in events {
                     self.event_locked(inner, id, event.clone(), by, now, notifications)?;
@@ -1156,12 +1217,7 @@ impl AgentSessionRegistry {
                     return Ok(());
                 };
                 // A lost row takes no reply, and this one is not lost after all.
-                if reply.is_some()
-                    && self
-                        .store
-                        .agent_session(id)
-                        .is_some_and(|summary| summary.phase == SessionPhase::Lost)
-                {
+                if reply.is_some() && phase_of(id) == Some(SessionPhase::Lost) {
                     self.start_hook_child_locked(
                         inner,
                         identity,
@@ -2257,7 +2313,9 @@ impl AgentSessionRegistry {
             .iter()
             .flat_map(|workspace| workspace.agent_sessions.iter())
             .filter(|summary| {
-                summary.parent == Some(ParentRef::Pane { pane: pane_id })
+                // A subagent's row names the same session, and is not who asks.
+                summary.external_sub_id.is_none()
+                    && summary.parent == Some(ParentRef::Pane { pane: pane_id })
                     && normalize_agent_key(&summary.agent) == agent
                     && summary.external_id.as_deref().map(str::trim) == Some(external)
                     && !matches!(summary.phase, SessionPhase::Ended | SessionPhase::Lost)
@@ -3151,6 +3209,110 @@ mod tests {
         // Nothing is made up for one that was never seen, and is over.
         agents.launch("a2", None, "Gone", false);
         assert!(agents.rows("a2").is_empty());
+    }
+
+    /// Codex starts a subagent once: one that is done and gets more to do goes
+    /// straight on with its next call.
+    #[test]
+    fn a_new_call_wakes_a_subagent_that_was_over_and_the_end_of_one_does_not() {
+        let agents = Subagents::new();
+        agents.launch("a1", None, "Check the parser", true);
+        agents.tool("a1", "make");
+        agents.stop("a1", Some("done"));
+        assert_eq!(agents.row("a1").phase, SessionPhase::Ended);
+
+        // The end of a call can come late.
+        agents.apply(
+            42,
+            "a1",
+            HookSessionPlan::Events {
+                events: vec![AgentSessionEventKind::Activity {
+                    phase: ActivityPhase::End,
+                    tool: Some("Bash".into()),
+                    summary: "make".into(),
+                    call: None,
+                }],
+                create_if_missing: false,
+            },
+        );
+        assert_eq!(agents.row("a1").phase, SessionPhase::Ended);
+
+        agents.now.store(500, Ordering::SeqCst);
+        agents.tool("a1", "make install");
+        let row = agents.row("a1");
+        assert_eq!(row.phase, SessionPhase::Running);
+        assert_eq!(row.outcome, None);
+        assert_eq!(row.ended_at, None);
+        assert_eq!(row.title, "Check the parser", "it keeps its name");
+        assert!(agents.log("a1").task.is_some(), "and its task");
+        agents.stop("a1", Some("installed"));
+        let row = agents.row("a1");
+        assert_eq!(row.phase, SessionPhase::Ended);
+        assert_eq!(row.ended_at, Some(500));
+    }
+
+    /// The report finds the row, and the sweep before it is applied takes it.
+    #[test]
+    fn a_codex_subagent_whose_row_expired_gets_none_for_a_new_call() {
+        let agents = Subagents::new();
+        let report = |event: &str| {
+            let json = format!(
+                r#"{{"event":"{event}","agent":"codex","session_id":"main","agent_id":"a1"}}"#
+            );
+            crate::core::agent_hook_route::parse_hook_payload(json.as_bytes()).unwrap()
+        };
+        let child = HookChildRoute {
+            agent: "codex".into(),
+            ..Subagents::child(42, "a1")
+        };
+        let host = LocalHost::shared();
+        for event in ["subagent-start", "subagent-stop"] {
+            let plan = plan_hook_session(&report(event));
+            agents
+                .registry
+                .apply_hook_child(&child, &plan, &*host)
+                .unwrap();
+        }
+        agents.now.store(1_000_000, Ordering::SeqCst);
+        let call = report("tool-start");
+        let row = agents.registry.find_subagent(&call).expect("not swept yet");
+        agents.registry.report_to_row(row, &call, &*host);
+        assert!(agents.rows("a1").is_empty());
+    }
+
+    #[test]
+    fn a_question_of_the_panes_own_agent_does_not_go_to_a_subagent() {
+        let agents = Subagents::new();
+        agents.start("a1");
+        let asks = crate::core::agent_hook_route::parse_hook_payload(
+            br#"{"event":"permission-request","agent":"claude","session_id":"main",
+                "tool_name":"Bash","request_id":"r-1","decision_via_hook":true}"#,
+        )
+        .unwrap();
+        let wait = agents
+            .registry
+            .apply_pane_hook_decision(42, &asks, 99, &*LocalHost::shared())
+            .unwrap();
+        assert!(wait.is_none(), "the hook is not held");
+        assert_eq!(agents.row("a1").waiting, None);
+    }
+
+    #[test]
+    fn a_subagent_lost_in_a_restart_is_found_again_at_its_next_call() {
+        let mut agents = Subagents::new();
+        agents.launch("a1", None, "Check the parser", true);
+        agents.tool("a1", "make");
+        let id = agents.row("a1").id;
+        agents.store.flush();
+        agents.store = store_at(&agents._dir);
+        agents.registry = make_registry(Arc::clone(&agents.store), 60, Arc::clone(&agents.now));
+        assert_eq!(agents.row("a1").phase, SessionPhase::Lost);
+
+        agents.tool("a1", "make install");
+        let row = agents.row("a1");
+        assert_eq!(row.phase, SessionPhase::Running);
+        assert_eq!((row.id, row.lost_at), (id, None));
+        assert_eq!(row.title, "Check the parser");
     }
 
     #[test]

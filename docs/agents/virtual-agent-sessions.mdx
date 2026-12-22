@@ -43,8 +43,7 @@ keeps the existing pane/hook behavior.
 
 Out of scope for Phase 1–3: creating PTYs or TUIs for headless runs, injecting
 input or keystrokes, parsing full transcripts, storing a persistent event inbox,
-inter-session messaging (that belongs to `tty7-4bx`), and automatic Codex child
-discovery.
+and inter-session messaging (that belongs to `tty7-4bx`).
 
 ## Frozen decisions
 
@@ -61,7 +60,7 @@ settled here so Phase 1–3 implementers do not have to choose.
 | Workspace deletion | Deleting a workspace immediately removes its summaries and rings; it does not mark its virtual sessions `ended` and does not run TTL retention on them. | coordinator | 2026-12-16 |
 | Log storage and forwarding | Machine tree holds summaries only. Full events live only in the owning daemon's in-memory ring, are never persisted, pushed in `LayoutDelta`/events, or synced to mobile. A remote/peer client may one-hop forward `AgentSessionLog` (and receive summaries through `WorkspaceTree`/`LayoutDelta`) only when both sides declare `feature::AGENT_SESSIONS` across the authenticated host/peer boundary. Old peers without the feature get summaries only and are never sent the log request. The mobile gateway never forwards or exposes logs; `PROTOCOL_VERSION` stays 1. | user | 2026-12-16 |
 | Dialect version | Do not bump `CONTROL_VERSION` in this epic. New wire variants are gated by `feature::AGENT_SESSIONS` and both-side capability negotiation; the dialect bump and any migration are coordinated with `tty7-ttl.2` and merged there. | coordinator | 2026-12-16 |
-| Codex automatic hooks | Deferred until a real fixture proves pane/session ownership for Codex's shared app-server. Explicit `tty7 trace --agent codex` (or `--agent auto` resolving to codex) is the supported path. | user | 2026-12-16 |
+| Codex automatic hooks | On for Codex's subagents, whose reports name the session they belong to (routing rule 6; captured from Codex 0.179). A headless `codex exec` is still seen only through `tty7 trace --agent codex` (or `--agent auto` resolving to codex). Replaces the decision of 2026-12-16 to wait for a real fixture. | user | 2026-12-22 |
 | Trace agent/adapter selection | `--agent` accepts `auto`, `generic`, `pi`, `claude`, `codex`, or another slug. `pi`/`claude`/`codex` select the same-named adapter by default. `auto` detects `pi`/`claude`/`codex` from the wrapped command's basename/argv using the shared normalization rule, otherwise uses `generic`; an explicit `--adapter` overrides the choice. `auto` never fails or misreports: unknown or unparsable commands use `generic` and the summary `agent` key is the resolved slug or `generic`. | coordinator | 2026-12-16 |
 | Trace identity | Each `tty7 trace` invocation is one invocation-level row; a generated instance token keeps concurrent wrappers distinct unless the caller supplies `--instance` or passes `--external-id` without `--instance` (then the default instance is `None` and concurrent wrappers with the same key merge into one row). Adapter-discovered native ids enrich the same row. | coordinator | 2026-12-16 |
 | Resume gate | The "continue in a pane" action is enabled only for a local-workspace session that is `resumable`, has an `external_id`, and is in phase `ended` or `lost`. Every other state is disabled with a reason. | coordinator | 2026-12-16 |
@@ -649,9 +648,11 @@ subagents and nothing else:
 - `call`: an [`ActivityCall`](#normalized-events) for a tool report made by a
   subagent.
 - `reply` (≤8192 bytes): what a subagent handed back when it finished.
-- `launched`: `{agent_id, name, task, running}` in the report of a tool call that
-  launched a subagent, made by whoever launched it. `name` and `task` (≤8192
-  bytes) are the only two texts taken from that tool's input or result.
+- `launched`: `{agent_id, name, task, running}`. For Claude it is in the report
+  of the tool call that launched a subagent, made by whoever launched it; `name`
+  and `task` (≤8192 bytes) are the only two texts taken from that tool's input
+  or result. A Codex subagent reports its own, with its start and without a
+  task (see [the mapping](#generic-trace-and-hook-bridge-mapping)).
 
 They go to the daemon's socket only. The fallback that writes a report to the
 pane's terminal strips all three, and from a report with an `agent_id` the
@@ -666,9 +667,11 @@ Because the Pi/Claude hook templates and body fields change, bump the hooks
 outdated detection so an installed bridge from the previous template reports
 `Outdated` and reinstalls; template/state tests must pin that transition.
 Hooks never forward raw transcripts, `agent_end.messages`, `transcript_path`,
-raw `tool_input` JSON, tool output, or environment variables. Two parts of a
-tool's result are sent: the error of a subagent's failed call (≤512 bytes), and
-of a launch the fields of `launched`.
+raw `tool_input` JSON, tool output, or environment variables. They read a
+transcript in two cases: the end of Claude's at `Stop`, for the pane's readout,
+and the first line of a Codex subagent's own, for the name Codex gave it. Two
+parts of a tool's result are sent: the error of a subagent's failed call (≤512
+bytes), and of a launch the fields of `launched`.
 
 Routing rules:
 
@@ -710,8 +713,31 @@ Routing rules:
    confirmed descendant pid), create a virtual child. Ambiguous or missing
    evidence means **ignore**: never create a row from guesswork. Explicit
    `tty7 trace` remains the fallback.
-6. Codex's shared app-server reports are never used to create virtual children
-   in Phase 1–3; they retain the existing pane routing.
+6. Codex runs the hooks of all its sessions in one shared app-server, so
+   neither the hook's process nor its `$TTY7_PANE` says which pane a report is
+   about. The daemon finds the pane by the report's session
+   (`codex_report_target`), for a subagent as for the pane's own agent. A report
+   with an `agent_id` goes to the row that subagent has, in whatever pane, also
+   when that pane is gone. When it has none, its `SubagentStart` makes one: under
+   the virtual session with that `session_id` as `external_id`, or else under the
+   pane, if that `session_id` is the pane's current one. That takes a live pane:
+   the one that runs the session, or the one the hook names. Everything else with
+   an `agent_id` is acknowledged and dropped, never refused, since a refused
+   report goes to the terminal. Hooks from before `SubagentStart` was installed still report the
+   calls of a subagent; a row made from those would never end. So a subagent
+   whose row was dismissed or has expired gets none when it is given more to do.
+   Reports without an `agent_id`, and all of jcode's, keep the existing pane
+   routing.
+
+   Codex sends no second `SubagentStart` when a finished subagent gets more to
+   do. So a prompt, a tool start, or a permission request or question also
+   reattach a row that is `ended` or `lost`. This holds for every agent: it is
+   also how a subagent that outlives a daemon restart is found again. A late tool
+   end reattaches nothing.
+
+A subagent's report leaves the status of its pane alone. It does count as a sign
+of life: a turn that waits for a subagent is not given up on as stale while the
+subagent reports.
 
 ## Control protocol and feature negotiation
 
@@ -1199,9 +1225,10 @@ agent binaries are manual or `#[ignore]` verification.
 |---|---|---|---|
 | Pi `--mode json` (`tty7 trace --agent pi` or `--agent auto`) | JSONL stream adapter: session metadata, user prompt, tool start/end, assistant text, settled turn, errors; End from process exit | Read-only detail rendering | More Pi tool fields, direct input/permission via capability |
 | Claude `-p --output-format stream-json` with optional `--include-hook-events` (`tty7 trace --agent claude` or `--agent auto`) | Init/session metadata, prompts, assistant text, tool use/result, result/turn end, subagent events (`SubagentStart/Stop`, `agent_id`, `agent_type`, `CLAUDE_PID`, `isSidechain`), errors; End from process exit | Read-only detail rendering, nested subagent rows | Permission/question decisions through hooks; resume/fork history |
-| Codex `exec --json` (`tty7 trace --agent codex` or `--agent auto`) | Session/thread metadata, item start/completion → Activity/Reply, turn completion, errors; End from process exit | Read-only detail rendering | Automatic Codex hooks after fixture proves ownership; more item types |
+| Codex `exec --json` (`tty7 trace --agent codex` or `--agent auto`) | Session/thread metadata, item start/completion → Activity/Reply, turn completion, errors; End from process exit | Read-only detail rendering | More item types |
 | Generic `tty7 trace` (`--agent generic` or auto fallback) | Transparent wrapper: Start + End/outcome only, fail-open; manual events via `agent-session` | Works as fallback for any agent | Per-invocation input channel |
-| Hook bridge Pi/Claude (Phase 2c/2d) | Pi extension adds `mode`, `agent_pid` (`process.pid`), `before_agent_start`/prompt, `tool_execution_start` summary, `agent_settled` last reply, `session_shutdown`, `ui_prompt` waiting summary; Claude adds `SubagentStart/Stop`, `agent_id`, `agent_type`, and `CLAUDE_PID` fallback, and for its subagents the name, task, call facts (`PostToolUseFailure` included), and final reply; outdated detection bumps for template/field changes; daemon routes child vs pane, suppresses `TTY7_TRACED`, ignores ambiguous | Feeds sidebar/detail/notifications | Codex auto hook; richer capability decisions |
+| Hook bridge Codex | For its subagents `SubagentStart/Stop`, `agent_id`, the name, tool starts and ends with their call ids, permission requests, and final reply; no task, no nesting, and no word on whether a call failed | Feeds sidebar/detail/notifications | Nested subagents |
+| Hook bridge Pi/Claude (Phase 2c/2d) | Pi extension adds `mode`, `agent_pid` (`process.pid`), `before_agent_start`/prompt, `tool_execution_start` summary, `agent_settled` last reply, `session_shutdown`, `ui_prompt` waiting summary; Claude adds `SubagentStart/Stop`, `agent_id`, `agent_type`, and `CLAUDE_PID` fallback, and for its subagents the name, task, call facts (`PostToolUseFailure` included), and final reply; outdated detection bumps for template/field changes; daemon routes child vs pane, suppresses `TTY7_TRACED`, ignores ambiguous | Feeds sidebar/detail/notifications | Richer capability decisions |
 
 ### Pi `--mode json` mapping
 
@@ -1270,9 +1297,7 @@ is tolerated but never enters identity or events.
 
 Known limitations: `codex exec --json` does not reliably expose waiting or
 subagent identity; no Waiting is synthesized, and `resumable` requires a
-reported thread/session id. Automatic Codex hook discovery is deferred until a
-real fixture proves ownership through the shared app-server; `codex_report_target`
-routing for pane hooks remains unchanged.
+reported thread/session id.
 
 ### Generic trace and hook bridge mapping
 
@@ -1310,6 +1335,22 @@ routing for pane hooks remains unchanged.
     never depended on it.
   - `SubagentStop.last_assistant_message`, or the message a subagent passes to
     `SubagentHandback` → `Reply`, once.
+- What a Codex subagent's page is made of:
+  - `SubagentStart` → the row, and `launched` with the name. Codex tells nobody
+    the subagent's id when it launches one, so the name comes from the
+    subagent's own record: `transcript_path` is the file its thread is recorded
+    in, and the first line of it, a `session_meta`, says `agent_path`
+    (`/root/<name>`) or `agent_nickname`. Nothing after that line is looked at,
+    and only the name is taken from it, if its `id` is the `agent_id` of the
+    report.
+    The task is recorded encrypted, so there is none.
+  - `PreToolUse`/`PostToolUse` with an `agent_id` → `call` with `tool_use_id` and
+    `tool_input.description`. Codex does not report whether a call failed or how
+    long it took, so `failed` and `duration_ms` stay unknown.
+  - `PermissionRequest` with an `agent_id` → `Waiting` on the subagent's row, not
+    the pane. Codex asks in its own window when the hook returns, so the hook is
+    not held and the page has no buttons to answer with.
+  - `SubagentStop.last_assistant_message` → `Reply`.
 - Other agents fill in what their hooks report. The registry and the page treat a
   missing field as unknown and have no branch per agent; only the routing of a
   report to a row does.
@@ -1486,7 +1527,9 @@ Required automated coverage:
 - **Hook ownership and bridge**: pure-function table tests for every fallback
   branch (Unix foreground pid available, missing pid, unknown platform, Claude
   `agent_id`, `CLAUDE_PID` fallback, new session id, ambiguous report →
-  ignore, Codex → no virtual child, `TTY7_TRACED` → no report); Pi
+  ignore, `TTY7_TRACED` → no report); a captured run of Codex hooks through the
+  real hook binary in another pane than the session's, and Codex subagents of an
+  unknown session → ignore; Pi
   `ui_prompt` mapping to Waiting summary and `agent_settled` last-reply summary;
   Claude `launched`/`call`/`reply` built from each source event, absent for the
   pane's own agent where they are subagent-only, stripped from the terminal
@@ -1544,8 +1587,7 @@ Phase 4 (outside Phase 1–3, not to be guessed into the current implementation)
   no unbounded inbox files, 0600 if any local spool exists, default off).
 - **Resume/fork/history**: real resume/fork beyond opening a new pane,
   optional bounded local history (default off, 0600), and more agent adapters.
-- **More automatic discovery**: Codex automatic hooks only after real fixtures
-  prove ownership; additional agents' hook bridges.
+- **More automatic discovery**: additional agents' hook bridges.
 - **Optional mobile summary sync**: remote peer summary/log one-hop support is
   frozen in Phase 1–3, but mobile/gateway summary sync remains off by default
   and would require its own opt-in design and protocol change;

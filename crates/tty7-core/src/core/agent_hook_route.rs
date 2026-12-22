@@ -49,9 +49,10 @@ impl HookEventName {
     }
 }
 
-/// A subagent the reporting agent has just launched, as the result of the
-/// launching tool tells it. The subagent's own reports carry only its id and
-/// its type; its name and its task are known here alone.
+/// A subagent whose name and task a report knows. For Claude that is the result
+/// of the tool that launched it, reported by whoever used the tool: the
+/// subagent's own reports carry only its id and its type. A Codex subagent says
+/// its name itself when it starts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookLaunch {
     pub agent_id: String,
@@ -397,8 +398,10 @@ pub struct HookOwnershipInput {
     /// shell. False when the process is gone or the platform cannot inspect it.
     pub agent_pid_descends_from_shell: bool,
     /// Matching virtual session whose `external_id` is this report's
-    /// `session_id`, used to nest Claude subagents under a trace/main row.
+    /// `session_id`, used to nest a subagent under a trace/main row.
     pub matched_virtual_session: Option<AgentSessionId>,
+    /// What the row of the subagent the report names hangs under, if it has one.
+    pub known_parent: Option<ParentRef>,
 }
 
 impl HookOwnershipInput {
@@ -418,6 +421,7 @@ impl HookOwnershipInput {
             cwd: payload.cwd.clone(),
             agent_pid_descends_from_shell,
             matched_virtual_session,
+            known_parent: None,
         }
     }
 }
@@ -481,8 +485,13 @@ pub fn launched_child_route(
 ) -> HookChildRoute {
     HookChildRoute {
         parent: input
-            .matched_virtual_session
-            .map(|id| ParentRef::Session { id })
+            .known_parent
+            .clone()
+            .or_else(|| {
+                input
+                    .matched_virtual_session
+                    .map(|id| ParentRef::Session { id })
+            })
             .unwrap_or(ParentRef::Pane { pane: facts.pane }),
         agent: normalize_agent_key(&input.agent_key),
         external_id: input.session_id.clone(),
@@ -508,20 +517,40 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
     }
     let canonical = canonical.expect("checked above");
 
-    // Shared app-server agents retain the existing pane routing. Automatic
-    // Codex child attribution was evaluated for Phase 4c and stays disabled:
-    // Codex hooks carry a shared app-server session/thread identity and no
-    // per-pane ownership tuple verified against a real Codex runtime/fixture,
-    // so payload shape alone cannot prove that a report belongs to a child
-    // rather than the pane's own Codex. Explicit `tty7 trace --agent codex`
-    // (or `--agent auto` resolving to codex) remains the supported path; do
-    // not enable automatic attribution without a verified real fixture.
+    let child_cwd = || input.cwd.clone().or_else(|| facts.pane_cwd.clone());
+    let pane_parent = ParentRef::Pane { pane: facts.pane };
+
+    // Codex and jcode run their hooks in one server that all their sessions
+    // share, so neither the process nor its environment says whose a report is;
+    // the session does. A Codex subagent's report names the session of the
+    // agent the user talks to next to its own id, and belongs to the pane, or
+    // the virtual session, that is known to run that session. A subagent with a
+    // row keeps it when the pane goes on to another session (`/new`), or
+    // nothing would ever end that row. Only its start makes one: Codex runs a
+    // hook once the user trusts it, so from an older set of hooks the calls of a
+    // subagent come without its start and its end. Everything else is the
+    // pane's own.
+    if canonical == CLIAgent::Codex && input.agent_id.is_some() {
+        let in_pane = input.session_id.is_some() && input.session_id == facts.pane_session_id;
+        let starts = input.event == HookEventName::SubagentStart;
+        let parent = match (&input.known_parent, input.matched_virtual_session) {
+            (Some(parent), _) => parent.clone(),
+            (None, Some(id)) if starts => ParentRef::Session { id },
+            (None, None) if starts && in_pane => pane_parent,
+            _ => return HookRoute::Ignore(HookIgnoreReason::Ambiguous),
+        };
+        return HookRoute::Child(HookChildRoute {
+            parent,
+            agent: agent_key,
+            external_id: input.session_id.clone(),
+            external_sub_id: input.agent_id.clone(),
+            title: input.agent_type.clone(),
+            cwd: child_cwd(),
+        });
+    }
     if matches!(canonical, CLIAgent::Codex | CLIAgent::Jcode) {
         return HookRoute::Pane;
     }
-
-    let child_cwd = || input.cwd.clone().or_else(|| facts.pane_cwd.clone());
-    let pane_parent = ParentRef::Pane { pane: facts.pane };
 
     // Rule 3: Claude subagent identity wins over pane matching. A subagent's
     // session_id is the main session id, so it is also nested under the main
@@ -552,7 +581,7 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
         return HookRoute::Pane;
     }
 
-    // Only Claude and Pi-family processes can create hook-routed children.
+    // Of the others only Pi-family processes can create hook-routed children.
     if !matches!(
         canonical,
         CLIAgent::Claude | CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent
@@ -853,6 +882,7 @@ mod tests {
             cwd: None,
             agent_pid_descends_from_shell: false,
             matched_virtual_session: None,
+            known_parent: None,
         }
     }
 
@@ -1057,6 +1087,60 @@ mod tests {
             route_hook(&facts, &no_id),
             HookRoute::Ignore(HookIgnoreReason::SidechainWithoutId)
         );
+    }
+
+    #[test]
+    fn a_codex_subagent_belongs_to_the_pane_that_runs_its_session() {
+        let facts = facts(CLIAgent::Codex, "main", 100);
+        let mut sub = input("codex", HookEventName::SubagentStart, "main");
+        sub.agent_id = Some("thread-1".into());
+        let route = child(route_hook(&facts, &sub));
+        assert_eq!(route.parent, ParentRef::Pane { pane: 7 });
+        assert_eq!(route.agent, "codex");
+        assert_eq!(route.external_id.as_deref(), Some("main"));
+        assert_eq!(route.external_sub_id.as_deref(), Some("thread-1"));
+
+        let parent_id = AgentSessionId::new();
+        sub.matched_virtual_session = Some(parent_id);
+        assert_eq!(
+            child(route_hook(&facts, &sub)).parent,
+            ParentRef::Session { id: parent_id }
+        );
+
+        // Codex's shared server serves other windows and other programs too:
+        // a subagent of a session this pane is not known to run is not its own.
+        let mut foreign = input("codex", HookEventName::SubagentStart, "other");
+        foreign.agent_id = Some("thread-2".into());
+        foreign.agent_pid = Some(200);
+        foreign.agent_pid_descends_from_shell = true;
+        let ambiguous = HookRoute::Ignore(HookIgnoreReason::Ambiguous);
+        assert_eq!(route_hook(&facts, &foreign), ambiguous);
+        let mut unknown = foreign.clone();
+        unknown.session_id = None;
+        assert_eq!(route_hook(&facts, &unknown), ambiguous);
+        let fresh = PaneHookFacts {
+            pane_session_id: None,
+            ..facts.clone()
+        };
+        assert_eq!(route_hook(&fresh, &foreign), ambiguous);
+        assert_eq!(route_hook(&fresh, &unknown), ambiguous);
+
+        // One with a row keeps it, whatever session the pane runs now.
+        let elsewhere = ParentRef::Pane { pane: 8 };
+        foreign.event = HookEventName::SubagentStop;
+        assert_eq!(route_hook(&facts, &foreign), ambiguous);
+        foreign.known_parent = Some(elsewhere.clone());
+        assert_eq!(child(route_hook(&facts, &foreign)).parent, elsewhere);
+
+        // Hooks from before subagents had rows report the calls only. A row
+        // made from those would never end.
+        let mut call = input("codex", HookEventName::ToolStart, "main");
+        call.agent_id = Some("thread-3".into());
+        assert_eq!(route_hook(&facts, &call), ambiguous);
+
+        // What the pane's own Codex reports stays the pane's.
+        let own = input("codex", HookEventName::ToolComplete, "main");
+        assert_eq!(route_hook(&facts, &own), HookRoute::Pane);
     }
 
     #[test]

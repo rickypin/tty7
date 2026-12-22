@@ -1671,12 +1671,55 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         } => {
             let mut w = write_stream;
             let sessions = registry.agent_sessions();
-            let parsed_decision =
-                crate::core::agent_hook_route::parse_hook_payload_checked(event.as_bytes())
-                    .ok()
-                    .filter(|payload| payload.decision_via_hook);
+            use crate::core::agent_hook_route::{HookParseError, parse_hook_payload_checked};
+            use crate::core::agent_session::ParentRef;
+            let payload = parse_hook_payload_checked(event.as_bytes());
+            // An id too long to be kept: some subagent's, and not the pane's own.
+            let nobody = matches!(payload, Err(HookParseError::InvalidIdentity));
+            let payload = payload.ok();
+            let codex_subagent = payload.as_ref().filter(|payload| {
+                payload.agent == Some(crate::core::cli_agent::CLIAgent::Codex)
+                    && payload.agent_id.is_some()
+            });
+            let parsed_decision = payload.clone().filter(|payload| payload.decision_via_hook);
             let wants_decision = parsed_decision.is_some();
             let applied = match codex_report_pane(&registry, pane_id, &event) {
+                _ if nobody => Ok(None),
+                target if codex_subagent.is_some() => {
+                    let row = codex_subagent
+                        .zip(sessions.as_ref())
+                        .and_then(|(payload, sessions)| sessions.find_subagent(payload));
+                    // The pane of its row comes first: that one may run another
+                    // session by now.
+                    let pane = row
+                        .as_ref()
+                        .and_then(|row| match row.parent {
+                            Some(ParentRef::Pane { pane }) => registry.get(pane),
+                            _ => None,
+                        })
+                        .or_else(|| target.map(|(pane, _)| pane))
+                        .or_else(|| registry.get(pane_id));
+                    let taken = match pane {
+                        Some(pane) => pane
+                            .report_shared_subagent_event(pid, &event, sessions.as_ref())
+                            .map(|_| ()),
+                        None => Err(format!("no such pane {pane_id}")),
+                    };
+                    // Codex's server goes on when a pane is closed, and so does a
+                    // subagent that has a row there. An error would make the hook
+                    // write the report to the terminal, where it passes for one of
+                    // the pane's own agent.
+                    if let Err(error) = taken {
+                        match (row, codex_subagent, sessions.as_ref()) {
+                            (Some(row), Some(payload), Some(sessions)) => {
+                                let host = crate::host::local::LocalHost::shared();
+                                sessions.report_to_row(row, payload, &*host);
+                            }
+                            _ => log::debug!("dropped a report about a Codex subagent: {error}"),
+                        }
+                    }
+                    Ok(None)
+                }
                 Some((pane, parsed)) => {
                     let result = pane.apply_reported_agent_event(parsed);
                     let pending = if result.is_ok() && wants_decision {
