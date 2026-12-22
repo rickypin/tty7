@@ -657,7 +657,7 @@ subagents and are used for nothing else:
 - `background`: `{ids, at_ms}`, what Claude still has running in the background
   when a turn of its own ends, without its shells, monitors and MCP tasks, and
   when the hook got that list. Only ids: no description or command. Left out
-  when Claude does not say, or when an entry has no usable id.
+  when Claude does not say, or when one that belongs on it has no usable id.
 
 They go to the daemon's socket only. The fallback that writes a report to the
 pane's terminal strips all four, and from a report with an `agent_id` the
@@ -722,15 +722,18 @@ Routing rules:
      others.
 
    Only `starting` and `running` rows end this way: a `lost` one keeps its
-   history and expires. The last three end subagent rows only, and only those in
-   the pane that reports, since the same session can be open in another pane and
-   be at work there. A row that was heard of at or after `at_ms` is not ended by
-   that `background`: the report can arrive after that of a later launch. After a
-   daemon restart nothing says any more which rows run in the background, so
-   those wait for an empty list.
+   history and expires. The last three end subagent rows only, and only those
+   whose own reports come from the same pane, whatever they hang under: the same
+   session can be open in another pane and be at work there. A row that a hook
+   reported about less than 500 ms before `at_ms`, or later, is not ended by that
+   `background`: Claude makes the list before the hook runs, and the report can
+   arrive after that of a later launch. The daemon keeps the pane, the time, and
+   whether a row runs in the background in memory. After a restart the next
+   report tells the first two again, and nothing the third, so such a row waits
+   for an empty list.
 
    One that was ended too early is reattached by the start of its next tool call,
-   with an empty log.
+   with a new log.
 4. Otherwise, when Phase 2d foreground detection has a confirmed foreground
    agent pid: a payload `agent_pid` (Pi `process.pid`; Claude `CLAUDE_PID`
    fallback) equal to the pane's foreground agent pid, or a `session_id` equal

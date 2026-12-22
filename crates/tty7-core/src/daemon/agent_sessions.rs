@@ -258,12 +258,27 @@ struct SessionTask {
     launched: bool,
 }
 
+/// What the hooks of a subagent tell beside what its row shows. In memory only:
+/// after a restart they tell it again.
+struct HookTrail {
+    /// Where the last one ran, and so which agent speaks for the subagent.
+    pane: u64,
+    /// When it came.
+    at_ms: u64,
+    /// The launch said that the subagent runs in the background: for as long as
+    /// it does, the agent of its session lists it when a turn ends.
+    in_background: bool,
+}
+
+/// How much older than the hook's own idea of it a list of Claude's may be. The
+/// hook has to start before it can look at the time, and what it does not list
+/// may have been launched meanwhile.
+const BACKGROUND_LIST_LEEWAY_MS: u64 = 500;
+
 struct Inner {
     rings: HashMap<AgentSessionId, Vec<AgentSessionLogEntry>>,
     tasks: HashMap<AgentSessionId, SessionTask>,
-    /// Subagents whose launch said that they run in the background: for as long
-    /// as one does, the agent of its session lists it when a turn ends.
-    in_background: HashSet<AgentSessionId>,
+    hook_trails: HashMap<AgentSessionId, HookTrail>,
     /// Every row under its own key. A subagent that moved under the one that
     /// launched it is also under the key its own reports go on naming.
     dedup: HashMap<AgentSessionDedupKey, AgentSessionId>,
@@ -478,7 +493,7 @@ impl AgentSessionRegistry {
             inner: Mutex::new(Inner {
                 rings: HashMap::new(),
                 tasks: HashMap::new(),
-                in_background: HashSet::new(),
+                hook_trails: HashMap::new(),
                 dedup: HashMap::new(),
                 workspaces: HashMap::new(),
                 activity: HashMap::new(),
@@ -1063,6 +1078,7 @@ impl AgentSessionRegistry {
             return;
         };
         let child = HookChildRoute {
+            pane: None,
             parent,
             agent: row.agent,
             external_id: row.external_id,
@@ -1125,6 +1141,7 @@ impl AgentSessionRegistry {
         // by another hook process, comes before or after all of it.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.sweep_locked(&mut inner, now);
+        let key = identity.dedup_key();
         let result = self.hook_plan_locked(
             &mut inner,
             child,
@@ -1135,6 +1152,9 @@ impl AgentSessionRegistry {
             now,
             &mut notifications,
         );
+        if let Some(id) = inner.dedup.get(&key).copied() {
+            hook_trail(&mut inner, id, child, now);
+        }
         // Also after an error: what came before it in the report is in the log.
         if let Some((id, _)) = notifications.last() {
             self.persist_history_locked(&inner, *id);
@@ -1352,7 +1372,9 @@ impl AgentSessionRegistry {
                 &mut notifications,
             )?;
             inner.dedup.insert(reported_key, ack.id);
-            inner.in_background.insert(ack.id);
+            if let Some(trail) = hook_trail(&mut inner, ack.id, child, now) {
+                trail.in_background = true;
+            }
             if let Some(task) = task {
                 inner.tasks.insert(ack.id, task);
             }
@@ -1381,10 +1403,8 @@ impl AgentSessionRegistry {
                 "agent session identity collision",
             ));
         }
-        if launch.running {
-            inner.in_background.insert(id);
-        } else {
-            inner.in_background.remove(&id);
+        if let Some(trail) = hook_trail(&mut inner, id, child, now) {
+            trail.in_background = launch.running;
         }
         let new_task = task.filter(|task| inner.tasks.get(&id).is_none_or(|known| known != task));
         if summary != before || new_task.is_some() {
@@ -1416,8 +1436,9 @@ impl AgentSessionRegistry {
     /// else, and one that was interrupted may not report either.
     ///
     /// The same session can be open in another pane, and has subagents of its
-    /// own there. One that was heard of after the list was made is not over
-    /// either: it may have been launched since.
+    /// own there: only one whose reports come from this pane is meant. One that
+    /// was heard of after the list was made is not over either: it may have
+    /// been launched since.
     ///
     /// A subagent that another one waits for is at work and not on the list. So
     /// while anything is, only a subagent that would be there is over: one whose
@@ -1435,8 +1456,9 @@ impl AgentSessionRegistry {
         let mut notifications = Vec::new();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.sweep_locked(&mut inner, now);
-        let machine = self.store.machine();
-        let over: Vec<_> = machine
+        let over: Vec<_> = self
+            .store
+            .machine()
             .workspaces
             .iter()
             .flat_map(|workspace| &workspace.agent_sessions)
@@ -1444,12 +1466,16 @@ impl AgentSessionRegistry {
                 is_active(row.phase)
                     && row.agent == agent
                     && row.external_id.as_deref() == Some(session_id)
-                    && row.external_sub_id.as_ref().is_some_and(|sub_id| {
-                        background.is_empty()
-                            || !background.contains(sub_id) && inner.in_background.contains(&row.id)
-                    })
-                    && row.last_activity_at < at_ms
-                    && pane_above(&machine, row).is_none_or(|above| above == pane)
+                    && row
+                        .external_sub_id
+                        .as_ref()
+                        .zip(inner.hook_trails.get(&row.id))
+                        .is_some_and(|(sub_id, trail)| {
+                            trail.pane == pane
+                                && trail.at_ms.saturating_add(BACKGROUND_LIST_LEEWAY_MS) < at_ms
+                                && (background.is_empty()
+                                    || trail.in_background && !background.contains(sub_id))
+                        })
             })
             .map(|row| row.id)
             .collect();
@@ -2592,7 +2618,7 @@ fn remove_session_state(inner: &mut Inner, id: AgentSessionId) {
     cancel_pending_for_session_locked(inner, id);
     inner.rings.remove(&id);
     inner.tasks.remove(&id);
-    inner.in_background.remove(&id);
+    inner.hook_trails.remove(&id);
     inner.workspaces.remove(&id);
     inner.dedup.retain(|_, value| *value != id);
 }
@@ -2801,26 +2827,27 @@ fn validate_parent_exists(
     Ok(())
 }
 
-fn is_active(phase: SessionPhase) -> bool {
-    matches!(phase, SessionPhase::Starting | SessionPhase::Running)
+/// Note that a hook reported about this row, and give what is known from them.
+/// `None` when the report came through no pane.
+fn hook_trail<'a>(
+    inner: &'a mut Inner,
+    id: AgentSessionId,
+    child: &HookChildRoute,
+    now: u64,
+) -> Option<&'a mut HookTrail> {
+    let pane = child.pane?;
+    let trail = inner.hook_trails.entry(id).or_insert(HookTrail {
+        pane,
+        at_ms: now,
+        in_background: false,
+    });
+    trail.pane = pane;
+    trail.at_ms = now;
+    Some(trail)
 }
 
-/// The pane a row is in, however many rows are between them. `None` for one
-/// that is in no pane.
-fn pane_above(machine: &Machine, row: &AgentSessionSummary) -> Option<u64> {
-    let mut parent = row.parent.as_ref();
-    let mut seen = HashSet::new();
-    loop {
-        match parent? {
-            ParentRef::Pane { pane } => return Some(*pane),
-            ParentRef::Session { id } => {
-                if !seen.insert(*id) {
-                    return None;
-                }
-                parent = machine.agent_session(*id)?.parent.as_ref();
-            }
-        }
-    }
+fn is_active(phase: SessionPhase) -> bool {
+    matches!(phase, SessionPhase::Starting | SessionPhase::Running)
 }
 
 fn validate_parent_cycle(
@@ -3183,6 +3210,7 @@ mod tests {
 
         fn child(pane: u64, sub_id: &str) -> HookChildRoute {
             HookChildRoute {
+                pane: Some(pane),
                 parent: ParentRef::Pane { pane },
                 agent: "claude".into(),
                 external_id: Some("main".into()),
@@ -3387,7 +3415,7 @@ mod tests {
     fn the_end_of_a_turn_ends_the_subagents_that_nothing_runs_for_any_more() {
         let agents = Subagents::new();
         let says = |event: &str, session: &str, background: Option<&[&str]>| {
-            agents.main_says(42, event, session, background.map(|ids| (ids, 101)));
+            agents.main_says(42, event, session, background.map(|ids| (ids, 1_000)));
         };
         let phases = || ["a1", "a2", "a3"].map(|sub_id| agents.row(sub_id).phase);
         use SessionPhase::{Ended, Running};
@@ -3446,26 +3474,31 @@ mod tests {
     fn a_list_says_nothing_about_a_subagent_that_was_heard_of_since() {
         let agents = Subagents::new();
         let phases = || ["a1", "a2"].map(|sub_id| agents.row(sub_id).phase);
-        use SessionPhase::{Ended, Running, Starting};
+        let lists = |ids: &[&str], at_ms: u64| {
+            agents.main_says(42, "stop", "main", Some((ids, at_ms)));
+        };
+        const LEEWAY: u64 = BACKGROUND_LIST_LEEWAY_MS;
+        use SessionPhase::{Ended, Running};
 
+        // `a1` waits for `a2`, and then no longer: `a2` goes on in the
+        // background.
         agents.launch("a1", None, "a1", true);
         agents.tool("a1", "make");
+        agents.tool("a2", "make");
         agents.now.store(200, Ordering::SeqCst);
         agents.launch("a2", Some("a1"), "a2", true);
-        agents.main_says(42, "stop", "main", Some((&["a1"], 200)));
-        assert_eq!(phases(), [Running, Starting]);
-        agents.tool("a2", "make");
-        agents.main_says(42, "stop", "main", Some((&["a1"], 150)));
-        agents.main_says(42, "stop", "main", Some((&[], 100)));
         assert_eq!(phases(), [Running, Running]);
-
-        agents.main_says(42, "stop", "main", Some((&["a1"], 201)));
+        lists(&["a1"], 150);
+        lists(&["a1"], 200 + LEEWAY);
+        lists(&[], 100 + LEEWAY);
+        assert_eq!(phases(), [Running, Running]);
+        lists(&["a1"], 201 + LEEWAY);
         assert_eq!(phases(), [Running, Ended]);
 
         // Woken again, by a call that is later than the list.
-        agents.now.store(300, Ordering::SeqCst);
+        agents.now.store(2_000, Ordering::SeqCst);
         agents.tool("a2", "make install");
-        agents.main_says(42, "stop", "main", Some((&["a1"], 250)));
+        lists(&["a1"], 2_000);
         assert_eq!(phases(), [Running, Running]);
 
         // Nothing goes on under the id of a session that has ended.
@@ -3477,33 +3510,51 @@ mod tests {
     #[test]
     fn what_ends_in_one_pane_leaves_the_subagents_in_another_alone() {
         let agents = Subagents::new();
-        let phases = || ["a1", "a2"].map(|sub_id| agents.row(sub_id).phase);
-        use SessionPhase::{Ended, Running};
+        let phases = || ["a1", "a2", "a3"].map(|sub_id| agents.row(sub_id).phase);
+        use SessionPhase::{Ended, Running, Starting};
 
         agents.launch("a1", None, "a1", true);
         agents.tool("a1", "make");
-        agents.launch("a2", Some("a1"), "a2", true);
-        agents.tool("a2", "make");
-        let above = agents.row("a1").id;
-        assert_eq!(
-            agents.row("a2").parent,
-            Some(ParentRef::Session { id: above })
-        );
+        // What a row hangs under does not say where its reports come from.
+        let host = LocalHost::shared();
+        let nested = HookChildRoute {
+            parent: ParentRef::Session {
+                id: agents.row("a1").id,
+            },
+            ..Subagents::child(43, "a2")
+        };
+        let start = HookSessionPlan::Start { kind_title: None };
+        agents
+            .registry
+            .apply_hook_child(&nested, &start, &*host)
+            .unwrap();
+        // And nobody speaks for one that is reported through no pane.
+        let without = HookChildRoute {
+            pane: None,
+            ..Subagents::child(42, "a3")
+        };
+        agents
+            .registry
+            .apply_hook_child(&without, &start, &*host)
+            .unwrap();
+        assert_eq!(phases(), [Running, Starting, Starting]);
 
         for (event, background) in [
-            ("stop", Some((&["other"][..], 101))),
-            ("stop", Some((&[][..], 101))),
+            ("stop", Some((&["other"][..], 1_000))),
+            ("stop", Some((&[][..], 1_000))),
             ("session-end", None),
         ] {
-            agents.main_says(43, event, "main", background);
-            assert_eq!(phases(), [Running, Running], "{event}");
+            agents.main_says(44, event, "main", background);
+            assert_eq!(phases(), [Running, Starting, Starting], "{event}");
         }
+        agents.main_says(43, "stop", "main", Some((&[], 1_000)));
+        assert_eq!(phases(), [Running, Ended, Starting]);
         agents.main_says(42, "session-end", "main", None);
-        assert_eq!(phases(), [Ended, Ended]);
+        assert_eq!(phases(), [Ended, Ended, Starting]);
     }
 
     /// What tells that a subagent would be listed is the launch, with or
-    /// without a task in it.
+    /// without a task in it, before or after its first call.
     #[test]
     fn a_launch_without_a_task_still_says_that_a_subagent_is_in_the_background() {
         for launch_is_first in [true, false] {
@@ -3526,6 +3577,10 @@ mod tests {
                     )
                     .unwrap();
             };
+            let phase_after_a_list = || {
+                agents.main_says(42, "stop", "main", Some((&["other"], 1_000)));
+                agents.row("a1").phase
+            };
             if launch_is_first {
                 launch(true);
             }
@@ -3533,13 +3588,12 @@ mod tests {
             if !launch_is_first {
                 launch(true);
             }
+            assert_eq!(phase_after_a_list(), SessionPhase::Ended);
+
             // The latest launch counts.
+            agents.tool("a1", "make install");
             launch(false);
-            agents.main_says(42, "stop", "main", Some((&["other"], 101)));
-            assert_eq!(agents.row("a1").phase, SessionPhase::Running);
-            launch(true);
-            agents.main_says(42, "stop", "main", Some((&["other"], 101)));
-            assert_eq!(agents.row("a1").phase, SessionPhase::Ended);
+            assert_eq!(phase_after_a_list(), SessionPhase::Running);
         }
     }
 

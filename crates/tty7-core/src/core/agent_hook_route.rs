@@ -501,6 +501,9 @@ pub enum HookIgnoreReason {
 /// A child virtual session target built from a confirmed hook identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookChildRoute {
+    /// The pane the report comes from. What the row hangs under can be in
+    /// another one: a session that was resumed here may have its row there.
+    pub pane: Option<u64>,
     pub parent: ParentRef,
     pub agent: String,
     pub external_id: Option<String>,
@@ -548,6 +551,7 @@ pub fn launched_child_route(
     launch: &HookLaunch,
 ) -> HookChildRoute {
     HookChildRoute {
+        pane: Some(facts.pane),
         parent: input
             .known_parent
             .clone()
@@ -604,6 +608,7 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
             _ => return HookRoute::Ignore(HookIgnoreReason::Ambiguous),
         };
         return HookRoute::Child(HookChildRoute {
+            pane: Some(facts.pane),
             parent,
             agent: agent_key,
             external_id: input.session_id.clone(),
@@ -625,6 +630,7 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
             .map(|id| ParentRef::Session { id })
             .unwrap_or_else(|| pane_parent.clone());
         return HookRoute::Child(HookChildRoute {
+            pane: Some(facts.pane),
             parent,
             agent: "claude".to_string(),
             external_id: input.session_id.clone(),
@@ -694,6 +700,7 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
 
     if child_evidence {
         return HookRoute::Child(HookChildRoute {
+            pane: Some(facts.pane),
             parent: pane_parent,
             agent: agent_key,
             external_id: input.session_id.clone(),
@@ -1523,6 +1530,7 @@ mod tests {
     #[test]
     fn identity_normalization_reuses_phase_one_helpers() {
         let route = HookChildRoute {
+            pane: Some(1),
             parent: ParentRef::Pane { pane: 1 },
             agent: " Claude-Code ".into(),
             external_id: Some(" ext ".into()),

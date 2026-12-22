@@ -20,6 +20,9 @@ use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Longer than the daemon lets a list of Claude's be late.
+const LISTED_AFTER: Duration = Duration::from_millis(600);
+
 struct Daemon {
     child: Child,
     dir: tempfile::TempDir,
@@ -941,18 +944,95 @@ fn claude_subagents_that_never_report_their_end_do_not_stay_at_work() {
     claude.report(&call("inner"));
     let all = ["fg", "bg1", "bg2", "inner"];
     assert_eq!(phases(&all), [Ended, Running, Running, Running]);
+    std::thread::sleep(LISTED_AFTER);
     claude.report(&[turn_ends(&listed("bg2"))]);
     assert_eq!(phases(&all), [Ended, Ended, Running, Running]);
 
     // The same session in another pane, where nothing is left running.
     let mut other = PaneClaude::start(&daemon, &client, ws.id);
+    other.report(&call("own"));
+    let all = ["fg", "bg1", "bg2", "inner", "own"];
+    assert_eq!(phases(&all), [Ended, Ended, Running, Running, Running]);
+    std::thread::sleep(LISTED_AFTER);
+    other.report(&[turn_ends("")]);
+    assert_eq!(phases(&all), [Ended, Ended, Running, Running, Ended]);
     let session_ends = r#"{"session_id":"main-session","reason":"other"}"#;
-    other.report(&[turn_ends(""), ("session-end", session_ends.to_string())]);
-    assert_eq!(phases(&all), [Ended, Ended, Running, Running]);
+    other.report(&[("session-end", session_ends.to_string())]);
+    assert_eq!(phases(&all), [Ended, Ended, Running, Running, Ended]);
+
+    // The one that waited gets its answer.
+    let (event, answer) = returned("inner", "completed");
+    let answer = answer.replacen('{', r#"{"agent_id":"bg2","agent_type":"web-fetch","#, 1);
+    claude.report(&[(event, answer)]);
+    assert_eq!(phases(&all), [Ended, Ended, Running, Ended, Ended]);
+    let rows = sessions(&machine(&client));
+    let row = |id| by_external(&rows, "main-session", Some(id));
+    assert_eq!(
+        row("inner").parent,
+        Some(ParentRef::Session { id: row("bg2").id })
+    );
 
     // Only a shell is left.
+    std::thread::sleep(LISTED_AFTER);
     claude.report(&[turn_ends("")]);
-    assert_eq!(phases(&all), [Ended; 4]);
+    assert_eq!(phases(&all), [Ended; 5]);
+}
+
+/// Another agent ran a session of Claude's without a window, and that session
+/// has a row, in the pane of the agent. Resumed in a pane of its own, its
+/// subagents get their rows under that one. Whose they are is what their
+/// reports say, not what they hang under.
+#[test]
+fn the_subagents_of_a_resumed_session_end_with_the_pane_that_reports_them() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let mut elsewhere = PaneClaude::start(&daemon, &client, ws.id);
+    let main = client
+        .agent_session_start(AgentSessionReport::Start {
+            id: None,
+            identity: AgentSessionIdentity {
+                parent: Some(ParentRef::Pane {
+                    pane: elsewhere.pane,
+                }),
+                agent: "claude".into(),
+                external_id: Some("main-session".into()),
+                external_sub_id: None,
+                instance: None,
+            },
+            workspace: Some(ws.id),
+            title: Some("Without a window".into()),
+            cwd: None,
+            project_root: None,
+            group: None,
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        })
+        .expect("the row of the main session");
+    let mut claude = PaneClaude::start(&daemon, &client, ws.id);
+    let row = || {
+        let rows = sessions(&machine(&client));
+        by_external(&rows, "main-session", Some("a1")).clone()
+    };
+    let turn_ends = [(
+        "stop",
+        r#"{"session_id":"main-session","background_tasks":[]}"#.to_string(),
+    )];
+
+    claude.report(&[(
+        "tool-start",
+        r#"{"session_id":"main-session","agent_id":"a1","agent_type":"web-fetch",
+        "tool_name":"WebFetch","tool_use_id":"call-1",
+        "tool_input":{"url":"https://example.com","prompt":"The title?"}}"#
+            .to_string(),
+    )]);
+    assert_eq!(row().parent, Some(ParentRef::Session { id: main.id }));
+    std::thread::sleep(LISTED_AFTER);
+    elsewhere.report(&turn_ends);
+    assert_eq!(row().phase, SessionPhase::Running);
+    claude.report(&turn_ends);
+    assert_eq!(row().phase, SessionPhase::Ended);
 }
 
 /// The order in which Claude Code 2.1.355 reports around a `/clear`: a subagent
@@ -1010,6 +1090,8 @@ fn a_claude_subagent_that_outlives_a_clear_is_at_work_once() {
         call("tool-complete", "next-session", 1),
     ]);
     assert_eq!(phase("main-session"), SessionPhase::Ended);
+    // The end of a call makes no row.
+    assert_eq!(sessions(&machine(&client)).len(), 1);
 
     claude.report(&[call("tool-start", "next-session", 2)]);
     assert_eq!(phase("main-session"), SessionPhase::Ended);
