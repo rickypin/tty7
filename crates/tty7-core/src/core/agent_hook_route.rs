@@ -6,13 +6,14 @@
 //! registry, and calls [`route_hook`] regardless of the host platform so the
 //! non-Linux/macOS fallback path is exercised by ordinary unit tests too.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::agent_session::{
-    ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionInputError,
+    ActivityCall, ActivityPhase, AgentSessionEventKind, AgentSessionId, AgentSessionInputError,
     MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES, ParentRef, SessionOutcome, WaitingKind,
-    normalize_activity_summary, normalize_agent_key, normalize_prompt, normalize_request_id,
-    normalize_title, normalize_tool_name,
+    normalize_activity_summary, normalize_agent_key, normalize_prompt, normalize_reply,
+    normalize_request_id, normalize_task, normalize_title, normalize_tool_name,
 };
 use crate::core::cli_agent::{AgentPrompt, AgentPromptKind, AgentReadout, CLIAgent};
 
@@ -45,6 +46,53 @@ pub enum HookEventName {
 impl HookEventName {
     pub fn is_known(self) -> bool {
         !matches!(self, HookEventName::Unknown)
+    }
+}
+
+/// A subagent the reporting agent has just launched, as the result of the
+/// launching tool tells it. The subagent's own reports carry only its id and
+/// its type; its name and its task are known here alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookLaunch {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The subagent is still at work, so a missing row may be created for it.
+    /// One that ran in the foreground is over by the time the tool returns.
+    #[serde(default)]
+    pub running: bool,
+}
+
+impl HookLaunch {
+    /// Every text sanitized and clipped. `None` when the id breaks the identity
+    /// rules: it is never clipped, for the reason `agent_id` is not.
+    pub fn normalized(&self) -> Option<Self> {
+        if self.agent_id.trim().len() > HOOK_AGENT_ID_MAX_BYTES {
+            return None;
+        }
+        let agent_id = crate::core::agent_session::sanitize_single_line(
+            &self.agent_id,
+            HOOK_AGENT_ID_MAX_BYTES,
+        );
+        if agent_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            agent_id,
+            name: self
+                .name
+                .as_deref()
+                .map(normalize_title)
+                .filter(|name| !name.is_empty()),
+            task: self
+                .task
+                .as_deref()
+                .map(normalize_task)
+                .filter(|task| !task.trim().is_empty()),
+            running: self.running,
+        })
     }
 }
 
@@ -83,6 +131,11 @@ pub struct HookPayload {
     pub request_id: Option<String>,
     /// The hook bridge can wait for an allow/deny decision through this hook.
     pub decision_via_hook: bool,
+    /// What the host says about the tool call a tool report is about.
+    pub call: Option<ActivityCall>,
+    /// What the agent handed back, in full rather than as a summary.
+    pub reply: Option<String>,
+    pub launched: Option<HookLaunch>,
 }
 
 fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -262,6 +315,18 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         .get("decision_via_hook")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Additive objects: one that does not parse is left out, the report stays.
+    let call = value
+        .get("call")
+        .and_then(|call| ActivityCall::deserialize(call).ok())
+        .and_then(|call| call.normalized());
+    let launched = value
+        .get("launched")
+        .and_then(|launched| HookLaunch::deserialize(launched).ok())
+        .and_then(|launched| launched.normalized());
+    let reply = str_field(&value, &["reply"])
+        .map(normalize_reply)
+        .filter(|text| !text.trim().is_empty());
 
     Ok(HookPayload {
         agent_key,
@@ -285,6 +350,9 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         prompt,
         request_id,
         decision_via_hook,
+        call,
+        reply,
+        launched,
     })
 }
 
@@ -401,6 +469,28 @@ impl HookChildRoute {
 }
 
 use crate::core::agent_session::AgentSessionIdentity;
+
+/// The row the subagent a report launched belongs in. It hangs where the
+/// subagent's own reports put it: under the main virtual session when there is
+/// one, else under the pane. A launch by another subagent moves it from there
+/// (see `AgentSessionRegistry::apply_hook_launch`).
+pub fn launched_child_route(
+    facts: &PaneHookFacts,
+    input: &HookOwnershipInput,
+    launch: &HookLaunch,
+) -> HookChildRoute {
+    HookChildRoute {
+        parent: input
+            .matched_virtual_session
+            .map(|id| ParentRef::Session { id })
+            .unwrap_or(ParentRef::Pane { pane: facts.pane }),
+        agent: normalize_agent_key(&input.agent_key),
+        external_id: input.session_id.clone(),
+        external_sub_id: Some(launch.agent_id.clone()),
+        title: launch.name.clone(),
+        cwd: input.cwd.clone().or_else(|| facts.pane_cwd.clone()),
+    }
+}
 
 /// Platform-independent ownership routing. All fallbacks are explicit inputs,
 /// so the same tests run on every host OS.
@@ -551,14 +641,20 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookSessionPlan {
     /// `session-start` / `subagent-start`: resolve or (re)create the row.
-    Start { title: Option<String> },
+    /// `kind_title` is only what kind of agent it is, so it names a row that
+    /// has no name of its own and never replaces one.
+    Start { kind_title: Option<String> },
     /// Normalized events, optionally creating the row if it is missing.
     Events {
         events: Vec<AgentSessionEventKind>,
         create_if_missing: bool,
     },
-    /// End the row with this outcome; never creates a row.
-    End { outcome: SessionOutcome },
+    /// End the row with this outcome, after what it handed back; never creates
+    /// a row.
+    End {
+        outcome: SessionOutcome,
+        reply: Option<String>,
+    },
     /// Known/unknown sentinel with no virtual-session effect.
     Ignore,
 }
@@ -623,14 +719,14 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
 /// are already sanitized and clipped by [`parse_hook_payload`].
 pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
     match payload.event {
-        HookEventName::SessionStart => HookSessionPlan::Start { title: None },
+        HookEventName::SessionStart => HookSessionPlan::Start { kind_title: None },
         HookEventName::SubagentStart => {
-            let title = payload
+            let kind_title = payload
                 .agent_type
                 .as_deref()
                 .map(normalize_title)
                 .filter(|title| !title.is_empty());
-            HookSessionPlan::Start { title }
+            HookSessionPlan::Start { kind_title }
         }
         HookEventName::PromptSubmit => HookSessionPlan::Events {
             events: vec![AgentSessionEventKind::Prompt {
@@ -649,6 +745,7 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
                     phase: ActivityPhase::Start,
                     tool: payload.tool_name.clone(),
                     summary,
+                    call: payload.call.clone(),
                 }],
                 create_if_missing: true,
             }
@@ -659,12 +756,18 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
                 .clone()
                 .or_else(|| payload.summary.clone())
                 .unwrap_or_default();
+            let mut events = vec![AgentSessionEventKind::Activity {
+                phase: ActivityPhase::End,
+                tool: payload.tool_name.clone(),
+                summary,
+                call: payload.call.clone(),
+            }];
+            // A tool whose call is the agent handing its result back.
+            if let Some(text) = payload.reply.clone() {
+                events.push(AgentSessionEventKind::Reply { text });
+            }
             HookSessionPlan::Events {
-                events: vec![AgentSessionEventKind::Activity {
-                    phase: ActivityPhase::End,
-                    tool: payload.tool_name.clone(),
-                    summary,
-                }],
+                events,
                 create_if_missing: false,
             }
         }
@@ -705,6 +808,7 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
         }
         HookEventName::SessionEnd | HookEventName::SubagentStop => HookSessionPlan::End {
             outcome: SessionOutcome::Unknown,
+            reply: payload.reply.clone(),
         },
         HookEventName::UiPromptEnd => {
             // Bridge contract: the Pi bridge implements `ui_prompt_end` by
@@ -828,6 +932,66 @@ mod tests {
         assert!(long.summary.unwrap().len() <= MAX_AGENT_SESSION_SUMMARY_BYTES);
         assert!(long.tool_summary.is_some());
         assert!(long.is_sidechain, "canonical snake_case wins");
+    }
+
+    #[test]
+    fn what_a_report_adds_about_a_call_or_a_launch_is_read_leniently() {
+        let read = |fields: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "event": "tool-complete",
+                "agent": "claude",
+                "session_id": "main",
+                "agent_id": "a1",
+                "tool_name": "Bash",
+                "tool_summary": "make",
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            parse_hook_payload(body.to_string().as_bytes()).expect("the report stays")
+        };
+        let report = read(serde_json::json!({
+            "call": { "id": "t1", "failed": true, "error": "no\u{1b}[31m rule", "new": 1 },
+            "reply": "line one\nline two",
+        }));
+        let call = report.call.clone().unwrap();
+        assert_eq!(call.error.as_deref(), Some("no rule"));
+        assert_eq!(
+            plan_hook_session(&report),
+            HookSessionPlan::Events {
+                events: vec![
+                    AgentSessionEventKind::Activity {
+                        phase: ActivityPhase::End,
+                        tool: Some("Bash".into()),
+                        summary: "make".into(),
+                        call: Some(call),
+                    },
+                    AgentSessionEventKind::Reply {
+                        text: "line one\nline two".into()
+                    },
+                ],
+                create_if_missing: false,
+            }
+        );
+        // A field of another shape is left out and takes nothing with it.
+        let odd = read(serde_json::json!({
+            "call": "t1",
+            "reply": { "text": "x" },
+            "launched": { "name": "no id" },
+        }));
+        assert_eq!((odd.call, odd.reply, odd.launched), (None, None, None));
+
+        let launch = read(serde_json::json!({
+            "launched": { "agent_id": "a2", "task": "Look into it\nand report" },
+        }))
+        .launched
+        .unwrap();
+        assert_eq!(launch.task.as_deref(), Some("Look into it\nand report"));
+        assert_eq!(
+            launch.name, None,
+            "the task stays in memory, a name does not"
+        );
+        assert!(!launch.running, "only a launch that says so is running");
     }
 
     #[test]
@@ -1096,7 +1260,8 @@ mod tests {
         assert_eq!(
             plan_hook_session(&ended),
             HookSessionPlan::End {
-                outcome: SessionOutcome::Unknown
+                outcome: SessionOutcome::Unknown,
+                reply: None,
             }
         );
 

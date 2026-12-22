@@ -1803,6 +1803,7 @@ mod tests {
                     assert_eq!(*seen_id, id);
                     let n = (counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) as u64;
                     ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                        task: None,
                         id,
                         revision: n,
                         entries: vec![AgentSessionLogEntry {

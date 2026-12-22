@@ -39,9 +39,13 @@ pub const MAX_AGENT_SESSIONS_PER_DAEMON: usize = 256;
 pub const MAX_AGENT_SESSION_TITLE_CHARS: usize = 120;
 pub const MAX_AGENT_SESSION_PROMPT_BYTES: usize = 4096;
 pub const MAX_AGENT_SESSION_REPLY_BYTES: usize = 8192;
+/// The task a session was given. Kept beside the log ring, not in it: it is
+/// the oldest thing there is, and would be the first to be evicted.
+pub const MAX_AGENT_SESSION_TASK_BYTES: usize = 8192;
 pub const MAX_AGENT_SESSION_SUMMARY_BYTES: usize = 512;
 pub const MAX_AGENT_SESSION_TOOL_CHARS: usize = 100;
 pub const MAX_AGENT_SESSION_REQUEST_ID_CHARS: usize = 128;
+pub const MAX_AGENT_SESSION_CALL_ID_CHARS: usize = 128;
 pub const MAX_AGENT_SESSION_EXTERNAL_ID_BYTES: usize = 256;
 pub const MAX_AGENT_SESSION_EXTERNAL_SUB_ID_BYTES: usize = 256;
 pub const MAX_AGENT_SESSION_INSTANCE_BYTES: usize = 128;
@@ -341,6 +345,46 @@ pub enum ActivityPhase {
     End,
 }
 
+/// What a host says about one tool call beyond its name and summary. Hosts
+/// differ in how much they say, so every field may be missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCall {
+    /// The host's id for the call, the same at its start and at its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What the agent says the call is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// On an end: whether the call failed. Missing when the host does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+impl ActivityCall {
+    /// Every text sanitized and clipped. `None` once nothing is left.
+    pub fn normalized(&self) -> Option<Self> {
+        let text = |value: &Option<String>, clip: fn(&str) -> String| {
+            value.as_deref().map(clip).filter(|text| !text.is_empty())
+        };
+        let call = Self {
+            // Dropped when too long: cut, it could be another call's.
+            id: text(&self.id, |id| {
+                sanitize_single_line_chars(id, MAX_AGENT_SESSION_CALL_ID_CHARS + 1)
+            })
+            .filter(|id| id.chars().count() <= MAX_AGENT_SESSION_CALL_ID_CHARS),
+            description: text(&self.description, normalize_activity_summary),
+            failed: self.failed,
+            error: text(&self.error, normalize_error_message),
+            duration_ms: self.duration_ms,
+        };
+        (call != Self::default()).then_some(call)
+    }
+}
+
 /// The exact eight-variant normalized event vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -355,6 +399,8 @@ pub enum AgentSessionEventKind {
         tool: Option<String>,
         #[serde(default)]
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<ActivityCall>,
     },
     Waiting {
         #[serde(rename = "waiting_kind")]
@@ -579,11 +625,28 @@ pub fn normalize_title(input: &str) -> String {
 }
 
 pub fn normalize_prompt(input: &str) -> String {
-    sanitize_multiline(input, MAX_AGENT_SESSION_PROMPT_BYTES)
+    clip_with_mark(input, MAX_AGENT_SESSION_PROMPT_BYTES)
 }
 
 pub fn normalize_reply(input: &str) -> String {
-    sanitize_multiline(input, MAX_AGENT_SESSION_REPLY_BYTES)
+    clip_with_mark(input, MAX_AGENT_SESSION_REPLY_BYTES)
+}
+
+/// The task a session was given, sanitized and clipped.
+pub fn normalize_task(input: &str) -> String {
+    clip_with_mark(input, MAX_AGENT_SESSION_TASK_BYTES)
+}
+
+/// Multi-line text cut to `max_bytes`, with a mark where it was cut so that a
+/// reader does not take the part for the whole.
+fn clip_with_mark(input: &str, max_bytes: usize) -> String {
+    const MARK: &str = "\n…";
+    let whole = sanitize_multiline(input, usize::MAX);
+    if whole.len() <= max_bytes {
+        return whole;
+    }
+    let kept = truncate_utf8_bytes(&whole, max_bytes.saturating_sub(MARK.len()));
+    format!("{}{MARK}", kept.trim_end())
 }
 
 pub fn normalize_activity_summary(input: &str) -> String {
@@ -694,10 +757,12 @@ pub fn normalize_agent_session_event(event: &AgentSessionEventKind) -> AgentSess
             phase,
             tool,
             summary,
+            call,
         } => AgentSessionEventKind::Activity {
             phase: *phase,
             tool: tool.as_deref().map(normalize_tool_name),
             summary: normalize_activity_summary(summary),
+            call: call.as_ref().and_then(ActivityCall::normalized),
         },
         AgentSessionEventKind::Waiting {
             kind,
@@ -1016,7 +1081,7 @@ fn leave_starting(summary: &mut AgentSessionSummary, at_ms: u64) {
     }
 }
 
-fn title_is_unset(summary: &AgentSessionSummary) -> bool {
+pub(crate) fn title_is_unset(summary: &AgentSessionSummary) -> bool {
     let title = summary.title.trim();
     title.is_empty() || title == default_agent_session_title(&summary.agent)
 }
@@ -1086,11 +1151,17 @@ fn apply_event_kind(
             phase,
             tool,
             summary: summary_text,
+            call,
         } => {
             leave_starting(summary, at_ms);
             summary.status = AgentStatus::Working;
             summary.waiting = None;
-            summary.current = activity_current(tool.as_deref(), &summary_text);
+            // What the agent says a call is for reads better than its command.
+            let doing = call
+                .as_ref()
+                .and_then(|call| call.description.as_deref())
+                .unwrap_or(&summary_text);
+            summary.current = activity_current(tool.as_deref(), doing);
             append_agent_session_log_entry(
                 log,
                 at_ms,
@@ -1098,6 +1169,7 @@ fn apply_event_kind(
                     phase,
                     tool,
                     summary: summary_text,
+                    call,
                 },
             );
             finish_applied(summary, at_ms, reported_by, false)
@@ -1290,6 +1362,41 @@ mod tests {
         let mut log = Vec::new();
         append_agent_session_log_entry(&mut log, at_ms, AgentSessionEventKind::Start);
         log
+    }
+
+    #[test]
+    fn a_call_keeps_what_was_reported_and_never_a_shortened_id() {
+        let call = |id: String| {
+            ActivityCall {
+                id: Some(id),
+                error: Some("x".repeat(MAX_AGENT_SESSION_SUMMARY_BYTES * 2)),
+                ..ActivityCall::default()
+            }
+            .normalized()
+            .unwrap()
+        };
+        let longest = "é".repeat(MAX_AGENT_SESSION_CALL_ID_CHARS);
+        assert_eq!(call(longest.clone()).id.as_deref(), Some(longest.as_str()));
+        let over = call(format!("{longest}1"));
+        assert_eq!(over.id, None, "cut, it would be the id of another call");
+        assert_eq!(over.error.unwrap().len(), MAX_AGENT_SESSION_SUMMARY_BYTES);
+        let empty = ActivityCall {
+            id: Some(" \u{1b}[0m".into()),
+            description: Some(String::new()),
+            ..ActivityCall::default()
+        };
+        assert_eq!(empty.normalized(), None);
+    }
+
+    #[test]
+    fn a_text_that_was_cut_says_so() {
+        assert_eq!(clip_with_mark("one\ntwo", 7), "one\ntwo");
+        // The mark is part of the limit, and no character is cut in half.
+        assert_eq!(clip_with_mark("ab长长长", 8), "ab\n…");
+        let long = normalize_task(&"长".repeat(MAX_AGENT_SESSION_TASK_BYTES));
+        assert!(long.len() <= MAX_AGENT_SESSION_TASK_BYTES);
+        assert!(long.ends_with("长\n…"));
+        assert_eq!(normalize_task(&long), long, "cut once, not at every step");
     }
 
     #[test]
@@ -1501,6 +1608,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".to_string()),
                     summary: "cargo test".to_string(),
+                    call: None,
                 },
                 serde_json::json!({
                     "kind":"activity",
@@ -1514,6 +1622,7 @@ mod tests {
                     phase: ActivityPhase::End,
                     tool: None,
                     summary: "exit 0".to_string(),
+                    call: None,
                 },
                 serde_json::json!({
                     "kind":"activity",
@@ -1669,14 +1778,16 @@ mod tests {
 
         let prompt = format!("{}é", "a".repeat(MAX_AGENT_SESSION_PROMPT_BYTES - 1));
         let clipped = normalize_prompt(&prompt);
-        assert_eq!(clipped.len(), MAX_AGENT_SESSION_PROMPT_BYTES - 1);
-        assert!(clipped.is_char_boundary(clipped.len()));
+        assert_eq!(clipped.len(), MAX_AGENT_SESSION_PROMPT_BYTES);
+        assert!(clipped.ends_with("a\n…"));
 
         let reply = "😀".repeat(3000);
         let clipped = normalize_reply(&reply);
-        assert!(clipped.len() <= MAX_AGENT_SESSION_REPLY_BYTES);
-        assert!(clipped.is_char_boundary(clipped.len()));
-        assert_eq!(clipped, "😀".repeat(MAX_AGENT_SESSION_REPLY_BYTES / 4));
+        assert_eq!(
+            clipped,
+            "😀".repeat(MAX_AGENT_SESSION_REPLY_BYTES / 4 - 1) + "\n…",
+            "cut between two characters, with room for the mark"
+        );
 
         let title = normalize_title(&"é".repeat(200));
         assert_eq!(title.chars().count(), MAX_AGENT_SESSION_TITLE_CHARS);
@@ -1862,6 +1973,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".to_string()),
                     summary: format!("step {i}"),
+                    call: None,
                 },
             );
         }
@@ -2057,6 +2169,7 @@ mod tests {
                 phase: ActivityPhase::Start,
                 tool: Some("Bash".to_string()),
                 summary: "cargo test".to_string(),
+                call: None,
             },
             2_000,
             None,
@@ -2075,6 +2188,7 @@ mod tests {
                 phase: ActivityPhase::End,
                 tool: Some("Read".to_string()),
                 summary: "   ".to_string(),
+                call: None,
             },
             2_100,
             None,
@@ -2088,6 +2202,7 @@ mod tests {
                 phase: ActivityPhase::End,
                 tool: None,
                 summary: String::new(),
+                call: None,
             },
             2_200,
             None,
@@ -2102,6 +2217,7 @@ mod tests {
                 phase: ActivityPhase::Start,
                 tool: Some("Edit".to_string()),
                 summary: "src/lib.rs".to_string(),
+                call: None,
             },
             2_300,
             None,
@@ -2290,6 +2406,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".to_string()),
                     summary: "ls".to_string(),
+                    call: None,
                 },
                 AgentStatus::Working,
                 None,
@@ -2437,6 +2554,7 @@ mod tests {
                 phase: ActivityPhase::Start,
                 tool: None,
                 summary: "next".to_string(),
+                call: None,
             },
             3_000,
             None,
@@ -2680,6 +2798,7 @@ mod tests {
                     phase: ActivityPhase::Start,
                     tool: Some("Bash".to_string()),
                     summary: "s".to_string(),
+                    call: None,
                 },
                 AgentSessionEventKind::Waiting {
                     kind: WaitingKind::Permission,
@@ -2747,6 +2866,7 @@ mod tests {
                 phase: ActivityPhase::Start,
                 tool: Some(format!("\x1b[31m{}\x1b[0m", "t".repeat(200))),
                 summary: format!("{}\nrest", "s".repeat(600)),
+                call: None,
             },
             2_000,
             None,

@@ -2265,6 +2265,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionWaitingKindInput => "输入",
         L10nKey::AgentSessionWaitingKindOther => "其他",
         L10nKey::AgentSessionDetails => "详情",
+        L10nKey::AgentSessionTask => "任务",
         L10nKey::AgentSessionParent => "父级",
         L10nKey::AgentSessionParentPane => "窗格 %{pane}",
         L10nKey::AgentSessionParentSession => "会话 {id}",

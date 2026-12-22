@@ -190,14 +190,14 @@ Field rules:
 | `workspace` | `WorkspaceId` | Existing workspace id; must exist. Immutable after creation. |
 | `parent` | `Option<ParentRef>` | `None` is a root virtual session; absent in JSON when `None`. |
 | `agent` | `String` | Normalized adapter key, not a closed enum. Shared normalization rule: trim, ASCII-lowercase; if the result equals a canonical `CLIAgent::slug()` or one of that agent's `aliases()`, store the canonical slug (`claude-code` → `claude`, `codex-cli` → `codex`, `cursor-agent` → `cursor`, `agy` → `antigravity`, `qoder` → `qodercli`, …); otherwise keep the unknown key up to 64 UTF-8 bytes with no control characters. Add a shared core helper (for example `normalize_agent_key`) and use it in CLI, hook bridge, and daemon. Do **not** change `CLIAgent::from_slug` or its existing canonical-only callers. |
-| `title` | `String` | Single line, 1–120 Unicode scalar values. Source order: `Start.title`, first `Prompt` first line, otherwise `"<agent> session"`. Whitespace is collapsed and clipped at 120 chars with no ellipsis. |
+| `title` | `String` | Single line, 1–120 Unicode scalar values. Source order: `Start.title`, first `Prompt` first line, otherwise `"<agent> session"`. A hook-reported subagent is called by the name its launch gave it; until that is known it is called by its kind (`agent_type`), with a number in front (`#2 general-purpose`) when a sibling has that title. A kind never replaces a name. Whitespace is collapsed and clipped at 120 chars with no ellipsis. |
 | `cwd` | `Option<String>` | Process cwd path, up to 4096 UTF-8 bytes. Overlong paths are rejected with `invalid_input`, not clipped. |
 | `project_root` | `Option<String>` | Resolved project root (repository home including worktree mapping, explicit `--project`, or parent tab fallback), up to 4096 bytes. |
 | `group` | `Option<SessionGroup>` | Resolved sidebar placement snapshot; see [Ownership and placement](#ownership-and-placement). |
 | `phase` | `SessionPhase` | `starting`, `running`, `ended`, `lost`. |
 | `status` | `AgentStatus` | Reuses the existing `cli_agent::AgentStatus` type and its `kebab-case` JSON: `idle`, `working`, `waiting`, `done`. |
 | `outcome` | `Option<SessionOutcome>` | Absent for active and lost sessions; always present when `phase == ended`. |
-| `current` | `Option<String>` | Latest action summary, max 512 UTF-8 bytes, single line. Mirrors the latest `Activity` summary; cleared by `Prompt`, `TurnDone`, `End`, and `Lost`. |
+| `current` | `Option<String>` | Latest action summary, max 512 UTF-8 bytes, single line. Mirrors the latest `Activity`: its call's `description` when there is one, otherwise its summary; cleared by `Prompt`, `TurnDone`, `End`, and `Lost`. |
 | `waiting` | `Option<WaitingSummary>` | Present only while `phase == running` and `status == waiting`. |
 | `created_at` | `u64` | Daemon receive time of creating `Start`; never changes. |
 | `started_at` | `Option<u64>` | First time phase leaves `starting`; absent while `starting`. |
@@ -357,6 +357,8 @@ pub enum AgentSessionEventKind {
         tool: Option<String>,
         #[serde(default)]
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<ActivityCall>,
     },
     Waiting {
         #[serde(rename = "waiting_kind")]
@@ -370,6 +372,22 @@ pub enum AgentSessionEventKind {
     TurnDone,
     Error { message: String },
     End { outcome: SessionOutcome },
+}
+
+/// What the host says about one tool call, beyond the tool and the summary.
+/// A field the host does not report is absent, never guessed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 ```
 
@@ -385,6 +403,7 @@ Exact JSON shapes:
 {"kind":"prompt","text":"add tests for the parser"}
 {"kind":"activity","phase":"start","tool":"Bash","summary":"cargo test"}
 {"kind":"activity","phase":"end","tool":"Bash","summary":"exit 0"}
+{"kind":"activity","phase":"end","tool":"Bash","summary":"cargo test","call":{"id":"toolu_2","description":"Run the tests","failed":true,"error":"Exit code 101","duration_ms":4200}}
 {"kind":"waiting","waiting_kind":"permission","summary":"Bash: rm -rf target","request_id":"toolu_1"}
 {"kind":"reply","text":"Added three tests."}
 {"kind":"turn_done"}
@@ -397,6 +416,9 @@ Limits and sanitization:
 - `Prompt.text` max 4096 UTF-8 bytes.
 - `Reply.text` max 8192 UTF-8 bytes.
 - `Activity.tool` max 100 chars; `Activity.summary` max 512 UTF-8 bytes.
+- `ActivityCall.id` max 128 chars; an overlong id is dropped, not clipped, since
+  a clipped one could match another call. `description` and `error` max 512
+  UTF-8 bytes. A call with no field left is absent.
 - `Waiting.summary` max 512 UTF-8 bytes; `Waiting.request_id` max 128 chars.
 - `Error.message` max 512 UTF-8 bytes.
 - Byte truncation clips at the largest UTF-8 character boundary not exceeding
@@ -437,6 +459,13 @@ pub struct AgentSessionLogEntry {
 - `End` with a non-empty `message` appends `Error { message }` (clipped to 512
   bytes) immediately before the `End` entry. `End` report/event always appends
   one `End` entry when it transitions the session to `ended`.
+- Beside the ring the daemon keeps the session's **task**: what it was asked to
+  do. It is what the launch said, max 8192 UTF-8 bytes, otherwise the first
+  `Prompt` on record, max 4096. A task, `Prompt`, or `Reply` that was cut ends in
+  a line with `…`. The task is kept apart because the oldest entry is the first
+  to be evicted. Like the ring it is in
+  memory only and gone after a daemon restart. A reattach drops a task that came
+  from a prompt and keeps one that came with the launch.
 
 ### Machine tree persistence
 
@@ -614,13 +643,32 @@ stay unchanged in name, semantics, and truncation: `agent`, `event`,
 `agent_pid` fallback/field when present), `agent_id`, `agent_type`,
 `is_sidechain`/`isSidechain`, `tool_name`, and `tool_summary`/`summary`
 (clipped). `before_agent_start` carries a clipped prompt (≤4096 bytes), and
-tool/reply summaries are clipped (≤512 bytes). `build_hook_body` must pass the
-new fields through while keeping existing truncation and pane behavior intact.
+tool/reply summaries are clipped (≤512 bytes). Three more fields describe
+subagents and nothing else:
+
+- `call`: an [`ActivityCall`](#normalized-events) for a tool report made by a
+  subagent.
+- `reply` (≤8192 bytes): what a subagent handed back when it finished.
+- `launched`: `{agent_id, name, task, running}` in the report of a tool call that
+  launched a subagent, made by whoever launched it. `name` and `task` (≤8192
+  bytes) are the only two texts taken from that tool's input or result.
+
+They go to the daemon's socket only. The fallback that writes a report to the
+pane's terminal strips all three, and from a report with an `agent_id` the
+summaries as well; the failed call of a subagent is not written there at all,
+since the pane would take it for a call of its own. A question or a permission
+request is written there, and so is the summary of a launch by the pane's own
+agent, which is the subagent's name: the pane shows both. A field that does not
+parse is left out and the rest of the report still counts. `build_hook_body`
+must pass the new fields through while keeping existing truncation and pane
+behavior intact.
 Because the Pi/Claude hook templates and body fields change, bump the hooks
 outdated detection so an installed bridge from the previous template reports
 `Outdated` and reinstalls; template/state tests must pin that transition.
 Hooks never forward raw transcripts, `agent_end.messages`, `transcript_path`,
-raw `tool_input` JSON, or environment variables.
+raw `tool_input` JSON, tool output, or environment variables. Two parts of a
+tool's result are sent: the error of a subagent's failed call (≤512 bytes), and
+of a launch the fields of `launched`.
 
 Routing rules:
 
@@ -634,6 +682,18 @@ Routing rules:
    Identity is `(parent, "claude", session_id, agent_id, instance=None)`. A
    `SubagentStart` creates/uses the child; tool/waiting/stop events with the
    same `agent_id` route there.
+
+   A report with `launched` is routed by these rules as any other, and then
+   describes the child with that `agent_id`: its title, its task, and, when the
+   launcher is itself a subagent, its parent, which becomes
+   `ParentRef::Session(launcher's row)`. `SubagentStart` says none of this. The
+   two reports about a subagent that runs in the background may arrive in either
+   order: the first creates the row. `launched` creates one only when it says the
+   subagent is still running, and an ended row is described without being
+   reattached. Once a child has moved, its own reports still name the old parent,
+   so the dedup index keeps the row under that identity too. After a restart that
+   entry is made again from the parents: it names the parent of the outermost
+   subagent of the same session above the row.
 4. Otherwise, when Phase 2d foreground detection has a confirmed foreground
    agent pid: a payload `agent_pid` (Pi `process.pid`; Claude `CLAUDE_PID`
    fallback) equal to the pane's foreground agent pid, or a `session_id` equal
@@ -743,6 +803,9 @@ pub struct AgentSessionLogReply {
     pub revision: u64,
     pub entries: Vec<AgentSessionLogEntry>,
     pub truncated: bool,
+    /// What the session was asked to do, when the daemon knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 ```
 
@@ -847,7 +910,7 @@ On the first event that leaves `starting` (`Prompt`, `Activity`, `Waiting`,
 | `Start` | `starting`/`running` | No status change; `Start` log only if ring has none | Ignore if duplicate (`applied: false`) |
 | `Start` | `ended`/`lost` | Ignore for `Event` action; reattach only via report `Start` | Ignored |
 | `Prompt` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = None`; set title from first prompt if unset | Append `Prompt` |
-| `Activity` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = Some(summary or tool label, ≤512B)` | Append `Activity` |
+| `Activity` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = Some(call description, summary or tool label, ≤512B)` | Append `Activity` |
 | `Waiting` | not `ended`/`lost` | `starting`→`running`; `status = waiting`; a new episode sets `since_ms = now`; same `Some(request_id)` with changed `kind`/`summary` updates fields and keeps `since_ms`; identical repeat is ignored; keep `current` | Append `Waiting` for a new episode or changed same-request-id update; identical repeat appends nothing |
 | `Reply` | not `ended`/`lost` | `starting`→`running`; clear `waiting`; set `status = working` unless it was `done` (keep `done` if reply is late) | Append `Reply` always |
 | `TurnDone` | not `ended`/`lost` | `starting`→`running`; `status = done`; clear `waiting`, `current = None` | Append once per turn; duplicate while already `done` with no intervening `Prompt` is ignored |
@@ -903,7 +966,8 @@ A spawn failure after successful `Start` reports `failed`.
   become `lost`, and `ended` summaries are preserved. Parent pane state and
   handoff invariants are untouched. `Lost` expires after TTL from `lost_at`,
   dismiss allowed, and reattach via matching `Start` clears `lost_at` and
-  starts a fresh ring.
+  starts a fresh ring. So does the end of a subagent when it brings a reply,
+  which a lost row would not take.
 
 Only `Ended` and `Lost` enter TTL or manual dismiss. Running sessions are never
 deleted to satisfy capacity; if capacity is full of active sessions, new
@@ -920,10 +984,12 @@ sessions are rejected.
 | `virtual_agent_session_ttl_secs` | 3600 (1 hour) | Config key; read leniently like other keys, clamped 60–86400. Applies to `Ended` and `Lost`. |
 | `AGENT_SESSION_SWEEP_INTERVAL` | 30 s | Background cleanup tick; also swept lazily before capacity checks and reads. |
 | `notify_on_agent_session_waiting` | `true` | Config switch for the one-per-Waiting-episode notification. |
+| `MAX_AGENT_SESSION_TASK_BYTES` | 8192 | The task kept beside a session's ring. |
 
 Truncation limits are fixed (not configurable in Phase 1–3): title 120
 characters; prompt 4096 bytes; reply 8192 bytes; tool summary/current/waiting
-summary/error message 512 bytes; tool name 100 chars; request id 128 chars;
+summary/error message/call description/call error 512 bytes; tool name 100
+chars; request id and call id 128 chars;
 external ids 256 bytes; instance 128 bytes; agent key 64 bytes; paths 4096 bytes.
 
 ### Capacity rejection
@@ -942,6 +1008,8 @@ existing summary):
 
 - Dismiss `Ended`/`Lost`: remove the summary from `Workspace.agent_sessions`,
   drop its ring, emit `LayoutDelta::AgentSessionRemoved`, return `Unit`.
+- When the row of a subagent goes, by dismiss or TTL, the rows directly below it
+  move to its parent first, so that a subagent still at work stays under its tab.
 - Dismiss active (`Starting`/`Running`, including waiting): `invalid_input` with
   the exact message above.
 - Unknown id: `not_found`.
@@ -950,8 +1018,10 @@ existing summary):
   not mark summaries `ended`. TTL cleanup runs only on the owning daemon while
   it is available (offline remote nodes keep their last synced mirror entries
   until reconnect).
-- Logs are never written to disk. There is no persistent inbox or history file
-  in Phase 1–3.
+- Logs are not written to disk unless the user turns on
+  [`agent_session_history`](/reference/configuration), which is off by default.
+  Then the entries of a log, replies and errors of failed calls included, are
+  also kept in a bounded local file. The task never is.
 
 ## CLI
 
@@ -1072,7 +1142,8 @@ tty7 agent-session show <ID> [--json]
   JSON: {"agent_session":AgentSessionSummary}.
 
 tty7 agent-session log <ID> [--limit N] [--json]
-  JSON: {"id","revision","entries":[...],"truncated"}.
+  JSON: {"id","revision","entries":[...],"truncated","task"}; "task" is absent
+  when unknown. Human output starts with a "task:" line when it is known.
 
 tty7 agent-session dismiss <ID>
   No output on success; --json prints {"id":...,"dismissed":true}.
@@ -1100,8 +1171,8 @@ WORKSPACE columns. `tty7 wait` does not wait on virtual sessions in Phase 1–3.
 | Surface | What it may contain |
 |---|---|
 | Machine tree (`Workspace.agent_sessions`) | Exactly the `AgentSessionSummary` allowlist fields above. No prompt text, reply text, event log, tool arguments, raw hook payload, transcript, environment, launch argv, or pid. `title`, `current`, and `waiting.summary` are already sanitized/clipped summaries. |
-| Daemon memory ring | Normalized events with the field caps above, owned by the daemon running the session. In memory only; never serialized to `machine.json`, never pushed in events/layout, no files, no inbox, no disk history in Phase 1–3. Served on demand locally or through one authenticated, feature-negotiated host/peer hop to the owning daemon; never cached or persisted by a forwarder and never forwarded to the mobile gateway. |
-| Hook bridge | Allowlisted summary fields only (see [Hook ownership routing](#hook-ownership-routing)); clips message/prompt/tool summary; never sends full transcript, `agent_end.messages`, `transcript_path`, raw `tool_input`, or environment. `TTY7_TRACED=1` suppresses hooks. |
+| Daemon memory ring and task | Normalized events with the field caps above, and the task each session was given, owned by the daemon running the session. In memory only; never serialized to `machine.json`, never pushed in events/layout, no files, no inbox. The one exception is `agent_session_history`, off by default, which keeps the ring's entries (not the task) in a local file. Served on demand locally or through one authenticated, feature-negotiated host/peer hop to the owning daemon; never cached or persisted by a forwarder and never forwarded to the mobile gateway. |
+| Hook bridge | Allowlisted summary fields only (see [Hook ownership routing](#hook-ownership-routing)); clips message/prompt/tool summary; for a subagent also its name and task, what each call is for, a failed call's error, and what it handed back, all clipped; never sends full transcript, `agent_end.messages`, `transcript_path`, raw `tool_input`, other tool output, or environment. `TTY7_TRACED=1` suppresses hooks. |
 | Mobile gateway / phone | No virtual sessions and no logs by default in Phase 1–3. Gateway output tree is unchanged; no new protocol fields, no `PROTOCOL_VERSION` bump. |
 | Remote peer | Summaries travel through the peer's machine tree, `WorkspaceTree`, and `LayoutDelta`. When both sides declare `feature::AGENT_SESSIONS`, a remote client may one-hop forward `AgentSessionLog` to the owning daemon, which answers from its memory ring; the forwarder does not cache, persist, or push log bodies. Old peers without the feature receive summaries only and are never sent the log request. While a node is offline, the local mirror keeps the last synced summaries with a stale marker and disables dismiss/log until reconnect. |
 
@@ -1130,7 +1201,7 @@ agent binaries are manual or `#[ignore]` verification.
 | Claude `-p --output-format stream-json` with optional `--include-hook-events` (`tty7 trace --agent claude` or `--agent auto`) | Init/session metadata, prompts, assistant text, tool use/result, result/turn end, subagent events (`SubagentStart/Stop`, `agent_id`, `agent_type`, `CLAUDE_PID`, `isSidechain`), errors; End from process exit | Read-only detail rendering, nested subagent rows | Permission/question decisions through hooks; resume/fork history |
 | Codex `exec --json` (`tty7 trace --agent codex` or `--agent auto`) | Session/thread metadata, item start/completion → Activity/Reply, turn completion, errors; End from process exit | Read-only detail rendering | Automatic Codex hooks after fixture proves ownership; more item types |
 | Generic `tty7 trace` (`--agent generic` or auto fallback) | Transparent wrapper: Start + End/outcome only, fail-open; manual events via `agent-session` | Works as fallback for any agent | Per-invocation input channel |
-| Hook bridge Pi/Claude (Phase 2c/2d) | Pi extension adds `mode`, `agent_pid` (`process.pid`), `before_agent_start`/prompt, `tool_execution_start` summary, `agent_settled` last reply, `session_shutdown`, `ui_prompt` waiting summary; Claude adds `SubagentStart/Stop`, `agent_id`, `agent_type`, and `CLAUDE_PID` fallback; outdated detection bumps for template/field changes; daemon routes child vs pane, suppresses `TTY7_TRACED`, ignores ambiguous | Feeds sidebar/detail/notifications | Codex auto hook; richer capability decisions |
+| Hook bridge Pi/Claude (Phase 2c/2d) | Pi extension adds `mode`, `agent_pid` (`process.pid`), `before_agent_start`/prompt, `tool_execution_start` summary, `agent_settled` last reply, `session_shutdown`, `ui_prompt` waiting summary; Claude adds `SubagentStart/Stop`, `agent_id`, `agent_type`, and `CLAUDE_PID` fallback, and for its subagents the name, task, call facts (`PostToolUseFailure` included), and final reply; outdated detection bumps for template/field changes; daemon routes child vs pane, suppresses `TTY7_TRACED`, ignores ambiguous | Feeds sidebar/detail/notifications | Codex auto hook; richer capability decisions |
 
 ### Pi `--mode json` mapping
 
@@ -1225,6 +1296,23 @@ routing for pane hooks remains unchanged.
   events route to the child virtual row as above; main-session events continue
   through the existing pane hook path unchanged. Hook messages/summaries are
   clipped; no transcript or raw tool input is sent.
+- What a Claude subagent's page is made of:
+  - `PostToolUse` of `Agent`/`Task` → `launched`: `agent_id` from
+    `tool_response.agentId`, `name` from `description`, `task` from `prompt`,
+    `running` when `tool_response.status` is `async_launched`. A subagent in the
+    foreground is over when this event comes, so until then its row shows its
+    kind as the title.
+  - `PreToolUse`/`PostToolUse`/`PostToolUseFailure` with an `agent_id` → `call`:
+    `tool_use_id`, `tool_input.description`, `duration_ms`, and `failed` with
+    `error` for the last one. A failure is sent as `tool-complete` with
+    `call.failed`, so a daemon that does not know `call` still sees the call end.
+    `PostToolUseFailure` without an `agent_id` is dropped: the pane's status
+    never depended on it.
+  - `SubagentStop.last_assistant_message`, or the message a subagent passes to
+    `SubagentHandback` → `Reply`, once.
+- Other agents fill in what their hooks report. The registry and the page treat a
+  missing field as unknown and have no branch per agent; only the routing of a
+  report to a row does.
 - Hook templates/body changes must keep existing pane-path fields (`source`,
   `permission_mode`, `model`, `effort`, `message`, `cwd`, `session_id`, `prompt`)
   intact while passing the new fields through `build_hook_body` with existing
@@ -1265,12 +1353,19 @@ routing for pane hooks remains unchanged.
   starts closed: parent link (to pane/tab or parent virtual session),
   cwd/project, copyable `external_id`/`external_sub_id`, capabilities,
   resumable state, and why an action is unavailable.
+  Above the timeline is the task, when the log reply has one: folded to its
+  first line, and scrolling in its own box once opened. The first Prompt is
+  then left out of the timeline if it says the same.
   Timeline renders the log entries oldest to newest with their local clock
   time: Prompt, tool calls, Waiting, Reply, Error, TurnDone, End. It opens at
   the newest entry and follows it until the reader scrolls away or opens a row.
   A tool call is one row: an Activity `end` is folded into the `start` it
-  belongs to, matched by tool and summary because events carry no call id. A
-  duration is shown only when that match is unambiguous. A `start` the log
+  belongs to, matched by `call.id`, or by tool and summary when the agent
+  reports no id. The row says what the call is for (`call.description`) when
+  that is known and shows the command itself when opened. A call reported as
+  failed is marked so and shows its error. The duration is the reported one,
+  otherwise the time between the two entries when their match is unambiguous.
+  A `start` the log
   moved past without an `end` is shown as "no result reported", not as failed
   or finished: some agents report no end for a call that failed. A shell
   command is shown without a leading `cd`; opening the row shows all of it.
@@ -1393,6 +1488,11 @@ Required automated coverage:
   `agent_id`, `CLAUDE_PID` fallback, new session id, ambiguous report →
   ignore, Codex → no virtual child, `TTY7_TRACED` → no report); Pi
   `ui_prompt` mapping to Waiting summary and `agent_settled` last-reply summary;
+  Claude `launched`/`call`/`reply` built from each source event, absent for the
+  pane's own agent where they are subagent-only, stripped from the terminal
+  fallback, and read leniently; launch before start and start before launch give
+  one row with the same title, task, and parent; a nested subagent moves under
+  its launcher and its later reports still find it;
   `build_hook_body` allows new fields while preserving existing pane fields and
   truncation; hook state/template tests assert old templates become `Outdated`
   and reinstall updates them.

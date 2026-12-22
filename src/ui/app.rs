@@ -16697,6 +16697,7 @@ mod agent_session_fetch_tests {
         entries: Vec<AgentSessionLogEntry>,
     ) -> AgentSessionLogReply {
         AgentSessionLogReply {
+            task: None,
             id: session.id,
             revision,
             entries,

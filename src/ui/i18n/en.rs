@@ -2431,6 +2431,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionWaitingKindInput => "Input",
         L10nKey::AgentSessionWaitingKindOther => "Other",
         L10nKey::AgentSessionDetails => "Details",
+        L10nKey::AgentSessionTask => "Task",
         L10nKey::AgentSessionParent => "Parent",
         L10nKey::AgentSessionParentPane => "Pane %{pane}",
         L10nKey::AgentSessionParentSession => "Session {id}",

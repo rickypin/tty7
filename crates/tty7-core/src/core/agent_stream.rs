@@ -702,6 +702,7 @@ fn make_activity(phase: ActivityPhase, tool: Option<&str>, summary: &str) -> Age
         phase,
         tool,
         summary: normalize_activity_summary(summary),
+        call: None,
     }
 }
 
@@ -2650,6 +2651,7 @@ mod tests {
             phase,
             tool: Some(tool.to_string()),
             summary: summary.to_string(),
+            call: None,
         }
     }
 

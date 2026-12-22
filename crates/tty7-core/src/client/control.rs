@@ -751,6 +751,7 @@ mod tests {
                     ControlServerMsg::Response {
                         req_id,
                         reply: ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                            task: None,
                             id,
                             revision: 3,
                             entries: vec![AgentSessionLogEntry {

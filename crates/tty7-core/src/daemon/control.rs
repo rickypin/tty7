@@ -761,6 +761,10 @@ pub struct AgentSessionLogReply {
     pub revision: u64,
     pub entries: Vec<AgentSessionLogEntry>,
     pub truncated: bool,
+    /// The task the session was given, when that is known. It is not a log
+    /// entry, so it is here however much of the log is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2108,6 +2112,7 @@ mod tests {
                 applied: true,
             })),
             ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                task: None,
                 id: sample_agent_session_id(),
                 revision: 2,
                 entries: vec![AgentSessionLogEntry {
@@ -2519,6 +2524,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(ReplyOk::AgentSessionLog(AgentSessionLogReply {
+                task: None,
                 id,
                 revision: 1,
                 entries: Vec::new(),

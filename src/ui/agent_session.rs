@@ -164,6 +164,8 @@ pub(crate) struct AgentSessionDetailModel {
     pub agent: String,
     pub agent_key: String,
     pub title: String,
+    /// What the session was asked to do, when the title does not say it all.
+    pub task: Option<String>,
     /// How the session stands, in one word: its outcome once it has one.
     pub state: String,
     pub duration: String,
@@ -255,6 +257,13 @@ pub(crate) fn parent_view(
             reason: (!parent_available).then(|| t(L10nKey::AgentSessionParentClosed).to_string()),
         },
     }
+}
+
+fn session_label(name: &str) -> String {
+    t_fmt(
+        L10nKey::AgentSessionParentSession,
+        &[("id", &normalize_title(name))],
+    )
 }
 
 pub(crate) fn waiting_line(summary: &AgentSessionSummary, now_ms: u64) -> Option<String> {
@@ -565,11 +574,19 @@ pub(crate) fn detail_view_with_launch(
         summary.phase,
         SessionPhase::Starting | SessionPhase::Running
     );
-    let timeline = timeline_view(log_status, cached_log, stale, active);
+    let mut timeline = timeline_view(log_status, cached_log, stale, active);
+    let title = normalize_title(&summary.title);
+    let task = cached_log
+        .and_then(|cached| cached.task.clone())
+        .filter(|task| task.trim() != title);
+    if let Some(task) = &task {
+        timeline.drop_prompt(task);
+    }
     // `summary.current` still names the last tool after it ended, so with a
     // log to go by only a call that is running counts as current.
     let current = match timeline.running_tool() {
         Some(row) => Some(match row.tool.as_ref() {
+            Some(tool) if tool.purpose.is_some() => tool.purpose.clone().unwrap_or_default(),
             Some(tool) if !tool.line.is_empty() => tool.line.clone(),
             _ => row.heading.clone(),
         }),
@@ -584,7 +601,8 @@ pub(crate) fn detail_view_with_launch(
         id: summary.id,
         agent: agent_display_name(&agent_key),
         agent_key,
-        title: normalize_title(&summary.title),
+        title,
+        task,
         state: state_label(summary).to_string(),
         duration: virtual_session_elapsed_text(summary, now_ms),
         waiting,
@@ -796,23 +814,39 @@ impl Tty7App {
         let decision_status = decision_request_id
             .and_then(|request_id| self.agent_session_decisions.status_for(id, request_id));
         model.decision = decision_view(&summary, decision_availability, stale, decision_status);
+        // A subagent launched by another is under a row with a name of its own.
+        if let Some(ParentRef::Session { id: parent }) = &summary.parent
+            && let Some(parent) =
+                WorkspaceStore::agent_session_in_mirror(cx, self.workspace, *parent)
+        {
+            model.parent.label = session_label(&parent.title);
+        }
 
         let status = virtual_session_status(&summary);
         let details_open = self.agent_session_detail_ui.details_open;
 
         // One line for what it is, one for how it stands and what can be done
         // about it. The rest is behind "Details".
-        let mut header = v_flex().flex_none().gap_2().child(
-            div()
-                .debug_selector(|| "agent-session-title".into())
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .text_size(rems(1.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(foreground)
-                .child(model.title.clone()),
-        );
+        let mut header = v_flex()
+            .flex_none()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "agent-session-title".into())
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(1.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(foreground)
+                    .child(model.title.clone()),
+            )
+            .children(
+                model
+                    .task
+                    .clone()
+                    .map(|task| self.render_agent_session_task(id, task, cx)),
+            );
         let meta = h_flex()
             .items_center()
             .gap_2()
@@ -1148,6 +1182,78 @@ impl Tty7App {
             .into_any_element()
     }
 
+    /// What the session was asked to do: how it begins, or the whole of it in a
+    /// box that scrolls, so that a long task leaves room for the timeline.
+    fn render_agent_session_task(
+        &self,
+        id: AgentSessionId,
+        task: String,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let open = self.agent_session_detail_ui.is_task_open(id);
+        let first_line = task
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id("agent-session-task")
+                    .debug_selector(|| "agent-session-task".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(gpui::SharedString::from(t(L10nKey::AgentSessionTask)))
+                    .aria_expanded(open)
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_xs()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(10.)),
+                    )
+                    .child(div().flex_none().child(t(L10nKey::AgentSessionTask)))
+                    .when(!open, |line| {
+                        line.child(div().flex_1().min_w_0().truncate().child(first_line))
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.agent_session_detail_ui.toggle_task(id);
+                        cx.notify();
+                    })),
+            )
+            .when(open, |block| {
+                block.child(
+                    div()
+                        .id("agent-session-task-text")
+                        .debug_selector(|| "agent-session-task-text".into())
+                        .w_full()
+                        .min_w_0()
+                        .max_h(rems(16.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded(crate::ui::rounding::ROW_RADIUS)
+                        .bg(theme.secondary.opacity(0.35))
+                        .text_sm()
+                        .whitespace_normal()
+                        .child(task),
+                )
+            })
+            .into_any_element()
+    }
+
     /// Where the session runs, what it is called elsewhere, and why an action
     /// is not on offer.
     fn render_agent_session_facts(
@@ -1387,6 +1493,59 @@ mod tests {
         assert_eq!(model.capabilities, t(L10nKey::AgentSessionCapabilitiesNone));
         assert_eq!(model.parent.target, AgentSessionParentTarget::Root);
         assert_eq!(model.external_sub_id, None);
+    }
+
+    #[test]
+    fn the_page_shows_the_task_once_and_not_when_it_is_the_title() {
+        use tty7_core::core::agent_session::{AgentSessionEventKind, AgentSessionLogEntry};
+        let mut session = summary(9);
+        session.title = "Check the parser".into();
+        let page = |task: &str, prompts: &[&str]| {
+            let entries = prompts
+                .iter()
+                .enumerate()
+                .map(|(at, text)| AgentSessionLogEntry {
+                    seq: at as u64,
+                    at_ms: at as u64,
+                    event: AgentSessionEventKind::Prompt {
+                        text: (*text).into(),
+                    },
+                })
+                .collect();
+            let mut log = CachedAgentSessionLog::from_parts(session.id, 1, entries, false);
+            log.task = Some(task.into());
+            let model = detail_view(
+                &session,
+                2_000_000,
+                AgentSessionLogAvailability::Supported,
+                false,
+                false,
+                false,
+                &AgentSessionLogStatus::Idle,
+                Some(&log),
+            );
+            let shown: Vec<_> = model
+                .timeline
+                .rows
+                .into_iter()
+                .map(|row| row.body)
+                .collect();
+            (model.task, shown)
+        };
+        let shown = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| text.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            page("Read it\nall", &["Read it\nall", "go on"]),
+            (Some("Read it\nall".into()), shown(&["go on"]))
+        );
+        assert_eq!(
+            page("Check the parser", &["Check the parser"]),
+            (None, shown(&["Check the parser"]))
+        );
     }
 
     #[test]

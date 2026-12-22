@@ -424,6 +424,7 @@ fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane
             phase: tty7_core::core::agent_session::ActivityPhase::Start,
             tool: Some(tool),
             summary,
+            call: None,
         } if tool == "Run" && summary == "child tool"
     )));
     assert!(kinds.iter().any(|event| matches!(
@@ -541,6 +542,7 @@ fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane
             phase: tty7_core::core::agent_session::ActivityPhase::Start,
             tool: Some(tool),
             summary,
+            call: None,
         } if tool == "Read" && summary == "read README"
     )));
     assert!(side1_kinds.iter().any(|event| matches!(
@@ -568,7 +570,10 @@ fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane
         side2.id, side2_trace.id,
         "hook report must merge into the trace row, not duplicate it"
     );
-    assert_eq!(side2.title, "Plan");
+    assert_eq!(
+        side2.title, "trace side 2",
+        "a kind of agent does not replace a name"
+    );
     assert_eq!(side2.phase, SessionPhase::Ended);
     assert_eq!(side2.reported_by, ReportedBy::Hook);
 
@@ -640,6 +645,199 @@ fn synthetic_pi_and_claude_hooks_route_children_without_touching_the_parent_pane
         !persisted.contains("read README"),
         "tool summary leaked to disk"
     );
+}
+
+/// Claude's own payloads, as its documentation gives them, through the real
+/// hook binary: what a subagent was asked, what its calls did, what it
+/// answered, and which subagent launched which.
+#[test]
+fn claude_subagents_come_with_their_task_their_failures_and_their_answer() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let dir = daemon.dir.path().to_path_buf();
+
+    let launch = |caller: &str, id: &str, name: &str, task: &str| {
+        (
+            "tool-complete",
+            format!(
+                r#"{{"session_id":"main-session",{caller}"hook_event_name":"PostToolUse",
+                "tool_name":"Agent","tool_use_id":"toolu_{id}",
+                "tool_input":{{"description":"{name}","prompt":"{task}"}},
+                "tool_response":{{"isAsync":true,"status":"async_launched","agentId":"{id}",
+                "description":"{name}","prompt":"{task}"}}}}"#
+            ),
+        )
+    };
+    let child = |event: &'static str, id: &str, more: &str| {
+        (
+            event,
+            format!(
+                r#"{{"session_id":"main-session","agent_id":"{id}",
+                "agent_type":"general-purpose"{more}}}"#
+            ),
+        )
+    };
+    let tool = |event: &'static str, call: &str, more: &str| {
+        let more = format!(
+            r#","tool_name":"Bash","tool_use_id":"{call}",
+            "tool_input":{{"command":"make","description":"Build it"}}{more}"#
+        );
+        child(event, "a1", &more)
+    };
+    // More than the hook used to read of its input.
+    let big = format!(
+        r#","tool_response":{{"stdout":"{}"}},"duration_ms":4200"#,
+        "output ".repeat(40_000)
+    );
+    let reports = [
+        child("subagent-start", "a1", ""),
+        launch("", "a1", "Check the parser", r"Read parser.rs.\nReport."),
+        tool("tool-start", "t1", ""),
+        tool("tool-complete", "t1", &big),
+        tool("tool-start", "t2", ""),
+        tool(
+            "tool-failed",
+            "t2",
+            r#","error":"Exit code 2","duration_ms":10"#,
+        ),
+        // The other way round: the launch is reported before the start.
+        launch(
+            r#""agent_id":"a1","#,
+            "a2",
+            "Look closer",
+            "Only the lexer.",
+        ),
+        child("subagent-start", "a2", ""),
+        child(
+            "subagent-stop",
+            "a1",
+            r##","last_assistant_message":"# Answer\n\nLine 7 is wrong.""##,
+        ),
+    ];
+    let mut lines = String::new();
+    for (n, (event, payload)) in reports.iter().enumerate() {
+        let input = dir.join(format!("report-{n}.json"));
+        std::fs::write(&input, payload).unwrap();
+        lines.push_str(&format!(
+            "\"$HOOK\" agent-hook claude {event} < {}\n",
+            quote(&input)
+        ));
+    }
+    let script = dir.join("main.sh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+HOOK={hook}
+printf '{{"session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
+touch {ready}
+while [[ ! -f {go} ]]; do sleep 0.05; done
+{lines}touch {done}
+while :; do sleep 0.2; done
+"#,
+            hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
+            ready = quote(&dir.join("ready")),
+            go = quote(&dir.join("go")),
+            done = quote(&dir.join("done")),
+        ),
+    )
+    .unwrap();
+    let pane = daemon
+        .panes()
+        .spawn(
+            Some(dir.clone()),
+            WinSize {
+                cols: 100,
+                rows: 30,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            Some(ShellSpec {
+                program: "/bin/bash".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("exec -a claude /bin/bash {}", quote(&script)),
+                ],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            Some(ws.id.to_string()),
+        )
+        .expect("spawn fake pane agent");
+    let pane_id = pane.pane_id();
+    create_tab(&client, ws.id, pane_id, &dir);
+    wait_file(&dir.join("ready"), "the main agent's first report");
+    std::fs::write(dir.join("go"), "go").unwrap();
+    wait_file(&dir.join("done"), "the subagents' reports");
+
+    let rows = sessions(&machine(&client));
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let first = by_external(&rows, "main-session", Some("a1"));
+    assert_eq!(first.title, "Check the parser");
+    assert_eq!(first.parent, Some(ParentRef::Pane { pane: pane_id }));
+    assert_eq!(first.phase, SessionPhase::Ended);
+    let second = by_external(&rows, "main-session", Some("a2"));
+    assert_eq!(second.title, "Look closer");
+    assert_eq!(second.parent, Some(ParentRef::Session { id: first.id }));
+
+    let log = client.agent_session_log(first.id, None).unwrap();
+    assert_eq!(log.task.as_deref(), Some("Read parser.rs.\nReport."));
+    let calls: Vec<_> = log
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            AgentSessionEventKind::Activity {
+                call: Some(call), ..
+            } => Some((
+                call.id.as_deref().unwrap_or_default(),
+                call.failed,
+                call.duration_ms,
+                call.error.as_deref(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("t1", None, None, None),
+            ("t1", Some(false), Some(4200), None),
+            ("t2", None, None, None),
+            ("t2", Some(true), Some(10), Some("Exit code 2")),
+            ("toolu_a2", Some(false), None, None),
+        ]
+    );
+    assert!(matches!(
+        &log.entries[log.entries.len() - 2..],
+        [reply, end]
+            if matches!(&reply.event, AgentSessionEventKind::Reply { text }
+                if text == "# Answer\n\nLine 7 is wrong.")
+                && matches!(end.event, AgentSessionEventKind::End { .. })
+    ));
+
+    // The pane heard of none of it, and the tree on disk has the names only.
+    let state = agent_states(&client)
+        .into_iter()
+        .find(|state| state.pane_id == pane_id)
+        .expect("pane agent state");
+    assert_eq!(state.state.status, AgentStatus::Working);
+    wait_until(
+        || {
+            std::fs::read_to_string(daemon.machine_file())
+                .is_ok_and(|text| text.contains("Look closer") && text.contains("Check the parser"))
+        },
+        "summary persistence",
+    );
+    let persisted = std::fs::read_to_string(daemon.machine_file()).unwrap();
+    for text in [
+        "Read parser.rs",
+        "Only the lexer",
+        "Line 7 is wrong",
+        "Exit code",
+    ] {
+        assert!(!persisted.contains(text), "{text} is on disk");
+    }
 }
 
 #[test]

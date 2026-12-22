@@ -2507,6 +2507,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionWaitingKindInput => "入力",
         L10nKey::AgentSessionWaitingKindOther => "その他",
         L10nKey::AgentSessionDetails => "詳細",
+        L10nKey::AgentSessionTask => "タスク",
         L10nKey::AgentSessionParent => "親",
         L10nKey::AgentSessionParentPane => "ペイン %{pane}",
         L10nKey::AgentSessionParentSession => "セッション {id}",
