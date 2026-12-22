@@ -1920,7 +1920,6 @@ l10n_keys! {
     AgentSessionOutcomeSucceeded,
     AgentSessionOutcomeFailed,
     AgentSessionOutcomeCancelled,
-    AgentSessionOutcomeUnknown,
     AgentSessionWaitingKindPermission,
     AgentSessionWaitingKindQuestion,
     AgentSessionWaitingKindInput,

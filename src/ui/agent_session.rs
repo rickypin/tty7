@@ -185,26 +185,21 @@ pub(crate) struct AgentSessionDetailModel {
 
 /// The sidebar's word for the session, or what became of it when that is known.
 pub(crate) fn state_label(summary: &AgentSessionSummary) -> &'static str {
-    match (summary.phase, summary.outcome) {
-        (
-            SessionPhase::Ended,
-            Some(
-                outcome @ (SessionOutcome::Succeeded
-                | SessionOutcome::Failed
-                | SessionOutcome::Cancelled),
-            ),
-        ) => outcome_label(outcome),
-        _ => virtual_session_status_label(virtual_session_status(summary)),
-    }
+    summary
+        .outcome
+        .filter(|_| summary.phase == SessionPhase::Ended)
+        .and_then(outcome_label)
+        .unwrap_or_else(|| virtual_session_status_label(virtual_session_status(summary)))
 }
 
-pub(crate) fn outcome_label(outcome: SessionOutcome) -> &'static str {
-    match outcome {
+/// `None` when nobody said how it ended, which is no news to the reader.
+pub(crate) fn outcome_label(outcome: SessionOutcome) -> Option<&'static str> {
+    Some(match outcome {
         SessionOutcome::Succeeded => t(L10nKey::AgentSessionOutcomeSucceeded),
         SessionOutcome::Failed => t(L10nKey::AgentSessionOutcomeFailed),
         SessionOutcome::Cancelled => t(L10nKey::AgentSessionOutcomeCancelled),
-        SessionOutcome::Unknown => t(L10nKey::AgentSessionOutcomeUnknown),
-    }
+        SessionOutcome::Unknown => return None,
+    })
 }
 
 pub(crate) fn waiting_kind_label(kind: WaitingKind) -> &'static str {

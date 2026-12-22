@@ -2260,7 +2260,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionOutcomeSucceeded => "成功",
         L10nKey::AgentSessionOutcomeFailed => "失败",
         L10nKey::AgentSessionOutcomeCancelled => "已取消",
-        L10nKey::AgentSessionOutcomeUnknown => "未知",
         L10nKey::AgentSessionWaitingKindPermission => "权限",
         L10nKey::AgentSessionWaitingKindQuestion => "问题",
         L10nKey::AgentSessionWaitingKindInput => "输入",

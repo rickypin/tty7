@@ -505,7 +505,7 @@ pub(crate) fn timeline_rows(
                 AgentSessionTimelineKind::End,
                 t(L10nKey::AgentSessionEventEnd),
                 None,
-                outcome_label(outcome).to_string(),
+                outcome_label(outcome).unwrap_or_default().to_string(),
             )),
         }
     }
@@ -1110,6 +1110,14 @@ mod tests {
             prompt.body
         );
         assert!(prompt.body.len() <= MAX_AGENT_SESSION_PROMPT_BYTES);
+        let unsaid = AgentSessionEventKind::End {
+            outcome: SessionOutcome::Unknown,
+        };
+        assert_eq!(
+            timeline_rows(&[entry(1, unsaid)], false)[0].body,
+            "",
+            "nobody said how it went"
+        );
         assert_eq!(view.rows[2].heading, "Bash");
         assert_eq!(view.rows[2].body, "cargo test");
         assert_eq!(

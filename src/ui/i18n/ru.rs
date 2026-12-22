@@ -2520,7 +2520,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionOutcomeSucceeded => "Успешно",
         L10nKey::AgentSessionOutcomeFailed => "Ошибка",
         L10nKey::AgentSessionOutcomeCancelled => "Отменено",
-        L10nKey::AgentSessionOutcomeUnknown => "Неизвестно",
         L10nKey::AgentSessionWaitingKindPermission => "Разрешение",
         L10nKey::AgentSessionWaitingKindQuestion => "Вопрос",
         L10nKey::AgentSessionWaitingKindInput => "Ввод",

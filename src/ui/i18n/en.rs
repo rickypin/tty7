@@ -2426,7 +2426,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionOutcomeSucceeded => "Succeeded",
         L10nKey::AgentSessionOutcomeFailed => "Failed",
         L10nKey::AgentSessionOutcomeCancelled => "Cancelled",
-        L10nKey::AgentSessionOutcomeUnknown => "Unknown",
         L10nKey::AgentSessionWaitingKindPermission => "Permission",
         L10nKey::AgentSessionWaitingKindQuestion => "Question",
         L10nKey::AgentSessionWaitingKindInput => "Input",

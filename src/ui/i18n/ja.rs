@@ -2502,7 +2502,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionOutcomeSucceeded => "成功",
         L10nKey::AgentSessionOutcomeFailed => "失敗",
         L10nKey::AgentSessionOutcomeCancelled => "キャンセル",
-        L10nKey::AgentSessionOutcomeUnknown => "不明",
         L10nKey::AgentSessionWaitingKindPermission => "権限",
         L10nKey::AgentSessionWaitingKindQuestion => "質問",
         L10nKey::AgentSessionWaitingKindInput => "入力",
