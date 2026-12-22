@@ -16,7 +16,8 @@ core library (`tty7-core`), the session daemon (`tty7-server`), the CLI
 - The macOS job is not a required check, since GitHub often has no runner for
   it. After a merge, look at that job in the run on `main`, and fix a failure
   before other work. Do not package a commit for the Mac until the job has
-  passed on it.
+  passed on it, or `bash scripts/test.sh` has passed on it on a Mac: that is
+  the fallback for when GitHub still has no runner after a few reruns.
 
 ## Do not disturb live sessions
 
