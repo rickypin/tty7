@@ -1115,6 +1115,12 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
         store.set_liveness_probe(Arc::new(move |id| {
             probe.get(id).is_some_and(|pane| pane.info().alive)
         }));
+        let panes = registry.clone();
+        store.set_registered_hook(Arc::new(move |id| {
+            if let Some(pane) = panes.get(id) {
+                pane.publish_registered();
+            }
+        }));
     }
 
     spawn_orphan_sweep(registry.clone());

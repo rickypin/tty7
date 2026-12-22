@@ -2852,6 +2852,58 @@ impl DaemonPane {
         even_if_broken(&self.state).subscriber_epoch == epoch
     }
 
+    /// Tell the machine tree, which has just taken this pane in, what was
+    /// learned about it before. A pane is spawned first and registered by its
+    /// client after, and an agent can be seen in between: that report found no
+    /// record and was dropped, and the next one waits for a change.
+    ///
+    /// Only what is known is written. The client's seed may name an agent and
+    /// the session to resume, before anything has been seen to run here.
+    pub fn publish_registered(&self) {
+        let look = || {
+            let st = even_if_broken(&self.state);
+            (observed_facts(&st), st.alive)
+        };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut last = look();
+        crate::core::machine::observe_pane(self.id, |p| {
+            let (facts, alive) = &last;
+            if facts.cwd.is_some() {
+                p.cwd = facts.cwd.clone();
+            }
+            if facts.osc_title.is_some() {
+                p.osc_title = facts.osc_title.clone();
+            }
+            if let Some(mut agent) = facts.agent.clone() {
+                if let Some(seed) = p.agent.take().filter(|seed| seed.agent == agent.agent) {
+                    agent.session_id = agent.session_id.or(seed.session_id);
+                }
+                p.agent = Some(agent);
+            }
+            if facts.shell.is_some() {
+                p.shell = facts.shell.clone();
+            }
+            p.live &= alive;
+        });
+        // The reader reports changes without holding the state's lock, so one
+        // made since the look above may already be in the tree, and have just
+        // been written over. Write until nothing moved meanwhile.
+        loop {
+            let now = look();
+            if now == last || self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            last = now;
+            let (facts, alive) = &last;
+            publish_facts(self.id, false, facts.clone());
+            if !alive {
+                crate::core::machine::observe_pane(self.id, |p| p.live = false);
+            }
+        }
+    }
+
     pub fn agent_state(&self) -> Option<crate::daemon::control::PaneAgentState> {
         agent_state_snapshot(&self.state.lock().unwrap())
     }
@@ -4306,7 +4358,7 @@ fn agent_state_snapshot(st: &PaneState) -> Option<crate::daemon::control::PaneAg
 /// What the daemon has learned about a pane that the machine tree wants to
 /// hold. Compared before and after each read, and written out only when it
 /// moved — every field here costs a `PaneFacts` delta to every attached client.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ObservedFacts {
     cwd: Option<String>,
     osc_title: Option<String>,
@@ -8042,6 +8094,79 @@ mod tests {
             store.pane(PANE).unwrap().agent.is_none(),
             "an agent that left a pane still in use is a fact, and clears"
         );
+
+        withdraw_observations();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registering_a_pane_adds_what_was_seen_and_keeps_what_the_seed_knew() {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::machine::{
+            AgentFacts, MACHINE_FILE, MachineStore, OBSERVE_SLOT, PaneSeed, publish_observations,
+            withdraw_observations,
+        };
+
+        const PANE: u64 = 91_702;
+        let _slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        // Prints nothing, so only what is set below is ever known of it.
+        let pane = DaemonPane::spawn(
+            PANE,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+        let ws = store.workspace_create(None, None, None).unwrap();
+        let seeded = AgentFacts {
+            agent: CLIAgent::Codex,
+            session_id: Some("to-resume".into()),
+            launch_argv: None,
+            status: None,
+        };
+        let seed = PaneSeed {
+            agent: Some(seeded.clone()),
+            ..PaneSeed::bare(PANE)
+        };
+        store.tab_create(ws.id, None, seed, None, None).unwrap();
+        publish_observations(&store);
+
+        pane.publish_registered();
+        assert_eq!(
+            store.pane(PANE).unwrap().agent,
+            Some(seeded),
+            "no agent seen yet is no reason to forget the seed's"
+        );
+
+        {
+            let mut st = pane.state.lock().unwrap();
+            st.agent = Some(CLIAgent::Codex);
+            st.agent_argv = Some(vec!["codex".into()]);
+            st.osc_title = Some("codex: api".into());
+        }
+        pane.publish_registered();
+        let record = store.pane(PANE).unwrap();
+        let agent = record.agent.expect("the agent seen");
+        assert_eq!(agent.launch_argv, Some(vec!["codex".to_string()]));
+        assert_eq!(agent.session_id.as_deref(), Some("to-resume"));
+        assert_eq!(record.osc_title.as_deref(), Some("codex: api"));
+
+        pane.state.lock().unwrap().agent = Some(CLIAgent::Claude);
+        pane.publish_registered();
+        let agent = store.pane(PANE).unwrap().agent.expect("the agent seen");
+        assert_eq!(agent.agent, CLIAgent::Claude);
+        assert_eq!(agent.session_id, None, "another agent's session");
 
         withdraw_observations();
     }
