@@ -1259,18 +1259,29 @@ routing for pane hooks remains unchanged.
   a virtual session never activates or selects a tab, never reorders tabs,
   never allocates `@N`/`Alt+N`, and never creates a `Tab`/`PaneNode`/pane id.
   Only a user click changes the main view/selection.
-- **Read-only view**: header shows agent, title, phase/status/outcome,
-  duration, parent link (to pane/tab or parent virtual session), cwd/project,
-  copyable `external_id`/`external_sub_id`, capabilities/resumable state.
-  Timeline renders the log entries oldest to newest: Prompt, Activity
-  start/end tool summaries, Waiting, Reply, Error, TurnDone, End. Ring
+- **Read-only view**: the header shows the title, one state (the outcome once
+  there is one), duration, agent, the tool call that is running, and the
+  actions that are available. Everything else is behind a "Details" toggle that
+  starts closed: parent link (to pane/tab or parent virtual session),
+  cwd/project, copyable `external_id`/`external_sub_id`, capabilities,
+  resumable state, and why an action is unavailable.
+  Timeline renders the log entries oldest to newest with their local clock
+  time: Prompt, tool calls, Waiting, Reply, Error, TurnDone, End. It opens at
+  the newest entry and follows it until the reader scrolls away or opens a row.
+  A tool call is one row: an Activity `end` is folded into the `start` it
+  belongs to, matched by tool and summary because events carry no call id. A
+  duration is shown only when that match is unambiguous. A `start` the log
+  moved past without an `end` is shown as "no result reported", not as failed
+  or finished: some agents report no end for a call that failed. A shell
+  command is shown without a leading `cd`; opening the row shows all of it.
+  None of this depends on which agent wrote the log. Ring
   evictions show an "older events were dropped" notice, and an empty ring
   (for example after a daemon restart/Lost) shows that no timeline was
   retained. There is no terminal grid, no input handler, no key forwarding,
   and no way to type into the session.
 - **Actions**: "Go to parent" reveals the parent pane/tab or parent virtual
-  session; "Dismiss" is available only for `Ended`/`Lost` and disabled/hidden
-  for active sessions with the reason; "Continue in a pane" is enabled only
+  session; "Dismiss" is available only for `Ended`/`Lost`; for active sessions
+  it is hidden and "Details" gives the reason; "Continue in a pane" is enabled only
   when `resumable && external_id.is_some() && phase in {ended, lost}` and the
   workspace is local, using the existing `CLIAgent::resume_command` mapping
   (`pi --session`, `claude --resume`, `codex resume`, …) to open a new real

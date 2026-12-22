@@ -11531,6 +11531,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async_zip 0.0.19",
+ "chrono",
  "core-foundation 0.10.0",
  "encoding_rs",
  "globset",

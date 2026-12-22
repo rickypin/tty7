@@ -1035,34 +1035,38 @@ fn markdown_block(id: String, source: &str, empty: &str, cx: &gpui::App) -> AnyE
             .child(empty.to_string())
             .into_any_element();
     }
-    let safe = tty7_core::core::github::markdown::sanitize(source, t(L10nKey::GitHubImage));
     div()
         .px(px(TEXT_INSET))
         .min_w_0()
         .text_size(rems(TEXT))
-        .child(
-            gpui_component::text::TextView::markdown(SharedString::from(id), safe)
-                .style(panel_markdown_style(cx))
-                .selectable(true)
-                // The rewrite above works on lines of source; this checks what
-                // the parser actually made of them. A block holding anything
-                // the rewrite should have removed is drawn as its plain source
-                // instead, so a construct the two read differently can never
-                // load a third-party image or hand the OS a `file:` link.
-                .markdown_block_parser(|node, parse| {
-                    (!renders_safely(node)).then(|| {
-                        let text = parse.node_source(node).unwrap_or_default().to_string();
-                        gpui_component::text::MarkdownNode::new(UNSAFE_BLOCK, text.clone())
-                            .text(text)
-                    })
-                })
-                .markdown_block_renderer(UNSAFE_BLOCK, |node, _window, cx| {
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .whitespace_normal()
-                        .child(node.data::<String>().cloned().unwrap_or_default())
-                }),
-        )
+        .child(safe_markdown(id, source, cx))
+        .into_any_element()
+}
+
+/// Markdown somebody else wrote, with nothing in it that loads a third-party
+/// image or hands the OS a `file:` link.
+pub(crate) fn safe_markdown(id: String, source: &str, cx: &gpui::App) -> AnyElement {
+    let safe = tty7_core::core::github::markdown::sanitize(source, t(L10nKey::GitHubImage));
+    gpui_component::text::TextView::markdown(SharedString::from(id), safe)
+        .style(panel_markdown_style(cx))
+        .selectable(true)
+        // The rewrite above works on lines of source; this checks what
+        // the parser actually made of them. A block holding anything
+        // the rewrite should have removed is drawn as its plain source
+        // instead, so a construct the two read differently can never
+        // load a third-party image or hand the OS a `file:` link.
+        .markdown_block_parser(|node, parse| {
+            (!renders_safely(node)).then(|| {
+                let text = parse.node_source(node).unwrap_or_default().to_string();
+                gpui_component::text::MarkdownNode::new(UNSAFE_BLOCK, text.clone()).text(text)
+            })
+        })
+        .markdown_block_renderer(UNSAFE_BLOCK, |node, _window, cx| {
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .whitespace_normal()
+                .child(node.data::<String>().cloned().unwrap_or_default())
+        })
         .into_any_element()
 }
 

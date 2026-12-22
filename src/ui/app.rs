@@ -1158,6 +1158,8 @@ pub struct Tty7App {
     pub(crate) sidebar_scroll: gpui::ScrollHandle,
     /// Scroll position for the read-only virtual-session activity timeline.
     pub(crate) agent_session_scroll: gpui::ScrollHandle,
+    /// What the reader opened on that page, and whether it follows the end.
+    pub(crate) agent_session_detail_ui: crate::ui::agent_session_timeline::AgentSessionDetailUi,
     /// The tab whose sidebar row is brought into view the next time it is
     /// drawn. Read by the row, not by `activate`: a new tab has no row yet,
     /// and the list's children are groups, so a tab index is no child index.
@@ -1898,6 +1900,7 @@ impl Tty7App {
             sidebar_collapsed,
             sidebar_scroll: gpui::ScrollHandle::new(),
             agent_session_scroll: gpui::ScrollHandle::new(),
+            agent_session_detail_ui: Default::default(),
             sidebar_reveal: Rc::new(Cell::new(None)),
             reorder: Rc::new(RefCell::new(None)),
             pane_hover: Rc::new(Cell::new(None)),
@@ -2303,8 +2306,7 @@ impl Tty7App {
             self.agent_session_input_clear_pending = true;
         }
         self.agent_session_input_ui.reset();
-        self.agent_session_scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        self.reset_agent_session_view();
         self.agent_session_decisions.reset();
         self.maximized = None;
         self.wake_active_if_asleep(window, cx);
@@ -2504,8 +2506,7 @@ impl Tty7App {
             self.agent_session_input_clear_pending = true;
         }
         self.main_selection = MainSelection::Tab;
-        self.agent_session_scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        self.reset_agent_session_view();
         self.agent_session_logs.deselect(std::time::Instant::now());
         self.agent_session_decisions.deselect();
         self.agent_session_input_ui.reset();
@@ -2539,8 +2540,7 @@ impl Tty7App {
             self.agent_session_input_clear_pending = true;
         }
         self.main_selection = MainSelection::Tab;
-        self.agent_session_scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        self.reset_agent_session_view();
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
         self.agent_session_decisions.reset();
@@ -2575,8 +2575,7 @@ impl Tty7App {
                 .summary_changed(id, summary.revision, now, availability)
         } else {
             self.main_selection = MainSelection::AgentSession(id);
-            self.agent_session_scroll
-                .set_offset(gpui::point(px(0.), px(0.)));
+            self.reset_agent_session_view();
             self.agent_session_logs
                 .select(id, summary.revision, now, availability)
         };
@@ -2741,8 +2740,7 @@ impl Tty7App {
             // Removal clears the selection without activating another tab or
             // moving focus; the active tab is whatever it already was.
             self.main_selection = MainSelection::Tab;
-            self.agent_session_scroll
-                .set_offset(gpui::point(px(0.), px(0.)));
+            self.reset_agent_session_view();
             self.agent_session_input_clear_pending = true;
             self.agent_session_input_ui.reset();
         }
@@ -16942,14 +16940,14 @@ mod agent_session_fetch_tests {
         assert!(
             detail.timeline.notices.iter().any(|notice| matches!(
                 notice,
-                crate::ui::agent_session::AgentSessionTimelineNotice::Offline
+                crate::ui::agent_session_timeline::AgentSessionTimelineNotice::Offline
             )),
             "detail shows Offline, got {:?}",
             detail.timeline.notices
         );
         assert!(!detail.timeline.notices.iter().any(|notice| matches!(
             notice,
-            crate::ui::agent_session::AgentSessionTimelineNotice::Failed(_)
+            crate::ui::agent_session_timeline::AgentSessionTimelineNotice::Failed(_)
         )));
 
         // Reconnect/recovery: a new summary revision re-arms the fetch and

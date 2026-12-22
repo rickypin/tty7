@@ -3,6 +3,7 @@ pub(crate) mod agent_session;
 pub(crate) mod agent_session_attention;
 pub(crate) mod agent_session_data;
 pub(crate) mod agent_session_input;
+pub(crate) mod agent_session_timeline;
 pub mod app;
 pub mod assets;
 pub mod code_editor;
