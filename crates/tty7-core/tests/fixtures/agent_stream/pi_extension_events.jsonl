@@ -1,0 +1,14 @@
+{"name": "before_agent_start", "event": {"messageType": "user", "prompt": "Read three files.", "type": "before_agent_start"}}
+{"name": "agent_start", "event": {"type": "agent_start"}}
+{"name": "message_end", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "call-1", "name": "bash", "arguments": {"command": "cat a.txt"}}], "stopReason": "toolUse"}}}
+{"name": "tool_execution_start", "event": {"type": "tool_execution_start", "toolCallId": "call-1", "toolName": "bash", "args": {"command": "cat a.txt"}}}
+{"name": "tool_execution_end", "event": {"type": "tool_execution_end", "toolCallId": "call-1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "hello world\n"}], "structuredContent": {"output": "hello world\n", "truncated": false, "exit_code": 0, "wall_time_seconds": 0}}, "isError": false, "durationMs": 8}}
+{"name": "message_end", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "call-2", "name": "bash", "arguments": {"command": "cat missing.txt"}}], "stopReason": "toolUse"}}}
+{"name": "tool_execution_start", "event": {"type": "tool_execution_start", "toolCallId": "call-2", "toolName": "bash", "args": {"command": "cat missing.txt"}}}
+{"name": "tool_execution_end", "event": {"type": "tool_execution_end", "toolCallId": "call-2", "toolName": "bash", "result": {"content": [{"type": "text", "text": "cat: missing.txt: No such file or directory\n\n\nCommand exited with code 1"}], "structuredContent": {"output": "cat: missing.txt: No such file or directory\n", "truncated": false, "exit_code": 1, "wall_time_seconds": 0}, "isError": true}, "isError": true, "durationMs": 7}}
+{"name": "message_end", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "call-3", "name": "read", "arguments": {"path": "nothere.md"}}], "stopReason": "toolUse"}}}
+{"name": "tool_execution_start", "event": {"type": "tool_execution_start", "toolCallId": "call-3", "toolName": "read", "args": {"path": "nothere.md"}}}
+{"name": "tool_execution_end", "event": {"type": "tool_execution_end", "toolCallId": "call-3", "toolName": "read", "result": {"content": [{"type": "text", "text": "ENOENT: no such file or directory, access '/work/repo/nothere.md'"}], "details": {}}, "isError": true, "durationMs": 1}}
+{"name": "message_end", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Only **a.txt exists** (\"hello world\"), while missing.txt and nothere.md **do not exist**."}], "stopReason": "stop"}}}
+{"name": "agent_end", "event": {"type": "agent_end"}}
+{"name": "agent_settled", "event": {"type": "agent_settled", "aborted": false}}

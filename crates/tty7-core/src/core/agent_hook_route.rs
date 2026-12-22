@@ -818,13 +818,16 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
                 payload.agent,
                 Some(CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent)
             );
-            if pi_family
+            if let Some(text) = payload.reply.clone() {
+                events.push(AgentSessionEventKind::Reply { text });
+            } else if pi_family
                 && let Some(reply) = payload
                     .summary
                     .clone()
                     .or_else(|| payload.tool_summary.clone())
                     .filter(|text| !text.trim().is_empty())
             {
+                // From a bridge that reports the start of it only.
                 events.push(AgentSessionEventKind::Reply {
                     text: normalize_activity_summary(&reply),
                 });

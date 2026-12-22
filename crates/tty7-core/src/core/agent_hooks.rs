@@ -510,17 +510,19 @@ fn hook_call(
         // For a tool without anything better the description is the summary.
         .filter(|description| Some(normalize_activity_summary(description).as_str()) != summary)
         .map(str::to_string);
+    // Claude has an event for a call that failed, so the other one says that it
+    // did not.
+    let failed = match event {
+        TOOL_FAILED => Some(true),
+        "tool-complete" if agent == "claude" => Some(false),
+        "tool-end" => payload.get("is_error").and_then(|failed| failed.as_bool()),
+        _ => None,
+    };
     crate::core::agent_session::ActivityCall {
         id: text(&["tool_use_id"]),
         description,
-        // Claude has an event for a call that failed, so the other one says
-        // that it did not.
-        failed: match event {
-            TOOL_FAILED => Some(true),
-            "tool-complete" if agent == "claude" => Some(false),
-            _ => None,
-        },
-        error: (event == TOOL_FAILED).then(|| text(&["error"])).flatten(),
+        failed,
+        error: (failed == Some(true)).then(|| text(&["error"])).flatten(),
         duration_ms: payload.get("duration_ms").and_then(|ms| ms.as_u64()),
     }
     .normalized()
@@ -593,9 +595,10 @@ fn first_line(path: &Path) -> Option<serde_json::Value> {
 }
 
 /// What a subagent hands back: its last message when it stops, or the report it
-/// passes to the tool that ends it.
+/// passes to the tool that ends it. For Pi, what a turn came to.
 fn subagent_reply(event: &str, payload: &serde_json::Value) -> Option<String> {
     let text = match event {
+        "stop" => payload_str(payload, &["reply"])?,
         "subagent-stop" => payload_str(payload, &["last_assistant_message"])?,
         "tool-complete" if payload_str(payload, &["tool_name"])? == "SubagentHandback" => {
             payload_str(payload.get("tool_input")?, &["message"])?
@@ -697,11 +700,17 @@ fn add_hook_child_fields(
         }
     }
     // More about a subagent, for the page the user reads it on. The pane's own
-    // agent shows all of this in the pane, so nothing of its is sent along.
-    if matches!(agent, "claude" | "codex") {
-        let subagent = body.get("agent_id").is_some();
+    // agent shows all of this in the pane, so nothing of its is sent along. A
+    // Pi cannot tell which of the two it is: a Pi that another one started is
+    // told apart by the daemon, which drops this for the pane's own.
+    let pi = matches!(agent, "pi" | "omp" | "prime-agent");
+    if pi || matches!(agent, "claude" | "codex") {
+        let subagent = pi || body.get("agent_id").is_some();
         if subagent
-            && matches!(event, "tool-start" | "tool-complete" | TOOL_FAILED)
+            && matches!(
+                event,
+                "tool-start" | "tool-complete" | "tool-end" | TOOL_FAILED
+            )
             && let Some(call) = hook_call(agent, event, payload, tool_summary.as_deref())
             && let Ok(call) = serde_json::to_value(call)
         {
@@ -730,8 +739,7 @@ fn add_hook_child_fields(
     let carries_prompt = matches!(
         event,
         "before_agent_start" | "before-agent-start" | "beforeAgentStart"
-    ) || (matches!(agent, "pi" | "omp" | "prime-agent")
-        && event == "prompt-submit");
+    ) || (pi && event == "prompt-submit");
     if carries_prompt && let Some(prompt) = payload_str(payload, &["prompt"]) {
         let prompt = normalize_prompt(prompt);
         if !prompt.is_empty() {
@@ -3315,7 +3323,8 @@ function record(value: unknown): Record<string, unknown> {
 function clipped(value: unknown, max: number): string {
   if (typeof value !== "string") return "";
   const text = value.trim();
-  return text.length > max ? text.slice(0, max) : text;
+  // Not half of a character that takes two units: the hook cannot read that.
+  return text.length > max ? text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") : text;
 }
 
 function safeSummary(value: unknown): string {
@@ -3342,11 +3351,26 @@ function safeSummary(value: unknown): string {
 
 function assistantText(message: unknown): string {
   const msg = record(message);
-  if (msg.role !== "assistant") return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (!Array.isArray(msg.content)) return "";
+  return msg.role === "assistant" ? contentText(msg.content) : "";
+}
+
+/** What a failed tool says about it: its own error, or else the text of its
+ *  result. Of a long text the end is sent, since a command's has its last
+ *  output and its exit status there. The hook takes 512 bytes, counted from the
+ *  start. */
+function errorText(event: Record<string, unknown>): string {
+  const said = typeof event.error === "string" ? event.error.trim() : "";
+  const bytes = Buffer.from(said || contentText(record(event.result).content).trim(), "utf8");
+  if (bytes.length <= 500) return bytes.toString("utf8");
+  // A character cut in half at the start is read as U+FFFD.
+  return `…${bytes.subarray(-480).toString("utf8").replace(/^\uFFFD+/, "")}`;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
   let text = "";
-  for (const block of msg.content) {
+  for (const block of content) {
     const b = record(block);
     if (b.type === "text" && typeof b.text === "string") {
       if (text) text += "\n";
@@ -3677,8 +3701,8 @@ export default function (pi: ExtensionAPI) {
   // tells: on() returns nothing in Pi or Oh My Pi, and a build that takes the
   // name without ever sending it must still end its turns on agent_end.
   let settles = false;
-  // The last assistant text is kept only for the short settled-turn summary;
-  // the full event payload never leaves this extension.
+  // The last assistant text is what the run comes to. Of an event only the
+  // fields named in an emit() leave this extension.
   let lastReply = "";
   let promptEmitted = false;
   try {
@@ -3710,7 +3734,8 @@ export default function (pi: ExtensionAPI) {
   try {
     pi.on("message_end" as any, (event: unknown, _ctx: SessionCtx) => {
       const text = assistantText(record(event).message);
-      if (text.trim()) lastReply = clipped(text, 2048);
+      // More than the hook passes on, so that it sees when a text was cut.
+      if (text.trim()) lastReply = clipped(text, 9000);
     });
   } catch {}
   pi.on("agent_end", (_event, ctx) => {
@@ -3741,6 +3766,7 @@ export default function (pi: ExtensionAPI) {
       emit("tool-start", ctx, {
         tool_name: tool || undefined,
         tool_summary: summary || undefined,
+        tool_use_id: ev.toolCallId,
       });
     });
   } catch {}
@@ -3752,6 +3778,10 @@ export default function (pi: ExtensionAPI) {
       emit("tool-end", ctx, {
         tool_name: tool || undefined,
         tool_summary: summary || undefined,
+        tool_use_id: ev.toolCallId,
+        is_error: ev.isError,
+        error: ev.isError === true ? errorText(ev) : undefined,
+        duration_ms: ev.durationMs,
       });
     });
   } catch {}
@@ -3786,7 +3816,7 @@ export default function (pi: ExtensionAPI) {
       settles = true;
       const reply = lastReply;
       lastReply = "";
-      emit((turn = "stop"), ctx, reply ? { summary: reply } : undefined);
+      emit((turn = "stop"), ctx, reply ? { summary: clipped(reply, 2048), reply } : undefined);
     });
   } catch {}
   // Oh My Pi asks before running a tool through events of its own rather
@@ -4201,6 +4231,191 @@ mod tests {
         assert_eq!(reply_value["summary"].as_str().unwrap().len(), 512);
         assert!(!reply_body.contains("DROP"));
         assert!(!reply_body.contains("messages"));
+    }
+
+    #[test]
+    fn a_pi_run_says_how_its_calls_went_and_what_it_came_to() {
+        use crate::core::agent_session::ActivityCall;
+        let end = |more: serde_json::Value| {
+            let mut payload = serde_json::json!({
+                "session_id": "s", "agent_pid": 4321,
+                "tool_name": "bash", "tool_use_id": "call-1",
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            report_of("pi", "tool-end", &payload).call.unwrap()
+        };
+        let call = ActivityCall {
+            id: Some("call-1".into()),
+            ..ActivityCall::default()
+        };
+        assert_eq!(
+            end(serde_json::json!({ "is_error": false, "duration_ms": 8, "error": "RAW" })),
+            ActivityCall {
+                failed: Some(false),
+                duration_ms: Some(8),
+                ..call.clone()
+            },
+            "what a call that went well printed stays in Pi"
+        );
+        assert_eq!(
+            end(serde_json::json!({ "is_error": true, "error": "exited with code 1" })),
+            ActivityCall {
+                failed: Some(true),
+                error: Some("exited with code 1".into()),
+                ..call.clone()
+            }
+        );
+        // A Pi that does not say how it went.
+        assert_eq!(end(serde_json::json!({})), call);
+        // A bridge from before it was asked.
+        let old = serde_json::json!({ "session_id": "s", "tool_name": "bash" });
+        assert_eq!(report_of("pi", "tool-end", &old).call, None);
+
+        let reply = "# Answer\n\n".to_string() + &"long ".repeat(300);
+        let stop = serde_json::json!({ "session_id": "s", "summary": reply, "reply": reply });
+        let report = report_of("pi", "stop", &stop);
+        assert!(report.summary.unwrap().len() <= 512, "the pane's readout");
+        assert_eq!(report.reply.as_deref(), Some(reply.as_str()));
+        let tty = build_hook_body("pi", "stop", &stop.to_string());
+        let tty = tty_body("stop", &tty).unwrap();
+        assert!(!tty.contains("\"reply\""), "only for the socket");
+    }
+
+    /// The bridge itself, given what Pi 1.11 gave an extension: a command that
+    /// works, one that fails, a tool that fails, and an answer.
+    #[cfg(unix)]
+    #[test]
+    fn the_pi_bridge_passes_on_failures_durations_and_the_whole_answer() {
+        const EVENTS: &str =
+            include_str!("../../tests/fixtures/agent_stream/pi_extension_events.jsonl");
+        use std::os::unix::fs::PermissionsExt as _;
+        // The bridge is TypeScript, which Node runs as it is since 22.6; CI has
+        // no such Node and must still pass.
+        let version = std::process::Command::new("node").arg("--version").output();
+        let new_enough = version.is_ok_and(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut parts = text.trim().trim_start_matches('v').split('.');
+            let mut part = || parts.next().and_then(|part| part.parse::<u32>().ok());
+            (part(), part()) >= (Some(22), Some(6))
+        });
+        if !new_enough {
+            eprintln!("skipped: no Node from 22.6 on the PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("hook.sh");
+        // One line per report: the event, a space, the payload.
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\n{ printf '%s ' \"$3\"; cat; echo; } >> \"$TTY7_TEST_HOOK_LOG\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = FakeRemote::shared();
+        let target = HookTarget {
+            host: &*host,
+            home: dir.path().to_path_buf(),
+            exe: hook,
+        };
+        let bridge = dir.path().join("bridge.ts");
+        std::fs::write(&bridge, pi_extension_ts(&target, HookAgent::Pi).unwrap()).unwrap();
+        // Then an error and an answer that are too long, of characters that take
+        // two units in a JavaScript string: a cut must not leave half of one,
+        // which would make the report unreadable.
+        let error = format!("x{}\nexited with code 2", "\u{1f600}错".repeat(3_000));
+        let failed = serde_json::json!({ "name": "tool_execution_end", "event": {
+            "toolCallId": "call-4", "toolName": "bash", "isError": true,
+            "result": { "content": [{ "type": "text", "text": error }] },
+        }});
+        let long = serde_json::json!({ "name": "message_end", "event": { "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": format!("x{}", "\u{1f600}".repeat(10_000)) }],
+        }}});
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(
+            &events,
+            format!("{EVENTS}{failed}\n{long}\n{{\"name\":\"agent_settled\",\"event\":{{}}}}\n"),
+        )
+        .unwrap();
+        let harness = dir.path().join("harness.mjs");
+        std::fs::write(
+            &harness,
+            r#"
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const handlers = {};
+const bridge = await import(pathToFileURL(process.argv[2]).href);
+bridge.default({ on(name, fn) { handlers[name] = fn; } });
+const ctx = { mode: "json", sessionManager: { getSessionId: () => "pi-1" } };
+for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
+  const { name, event } = JSON.parse(line);
+  handlers[name]?.(event, ctx);
+}
+"#,
+        )
+        .unwrap();
+        let log = dir.path().join("log");
+        let out = std::process::Command::new("node")
+            .arg("--experimental-strip-types")
+            .args([&harness, &bridge, &events])
+            .env("TTY7", "1")
+            .env_remove("TTY7_AGENT_INPUT")
+            .env("TTY7_TEST_HOOK_LOG", &log)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let reports: Vec<_> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (event, payload) = line.split_once(' ').unwrap();
+                let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+                (event.to_string(), report_of("pi", event, &payload))
+            })
+            .collect();
+        let calls: Vec<_> = reports
+            .iter()
+            .filter(|(event, _)| event == "tool-end")
+            .map(|(_, report)| {
+                let call = report.call.clone().unwrap();
+                (call.id.unwrap(), call.failed, call.duration_ms, call.error)
+            })
+            .collect();
+        let missing = "cat: missing.txt: No such file or directory";
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0], ("call-1".into(), Some(false), Some(8), None));
+        assert_eq!(calls[1].0, "call-2");
+        assert_eq!((calls[1].1, calls[1].2), (Some(true), Some(7)));
+        let error = calls[1].3.as_deref().unwrap();
+        assert!(error.starts_with(missing) && error.ends_with("exited with code 1"));
+        assert_eq!(calls[2].1, Some(true));
+        assert!(calls[2].3.as_deref().unwrap().starts_with("ENOENT"));
+        let error = calls[3].3.as_deref().unwrap();
+        assert!(error.starts_with('…') && !error.contains('\u{fffd}'));
+        assert!(error.len() > 450 && error.ends_with("错 exited with code 2"));
+        let started: Vec<_> = reports
+            .iter()
+            .filter(|(event, _)| event == "tool-start")
+            .map(|(_, report)| report.call.clone().and_then(|call| call.id).unwrap())
+            .collect();
+        assert_eq!(started, ["call-1", "call-2", "call-3"]);
+        let replies: Vec<_> = reports
+            .iter()
+            .filter_map(|(_, report)| report.reply.clone())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].contains("**do not exist**"), "{}", replies[0]);
+        assert!(replies[1].len() > 8000 && replies[1].ends_with('…'));
+        assert!(reports.iter().all(|(_, report)| report.session_id.is_none()
+            || report.session_id.as_deref() == Some("pi-1")));
     }
 
     #[test]
@@ -4831,6 +5046,11 @@ mod tests {
             "ui_prompt_start",
             "ui_prompt_end",
             "lastReply",
+            "tool_use_id: ev.toolCallId",
+            "is_error: ev.isError",
+            "? errorText(ev)",
+            "duration_ms: ev.durationMs",
+            "summary: clipped(reply, 2048), reply }",
         ] {
             assert!(bridge.contains(needle), "pi bridge contains {needle}");
         }
