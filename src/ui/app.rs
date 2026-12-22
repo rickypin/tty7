@@ -1990,7 +1990,7 @@ impl Tty7App {
                         let working = this.tabs.iter().any(|tab| {
                             tab.agent_status(cx)
                                 == Some(crate::core::cli_agent::AgentStatus::Working)
-                        });
+                        }) || this.agent_session_ticks(cx);
                         // Keep blinking while an agent works; once none does,
                         // settle on "on" with one last frame and go quiet.
                         if working || !this.working_dot_on {
@@ -2710,6 +2710,28 @@ impl Tty7App {
                 notice.id,
             ),
         );
+    }
+
+    /// Whether some virtual session has a time on screen that runs on or a dot
+    /// that blinks: one at work in the sidebar, or one on the detail page that
+    /// is not over. Its parent's tab may well be idle, waiting for it.
+    fn agent_session_ticks(&self, cx: &App) -> bool {
+        use crate::ui::tab_sidebar::{VirtualSessionStatus, virtual_session_status};
+        use tty7_core::core::agent_session::SessionPhase;
+        let selected = self.selected_agent_session();
+        !self.agent_sessions_stale(cx)
+            && WorkspaceStore::agent_sessions(cx, self.workspace)
+                .iter()
+                .any(|session| match virtual_session_status(session) {
+                    VirtualSessionStatus::Running => true,
+                    _ => {
+                        selected == Some(session.id)
+                            && matches!(
+                                session.phase,
+                                SessionPhase::Starting | SessionPhase::Running
+                            )
+                    }
+                })
     }
 
     /// Baseline all currently waiting summaries without notifying, for the
@@ -16797,6 +16819,77 @@ mod agent_session_fetch_tests {
             assert_eq!(app.tabs.len(), 1);
             assert_eq!(app.main_selection(), MainSelection::AgentSession(ended.id));
         });
+    }
+
+    /// The page says for how long a call has been running, also while the tab
+    /// that started the session has nothing to do itself.
+    #[gpui::test]
+    fn a_session_at_work_keeps_its_clock_running_beside_an_idle_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        // Sessions are read only from a daemon that says it has them.
+        let host = |id| {
+            FakeHost::shared(
+                id,
+                true,
+                FakeReply::Err(io::ErrorKind::Other, "no log here".into()),
+            )
+            .0
+        };
+        let (local, peer) = (
+            host(HostId::LOCAL),
+            host(HostId::from_connection_key("fake:agent-session-clock")),
+        );
+        vcx.update(|_, cx| install_host_and_feature(cx, local, peer));
+        let mut draws = |session: Option<AgentSessionSummary>, select: bool| {
+            let id = session.as_ref().map(|session| session.id);
+            vcx.update(|_, cx| {
+                MachineMirrors::install(
+                    cx,
+                    HostId::LOCAL,
+                    Machine {
+                        workspaces: vec![Workspace {
+                            id: ws,
+                            agent_sessions: session.into_iter().collect(),
+                            ..Workspace::default()
+                        }],
+                        panes: Vec::new(),
+                    },
+                );
+            });
+            app.update(&mut vcx, |app, cx| {
+                if select {
+                    app.select_agent_session(id.unwrap(), cx);
+                }
+            });
+            // Let whatever the change itself asked for pass.
+            for _ in 0..3 {
+                vcx.executor()
+                    .advance_clock(Duration::from_millis(super::HOME_CURSOR_BLINK_MS));
+                vcx.run_until_parked();
+            }
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = count.clone();
+            let watch = vcx.update(|_, cx| cx.observe(&app, move |_, _| seen.set(seen.get() + 1)));
+            for _ in 0..4 {
+                vcx.executor()
+                    .advance_clock(Duration::from_millis(super::HOME_CURSOR_BLINK_MS));
+                vcx.run_until_parked();
+            }
+            drop(watch);
+            count.get()
+        };
+        assert_eq!(draws(None, false), 0, "nothing runs, nothing is drawn");
+        let mut working = summary(ws, 1, 1, SessionPhase::Running, true);
+        working.status = crate::core::cli_agent::AgentStatus::Working;
+        assert_eq!(draws(Some(working.clone()), false), 4);
+        // One that waits for the user has a clock on its own page only.
+        let mut idle = working.clone();
+        idle.status = crate::core::cli_agent::AgentStatus::Done;
+        assert_eq!(draws(Some(idle.clone()), false), 0);
+        assert_eq!(draws(Some(idle), true), 4);
+        let ended = summary(ws, 1, 2, SessionPhase::Ended, true);
+        assert_eq!(draws(Some(ended), false), 0);
     }
 
     fn wait_for(

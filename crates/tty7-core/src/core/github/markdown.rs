@@ -12,6 +12,8 @@
 //!   becomes a plain link: the reader can still open it, deliberately, in
 //!   the browser. (github.com proxies third-party images through its own
 //!   servers for the same reason; tty7 has no proxy, so it does not load them.)
+//!   Text that is not from GitHub, such as a coding agent's reply, gets no
+//!   images at all ([`Images::None`]).
 //! - **Links open whatever they name.** A click hands the URL to the OS, and
 //!   `file:///…` or an app's custom scheme can launch programs. Only `http`,
 //!   `https` and `mailto` targets survive; anything else is pointed at `#`.
@@ -21,9 +23,22 @@
 //! are copied verbatim, since `![x](y)` inside backticks is text) and to find
 //! the link and image forms Markdown and the HTML subset actually have.
 
+/// The images that are drawn. Any other becomes a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Images {
+    GitHubHosted,
+    None,
+}
+
+impl Images {
+    pub fn allow(self, url: &str) -> bool {
+        self == Self::GitHubHosted && is_github_hosted(url)
+    }
+}
+
 /// Rewrite `src` as described in the module docs. `image_label` names an image
 /// whose alt text is empty ("image"), in the reader's language.
-pub fn sanitize(src: &str, image_label: &str) -> String {
+pub fn sanitize(src: &str, image_label: &str, images: Images) -> String {
     let mut out = String::with_capacity(src.len() + 16);
     let mut fence: Option<(char, usize)> = None;
     for line in src.split_inclusive('\n') {
@@ -47,7 +62,7 @@ pub fn sanitize(src: &str, image_label: &str) -> String {
             }
             (None, None) => {}
         }
-        out.push_str(&sanitize_line(line, image_label));
+        out.push_str(&sanitize_line(line, image_label, images));
     }
     out
 }
@@ -66,7 +81,7 @@ fn closes_fence(line: &str) -> bool {
 }
 
 /// One line outside a fenced block: code spans kept, the rest rewritten.
-fn sanitize_line(line: &str, image_label: &str) -> String {
+fn sanitize_line(line: &str, image_label: &str, images: Images) -> String {
     // A reference definition, `[id]: url`, is a link target of its own.
     if let Some(rewritten) = reference_definition(line) {
         return rewritten;
@@ -78,7 +93,12 @@ fn sanitize_line(line: &str, image_label: &str) -> String {
     while !rest.is_empty() {
         match rest.find('`') {
             Some(start) => {
-                out.push_str(&sanitize_text(&rest[..start], image_label, own_block));
+                out.push_str(&sanitize_text(
+                    &rest[..start],
+                    image_label,
+                    own_block,
+                    images,
+                ));
                 let after = &rest[start..];
                 let ticks = after.chars().take_while(|c| *c == '`').count();
                 let closer = "`".repeat(ticks);
@@ -96,7 +116,7 @@ fn sanitize_line(line: &str, image_label: &str) -> String {
                 }
             }
             None => {
-                out.push_str(&sanitize_text(rest, image_label, own_block));
+                out.push_str(&sanitize_text(rest, image_label, own_block, images));
                 break;
             }
         }
@@ -132,7 +152,7 @@ fn reference_definition(line: &str) -> Option<String> {
 /// Plain text between code spans. `own_block` puts each image kept as an
 /// image in a paragraph of its own: the text view draws an image that shares
 /// a paragraph with text at line height, a screenshot shrunk to an icon.
-fn sanitize_text(text: &str, image_label: &str, own_block: bool) -> String {
+fn sanitize_text(text: &str, image_label: &str, own_block: bool, images: Images) -> String {
     let image = |alt: &str, url: &str| match own_block {
         true => format!("\n\n![{alt}]({url})\n\n"),
         false => format!("![{alt}]({url})"),
@@ -142,11 +162,11 @@ fn sanitize_text(text: &str, image_label: &str, own_block: bool) -> String {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        // A GitHub-hosted `![alt](url)` stays an image.
+        // An allowed `![alt](url)` stays an image.
         if rest.starts_with("![")
             && !escaped(bytes, i)
             && let Some((alt, url, len)) = inline_image(rest)
-            && is_github_hosted(url)
+            && images.allow(url)
         {
             out.push_str(&image(alt, &escape_destination(url)));
             i += len;
@@ -206,7 +226,7 @@ fn sanitize_text(text: &str, image_label: &str, own_block: bool) -> String {
                 let alt = attr(tag, "alt").filter(|a| !a.trim().is_empty());
                 let label = alt.as_deref().unwrap_or(image_label);
                 let label = label.replace(['[', ']'], "");
-                if is_github_hosted(&src) {
+                if images.allow(&src) {
                     out.push_str(&image(&label, &escape_destination(&src)));
                 } else if is_safe_target(&src) && !src.is_empty() {
                     out.push_str(&format!("[{label}]({})", escape_destination(&src)));
@@ -607,7 +627,22 @@ mod tests {
     use super::*;
 
     fn s(src: &str) -> String {
-        sanitize(src, "image")
+        sanitize(src, "image", Images::GitHubHosted)
+    }
+
+    #[test]
+    fn text_that_is_not_from_github_gets_no_images_at_all() {
+        let url = "https://raw.githubusercontent.com/o/r/main/p.png";
+        let none = |src: &str| sanitize(src, "image", Images::None);
+        assert_eq!(
+            none(&format!("a ![shot]({url}) b")),
+            format!("a [shot]({url}) b")
+        );
+        assert_eq!(none(&format!("![]({url})")), format!("[image]({url})"));
+        assert_eq!(
+            none(&format!("<img src=\"{url}\" alt=\"x\">")),
+            format!("[x]({url})")
+        );
     }
 
     #[test]

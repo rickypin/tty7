@@ -917,6 +917,7 @@ impl Tty7App {
             crate::ui::github::detail::safe_markdown(
                 format!("agent-session-reply-{id}-{seq}"),
                 &row.body,
+                tty7_core::core::github::markdown::Images::None,
                 cx,
             )
         } else {
