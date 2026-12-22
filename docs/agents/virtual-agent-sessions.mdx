@@ -643,11 +643,12 @@ stay unchanged in name, semantics, and truncation: `agent`, `event`,
 `is_sidechain`/`isSidechain`, `tool_name`, and `tool_summary`/`summary`
 (clipped). `before_agent_start` carries a clipped prompt (≤4096 bytes), and
 tool/reply summaries are clipped (≤512 bytes). Three more fields describe
-subagents and nothing else:
+subagents and are used for nothing else:
 
 - `call`: an [`ActivityCall`](#normalized-events) for a tool report made by a
   subagent.
-- `reply` (≤8192 bytes): what a subagent handed back when it finished.
+- `reply` (≤8192 bytes): what a subagent handed back when it finished, or what a
+  turn of a Pi came to.
 - `launched`: `{agent_id, name, task, running}`. For Claude it is in the report
   of the tool call that launched a subagent, made by whoever launched it; `name`
   and `task` (≤8192 bytes) are the only two texts taken from that tool's input
@@ -657,12 +658,12 @@ subagents and nothing else:
 They go to the daemon's socket only. The fallback that writes a report to the
 pane's terminal strips all three, and from a report with an `agent_id` the
 summaries as well; the failed call of a subagent is not written there at all,
-since the pane would take it for a call of its own. A question or a permission
-request is written there, and so is the summary of a launch by the pane's own
-agent, which is the subagent's name: the pane shows both. A field that does not
-parse is left out and the rest of the report still counts. `build_hook_body`
-must pass the new fields through while keeping existing truncation and pane
-behavior intact.
+since the pane would take it for a call of its own. The reports of a Pi have no
+`agent_id` and keep their summaries there. A question or a permission request is
+written there, and so is the summary of a launch by the pane's own agent, which
+is the subagent's name: the pane shows both. A field that does not parse is left
+out and the rest of the report still counts. `build_hook_body` must pass the new
+fields through while keeping existing truncation and pane behavior intact.
 Because the Pi/Claude hook templates and body fields change, bump the hooks
 outdated detection so an installed bridge from the previous template reports
 `Outdated` and reinstalls; template/state tests must pin that transition.
@@ -671,7 +672,10 @@ raw `tool_input` JSON, tool output, or environment variables. They read a
 transcript in two cases: the end of Claude's at `Stop`, for the pane's readout,
 and the first line of a Codex subagent's own, for the name Codex gave it. Two
 parts of a tool's result are sent: the error of a subagent's failed call (≤512
-bytes), and of a launch the fields of `launched`.
+bytes), and of a launch the fields of `launched`. Pi and the agents built on it
+(Oh My Pi, Prime Agent) do not know whether another agent started them. Their
+bridge sends `call` and `reply`, with the error of a failed call, for every run,
+and the daemon drops them for the pane's own.
 
 Routing rules:
 
@@ -1308,8 +1312,12 @@ reported thread/session id.
   classify), `agent_pid` = `process.pid`, `before_agent_start`/`prompt` →
   `Prompt` (clipped 4096 bytes), `tool_execution_start` → `Activity start`
   (tool name + safe summary, clipped 512 bytes), `tool_execution_end` →
-  `Activity end`, `agent_settled` → optional `Reply` carrying the clipped
-  last-reply summary (≤512 bytes) followed by `TurnDone`, `session_shutdown` →
+  `Activity end`, both with a `call`: `toolCallId`, and at the end `failed` from
+  `isError`, `error` (the event's own, or else the text of the result; of a long
+  one the end, which for a command has the exit status), and `durationMs`.
+  `agent_settled` → optional `Reply` with the last
+  assistant text (≤8192 bytes; ≤512 from a bridge that sends no `reply` yet)
+  followed by `TurnDone`, `session_shutdown` →
   pane session-end or child `End`, and `ui_prompt` (current Pi bridge uses the
   `ui_prompt_start`/`ui_prompt_end` pair; exact SDK event name to verify in
   Phase 2c) → `Waiting` summary (`permission` for confirm, `question`
