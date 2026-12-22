@@ -643,6 +643,14 @@ mod tests {
             none(&format!("<img src=\"{url}\" alt=\"x\">")),
             format!("[x]({url})")
         );
+        for src in [
+            format!("![shot][s]\n\n[s]: {url}"),
+            format!("<image src=\"{url}\">"),
+            format!("<picture><source srcset=\"{url}\"><img src=\"{url}\"></picture>"),
+        ] {
+            let out = none(&src);
+            assert!(!out.contains("![") && !out.contains("<i"), "{src} -> {out}");
+        }
     }
 
     #[test]
