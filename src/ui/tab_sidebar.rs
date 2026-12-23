@@ -3011,7 +3011,8 @@ impl Tty7App {
     }
 
     /// Put tab `index` in pinned group `group`, or hand it back to auto
-    /// grouping when `group` is `None`.
+    /// grouping when `group` is `None`. A group deleted while a menu named it,
+    /// or a drag was over it, takes no tab.
     pub(crate) fn set_tab_group(
         &mut self,
         index: usize,
@@ -3021,6 +3022,9 @@ impl Tty7App {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if group.is_some_and(|id| !self.sidebar_groups.contains(id)) {
+            return;
+        }
         tab.group.set(group);
         // Carries the move to the daemon as a `TabSetGroup`, so another
         // window on the same workspace sees it too.
@@ -3033,11 +3037,7 @@ impl Tty7App {
     /// header's pin does — the tab joins in the same edit.
     pub(crate) fn move_tab_to(&mut self, index: usize, key: GroupKey, cx: &mut Context<Self>) {
         match key {
-            GroupKey::Pinned(id) if self.sidebar_groups.contains(id) => {
-                self.set_tab_group(index, Some(id), cx)
-            }
-            // Deleted while the menu that names it was open.
-            GroupKey::Pinned(_) => {}
+            GroupKey::Pinned(id) => self.set_tab_group(index, Some(id), cx),
             GroupKey::Auto(auto) => self.pin_auto_group_with(auto, Some(index), cx),
         }
     }
@@ -5960,8 +5960,11 @@ mod fold_tests {
             app.delete_group(deleted, cx);
 
             app.move_tab_to(0, GroupKey::Pinned(deleted), cx);
+            assert_eq!(app.tabs[0].group.get(), Some(kept), "from the menu");
 
-            assert_eq!(app.tabs[0].group.get(), Some(kept));
+            let tab = app.tabs[0].tree_id.get();
+            app.regroup_tab(tab, reorder::Regroup::Into(deleted), cx);
+            assert_eq!(app.tabs[0].group.get(), Some(kept), "dropped on it");
         });
     }
 
