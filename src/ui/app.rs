@@ -1268,14 +1268,12 @@ pub struct Tty7App {
 /// index: a tab that exits on its own while the question is on screen shifts
 /// every index after it, and answering "Close" must not then end a bystander.
 /// A pane is named by its view, since another tab can be in front by then.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CloseTarget {
     Tab(tty7_core::core::machine::TabId),
     Pane(gpui::EntityId),
-    /// Close Other Tabs, keeping this one.
-    OtherTabs(tty7_core::core::machine::TabId),
-    /// Close Tabs to the Right of this one.
-    TabsRightOf(tty7_core::core::machine::TabId),
+    /// The tabs a bulk close has counted.
+    Tabs(Vec<tty7_core::core::machine::TabId>),
 }
 
 /// Why closing needs a question first. Closing a tab is the highest-frequency
@@ -6673,73 +6671,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_other_tabs_inner(index, false, window, cx);
-    }
-
-    /// Which of the tabs at `indices` a bulk close takes: all but the ones
-    /// whose connection asked to be warned about, or that hold unsaved editor
-    /// files — see [`Self::close_other_tabs_inner`].
-    fn bulk_closable(&self, indices: impl Iterator<Item = usize>, cx: &App) -> Vec<usize> {
-        indices
-            .filter(|&i| !self.tab_has_warn_ssh(i, cx) && self.editor_unsaved_in_tab(i).is_empty())
-            .collect()
-    }
-
-    /// Under [`ConfirmClose::Always`](crate::core::config::ConfirmClose::Always)
-    /// a bulk close is asked about once, for all the tabs it takes; one dialog
-    /// per tab would be a question nobody can answer. Answers whether the
-    /// question went up, in which case the close waits for it.
-    fn ask_before_bulk_close(
-        &mut self,
-        target: CloseTarget,
-        count: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let always =
-            cx.global::<Config>().confirm_close == crate::core::config::ConfirmClose::Always;
-        if !always || count == 0 {
-            return false;
-        }
-        self.ask_before_closing(target, CloseReason::Tabs(count), window, cx);
-        true
-    }
-
-    fn close_other_tabs_inner(
-        &mut self,
-        index: usize,
-        confirmed: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        if !confirmed {
-            let count = self
-                .bulk_closable((0..self.tabs.len()).filter(|&i| i != index), cx)
-                .len();
-            let keep = CloseTarget::OtherTabs(self.tabs[index].tree_id.get());
-            if self.ask_before_bulk_close(keep, count, window, cx) {
-                return;
-            }
-        }
-        // A bulk close skips the tabs whose profile asked to be warned about,
-        // and closes the rest outright — one dialog per tab is not a question
-        // anyone can answer, and only the first would ever get asked. It
-        // deliberately does *not* skip merely busy tabs: on a working window
-        // that is most of them, and a menu item that quietly closes nothing is
-        // worse than one that closes what it says.
-        for i in (0..self.tabs.len()).rev() {
-            // Unsaved editor files are skipped the same way: a bulk close
-            // cannot ask about them one tab at a time, and must not lose them.
-            if i == index
-                || self.tab_has_warn_ssh(i, cx)
-                || !self.editor_unsaved_in_tab(i).is_empty()
-            {
-                continue;
-            }
-            self.close_tab_inner(i, true, window, cx);
+        if index < self.tabs.len() {
+            let others = (0..self.tabs.len()).filter(|&i| i != index);
+            self.bulk_close(others, window, cx);
         }
     }
 
@@ -6749,29 +6683,60 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tabs_right_of_inner(index, false, window, cx);
+        self.bulk_close((index + 1)..self.tabs.len(), window, cx);
     }
 
-    fn close_tabs_right_of_inner(
+    /// A bulk close skips the tabs whose profile asked to be warned about,
+    /// and closes the rest outright — one dialog per tab is not a question
+    /// anyone can answer, and only the first would ever get asked. It
+    /// deliberately does *not* skip merely busy tabs: on a working window
+    /// that is most of them, and a menu item that quietly closes nothing is
+    /// worse than one that closes what it says.
+    ///
+    /// Unsaved editor files are skipped the same way: a bulk close cannot ask
+    /// about them one tab at a time, and must not lose them.
+    fn bulk_closable(&self, index: usize, cx: &App) -> bool {
+        !self.tab_has_warn_ssh(index, cx) && self.editor_unsaved_in_tab(index).is_empty()
+    }
+
+    /// Under [`ConfirmClose::Always`](crate::core::config::ConfirmClose::Always)
+    /// a bulk close is asked about once, for all the tabs it takes; one dialog
+    /// per tab would be a question nobody can answer.
+    fn bulk_close(
         &mut self,
-        index: usize,
-        confirmed: bool,
+        indices: impl Iterator<Item = usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !confirmed && let Some(tab) = self.tabs.get(index) {
-            let count = self.bulk_closable((index + 1)..self.tabs.len(), cx).len();
-            let from = CloseTarget::TabsRightOf(tab.tree_id.get());
-            if self.ask_before_bulk_close(from, count, window, cx) {
-                return;
-            }
+        let tabs: Vec<_> = indices
+            .filter(|&i| self.bulk_closable(i, cx))
+            .map(|i| self.tabs[i].tree_id.get())
+            .collect();
+        let always =
+            cx.global::<Config>().confirm_close == crate::core::config::ConfirmClose::Always;
+        if always && !tabs.is_empty() {
+            let count = CloseReason::Tabs(tabs.len());
+            self.ask_before_closing(CloseTarget::Tabs(tabs), count, window, cx);
+        } else {
+            self.close_tabs(tabs, window, cx);
         }
-        // Same bargain as `close_other_tabs`.
-        for i in ((index + 1)..self.tabs.len()).rev() {
-            if self.tab_has_warn_ssh(i, cx) || !self.editor_unsaved_in_tab(i).is_empty() {
-                continue;
+    }
+
+    /// Each is looked at again when its turn comes: it may have changed while
+    /// the question was up, and closing one tab can leave another the only one
+    /// with an unsaved file.
+    fn close_tabs(
+        &mut self,
+        tabs: Vec<tty7_core::core::machine::TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in tabs.into_iter().rev() {
+            if let Some(i) = self.tab_index_of(tab)
+                && self.bulk_closable(i, cx)
+            {
+                self.close_tab_inner(i, true, window, cx);
             }
-            self.close_tab_inner(i, true, window, cx);
         }
     }
 
@@ -9313,16 +9278,7 @@ impl Tty7App {
                             this.close_view(view, window, cx);
                         }
                     }
-                    CloseTarget::OtherTabs(id) => {
-                        if let Some(i) = this.tabs.iter().position(|t| t.tree_id.get() == id) {
-                            this.close_other_tabs_inner(i, true, window, cx);
-                        }
-                    }
-                    CloseTarget::TabsRightOf(id) => {
-                        if let Some(i) = this.tabs.iter().position(|t| t.tree_id.get() == id) {
-                            this.close_tabs_right_of_inner(i, true, window, cx);
-                        }
-                    }
+                    CloseTarget::Tabs(tabs) => this.close_tabs(tabs, window, cx),
                 }
             });
         })
@@ -15811,6 +15767,31 @@ mod close_question_gpui_tests {
         close(&mut vcx);
 
         assert_eq!(layout(&app, &mut vcx)[0].1, [3]);
+    }
+
+    /// A tab opened while the question is up was not among the ones it counted.
+    #[gpui::test]
+    fn a_bulk_close_takes_only_the_tabs_it_counted(cx: &mut TestAppContext) {
+        for all_others in [true, false] {
+            let (app, mut vcx, _streams) = asking(cx);
+            app.update_in(&mut vcx, |app, window, cx| match all_others {
+                true => app.close_other_tabs(0, window, cx),
+                false => app.close_tabs_right_of(0, window, cx),
+            });
+            let (title, _) = vcx.pending_prompt().expect("a question");
+            assert_eq!(title, super::t_plural(L10nKey::CloseTabsTitle, 1, &[]));
+
+            let _stream = app.update_in(&mut vcx, |app, window, cx| {
+                let (view, stream) = quiet_test_pane(4, window, cx);
+                let pane = super::Pane::leaf(PaneSlot::Ready(view));
+                app.tabs.push(super::Tab::new(pane));
+                stream
+            });
+            close(&mut vcx);
+
+            let panes: Vec<_> = layout(&app, &mut vcx).into_iter().map(|t| t.1).collect();
+            assert_eq!(panes, [vec![1, 3], vec![4]]);
+        }
     }
 
     #[gpui::test]

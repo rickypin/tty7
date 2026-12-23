@@ -4284,6 +4284,21 @@ mod close_gpui_tests {
         }
     }
 
+    /// Either of two tabs with the same unsaved file could go, but not both.
+    #[gpui::test]
+    fn a_bulk_close_leaves_the_last_tab_with_an_unsaved_file(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        let id = open_rs(&app, &mut vcx, "/close/a.rs");
+        let tabs = app.update_in(&mut vcx, |app, window, cx| {
+            app.buffer_mut(id).unwrap().dirty = true;
+            let tabs = [0, 1, 2].map(|i| app.tabs[i].tree_id.get());
+            app.editor_show_in_tab(tabs[1], id, true, window, cx);
+            app.close_other_tabs(2, window, cx);
+            tabs
+        });
+        assert_eq!(layout(&app, &mut vcx), [(tabs[0], 1), (tabs[2], 1)]);
+    }
+
     /// A tab switched to keeps its focus in its terminal, even with an empty
     /// editor showing and the focus in the editor of the tab left behind.
     #[gpui::test]
