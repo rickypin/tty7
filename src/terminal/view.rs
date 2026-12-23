@@ -3302,11 +3302,20 @@ impl TerminalView {
                 }
                 return;
             }
+            // The shell's own line is empty while this editor holds the real
+            // one, so an Esc has nothing to act on there, and it is not inert:
+            // readline takes it as the Meta prefix and waits, with no timeout,
+            // for the key it modifies — the first byte of the next submit,
+            // which then runs without its first character. A shell that holds
+            // the line itself (vi mode, a line handed over) never gets here.
+            // With Alt it is a whole chord, and goes the way the others do.
             "escape" => {
-                let bytes = super::input::keystroke_to_bytes(ks, self.key_flags())
-                    .unwrap_or_else(|| vec![0x1b]);
-                self.terminal.write(bytes);
-                return;
+                if m.alt && !m.control && !m.platform {
+                    if let Some(bytes) = super::input::keystroke_to_bytes(ks, self.key_flags()) {
+                        self.handoff_line_to_shell(&bytes, cx);
+                    }
+                    return;
+                }
             }
             _ => {
                 if !m.control && !m.platform && !m.alt {
@@ -13509,6 +13518,322 @@ mod gpui_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("the local editor never engaged at the prompt");
+    }
+
+    fn press(
+        view: &mut TerminalView,
+        spec: &str,
+        window: &mut Window,
+        cx: &mut Context<TerminalView>,
+    ) {
+        view.on_key_down(
+            &KeyDownEvent {
+                keystroke: key(spec),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Readline takes a lone Esc as the Meta prefix and waits for the key it
+    /// modifies, so one that reached the shell while tty7 held the line cost
+    /// the next command its first character.
+    #[gpui::test]
+    fn escape_at_a_prompt_the_editor_holds_stays_out_of_the_shell(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness(cx);
+        prompt_ready(&window, cx, &mut daemon);
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, window, cx| {
+                press(view, "escape", window, cx);
+                type_char(view, "l", window, cx);
+                press(view, "shift-escape", window, cx);
+                type_char(view, "s", window, cx);
+                view.open_completion(CompletionSession::new(0, "ls".into(), Vec::new(), 1));
+                press(view, "escape", window, cx);
+                assert!(view.completion.is_none(), "the first Esc closes the menu");
+                press(view, "escape", window, cx);
+                assert_eq!(view.cmd.text(), "ls", "Esc leaves the draft alone");
+                assert!(view.input_active(), "and the editor still holds it");
+                press(view, "enter", window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"ls\r".to_vec()),
+            "the command is the first thing the shell hears"
+        );
+    }
+
+    /// The same as above with bash at the other end of a real pty, and tty7's
+    /// own integration in it: what counts is the command the shell ran.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_command_after_escape_runs_whole_in_bash(cx: &mut TestAppContext) {
+        use crate::daemon::protocol::{ShellSpec, WinSize};
+        use tty7_core::daemon::pane::{DaemonPane, gated_len};
+
+        crate::core::config::pin_test_config_dir();
+        cx.executor().allow_parking();
+        let home = tempfile::tempdir().unwrap();
+        let pane = DaemonPane::spawn(
+            7713,
+            Some(home.path().to_path_buf()),
+            WinSize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 17,
+            },
+            Some(ShellSpec {
+                program: "bash".into(),
+                args: Vec::new(),
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("a pty-backed pane");
+
+        let (client_side, mut from_client) = super::test_stream_pair();
+        let mut to_client = from_client.try_clone().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<DaemonMsg>();
+        let (_, gate) = pane.attach_with_permissions(tx, false, false);
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                let drained = gated_len(&msg);
+                let sent = msg.encode(&mut to_client).is_ok();
+                gate.sub(drained);
+                if !sent {
+                    break;
+                }
+            }
+        });
+        let typed_into = pane.clone();
+        std::thread::spawn(move || {
+            while let Ok(msg) = ClientMsg::read(&mut from_client) {
+                if let ClientMsg::Input(bytes) = msg {
+                    let _ = typed_into.write_input(&bytes);
+                }
+            }
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Config::default());
+        });
+        let window = cx.add_window(|window, cx| {
+            let terminal = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24))
+                .expect("a client over the pair");
+            TerminalView::with_terminal(terminal, 1, window, cx)
+        });
+        let screen = |view: &TerminalView| -> String {
+            let term = view.terminal.term.lock();
+            let cells: Vec<char> = term
+                .renderable_content()
+                .display_iter
+                .map(|cell| cell.c)
+                .collect();
+            cells
+                .chunks(term.columns())
+                .map(|row| row.iter().collect::<String>().trim_end().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let wait = |cx: &mut TestAppContext, what: &str, ready: &dyn Fn(&TerminalView) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                cx.run_until_parked();
+                let (done, shown) = window
+                    .update(cx, |view, _, _| (ready(view), screen(view)))
+                    .unwrap();
+                if done {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    pane.kill();
+                    panic!("{what}; the screen held:\n{shown}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        wait(cx, "bash never reported a prompt", &|view| {
+            view.input_active() && view.terminal.zle_reading()
+        });
+        window
+            .update(cx, |view, window, cx| {
+                press(view, "escape", window, cx);
+                for ch in "echo ran-$((40+2))".chars() {
+                    type_char(view, &ch.to_string(), window, cx);
+                }
+                press(view, "enter", window, cx);
+            })
+            .unwrap();
+        wait(cx, "the command did not run as it was typed", &|view| {
+            screen(view).contains("ran-42")
+        });
+        pane.kill();
+    }
+
+    /// Esc means something to whoever else holds the keyboard, and still goes
+    /// to them: a full-screen program, a program at no prompt at all, and a
+    /// shell editing the line itself, by vi mode or because it was handed over.
+    #[gpui::test]
+    fn escape_reaches_whatever_holds_the_line_instead_of_the_editor(cx: &mut TestAppContext) {
+        let escaped = |window: &gpui::WindowHandle<TerminalView>,
+                       cx: &mut TestAppContext,
+                       daemon: &mut Stream,
+                       who: &str| {
+            window
+                .update(cx, |view, window, cx| {
+                    assert!(!view.input_active(), "{who} holds the line");
+                    press(view, "escape", window, cx);
+                })
+                .unwrap();
+            assert_eq!(
+                next_input_until_timeout(daemon),
+                Some(b"\x1b".to_vec()),
+                "{who}"
+            );
+        };
+
+        let (window, mut daemon) = harness(cx);
+        escaped(&window, cx, &mut daemon, "a foreground program");
+
+        let (window, mut daemon) = harness(cx);
+        alt_screen_ready(&window, cx, &mut daemon);
+        escaped(&window, cx, &mut daemon, "a full-screen program");
+
+        let (window, mut daemon) = harness(cx);
+        prompt_ready(&window, cx, &mut daemon);
+        DaemonMsg::Output(b"\x1b]133;V;1\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.shell_vi_prompt())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        escaped(&window, cx, &mut daemon, "a shell in vi mode");
+
+        let (window, mut daemon) = harness(cx);
+        prompt_ready(&window, cx, &mut daemon);
+        wait_for_input_active(&window, cx);
+        window
+            .update(cx, |view, window, cx| press(view, "ctrl-t", window, cx))
+            .unwrap();
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x14]));
+        escaped(&window, cx, &mut daemon, "a shell that was handed the line");
+    }
+
+    /// A lone Esc is a prefix the shell waits to complete, and any sequence
+    /// that opens with one acts on the shell's line rather than the one on
+    /// screen: neither may go out while the editor keeps the line. Every key is
+    /// asked, so a new arm in `handle_editor_key` answers for itself.
+    #[gpui::test]
+    fn no_key_sends_an_escape_and_keeps_the_line(cx: &mut TestAppContext) {
+        const DONE: &[u8] = b"<done>";
+        let named = "escape backspace delete insert home end pageup pagedown up down left right \
+                     space tab f1 f5 f12 f13";
+        let keys: Vec<gpui::Keystroke> = named
+            .split_whitespace()
+            .map(String::from)
+            .chain(
+                ('!'..='~')
+                    .filter(|c| !c.is_ascii_uppercase())
+                    .map(String::from),
+            )
+            .flat_map(|key| {
+                (0..8u8).map(move |bits| gpui::Keystroke {
+                    modifiers: gpui::Modifiers {
+                        alt: bits & 1 != 0,
+                        control: bits & 2 != 0,
+                        shift: bits & 4 != 0,
+                        ..Default::default()
+                    },
+                    key: key.clone(),
+                    key_char: None,
+                })
+            })
+            .collect();
+
+        // Plain, and with the kitty protocol negotiated.
+        for mode in ["", "\x1b[>1u"] {
+            let (window, mut daemon) = harness(cx);
+            prompt_ready(&window, cx, &mut daemon);
+            wait_for_input_active(&window, cx);
+            // After the prompt: its report puts a stranded mode back.
+            DaemonMsg::Output(mode.as_bytes().to_vec())
+                .encode(&mut daemon)
+                .unwrap();
+            for _ in 0..200 {
+                cx.run_until_parked();
+                let kitty = window
+                    .update(cx, |view, _, _| view.key_flags().kitty_active())
+                    .unwrap();
+                if kitty != mode.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for batch in keys.chunks(64) {
+                let kept: Vec<bool> = window
+                    .update(cx, |view, _, cx| {
+                        assert_eq!(view.key_flags().kitty_active(), !mode.is_empty());
+                        batch
+                            .iter()
+                            .map(|ks| {
+                                view.cmd.set("ls");
+                                view.handle_editor_key(ks, cx);
+                                view.reverse_search = None;
+                                view.terminal.write(DONE);
+                                view.editor_handoff.take().is_none()
+                            })
+                            .collect()
+                    })
+                    .unwrap();
+                for (ks, kept) in batch.iter().zip(kept) {
+                    let mut sent = Vec::new();
+                    loop {
+                        match next_input(&mut daemon) {
+                            bytes if bytes == DONE => break,
+                            bytes => sent.extend(bytes),
+                        }
+                    }
+                    assert!(
+                        !(kept && sent.contains(&0x1b)),
+                        "{ks:?} sent {sent:?} and the editor kept the line"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn alt_escape_goes_to_the_shell_with_the_line(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.cmd.set("echo hi");
+                view.handle_editor_key(&key("alt-escape"), cx);
+                assert_eq!(view.cmd.text(), "");
+                assert!(view.editor_handoff.is_some());
+            })
+            .unwrap();
+        assert_eq!(next_input(&mut daemon), b"echo hi".to_vec());
+        assert_eq!(next_input(&mut daemon), b"\x1b\x1b".to_vec());
     }
 
     /// Handing the line back to the shell walks the cursor left once per
