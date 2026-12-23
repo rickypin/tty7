@@ -512,8 +512,12 @@ impl Tty7App {
     /// it does not, the action is off, and a notification says so: the panel
     /// may be closed by now, or be about another server.
     fn sftp_still_shows(&self, target: &SftpTarget, window: &mut Window, cx: &mut App) -> bool {
+        // `/srv/app/`, typed into the path, is the folder a row leads to as
+        // `/srv/app`.
+        let folder = |target: &SftpTarget| target.cwd.trim_end_matches('/').to_string();
         let shows = self.sftp_target().is_some_and(|now| {
-            now.route.connection_key() == target.route.connection_key() && now.cwd == target.cwd
+            now.route.connection_key() == target.route.connection_key()
+                && folder(&now) == folder(target)
         });
         if !shows {
             window.push_notification(
@@ -3217,9 +3221,15 @@ mod target_gpui_tests {
         assert_eq!(s.toasts(), 0);
 
         pick(&mut s);
+        s.go("/srv/app/");
+        s.vcx.simulate_path_prompt_response(|_| picked());
+        assert_eq!(s.changes().len(), 2, "the same folder, typed otherwise");
+        assert_eq!(s.toasts(), 0);
+
+        pick(&mut s);
         s.go("/srv/other");
         s.vcx.simulate_path_prompt_response(|_| picked());
-        assert_eq!(s.changes().len(), 1, "another folder");
+        assert_eq!(s.changes().len(), 2, "another folder");
         assert_eq!(s.toasts(), 1, "and says so");
 
         s.go("/srv/app");
@@ -3228,7 +3238,7 @@ mod target_gpui_tests {
         s.go("/srv/app");
         assert!(s.shows(2, "/srv/app"));
         s.vcx.simulate_path_prompt_response(|_| picked());
-        assert_eq!(s.changes().len(), 1, "another server, the same path");
+        assert_eq!(s.changes().len(), 2, "another server, the same path");
         assert_eq!(s.toasts(), 2, "and says so");
     }
 
