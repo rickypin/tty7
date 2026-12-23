@@ -6,9 +6,12 @@ name: CI
 # desktop app's machine. Windows is out of CI: its code stays, but nothing
 # here builds it. The release-only server builds (static musl, both macOS
 # slices) run on a schedule in server-builds.yml.
+#
+# Pull requests are merged into develop, so that is the push that runs. main is
+# only ever fast-forwarded to a commit of develop, which has its run already.
 on:
   push:
-    branches: [main]
+    branches: [develop]
   pull_request:
   workflow_dispatch:
 
@@ -26,8 +29,8 @@ permissions:
 # timeout below) once held a slot for the full six-hour job limit while an
 # unrelated PR's macOS job queued behind it for two and a half hours.
 #
-# Pushes to main are exempt: each commit's own run is the record of whether that
-# commit was green, and cancelling one to start the next would erase it.
+# Pushes to develop are exempt: each commit's own run is the record of whether
+# that commit was green, and cancelling one to start the next would erase it.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -62,7 +65,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.event_name == 'workflow_dispatch' }}
       - run: bash scripts/test.sh --target x86_64-unknown-linux-gnu clippy
 
   # Documentation links, navigation and assets; cheap, no toolchain, and it
@@ -115,7 +118,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.event_name == 'workflow_dispatch' }}
       - run: cargo deny --workspace --locked check bans licenses sources
 
   # Docs-only PRs skip the Rust jobs: no markdown or docs/ file is compiled in.
@@ -194,13 +197,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # Saved only from main (and manual runs): a cache saved on a PR ref is
-      # readable by that ref alone, while main's is readable by every branch,
-      # and per-branch saves of ~2 GB per target blow the 10 GB repo quota.
+      # Saved only from develop (and manual runs): a cache saved on a PR ref is
+      # readable by that ref alone, while develop's is readable by every PR
+      # against it, and per-branch saves of ~2 GB per target blow the 10 GB
+      # repo quota.
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.code == 'true'
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.event_name == 'workflow_dispatch' }}
           cache-on-failure: true
 
       # `--locked` on the build so a Cargo.lock that disagrees with Cargo.toml

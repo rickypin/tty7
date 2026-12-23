@@ -8,13 +8,19 @@ core library (`tty7-core`), the session daemon (`tty7-server`), the CLI
 
 ## Where changes go
 
-- `main` is the trunk. Work on a branch and open pull requests against `main`
-  of this fork (`gh pr create -R rickypin/tty7 -B main`). Never open pull
-  requests against the upstream repository.
+- `develop` is where work is integrated. Start a branch from `origin/develop`
+  and open pull requests against `develop` of this fork
+  (`gh pr create -R rickypin/tty7 -B develop`). Never open pull requests
+  against the upstream repository.
+- `main` holds what has been integrated and accepted. Do not commit to it or
+  open pull requests against it. It moves only when the user asks, by
+  fast-forward to a commit of `develop` whose required checks are green
+  (`git push origin <commit>:main`), never by a squash merge: that would give
+  `main` a commit `develop` does not have, and the two would drift apart.
 - Pull requests are squash-merged once the required checks are green and someone
   other than the author has reviewed them. Never force-push.
 - The macOS job is not a required check, since GitHub often has no runner for
-  it. After a merge, look at that job in the run on `main`, and fix a failure
+  it. After a merge, look at that job in the run on `develop`, and fix a failure
   before other work. Do not package a commit for the Mac until the job has
   passed on it, or `bash scripts/test.sh` has passed on it on a Mac: that is
   the fallback for when GitHub still has no runner after a few reruns.
