@@ -250,7 +250,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::Close => "Close",
         L10nKey::QuitStopServerTitle => "Quit and stop tty7 server?",
         L10nKey::QuitStopServerBody => {
-            "This quits tty7 and stops tty7 server; anything running in your shells is terminated. Your tabs and layout reopen with fresh shells next launch. (Closing the window only retires tty7 to the tray — the shells keep running.)"
+            "This quits tty7 and stops tty7 server on this computer; anything running in its shells is terminated. Your tabs and layout reopen with fresh shells next launch. (Closing the window instead leaves the shells running.)"
         }
         L10nKey::QuitAndStop => "Quit and Stop",
         L10nKey::CloseSshConnectionTitle => "Close this SSH connection?",
@@ -1449,6 +1449,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ScmStashAll => "Stash All",
         L10nKey::ScmNothingToCommit => "Nothing to commit",
         L10nKey::ScmNetworkBusy => "Another network operation is still running for this repository",
+        L10nKey::ScmBranchMoved => {
+            "Stopped: the repository is on {branch} now. Do it again if you mean that branch."
+        }
         L10nKey::ScmCommitNeedsMessage => "Write a commit message first",
         L10nKey::ScmDetailFilesFailed => "The file list could not be read",
         L10nKey::ScmTimeNow => "now",

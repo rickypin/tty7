@@ -225,7 +225,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::Close => "关闭",
         L10nKey::QuitStopServerTitle => "退出并停止 tty7 server？",
         L10nKey::QuitStopServerBody => {
-            "这会退出 tty7 并停止 tty7 server，shell 里正在跑的东西都会被终止。标签页和布局会保留，下次启动时以全新的 shell 打开。（只关窗口的话应用收进托盘，shell 继续跑。）"
+            "这会退出 tty7 并停止本机的 tty7 server，本机 shell 里正在跑的东西都会被终止。标签页和布局会保留，下次启动时以全新的 shell 打开。（只关窗口的话，shell 继续跑。）"
         }
         L10nKey::QuitAndStop => "退出并停止",
         L10nKey::CloseSshConnectionTitle => "关闭这个 SSH 连接？",
@@ -1357,6 +1357,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ScmStashAll => "全部贮藏",
         L10nKey::ScmNothingToCommit => "没有可提交的内容",
         L10nKey::ScmNetworkBusy => "这个仓库还有一个网络操作在进行中",
+        L10nKey::ScmBranchMoved => {
+            "已停下：仓库现在在 {branch} 上。如果就是要对它操作，请再点一次。"
+        }
         L10nKey::ScmCommitNeedsMessage => "先写一条提交信息",
         L10nKey::ScmDetailFilesFailed => "无法读取文件列表",
         L10nKey::ScmTimeNow => "刚刚",

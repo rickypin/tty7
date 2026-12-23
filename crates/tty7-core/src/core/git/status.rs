@@ -268,6 +268,15 @@ impl HeadState {
         }
     }
 
+    /// The branch that is checked out, with or without commits on it.
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            HeadState::Unborn { branch } => Some(branch),
+            HeadState::Branch { name, .. } => Some(name),
+            HeadState::Detached { .. } => None,
+        }
+    }
+
     /// `false` before the first commit, which is the one case where
     /// `git reset HEAD -- <path>` fails outright.
     pub fn has_commits(&self) -> bool {

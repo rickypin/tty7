@@ -152,6 +152,15 @@ pub(crate) struct Retiring {
     /// The tab's panes on the window's machine.
     pub panes: Vec<u64>,
     pub route: crate::terminal::PaneRoute,
+    pub coming: Vec<Coming>,
+}
+
+/// A pane of a closed tab that the window was still waiting for.
+#[derive(Clone, Debug)]
+pub(crate) struct Coming {
+    /// The one it was reattaching to, if it was.
+    pub pane: Option<u64>,
+    pub end: crate::ui::pending_pane::EndOnArrival,
 }
 
 /// Records that the user closed `tab` in this window, which is what lets the
@@ -327,15 +336,83 @@ fn end_unsent_retirements(cx: &mut App, retired: &mut Vec<Retiring>, dropped: &[
         let Some(at) = retired.iter().position(|r| r.tab == *tab) else {
             continue;
         };
-        let Retiring { panes, route, .. } = retired.remove(at);
-        log::info!("the machine never took closed tab {tab}; ending its panes from here");
-        cx.background_executor()
-            .spawn(async move {
-                for pane in panes {
-                    crate::terminal::RemoteTerminal::kill_pane_on(&route, pane);
-                }
-            })
-            .detach();
+        end_retired(cx, retired.remove(at));
+    }
+}
+
+fn end_retired(cx: &mut App, retired: Retiring) {
+    let Retiring {
+        tab,
+        panes,
+        route,
+        coming,
+    } = retired;
+    log::info!("the machine never took closed tab {tab}; ending its panes from here");
+    coming.iter().for_each(|pane| pane.end.set());
+    cx.background_executor()
+        .spawn(async move {
+            for pane in panes {
+                crate::terminal::RemoteTerminal::kill_pane_on(&route, pane);
+            }
+        })
+        .detach();
+}
+
+/// What [`pump`] sends in one go. The retirements whose close is among it go
+/// along: the window's state is gone once it shows another workspace, and a
+/// close that then fails still has to end its panes.
+struct Batch {
+    ops: Vec<ControlRequest>,
+    retired: Vec<Retiring>,
+}
+
+/// Where a batch ended early: at `op`, with `unsent` behind it.
+struct Cut {
+    op: ControlRequest,
+    error: std::io::Error,
+    unsent: Vec<ControlRequest>,
+}
+
+fn take_batch(state: &mut WsState) -> Batch {
+    let ops: Vec<ControlRequest> = state.queue.drain(..).collect();
+    let (retired, waiting) = std::mem::take(&mut state.retired)
+        .into_iter()
+        .partition(|r| {
+            ops.iter().any(
+                |op| matches!(op, ControlRequest::TabCloseRemembered { tab, .. } if *tab == r.tab),
+            )
+        });
+    state.retired = waiting;
+    Batch { ops, retired }
+}
+
+/// The op a batch ended at and everything behind it never took; the rest of
+/// it did, and the machine has those panes now.
+fn end_cut_off(cx: &mut App, mut retired: Vec<Retiring>, cut: &Cut) {
+    spare_what_may_be_kept(&mut retired, cut);
+    end_unsent_retirements(cx, &mut retired, std::slice::from_ref(&cut.op));
+    end_unsent_retirements(cx, &mut retired, &cut.unsent);
+}
+
+/// Takes out of the close `cut` is about the panes that are not to be killed.
+///
+/// A close that was sent and not answered may have been carried out, and then
+/// the machine keeps the screens the tab is to reopen with. A kill takes those
+/// away. So a pane this window was still reattaching to gets none: it is ended
+/// if that lands, which shows that it is running.
+fn spare_what_may_be_kept(retired: &mut [Retiring], cut: &Cut) {
+    let ControlRequest::TabCloseRemembered { tab: closed, .. } = &cut.op else {
+        return;
+    };
+    if !matches!(
+        cut.error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset
+    ) {
+        return;
+    }
+    for r in retired.iter_mut().filter(|r| r.tab == *closed) {
+        r.panes
+            .retain(|id| !r.coming.iter().any(|coming| coming.pane == Some(*id)));
     }
 }
 
@@ -1628,7 +1705,8 @@ pub(crate) fn on_preempted(cx: &mut App, client_ws: WorkspaceId) {
 pub(crate) fn forget(cx: &mut App, client_ws: WorkspaceId) {
     if cx.try_global::<TreeSync>().is_some() {
         // What is still queued goes nowhere once the window is gone. A batch
-        // already in flight finishes on its own, and the machine answers it.
+        // already in flight finishes on its own, and has what it needs with it
+        // (see [`Batch`]).
         clear_queue(cx, client_ws);
         cx.default_global::<TreeSync>().windows.remove(&client_ws);
     }
@@ -2121,49 +2199,32 @@ fn pump(cx: &mut App, client_ws: WorkspaceId) {
             return;
         }
     };
-    let batch: Vec<ControlRequest> = state.queue.drain(..).collect();
-    let remembered: Vec<TabId> = batch
-        .iter()
-        .filter_map(|op| match op {
-            ControlRequest::TabCloseRemembered { tab, .. } => Some(*tab),
-            _ => None,
-        })
-        .collect();
+    let Batch { ops, retired } = take_batch(state);
     state.inflight = true;
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
             .spawn(async move {
-                let mut ops = batch.into_iter();
+                let mut ops = ops.into_iter();
                 while let Some(op) = ops.next() {
-                    if let Err(e) = client.call(op.clone()) {
-                        let unsent: Vec<ControlRequest> =
-                            std::iter::once(op.clone()).chain(ops).collect();
-                        return Err((op, e, unsent));
+                    if let Err(error) = client.call(op.clone()) {
+                        let unsent = ops.collect();
+                        return Err(Cut { op, error, unsent });
                     }
                 }
                 Ok(())
             })
             .await;
         cx.update(|cx| {
-            let mut retired = Vec::new();
             if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&client_ws) {
                 state.inflight = false;
-                retired = std::mem::take(&mut state.retired);
-            }
-            // The refused op and everything behind it never took; the rest of
-            // the batch did, and the machine has those panes now.
-            if let Err((_, _, unsent)) = &result {
-                end_unsent_retirements(cx, &mut retired, unsent);
-            }
-            retired.retain(|r| !remembered.contains(&r.tab));
-            if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&client_ws) {
-                state.retired.extend(retired);
             }
             match result {
                 Ok(()) => pump(cx, client_ws),
-                Err((op, e, _)) => {
-                    log::warn!("tree operation {op:?} failed: {e}; re-pulling the tree");
+                Err(cut) => {
+                    end_cut_off(cx, retired, &cut);
+                    let Cut { op, error, .. } = cut;
+                    log::warn!("tree operation {op:?} failed: {error}; re-pulling the tree");
                     desync(cx, client_ws, "an operation was refused");
                 }
             }
@@ -3659,6 +3720,7 @@ mod tests {
             tab,
             panes,
             route: crate::terminal::PaneRoute::Local,
+            coming: Vec::new(),
         }
     }
 
@@ -3721,6 +3783,116 @@ mod tests {
         assert!(remember_closes(&mut ops, &mut waiting).is_empty());
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].tab, tab);
+    }
+
+    /// Ended from here over a link that just failed the close, so a pane whose
+    /// reattach is on its way has to be ended when it lands.
+    #[gpui::test]
+    fn a_close_the_machine_never_took_ends_what_is_still_coming(cx: &mut gpui::TestAppContext) {
+        let tab = TabId::new();
+        let coming = crate::ui::pending_pane::EndOnArrival::default();
+        let mut retired = vec![Retiring {
+            coming: vec![Coming {
+                pane: None,
+                end: coming.clone(),
+            }],
+            ..retiring(tab, Vec::new())
+        }];
+        let close = |tab| ControlRequest::TabCloseRemembered {
+            workspace: WorkspaceId::new(),
+            tab,
+            panes: Vec::new(),
+        };
+        cx.update(|cx| {
+            end_unsent_retirements(cx, &mut retired, &[close(TabId::new())]);
+            assert!(!coming.is_set(), "another tab's close");
+            end_unsent_retirements(cx, &mut retired, &[close(tab)]);
+        });
+        assert!(coming.is_set() && retired.is_empty());
+    }
+
+    /// A close on its way when the window goes on to another workspace, which
+    /// throws away all it knew of this one, and then fails.
+    #[gpui::test]
+    fn a_close_that_fails_after_the_window_moved_on_still_ends_its_panes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let workspace = WorkspaceId::new();
+        let closes = [TabId::new(), TabId::new(), TabId::new()];
+        let coming = closes.map(|_| crate::ui::pending_pane::EndOnArrival::default());
+        let close = |tab| ControlRequest::TabCloseRemembered {
+            workspace,
+            tab,
+            panes: Vec::new(),
+        };
+        cx.update(|cx| {
+            let state = cx
+                .default_global::<TreeSync>()
+                .windows
+                .entry(workspace)
+                .or_default();
+            for (tab, coming) in closes.iter().zip(&coming) {
+                state.queue.push_back(close(*tab));
+                state.retired.push(Retiring {
+                    coming: vec![Coming {
+                        pane: None,
+                        end: coming.clone(),
+                    }],
+                    ..retiring(*tab, Vec::new())
+                });
+            }
+            let batch = take_batch(state);
+            forget(cx, workspace);
+            assert!(!coming.iter().any(|c| c.is_set()), "on their way");
+            let cut = Cut {
+                op: batch.ops[1].clone(),
+                error: std::io::ErrorKind::PermissionDenied.into(),
+                unsent: batch.ops[2..].to_vec(),
+            };
+            end_cut_off(cx, batch.retired, &cut);
+        });
+        assert_eq!(
+            coming.each_ref().map(|c| c.is_set()),
+            [false, true, true],
+            "the first one the machine has taken"
+        );
+    }
+
+    /// The machine may have closed a tab and only its answer got lost. A pane
+    /// the window was on is killed all the same, as it was before; one it was
+    /// not on yet can have been asleep, with nothing but a stored screen.
+    #[test]
+    fn a_close_that_was_not_answered_kills_no_pane_it_was_still_reattaching() {
+        use std::io::ErrorKind;
+        let workspace = WorkspaceId::new();
+        let (closed, behind) = (TabId::new(), TabId::new());
+        let retired = |tab| Retiring {
+            coming: vec![Coming {
+                pane: Some(5),
+                end: Default::default(),
+            }],
+            ..retiring(tab, vec![4, 5])
+        };
+        for (error, left) in [
+            (ErrorKind::TimedOut, vec![4]),
+            (ErrorKind::ConnectionReset, vec![4]),
+            // An answer, and it was no.
+            (ErrorKind::Other, vec![4, 5]),
+        ] {
+            let mut both = [retired(closed), retired(behind)];
+            let cut = Cut {
+                op: ControlRequest::TabCloseRemembered {
+                    workspace,
+                    tab: closed,
+                    panes: Vec::new(),
+                },
+                error: error.into(),
+                unsent: Vec::new(),
+            };
+            spare_what_may_be_kept(&mut both, &cut);
+            assert_eq!(both[0].panes, left, "{error:?}");
+            assert_eq!(both[1].panes, [4, 5], "that one was never sent");
+        }
     }
 
     /// A reopened tab comes back as the restore reads one: same shape, each
