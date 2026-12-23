@@ -2293,17 +2293,32 @@ impl TerminalView {
         crate::terminal::PaneRoute::for_workspace(self.workspace.as_ref())
     }
 
-    fn accepts_input(&self, cx: &gpui::App) -> bool {
+    /// The workspace whose link decides whether this pane takes input.
+    fn input_workspace(&self) -> Option<crate::core::session::WorkspaceId> {
         // A local pane has no `PaneWorkspace`, but the window that owns it can
         // still have been taken over by a remote client.
-        let Some(ws) = self
-            .workspace()
+        self.workspace()
             .map(|w| w.workspace)
             .or(self.owner_workspace)
-        else {
-            return true;
-        };
-        crate::ui::remote_workspace::workspace_accepts_input(cx, ws)
+    }
+
+    fn accepts_input(&self, cx: &gpui::App) -> bool {
+        self.input_workspace()
+            .is_none_or(|ws| crate::ui::remote_workspace::workspace_accepts_input(cx, ws))
+    }
+
+    /// Why [`Self::send_to_pty`] writes nothing now, in words for the user;
+    /// `None` while it does write.
+    pub(super) fn input_refusal(&self, cx: &gpui::App) -> Option<String> {
+        let notice = self
+            .input_workspace()
+            .and_then(|ws| crate::ui::remote_workspace::workspace_input_notice(cx, ws));
+        match notice {
+            Some(notice) => Some(notice.to_string()),
+            None if !self.terminal.exited => None,
+            None if self.terminal.child_exited() => Some(self.ended_title(&self.default_title)),
+            None => Some(t(L10nKey::RemoteNoticeDisconnected).to_string()),
+        }
     }
 
     /// See [`RemoteTerminal::replay_settled`]: raised once the link this pane
@@ -3593,14 +3608,17 @@ impl TerminalView {
         self.scroll_frac = 0.;
     }
 
-    pub(super) fn send_to_pty(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    /// Whether the bytes were written: a pane that has ended, or whose
+    /// workspace this window does not drive just now, drops them.
+    pub(super) fn send_to_pty(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         if self.terminal.exited || !self.accepts_input(cx) {
-            return;
+            return false;
         }
         self.terminal.write(bytes.to_vec());
         self.cursor_visible = true;
         self.jump_to_prompt();
         cx.notify();
+        true
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -16882,6 +16900,625 @@ mod gpui_tests {
                 });
             })
             .unwrap();
+    }
+
+    /// A pane with `agent` in its foreground and the composer open on it.
+    fn composing(
+        cx: &mut TestAppContext,
+        agent: crate::core::cli_agent::CLIAgent,
+    ) -> (
+        gpui::WindowHandle<gpui_component::Root>,
+        Entity<TerminalView>,
+        Stream,
+    ) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        DaemonMsg::Agent(Some(agent)).encode(&mut daemon).unwrap();
+        DaemonMsg::Output(b"\x1b[?2004h".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        let ready = (0..2000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.update(|cx| {
+                let v = view.read(cx);
+                let bracketed = v
+                    .terminal
+                    .term
+                    .lock()
+                    .mode()
+                    .contains(TermMode::BRACKETED_PASTE);
+                v.agent() == Some(agent) && bracketed
+            })
+        });
+        assert!(ready, "the agent never came up in the pane");
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.toggle_composer(window, cx));
+            })
+            .unwrap();
+        (window, view, daemon)
+    }
+
+    /// Run `f` on the composer's pane in its window. Not through the window's
+    /// handle, which holds the `Root` a notice goes to.
+    fn in_window<R>(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+        f: impl FnOnce(&mut TerminalView, &mut Window, &mut Context<TerminalView>) -> R,
+    ) -> R {
+        let done = cx
+            .update_window((*window).into(), |_, window, cx| {
+                view.update(cx, |v, cx| f(v, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        done
+    }
+
+    fn type_in_box(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+        text: &str,
+    ) {
+        in_window(cx, window, view, |v, window, cx| {
+            let input = v.composer.as_ref().unwrap().input.clone();
+            input.update(cx, |s, cx| s.insert(text, window, cx));
+        });
+    }
+
+    fn attach_in_box(cx: &mut TestAppContext, view: &Entity<TerminalView>, files: &[&str]) {
+        view.update(cx, |v, _| {
+            let attached = &mut v.composer.as_mut().unwrap().attached;
+            attached.extend(files.iter().map(|f| f.to_string()));
+        });
+    }
+
+    /// Press Enter in the box, and let only the writes that wait for nothing
+    /// go out.
+    fn enter_in_box(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+    ) {
+        in_window(cx, window, view, |v, window, cx| {
+            v.submit_composer(window, cx)
+        });
+    }
+
+    /// The composer as the pane's next view would have it.
+    fn reopen_box(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+    ) {
+        in_window(cx, window, view, |v, window, cx| {
+            v.composer = None;
+            v.sync_composer(window, cx);
+        });
+    }
+
+    /// Let every write the composer has queued come due.
+    fn settle_box(cx: &mut TestAppContext) {
+        for _ in 0..40 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+    }
+
+    fn in_box(cx: &mut TestAppContext, view: &Entity<TerminalView>) -> (String, Vec<String>) {
+        cx.update(|cx| {
+            let c = view.read(cx).composer.as_ref().unwrap();
+            (c.input.read(cx).value().to_string(), c.attached.clone())
+        })
+    }
+
+    /// How many notices the window shows, which are then cleared away.
+    fn notices(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+    ) -> usize {
+        cx.update_window((*window).into(), |_, window, cx| {
+            let shown = window.notifications(cx).len();
+            window.clear_notifications(cx);
+            shown
+        })
+        .unwrap()
+    }
+
+    /// The next `n` writes the daemon gets.
+    fn writes(cx: &mut TestAppContext, daemon: &mut Stream, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|_| pumped_input(cx, daemon, 40).expect("the pane is sent the rest"))
+            .collect()
+    }
+
+    /// A pane that takes no input is not sent the message, and the message
+    /// stays where it is, whatever it is that keeps the pane from taking it.
+    #[gpui::test]
+    fn enter_in_the_composer_keeps_the_draft_while_the_pane_takes_no_input(
+        cx: &mut TestAppContext,
+    ) {
+        type Set = fn(&mut TerminalView, &mut Context<TerminalView>);
+        let cuts: [(&str, Set, Set); 3] = [
+            (
+                "the link to the workspace is down",
+                |v, cx| {
+                    bind_to_a_disconnected_remote_workspace(v, cx);
+                },
+                |v, _| v.set_workspace(None),
+            ),
+            (
+                "another client drives the workspace",
+                |v, cx| {
+                    let ws = crate::core::session::WorkspaceId::new();
+                    crate::ui::local_link::LocalLink::preempt_for_test(cx, ws, "laptop");
+                    v.owner_workspace = Some(ws);
+                },
+                |v, _| v.owner_workspace = None,
+            ),
+            (
+                "the pane's own link is gone",
+                |v, _| v.terminal.exited = true,
+                |v, _| v.terminal.exited = false,
+            ),
+        ];
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        let held = ("one\ntwo".to_string(), vec!["/tmp/a.png".to_string()]);
+        for (why, cut, mend) in cuts {
+            type_in_box(cx, &window, &view, &held.0);
+            attach_in_box(cx, &view, &["/tmp/a.png"]);
+            in_window(cx, &window, &view, |v, window, cx| {
+                let input = v.composer.as_ref().unwrap().input.clone();
+                let inside = gpui_component::input::Position::new(0, 2);
+                input.update(cx, |s, cx| s.set_cursor_position(inside, window, cx));
+            });
+            view.update(cx, |v, cx| cut(v, cx));
+            enter_in_box(cx, &window, &view);
+            assert_eq!(in_box(cx, &view), held, "{why}");
+            let caret = cx.update(|cx| {
+                let c = view.read(cx).composer.as_ref().unwrap();
+                c.input.read(cx).cursor()
+            });
+            assert_eq!(caret, 2, "{why}: the box is not touched at all");
+            assert_eq!(notices(cx, &window), 1, "{why}: and it is said");
+            enter_in_box(cx, &window, &view);
+            settle_box(cx);
+            assert_eq!(in_box(cx, &view), held, "{why}, still");
+            assert_eq!(next_input_until_timeout(&mut daemon), None, "{why}");
+            notices(cx, &window);
+
+            view.update(cx, |v, cx| mend(v, cx));
+            enter_in_box(cx, &window, &view);
+            settle_box(cx);
+            assert_eq!(
+                writes(cx, &mut daemon, 2),
+                ["\x1b[200~one\ntwo /tmp/a.png\x1b[201~", "\r"],
+                "{why}: once it is not, Enter sends what was kept"
+            );
+            assert_eq!(in_box(cx, &view), Default::default());
+            assert_eq!(notices(cx, &window), 0);
+        }
+    }
+
+    /// The agent has the text and the pane stops taking input before the
+    /// Enter. The Enter is still owed: it goes out by itself once it can, and
+    /// what was typed in the box since is the next message, not more of this
+    /// one.
+    #[gpui::test]
+    fn a_message_cut_off_before_its_enter_is_sent_by_the_next_one(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["first"]);
+
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert_eq!(in_box(cx, &view), Default::default(), "the agent has it");
+        assert_eq!(notices(cx, &window), 1, "it is said that it is not sent");
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(notices(cx, &window), 1, "and again on another Enter");
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+
+        // The pane's next view knows of it too.
+        view.update(cx, |v, _| v.terminal.exited = false);
+        reopen_box(cx, &window, &view);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 1), ["\r"]);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None, "sent once");
+
+        type_in_box(cx, &window, &view, "second");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["second"]);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        view.update(cx, |v, _| v.terminal.exited = false);
+        type_in_box(cx, &window, &view, "third");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["\r"]);
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "the next message waits for the Enter to be read by itself"
+        );
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["third", "\r"]);
+        assert_eq!(in_box(cx, &view), Default::default());
+    }
+
+    /// The process behind the pane exits before the Enter. What was sent next
+    /// is back in the box and it is said that the pane has ended, but not that
+    /// the rest can be sent: nothing is ever read there again.
+    #[gpui::test]
+    fn a_message_cut_off_by_the_end_of_the_process_is_not_said_to_go_on(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["first"]);
+        type_in_box(cx, &window, &view, "second");
+        enter_in_box(cx, &window, &view);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert!(view.update(cx, |v, _| v.sent_in_part()).is_some());
+        notices(cx, &window);
+
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..500 {
+            if view.update(cx, |v, _| v.terminal.child_exited()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(view.update(cx, |v, _| v.terminal.child_exited()));
+        assert_eq!(view.update(cx, |v, _| v.sent_in_part()), None);
+        enter_in_box(cx, &window, &view);
+        assert_eq!(notices(cx, &window), 1, "that it has ended is said");
+        assert_eq!(in_box(cx, &view), ("second".to_string(), Vec::new()));
+    }
+
+    /// OpenCode takes each file as a paste of its own. The ones that had not
+    /// gone out come back as files, a message sent right behind comes back
+    /// whole, and neither writes over what is being typed. Sent again, it all
+    /// goes on where the first message stopped.
+    #[gpui::test]
+    fn what_a_cut_off_message_had_left_goes_back_to_the_box(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::OpenCode);
+        let cut_off_at_the_second_file = |cx: &mut TestAppContext, daemon: &mut Stream| {
+            type_in_box(cx, &window, &view, "look");
+            attach_in_box(cx, &view, &["/tmp/a.png", "/tmp/b.png"]);
+            enter_in_box(cx, &window, &view);
+            for _ in 0..2 {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(50));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                writes(cx, daemon, 3),
+                [
+                    "\x1b[200~look\x1b[201~",
+                    " ",
+                    "\x1b[200~/tmp/a.png\x1b[201~"
+                ]
+            );
+        };
+        cut_off_at_the_second_file(cx, &mut daemon);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        let b = || vec!["/tmp/b.png".to_string()];
+        assert_eq!(in_box(cx, &view), (String::new(), b()));
+        assert_eq!(notices(cx, &window), 1);
+        view.update(cx, |v, _| v.terminal.exited = false);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(
+            writes(cx, &mut daemon, 3),
+            [" ", "\x1b[200~/tmp/b.png\x1b[201~", "\r"],
+            "what the agent has is not sent again"
+        );
+        assert_eq!(in_box(cx, &view), Default::default());
+
+        // Another message behind it, and the beginning of a third with the
+        // caret inside.
+        cut_off_at_the_second_file(cx, &mut daemon);
+        type_in_box(cx, &window, &view, "then this");
+        attach_in_box(cx, &view, &["/tmp/c.png"]);
+        enter_in_box(cx, &window, &view);
+        in_window(cx, &window, &view, |v, window, cx| {
+            let input = v.composer.as_ref().unwrap().input.clone();
+            input.update(cx, |s, cx| {
+                s.set_value("typed", window, cx);
+                s.set_cursor_position(gpui_component::input::Position::new(0, 2), window, cx);
+            });
+            window.focus(&v.focus_handle, cx);
+        });
+        attach_in_box(cx, &view, &["/tmp/b.png", "/tmp/d.png"]);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert_eq!(notices(cx, &window), 1);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+        in_window(cx, &window, &view, |v, window, _| {
+            assert!(
+                v.focus_handle.is_focused(window),
+                "the keyboard stays where it is"
+            );
+        });
+        type_in_box(cx, &window, &view, "|");
+        let files = ["/tmp/b.png", "/tmp/c.png", "/tmp/d.png"];
+        assert_eq!(
+            in_box(cx, &view),
+            (
+                "then this\nty|ped".to_string(),
+                files.map(String::from).to_vec()
+            ),
+            "nothing is lost, each message on its line, the caret where it was"
+        );
+        view.update(cx, |v, _| v.terminal.exited = false);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(
+            writes(cx, &mut daemon, 9),
+            [
+                " ",
+                "\x1b[200~then this\nty|ped\x1b[201~",
+                " ",
+                "\x1b[200~/tmp/b.png\x1b[201~",
+                " ",
+                "\x1b[200~/tmp/c.png\x1b[201~",
+                " ",
+                "\x1b[200~/tmp/d.png\x1b[201~",
+                "\r"
+            ]
+        );
+        assert_eq!(in_box(cx, &view), Default::default());
+
+        // Given up with Ctrl+C, there is no rest any more.
+        cut_off_at_the_second_file(cx, &mut daemon);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        view.update(cx, |v, _| v.terminal.exited = false);
+        in_window(cx, &window, &view, |v, window, cx| {
+            v.composer_interrupt(window, cx)
+        });
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+    }
+
+    /// Text in the agent's own input is cleared before a message goes in, and
+    /// its shell mode left. Neither is done to the beginning of the message
+    /// that is being gone on with, and the mode is still left for the next.
+    #[gpui::test]
+    fn the_beginning_of_a_cut_off_message_is_not_cleared_away(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Qwen);
+        // Qwen Code's input, as it draws it, over the bottom of the screen.
+        let draw = |cx: &mut TestAppContext, daemon: &mut Stream, line: &str| {
+            let (cols, lines) = cx.update(|cx| {
+                let term = view.read(cx).terminal.term.lock();
+                (term.columns(), term.screen_lines())
+            });
+            let rule = "─".repeat(cols);
+            DaemonMsg::Output(
+                format!(
+                    "\x1b[2J\x1b[{};1H{rule}\x1b[{};1H{line}\x1b[{};1H{rule}\x1b[{};1H  smoke",
+                    lines - 3,
+                    lines - 2,
+                    lines - 1,
+                    lines
+                )
+                .into_bytes(),
+            )
+            .encode(daemon)
+            .unwrap();
+            let drawn = (0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.update(|cx| {
+                    let term = view.read(cx).terminal.term.lock();
+                    let row = &term.grid()[Line(lines as i32 - 3)];
+                    line.chars()
+                        .enumerate()
+                        .all(|(i, want)| row[Column(i)].c == want)
+                        && term.grid()[Line(lines as i32 - 1)][Column(2)].c == 's'
+                })
+            });
+            assert!(drawn, "{line}");
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.sync_composer(window, cx);
+                assert!(matches!(
+                    v.presence(),
+                    crate::terminal::composer::Presence::Covering(_)
+                ));
+            });
+        };
+        let cut = |cx: &mut TestAppContext| {
+            view.update(cx, |v, _| v.terminal.exited = true);
+            settle_box(cx);
+            view.update(cx, |v, _| v.terminal.exited = false);
+        };
+
+        // Cut off behind the `!`, which has a write of its own.
+        type_in_box(cx, &window, &view, "!ls");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["!"]);
+        cut(cx);
+        assert_eq!(in_box(cx, &view).0, "ls");
+        draw(cx, &mut daemon, "!   Type your message or @path/to/file");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(
+            writes(cx, &mut daemon, 1),
+            ["\x1b[200~ls\x1b[201~"],
+            "typed into the shell mode the `!` began"
+        );
+
+        // And again before the Enter.
+        cut(cx);
+        assert_eq!(in_box(cx, &view).0, "");
+        draw(cx, &mut daemon, "! ls");
+        type_in_box(cx, &window, &view, "hello");
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(
+            writes(cx, &mut daemon, 4),
+            ["\r", "\x1b", "\x1b[200~hello\x1b[201~", "\r"],
+            "the command runs, and the message after it is not run as one"
+        );
+    }
+
+    /// The pane's link dies and a new one is adopted: the draft that Enter
+    /// did not send goes out over the new link.
+    #[gpui::test]
+    fn a_kept_draft_goes_out_over_the_new_link(cx: &mut TestAppContext) {
+        let (window, view, daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "hello");
+        drop(daemon);
+        let ended = (0..2000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+            cx.update(|cx| view.read(cx).terminal.exited)
+        });
+        assert!(ended);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(in_box(cx, &view).0, "hello");
+        assert_eq!(notices(cx, &window), 1);
+
+        let (client, mut daemon) = super::test_stream_pair();
+        view.update(cx, |v, cx| {
+            v.adopt_relink(
+                client,
+                Vec::new(),
+                &crate::terminal::PaneRoute::Local,
+                TermSize::new(80, 24),
+                8,
+                17,
+                cx,
+            )
+            .unwrap();
+        });
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["hello", "\r"]);
+        assert_eq!(in_box(cx, &view), Default::default());
+    }
+
+    /// The model list types a command too. It is not shown as picked when it
+    /// did not go out, and is not typed onto a message left in the agent's
+    /// input.
+    #[gpui::test]
+    fn a_model_is_not_picked_on_a_pane_that_takes_no_input(cx: &mut TestAppContext) {
+        use crate::terminal::composer::Picker;
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        let pick = |cx: &mut TestAppContext| {
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.pick(Picker::Model, "opus", window, cx);
+                v.composer.as_ref().unwrap().model.is_some()
+            })
+        };
+        view.update(cx, |v, _| v.terminal.exited = true);
+        assert!(!pick(cx));
+        assert_eq!(notices(cx, &window), 1);
+
+        view.update(cx, |v, _| v.terminal.exited = false);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert!(pick(cx), "behind the message, and shown at once");
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert!(
+            cx.update(|cx| view.read(cx).composer.as_ref().unwrap().model.is_none()),
+            "until it turns out not to have gone out"
+        );
+        assert_eq!(notices(cx, &window), 1);
+
+        view.update(cx, |v, _| v.terminal.exited = false);
+        assert!(!pick(cx));
+        assert_eq!(notices(cx, &window), 1);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["first", "\r"]);
+        assert!(pick(cx));
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["/model opus", "\r"]);
+    }
+
+    /// Ctrl+C in an empty box empties the agent's input, and with it goes what
+    /// was left there. So does the agent going away.
+    #[gpui::test]
+    fn an_owed_enter_is_forgotten_with_the_input_it_was_for(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        let cut_off = |cx: &mut TestAppContext, daemon: &mut Stream| {
+            type_in_box(cx, &window, &view, "first");
+            enter_in_box(cx, &window, &view);
+            view.update(cx, |v, _| v.terminal.exited = true);
+            settle_box(cx);
+            view.update(cx, |v, _| v.terminal.exited = false);
+            assert_eq!(writes(cx, daemon, 1), ["first"]);
+        };
+        cut_off(cx, &mut daemon);
+        in_window(cx, &window, &view, |v, window, cx| {
+            v.composer_interrupt(window, cx)
+        });
+        assert_eq!(writes(cx, &mut daemon, 1), ["\x03"]);
+        enter_in_box(cx, &window, &view);
+        reopen_box(cx, &window, &view);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+
+        // The agent goes, with no session known that would go with it.
+        cut_off(cx, &mut daemon);
+        for agent in [None, Some(crate::core::cli_agent::CLIAgent::Claude)] {
+            DaemonMsg::Agent(agent).encode(&mut daemon).unwrap();
+            let seen = (0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.update(|cx| view.read(cx).agent() == agent)
+            });
+            assert!(seen);
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.sync_composer(window, cx)
+            });
+        }
+        reopen_box(cx, &window, &view);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+
+        // A session the pane had not heard of yet is not a new one; the one
+        // that follows it is.
+        let session = |cx: &mut TestAppContext, daemon: &mut Stream, id: &str| {
+            DaemonMsg::AgentStatus(Some(crate::core::cli_agent::AgentSessionState {
+                session_id: Some(id.into()),
+                ..Default::default()
+            }))
+            .encode(daemon)
+            .unwrap();
+            let seen = (0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.update(|cx| {
+                    let session = view.read(cx).agent_session();
+                    session.is_some_and(|s| s.session_id.as_deref() == Some(id))
+                })
+            });
+            assert!(seen);
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.sync_composer(window, cx)
+            });
+        };
+        cut_off(cx, &mut daemon);
+        session(cx, &mut daemon, "one");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["\r"]);
+        cut_off(cx, &mut daemon);
+        session(cx, &mut daemon, "two");
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
     }
 
     /// The selection that seeds the search query is the thing being searched

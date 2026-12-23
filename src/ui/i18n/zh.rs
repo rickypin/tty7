@@ -1802,6 +1802,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ComposerCmdProject => "项目命令",
         L10nKey::ComposerCmdUser => "用户命令",
         L10nKey::ComposerAgentAsking => "{agent} 正在等你回答，请先在终端里回答再发送。",
+        L10nKey::ComposerSentInPart => {
+            "消息只有一部分到了 {agent}，还没有发送。这里恢复输入后，在输入框里按回车发送剩下的部分。"
+        }
         L10nKey::CmdFindNext => "查找下一个",
         L10nKey::CmdFindPrevious => "查找上一个",
         L10nKey::CmdCopy => "复制",
