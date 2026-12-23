@@ -272,7 +272,7 @@ pub(crate) enum AfterUnsaved {
     CloseFiles(TabId, Vec<BufferId>),
     ClosePane,
     CloseWindow,
-    Quit,
+    Quit(crate::ui::windows::ServerAtQuit),
 }
 
 /// Saves that something is waiting on: once every buffer in `ids` has landed
@@ -2656,26 +2656,32 @@ impl Tty7App {
         }
         cx.spawn_in(window, async move |app, cx| {
             let choice = answer.await;
-            let _ = app.update_in(cx, |app, window, cx| {
-                app.editor.unsaved_prompt_open = false;
-                match choice {
-                    Ok(0) => {
-                        app.editor.waiters.push(SaveWaiter {
-                            ids: ids.clone(),
-                            then,
-                        });
-                        for id in ids {
-                            app.editor_save_file(id, false, false, window, cx);
+            // In the window that asked. `app.update_in` is the one that drew
+            // the app last, which can be the settings window, or, just after
+            // that closed, none: the answer would be lost and the question
+            // never asked again.
+            let _ = cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.editor.unsaved_prompt_open = false;
+                    match choice {
+                        Ok(0) => {
+                            app.editor.waiters.push(SaveWaiter {
+                                ids: ids.clone(),
+                                then,
+                            });
+                            for id in ids {
+                                app.editor_save_file(id, false, false, window, cx);
+                            }
                         }
-                    }
-                    Ok(2) => {
-                        for id in ids {
-                            app.editor_drop_buffer(id, cx);
+                        Ok(2) => {
+                            for id in ids {
+                                app.editor_drop_buffer(id, cx);
+                            }
+                            app.editor_continue(then, window, cx);
                         }
-                        app.editor_continue(then, window, cx);
+                        _ => cx.notify(),
                     }
-                    _ => cx.notify(),
-                }
+                })
             });
         })
         .detach();
@@ -2721,7 +2727,11 @@ impl Tty7App {
             }
             AfterUnsaved::ClosePane => self.close_pane_after_unsaved(window, cx),
             AfterUnsaved::CloseWindow => self.close_window_after_unsaved(window, cx),
-            AfterUnsaved::Quit => self.quit_after_unsaved(window, cx),
+            // Not with `window`: a save lands in whichever window drew the app
+            // last, and the settings window draws it too.
+            AfterUnsaved::Quit(server) => {
+                crate::ui::windows::quit_through(cx, self.workspace, server)
+            }
         }
     }
 

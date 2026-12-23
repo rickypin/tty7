@@ -200,6 +200,86 @@ impl WindowRegistry {
     }
 }
 
+/// What a quit does about the server behind the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerAtQuit {
+    /// Stop it, once the user has agreed to end what runs in the shells.
+    Stop,
+    /// Leave it as it is. Only files with unsaved edits are asked about.
+    Leave,
+}
+
+/// Quit, after asking in a workspace window. With no window there is nothing
+/// to lose here and nowhere to ask, so the app just goes.
+///
+/// Deferred: a chord is dispatched inside its window's own update, and until
+/// that is over the window cannot be asked in.
+pub(crate) fn quit(cx: &mut App, server: ServerAtQuit) {
+    cx.defer(move |cx| {
+        if !ask_to_quit(cx, server) {
+            leave(cx);
+        }
+    });
+}
+
+/// Take a quit on in `workspace`'s window, or in another if that one is gone.
+pub(crate) fn quit_through(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) {
+    cx.defer(move |cx| {
+        if !ask_in(cx, workspace, server) && !ask_to_quit(cx, server) {
+            leave(cx);
+        }
+    });
+}
+
+/// Start the quit in a workspace window, the last used one first, and say
+/// whether there was one. Its answers carry the quit out, so the caller has
+/// nothing more to do. Not for calling from inside a window's update.
+pub(crate) fn ask_to_quit(cx: &mut App, server: ServerAtQuit) -> bool {
+    while let Some(workspace) = WindowRegistry::most_recent(cx) {
+        if ask_in(cx, workspace, server) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A window that cannot be asked in is dropped from the registry: kept, it
+/// would be asked first by every later quit, and none would get past it.
+fn ask_in(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) -> bool {
+    let window = WindowRegistry::window_for(cx, workspace);
+    let app = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade());
+    if let (Some(window), Some(app)) = (window, app)
+        && window
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.ask_to_quit(server, window, cx))
+            })
+            .is_ok()
+    {
+        return true;
+    }
+    log::warn!("the window of workspace {workspace} is gone; not asking about the quit there");
+    WindowRegistry::unregister(cx, workspace);
+    false
+}
+
+/// End the app now. Everything there was to ask has been asked.
+pub(crate) fn leave(cx: &mut App) {
+    #[cfg(test)]
+    {
+        cx.default_global::<LeftForTest>().0 = true;
+    }
+    cx.quit();
+}
+
+/// Whether the app went as far as quitting: gpui's test platform does nothing
+/// when told to, and does not say that it was.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct LeftForTest(pub(crate) bool);
+
+#[cfg(test)]
+impl Global for LeftForTest {}
+
 pub fn open(cx: &mut App, workspace: Option<WorkspaceId>) {
     note_opened_on_purpose(cx, workspace);
     open_at(cx, workspace, None);

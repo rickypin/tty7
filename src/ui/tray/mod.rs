@@ -480,6 +480,42 @@ pub(crate) fn action_from_id(id: &str) -> Option<TrayAction> {
 mod tests {
     use super::*;
 
+    /// An entry whose window is gone took the quit and dropped it, and the
+    /// tray is the only way out an app without windows has.
+    #[gpui::test]
+    fn quit_opens_a_window_to_ask_in_when_the_registered_one_is_gone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::app::quit_gpui_tests::{launch, left, open_window};
+        use crate::ui::windows::WindowRegistry;
+
+        launch(cx, true);
+        let mut gone = open_window(cx);
+        gone.vcx.update(|window, _| window.remove_window());
+        cx.update(|cx| {
+            // A workspace to come back to: a fresh one would open a shell.
+            let kept = crate::core::session::WindowView::default();
+            crate::core::session::WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    active: Some(kept.id),
+                    views: vec![kept],
+                },
+            );
+            dispatch(TrayAction::Quit, cx)
+        });
+        assert!(!left(cx), "the server was not to stop unasked");
+        let asked = cx.update(|cx| {
+            let workspace = WindowRegistry::most_recent(cx).expect("a window was opened");
+            WindowRegistry::window_for(cx, workspace)
+                .unwrap()
+                .update(cx, |_, window, cx| {
+                    crate::ui::prompt::is_open_in(window, cx)
+                })
+        });
+        assert!(asked.unwrap(), "and asks there");
+    }
+
     fn snapshot_with_agent(status: AgentStatus) -> TraySnapshot {
         TraySnapshot {
             agents: vec![AgentRow {
@@ -783,6 +819,10 @@ fn app_snapshot(cx: &mut App) -> TraySnapshot {
 fn dispatch(action: TrayAction, cx: &mut App) {
     use crate::ui::windows::WindowRegistry;
 
+    if matches!(action, TrayAction::Quit) {
+        return quit(cx);
+    }
+
     let target = match action {
         TrayAction::RevealPane { leaf_id } => WindowRegistry::open_windows(cx)
             .into_iter()
@@ -805,37 +845,49 @@ fn dispatch(action: TrayAction, cx: &mut App) {
     let Some(workspace) = target else {
         // No window on screen. The tray is then the app's only presence, so
         // bring the most recent workspace back the way a pathless launch would
-        // and let the action run against it.
-        //
-        // Quit especially: retiring to the tray leaves every shell running, so
-        // by the time the tray menu is the only way in there can be a whole
-        // session behind it. `quit_stop_sessions` — "anything still running in
-        // your shells is terminated" — is the one thing standing between this
-        // menu item and all of it, and a confirmation needs a window to appear
-        // in. Stopping the server here instead would take the shells with no
-        // way to say no.
-        let restore = crate::ui::windows::restore_target(cx, None);
-        crate::ui::windows::open_at(cx, restore.map(|(id, _)| id), None);
-        match WindowRegistry::most_recent(cx) {
-            Some(restored) => deliver(action, restored, cx),
-            // The window would not open, so nothing can be confirmed in it.
-            // Quit still has to work — a tray whose only exit is inert strands
-            // the app — but every other action wanted the window it failed to
-            // get.
-            None if matches!(action, TrayAction::Quit) => {
-                log::warn!("no window to confirm the quit in; stopping the server anyway");
-                cx.spawn(async move |cx| {
-                    cx.background_spawn(async { crate::daemon::spawn::stop() })
-                        .await;
-                    let _ = cx.update(|cx| cx.quit());
-                })
-                .detach();
-            }
-            None => {}
+        // and let the action run against it. If it will not open there is
+        // nothing to do: the action wanted that window.
+        reopen_a_window(cx);
+        if let Some(restored) = WindowRegistry::most_recent(cx) {
+            deliver(action, restored, cx);
         }
         return;
     };
     deliver(action, workspace, cx);
+}
+
+fn reopen_a_window(cx: &mut App) {
+    let restore = crate::ui::windows::restore_target(cx, None);
+    crate::ui::windows::open_at(cx, restore.map(|(id, _)| id), None);
+}
+
+/// Quit and Stop Server.
+///
+/// With no window on screen one is opened to ask in. Retiring to the tray
+/// leaves every shell running, so by the time the tray menu is the only way in
+/// there can be a whole session behind it. "Anything still running in your
+/// shells is terminated" is the one thing standing between this menu item and
+/// all of it, and a confirmation needs a window to appear in. Stopping the
+/// server here instead would take the shells with no way to say no.
+fn quit(cx: &mut App) {
+    use crate::ui::windows::{ServerAtQuit, ask_to_quit};
+
+    if ask_to_quit(cx, ServerAtQuit::Stop) {
+        return;
+    }
+    reopen_a_window(cx);
+    if ask_to_quit(cx, ServerAtQuit::Stop) {
+        return;
+    }
+    // The window would not open, so nothing can be confirmed in it. Quit still
+    // has to work: a tray whose only exit is inert strands the app.
+    log::warn!("no window to confirm the quit in; stopping the server anyway");
+    cx.spawn(async move |cx| {
+        cx.background_spawn(async { crate::daemon::spawn::stop() })
+            .await;
+        cx.update(crate::ui::windows::leave);
+    })
+    .detach();
 }
 
 /// Hand an action to the window that owns `workspace`.

@@ -1232,6 +1232,8 @@ pub struct Tty7App {
     /// the tab or pane captured when the question was raised, not on whatever
     /// the app happens to be pointing at by the time it is answered.
     close_prompt_open: bool,
+    /// Whether quitting and stopping the server is being asked about here.
+    quit_prompt_open: bool,
     window_bounds: Bounds<Pixels>,
     pub(crate) workspace: WorkspaceId,
     pub(crate) workspace_rename: Option<WorkspaceRename>,
@@ -1581,8 +1583,13 @@ impl Tty7App {
             Ok(1) => {
                 let _ = this.update_in(cx, |this, _window, cx| this.restart_daemon_confirmed(cx));
             }
+            // The server is left as it is, and nothing is lost by that, but
+            // another window can hold files with unsaved edits. Armed again
+            // for the case that they keep the app from quitting.
             Ok(_) => {
-                let _ = cx.update(|cx| cx.quit());
+                use crate::ui::windows::{ServerAtQuit, quit};
+                crate::daemon::spawn::note_daemon_mismatch(mismatch);
+                let _ = cx.update(|cx| quit(cx, ServerAtQuit::Leave));
             }
             // Dismissed without an answer: the window went away before the
             // question was settled. Arm it again so the next window asks, rather
@@ -1922,6 +1929,7 @@ impl Tty7App {
             settings_window: None,
             ssh_prompt: crate::ui::ssh_prompt::SshPromptState::new(cx),
             close_prompt_open: false,
+            quit_prompt_open: false,
             window_bounds: window_bounds_to_remember(window),
             workspace,
             workspace_rename: None,
@@ -3165,34 +3173,47 @@ impl Tty7App {
     }
 
     fn quit_stop_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_to_quit(crate::ui::windows::ServerAtQuit::Stop, window, cx);
+    }
+
+    /// Ask what a quit has to ask, one question at a time and each in the
+    /// window it is about, and quit once the last one is answered.
+    pub(crate) fn ask_to_quit(
+        &mut self,
+        server: crate::ui::windows::ServerAtQuit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::windows::ServerAtQuit;
+
+        let unsaved = self.editor_unsaved();
+        let elsewhere = self.other_window_to_quit_through(server, cx);
+        if server == ServerAtQuit::Leave && unsaved.is_empty() && elsewhere.is_none() {
+            crate::ui::windows::leave(cx);
+            return;
+        }
         cx.activate(true);
         window.activate_window();
+        // A question is up here already, one of these or something else's. A
+        // prompt raised over it would answer it with nothing, so it goes
+        // first; the window coming forward is what this quit does.
+        if crate::ui::prompt::is_open_in(window, cx) {
+            return;
+        }
         // Unsaved editor buffers are asked about first, in the window that
         // holds them. Quitting ends every window, so another window's
         // buffers count as much as this one's: hand the quit over to it, and
         // it asks about its own before carrying the quit on.
-        let unsaved = self.editor_unsaved();
         if self.editor_guard_unsaved(
             unsaved,
-            crate::ui::code_editor::AfterUnsaved::Quit,
+            crate::ui::code_editor::AfterUnsaved::Quit(server),
             window,
             cx,
         ) {
             return;
         }
-        let me = cx.entity_id();
-        let elsewhere = crate::ui::windows::WindowRegistry::open_windows(cx)
-            .into_iter()
-            .filter_map(|(ws, app)| Some((ws, app.upgrade()?)))
-            .find(|(_, app)| app.entity_id() != me && !app.read(cx).editor_unsaved().is_empty());
-        if let Some((ws, app)) = elsewhere
-            && let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, ws)
-        {
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    app.update(cx, |app, cx| app.quit_stop_sessions(window, cx));
-                });
-            });
+        if let Some(elsewhere) = elsewhere {
+            crate::ui::windows::quit_through(cx, elsewhere, server);
             return;
         }
         let answer = window.prompt(
@@ -3205,20 +3226,55 @@ impl Tty7App {
             ),
             cx,
         );
-        cx.spawn(async move |_this, cx| {
-            if !matches!(answer.await, Ok(0)) {
+        self.quit_prompt_open = true;
+        let window = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let agreed = matches!(answer.await, Ok(0));
+            let asking_again = window
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |app, cx| {
+                        app.quit_prompt_open = false;
+                        // The other windows went on working while this one
+                        // asked, and may have files to lose by now.
+                        let again = agreed
+                            && (!app.editor_unsaved().is_empty()
+                                || app.other_window_to_quit_through(server, cx).is_some());
+                        if again {
+                            app.ask_to_quit(server, window, cx);
+                        }
+                        again
+                    })
+                })
+                .is_ok_and(|again| again.unwrap_or(false));
+            if !agreed || asking_again {
                 return;
             }
             cx.background_spawn(async { crate::daemon::spawn::stop() })
                 .await;
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(crate::ui::windows::leave);
         })
         .detach();
     }
 
-    /// The quit a question about unsaved files was holding up.
-    pub(crate) fn quit_after_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quit_stop_sessions(window, cx);
+    /// Another window that has a say in the quit: one with unsaved files, or
+    /// one where stopping the server is being asked about already.
+    fn other_window_to_quit_through(
+        &self,
+        server: crate::ui::windows::ServerAtQuit,
+        cx: &mut Context<Self>,
+    ) -> Option<WorkspaceId> {
+        let stopping = server == crate::ui::windows::ServerAtQuit::Stop;
+        let me = cx.entity_id();
+        crate::ui::windows::WindowRegistry::open_windows(cx)
+            .into_iter()
+            .filter_map(|(ws, app)| Some((ws, app.upgrade()?)))
+            .find(|(_, app)| {
+                app.entity_id() != me && {
+                    let app = app.read(cx);
+                    (stopping && app.quit_prompt_open) || !app.editor_unsaved().is_empty()
+                }
+            })
+            .map(|(ws, _)| ws)
     }
 
     pub(crate) fn restart_window_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -14281,6 +14337,369 @@ mod unplaced_pane_gpui_tests {
             machine.running.contains(&RUNNING),
             "a closed window leaves the panes it was reattaching to the machine"
         );
+    }
+}
+
+/// Quitting from each of the places a quit can be asked for.
+#[cfg(test)]
+pub(crate) mod quit_gpui_tests {
+    use super::Tty7App;
+    use crate::core::actions::Quit;
+    use crate::core::config::Config;
+    use crate::core::session::Session;
+    use crate::ui::i18n::{L10nKey, t};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use crate::ui::windows::{LeftForTest, ServerAtQuit, WindowRegistry};
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use std::time::{Duration, Instant};
+
+    /// The app, with its own prompt cards when `cards` and gpui's test prompts
+    /// otherwise: those can be answered by name, but only the cards take the
+    /// keyboard away from the window under them, as a prompt does.
+    pub(crate) fn launch(cx: &mut TestAppContext, cards: bool) {
+        crate::core::config::pin_test_config_dir();
+        crate::ui::i18n::set_locale("en");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Config::default());
+            WindowRegistry::init(cx);
+            crate::ui::keymap::init(cx);
+            if cards {
+                crate::ui::prompt::install(cx);
+            }
+        });
+    }
+
+    pub(crate) struct Win {
+        pub(crate) app: Entity<Tty7App>,
+        pub(crate) vcx: VisualTestContext,
+        _pane: crate::daemon::transport::Stream,
+    }
+
+    /// A workspace window with one quiet tab, registered as the app does.
+    pub(crate) fn open_window(cx: &mut TestAppContext) -> Win {
+        let mut stream = None;
+        let window = cx.add_window(|window, cx| {
+            let app = cx.new(|cx| {
+                let mut app = Tty7App::with_session(None, Some(Session::default()), window, cx);
+                let (view, quiet) = crate::terminal::view::quiet_test_pane(1, window, cx);
+                stream = Some(quiet);
+                app.tabs
+                    .push(super::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                app.active = 0;
+                app
+            });
+            gpui_component::Root::new(app, window, cx)
+        });
+        let app = window
+            .update(cx, |root, window, cx| {
+                window.activate_window();
+                let app = root.view().clone().downcast::<Tty7App>().ok().unwrap();
+                app.update(cx, |app, cx| app.focus_active(window, cx));
+                app
+            })
+            .unwrap();
+        cx.update(|cx| {
+            let workspace = app.read(cx).workspace;
+            WindowRegistry::register(cx, workspace, window.into(), app.downgrade());
+        });
+        cx.run_until_parked();
+        Win {
+            app,
+            vcx: VisualTestContext::from_window(window.into(), cx),
+            _pane: stream.unwrap(),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Asked {
+        Nothing,
+        ToStopTheServer,
+        SomethingElse,
+    }
+
+    impl Win {
+        /// What the prompt over this window asks.
+        pub(crate) fn asked(&mut self) -> Asked {
+            self.vcx.run_until_parked();
+            let app = self.app.clone();
+            self.vcx.update(
+                |window, cx| match crate::ui::prompt::is_open_in(window, cx) {
+                    false => Asked::Nothing,
+                    true if app.read(cx).quit_prompt_open => Asked::ToStopTheServer,
+                    true => Asked::SomethingElse,
+                },
+            )
+        }
+
+        /// Type a line nobody has saved: into `file`, or into a new one.
+        fn edit(&mut self, file: Option<&std::path::Path>) {
+            let app = self.app.clone();
+            self.vcx.update(|window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| match file {
+                    Some(path) => app.open_linked_file(path, None, None, false, window, cx),
+                    None => app.editor_new_file(window, cx),
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self
+                .app
+                .read_with(&self.vcx, |app, _| app.editor_unsaved().is_empty())
+            {
+                assert!(Instant::now() < deadline, "the editor never took the text");
+                self.vcx.run_until_parked();
+                let _ = self.vcx.update(|window, cx| window.draw(cx));
+                self.vcx.simulate_input("draft");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn quit(&mut self) {
+            self.vcx.dispatch_action(Quit);
+            self.vcx.run_until_parked();
+        }
+
+        /// Its settings, in the window of their own the app opens them in.
+        fn open_settings(&mut self) -> VisualTestContext {
+            let app = self.app.clone();
+            self.vcx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.open_settings_window_then(window, cx, None)
+                })
+            });
+            self.vcx.run_until_parked();
+            let (handle, _) = self
+                .app
+                .read_with(&self.vcx, |app, _| app.settings_window)
+                .expect("the settings window is open");
+            let mut vcx = VisualTestContext::from_window(handle, &self.vcx);
+            vcx.update(|window, _| window.activate_window());
+            vcx.run_until_parked();
+            vcx
+        }
+    }
+
+    pub(crate) fn left(cx: &mut TestAppContext) -> bool {
+        cx.run_until_parked();
+        cx.update(|cx| cx.try_global::<LeftForTest>().is_some_and(|left| left.0))
+    }
+
+    /// The settings window handles no quit itself, and used to end the app
+    /// with every window's files unsaved.
+    #[gpui::test]
+    fn a_quit_in_the_settings_window_is_asked_about_in_the_workspace(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let mut settings = win.open_settings();
+
+        for _ in 0..2 {
+            settings.dispatch_action(Quit);
+            assert!(!left(cx), "nothing was asked about the unsaved file");
+            assert_eq!(win.asked(), Asked::SomethingElse);
+            win.vcx.simulate_keystrokes("escape");
+            assert_eq!(win.asked(), Asked::Nothing, "and Cancel keeps the app");
+        }
+        assert!(!left(cx));
+    }
+
+    /// A prompt is drawn over the window, so a quit from the keyboard does not
+    /// reach the window's own handler while one is up.
+    #[gpui::test]
+    fn a_quit_while_a_question_is_up_leaves_it_to_its_answer(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let mut answer = win.vcx.update(|window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                "Delete it?",
+                None,
+                &crate::ui::confirm_answers("Delete", "Cancel"),
+                cx,
+            )
+        });
+        win.vcx.run_until_parked();
+
+        win.quit();
+        win.quit();
+        assert!(!left(cx));
+        assert_eq!(answer.try_recv(), Ok(None), "still waiting for its answer");
+        win.vcx.simulate_keystrokes("enter");
+        assert_eq!(answer.try_recv(), Ok(Some(0)), "and gets the one given");
+        assert_eq!(
+            win.asked(),
+            Asked::Nothing,
+            "the quit put nothing behind it"
+        );
+
+        win.quit();
+        assert!(!left(cx));
+        assert_eq!(win.asked(), Asked::SomethingElse, "now about the file");
+    }
+
+    #[gpui::test]
+    fn quitting_again_while_the_quit_is_asked_about_asks_once(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.quit();
+        assert_eq!(win.asked(), Asked::ToStopTheServer);
+        win.quit();
+        assert!(!left(cx), "the second one went past the question");
+        assert_eq!(win.asked(), Asked::ToStopTheServer);
+        win.vcx.simulate_keystrokes("escape");
+        assert_eq!(win.asked(), Asked::Nothing);
+        assert!(!left(cx));
+
+        win.quit();
+        assert_eq!(win.asked(), Asked::ToStopTheServer, "it can be asked anew");
+        win.vcx.simulate_keystrokes("enter");
+        assert!(left(cx), "and agreed to");
+    }
+
+    /// Unsaved files first, then the server, with the settings window open:
+    /// it draws the app too, and must get neither the answer nor the question.
+    #[gpui::test]
+    fn saving_carries_the_quit_on_to_the_server(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut win = open_window(cx);
+        win.edit(Some(&path));
+        let mut settings = win.open_settings();
+
+        settings.dispatch_action(Quit);
+        assert_eq!(win.asked(), Asked::SomethingElse);
+        win.quit();
+        assert_eq!(
+            win.asked(),
+            Asked::SomethingElse,
+            "still the first question"
+        );
+        settings.update(|_, cx| cx.refresh_windows());
+        win.vcx.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while win.asked() != Asked::ToStopTheServer {
+            assert!(Instant::now() < deadline, "the quit stopped at the save");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
+        assert!(!settings.update(|window, cx| crate::ui::prompt::is_open_in(window, cx)));
+        win.quit();
+        assert!(!left(cx));
+        win.vcx.simulate_keystrokes("enter");
+        assert!(left(cx));
+    }
+
+    #[gpui::test]
+    fn discarding_carries_the_quit_on_to_the_server(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let settings = win.open_settings();
+        win.quit();
+        win.vcx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+        win.vcx.run_until_parked();
+        let (asked, _) = settings.pending_prompt().expect("a second question");
+        assert_eq!(asked, t(L10nKey::QuitStopServerTitle));
+        assert!(win.app.read_with(&win.vcx, |app, _| app.quit_prompt_open));
+        win.vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+        assert!(!left(cx));
+    }
+
+    /// gpui's `update_in` goes to the window that drew the app last. With the
+    /// settings window that was, and it closed, the answer went nowhere: the
+    /// question counted as up for good, and no quit got past it.
+    #[gpui::test]
+    fn an_answer_is_not_lost_with_the_settings_window(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let mut settings = win.open_settings();
+        win.quit();
+        assert_eq!(win.asked(), Asked::SomethingElse);
+        win.vcx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx)
+        });
+        settings.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.remove_window();
+        });
+        assert_eq!(win.asked(), Asked::Nothing);
+        win.quit();
+        assert_eq!(win.asked(), Asked::SomethingElse, "asked again");
+    }
+
+    #[gpui::test]
+    fn one_question_is_asked_however_many_windows_are_open(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut first = open_window(cx);
+        let mut second = open_window(cx);
+        first.quit();
+        assert_eq!(first.asked(), Asked::ToStopTheServer);
+        second.quit();
+        assert_eq!(second.asked(), Asked::Nothing, "it is up in the other one");
+
+        // The other window is still there to work in meanwhile.
+        second.edit(None);
+        first.vcx.simulate_keystrokes("enter");
+        assert!(!left(cx), "the file written meanwhile was not asked about");
+        assert_eq!(first.asked(), Asked::Nothing);
+        assert_eq!(second.asked(), Asked::SomethingElse);
+    }
+
+    /// A window can be gone with its app still held and its entry still in the
+    /// registry. Asking there would be a quit that does nothing, every time.
+    #[gpui::test]
+    fn a_window_that_is_gone_does_not_hold_the_quit_up(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut kept = open_window(cx);
+        let mut gone = open_window(cx);
+        gone.edit(None);
+        let handle = gone.vcx.update(|window, _| {
+            window.remove_window();
+            window.window_handle()
+        });
+        kept.quit();
+        assert_eq!(kept.asked(), Asked::ToStopTheServer);
+        assert!(!left(cx));
+
+        cx.update(|cx| {
+            let workspace = gone.app.read(cx).workspace;
+            WindowRegistry::register(cx, workspace, handle, gone.app.downgrade());
+        });
+        kept.vcx.update(|window, _| window.remove_window());
+        assert!(!left(cx));
+        cx.update(|cx| crate::ui::windows::quit(cx, ServerAtQuit::Stop));
+        assert!(left(cx), "with no window left there is nobody to ask");
+    }
+
+    /// The version-mismatch prompt's Quit, which keeps the server.
+    #[gpui::test]
+    fn a_quit_that_leaves_the_server_asks_only_about_files(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut first = open_window(cx);
+        let mut second = open_window(cx);
+        second.edit(None);
+        first
+            .vcx
+            .update(|_, cx| crate::ui::windows::quit(cx, ServerAtQuit::Leave));
+        assert!(!left(cx));
+        assert_eq!(first.asked(), Asked::Nothing);
+        assert_eq!(second.asked(), Asked::SomethingElse);
+        second.vcx.simulate_keystrokes("escape");
+
+        second.vcx.update(|window, _| window.remove_window());
+        cx.update(|cx| {
+            let workspace = second.app.read(cx).workspace;
+            WindowRegistry::unregister(cx, workspace);
+            crate::ui::windows::quit(cx, ServerAtQuit::Leave);
+        });
+        assert!(left(cx), "and with none to lose it asks nothing");
+        assert_eq!(first.asked(), Asked::Nothing);
     }
 }
 
