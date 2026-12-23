@@ -799,7 +799,7 @@ sessions started through `tty7 trace`, whose hooks are off, nor Pi and the other
 agents; their requests are shown and have no buttons.
 
 Allow approves the agent's whole tool call. So the page shows the whole of it, in
-its own box above the buttons, and offers Allow only then. This is the
+its own box above the buttons, and Allow works only then. This is the
 **operation**, which the hook makes from the tool's input:
 
 | Tool | `text` |
@@ -819,15 +819,15 @@ its own box above the buttons, and offers Allow only then. This is the
 - `text` is at most 16384 UTF-8 bytes. A longer one is cut, ends in a line with
   `…`, and has `complete: false`.
 
-Without a complete operation there is no Allow. The page says that not all of the
-request can be shown there and that it is to be answered in the agent, and keeps
-Deny. The daemon refuses an Allow for such a request as well, with
+Without a complete operation only Deny works. Allow is greyed out, and the page
+says that not all of the request can be shown there and that it is to be answered
+in the agent. The daemon refuses an Allow for such a request as well, with
 `invalid_input`, and goes on waiting; so this also holds for a client that knows
 nothing of operations. Mixed versions:
 
 | Older part | What happens |
 |---|---|
-| Hook (`tty7-server` that the agent runs) or daemon | No operation arrives: Deny only. On a remote machine this lasts until its server is updated. |
+| Hook (`tty7-server` that the agent runs) or daemon | No operation arrives: only Deny works. On a remote machine this lasts until its server is updated. |
 | Window | It shows the summary, as before, and its Allow is refused when the operation is missing or incomplete. |
 
 The operation can hold a file's contents or a secret in a command. It is in the

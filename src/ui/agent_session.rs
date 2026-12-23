@@ -1299,21 +1299,20 @@ impl Tty7App {
                         }))
                     })
             };
-            // While it loads, Allow keeps its place, for a click on Deny not to
-            // land on it once it is there.
-            let allow = (!matches!(decision.operation, Some(OperationView::Part(_)))).then(|| {
-                button(
-                    "agent-session-decision-allow",
-                    L10nKey::AgentSessionDecisionAllow,
-                    AgentSessionDecision::Allow,
-                )
-            });
+            // Allow keeps its place when it does nothing: a request can become
+            // one it answers at any moment, and it must not turn up under a
+            // click meant for Deny.
+            let allow = button(
+                "agent-session-decision-allow",
+                L10nKey::AgentSessionDecisionAllow,
+                AgentSessionDecision::Allow,
+            );
             let deny = button(
                 "agent-session-decision-deny",
                 L10nKey::AgentSessionDecisionDeny,
                 AgentSessionDecision::Deny,
             );
-            block = block.child(h_flex().items_center().gap_2().children(allow).child(deny));
+            block = block.child(h_flex().items_center().gap_2().child(allow).child(deny));
         } else if let Some(reason) = decision.reason.clone() {
             block = block.child(note(reason, muted));
         }

@@ -2102,22 +2102,35 @@ mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
-    fn without_the_whole_operation_there_is_only_deny(cx: &mut gpui::TestAppContext) {
+    fn allow_keeps_its_place_and_does_nothing_without_the_whole_operation(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let mut page = Page::open(cx, Vec::new());
         let (allow, deny) = (
             "agent-session-decision-allow",
             "agent-session-decision-deny",
         );
         page.ask(2, "make\nmake install", true, None);
-        assert!(page.bounds(allow).is_some() && page.bounds(deny).is_some());
-        let place = page.drawn(allow);
+        let places = (page.drawn(allow).left(), page.drawn(deny).left());
+        let refused = |page: &mut Page, request: &str| {
+            page.draw();
+            assert_eq!(
+                (page.drawn(allow).left(), page.drawn(deny).left()),
+                places,
+                "a button moved to where the other one is next"
+            );
+            let sent = page.app.update_in(&mut page.vcx, |app, _, cx| {
+                let allow = AgentSessionDecision::Allow;
+                app.decide_agent_session(session_id(1), request.into(), allow, cx)
+            });
+            assert!(!sent, "allowed without the whole of it");
+        };
 
         page.ask(3, "make\n…", false, None);
         assert!(page.bounds("agent-session-operation").is_some());
-        assert!(page.bounds(allow).is_none() && page.bounds(deny).is_some());
+        refused(&mut page, "ask-3");
 
-        // The next request is there before what it asks for: Allow is in its
-        // place and does nothing, so that no click meant for Deny finds it.
+        // The next request is there before what it asks for.
         page.show(|session| {
             session.revision = 4;
             session.status = AgentStatus::Waiting;
@@ -2131,16 +2144,11 @@ mod tests {
         });
         page.draw();
         assert!(page.bounds("agent-session-operation").is_none());
-        assert_eq!(page.drawn(allow).left(), place.left());
-        let sent = page.app.update_in(&mut page.vcx, |app, _, cx| {
-            let allow = AgentSessionDecision::Allow;
-            app.decide_agent_session(session_id(1), "ask-4".into(), allow, cx)
-        });
-        assert!(!sent, "allowed before it was shown");
+        refused(&mut page, "ask-4");
 
         // A daemon that has nothing to say of it.
         page.load(4, Vec::new());
-        assert!(page.bounds(allow).is_none() && page.bounds(deny).is_some());
+        refused(&mut page, "ask-4");
     }
 
     #[cfg(unix)]
