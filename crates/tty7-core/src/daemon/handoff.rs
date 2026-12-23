@@ -29,7 +29,8 @@
 //! - **Native SSH panes.** Their session is a cipher state and a set of tasks
 //!   in this process's memory. The socket descriptor would survive, but nothing
 //!   that knows how to speak on it would. They are hung up before the exec, so
-//!   the far end sees a clean disconnect rather than a stalled connection.
+//!   the far end sees a clean disconnect rather than a stalled connection, and
+//!   only once what does cross has been written down.
 //! - **Broken panes.** A pty pane whose state lock a panic poisoned may have
 //!   its screen half written, and its shell may still run, so it can neither
 //!   cross nor be closed unasked. While one is open the handoff is refused,
@@ -50,7 +51,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::pane::Carried;
-use crate::daemon::protocol::WinSize;
+use crate::daemon::protocol::{WinSize, path_bytes, path_from, path_text};
 
 /// The flag that tells a starting daemon it is the far side of a handoff. Its
 /// value is the descriptor number the blob can be read from.
@@ -74,7 +75,8 @@ pub const SEAT_FLAG: &str = "--handoff-seat";
 struct Manifest {
     /// Where the new image resumes naming panes. Ids have to keep climbing:
     /// a client that reconnects is holding the old ones, and handing the same
-    /// number to a different pane would attach a window to a stranger.
+    /// number to a different pane would attach a window to a stranger. First
+    /// in the blob: [`Staged::seal`] writes it in place.
     next_pane_id: u64,
     panes: Vec<PaneRecord>,
 }
@@ -85,9 +87,19 @@ struct PaneRecord {
     owner: Option<String>,
     master_fd: RawFd,
     child_pid: u32,
+    /// Deleted with all it holds when the pane ends, so the lossy copy of a
+    /// name must not stand in for it: one that is not UTF-8 is left out here,
+    /// and an image that does not read `integration_dir_bytes` leaves the
+    /// directory behind.
     integration_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration_dir_bytes: Option<Vec<u8>>,
     size: WinSize,
+    #[serde(serialize_with = "path_text")]
     cwd: Option<PathBuf>,
+    /// `cwd` itself, when its text is only a copy of it ([`path_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd_bytes: Option<Vec<u8>>,
     #[serde(default)]
     osc_title: Option<String>,
     #[serde(default)]
@@ -146,23 +158,25 @@ pub struct Adopted {
     pub next_pane_id: u64,
 }
 
-/// Become the new daemon: write down what the panes are, then `execve`.
+/// Become the new daemon: `execve`, with what [`stage`] wrote down.
 ///
 /// Returns only when the exec did not happen, and in that case nothing has been
 /// broken — the descriptors are still open, the panes are still served, and the
 /// caller can keep running as if it had never been asked. That ordering is the
 /// whole safety argument: the state is staged first and the irreversible step
-/// is last, so a failure anywhere before it costs a log line.
+/// is last, so a failure anywhere before it costs a log line. The exception is
+/// the panes that cannot cross: the caller closes them between the two steps,
+/// when staging has nothing left to fail at.
 pub fn take_over(
     exe: &Path,
-    panes: Vec<Carried>,
+    mut staged: Staged,
     next_pane_id: u64,
     seat_fd: Option<RawFd>,
 ) -> anyhow::Error {
-    let blob = match stage(&panes, next_pane_id) {
-        Ok(blob) => blob,
-        Err(e) => return anyhow::anyhow!("could not stage the handoff: {e}"),
-    };
+    if let Err(e) = staged.seal(next_pane_id) {
+        return anyhow::anyhow!("could not finish the staged handoff: {e}");
+    }
+    let Staged { file: blob, panes } = staged;
 
     // Past this point every descriptor the new image needs has to survive the
     // exec, and Rust opens everything close-on-exec. Returning without the exec
@@ -175,7 +189,7 @@ pub fn take_over(
     let blob_fd = std::os::fd::AsRawFd::as_raw_fd(&blob);
     let kept: Vec<RawFd> = std::iter::once(blob_fd)
         .chain(seat_fd)
-        .chain(panes.iter().map(|p| p.master_fd))
+        .chain(panes.iter().map(|(_, master_fd)| *master_fd))
         .collect();
     for (i, fd) in kept.iter().enumerate() {
         if let Err(e) = keep_across_exec(*fd) {
@@ -250,13 +264,48 @@ pub fn take_over(
     anyhow::anyhow!("could not exec {}: {failure}", exe.display())
 }
 
+/// The blob, written whole but for the id [`Self::seal`] puts in it.
+pub struct Staged {
+    file: std::fs::File,
+    /// Each pane in the blob, and the terminal it names by number.
+    pub panes: Vec<(u64, RawFd)>,
+}
+
+/// What stands before `next_pane_id` in the blob: the manifest's length and
+/// the start of its JSON.
+const BEFORE_NEXT_PANE_ID: u64 = (4 + r#"{"next_pane_id":"#.len()) as u64;
+
+impl Staged {
+    /// Puts in the id the new image resumes from, and leaves the file ready
+    /// to be read.
+    ///
+    /// Apart from [`stage`], which runs while panes can still be opened: an id
+    /// taken then could be the one a pane opened after it gets, and the new
+    /// image would give that pane's id to another. It goes over a number of
+    /// the full width, with spaces in front, which JSON skips, so nothing else
+    /// moves and the file does not grow.
+    fn seal(&mut self, next_pane_id: u64) -> std::io::Result<()> {
+        self.file
+            .seek(std::io::SeekFrom::Start(BEFORE_NEXT_PANE_ID))?;
+        self.file
+            .write_all(format!("{next_pane_id:>20}").as_bytes())?;
+        self.file.flush()?;
+        self.file.seek(std::io::SeekFrom::Start(0))?;
+        Ok(())
+    }
+}
+
 /// Write the blob into a file with no name.
 ///
 /// Created and unlinked before anything is written, so the pane output it
 /// carries is reachable only through this descriptor and is freed the moment
 /// the last copy of it closes. A crash between here and the exec leaves nothing
 /// behind on disk.
-fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File> {
+///
+/// Everything about the blob that can fail, a state that cannot be encoded or
+/// a full disk, fails here, so the caller stages before it closes the panes
+/// that cannot cross.
+pub fn stage(panes: &[Carried]) -> std::io::Result<Staged> {
     let mut records = Vec::with_capacity(panes.len());
     let mut data = Vec::new();
     for pane in panes {
@@ -268,9 +317,14 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
             owner: pane.owner.clone(),
             master_fd: pane.master_fd,
             child_pid: pane.child_pid,
-            integration_dir: pane.integration_dir.clone(),
+            integration_dir: pane
+                .integration_dir
+                .clone()
+                .filter(|dir| dir.to_str().is_some()),
+            integration_dir_bytes: path_bytes(pane.integration_dir.as_deref()),
             size: pane.size,
             cwd: pane.cwd.clone(),
+            cwd_bytes: path_bytes(pane.cwd.as_deref()),
             osc_title: pane.osc_title.clone(),
             shell: pane.shell_spec.clone(),
             shell_active: pane.shell_active,
@@ -288,7 +342,8 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
     }
 
     let manifest = serde_json::to_vec(&Manifest {
-        next_pane_id,
+        // As wide as an id gets.
+        next_pane_id: u64::MAX,
         panes: records,
     })
     .map_err(std::io::Error::other)?;
@@ -298,8 +353,10 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
     file.write_all(&manifest)?;
     file.write_all(&data)?;
     file.flush()?;
-    file.seek(std::io::SeekFrom::Start(0))?;
-    Ok(file)
+    Ok(Staged {
+        file,
+        panes: panes.iter().map(|p| (p.id, p.master_fd)).collect(),
+    })
 }
 
 fn anonymous_file() -> std::io::Result<std::fs::File> {
@@ -406,10 +463,10 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
             owner: record.owner,
             master_fd: record.master_fd,
             child_pid: record.child_pid,
-            integration_dir: record.integration_dir,
+            integration_dir: path_from(record.integration_dir, record.integration_dir_bytes),
             size: record.size,
             ring,
-            cwd: record.cwd,
+            cwd: path_from(record.cwd, record.cwd_bytes),
             osc_title: record.osc_title,
             shell_spec: record.shell,
             shell_active: record.shell_active,
@@ -470,18 +527,22 @@ mod tests {
         }
     }
 
+    /// What the new image reads of `panes`.
+    fn cross(panes: &[Carried], next_pane_id: u64) -> Adopted {
+        let mut staged = stage(panes).expect("stage the blob");
+        staged.seal(next_pane_id).expect("finish the blob");
+        adopt(std::os::fd::IntoRawFd::into_raw_fd(staged.file)).expect("read it back")
+    }
+
     #[test]
     fn panes_cross_the_blob_with_their_descriptors_and_their_screens() {
-        let staged = stage(
+        let adopted = cross(
             &[
                 carried(7, 31, b"first pane"),
                 carried(9, 32, b"second pane"),
             ],
             10,
-        )
-        .expect("stage the blob");
-
-        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("read it back");
+        );
         assert_eq!(adopted.next_pane_id, 10, "ids must not be handed out twice");
         assert_eq!(adopted.panes.len(), 2);
 
@@ -500,6 +561,61 @@ mod tests {
         );
     }
 
+    /// Names that are not UTF-8 cross as they are: the pane's directory, for
+    /// the panes opened in it later, and the integration directory, which the
+    /// pane deletes when it ends.
+    #[test]
+    fn directories_that_are_not_utf8_cross_the_blob_as_they_are() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = |bytes: &[u8]| Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+        let mut pane = carried(7, 31, b"first pane");
+        pane.cwd = odd(b"/work/d\xff");
+        pane.integration_dir = odd(b"/tmp/t\xff/tty7-int");
+        let adopted = cross(&[pane, carried(9, 32, b"second pane")], 10);
+        assert_eq!(adopted.panes[0].cwd, odd(b"/work/d\xff"));
+        assert_eq!(
+            adopted.panes[0].integration_dir,
+            odd(b"/tmp/t\xff/tty7-int")
+        );
+        assert_eq!(adopted.panes[0].ring[0].bytes, b"first pane");
+        assert_eq!(adopted.panes[1].cwd, Some(PathBuf::from("/work")));
+    }
+
+    /// The blob is read by whichever build comes next, an older one included:
+    /// it has to find a directory's text where it always was, and never a name
+    /// for the integration directory that is not its own.
+    #[test]
+    fn a_build_that_knows_only_the_text_of_a_directory_can_read_the_blob() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = |bytes: &[u8]| Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+        let mut pane = carried(7, 31, b"");
+        pane.cwd = odd(b"/work/d\xff");
+        pane.integration_dir = odd(b"/tmp/t\xff/tty7-int");
+        let panes = [pane, carried(9, 32, b"")];
+        for next_pane_id in [10, u64::MAX] {
+            let mut staged = stage(&panes).expect("stage the blob");
+            staged.seal(next_pane_id).expect("finish the blob");
+            let mut raw = Vec::new();
+            staged.file.read_to_end(&mut raw).expect("read the blob");
+            let len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&raw[4..4 + len]).expect("a manifest is JSON");
+            assert_eq!(manifest["next_pane_id"], next_pane_id);
+            let (odd, plain) = (&manifest["panes"][0], &manifest["panes"][1]);
+            assert_eq!(odd["cwd"], "/work/d\u{fffd}");
+            assert_eq!(odd["integration_dir"], serde_json::Value::Null);
+            assert_eq!(plain["cwd"], "/work");
+            assert_eq!(plain["integration_dir"], "/tmp/tty7-int");
+            for bytes in ["cwd_bytes", "integration_dir_bytes"] {
+                assert!(odd.get(bytes).is_some());
+                assert!(
+                    plain.get(bytes).is_none(),
+                    "a directory whose text says all of it needs no {bytes}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_handed_off_pane_keeps_its_agent_pid_and_routes_the_first_child() {
         use crate::core::agent_hook_route::{
@@ -515,8 +631,7 @@ mod tests {
             session_id: Some("main".into()),
             ..Default::default()
         });
-        let staged = stage(&[pane], 8).expect("stage");
-        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("adopt");
+        let adopted = cross(&[pane], 8);
         let restored = &adopted.panes[0];
         assert_eq!(
             restored.agent_pid,
@@ -557,8 +672,7 @@ mod tests {
     fn a_pane_keeps_the_modes_its_ring_no_longer_holds() {
         let mut tui = carried(5, 21, b"long after startup");
         tui.head_modes = Some(b"\x1b[>1u\x1b[?2031h".to_vec());
-        let staged = stage(&[tui], 6).expect("stage");
-        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("read back");
+        let adopted = cross(&[tui], 6);
         assert_eq!(
             adopted.panes[0].head_modes.as_deref(),
             Some(&b"\x1b[>1u\x1b[?2031h"[..])
@@ -569,8 +683,7 @@ mod tests {
     fn a_pane_that_printed_nothing_still_crosses() {
         let mut empty = carried(3, 20, b"");
         empty.ring.clear();
-        let staged = stage(&[empty], 4).expect("stage");
-        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("read back");
+        let adopted = cross(&[empty], 4);
         assert_eq!(
             adopted.panes.len(),
             1,
@@ -634,7 +747,7 @@ mod tests {
         let seat = std::fs::File::open("/dev/null").expect("a stand-in seat");
         let err = take_over(
             Path::new("/nonexistent/tty7-that-cannot-exec"),
-            vec![carried(1, master.as_raw_fd(), b"output")],
+            stage(&[carried(1, master.as_raw_fd(), b"output")]).expect("stage the blob"),
             2,
             Some(seat.as_raw_fd()),
         );

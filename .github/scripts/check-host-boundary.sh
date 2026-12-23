@@ -218,7 +218,7 @@ src/ui/code_editor.rs|Command::new("open")
 # `host.id().is_local()`. And the local side of a download: `download_file`
 # reads the file through `Host` and writes it into this machine's download
 # directory, under a name `safe_local_name` has checked.
-src/ui/file_copy.rs:9|std::fs::
+src/ui/file_copy.rs:8|std::fs::
 src/ui/file_copy.rs|src.exists()
 src/ui/file_copy.rs|meta.is_dir()
 src/ui/file_copy.rs|std::fs::File::open(src)
