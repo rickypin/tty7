@@ -132,7 +132,23 @@ pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
         return false;
     };
     cwds.iter()
-        .any(|c| host.canonicalize(c).is_ok_and(|c| c.starts_with(&path)))
+        .any(|c| nearest(host, c).is_some_and(|c| c.starts_with(&path)))
+}
+
+/// Where `cwd` is on disk. A pane tells its directory as text, and a name that
+/// is not UTF-8 leaves U+FFFD in it, which finds nothing: such a pane is still
+/// somewhere below the last directory that can be found.
+fn nearest(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+    let mut at = cwd;
+    loop {
+        if let Ok(found) = host.canonicalize(at) {
+            return Some(found);
+        }
+        if !at.to_string_lossy().contains(char::REPLACEMENT_CHARACTER) {
+            return None;
+        }
+        at = at.parent()?;
+    }
 }
 
 pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Removed, String> {
@@ -658,6 +674,19 @@ mod tests {
         assert!(occupied(&*h, &wt.path, &[repo.clone(), inside]));
         assert!(!occupied(&*h, &wt.path, std::slice::from_ref(&repo)));
         assert!(!occupied(&*h, &wt.path, &[wt.path.join("gone")]));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A pane in a directory whose name is not UTF-8 tells it with U+FFFD for
+    /// what does not decode, and no such path exists.
+    #[test]
+    fn a_cwd_told_only_in_part_still_occupies_the_worktree() {
+        let h = h();
+        let repo = temp_repo("occ-lossy");
+        let wt = create(&*h, &repo, &req("occ-lossy-wt")).unwrap();
+        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}")]));
+        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}/deep")]));
+        assert!(!occupied(&*h, &wt.path, &[repo.join("sub\u{fffd}")]));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
