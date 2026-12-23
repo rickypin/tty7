@@ -1864,11 +1864,12 @@ impl Tty7App {
         } else {
             entry.name.clone()
         };
-        let row_id = SharedString::from(format!("sftp-row-{}", entry.name));
-
         let open_entry = entry.clone();
         let menu_entry = entry.clone();
         let menu_path = remote_join(&self.sftp_panel.cwd, &entry.name);
+        // The whole path, because a row's menu stays open for as long as the
+        // row does: another directory's row of the same name is not this one.
+        let row_id = SharedString::from(format!("sftp-row-{menu_path}"));
         let menu_host_path = self
             .sftp_panel
             .login
@@ -3327,6 +3328,39 @@ mod target_gpui_tests {
         assert_eq!(
             s.changes(),
             [r#"1: Chmod { path: "/srv/app/notes.txt", mode: 384 }"#]
+        );
+    }
+
+    /// Both folders hold a `notes.txt`, so its row is there before and after.
+    #[gpui::test]
+    fn a_row_menu_goes_away_with_the_folder_it_was_opened_in(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px};
+        // gpui-component never lets go of a context menu once opened, which
+        // gpui's check for leaked entities would fail the test for.
+        std::mem::forget(cx.clone());
+        let mut s = Servers::new(cx, "/home/two");
+        let menu_then_delete = |s: &mut Servers, meanwhile: Option<&str>| {
+            let up = s.vcx.debug_bounds("sftp-go-up").expect("a listing");
+            let row = up.center() + point(px(0.), px(super::SFTP_ROW_H));
+            s.vcx
+                .simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+            s.settle();
+            if let Some(dir) = meanwhile {
+                s.go(dir);
+            }
+            // Delete is the last item, one step back from the top.
+            s.vcx.simulate_keystrokes("up enter");
+            s.settle();
+        };
+
+        menu_then_delete(&mut s, Some("/srv/other"));
+        assert!(!s.vcx.has_pending_prompt(), "no menu left to choose from");
+
+        menu_then_delete(&mut s, None);
+        s.vcx.simulate_prompt_answer(t(L10nKey::Delete));
+        assert_eq!(
+            s.changes(),
+            [r#"1: RemoveFile { path: "/srv/other/notes.txt" }"#]
         );
     }
 }
