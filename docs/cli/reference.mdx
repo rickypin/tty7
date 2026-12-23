@@ -548,11 +548,13 @@ server went away during the handoff.
 
 A server that is there but does not answer may still be coming up: between the
 two halves of a restart in place it holds every session, and answers nobody
-until it has taken them over. `start`, and `restart` without `--hard`, give it
-10 seconds. If it answers, `start` reports it as already running and `restart`
-goes ahead. If it does not, they exit 1, name its pid, and leave it running.
-Only `server stop` and `server restart --hard` end a server that does not
-answer, and its sessions end with it.
+until it has taken them over. While a process holds the server's lock, `start`,
+and `restart` without `--hard`, give it about 10 seconds. If it answers,
+`start` reports it as already running and `restart` goes ahead. If it does not,
+they exit 1, say what is known of that process, its pid if it can be told, and
+leave it running. Only `server stop` and `server restart --hard` end a server
+that does not answer, and its sessions end with it. They do not end a process
+that is not recognised as a tty7 server.
 
 <Warning>
   Do not run `start`, `stop`, or `restart` on someone else's behalf. They change

@@ -37,12 +37,19 @@ Start it with `tty7 server start`. If you are an agent or a script,
 **do not** — tell the user instead. Starting a server they did not ask for
 changes what their GUI attaches to.
 
-If `start` says that no server answered and names a pid, a server is there and
-does not answer. It can still be coming up, as it is for a moment in a restart
-in place, with your sessions in it, so `start` leaves it running. Wait a
-moment and run it again. If the server never answers, end it with
-`tty7 server stop` and then start one, or run `tty7 server restart --hard`,
-which does both. Either way **every session in it ends**.
+If `start` says that no server answered and none was started, a process holds
+the server's lock, and `start` leaves it running. What to do depends on what
+the message calls it:
+
+- **The server with a pid.** It can still be coming up, as it is for a moment
+  in a restart in place, with your sessions in it. Wait a moment and run
+  `start` again. If the server never answers, end it with `tty7 server stop`
+  and then start one, or run `tty7 server restart --hard`, which does both.
+  Either way **every session in it ends**.
+- **Anything else**: a pid that is not named like a tty7 server or whose
+  program cannot be read, or a process that cannot be named. It may not be a
+  tty7 server, and `stop` does not end it. Find out what it is, as the message
+  says, before you end it yourself.
 
 For logs:
 

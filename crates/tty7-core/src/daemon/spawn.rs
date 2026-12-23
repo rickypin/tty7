@@ -569,6 +569,11 @@ pub fn seat_note(seat: crate::daemon::singleton::Seat) -> String {
                     anything"
                 .to_string();
         }
+        Seat::Unknown => {
+            return "; whether another server is there cannot be told, as daemon.lock in the \
+                    config directory cannot be opened or locked"
+                .to_string();
+        }
         Seat::HeldBy(pid) => pid,
     };
     // What a stop would not reap, a stop is not the advice for.
@@ -844,7 +849,9 @@ fn preserve_live_daemon(seat: crate::daemon::singleton::Seat) -> anyhow::Result<
                 "daemon pid {pid} is still running but not answering; its sessions were left intact. Retry, or explicitly restart the background server if it remains unresponsive"
             );
         }
-        Seat::HeldByUnnamed => {
+        // A seat that cannot be looked at may be held: nothing here is so
+        // sure that it is not.
+        Seat::HeldByUnnamed | Seat::Unknown => {
             log::warn!(
                 "automatic recovery found the server seat held by an unnamed process; keeping sessions"
             );
@@ -900,10 +907,15 @@ fn automatic_recovery_preserves_a_live_unresponsive_daemon() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(preserve_live_daemon(crate::daemon::singleton::Seat::Free).is_ok());
-    assert!(
-        preserve_live_daemon(crate::daemon::singleton::Seat::HeldByUnnamed).is_err(),
-        "a held seat nobody can name is still a live daemon to keep"
-    );
+    for seat in [
+        crate::daemon::singleton::Seat::HeldByUnnamed,
+        crate::daemon::singleton::Seat::Unknown,
+    ] {
+        assert!(
+            preserve_live_daemon(seat).is_err(),
+            "{seat:?} can still be a live daemon, which is to be kept"
+        );
+    }
 }
 
 /// A reap meant for one daemon leaves alone the daemon that has taken the
@@ -1033,6 +1045,12 @@ fn a_reap_for_one_daemon_leaves_the_one_that_took_the_seat_since_alone() {
     assert!(!note.contains("kill"), "{note}");
     let note = seat_note(crate::daemon::singleton::Seat::HeldByUnnamed);
     assert!(note.contains("left running"), "{note}");
+    // Nor say that anybody holds a seat that could not be looked at.
+    let note = seat_note(crate::daemon::singleton::Seat::Unknown);
+    assert!(
+        note.contains("cannot be told") && !note.contains("held"),
+        "{note}"
+    );
 }
 
 /// Whether a server answers by a deadline is decided by that deadline, not
@@ -1448,7 +1466,7 @@ impl Stopped {
 /// Stop this config directory's daemon ([`stop_target`], at the daemon that
 /// holds its seat now). Returns whether the directory is free of a daemon by
 /// the end. On Windows, where who holds the seat cannot be asked
-/// (`singleton::seat`), always true.
+/// (`singleton::seat`), whether the process on record has gone.
 pub fn stop() -> bool {
     stop_outcome() == Stopped::Free
 }
@@ -1523,6 +1541,11 @@ pub fn stop_target(target: Option<u32>) -> Stopped {
     // (#653).
     reap_recorded_daemon(recorded);
 
+    // As with a held seat on unix, its endpoint is left to it.
+    #[cfg(windows)]
+    if let Some(pid) = recorded.filter(|&pid| daemon_still_there(pid)) {
+        return Stopped::Held(Some(pid));
+    }
     if remove_endpoint_if_unserved() {
         return Stopped::Free;
     }
@@ -1536,7 +1559,7 @@ pub fn stop_target(target: Option<u32>) -> Stopped {
                 Some(_) => Stopped::Replaced(pid),
                 None => Stopped::Unrecognised(pid),
             },
-            Seat::HeldByUnnamed => Stopped::Held(None),
+            Seat::HeldByUnnamed | Seat::Unknown => Stopped::Held(None),
         }
     }
     #[cfg(not(unix))]
@@ -1685,11 +1708,11 @@ fn reap_recorded_daemon(recorded: Option<u32>) {
             forget_daemon();
             return;
         }
-        Seat::HeldByUnnamed => {
+        Seat::HeldByUnnamed | Seat::Unknown => {
             // The pidfile may be the only thing left that names it: keep it.
             log::warn!(
-                "this config directory's seat is held by a process that cannot be named; \
-                 leaving it, and every record of it, alone"
+                "this config directory's seat is held by a process that cannot be named, or \
+                 cannot be looked at; leaving it, and every record of it, alone"
             );
             return;
         }
@@ -1920,8 +1943,24 @@ fn reap_recorded_daemon(recorded: Option<u32>) {
         let mut targets = winproc::descendants(&procs, pid);
         targets.push(pid);
         winproc::terminate_and_wait_all(&targets, Instant::now() + REAP_WAIT_TIMEOUT);
+        // The record is the only thing that names one that would not die.
+        if daemon_still_there(pid) {
+            return;
+        }
     }
     pidfile::remove();
+}
+
+/// Whether a stop left `pid` running: under a daemon's name, and not known to
+/// have exited. One this user may not terminate is.
+#[cfg(windows)]
+fn daemon_still_there(pid: u32) -> bool {
+    use crate::daemon::winproc;
+
+    winproc::is_running(pid)
+        && winproc::snapshot()
+            .iter()
+            .any(|p| p.pid == pid && is_reapable_daemon_name(&p.name))
 }
 
 #[cfg(windows)]
