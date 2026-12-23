@@ -828,7 +828,9 @@ fn stop_workspace_keeping(cx: &mut App, workspace: WorkspaceId, ids: Vec<u64>) {
     if let Some(app) = WindowRegistry::app_for(cx, workspace)
         && let Some(app) = app.upgrade()
     {
-        app.read(cx).teardown_workspace_forwards(cx);
+        let app = app.read(cx);
+        app.teardown_workspace_forwards(cx);
+        app.end_panes_on_arrival(cx);
     }
     close_window_for(cx, workspace);
     WorkspaceStore::close_window(cx, workspace);

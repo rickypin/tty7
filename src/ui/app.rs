@@ -2151,6 +2151,16 @@ impl Tty7App {
         self.close_window(window, cx);
     }
 
+    /// Have the panes this window is still reattaching to ended when they land:
+    /// its workspace is being stopped.
+    pub(crate) fn end_panes_on_arrival(&self, cx: &gpui::App) {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.pane.leaves())
+            .filter_map(|slot| end_on_arrival(&slot, cx))
+            .for_each(|pane| pane.set());
+    }
+
     pub(crate) fn teardown_workspace_forwards(&self, cx: &gpui::App) {
         let Some(route) = self
             .tabs
@@ -14318,6 +14328,24 @@ mod unplaced_pane_gpui_tests {
         });
         drop(app);
         daemon.wait_for(&vcx, "the pane is ended", |m| m.running.is_empty());
+    }
+
+    /// The only window goes on with a fresh workspace once its own is stopped.
+    #[gpui::test(iterations = 8)]
+    fn stopping_a_workspace_ends_what_it_was_still_reattaching(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let (handle, this) = (window.window_handle(), cx.weak_entity());
+            crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, this);
+        });
+        let workspace = app.read_with(&vcx, |app, _| app.workspace);
+        vcx.cx
+            .update(|cx| crate::ui::windows::stop_workspace(cx, workspace));
+        daemon.wait_for(&vcx, "the pane is ended", |m| {
+            m.attached == [RUNNING] && m.running.is_empty()
+        });
+        app.read_with(&vcx, |app, _| assert_ne!(app.workspace, workspace));
     }
 
     fn close_a_tab(cx: &mut TestAppContext, unheard_kills: u32) {
