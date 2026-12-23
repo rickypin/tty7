@@ -17151,6 +17151,38 @@ mod gpui_tests {
         assert_eq!(in_box(cx, &view), Default::default());
     }
 
+    /// The process behind the pane exits before the Enter. What was sent next
+    /// is back in the box and it is said that the pane has ended, but not that
+    /// the rest can be sent: nothing is ever read there again.
+    #[gpui::test]
+    fn a_message_cut_off_by_the_end_of_the_process_is_not_said_to_go_on(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["first"]);
+        type_in_box(cx, &window, &view, "second");
+        enter_in_box(cx, &window, &view);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert!(view.update(cx, |v, _| v.sent_in_part()).is_some());
+        notices(cx, &window);
+
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..500 {
+            if view.update(cx, |v, _| v.terminal.child_exited()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(view.update(cx, |v, _| v.terminal.child_exited()));
+        assert_eq!(view.update(cx, |v, _| v.sent_in_part()), None);
+        enter_in_box(cx, &window, &view);
+        assert_eq!(notices(cx, &window), 1, "that it has ended is said");
+        assert_eq!(in_box(cx, &view), ("second".to_string(), Vec::new()));
+    }
+
     /// OpenCode takes each file as a paste of its own. The ones that had not
     /// gone out come back as files, a message sent right behind comes back
     /// whole, and neither writes over what is being typed. Sent again, it all

@@ -3060,17 +3060,25 @@ impl TerminalView {
         }) && !self.agent_is_asking()
     }
 
+    /// That the agent's input holds the beginning of a message, in words for
+    /// the user. They promise that the rest can follow, which it cannot into a
+    /// pane whose process has exited.
+    pub(super) fn sent_in_part(&self) -> Option<String> {
+        self.composer.as_ref()?.owed?;
+        if self.terminal.child_exited() {
+            return None;
+        }
+        let agent = self.agent()?;
+        Some(t_fmt(
+            L10nKey::ComposerSentInPart,
+            &[("agent", agent.display_name())],
+        ))
+    }
+
     /// Say what keeps the box from sending: a pane that takes no input, the
     /// beginning of a message left in the agent's own, or both.
     fn composer_notice(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let owed = self.composer.as_ref().and_then(|c| c.owed);
-        let part = owed.and(self.agent()).map(|agent| {
-            t_fmt(
-                L10nKey::ComposerSentInPart,
-                &[("agent", agent.display_name())],
-            )
-        });
-        let notice = match (part, self.input_refusal(cx)) {
+        let notice = match (self.sent_in_part(), self.input_refusal(cx)) {
             (Some(part), Some(why)) => Notification::warning(part).title(why),
             (Some(said), None) | (None, Some(said)) => Notification::warning(said),
             (None, None) => return,
