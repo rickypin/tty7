@@ -60,11 +60,12 @@ pub fn run_agent_hook(agent: &str, event: &str) {
     let body = build_hook_body(agent, event, &input);
     if body_requests_decision(&body) {
         match report_decision_to_daemon(&body) {
-            Ok(Some(decision)) => {
-                write_decision_stdout(agent, event, decision);
+            Ok(decision) => {
+                if let Some(decision) = decision.filter(|decision| covers(*decision, &body)) {
+                    write_decision_stdout(agent, event, decision);
+                }
                 return;
             }
-            Ok(None) => return,
             Err(()) => {
                 report_to_terminal(event, &body);
                 return;
@@ -89,6 +90,19 @@ fn body_requests_decision(body: &str) -> bool {
         .ok()
         .and_then(|value| value.get("decision_via_hook").and_then(|v| v.as_bool()))
         .unwrap_or(false)
+}
+
+/// Whether an answer can stand for what `body` asked. Allow cannot where the
+/// body says that it does not hold the whole operation, whoever gave it: a
+/// daemon that knows nothing of operations offers Allow for the summary. The
+/// agent then asks where it runs, as it does without an answer.
+fn covers(decision: crate::core::agent_session::AgentSessionDecision, body: &str) -> bool {
+    use crate::core::agent_session::AgentSessionDecision;
+    match decision {
+        AgentSessionDecision::Deny => true,
+        AgentSessionDecision::Allow => serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|body| body["operation"]["complete"] == true),
+    }
 }
 
 /// Report a decision-capable hook event and wait for the owning daemon's
@@ -3368,6 +3382,13 @@ function clipped(value: unknown, max: number): string {
   return text.length > max ? text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") : text;
 }
 
+/** The same for a summary, which says that it was cut: the hook takes less
+ *  than this, but it joins blanks first, and may find that all of it fits. */
+function summarized(value: unknown, max = 1024): string {
+  const text = clipped(value, max);
+  return typeof value === "string" && value.trim().length > text.length ? `${text}…` : text;
+}
+
 function safeSummary(value: unknown): string {
   const input = record(value);
   for (const key of [
@@ -3382,9 +3403,9 @@ function safeSummary(value: unknown): string {
     "summary",
   ]) {
     const raw = input[key];
-    if (typeof raw === "string" && raw.trim()) return clipped(raw, 1024);
+    if (typeof raw === "string" && raw.trim()) return summarized(raw);
     if (Array.isArray(raw) && raw.length > 0 && raw.every((part) => typeof part === "string")) {
-      return clipped(raw.join(" "), 1024);
+      return summarized(raw.join(" "));
     }
   }
   return "";
@@ -3815,7 +3836,7 @@ export default function (pi: ExtensionAPI) {
     pi.on("tool_execution_end" as any, (event: unknown, ctx: SessionCtx) => {
       const ev = record(event);
       const tool = clipped(ev.toolName ?? ev.tool_name, 200);
-      const summary = clipped(ev.error ?? ev.summary, 1024);
+      const summary = summarized(ev.error ?? ev.summary);
       emit("tool-end", ctx, {
         tool_name: tool || undefined,
         tool_summary: summary || undefined,
@@ -3837,8 +3858,8 @@ export default function (pi: ExtensionAPI) {
       const tool = clipped(ev.toolName ?? ev.tool_name, 200);
       const raw = ev.summary ?? ev.message ?? ev.title ?? ev.prompt;
       const summary =
-        clipped(raw, 1024) ||
-        (tool ? clipped(`${tool}: ${safeSummary(ev.args ?? ev.input)}`, 1024) : "");
+        summarized(raw) ||
+        (tool ? summarized(`${tool}: ${safeSummary(ev.args ?? ev.input)}`) : "");
       emit(ev.kind === "confirm" ? "permission-request" : "question-asked", ctx, {
         tool_name: tool || undefined,
         summary: summary || undefined,
@@ -3857,7 +3878,7 @@ export default function (pi: ExtensionAPI) {
       settles = true;
       const reply = lastReply;
       lastReply = "";
-      emit((turn = "stop"), ctx, reply ? { summary: clipped(reply, 2048), reply } : undefined);
+      emit((turn = "stop"), ctx, reply ? { summary: summarized(reply, 2048), reply } : undefined);
     });
   } catch {}
   // Oh My Pi asks before running a tool through events of its own rather
@@ -3869,8 +3890,8 @@ export default function (pi: ExtensionAPI) {
       const tool = clipped(ev.toolName ?? ev.tool_name ?? ev.name, 200);
       const raw = ev.summary ?? ev.message;
       const summary =
-        clipped(raw, 1024) ||
-        (tool ? clipped(`${tool}: ${safeSummary(ev.args ?? ev.input)}`, 1024) : "");
+        summarized(raw) ||
+        (tool ? summarized(`${tool}: ${safeSummary(ev.args ?? ev.input)}`) : "");
       emit("permission-request", ctx, {
         tool_name: tool || undefined,
         summary: summary || undefined,
@@ -4375,10 +4396,16 @@ mod tests {
             "role": "assistant",
             "content": [{ "type": "text", "text": format!("x{}", "\u{1f600}".repeat(10_000)) }],
         }}});
+        // A command cut short of its end, of which little is left when the hook
+        // has joined the blanks.
+        let blanks = serde_json::json!({ "name": "tool_execution_start", "event": {
+            "toolCallId": "call-5", "toolName": "bash",
+            "args": { "command": format!("ls{}&& rm x", " ".repeat(2_000)) },
+        }});
         let events = dir.path().join("events.jsonl");
         std::fs::write(
             &events,
-            format!("{EVENTS}{failed}\n{long}\n{{\"name\":\"agent_settled\",\"event\":{{}}}}\n"),
+            format!("{EVENTS}{failed}\n{blanks}\n{long}\n{{\"name\":\"agent_settled\",\"event\":{{}}}}\n"),
         )
         .unwrap();
         let harness = dir.path().join("harness.mjs");
@@ -4447,7 +4474,14 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             .filter(|(event, _)| event == "tool-start")
             .map(|(_, report)| report.call.clone().and_then(|call| call.id).unwrap())
             .collect();
-        assert_eq!(started, ["call-1", "call-2", "call-3"]);
+        assert_eq!(started, ["call-1", "call-2", "call-3", "call-5"]);
+        let summaries: Vec<_> = reports
+            .iter()
+            .filter(|(event, _)| event == "tool-start")
+            .map(|(_, report)| report.tool_summary.clone().unwrap())
+            .collect();
+        assert_eq!(summaries[3], "ls …");
+        assert!(!summaries[0].ends_with('…'), "{}", summaries[0]);
         let replies: Vec<_> = reports
             .iter()
             .filter_map(|(_, report)| report.reply.clone())
@@ -5166,7 +5200,7 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             "is_error: ev.isError",
             "? errorText(ev)",
             "duration_ms: ev.durationMs",
-            "summary: clipped(reply, 2048), reply }",
+            "summary: summarized(reply, 2048), reply }",
         ] {
             assert!(bridge.contains(needle), "pi bridge contains {needle}");
         }
@@ -5387,7 +5421,7 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
                 .operation
                 .expect("an operation");
             assert_eq!(operation.tool, "Bash");
-            assert_eq!(operation.text, command);
+            assert_eq!(operation.text, format!("command:\n{command}"));
             assert!(operation.complete);
 
             let mut of_a_subagent = bash.clone();
@@ -8068,6 +8102,28 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         }
         assert!(decision_stdout("pi", "permission-request", AgentSessionDecision::Allow).is_none());
         assert!(decision_stdout("claude", "tool-start", AgentSessionDecision::Allow).is_none());
+    }
+
+    /// A daemon from before the operation, or a window on one, offers Allow
+    /// for what the summary says.
+    #[test]
+    fn an_allow_is_passed_on_only_for_a_whole_operation() {
+        use crate::core::agent_session::AgentSessionDecision::{Allow, Deny};
+        let body = |input: serde_json::Value| {
+            let payload = serde_json::json!({ "tool_name": "Bash", "tool_input": input });
+            let body = build_hook_body("claude", "permission-request", &payload.to_string());
+            assert!(body_requests_decision(&body));
+            body
+        };
+        let whole = body(serde_json::json!({ "command": "ls" }));
+        let cut = body(serde_json::json!({ "command": "ls ".repeat(10_000) }));
+        let mut unsaid: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        unsaid.as_object_mut().unwrap().remove("operation");
+        assert!(covers(Allow, &whole));
+        for part in [&cut, &unsaid.to_string()] {
+            assert!(!covers(Allow, part));
+            assert!(covers(Deny, part), "a refusal needs no reading");
+        }
     }
 
     #[test]

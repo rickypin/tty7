@@ -1486,6 +1486,12 @@ impl Tty7App {
     }
 }
 
+/// Text with every tab as something that spaces are not: what looks like one
+/// argument can be two, or a line of a makefile no recipe.
+fn show_tabs(text: &str) -> String {
+    text.replace('\t', "→   ")
+}
+
 /// The operation in a frame of its own, so that none of its text passes for a
 /// part of the page, and never so high that the buttons leave the window. The
 /// bar stays: a line that is out of sight has to be known to be there.
@@ -1542,7 +1548,7 @@ fn render_operation(
                         .child(
                             div()
                                 .debug_selector(|| "agent-session-operation-lines".into())
-                                .child(crate::ui::diff_rows::expand_tabs(&operation.text)),
+                                .child(show_tabs(&operation.text)),
                         ),
                 )
                 .child(
@@ -2357,6 +2363,14 @@ mod tests {
             message: "boom".into(),
         };
         assert_eq!(view_of(&failed, None), nothing);
+    }
+
+    #[test]
+    fn a_tab_does_not_pass_for_spaces() {
+        assert_eq!(
+            show_tabs("all:\n\trm a\tb    c"),
+            "all:\n→   rm a→   b    c"
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
 use tty7_core::core::machine::{MACHINE_FILE, Machine, PaneSeed};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::daemon::control::{AgentSessionReport, ControlHello, ControlRequest, ReplyOk};
-use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
+use tty7_core::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, ShellSpec, WinSize};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -1531,6 +1531,14 @@ while :; do sleep 0.2; done
         },
         "the pending permission request on the virtual row",
     );
+    // The report is there before the request can be answered.
+    let answerable = |request_id: &str| {
+        let log = client.agent_session_log(row.id, None);
+        log.expect("read the log")
+            .operation
+            .is_some_and(|asked| asked.request_id == request_id)
+    };
+    wait_until(|| answerable(&request1), "the first request to answer");
 
     // Default host_rpc connection has agent-sessions but not the additive
     // decision feature: the server refuses without closing the link and the
@@ -1631,6 +1639,7 @@ while :; do sleep 0.2; done
         },
         "the second pending permission request",
     );
+    wait_until(|| answerable(&request2), "the second request to answer");
     let pane_before_deny = agent_states(&client)
         .into_iter()
         .find(|state| state.pane_id == pane_id)
@@ -1824,7 +1833,7 @@ touch {done}
     let (summary, asked) = ask(0);
     assert!(summary.ends_with('…'), "cut without a word: {summary}");
     assert_eq!(asked.operation.tool, "Bash");
-    assert_eq!(asked.operation.text, command);
+    assert_eq!(asked.operation.text, format!("command:\n{command}"));
     assert!(asked.operation.complete);
     answer(&asked.request_id, AgentSessionDecision::Allow).expect("allow the whole command");
     wait_file(&step("done", 0), "the allowed hook returning");
@@ -1838,7 +1847,7 @@ touch {done}
     assert_eq!(asked.operation.tool, "Write");
     assert_eq!(
         asked.operation.text,
-        format!("file_path: /work/notes.txt\n\n{content}")
+        format!("file_path: \"/work/notes.txt\"\ncontent:\n{content}")
     );
     assert!(asked.operation.complete);
     // Neither the tree every client gets, nor the disk, holds what is written.
@@ -1884,6 +1893,55 @@ touch {done}
     answer(&asked.request_id, AgentSessionDecision::Deny).expect("deny it all the same");
     wait_file(&step("done", 2), "the denied hook returning");
     let out = std::fs::read_to_string(step("out", 2)).unwrap();
+    assert!(out.contains("\"behavior\":\"deny\""), "{out}");
+}
+
+/// A daemon from before the operation knows only the summary, and lets a
+/// window allow the call by it. The hook knows better.
+#[test]
+fn a_hook_passes_on_no_allow_for_what_it_could_not_show() {
+    use tty7_core::core::agent_session::AgentSessionDecision;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("daemon.sock")).unwrap();
+    let (answer, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let reply = match ClientMsg::read(&mut stream).unwrap() {
+                ClientMsg::Version => DaemonMsg::Version(DaemonVersion::current()),
+                ClientMsg::AgentEvent { .. } => DaemonMsg::AgentDecision {
+                    decision: Some(answers.recv().unwrap()),
+                },
+                other => panic!("the hook sent {other:?}"),
+            };
+            reply.encode(&mut stream).unwrap();
+        }
+    });
+    let hook = |command: &str, decision| {
+        answer.send(decision).unwrap();
+        let payload = dir.path().join("payload.json");
+        let call = format!(r#""tool_name":"Bash","tool_input":{{"command":{command:?}}}"#);
+        std::fs::write(&payload, format!(r#"{{"session_id":"main",{call}}}"#)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tty7-server"))
+            .args(["agent-hook", "claude", "permission-request"])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("TTY7", "1")
+            .env("TTY7_PANE", "7")
+            .env("TTY7_CONFIG_DIR", dir.path())
+            .stdin(std::fs::File::open(&payload).unwrap())
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let long = "ls ".repeat(10_000);
+    let out = hook("ls", AgentSessionDecision::Allow);
+    assert!(out.contains("\"behavior\":\"allow\""), "{out}");
+    assert_eq!(hook(&long, AgentSessionDecision::Allow), "");
+    let out = hook(&long, AgentSessionDecision::Deny);
     assert!(out.contains("\"behavior\":\"deny\""), "{out}");
 }
 

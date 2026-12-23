@@ -809,13 +809,23 @@ its own box above the buttons, and Allow works only then. This is the
 | `Edit`, `MultiEdit` | `- ` before each old line and `+ ` before each new one. |
 | Any other, and a known one with an input of another shape | The input as JSON. |
 
-- Every other field of the input is a `name: value` line above that text, sorted
-  by name, the file's path and the agent's own `description` included. Nothing is
-  left out.
+- Every other field of the input is one line above that text, `name: value` with
+  the value as JSON (`file_path: "/work/a"`), sorted by name, the file's path and
+  the agent's own `description` included. Nothing is left out.
+- The text comes last, under a line that says what it is: `command:`,
+  `command (argv):`, `content:`, `new_source:`, `edit:`, `edit 1 of 2:` (with the
+  fields of that edit below it), or `input (text):` for an input that is not JSON.
+  A field always has a value on its line, and a JSON value holds no line break. So
+  the first line that is only a label is tty7's own, and one further down is part
+  of the text; between edits it is one that starts with neither `- ` nor `+ `. A
+  blank text has no label and is shown as a field.
 - A character that shows nothing or changes how others read is spelled out, as
   `<U+202E>`: controls, direction marks, zero-width characters, variation
-  selectors, blanks other than the ordinary space. ANSI sequences are spelled out
-  too, not stripped as in other texts, since a shell would run what is in them.
+  selectors, and the blanks that pass for an ordinary space (not U+3000, which is
+  as wide as the characters it stands between); an input that says `<U+202E>`
+  literally looks the same. ANSI sequences are spelled out too, not stripped as in
+  other texts, since a shell would run what is in them.
+- A tab stays a tab in `text`. The page shows it as `→` and spaces.
 - `text` is at most 16384 UTF-8 bytes. A longer one is cut, ends in a line with
   `…`, and has `complete: false`.
 
@@ -828,8 +838,9 @@ nothing of operations. Mixed versions:
 
 | Older part | What happens |
 |---|---|
-| Hook (`tty7-server` that the agent runs) or daemon | No operation arrives: only Deny works. On a remote machine this lasts until its server is updated. |
-| Window | It shows the summary, as before, and its Allow is refused when the operation is missing or incomplete. |
+| Hook (`tty7-server` that the agent runs) | No operation arrives: only Deny works. On a remote machine this lasts until its server is updated. |
+| Daemon | The page gets no operation, so only Deny works there. An older window still offers Allow for the summary, and the daemon takes it. The hook passes that on only when its operation is complete; if not, the agent asks in its own window, as when nobody answers. |
+| Window | It shows the summary, as before. Its Allow is refused when the operation is missing or incomplete, and otherwise approves a whole operation of which the window showed only the summary. |
 
 The operation can hold a file's contents or a secret in a command. It is in the
 memory of the daemon that holds the request, for as long as it can be answered,

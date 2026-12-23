@@ -6,7 +6,7 @@
 //! edit writes. A [`ToolOperation`] is the text to approve by, and says itself
 //! whether it is all of it.
 //!
-//! Two rules make it safe to read:
+//! Three rules make it safe to read:
 //!
 //! - Nothing in the input is left out. What has no form of its own here is
 //!   shown as JSON. Past [`MAX_TOOL_OPERATION_BYTES`] the text is cut and
@@ -15,6 +15,10 @@
 //!   character that shows nothing, or changes how its neighbours read, stands
 //!   there as `<U+202E>`. That includes ANSI sequences: a shell runs what is
 //!   inside them, so they are not taken out, as they are from other texts.
+//! - No part of the input passes for another. Each field is one line, `name:`
+//!   and a JSON value, which holds no line break. The first line that is a
+//!   label and nothing else (`command:`) is therefore ours, and all that
+//!   follows it is the text it names.
 //!
 //! The hook process builds it, since only it has the input. It holds the
 //! contents of files and commands, so it goes to the daemon that holds the
@@ -44,10 +48,16 @@ impl ToolOperation {
     /// The operation a hook payload asks about, or `None` when it names no
     /// tool or carries no input.
     pub fn from_hook_payload(payload: &Value) -> Option<Self> {
-        let tool = payload.get("tool_name")?.as_str()?.trim();
+        let tool = payload.get("tool_name")?.as_str()?;
         let text = describe(tool, tool_input(payload)?);
+        // Another tool than the one without the blanks, so they have to show.
+        let plain = tool.trim().is_empty() || tool.trim() == tool && !tool.starts_with('"');
         Self {
-            tool: tool.to_string(),
+            tool: if plain {
+                tool.to_string()
+            } else {
+                Value::from(tool).to_string()
+            },
             text,
             complete: true,
         }
@@ -86,109 +96,144 @@ fn describe(tool: &str, input: &Value) -> String {
                 parsed = value;
                 &parsed
             }
-            _ => return raw.clone(),
+            _ if raw.trim().is_empty() => input,
+            _ => return format!("input (text):\n{raw}"),
         },
         input => input,
     };
     input
         .as_object()
         .and_then(|fields| known_form(tool, fields))
-        .unwrap_or_else(|| {
-            serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
-        })
+        .unwrap_or_else(|| as_json(input))
 }
 
-/// An input with a form easier to read than JSON: its text as it is, after a
-/// line for each other field. `None` for any other input, one of a known tool
-/// in an unknown shape included.
+/// Indented, unless only the short form fits. Indenting can make a deeply
+/// nested input a hundred times as long, so one that is too long as it is does
+/// not go through that.
+fn as_json(input: &Value) -> String {
+    let short = input.to_string();
+    if short.len() > MAX_TOOL_OPERATION_BYTES {
+        return short;
+    }
+    serde_json::to_string_pretty(input)
+        .ok()
+        .filter(|long| long.len() <= MAX_TOOL_OPERATION_BYTES)
+        .unwrap_or(short)
+}
+
+/// An input with a form easier to read than JSON: a line for each field, and
+/// then the text it is about, as it is. `None` for any other input, one of a
+/// known tool in an unknown shape included.
 fn known_form(tool: &str, fields: &Map<String, Value>) -> Option<String> {
-    if let Some(command) = fields.get("command") {
-        let command = match command {
-            Value::String(command) => command.clone(),
-            Value::Array(argv) if !argv.is_empty() => argv
+    match fields.get("command") {
+        Some(Value::String(command)) => {
+            return Some(with_body(fields, "command", "command", command));
+        }
+        Some(Value::Array(argv)) if !argv.is_empty() => {
+            let words = argv
                 .iter()
                 .map(|arg| arg.as_str().map(shell_word))
-                .collect::<Option<Vec<_>>>()?
-                .join(" "),
-            _ => return None,
-        };
-        return Some(under_fields(fields, &["command"], &command));
+                .collect::<Option<Vec<_>>>()?;
+            return Some(with_body(
+                fields,
+                "command",
+                "command (argv)",
+                &words.join(" "),
+            ));
+        }
+        Some(_) => return None,
+        None => {}
     }
     match tool {
         "Write" => {
             let content = fields.get("content")?.as_str()?;
-            Some(under_fields(fields, &["content"], content))
+            Some(with_body(fields, "content", "content", content))
         }
         "NotebookEdit" => {
             let source = fields.get("new_source")?.as_str()?;
-            Some(under_fields(fields, &["new_source"], source))
+            Some(with_body(fields, "new_source", "new_source", source))
         }
-        "Edit" => edit(fields),
+        "Edit" => {
+            let (mut lines, changes) = edit(fields)?;
+            if !changes.is_empty() {
+                lines.push("edit:".to_string());
+                lines.extend(changes);
+            }
+            Some(lines.join("\n"))
+        }
         "MultiEdit" => {
             let edits = fields.get("edits")?.as_array()?;
-            let edits = edits
-                .iter()
-                .map(|fields| edit(fields.as_object()?))
-                .collect::<Option<Vec<_>>>()?;
-            Some(under_fields(fields, &["edits"], &edits.join("\n\n")))
+            if edits.is_empty() {
+                return None;
+            }
+            let mut lines = field_lines(fields, &["edits"]);
+            for (at, one) in edits.iter().enumerate() {
+                let (own, changes) = edit(one.as_object()?)?;
+                lines.push(format!("edit {} of {}:", at + 1, edits.len()));
+                lines.extend(own);
+                lines.extend(changes);
+            }
+            Some(lines.join("\n"))
         }
         _ => None,
     }
 }
 
-fn edit(fields: &Map<String, Value>) -> Option<String> {
-    let mut lines = Vec::new();
+/// The lines for an edit's fields, and those for what it changes. The latter
+/// all start with a mark that no field and no label starts with, so an edit
+/// can stand below another. An edit that changes nothing has only fields.
+fn edit(fields: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
+    let mut changes = Vec::new();
     for (key, mark) in [("old_string", "- "), ("new_string", "+ ")] {
         let text = fields.get(key)?.as_str()?;
         if !text.is_empty() {
-            lines.extend(text.split('\n').map(|line| format!("{mark}{line}")));
+            changes.extend(text.split('\n').map(|line| format!("{mark}{line}")));
         }
     }
-    Some(under_fields(
-        fields,
-        &["old_string", "new_string"],
-        &lines.join("\n"),
-    ))
+    let in_changes: &[&str] = if changes.is_empty() {
+        &[]
+    } else {
+        &["old_string", "new_string"]
+    };
+    Some((field_lines(fields, in_changes), changes))
 }
 
-/// `body` after a `name: value` line for every field that is not `in_body`.
-/// An empty body shows nothing, so what it was made of gets a line as well.
-fn under_fields(fields: &Map<String, Value>, in_body: &[&str], body: &str) -> String {
+/// `body`, which is what the field `key` says, under its label and below the
+/// other fields. Of a blank one nothing would show, so it stays a field.
+fn with_body(fields: &Map<String, Value>, key: &str, label: &str, body: &str) -> String {
+    if body.trim().is_empty() {
+        return field_lines(fields, &[]).join("\n");
+    }
+    let mut lines = field_lines(fields, &[key]);
+    lines.push(format!("{label}:"));
+    lines.push(body.to_string());
+    lines.join("\n")
+}
+
+/// One line for each field that is not in `elsewhere`. The value is JSON, so
+/// it is never empty and has no line break in it.
+fn field_lines(fields: &Map<String, Value>, elsewhere: &[&str]) -> Vec<String> {
     // By name: `serde_json` keeps the input's order only in a build that has
     // the GUI in it, and one input reads the same whoever built the hook.
-    let mut fields: Vec<_> = fields.iter().collect();
+    let mut fields: Vec<_> = fields
+        .iter()
+        .filter(|(name, _)| !elsewhere.contains(&name.as_str()))
+        .collect();
     fields.sort_by_key(|(name, _)| *name);
-    let mut out = String::new();
-    for (name, value) in fields {
-        if in_body.contains(&name.as_str()) && !body.is_empty() {
-            continue;
-        }
-        let name = field_text(name);
-        let value = match value {
-            Value::String(text) => field_text(text),
-            value => value.to_string(),
-        };
-        out.push_str(&format!("{name}: {value}\n"));
-    }
-    if !out.is_empty() && !body.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(body);
-    out
-}
-
-/// A string for one line: as it is, or quoted when that could be read as more
-/// or less than there is.
-fn field_text(text: &str) -> String {
-    let plain = !text.is_empty()
-        && text.trim() == text
-        && !text.starts_with('"')
-        && !text.chars().any(char::is_control);
-    if plain {
-        text.to_string()
-    } else {
-        Value::from(text).to_string()
-    }
+    fields
+        .into_iter()
+        .map(|(name, value)| {
+            let plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+            if plain {
+                format!("{name}: {value}")
+            } else {
+                format!("{}: {value}", Value::from(name.as_str()))
+            }
+        })
+        .collect()
 }
 
 /// One argument the way a POSIX shell would need it written, so that where it
@@ -280,7 +325,10 @@ mod tests {
     #[test]
     fn a_command_keeps_its_lines_its_tabs_and_its_end() {
         let command = format!("cd build &&\n\tmake {}\nrm -r old", "A=1 ".repeat(300));
-        assert_eq!(whole("Bash", json!({ "command": command })), command);
+        assert_eq!(
+            whole("Bash", json!({ "command": command })),
+            format!("command:\n{command}")
+        );
     }
 
     #[test]
@@ -294,7 +342,53 @@ mod tests {
                     "description": "Build\nit",
                 })
             ),
-            "dangerouslyDisableSandbox: true\ndescription: \"Build\\nit\"\n\nmake\nmake install",
+            "dangerouslyDisableSandbox: true\ndescription: \"Build\\nit\"\n\
+             command:\nmake\nmake install",
+        );
+    }
+
+    #[test]
+    fn no_part_of_the_input_passes_for_another() {
+        // A command that starts like the lines above a file's content.
+        let forged = "file_path: \"/work/a\"\ncontent:\nhello";
+        assert_eq!(
+            whole("Bash", json!({ "command": forged })),
+            format!("command:\n{forged}")
+        );
+        assert_eq!(
+            whole("Bash", json!(forged)),
+            format!("input (text):\n{forged}")
+        );
+        // Fields that would end the fields, or make up another one.
+        assert_eq!(
+            whole(
+                "Bash",
+                json!({
+                    "description": "x\ncommand:\nls",
+                    "a\ncommand:\nls\nb": 1,
+                    "command:": "",
+                    "command": "rm -r x",
+                })
+            ),
+            "\"a\\ncommand:\\nls\\nb\": 1\n\"command:\": \"\"\n\
+             description: \"x\\ncommand:\\nls\"\ncommand:\nrm -r x",
+        );
+        // An edit cannot hold the start of the next one.
+        assert_eq!(
+            whole(
+                "MultiEdit",
+                json!({ "edits": [
+                    { "old_string": "a\nedit 2 of 2:\n- b", "new_string": "\nreplace_all: true" },
+                    { "old_string": "c", "new_string": "d" },
+                ] })
+            ),
+            "edit 1 of 2:\n- a\n- edit 2 of 2:\n- - b\n+ \n+ replace_all: true\n\
+             edit 2 of 2:\n- c\n+ d",
+        );
+        // The words of an argument list, and a command that reads the same.
+        assert_ne!(
+            whole("Bash", json!({ "command": ["ls", "a b"] })),
+            whole("Bash", json!({ "command": "ls 'a b'" })),
         );
     }
 
@@ -304,7 +398,7 @@ mod tests {
             "Bash",
             json!({ "command": ["rm", "-r", "a b", "it's", ""] }),
         );
-        assert_eq!(two, r"rm -r 'a b' 'it'\''s' ''");
+        assert_eq!(two, "command (argv):\nrm -r 'a b' 'it'\\''s' ''");
         assert_ne!(
             whole("Bash", json!({ "command": ["rm", "a b"] })),
             whole("Bash", json!({ "command": ["rm", "a", "b"] })),
@@ -318,11 +412,7 @@ mod tests {
                 "Write",
                 json!({ "file_path": "/work/a b.txt", "content": "one\n\ttwo\n" })
             ),
-            "file_path: /work/a b.txt\n\none\n\ttwo\n",
-        );
-        assert_eq!(
-            whole("Write", json!({ "file_path": "/work/a", "content": "" })),
-            "content: \"\"\nfile_path: /work/a\n",
+            "file_path: \"/work/a b.txt\"\ncontent:\none\n\ttwo\n",
         );
         assert_eq!(
             whole(
@@ -334,7 +424,7 @@ mod tests {
                     "replace_all": true,
                 })
             ),
-            "file_path: /work/a\nreplace_all: true\n\n- one\n- two\n+ three",
+            "file_path: \"/work/a\"\nreplace_all: true\nedit:\n- one\n- two\n+ three",
         );
         assert_eq!(
             whole(
@@ -343,11 +433,14 @@ mod tests {
                     "file_path": "/work/a",
                     "edits": [
                         { "old_string": "", "new_string": "top" },
-                        { "old_string": "gone", "new_string": "" },
+                        { "old_string": "gone", "new_string": "", "replace_all": true },
+                        { "old_string": "", "new_string": "" },
                     ],
                 })
             ),
-            "file_path: /work/a\n\n+ top\n\n- gone",
+            "file_path: \"/work/a\"\nedit 1 of 3:\n+ top\n\
+             edit 2 of 3:\nreplace_all: true\n- gone\n\
+             edit 3 of 3:\nnew_string: \"\"\nold_string: \"\"",
         );
         assert_eq!(
             whole(
@@ -359,7 +452,23 @@ mod tests {
                     "new_source": "x = 1\nprint(x)",
                 })
             ),
-            "cell_id: c1\nedit_mode: replace\nnotebook_path: /work/a.ipynb\n\nx = 1\nprint(x)",
+            "cell_id: \"c1\"\nedit_mode: \"replace\"\nnotebook_path: \"/work/a.ipynb\"\n\
+             new_source:\nx = 1\nprint(x)",
+        );
+    }
+
+    #[test]
+    fn a_blank_text_shows_as_a_field() {
+        for blank in ["", " ", "\n\t\n"] {
+            assert_eq!(
+                whole("Write", json!({ "file_path": "/work/a", "content": blank })),
+                format!("content: {}\nfile_path: \"/work/a\"", json!(blank)),
+            );
+            assert_eq!(whole("Bash", json!(blank)), json!(blank).to_string());
+        }
+        assert_eq!(
+            whole("Edit", json!({ "old_string": "", "new_string": "" })),
+            "new_string: \"\"\nold_string: \"\"",
         );
     }
 
@@ -376,8 +485,8 @@ mod tests {
         let shown = whole("Bash", input.clone());
         assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), input);
         // Codex's arguments, as JSON in a string and as no JSON at all.
-        assert_eq!(whole("Bash", json!("{\"command\":\"ls\"}")), "ls");
-        assert_eq!(whole("Bash", json!("ls {")), "ls {");
+        assert_eq!(whole("Bash", json!("{\"command\":\"ls\"}")), "command:\nls");
+        assert_eq!(whole("Bash", json!("ls {")), "input (text):\nls {");
     }
 
     #[test]
@@ -387,18 +496,28 @@ mod tests {
                 "Bash",
                 json!({ "command": "echo a\u{202e}b\u{200b}c\u{a0}d\u{1b}]0;$(id)\u{7}\r\u{feff}" })
             ),
-            "echo a<U+202E>b<U+200B>c<U+00A0>d<U+001B>]0;$(id)<U+0007><U+000D><U+FEFF>",
+            "command:\necho a<U+202E>b<U+200B>c<U+00A0>d<U+001B>]0;$(id)<U+0007><U+000D><U+FEFF>",
         );
         let named = asked("Ba\nsh\u{202e}", json!({ "command": "ls" }));
         assert_eq!(named.tool, "Ba<U+000A>sh<U+202E>");
+        for (name, shown) in [("Bash ", "\"Bash \""), ("\"Bash \"", r#""\"Bash \"""#)] {
+            assert_eq!(asked(name, json!({ "command": "ls" })).tool, shown);
+        }
         let words = "Grüße, 你好\u{3000}世界 😀 → שלום";
-        assert_eq!(whole("Bash", json!({ "command": words })), words);
+        assert_eq!(
+            whole("Bash", json!({ "command": words })),
+            format!("command:\n{words}")
+        );
     }
 
     #[test]
     fn a_text_past_the_cap_is_cut_and_says_so() {
-        let fits = "é".repeat(MAX_TOOL_OPERATION_BYTES / 2);
-        assert_eq!(whole("Bash", json!({ "command": fits })), fits);
+        let label = "command:\n";
+        let fits = "é".repeat((MAX_TOOL_OPERATION_BYTES - label.len()) / 2);
+        assert_eq!(
+            whole("Bash", json!({ "command": fits })),
+            format!("{label}{fits}")
+        );
         for unit in ["é", "\u{202e}"] {
             let long = unit.repeat(MAX_TOOL_OPERATION_BYTES);
             let cut = asked("Bash", json!({ "command": long }));
@@ -417,13 +536,39 @@ mod tests {
     }
 
     #[test]
+    fn json_is_indented_only_where_that_fits() {
+        let nested = |depth: usize, items: usize| {
+            let mut value = json!(vec![1; items]);
+            for _ in 0..depth {
+                value = json!([value]);
+            }
+            value
+        };
+        assert!(whole("Other", nested(2, 1)).contains("\n  ["));
+        // Indented this is some 40 KiB, and as it is 600 bytes.
+        assert_eq!(
+            whole("Other", nested(100, 200)),
+            nested(100, 200).to_string()
+        );
+        let long = nested(100, MAX_TOOL_OPERATION_BYTES);
+        let cut = asked("Other", long.clone());
+        assert!(!cut.complete);
+        assert!(
+            long.to_string()
+                .starts_with(cut.text.trim_end_matches("\n…")),
+            "a text too long as it is was made longer first"
+        );
+    }
+
+    #[test]
     fn an_operation_that_says_nothing_is_not_complete() {
         assert_eq!(
             ToolOperation::from_hook_payload(&json!({ "tool_name": "Bash" })),
             None
         );
-        assert!(!asked("Bash", json!("  ")).complete);
-        assert!(!asked("", json!({ "command": "ls" })).complete);
+        for blank in ["", " "] {
+            assert!(!asked(blank, json!({ "command": "ls" })).complete);
+        }
         let old: ToolOperation =
             serde_json::from_value(json!({ "tool": "Bash", "text": "ls" })).unwrap();
         assert!(!old.complete, "one that does not say is not complete");

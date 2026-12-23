@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
     HookChildRoute, HookEventName, HookLaunch, HookPayload, HookSessionPlan, plan_hook_session,
@@ -103,14 +103,13 @@ impl DecisionSlot {
         self.ready.notify_all();
     }
 
-    fn wait(&self, timeout: Duration) -> Option<AgentSessionDecision> {
-        let deadline = std::time::Instant::now() + timeout;
+    fn wait(&self, deadline: Instant) -> Option<AgentSessionDecision> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if state.done {
                 return state.decision;
             }
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return None;
             };
             if remaining.is_zero() {
@@ -144,7 +143,9 @@ struct PendingDecision {
 pub struct PendingDecisionWait {
     session_id: AgentSessionId,
     request_id: String,
-    timeout: Duration,
+    /// When the request stops being one that can be answered, however late the
+    /// hook's thread comes to wait for it.
+    deadline: Instant,
     slot: Arc<DecisionSlot>,
 }
 
@@ -155,10 +156,6 @@ impl PendingDecisionWait {
 
     pub fn request_id(&self) -> &str {
         &self.request_id
-    }
-
-    pub fn timeout(&self) -> Duration {
-        self.timeout
     }
 }
 
@@ -290,6 +287,14 @@ struct Inner {
     next_subscriber: u64,
     pending_decisions: HashMap<String, PendingDecision>,
     input_history: HashMap<AgentSessionId, VecDeque<InputReceipt>>,
+}
+
+fn tell(sinks: &[ActivitySink], updates: &[(AgentSessionId, u64)]) {
+    for (id, revision) in updates {
+        for sink in sinks {
+            sink(*id, *revision);
+        }
+    }
 }
 
 pub struct AgentSessionActivitySubscription {
@@ -611,15 +616,28 @@ impl AgentSessionRegistry {
         if updates.is_empty() {
             return;
         }
-        let sinks: Vec<ActivitySink> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.activity.values().cloned().collect()
-        };
-        for (id, revision) in updates {
-            for sink in &sinks {
-                sink(*id, *revision);
-            }
+        tell(&self.activity_sinks(), updates);
+    }
+
+    /// The same without waiting for whoever is told: a sink writes to a client,
+    /// and one that reads nothing holds it up for seconds. It may arrive after
+    /// a later revision, which the clients then leave alone.
+    fn notify_activity_aside(&self, updates: Vec<(AgentSessionId, u64)>) {
+        if updates.is_empty() {
+            return;
         }
+        let sinks = self.activity_sinks();
+        if let Err(e) = std::thread::Builder::new()
+            .name("agent-activity".into())
+            .spawn(move || tell(&sinks, &updates))
+        {
+            log::warn!("could not announce agent session activity: {e}");
+        }
+    }
+
+    fn activity_sinks(&self) -> Vec<ActivitySink> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.activity.values().cloned().collect()
     }
 
     pub fn sweep_expired(&self) -> Vec<AgentSessionId> {
@@ -2310,6 +2328,7 @@ impl AgentSessionRegistry {
                 .min(self.decision_limits.max_wait_ms)
                 .max(1)
         };
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.expire_pending_locked(&mut inner, now);
         if inner.pending_decisions.contains_key(request_id) {
@@ -2369,11 +2388,13 @@ impl AgentSessionRegistry {
             .pending_decisions
             .insert(request_id.to_string(), pending);
         drop(inner);
-        self.notify_activity(&notifications);
+        // The caller is the thread the hook waits on, and from here on there
+        // can be an answer for it.
+        self.notify_activity_aside(notifications);
         Some(PendingDecisionWait {
             session_id,
             request_id: request_id.to_string(),
-            timeout: Duration::from_millis(effective_timeout),
+            deadline,
             slot,
         })
     }
@@ -2575,7 +2596,7 @@ impl AgentSessionRegistry {
     /// on timeout the request is removed before returning so a later decide
     /// cannot race the hook's fail-open fallback.
     pub fn await_decision(&self, wait: PendingDecisionWait) -> Option<AgentSessionDecision> {
-        let decision = wait.slot.wait(wait.timeout);
+        let decision = wait.slot.wait(wait.deadline);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner
             .pending_decisions
@@ -5508,6 +5529,81 @@ mod tests {
         }
     }
 
+    /// The hook is gone after its minute, so no other client may take up the
+    /// time in which it could be told the answer.
+    #[test]
+    fn a_client_that_reads_nothing_does_not_hold_up_the_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "main",
+            "ask-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let asked = store.agent_session(id).unwrap().revision + 1;
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let (told, heard) = std::sync::mpsc::channel();
+        let stuck = Mutex::new(stuck);
+        let _watch = registry.subscribe_activity(move |id, revision| {
+            // The request, and not the answer to it, which is announced too.
+            if revision == asked {
+                let stuck = stuck.lock().unwrap();
+                let _ = stuck.recv_timeout(Duration::from_secs(10));
+                told.send((id, revision)).unwrap();
+            }
+        });
+
+        let wait = registry
+            .begin_decision_wait(id, "ask-1", WaitingKind::Permission, Some(ls()), 1, 1, 0)
+            .unwrap();
+        registry
+            .decide(id, "ask-1", AgentSessionDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            registry.await_decision(wait),
+            Some(AgentSessionDecision::Allow)
+        );
+        assert!(heard.try_recv().is_err(), "the hook waited for the client");
+        release.send(()).unwrap();
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (id, asked)
+        );
+    }
+
+    #[test]
+    fn the_time_to_answer_runs_from_the_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "main",
+            "ask-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let limit = Duration::from_millis(registry.decision_limits().timeout_ms);
+        let before = Instant::now();
+        let mut wait = registry
+            .begin_decision_wait(id, "ask-1", WaitingKind::Permission, Some(ls()), 1, 1, 0)
+            .unwrap();
+        assert!((before + limit..=Instant::now() + limit).contains(&wait.deadline));
+        // As if the hook's thread had come to wait only after that.
+        wait.deadline = before;
+        assert_eq!(registry.await_decision(wait), None);
+        assert!(before.elapsed() < limit, "the time was counted anew");
+    }
+
     /// The operation holds what a file or a command would, so it is there for
     /// as long as the request is, for whoever reads the page, and goes into
     /// nothing that is kept or sent around.
@@ -5562,9 +5658,15 @@ mod tests {
         assert_eq!(operation.operation.text, "notes.txt\n\nthe secret");
         // The report, and then the decision that can be taken: whoever read the
         // page in between has a reason to read it again.
-        let told = revisions.lock().unwrap().clone();
+        let told = || revisions.lock().unwrap().clone();
+        let patience = Instant::now() + Duration::from_secs(10);
+        while told().last() != Some(&(id, reply.revision)) && Instant::now() < patience {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let told = told();
         assert_eq!(told.last(), Some(&(id, reply.revision)));
         assert!(told.len() >= 2, "{told:?}");
+        assert!(told.windows(2).all(|two| two[0].1 < two[1].1), "{told:?}");
 
         let kept = serde_json::to_string(&reply.entries).unwrap()
             + &serde_json::to_string(&store.machine()).unwrap();
