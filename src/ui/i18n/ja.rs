@@ -2588,6 +2588,10 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionTimedOut => "決定の送信がタイムアウトしました。",
         L10nKey::AgentSessionDecisionGone => "このリクエストはもう決定を待っていません。",
         L10nKey::AgentSessionDecisionResolved => "リクエストは解決されました。",
+        L10nKey::AgentSessionDecisionLoading => "エージェントのリクエスト内容を読み込み中…",
+        L10nKey::AgentSessionDecisionIncomplete => {
+            "ここではすべてを表示できません。エージェント側で確認して回答してください。"
+        }
         L10nKey::AgentSessionDecisionUnsupportedCapability => {
             "このエージェントはフックによる決定に対応していません。"
         }

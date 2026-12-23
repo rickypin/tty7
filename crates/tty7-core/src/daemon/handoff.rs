@@ -81,6 +81,14 @@ struct Manifest {
     panes: Vec<PaneRecord>,
 }
 
+/// [`Manifest`] as it is read: the panes one by one, so that a record this
+/// build cannot read costs that pane alone.
+#[derive(Deserialize)]
+struct ReadManifest {
+    next_pane_id: u64,
+    panes: Vec<serde_json::Value>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PaneRecord {
     id: u64,
@@ -102,21 +110,25 @@ struct PaneRecord {
     cwd_bytes: Option<Vec<u8>>,
     #[serde(default)]
     osc_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     shell: Option<crate::daemon::protocol::ShellSpec>,
     shell_active: bool,
     at_prompt: bool,
     last_exit: Option<i32>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     remote: Option<crate::daemon::protocol::RemoteContext>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     agent: Option<crate::core::cli_agent::CLIAgent>,
     #[serde(default)]
     agent_pid: Option<u32>,
     agent_argv: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     #[serde(default)]
     head_modes: Option<Vec<u8>>,
     /// Length of this pane's ring in the data section, which follows the
-    /// manifest in pane order.
+    /// manifest in pane order. [`adopt`] reads it before the record.
+    #[serde(skip_deserializing)]
     ring_len: u32,
 }
 
@@ -415,6 +427,31 @@ fn set_cloexec(fd: RawFd, on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Closes the terminal of a pane whose record could not be read: nobody would
+/// ever read it again, and a program in it would hang on its next write.
+///
+/// Unless the number may be somebody else's, in a record there is no other
+/// reason to believe. `named` are the descriptors of all the records.
+fn close_lost_terminal(fd: Option<RawFd>, named: &[RawFd]) {
+    let its_own = |fd: &RawFd| {
+        *fd > libc::STDERR_FILENO
+            && named.iter().filter(|other| *other == fd).count() == 1
+            && unsafe { libc::isatty(*fd) } == 1
+    };
+    match fd.filter(its_own) {
+        // SAFETY: a terminal, so not the seat or anything else this image has
+        // opened since the exec; not one it was started on; and no pane that
+        // is adopted has it.
+        Some(fd) => {
+            unsafe { libc::close(fd) };
+        }
+        None => log::error!(
+            "its terminal is left open: {fd:?} is not surely that, so what runs in it is \
+             neither served nor ended"
+        ),
+    }
+}
+
 /// Read back what the previous image left on `fd`.
 ///
 /// A blob that cannot be read is not recoverable and not worth pretending
@@ -436,7 +473,7 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
         return None;
     }
     let manifest_len = u32::from_le_bytes(raw[..4].try_into().ok()?) as usize;
-    let manifest: Manifest = match raw.get(4..4 + manifest_len).map(serde_json::from_slice) {
+    let manifest: ReadManifest = match raw.get(4..4 + manifest_len).map(serde_json::from_slice) {
         Some(Ok(manifest)) => manifest,
         Some(Err(e)) => {
             log::error!("the handoff manifest does not parse: {e}");
@@ -448,16 +485,43 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
         }
     };
 
-    let mut cursor = 4 + manifest_len;
+    let master_fd = |record: &serde_json::Value| {
+        let fd = record["master_fd"].as_i64();
+        fd.and_then(|fd| RawFd::try_from(fd).ok())
+    };
+    let named: Vec<RawFd> = manifest.panes.iter().filter_map(master_fd).collect();
+
+    // Where the next pane's ring begins, for as long as that is known.
+    let mut next_ring = Some(4 + manifest_len);
     let mut panes = Vec::with_capacity(manifest.panes.len());
     for record in manifest.panes {
-        let end = cursor + record.ring_len as usize;
-        let ring = raw
-            .get(cursor..end)
+        let ring = next_ring.and_then(|start| {
+            let len = usize::try_from(record["ring_len"].as_u64()?).ok()?;
+            raw.get(start..start.checked_add(len)?)
+        });
+        if next_ring.is_some() && ring.is_none() {
+            // Better no screen than another pane's.
+            log::error!(
+                "the handoff does not say where the screen of pane {} ends; it and those after \
+                 it come up without theirs",
+                record["id"]
+            );
+        }
+        next_ring = next_ring.zip(ring).map(|(start, ring)| start + ring.len());
+        let fd = master_fd(&record);
+        let parsed = crate::core::newer::for_good(|| serde_json::from_value(record));
+        let record: PaneRecord = match parsed {
+            Ok(record) => record,
+            Err(e) => {
+                log::error!("the handoff's record of a pane does not parse: {e}");
+                close_lost_terminal(fd, &named);
+                continue;
+            }
+        };
+        let ring = ring
             .and_then(crate::daemon::scrollback::decode)
             .map(|(segments, _)| segments)
             .unwrap_or_default();
-        cursor = end;
         panes.push(Carried {
             id: record.id,
             owner: record.owner,
@@ -579,6 +643,168 @@ mod tests {
         );
         assert_eq!(adopted.panes[0].ring[0].bytes, b"first pane");
         assert_eq!(adopted.panes[1].cwd, Some(PathBuf::from("/work")));
+    }
+
+    /// What the new image reads of `panes` once `change` has been at the
+    /// manifest, as a build from another day would have written it.
+    fn cross_as(panes: &[Carried], change: impl FnOnce(&mut serde_json::Value)) -> Adopted {
+        let mut staged = stage(panes).expect("stage the blob");
+        staged.seal(10).expect("finish the blob");
+        let mut raw = Vec::new();
+        staged.file.read_to_end(&mut raw).expect("read the blob");
+        let (len, rest) = raw.split_at(4);
+        let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let mut manifest = serde_json::from_slice(&rest[..len]).expect("a manifest is JSON");
+        change(&mut manifest);
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut file = anonymous_file().expect("temp file");
+        for part in [
+            &u32::try_from(manifest.len()).unwrap().to_le_bytes()[..],
+            &manifest,
+            &rest[len..],
+        ] {
+            file.write_all(part).expect("write");
+        }
+        file.seek(std::io::SeekFrom::Start(0)).expect("rewind");
+        adopt(std::os::fd::IntoRawFd::into_raw_fd(file)).expect("read it back")
+    }
+
+    /// A handoff can go to an older build. What a newer one says about a pane
+    /// that this one has never heard of, an agent say, is left out; the shell
+    /// is carried like any other.
+    #[test]
+    fn a_pane_with_an_agent_this_build_does_not_know_is_still_carried() {
+        let mut running = carried(7, 31, b"first pane");
+        running.agent = Some(crate::core::cli_agent::CLIAgent::Pi);
+        running.agent_pid = Some(5151);
+        let adopted = cross_as(&[running, carried(9, 32, b"second pane")], |manifest| {
+            let pane = &mut manifest["panes"][0];
+            assert_eq!(pane["agent"], "Pi");
+            pane["agent"] = "NotYetInvented".into();
+            pane["agent_session"] = serde_json::json!({ "status": "dreaming", "turns": 3 });
+            pane["remote"] = serde_json::json!({ "kind": "teleport" });
+            pane["shell"] = "a shell".into();
+        });
+        assert_eq!(adopted.next_pane_id, 10);
+        assert_eq!(adopted.panes.len(), 2);
+        let first = &adopted.panes[0];
+        assert_eq!((first.id, first.master_fd), (7, 31));
+        assert_eq!(first.agent, None);
+        assert_eq!(first.remote, None);
+        assert_eq!(first.shell_spec, None);
+        assert_eq!(
+            first
+                .agent_session
+                .as_ref()
+                .map(|state| (state.status, state.turns)),
+            Some((crate::core::cli_agent::AgentStatus::Idle, 3)),
+            "only the status is not known"
+        );
+        assert_eq!(first.ring[0].bytes, b"first pane");
+        assert_eq!(adopted.panes[1].ring[0].bytes, b"second pane");
+    }
+
+    /// A record that cannot be read at all costs its own pane and no other,
+    /// and its terminal is closed, so that what runs in it is hung up.
+    #[test]
+    fn a_pane_whose_record_does_not_parse_costs_no_other() {
+        let (terminal, program) = terminal();
+        let panes = [
+            carried(7, 90_031, b"first pane"),
+            carried(8, terminal, b"lost"),
+            carried(9, 90_032, b"last pane"),
+        ];
+        let adopted = cross_as(&panes, |manifest| {
+            manifest["panes"][1]["size"] = "huge".into();
+        });
+        let ids: Vec<u64> = adopted.panes.iter().map(|pane| pane.id).collect();
+        assert_eq!(ids, [7, 9]);
+        assert_eq!(adopted.panes[1].ring[0].bytes, b"last pane");
+        assert!(hung_up(&program));
+    }
+
+    /// The master of a new terminal, for a pane to be carried with, and the
+    /// side the pane's program has.
+    fn terminal() -> (RawFd, std::fs::File) {
+        let (mut master, mut slave) = (-1, -1);
+        // `*const` on Linux and `*mut` on macOS.
+        let (name, modes, size) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut::<libc::termios>(),
+            std::ptr::null_mut::<libc::winsize>(),
+        );
+        let opened = unsafe { libc::openpty(&mut master, &mut slave, name, modes, size) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        let program = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(slave) };
+        (master, program)
+    }
+
+    /// Whether the master of the terminal `program` is on has been closed.
+    fn hung_up(program: &std::fs::File) -> bool {
+        let mut fd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(program),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut fd, 1, 0) } >= 0);
+        fd.revents & libc::POLLHUP != 0
+    }
+
+    /// What a record that cannot be read says its terminal is may be wrong as
+    /// well: only what is surely that pane's own is closed.
+    #[test]
+    fn a_record_that_does_not_parse_closes_nothing_of_anyone_else() {
+        use std::os::fd::AsRawFd as _;
+        let (terminal, program) = terminal();
+        let file = std::fs::File::open("/dev/null").expect("something else that is open");
+        let panes = [
+            carried(7, terminal, b"first pane"),
+            carried(8, terminal, b"claims the first one's"),
+            carried(9, file.as_raw_fd(), b"claims no terminal"),
+            carried(10, 90_032, b"has no terminal to claim"),
+        ];
+        let adopted = cross_as(&panes, |manifest| {
+            for lost in 1..4 {
+                manifest["panes"][lost]["size"] = "huge".into();
+            }
+            manifest["panes"][3]["master_fd"] = "none".into();
+        });
+        assert_eq!(adopted.panes.len(), 1);
+        assert!(!hung_up(&program), "a served pane lost its terminal");
+        file.metadata().expect("still open");
+        unsafe { libc::close(terminal) };
+    }
+
+    /// The screens follow one another, so with the length of one the place of
+    /// all after it is lost. None of them is given what may be another's.
+    #[test]
+    fn a_screen_of_unknown_length_leaves_no_pane_with_the_screen_of_another() {
+        let panes = [
+            carried(7, 31, b"first pane"),
+            carried(8, 32, b"other pane"),
+            carried(9, 33, b"third pane"),
+        ];
+        for len in [
+            serde_json::Value::Null,
+            "ten".into(),
+            (-1).into(),
+            1_000_000.into(),
+            u64::MAX.into(),
+        ] {
+            let adopted = cross_as(&panes, |manifest| {
+                manifest["panes"][1]["ring_len"] = len.clone();
+            });
+            let screens: Vec<_> = adopted
+                .panes
+                .iter()
+                .map(|pane| (pane.id, pane.ring.first().map(|segment| &segment.bytes[..])))
+                .collect();
+            assert_eq!(
+                screens,
+                [(7, Some(&b"first pane"[..])), (8, None), (9, None)],
+                "{len}"
+            );
+        }
     }
 
     /// The blob is read by whichever build comes next, an older one included:

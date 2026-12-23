@@ -42,6 +42,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::core::agent_session::{clip_chars_with_mark, truncate_chars};
+
 /// What a waiting agent asks, and the id it is known by while it waits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPrompt {
@@ -127,7 +129,9 @@ impl AgentPrompt {
     /// The prompt within the size caps, or `None` when nothing worth showing
     /// is left: no id, no tool, no question with any text.
     pub fn sanitized(self) -> Option<AgentPrompt> {
-        let id = clip(&self.id, ID_MAX)?;
+        let id = Some(truncate_chars(self.id.trim(), ID_MAX))
+            .filter(|id| !id.is_empty())?
+            .to_string();
         let kind = match self.kind {
             AgentPromptKind::Question { questions } => {
                 let questions: Vec<_> = questions
@@ -345,16 +349,11 @@ fn str_field(v: &Value, names: &[&str]) -> Option<String> {
     })
 }
 
-/// `text` trimmed and cut to `max` characters, or `None` when blank.
+/// `text` trimmed and cut to `max` characters, with a mark where it was cut,
+/// or `None` when blank.
 fn clip(text: &str, max: usize) -> Option<String> {
     let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(match text.char_indices().nth(max) {
-        Some((end, _)) => text[..end].to_string(),
-        None => text.to_string(),
-    })
+    (!text.is_empty()).then(|| clip_chars_with_mark(text, max))
 }
 
 /// Deserialize an optional prompt, taking one that does not parse — a newer
@@ -698,7 +697,7 @@ mod tests {
             "tool_input": {"questions": questions},
         });
         let prompt = from_hook_payload("question-asked", &payload, String::new).unwrap();
-        assert_eq!(prompt.id.chars().count(), ID_MAX);
+        assert_eq!(prompt.id, "x".repeat(ID_MAX));
         let AgentPromptKind::Question { questions } = &prompt.kind else {
             panic!("a question prompt");
         };
@@ -725,9 +724,15 @@ mod tests {
         else {
             panic!("a permission prompt");
         };
+        let detail = detail.unwrap();
         assert_eq!(tool.chars().count(), TOOL_MAX);
         assert_eq!(summary.chars().count(), SUMMARY_MAX);
-        assert_eq!(detail.unwrap().chars().count(), DETAIL_MAX);
+        assert_eq!(detail.chars().count(), DETAIL_MAX);
+        for cut in [&q.text, &q.options[0].label, &tool, &summary, &detail] {
+            assert!(cut.ends_with("x…"), "cut without a word: {cut}");
+        }
+        // The daemon clips what the hook already did.
+        assert_eq!(prompt.clone().sanitized(), Some(prompt.clone()));
     }
 
     #[test]

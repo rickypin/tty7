@@ -1891,6 +1891,7 @@ fn remote_forwarder_forwards_log_one_hop_without_cache_and_respects_feature() {
                             n += 1;
                             ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
                                 task: None,
+                                operation: None,
                                 id,
                                 revision: n,
                                 entries: vec![AgentSessionLogEntry {
@@ -2059,6 +2060,7 @@ fn remote_forwarder_preserves_limit_exceeded_and_reports_dead_peer_without_cache
                                 revision += 1;
                                 ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
                                     task: None,
+                                    operation: None,
                                     id,
                                     revision,
                                     entries: vec![AgentSessionLogEntry {

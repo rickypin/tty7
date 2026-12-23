@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{
@@ -27,6 +28,15 @@ use crate::daemon::transport::{self, Stream};
 /// always taken first, and taking it under this lock would deadlock.
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
+    /// How many panes have left the map and are still being closed: one for
+    /// each [`Leaving`].
+    leaving: Mutex<usize>,
+    /// Woken when the last of them is done with.
+    none_leaving: Condvar,
+    /// How many times a wait for them has looked at that number: for a test
+    /// to know how far a wait on another thread has come.
+    #[cfg(test)]
+    looks: AtomicU64,
     next_id: AtomicU64,
     /// Virtual-session registry attached by the daemon startup once the
     /// machine tree exists; hook child routing writes through it.
@@ -37,6 +47,10 @@ impl Registry {
     fn new() -> Self {
         Self {
             panes: Mutex::new(HashMap::new()),
+            leaving: Mutex::new(0),
+            none_leaving: Condvar::new(),
+            #[cfg(test)]
+            looks: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             sessions: OnceLock::new(),
         }
@@ -106,15 +120,95 @@ impl Registry {
         self.map().get(&id).cloned()
     }
 
-    fn remove(&self, id: u64) -> Option<Arc<DaemonPane>> {
-        self.map().remove(&id)
+    /// Takes a pane out of the map, to be closed or let go of by the caller.
+    fn remove(&self, id: u64) -> Option<Leaving<'_>> {
+        // Counted before it is out of the map, so that a stop or a handoff
+        // finds it in one place or the other ([`Self::settled`]).
+        *self.leaving() += 1;
+        let counted = Counted(self);
+        let pane = self.map().remove(&id)?;
+        Some(Leaving {
+            pane,
+            _counted: counted,
+        })
     }
 
+    fn leaving(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.leaving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits, before this process ends or becomes another, for the panes that
+    /// have left the map to be closed; until `until` at most.
+    ///
+    /// A shell is hung up, given a moment, and killed if it is still there
+    /// then, and only after that do its commands go back to the history file
+    /// they belong in. Nobody would do the rest of it for a pane that is no
+    /// longer in the map: a shell that ignores its hangup would outlive its
+    /// pane, and what was typed in the pane would be lost.
+    fn await_leaving(&self, until: Instant) {
+        let limit = until.saturating_duration_since(Instant::now());
+        let (left, _) = self
+            .none_leaving
+            .wait_timeout_while(self.leaving(), limit, |left| {
+                #[cfg(test)]
+                self.looks.fetch_add(1, Ordering::SeqCst);
+                *left > 0
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *left > 0 {
+            log::warn!(
+                "{} panes are still being closed; not waiting for them",
+                *left
+            );
+        }
+    }
+
+    /// The panes in the map at a moment when none that has left it is still
+    /// being closed: each pane there was is among these, or closed. That
+    /// moment is waited for, for [`LEAVING_LIMIT`] at most.
+    #[cfg(unix)]
+    fn settled(&self) -> Vec<Arc<DaemonPane>> {
+        let until = Instant::now() + LEAVING_LIMIT;
+        loop {
+            self.await_leaving(until);
+            // A close can begin between the wait and this. With the map held
+            // it cannot take its pane out, and one that has is counted.
+            let map = self.map();
+            if *self.leaving() == 0 || Instant::now() >= until {
+                return map.values().cloned().collect();
+            }
+        }
+    }
+
+    /// Closes every pane, for a daemon that is stopping.
+    ///
+    /// Side by side: a shell slow to act on its hangup is given a moment
+    /// before it is killed, and whoever asked for the stop waits a few seconds
+    /// for all of it before killing the daemon. One after another, those
+    /// moments add up with the number of panes.
     fn drain_and_kill(&self) {
         let panes: Vec<Arc<DaemonPane>> = self.map().drain().map(|(_, p)| p).collect();
+        let mut closing = Vec::new();
         for pane in panes {
-            each_pane(&pane, "kill", |pane| pane.kill());
+            let closed = pane.clone();
+            let started = std::thread::Builder::new()
+                .name("tty7-daemon-pane-close".to_string())
+                .spawn(move || each_pane(&closed, "kill", |pane| pane.kill()));
+            match started {
+                Ok(thread) => closing.push(thread),
+                Err(e) => {
+                    log::warn!("pane {}: no thread to close it on: {e}", pane.id);
+                    each_pane(&pane, "kill", |pane| pane.kill());
+                }
+            }
         }
+        for thread in closing {
+            let _ = thread.join();
+        }
+        // And those somebody had begun to close just before.
+        self.await_leaving(Instant::now() + LEAVING_LIMIT);
     }
 
     fn all(&self) -> Vec<Arc<DaemonPane>> {
@@ -173,6 +267,40 @@ impl Registry {
                 );
                 asked
             }
+        }
+    }
+}
+
+/// How long a stop or a handoff waits for panes that are being closed. A close
+/// takes well under a second, unless something that outlived the shell keeps
+/// its terminal open; and a stop that takes too long is made with a SIGKILL.
+const LEAVING_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A pane taken out of the [`Registry`], which has it counted until this is
+/// dropped. The pane goes first: if nobody else holds it, dropping it is the
+/// last part of closing it.
+struct Leaving<'a> {
+    pane: Arc<DaemonPane>,
+    _counted: Counted<'a>,
+}
+
+impl std::ops::Deref for Leaving<'_> {
+    type Target = Arc<DaemonPane>;
+
+    fn deref(&self) -> &Arc<DaemonPane> {
+        &self.pane
+    }
+}
+
+/// One of [`Registry::leaving`].
+struct Counted<'a>(&'a Registry);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let mut left = self.0.leaving();
+        *left -= 1;
+        if *left == 0 {
+            self.0.none_leaving.notify_all();
         }
     }
 }
@@ -391,6 +519,11 @@ fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
 /// daemon's panes and the windows have had time to put their trees back. Both
 /// take the same set, because a pane whose screen is still worth restoring is
 /// exactly a pane whose commands are still worth carrying.
+///
+/// Neither sweeps while the tree is not the one last written
+/// ([`MachineStore::is_whole`](crate::core::machine::MachineStore::is_whole)):
+/// it names none of the panes it lost, and their screens and commands are what
+/// a tree put back by hand would restore them from.
 fn spawn_snapshot_keeper(registry: Arc<Registry>) {
     let spawned = std::thread::Builder::new()
         .name("tty7-scrollback".into())
@@ -407,21 +540,25 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
                         kill_pane(&registry, pane);
                     }
                 }
-                let restorable = restorable_pane_ids(&registry);
-                // The registry asked again in the sweep's turn: a pane started
-                // since the list was drawn up may have stored its screen
-                // already, and a restored one is about to be what its
-                // window's tree names.
-                crate::daemon::scrollback::sweep(|id| {
-                    restorable.contains(&id) || registry.get(id).is_some()
-                });
-                crate::daemon::history::sweep(&restorable);
+                sweep_what_no_pane_wants(&registry);
                 kept.forget_closed(&registry);
             }
         });
     if let Err(e) = spawned {
         log::warn!("could not start the scrollback writer: {e}");
     }
+}
+
+fn sweep_what_no_pane_wants(registry: &Registry) {
+    if crate::core::machine::observed_store().is_some_and(|tree| !tree.is_whole()) {
+        return;
+    }
+    let restorable = restorable_pane_ids(registry);
+    // The registry asked again in the sweep's turn: a pane started since the
+    // list was drawn up may have stored its screen already, and a restored one
+    // is about to be what its window's tree names.
+    crate::daemon::scrollback::sweep(|id| restorable.contains(&id) || registry.get(id).is_some());
+    crate::daemon::history::sweep(&restorable);
 }
 
 /// Store `pane`'s screen as it is now, if `wanted` still says so once it is
@@ -606,9 +743,11 @@ fn takes_the_place_of(registry: &Registry, dead: u64) -> bool {
 /// A stored screen exists so a pane can survive a death nobody chose. A pane
 /// the user closed is not that; keeping its output on disk afterwards would
 /// only be a way for it to turn up in some later restore.
+///
+/// [`DaemonPane::close`] sees to the clients still on it.
 fn kill_pane(registry: &Registry, pane_id: u64) {
     if let Some(pane) = registry.remove(pane_id) {
-        pane.kill();
+        pane.close();
     }
     crate::daemon::scrollback::forget(pane_id);
 }
@@ -634,7 +773,7 @@ fn hibernate_pane(registry: &Registry, pane_id: u64) {
             "pane {pane_id} sleeps without its last screen stored ({e}); it wakes to the one stored before, if any"
         );
     }
-    pane.kill();
+    pane.close();
 }
 
 fn ssh_connection_for(
@@ -921,6 +1060,14 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
+    // A pane somebody is closing right now is in neither image's hands: this
+    // one stops at the exec, and the new one is not told of it. So its close
+    // is waited for, and the panes to carry are those open when the wait is
+    // over, one opened during it included. All that while this is not a
+    // handoff yet, since the wait can take seconds: a SIGTERM that comes
+    // meanwhile is acted on at once.
+    let panes = registry.settled();
+
     // Before anything is closed: a stop running beside this would leave the
     // new image adopting panes it had already hung up. Held until this
     // returns, which is only when the exec did not happen. From here a
@@ -954,7 +1101,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     let Crossing {
         staged,
         pinned: _pinned,
-    } = match ready_crossing(registry) {
+    } = match ready_crossing(registry, panes) {
         Ok(crossing) => crossing,
         Err(why) => return anyhow::anyhow!("cannot hand off: {why}"),
     };
@@ -997,7 +1144,7 @@ struct Crossing {
     pinned: Vec<Arc<DaemonPane>>,
 }
 
-/// Readies the panes for a handoff: carries each across, or closes it before
+/// Readies `panes` for a handoff: carries each across, or closes it before
 /// the exec ([`DaemonPane::carry`]). Every pane is asked before any is closed,
 /// so a broken pane, which a handoff can neither carry nor close unasked,
 /// refuses the whole handoff with nothing closed yet; the refusal names every
@@ -1009,15 +1156,16 @@ struct Crossing {
 /// reason: that can fail, on a full disk for one, and a failure after it left
 /// the native-SSH panes hung up for a handoff that never happened.
 ///
-/// The panes asked are those open when this starts: one opened after it is
-/// neither carried nor closed, and the exec ends it.
+/// `panes` are those that were open a moment ago ([`Registry::settled`]). One
+/// opened since is neither carried nor closed, and the exec ends it; one whose
+/// close has begun since is carried, and the exec cuts its close short.
 #[cfg(unix)]
-fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
+fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Crossing, String> {
     let mut crossing = Vec::new();
     let mut pinned = Vec::new();
     let mut closing = Vec::new();
     let mut broken = Vec::new();
-    for pane in registry.all() {
+    for pane in panes {
         match pane.carry() {
             Ok(Some(carried)) => {
                 crossing.push(carried);
@@ -1047,7 +1195,10 @@ fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
         // would. Hanging it up here means the far end sees a close rather
         // than a connection that has stopped answering.
         log::info!("pane {id} cannot cross a handoff; closing it");
-        kill_pane(registry, id);
+        if let Some(pane) = registry.remove(id) {
+            pane.leave_behind();
+        }
+        crate::daemon::scrollback::forget(id);
     }
     Ok(Crossing { staged, pinned })
 }
@@ -1353,23 +1504,20 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 }
             };
             log::info!("pane {id} spawned");
+            let seat = Seat::take(&pane, allow_remote_clipboard_write, may_stall);
             registry.insert(pane.clone());
             {
                 let mut w = &write_stream;
-                DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
+                if let Err(e) = (DaemonMsg::Spawned { pane_id: id }).encode(&mut w) {
+                    // The stream then ends at once, and gives up the seat.
+                    log::warn!("pane {id}: whoever asked for it is gone: {e}");
+                    let _ = w.shutdown(std::net::Shutdown::Both);
+                }
             }
             if screen_restored {
                 store_restored_screen(&registry, &pane);
             }
-            stream_pane(
-                pane,
-                id,
-                read_stream,
-                write_stream,
-                registry,
-                allow_remote_clipboard_write,
-                may_stall,
-            )
+            stream_pane(pane, id, seat, read_stream, write_stream, registry)
         }
 
         ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
@@ -1404,20 +1552,17 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 }
             };
             log::info!("pane {id} spawned");
+            let seat = Seat::take(&pane, allow_remote_clipboard_write, false);
             registry.insert(pane.clone());
             {
                 let mut w = &write_stream;
-                DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
+                if let Err(e) = (DaemonMsg::Spawned { pane_id: id }).encode(&mut w) {
+                    // The stream then ends at once, and gives up the seat.
+                    log::warn!("pane {id}: whoever asked for it is gone: {e}");
+                    let _ = w.shutdown(std::net::Shutdown::Both);
+                }
             }
-            stream_pane(
-                pane,
-                id,
-                read_stream,
-                write_stream,
-                registry,
-                allow_remote_clipboard_write,
-                false,
-            )
+            stream_pane(pane, id, seat, read_stream, write_stream, registry)
         }
 
         ClientMsg::Attach {
@@ -1426,20 +1571,11 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             allow_remote_clipboard_write,
         } => match registry.get(pane_id) {
             Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
-            Some(pane) => stream_pane(
-                pane,
-                pane_id,
-                read_stream,
-                write_stream,
-                registry,
-                allow_remote_clipboard_write,
-                false,
-            ),
-            None => {
-                let mut w = write_stream;
-                DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
-                Ok(())
+            Some(pane) => {
+                let seat = Seat::take(&pane, allow_remote_clipboard_write, false);
+                stream_pane(pane, pane_id, seat, read_stream, write_stream, registry)
             }
+            None => refuse_gone(write_stream, pane_id),
         },
 
         // The size is accepted but deliberately not applied: an observer is
@@ -1450,11 +1586,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         ClientMsg::Observe { pane_id, size: _ } => match registry.get(pane_id) {
             Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
             Some(pane) => stream_observer(pane, read_stream, write_stream),
-            None => {
-                let mut w = write_stream;
-                DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
-                Ok(())
-            }
+            None => refuse_gone(write_stream, pane_id),
         },
 
         ClientMsg::List => {
@@ -1849,6 +1981,12 @@ fn refuse_broken(write_stream: Stream, pane_id: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn refuse_gone(write_stream: Stream, pane_id: u64) -> anyhow::Result<()> {
+    let mut w = write_stream;
+    DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
+    Ok(())
+}
+
 fn forward_pane_connection(
     registry: &Registry,
     pane_id: u64,
@@ -1860,27 +1998,43 @@ fn forward_pane_connection(
         .ok_or_else(|| "pane is not a ready native-ssh session".to_string())
 }
 
+/// The controller's place on a pane, and what the pane has for it.
+///
+/// Whoever spawned the pane takes it before the pane is in the registry, where
+/// others find it: somebody can close it as soon as they do, and the one who
+/// spawned it is told that it exited, not that there is no such pane.
+struct Seat {
+    epoch: u64,
+    gate: Arc<crate::daemon::pane::OutputGate>,
+    rx: Receiver<DaemonMsg>,
+}
+
+impl Seat {
+    /// `None` on a pane that was stopped.
+    fn take(
+        pane: &DaemonPane,
+        allow_remote_clipboard_write: bool,
+        may_stall: bool,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<DaemonMsg>();
+        let (epoch, gate) =
+            pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall)?;
+        Some(Self { epoch, gate, rx })
+    }
+}
+
 fn stream_pane(
     pane: Arc<DaemonPane>,
     id: u64,
+    seat: Option<Seat>,
     read_stream: Stream,
     write_stream: Stream,
     registry: Arc<Registry>,
-    allow_remote_clipboard_write: bool,
-    may_stall: bool,
 ) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let (epoch, gate) = pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall);
-    run_stream(
-        pane,
-        id,
-        epoch,
-        gate,
-        rx,
-        read_stream,
-        write_stream,
-        registry,
-    )
+    let Some(seat) = seat else {
+        return refuse_gone(write_stream, id);
+    };
+    run_stream(pane, id, seat, read_stream, write_stream, registry)
 }
 
 fn stream_observer(
@@ -1894,7 +2048,9 @@ fn stream_observer(
     // on a connection nothing will ever be sent down again.
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let gate = Arc::new(crate::daemon::pane::OutputGate::new());
-    let observer_id = pane.observe(tx, gate.clone());
+    let Some(observer_id) = pane.observe(tx, gate.clone()) else {
+        return refuse_gone(write_stream, pane.id);
+    };
     let writer = spawn_writer(pane.id, rx, write_stream, gate);
 
     observe_loop(
@@ -1943,19 +2099,17 @@ fn observe_loop<R: std::io::Read>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_stream(
     pane: Arc<DaemonPane>,
     id: u64,
-    epoch: u64,
-    gate: Arc<crate::daemon::pane::OutputGate>,
-    rx: Receiver<DaemonMsg>,
+    seat: Seat,
     mut read_stream: Stream,
     write_stream: Stream,
     registry: Arc<Registry>,
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
 
+    let Seat { epoch, gate, rx } = seat;
     // Blocking reads: when this controller is displaced its writer's channel
     // closes, and the writer shuts our read side down on its way out (see
     // spawn_writer), so the read below returns instead of hanging.
@@ -2061,7 +2215,12 @@ fn run_stream(
     let _ = writer.join();
 
     if killed {
-        kill_pane(&registry, id);
+        // Whoever else has stopped the pane meanwhile has seen to its stored
+        // screen. A tab put to sleep keeps that to wake with, and `tty7 run`,
+        // told that the pane exited, still ends with a kill.
+        if !pane.was_stopped() {
+            kill_pane(&registry, id);
+        }
     } else if reclaimable {
         registry.remove(id);
     }
@@ -2222,15 +2381,27 @@ mod tests {
     /// directory the scrollback tests pin.
     #[cfg(unix)]
     fn cat_pane(id: u64) -> Arc<DaemonPane> {
-        cat_pane_in(id, std::path::PathBuf::from("/"))
+        script_pane(id, "exec cat")
     }
 
-    /// [`cat_pane`] whose shell runs in `cwd`.
+    /// [`cat_pane`], running `script` instead.
     #[cfg(unix)]
-    fn cat_pane_in(id: u64, cwd: std::path::PathBuf) -> Arc<DaemonPane> {
+    fn script_pane(id: u64, script: &str) -> Arc<DaemonPane> {
+        script_pane_in(id, script, std::path::PathBuf::from("/"))
+    }
+
+    /// Has this process keep its files, stored screens among them, in the
+    /// directory the scrollback tests pin, rather than in the user's own.
+    #[cfg(unix)]
+    fn pin_test_dir() {
         let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::core::config::set_config_dir(dir);
+    }
+
+    #[cfg(unix)]
+    fn script_pane_in(id: u64, script: &str, cwd: std::path::PathBuf) -> Arc<DaemonPane> {
+        pin_test_dir();
         DaemonPane::spawn(
             id,
             Some(cwd),
@@ -2242,7 +2413,7 @@ mod tests {
             },
             Some(crate::daemon::protocol::ShellSpec {
                 program: "sh".into(),
-                args: vec!["-c".into(), "exec cat".into()],
+                args: vec!["-c".into(), script.into()],
                 args_are_tty7_defaults: false,
             }),
             None,
@@ -2307,6 +2478,518 @@ mod tests {
             .join()
             .expect("the connection's thread came back without a panic");
         reply
+    }
+
+    /// A stop waits out the moment a shell gets to act on its hangup once,
+    /// not once a pane. These shells ignore the hangup, so each takes all of
+    /// it: 200 ms, so four seconds one after another, and as long before the
+    /// server that is to come after this one can start.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_gives_every_shell_its_moment_at_once() {
+        let reg = Registry::new();
+        let panes: Vec<_> = (0..20)
+            .map(|n| script_pane(90_801 + n, "trap '' HUP; echo deaf; exec cat"))
+            .collect();
+        for pane in &panes {
+            await_output(pane);
+        }
+        let pids: Vec<u32> = panes
+            .iter()
+            .filter_map(|pane| pane.shell_pid_for_test())
+            .collect();
+        assert_eq!(pids.len(), panes.len());
+        for pane in panes {
+            reg.insert(pane);
+        }
+
+        let started = std::time::Instant::now();
+        reg.drain_and_kill();
+        let took = started.elapsed();
+
+        assert!(reg.all().is_empty());
+        assert!(pids.iter().all(|pid| !process_running(*pid)));
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "closing the panes took {took:?}"
+        );
+    }
+
+    /// A pane closed just before the stop has left the registry, and its shell
+    /// may still be in the moment it has to act on its hangup. The stop ends
+    /// the process, so it has to see that close through as well: nobody else
+    /// would kill a shell that ignores the hangup.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_waits_for_a_pane_that_is_being_closed() {
+        let reg = Arc::new(Registry::new());
+        let id = 90_871;
+        let pane = script_pane(id, "trap '' HUP; echo deaf; exec cat");
+        await_output(&pane);
+        let pid = pane.shell_pid_for_test().expect("a shell pid");
+        reg.insert(pane);
+        let closing = std::thread::spawn({
+            let reg = reg.clone();
+            move || kill_pane(&reg, id)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reg.get(id).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the close began");
+            std::thread::yield_now();
+        }
+
+        reg.drain_and_kill();
+
+        assert!(!process_running(pid), "the stop left the shell running");
+        closing.join().expect("the close");
+        assert_eq!(*reg.leaving(), 0);
+    }
+
+    /// Waits for `pane` to have put something out.
+    #[cfg(unix)]
+    fn await_output(pane: &DaemonPane) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pane.scrollback_mark() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the shell started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The streams of two clients on a pane: its controller, which is a window
+    /// or a `tty7 run`, and one that watches it.
+    #[cfg(unix)]
+    struct OnPane {
+        controller: mpsc::Receiver<DaemonMsg>,
+        observer: mpsc::Receiver<DaemonMsg>,
+    }
+
+    #[cfg(unix)]
+    impl OnPane {
+        fn new(pane: &DaemonPane, is_run: bool) -> Self {
+            let (tx, controller) = mpsc::channel();
+            pane.attach_with_permissions(tx, false, is_run);
+            let (tx, observer) = mpsc::channel();
+            pane.observe(tx, Arc::new(crate::daemon::pane::OutputGate::new()));
+            Self {
+                controller,
+                observer,
+            }
+        }
+    }
+
+    /// What a stream came to, once nothing has come on it for half a second.
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Heard {
+        Exited,
+        Eof,
+        Nothing,
+    }
+
+    #[cfg(unix)]
+    fn heard(rx: &mpsc::Receiver<DaemonMsg>) -> Heard {
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(DaemonMsg::Exited { .. }) => return Heard::Exited,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Heard::Eof,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Heard::Nothing,
+            }
+        }
+    }
+
+    /// Nobody goes on waiting on a pane that is closed, or put to sleep with
+    /// its tab. Those that follow the program in it are told it exited. A
+    /// window is not, and its stream ends: told of an exit, it would take the
+    /// pane out of its layout, and a tab put to sleep still has it there.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_closed_or_put_to_sleep_leaves_no_client_waiting() {
+        let reg = Registry::new();
+        let stops: [(&str, fn(&Registry, u64)); 2] =
+            [("closed", kill_pane), ("put to sleep", hibernate_pane)];
+        for (n, (how, stop)) in stops.into_iter().enumerate() {
+            let id = 90_821 + 2 * n as u64;
+            // Held here as the threads of its clients' connections hold it.
+            let (window, run) = (cat_pane(id), cat_pane(id + 1));
+            reg.insert(window.clone());
+            reg.insert(run.clone());
+            let on_window = OnPane::new(&window, false);
+            let on_run = OnPane::new(&run, true);
+
+            stop(&reg, id);
+            stop(&reg, id + 1);
+
+            assert_eq!(heard(&on_window.controller), Heard::Eof, "{how}");
+            assert_eq!(heard(&on_window.observer), Heard::Exited, "{how}");
+            assert_eq!(heard(&on_run.controller), Heard::Exited, "{how}");
+            assert_eq!(heard(&on_run.observer), Heard::Exited, "{how}");
+            crate::daemon::scrollback::forget(id);
+            crate::daemon::scrollback::forget(id + 1);
+        }
+    }
+
+    /// A pane can be found, and closed, as soon as it is in the registry. The
+    /// client that asked for it is on it by then, and hears that it exited: told
+    /// instead that there is no such pane, `tty7 run` has no exit code to give.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_closed_as_soon_as_it_is_found_ends_for_the_one_who_opened_it() {
+        pin_test_dir();
+        for round in 0..20 {
+            let reg = Arc::new(Registry::new());
+            let id = 90_840 + round;
+            reg.next_id.store(id, std::sync::atomic::Ordering::Relaxed);
+            let closing = {
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    while reg.get(id).is_none() {
+                        std::hint::spin_loop();
+                    }
+                    kill_pane(&reg, id);
+                })
+            };
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let served = {
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_conn(server, reg);
+                })
+            };
+            let spawn = ClientMsg::Spawn {
+                cwd: Some("/".into()),
+                size: crate::daemon::protocol::WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                shell: Some(crate::daemon::protocol::ShellSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exec cat".into()],
+                    args_are_tty7_defaults: false,
+                }),
+                owner: None,
+                workspace: None,
+                restore: None,
+                allow_remote_clipboard_write: false,
+                may_stall: true,
+            };
+            spawn.encode(&mut client).unwrap();
+            loop {
+                match DaemonMsg::read(&mut client) {
+                    Ok(DaemonMsg::Exited { .. }) => break,
+                    Ok(DaemonMsg::Error(e)) => panic!("round {round}: {e}"),
+                    Ok(_) => {}
+                    Err(e) => panic!("round {round}: the stream ended: {e}"),
+                }
+            }
+            drop(client);
+            closing.join().unwrap();
+            served.join().unwrap();
+        }
+    }
+
+    /// A process that outlives the shell and keeps the terminal open keeps
+    /// the pane's reader from its end, but not the clients from hearing that
+    /// the pane is closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_outlives_the_shell_does_not_hold_up_the_news_of_a_close() {
+        let reg = Registry::new();
+        let id = 90_831;
+        // Job control puts it in a group of its own, which the kill misses.
+        let pane = script_pane(id, "set -m; (trap '' HUP; echo deaf; exec sleep 8) & wait");
+        await_output(&pane);
+        reg.insert(pane.clone());
+        let on_run = OnPane::new(&pane, true);
+
+        let closing = std::time::Instant::now();
+        kill_pane(&reg, id);
+        let took = closing.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "closing took {took:?}"
+        );
+        assert_eq!(heard(&on_run.controller), Heard::Exited);
+        assert_eq!(heard(&on_run.observer), Heard::Exited);
+    }
+
+    /// Those told that a closed pane exited have the last of its output first,
+    /// also what comes a little after its shell is gone. (On Linux: macOS
+    /// takes the terminal from whatever outlives the shell.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_last_output_of_a_closed_pane_comes_before_its_exit() {
+        /// The output on a stream up to the news of the exit.
+        fn until_exit(rx: &mpsc::Receiver<DaemonMsg>) -> String {
+            let mut seen = Vec::new();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(DaemonMsg::Output(bytes)) => seen.extend(bytes),
+                    Ok(DaemonMsg::Exited { .. }) => {
+                        return String::from_utf8_lossy(&seen).into_owned();
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("no exit came: {e}"),
+                }
+            }
+        }
+        let has_last_words = |id| {
+            let reg = Registry::new();
+            // Speaks up 50 ms after the shell is gone, and is over then.
+            let pane = script_pane(
+                id,
+                "set -m; (trap '' HUP; while kill -0 $$; do sleep 0.01; done 2>/dev/null; \
+                 sleep 0.05; echo last_words) & echo started; wait",
+            );
+            await_output(&pane);
+            reg.insert(pane.clone());
+            let on_run = OnPane::new(&pane, true);
+            kill_pane(&reg, id);
+            until_exit(&on_run.controller).contains("last_words")
+                && until_exit(&on_run.observer).contains("last_words")
+        };
+        // The wait for it is a fixed one, which a machine too busy to run the
+        // script in it can use up; without a wait it loses every time.
+        assert!((90_881..90_884).any(has_last_words));
+    }
+
+    /// A client can look a pane up just before it is stopped, and come to it
+    /// when those who were on it have been seen to. It hears what it would
+    /// have a moment later. An exit would have a window take the pane out of
+    /// its layout, and of nothing at all it would wait for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_comes_to_a_stopped_pane_hears_there_is_none() {
+        let reg = Arc::new(Registry::new());
+        let stops: [(&str, fn(&Registry, u64)); 3] = [
+            ("closed", kill_pane),
+            ("put to sleep", hibernate_pane),
+            ("left behind", |reg, id| {
+                reg.remove(id).expect("the pane").leave_behind()
+            }),
+        ];
+        let size = crate::daemon::protocol::WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        };
+        for (n, (how, stop)) in stops.into_iter().enumerate() {
+            let pane_id = 90_861 + n as u64;
+            let pane = cat_pane(pane_id);
+            reg.insert(pane.clone());
+            stop(&reg, pane_id);
+            // As the client that looked it up before that still has it.
+            reg.insert(pane);
+            for come in [
+                ClientMsg::Attach {
+                    pane_id,
+                    size,
+                    allow_remote_clipboard_write: false,
+                },
+                ClientMsg::Observe { pane_id, size },
+            ] {
+                match ask(&reg, come) {
+                    Some(DaemonMsg::Error(m)) if m == format!("no such pane {pane_id}") => {}
+                    other => panic!("{how}: expected to hear of no pane, got {other:?}"),
+                }
+            }
+            reg.remove(pane_id);
+            crate::daemon::scrollback::forget(pane_id);
+        }
+    }
+
+    /// A daemon that stops tells nobody that a pane exited: the clients' own
+    /// streams end with it, and they ask the next daemon for their panes.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_tells_no_client_that_its_pane_exited() {
+        let reg = Registry::new();
+        let (window, run) = (cat_pane(90_841), cat_pane(90_842));
+        reg.insert(window.clone());
+        reg.insert(run.clone());
+        let on_window = OnPane::new(&window, false);
+        let on_run = OnPane::new(&run, true);
+
+        reg.drain_and_kill();
+
+        for pane in [&window, &run] {
+            await_not_running(pane.shell_pid_for_test().expect("a shell pid"));
+        }
+        for client in [on_window, on_run] {
+            assert_ne!(heard(&client.controller), Heard::Exited);
+            assert_ne!(heard(&client.observer), Heard::Exited);
+        }
+    }
+
+    /// Nor does a handoff that has to leave a pane behind. That pane is
+    /// stopped before the exec, which may still not happen, so the streams of
+    /// its clients are ended with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_a_handoff_leaves_behind_ends_its_streams_and_reports_no_exit() {
+        let reg = Registry::new();
+        let id = 90_851;
+        let pane = cat_pane(id);
+        reg.insert(pane.clone());
+        let on_pane = OnPane::new(&pane, false);
+        // Without its terminal it cannot cross, as a native-SSH pane cannot.
+        let _terminal = pane.uncarriable_for_test();
+
+        ready_crossing(&reg, reg.all()).expect("the handoff goes ahead");
+
+        assert!(reg.get(id).is_none());
+        assert_eq!(heard(&on_pane.controller), Heard::Eof);
+        assert_eq!(heard(&on_pane.observer), Heard::Eof);
+    }
+
+    /// Waits until a wait for the panes being closed has looked `looks` times
+    /// whether there are any, or `waiting`, which is to do that, is over.
+    #[cfg(unix)]
+    fn await_looks<T>(reg: &Registry, looks: u64, waiting: &std::thread::JoinHandle<T>) {
+        let there = || reg.looks.load(Ordering::SeqCst) >= looks || waiting.is_finished();
+        assert!(holds_within(std::time::Duration::from_secs(20), there));
+    }
+
+    /// A close that begins when a handoff has just seen that there is none to
+    /// wait for: its pane is out of the map before the handoff has looked
+    /// there. The handoff waits for it after all.
+    #[cfg(unix)]
+    #[test]
+    fn a_close_that_begins_as_the_wait_for_closes_ends_is_waited_for() {
+        let reg = Arc::new(Registry::new());
+        let id = 90_896;
+        reg.insert(cat_pane(id));
+        let mut map = reg.map();
+        let settling = std::thread::spawn({
+            let reg = reg.clone();
+            move || reg.settled().len()
+        });
+        await_looks(&reg, 1, &settling);
+        // What `Registry::remove` does, which would wait for the map.
+        *reg.leaving() += 1;
+        let leaving = Leaving {
+            pane: map.remove(&id).expect("the pane"),
+            _counted: Counted(&reg),
+        };
+        drop(map);
+
+        await_looks(&reg, 2, &settling);
+        assert!(!settling.is_finished(), "nobody waits for the close");
+        leaving.close();
+        drop(leaving);
+        assert_eq!(settling.join().expect("the panes"), 0);
+    }
+
+    /// A handoff waits for a pane that is being closed before it is one, so a
+    /// SIGTERM that comes meanwhile need not wait for it too; and it looks at
+    /// the panes after the wait, so one opened meanwhile is not left out.
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_waits_for_a_close_before_it_begins_and_looks_at_the_panes_after() {
+        let reg = Arc::new(Registry::new());
+        let (closing_id, open_id, opened_id) = (90_891, 90_892, 90_893);
+        reg.insert(cat_pane(closing_id));
+        let closing = reg.remove(closing_id).expect("the pane");
+        // Broken, both of them: a handoff that gets as far as looking at the
+        // panes is refused, and says which ones it saw.
+        let broken = |id| {
+            let pane = cat_pane(id);
+            pane.break_for_test();
+            pane
+        };
+        reg.insert(broken(open_id));
+        let opened = broken(opened_id);
+        let handing_over = std::thread::spawn({
+            let reg = reg.clone();
+            move || hand_over(&reg, std::path::Path::new("/bin/sh")).to_string()
+        });
+        await_looks(&reg, 1, &handing_over);
+        let under_way = crate::daemon::ending::begin_handoff().err();
+        let refused_early = handing_over.is_finished();
+        reg.insert(opened);
+        closing.close();
+        drop(closing);
+
+        let why = handing_over.join().expect("the handoff");
+        assert_eq!(under_way, None, "the wait is part of the handoff");
+        assert!(!refused_early, "the handoff did not wait: {why}");
+        assert!(
+            why.contains(&format!("tty7 pane close %{open_id} %{opened_id}")),
+            "{why}"
+        );
+        reg.drain_and_kill();
+    }
+
+    /// `tty7 run` ends its pane once it hears that the program exited, and it
+    /// hears that too when the pane's tab is put to sleep. That does not take
+    /// away the screen the tab is to wake with.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_pane_is_put_to_sleep_leaves_the_stored_screen() {
+        pin_test_dir();
+        let reg = Arc::new(Registry::new());
+        // The shared directory's first ids are other tests'.
+        reg.claim_ids_past(90_897);
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let served = std::thread::spawn({
+            let reg = reg.clone();
+            move || {
+                let _ = handle_conn(server, reg);
+            }
+        });
+        ClientMsg::Spawn {
+            cwd: None,
+            size: crate::daemon::protocol::WinSize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 17,
+            },
+            shell: Some(crate::daemon::protocol::ShellSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo on_screen; exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            owner: None,
+            workspace: None,
+            restore: None,
+            allow_remote_clipboard_write: false,
+            may_stall: true,
+        }
+        .encode(&mut client)
+        .unwrap();
+        let until = |client: &mut std::os::unix::net::UnixStream,
+                     found: &dyn Fn(&DaemonMsg) -> bool| {
+            loop {
+                let msg = DaemonMsg::read(client).expect("the stream goes on");
+                if found(&msg) {
+                    return msg;
+                }
+            }
+        };
+        until(
+            &mut client,
+            &|msg| matches!(msg, DaemonMsg::Output(bytes) if !bytes.is_empty()),
+        );
+        let id = reg.all()[0].id;
+
+        hibernate_pane(&reg, id);
+        until(&mut client, &|msg| matches!(msg, DaemonMsg::Exited { .. }));
+        ClientMsg::Kill { pane_id: id }.encode(&mut client).unwrap();
+        served.join().expect("the connection's thread");
+
+        let stored = crate::daemon::scrollback::load(id).is_some();
+        crate::daemon::scrollback::forget(id);
+        assert!(stored, "the run's kill took the sleeping tab's screen");
     }
 
     /// A pane slow to answer, here one whose state is held, holds up what
@@ -2390,7 +3073,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let odd = directory_named(parent.path(), b"d\xff");
         let reg = Arc::new(Registry::new());
-        reg.insert(cat_pane_in(odd_id, odd.clone()));
+        reg.insert(script_pane_in(odd_id, "exec cat", odd.clone()));
         reg.insert(cat_pane(plain_id));
 
         let mut listed: Vec<_> = match ask(&reg, ClientMsg::List) {
@@ -2472,7 +3155,7 @@ mod tests {
         let reg = Arc::new(Registry::new());
         reg.next_id
             .store(90_811, std::sync::atomic::Ordering::Relaxed);
-        reg.insert(cat_pane_in(90_810, odd.clone()));
+        reg.insert(script_pane_in(90_810, "exec cat", odd.clone()));
 
         let open = |cwd: std::path::PathBuf| {
             let spawn = ClientMsg::Spawn {
@@ -2692,6 +3375,50 @@ mod tests {
         assert_eq!(reg.len(), 0);
         await_not_running(working_shell);
         crate::daemon::scrollback::forget(working_id);
+    }
+
+    /// A tree that could not be read names none of the panes that were in it.
+    /// Their screens and commands are what it is restored with once somebody
+    /// has put it back, so nothing is swept on its word.
+    #[test]
+    fn a_tree_that_was_not_read_has_no_screen_or_history_swept() {
+        use crate::core::machine::{MACHINE_FILE, MachineStore, OBSERVE_SLOT};
+        let _slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
+        std::fs::create_dir_all(&shared).unwrap();
+        crate::core::config::set_config_dir(shared);
+        let id = 90_901;
+        let size = crate::daemon::protocol::WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        };
+        let screen = [crate::daemon::scrollback::Segment {
+            size,
+            bytes: b"was here".to_vec(),
+        }];
+        crate::daemon::scrollback::store(id, 1, &screen, None, || true)
+            .expect("nobody else is at it")
+            .expect("store a screen");
+        let history = crate::daemon::history::path_for(id).expect("a place for it");
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, b"was typed\n").unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(MACHINE_FILE), b"{ not json").unwrap();
+        let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+        crate::core::machine::publish_observations(&store);
+
+        sweep_what_no_pane_wants(&Registry::new());
+
+        crate::core::machine::withdraw_observations();
+        let kept = (
+            crate::daemon::scrollback::load(id).is_some(),
+            history.exists(),
+        );
+        crate::daemon::scrollback::forget(id);
+        let _ = std::fs::remove_file(&history);
+        assert_eq!(kept, (true, true), "the screen or the history was swept");
     }
 
     /// A screen that could not be stored is tried again at the next pass,
@@ -2954,7 +3681,7 @@ mod tests {
         broken.break_for_test();
         // Broken without a terminal handle: refused all the same.
         bare_broken.break_for_test();
-        let why = ready_crossing(&reg)
+        let why = ready_crossing(&reg, reg.all())
             .err()
             .expect("broken panes refuse the handoff");
         assert!(
@@ -2983,8 +3710,8 @@ mod tests {
 
         kill_pane(&reg, broken_id);
         kill_pane(&reg, bare_broken_id);
-        let crossing =
-            ready_crossing(&reg).expect("with the broken panes closed, the handoff goes ahead");
+        let crossing = ready_crossing(&reg, reg.all())
+            .expect("with the broken panes closed, the handoff goes ahead");
         assert_eq!(
             crossing.staged.panes,
             [(poisoned_id, poisoned_fd)],
@@ -3028,7 +3755,7 @@ mod tests {
         reg.insert(unwritable.clone());
         reg.insert(closable.clone());
 
-        let why = ready_crossing(&reg)
+        let why = ready_crossing(&reg, reg.all())
             .err()
             .expect("what cannot be written down refuses the handoff");
         assert!(why.contains("could not stage the handoff"), "{why}");
@@ -3041,7 +3768,7 @@ mod tests {
         assert!(closable.alive());
 
         kill_pane(&reg, unwritable_id);
-        ready_crossing(&reg).expect("without that pane the handoff goes ahead");
+        ready_crossing(&reg, reg.all()).expect("without that pane the handoff goes ahead");
         assert!(reg.get(closable_id).is_none(), "closed by the handoff");
         drop(terminal);
     }
@@ -3804,9 +4531,7 @@ mod tests {
     /// tests pin. See [`crate::daemon::pane::a_pane_printing_queries_that_never_reads`].
     #[cfg(unix)]
     fn querying_pane(id: u64) -> Arc<DaemonPane> {
-        let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::core::config::set_config_dir(dir);
+        pin_test_dir();
         crate::daemon::pane::a_pane_printing_queries_that_never_reads(
             id,
             crate::daemon::pane::KITTY_PROBE,

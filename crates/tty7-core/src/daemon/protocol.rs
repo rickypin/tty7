@@ -1783,7 +1783,12 @@ impl DaemonMsg {
                 decision: from_json(&payload)?,
             },
             kind::REMOTE_CONTEXT => DaemonMsg::RemoteContext(from_json(&payload)?),
-            kind::AGENT => DaemonMsg::Agent(from_json(&payload)?),
+            // One of a kind this build does not know is none: an error here
+            // would end the client's stream, and its next one the same way.
+            kind::AGENT => {
+                let agent = from_json::<Option<serde_json::Value>>(&payload)?;
+                DaemonMsg::Agent(agent.and_then(crate::core::newer::read))
+            }
             kind::AGENT_STATUS => DaemonMsg::AgentStatus(from_json(&payload)?),
             kind::LOOPBACK_FORWARD => DaemonMsg::LoopbackForward(from_json(&payload)?),
             kind::AUTH_PROMPT => {
@@ -2379,6 +2384,31 @@ mod tests {
                 may_stall: false,
             }
         );
+    }
+
+    /// A client can be older than the server it is on. An agent it has never
+    /// heard of is none to it; an error would end its stream, and the one it
+    /// opens next.
+    #[test]
+    fn an_agent_this_build_does_not_know_reads_as_none() {
+        let read = |kind, payload: &[u8]| DaemonMsg::from_frame(kind, payload.to_vec()).unwrap();
+        assert_eq!(
+            read(kind::AGENT, br#""Pi""#),
+            DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Pi))
+        );
+        assert_eq!(read(kind::AGENT, b"null"), DaemonMsg::Agent(None));
+        assert_eq!(
+            read(kind::AGENT, br#""NotYetInvented""#),
+            DaemonMsg::Agent(None)
+        );
+        assert!(DaemonMsg::from_frame(kind::AGENT, b"\"Pi".to_vec()).is_err());
+        match read(kind::AGENT_STATUS, br#"{"status":"dreaming","turns":3}"#) {
+            DaemonMsg::AgentStatus(Some(state)) => {
+                let idle = crate::core::cli_agent::AgentStatus::Idle;
+                assert_eq!((state.status, state.turns), (idle, 3));
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
     }
 
     #[test]

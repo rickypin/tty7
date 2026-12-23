@@ -2603,6 +2603,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionTimedOut => "Время отправки решения истекло.",
         L10nKey::AgentSessionDecisionGone => "Этот запрос больше не ожидает решения.",
         L10nKey::AgentSessionDecisionResolved => "Запрос решён.",
+        L10nKey::AgentSessionDecisionLoading => "Загрузка содержимого запроса агента…",
+        L10nKey::AgentSessionDecisionIncomplete => {
+            "Здесь запрос показан не полностью. Прочитайте его и ответьте в самом агенте."
+        }
         L10nKey::AgentSessionDecisionUnsupportedCapability => {
             "Этот агент не поддерживает решения через hook."
         }

@@ -14,6 +14,7 @@ use tty7_core::core::agent_session::{
     MAX_AGENT_SESSION_LOG_BYTES, MAX_AGENT_SESSION_LOG_ENTRIES, agent_session_log_bytes,
     normalize_task,
 };
+use tty7_core::daemon::control::RequestedOperation;
 
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
@@ -56,6 +57,8 @@ pub(crate) struct CachedAgentSessionLog {
     pub truncated: bool,
     /// The task the session was given, when the daemon knows it.
     pub task: Option<String>,
+    /// What the session waits for a decision on, as of `revision`.
+    pub operation: Option<RequestedOperation>,
     last_used: u64,
 }
 
@@ -74,6 +77,7 @@ impl CachedAgentSessionLog {
             entries,
             truncated,
             task: None,
+            operation: None,
             last_used: 0,
         }
     }
@@ -538,6 +542,12 @@ impl AgentSessionLogController {
                         .as_deref()
                         .map(normalize_task)
                         .filter(|task| !task.trim().is_empty()),
+                    operation: reply.operation.and_then(|asked| {
+                        Some(RequestedOperation {
+                            operation: asked.operation.normalized()?,
+                            ..asked
+                        })
+                    }),
                     last_used: 0,
                 });
                 self.status = AgentSessionLogStatus::Ready {
@@ -874,6 +884,7 @@ mod tests {
     fn reply(id: AgentSessionId, revision: u64, seqs: &[u64]) -> io::Result<ControlLogReply> {
         Ok(ControlLogReply {
             task: None,
+            operation: None,
             id,
             revision,
             entries: seqs.iter().copied().map(entry).collect(),
@@ -1357,6 +1368,7 @@ mod tests {
         let big = "x".repeat(200_000);
         let reply = Ok(ControlLogReply {
             task: None,
+            operation: None,
             id: session,
             revision: 1,
             entries: vec![
