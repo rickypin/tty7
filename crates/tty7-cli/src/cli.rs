@@ -1124,7 +1124,7 @@ pub enum MachineCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCmd {
-    #[command(about = "Start the server on this machine")]
+    #[command(about = "Start the server on this machine; one already there is left running")]
     Start,
 
     #[command(about = "Stop the server; sessions end")]

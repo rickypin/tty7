@@ -7,11 +7,20 @@ use serde_json::json;
 use tty7_core::client::PaneClient;
 use tty7_core::core::config;
 use tty7_core::daemon::protocol::{DaemonVersion, FEATURE_HANDOFF};
+use tty7_core::daemon::singleton::Seat;
 use tty7_core::daemon::spawn::{self, Stopped};
 
 use crate::commands::{Outcome, Report};
 
+/// How long a server gets to answer: one just started, one that took a
+/// handoff, and one that already holds the server seat and does not answer
+/// yet. The last can be a server between the two images of a handoff, which
+/// holds the seat with every session in it, and opens its endpoint only once
+/// it has adopted them.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// The least a server is given to answer one question. A version echo takes
+/// microseconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LOG_TAIL_LINES: usize = 40;
 
@@ -25,7 +34,50 @@ fn report(human: impl Into<String>, json: serde_json::Value) -> Result<Outcome> 
 }
 
 fn running() -> bool {
-    PaneClient::local().version().is_ok()
+    version_within(&PaneClient::local(), ANSWER_TIMEOUT).is_ok()
+}
+
+/// What the server says it is, waited for up to `wait`: one that has hung
+/// still takes connections until its backlog is full, and answers none.
+fn version_within(client: &PaneClient, wait: Duration) -> std::io::Result<DaemonVersion> {
+    asked_within(client, wait, PaneClient::version)
+}
+
+/// How long to wait for one answer, of a server that has until `deadline`:
+/// half of what is left, and at least [`ANSWER_TIMEOUT`]. Not all of it, since
+/// the question can have gone to another process: on Windows a port that a dead
+/// server left on record may be anybody's by now, until the new one records its
+/// own.
+fn one_answer(deadline: Instant) -> Duration {
+    (deadline.saturating_duration_since(Instant::now()) / 2).max(ANSWER_TIMEOUT)
+}
+
+/// What a look for the config directory's server came to ([`find_server`]).
+enum Found {
+    Answering(DaemonVersion),
+    /// Nobody answers, and nobody holds the server seat.
+    Nobody,
+    /// The seat is held, and its holder did not answer in all that time.
+    Silent(Seat),
+}
+
+/// Asks for the server until it answers, the server seat (`seat`) is free, or
+/// `wait` is over. A stranded server holds the seat and does not answer
+/// (#667), and neither does one that is still coming up, with every session
+/// a handoff carried. However long the wait, silence does not tell the two
+/// apart, so it is no reason to end either: that takes a user who asks for it.
+fn find_server(client: &PaneClient, seat: &dyn Fn() -> Seat, wait: Duration) -> Found {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Ok(version) = version_within(client, one_answer(deadline)) {
+            return Found::Answering(version);
+        }
+        match seat() {
+            Seat::Free => return Found::Nobody,
+            held if Instant::now() >= deadline => return Found::Silent(held),
+            _ => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
 }
 
 /// Every verb, lifecycle ones included, acts on the server named by
@@ -35,25 +87,28 @@ fn running() -> bool {
 /// endpoint these verbs reach and the one `tty7 status` reports on are one and
 /// the same by construction.
 pub fn start() -> Result<Outcome> {
-    // Settled before the server is asked anything, as in `stop`.
-    start_reaping(spawn::daemon_to_stop())
+    start_within(START_TIMEOUT)
 }
 
-/// [`start`], reaping `target` if nobody answers: the daemon to stop the
-/// caller chose before it last asked whether a server answers, if it found
-/// one ([`spawn::reap_stranded_target`]).
-fn start_reaping(target: Option<u32>) -> Result<Outcome> {
-    if running() {
-        return report(
-            "the server is already running",
-            json!({ "started": false, "running": true }),
-        );
+/// [`start`], giving a server that holds the seat until `wait` is over to
+/// answer. One that does not is left alone: only `stop` and `restart --hard`
+/// end a server.
+fn start_within(wait: Duration) -> Result<Outcome> {
+    match find_server(&PaneClient::local(), &spawn::live_daemon, wait) {
+        Found::Answering(_) => {
+            return report(
+                "the server is already running",
+                json!({ "started": false, "running": true }),
+            );
+        }
+        Found::Silent(seat) => bail!(
+            "no server answered within {wait:?}, and none was started{}",
+            spawn::seat_note(seat)
+        ),
+        // What a server that is gone left behind, the new one clears once it
+        // has the seat.
+        Found::Nobody => {}
     }
-    // Nobody answered, so what held the server seat before the asking is a
-    // stranded process (#667) — left alone it would make the spawn below
-    // stand down and time out with nothing to show for it. A daemon that has
-    // claimed the seat since was not found stranded, and is left alone.
-    spawn::reap_stranded_target(target);
     let exe = server_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.arg("--daemon");
@@ -104,15 +159,13 @@ fn start_reaping(target: Option<u32>) -> Result<Outcome> {
 }
 
 pub fn stop() -> Result<Outcome> {
-    use tty7_core::daemon::singleton::{Seat, seat};
-
     // What to stop is settled before the server is asked anything. The
     // version probe below can wait on a holder that is going away by itself,
     // and a daemon that claims the seat meanwhile is not what this command
     // set out to stop: chosen after the probe, it would be the one stopped.
-    // (On Windows there is no seat to look at, and `stop_target` reads the
-    // pidfile itself, just before it asks.)
-    let found = seat();
+    // (On Windows there is no seat to look at, only the pidfile, and
+    // `stop_target` reads that itself, just before it asks.)
+    let found = spawn::live_daemon();
     let target = spawn::daemon_to_stop_at(found);
     if !running() {
         // Answering nothing is not the same as being gone: a stranded server
@@ -127,19 +180,27 @@ pub fn stop() -> Result<Outcome> {
             );
         }
         return match spawn::stop_target(target) {
-            Stopped::Free => report(
-                match target {
-                    Some(pid) => format!("stopped a stranded server (pid {pid})"),
-                    None => "stopped a stranded server".to_string(),
-                },
-                json!({ "stopped": true, "stranded": true, "pid": target }),
-            ),
+            Stopped::Free => {
+                stopped_for_good()?;
+                report(
+                    match target {
+                        Some(pid) => format!("stopped a server that did not answer (pid {pid})"),
+                        None => "stopped a server that did not answer".to_string(),
+                    },
+                    json!({ "stopped": true, "stranded": true, "pid": target }),
+                )
+            }
             Stopped::Replaced(by) => report(
-                format!("stopped a stranded server; pid {by} has claimed the seat since"),
+                format!(
+                    "stopped a server that did not answer; pid {by} has claimed the seat since"
+                ),
                 json!({ "stopped": true, "stranded": true, "pid": target, "replaced_by": by }),
             ),
             held @ (Stopped::Held(_) | Stopped::Unrecognised(_)) => {
-                bail!("the stranded server could not be reaped{}", held.note())
+                bail!(
+                    "the server does not answer and could not be reaped{}",
+                    held.note()
+                )
             }
         };
     }
@@ -171,28 +232,35 @@ fn stopped_for_good() -> Result<()> {
 }
 
 pub fn restart(hard: bool) -> Result<Outcome> {
-    // Settled before the version probe, as in `stop`.
-    let target = spawn::daemon_to_stop();
+    restart_within(hard, START_TIMEOUT)
+}
+
+/// [`restart`], giving a server that holds the seat until `wait` is over to
+/// answer, as [`start_within`] does. With `--hard` it is not waited for.
+fn restart_within(hard: bool, wait: Duration) -> Result<Outcome> {
     restart_with(
         &PaneClient::local(),
         hard,
-        target,
+        wait,
         &Lifecycle {
             server_exe: &server_exe,
-            start: &start_reaping,
+            seat: &spawn::live_daemon,
+            start: &start,
             stop_and_start: &stop_and_start,
         },
     )
 }
 
 /// What a restart does other than ask the daemon through its client: find the
-/// server binary, and start and stop the config directory's server. A test
-/// stands in for these, so that a restart that goes wrong in one cannot reach
-/// a real server.
+/// server binary, look at the seat, and start and stop the config directory's
+/// server. A test stands in for these, so that a restart that goes wrong in
+/// one cannot reach a real server.
 struct Lifecycle<'a> {
     server_exe: &'a dyn Fn() -> Result<PathBuf>,
-    /// [`start_reaping`].
-    start: &'a dyn Fn(Option<u32>) -> Result<Outcome>,
+    /// [`spawn::live_daemon`].
+    seat: &'a dyn Fn() -> Seat,
+    /// [`start`].
+    start: &'a dyn Fn() -> Result<Outcome>,
     /// [`stop_and_start`].
     stop_and_start: &'a dyn Fn(Option<u32>, &str, &str) -> Result<Outcome>,
 }
@@ -203,47 +271,56 @@ struct Lifecycle<'a> {
 /// off either; `--hard` is what stops it.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// [`restart`], asking `client` what it serves.
+/// [`restart_within`], asking `client` what it serves.
 fn restart_with(
     client: &PaneClient,
     hard: bool,
-    target: Option<u32>,
+    wait: Duration,
     lifecycle: &Lifecycle,
 ) -> Result<Outcome> {
-    let Ok(old) = client.version() else {
-        return (lifecycle.start)(target);
+    // Settled before the server is asked anything, as in `stop`.
+    let found = (lifecycle.seat)();
+    let target = spawn::daemon_to_stop_at(found);
+    if hard {
+        // Whoever holds the seat is stopped, whether it answers or not. With
+        // the seat free there can still be a server, one that could not lock
+        // it; or there is nobody to stop.
+        if found == Seat::Free && version_within(client, ANSWER_TIMEOUT).is_err() {
+            return (lifecycle.start)();
+        }
+        return (lifecycle.stop_and_start)(target, "stopped and started", "sessions ended");
+    }
+    let old = match find_server(client, lifecycle.seat, wait) {
+        Found::Answering(old) => old,
+        Found::Nobody => return (lifecycle.start)(),
+        Found::Silent(seat) => bail!(
+            "no server answered within {wait:?}, and none was restarted{}",
+            spawn::seat_note(seat)
+        ),
     };
-    if !hard && old.has_feature(FEATURE_HANDOFF) {
+    if old.has_feature(FEATURE_HANDOFF) {
         return restart_in_place(client, &old, lifecycle);
     }
-    // Either `--hard`, or a daemon that cannot replace itself in place —
-    // Windows, or a build from before the handoff existed. Stopping is the
-    // only restart that daemon has, and it ends every session on it. The
-    // default restart promises sessions kept, so without `--hard` it goes
-    // ahead only when there is no session to end.
-    if hard {
-        (lifecycle.stop_and_start)(target, "stopped and started", "sessions ended")
-    } else {
-        nothing_to_end(running_panes(client))?;
-        (lifecycle.stop_and_start)(
-            target,
-            "stopped and started (this server cannot restart in place)",
-            "no session was running when checked",
-        )
-    }
+    // A daemon that cannot replace itself in place — Windows, or a build from
+    // before the handoff existed. Stopping is the only restart that daemon
+    // has, and it ends every session on it. The default restart promises
+    // sessions kept, so without `--hard` it goes ahead only when there is no
+    // session to end.
+    nothing_to_end(running_panes(client))?;
+    (lifecycle.stop_and_start)(
+        target,
+        "stopped and started (this server cannot restart in place)",
+        "no session was running when checked",
+    )
 }
 
 /// Stops the config directory's server and starts one; `how` and `sessions`
 /// open the report.
 fn stop_and_start(target: Option<u32>, how: &str, sessions: &str) -> Result<Outcome> {
     match spawn::stop_target(target) {
-        // The daemon found before is gone and the seat was free: a daemon
-        // holding it by the time `start` looks claimed it since, and is not
-        // reaped (`start_reaping`, at nobody).
         Stopped::Free => stopped_for_good()?,
         // Another daemon has claimed the seat since, and whoever started it
-        // has done the starting. `start` would take it for stranded while it
-        // has not answered yet, and reap it; it is waited for instead.
+        // has done the starting. It is waited for.
         //
         // Asked with a handshake bounded by the time left: a connect or read
         // with no bound would wait on a successor that has wedged for good.
@@ -274,7 +351,7 @@ fn stop_and_start(target: Option<u32>, how: &str, sessions: &str) -> Result<Outc
             bail!("the server did not shut down on request{}", held.note())
         }
     }
-    match start_reaping(None)? {
+    match start()? {
         Outcome::Report(r) => report(
             format!("{how}; {sessions}; {}", r.human),
             json!({
@@ -318,26 +395,7 @@ fn running_panes(client: &PaneClient) -> std::io::Result<Vec<u64>> {
 
 /// [`running_panes`], waited for up to `wait`.
 fn running_panes_within(client: &PaneClient, wait: Duration) -> std::io::Result<Vec<u64>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let asking = client.clone();
-    // Left behind if it never answers, until the command exits.
-    std::thread::Builder::new()
-        .name("tty7-list".into())
-        .spawn(move || {
-            let _ = tx.send(asking.list());
-        })?;
-    let panes = match rx.recv_timeout(wait) {
-        Ok(listed) => listed?,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("no answer within {wait:?}"),
-            ));
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(std::io::Error::other("the list was abandoned"));
-        }
-    };
+    let panes = asked_within(client, wait, PaneClient::list)?;
     let mut running: Vec<u64> = panes
         .into_iter()
         .filter(|pane| pane.alive)
@@ -346,6 +404,32 @@ fn running_panes_within(client: &PaneClient, wait: Duration) -> std::io::Result<
     // The registry lists them in no order; the report names them in one.
     running.sort_unstable();
     Ok(running)
+}
+
+/// What `ask` gets out of the server, waited for up to `wait`.
+fn asked_within<T: Send + 'static>(
+    client: &PaneClient,
+    wait: Duration,
+    ask: impl FnOnce(&PaneClient) -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asking = client.clone();
+    // Left behind if it never answers, until the command exits.
+    std::thread::Builder::new()
+        .name("tty7-ask".into())
+        .spawn(move || {
+            let _ = tx.send(ask(&asking));
+        })?;
+    match rx.recv_timeout(wait) {
+        Ok(answer) => answer,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer within {wait:?}"),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("the question was abandoned"))
+        }
+    }
 }
 
 /// What became of the panes that were running before a restart.
@@ -485,7 +569,7 @@ fn restart_in_place_within(
     let deadline = Instant::now() + wait;
     let mut last = false;
     let last_answer = loop {
-        match client.version() {
+        match version_within(client, one_answer(deadline)) {
             Ok(new) if new.instance != old.instance => {
                 return restarted_in_place(client, old, &new, &before);
             }
@@ -510,9 +594,8 @@ fn restart_in_place_within(
     // The endpoint is silent, but the seat still tells "becoming the new
     // image" apart from "died": the singleton lock survives the exec, so a
     // held seat is the handed-off daemon still coming up, carrying every
-    // session. `start` would grant it one second of grace and then reap it —
-    // ending exactly the sessions this command promised to keep.
-    if tty7_core::daemon::singleton::seat() != tty7_core::daemon::singleton::Seat::Free {
+    // session this command promised to keep.
+    if (lifecycle.seat)() != Seat::Free {
         bail!(
             "the server took the handoff but has not started answering within \
              {wait:?} — it still holds the server seat, so its sessions may yet \
@@ -520,10 +603,8 @@ fn restart_in_place_within(
         );
     }
     // The seat is free: it went down mid-handoff, and its sessions with it;
-    // what is left to restore is a serving endpoint. A daemon holding the
-    // seat by the time `start` looks has claimed it since, and is not reaped
-    // (`start_reaping`, at nobody).
-    match (lifecycle.start)(None)? {
+    // what is left to restore is a serving endpoint.
+    match (lifecycle.start)()? {
         Outcome::Report(r) => report(
             format!(
                 "the server went away during the handoff, ending its sessions; {}",
@@ -996,7 +1077,8 @@ mod tests {
     fn untouchable() -> Lifecycle<'static> {
         Lifecycle {
             server_exe: &|| panic!("no server binary is needed"),
-            start: &|_| panic!("nothing may be started"),
+            seat: &|| Seat::Free,
+            start: &|| panic!("nothing may be started"),
             stop_and_start: &|_, _, _| panic!("nothing may be stopped"),
         }
     }
@@ -1015,7 +1097,7 @@ mod tests {
             ])),
             other => panic!("not a question for this daemon: {other:?}"),
         });
-        let refused = restart_with(&daemon.client(), false, None, &untouchable())
+        let refused = restart_with(&daemon.client(), false, START_TIMEOUT, &untouchable())
             .expect_err("a restart would end the sessions on panes 7 and 9")
             .to_string();
         // Named in id order, as the registry does not list them in one.
@@ -1036,13 +1118,14 @@ mod tests {
         let said = std::sync::Mutex::new(Vec::new());
         let lifecycle = Lifecycle {
             server_exe: &|| panic!("no server binary is needed"),
-            start: &|_| panic!("a stop comes first"),
+            seat: &|| Seat::Free,
+            start: &|| panic!("a stop comes first"),
             stop_and_start: &|_, how, sessions| {
                 said.lock().unwrap().push(format!("{how}; {sessions}"));
                 report("", json!({}))
             },
         };
-        restart_with(&daemon.client(), false, None, &lifecycle)
+        restart_with(&daemon.client(), false, START_TIMEOUT, &lifecycle)
             .expect("a restart with no session to end");
         assert_eq!(
             said.into_inner().unwrap(),
@@ -1072,7 +1155,7 @@ mod tests {
             },
             ..untouchable()
         };
-        restart_with(&daemon.client(), true, None, &lifecycle).expect("a hard restart");
+        restart_with(&daemon.client(), true, START_TIMEOUT, &lifecycle).expect("a hard restart");
         assert_eq!(
             said.into_inner().unwrap(),
             vec!["stopped and started; sessions ended".to_string()]
@@ -1131,8 +1214,9 @@ mod tests {
             server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
             ..untouchable()
         };
-        let Outcome::Report(report) = restart_with(&daemon.client(), false, None, &lifecycle)
-            .expect("the restart went through")
+        let Outcome::Report(report) =
+            restart_with(&daemon.client(), false, START_TIMEOUT, &lifecycle)
+                .expect("the restart went through")
         else {
             panic!("a restart reports");
         };
@@ -1307,7 +1391,7 @@ mod tests {
             server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
             ..untouchable()
         };
-        let refused = restart_with(&daemon.client(), false, None, &lifecycle)
+        let refused = restart_with(&daemon.client(), false, START_TIMEOUT, &lifecycle)
             .expect_err("the handoff was refused")
             .to_string();
         assert!(refused.contains("left running"), "{refused}");
@@ -1323,5 +1407,427 @@ mod tests {
             ),
             "asked more of a daemon that refused"
         );
+    }
+
+    /// A server that hangs up on the first questions, as one between the two
+    /// images of a handoff does, and answers later: the restart waits for it,
+    /// and then restarts it in place like any other.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_waits_for_a_server_that_does_not_answer_yet() {
+        let mut asked = 0;
+        let daemon = FakeDaemon::new(move |msg| match msg {
+            ClientMsg::Version => {
+                asked += 1;
+                match asked {
+                    1 | 2 => None,
+                    3 => Some(version("a", true)),
+                    _ => Some(version("b", true)),
+                }
+            }
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true)])),
+            ClientMsg::Handoff { .. } => None,
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let lifecycle = Lifecycle {
+            server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
+            seat: &|| Seat::HeldBy(4242),
+            ..untouchable()
+        };
+        let Outcome::Report(report) =
+            restart_with(&daemon.client(), false, Duration::from_secs(60), &lifecycle)
+                .expect("the restart went through")
+        else {
+            panic!("a restart reports");
+        };
+        assert_eq!(report.json["in_place"], true, "{}", report.json);
+        assert_eq!(report.json["sessions_kept"], true, "{}", report.json);
+        assert_eq!(
+            named(&daemon.asked()),
+            [
+                "version", "version", "version", "list", "handoff", "version", "list"
+            ]
+        );
+    }
+
+    /// A new image that takes the question which image it is and sits on it
+    /// does not hold the restart past its wait, and is not stopped for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_image_that_hangs_does_not_hold_the_restart() {
+        const HANGS: Duration = Duration::from_secs(20);
+        let daemon = FakeDaemon::new(|msg| match msg {
+            ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true)])),
+            ClientMsg::Handoff { .. } => None,
+            ClientMsg::Version => {
+                std::thread::sleep(HANGS);
+                None
+            }
+            other => panic!("not a question for this daemon: {other:?}"),
+        });
+        let DaemonMsg::Version(old) = version("a", true) else {
+            unreachable!("a version is a version");
+        };
+        let lifecycle = Lifecycle {
+            server_exe: &|| Ok(PathBuf::from("/nowhere/tty7-server")),
+            seat: &|| Seat::HeldBy(4242),
+            ..untouchable()
+        };
+        let asked = Instant::now();
+        let error = restart_in_place_within(
+            &daemon.client(),
+            &old,
+            &lifecycle,
+            Duration::from_millis(100),
+        )
+        .expect_err("nothing answered")
+        .to_string();
+        assert!(asked.elapsed() < HANGS, "waited for the daemon instead");
+        assert!(error.contains("has not started answering"), "{error}");
+    }
+
+    /// What `start`, `stop` and `restart` do to a process that holds the
+    /// server seat under a server's name, where who holds it can be told.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod seat_holder {
+        use super::*;
+        use std::io::BufRead as _;
+        use std::process::Child;
+        use tty7_core::daemon::{pidfile, singleton, transport};
+
+        /// What a run of this test binary is for: unset in the test itself,
+        /// [`COMMANDS`] in the process that runs the commands under test, in
+        /// a config directory of its own, and otherwise how a stand-in for a
+        /// server behaves once it has the seat ([`hold_the_seat`]).
+        const PART: &str = "TTY7_TEST_SEAT_PART";
+        const COMMANDS: &str = "commands";
+        /// Answers at once.
+        const ANSWERS: &str = "answers";
+        /// Opens its endpoint after two seconds, as a server slow to adopt
+        /// its panes does. It used to be given one.
+        const ANSWERS_LATE: &str = "answers late";
+        /// Never opens its endpoint (#667).
+        const NO_ENDPOINT: &str = "no endpoint";
+        /// Listens, and takes no more connections: on Linux a connect that
+        /// waits would wait for good.
+        const DEAF: &str = "deaf";
+        /// Goes away after a second and a half, having answered nobody.
+        const LEAVES: &str = "leaves";
+
+        const READY: &str = "tty7-test-seat-taken";
+        /// Long enough for whatever is waited for to have come, on a machine
+        /// under load. Nothing waits this long unless it fails.
+        const AMPLE: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(200);
+
+        /// Runs `commands` in a process of its own, whose config directory is
+        /// a fresh one and whose server binary is a stand-in that answers.
+        fn staged(test: &str, commands: fn()) {
+            match std::env::var(PART) {
+                Ok(part) if part == COMMANDS => return commands(),
+                Ok(part) => hold_the_seat(&part),
+                Err(_) => {}
+            }
+            let test = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+            let own = std::env::current_exe().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let server = dir.path().join("tty7-server");
+            std::fs::copy(&own, &server).unwrap();
+            let launch = dir.path().join("launch");
+            std::fs::write(
+                &launch,
+                format!(
+                    "#!/bin/sh\n{PART}={ANSWERS} exec '{}' --exact {test} --nocapture\n",
+                    server.display()
+                ),
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let out = Command::new(&own)
+                .args(["--exact", &test, "--nocapture"])
+                .env(PART, COMMANDS)
+                .env("TTY7_CONFIG_DIR", dir.path().join("config"))
+                .env_remove("TTY7_CONTROL_SOCK")
+                .env(SERVER_EXE_ENV, &launch)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        /// The stand-in: takes the seat and behaves as `part` says.
+        fn hold_the_seat(part: &str) -> ! {
+            // One nobody ends goes by itself, later than any test waits.
+            std::thread::spawn(|| {
+                std::thread::sleep(2 * AMPLE);
+                std::process::exit(1);
+            });
+            let _seat = match singleton::claim_patiently(AMPLE) {
+                singleton::Claim::Held(seat) => seat,
+                other => panic!("could not claim the seat: {other:?}"),
+            };
+            let bind = || {
+                transport::clear_endpoint_before_bind(true).unwrap();
+                transport::bind().unwrap()
+            };
+            let mut deaf = Vec::new();
+            if part == DEAF {
+                use std::os::fd::AsRawFd as _;
+                let listener = bind();
+                assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+                while let Ok(stream) = transport::connect_now() {
+                    deaf.push(stream);
+                }
+                std::mem::forget(listener);
+            }
+            println!("{READY}");
+            match part {
+                ANSWERS => {}
+                ANSWERS_LATE => std::thread::sleep(Duration::from_secs(2)),
+                LEAVES => {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    std::process::exit(0);
+                }
+                _ => loop {
+                    std::thread::sleep(AMPLE);
+                },
+            }
+            let listener = bind();
+            pidfile::write_current();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                match ClientMsg::read(&mut stream) {
+                    Ok(ClientMsg::Version) => {
+                        let _ = DaemonMsg::Version(DaemonVersion::current()).encode(&mut stream);
+                    }
+                    Ok(ClientMsg::Shutdown) => break,
+                    _ => {}
+                }
+            }
+            std::process::exit(0);
+        }
+
+        /// A stand-in that has the seat, killed when dropped. Its output is
+        /// kept open: after a minute libtest writes to it that the test is
+        /// slow, and exits if it cannot.
+        struct Holder(Child, std::io::BufReader<std::process::ChildStdout>);
+
+        impl Holder {
+            /// `None` where the seat's holder cannot be named (`/proc` is
+            /// another pid namespace's), and so is neither signalled nor
+            /// told by its pid.
+            fn that(part: &str) -> Option<Holder> {
+                let launch = std::env::var_os(SERVER_EXE_ENV).unwrap();
+                let mut child = Command::new(Path::new(&launch).with_file_name("tty7-server"))
+                    .args(std::env::args().skip(1))
+                    .env(PART, part)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let stdout = child.stdout.take().unwrap();
+                let mut holder = Holder(child, std::io::BufReader::new(stdout));
+                // On the line libtest began for the test's name, when it runs
+                // tests one at a time.
+                let seated = (&mut holder.1)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .any(|line| line.contains(READY));
+                assert!(seated, "the stand-in never took the seat");
+                match spawn::live_daemon() {
+                    Seat::HeldByUnnamed => {
+                        eprintln!("skipped: no seat holder can be named here");
+                        None
+                    }
+                    seat => {
+                        assert_eq!(seat, Seat::HeldBy(holder.pid()));
+                        Some(holder)
+                    }
+                }
+            }
+
+            fn pid(&self) -> u32 {
+                self.0.id()
+            }
+
+            fn alive(&mut self) -> bool {
+                self.0.try_wait().unwrap().is_none()
+            }
+        }
+
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        /// The server a command says it started, stopped when dropped.
+        struct Started(u32);
+
+        impl Started {
+            fn from(json: &serde_json::Value) -> Started {
+                assert_eq!(json["started"], true, "{json}");
+                let started = Started(json["pid"].as_u64().unwrap() as u32);
+                assert_eq!(spawn::live_daemon(), Seat::HeldBy(started.0));
+                assert!(running(), "it was started, and does not answer");
+                started
+            }
+        }
+
+        impl Drop for Started {
+            fn drop(&mut self) {
+                if spawn::live_daemon() == Seat::HeldBy(self.0) {
+                    unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+        }
+
+        #[track_caller]
+        fn reported(outcome: Result<Outcome>) -> Report {
+            match outcome.expect("the command went through") {
+                Outcome::Report(report) => report,
+                _ => panic!("a lifecycle command reports"),
+            }
+        }
+
+        /// The state a handoff passes through: the seat is held, every
+        /// session is in the process that holds it, and nothing answers yet.
+        #[test]
+        fn start_waits_for_a_server_that_is_still_coming_up() {
+            staged("start_waits_for_a_server_that_is_still_coming_up", || {
+                let Some(mut server) = Holder::that(ANSWERS_LATE) else {
+                    return;
+                };
+                let report = reported(start_within(AMPLE));
+                assert_eq!(report.json, json!({ "started": false, "running": true }));
+                assert!(server.alive(), "start ended a server that was coming up");
+                assert_eq!(spawn::live_daemon(), Seat::HeldBy(server.pid()));
+            });
+        }
+
+        /// One that never answers is not start's to end, nor a plain
+        /// restart's: both fail, and say whose seat it is and what frees it.
+        #[test]
+        fn start_and_restart_leave_a_server_that_does_not_answer() {
+            staged(
+                "start_and_restart_leave_a_server_that_does_not_answer",
+                || {
+                    for part in [NO_ENDPOINT, DEAF] {
+                        let Some(mut server) = Holder::that(part) else {
+                            return;
+                        };
+                        let asked = Instant::now();
+                        for (verb, outcome) in [
+                            ("start", start_within(SHORT)),
+                            ("restart", restart_within(false, SHORT)),
+                        ] {
+                            let said = outcome.expect_err("no server answers").to_string();
+                            for named in [
+                                format!("pid {} ", server.pid()).as_str(),
+                                "`tty7 server stop`",
+                                "`tty7 server restart --hard`",
+                                "ends its sessions",
+                            ] {
+                                assert!(said.contains(named), "{verb}, {part}: {said}");
+                            }
+                            assert!(server.alive(), "{verb} ended it ({part})");
+                            assert_eq!(spawn::live_daemon(), Seat::HeldBy(server.pid()));
+                        }
+                        assert!(asked.elapsed() < AMPLE, "{part}: held up by its silence");
+                    }
+                },
+            );
+            assert_eq!(
+                START_TIMEOUT,
+                Duration::from_secs(10),
+                "docs/cli/reference.mdx and the skill give the wait as 10 seconds"
+            );
+        }
+
+        /// The way out those two name: `stop` ends such a server, one that
+        /// takes no more connections included, and then `start` goes ahead.
+        #[test]
+        fn stop_ends_a_server_that_does_not_answer_and_start_goes_ahead() {
+            staged(
+                "stop_ends_a_server_that_does_not_answer_and_start_goes_ahead",
+                || {
+                    for part in [NO_ENDPOINT, DEAF] {
+                        let Some(mut server) = Holder::that(part) else {
+                            return;
+                        };
+                        let asked = Instant::now();
+                        let report = reported(stop());
+                        assert!(asked.elapsed() < AMPLE, "{part}: held up by its silence");
+                        assert_eq!(report.json["stopped"], true, "{part}: {}", report.json);
+                        assert_eq!(report.json["pid"], server.pid(), "{part}: {}", report.json);
+                        assert!(!server.alive(), "{part}: still there after the stop");
+                        assert_eq!(spawn::live_daemon(), Seat::Free, "{part}");
+                    }
+                    let _started = Started::from(&reported(start()).json);
+                },
+            );
+        }
+
+        /// The other way out.
+        #[test]
+        fn a_hard_restart_ends_a_server_that_does_not_answer_and_starts_one() {
+            staged(
+                "a_hard_restart_ends_a_server_that_does_not_answer_and_starts_one",
+                || {
+                    let Some(mut server) = Holder::that(DEAF) else {
+                        return;
+                    };
+                    let report = reported(restart(true));
+                    assert!(!server.alive(), "still there after restart --hard");
+                    assert_eq!(report.json["restarted"], true, "{}", report.json);
+                    assert_eq!(report.json["in_place"], false, "{}", report.json);
+                    let _started = Started::from(&report.json["start"]);
+                },
+            );
+        }
+
+        /// A socket, a pidfile and a lock file that name a server which is
+        /// gone hold nothing up.
+        #[test]
+        fn start_goes_ahead_over_what_a_dead_server_left() {
+            staged("start_goes_ahead_over_what_a_dead_server_left", || {
+                let Some(mut dead) = Holder::that(ANSWERS) else {
+                    return;
+                };
+                let deadline = Instant::now() + AMPLE;
+                while pidfile::read() != Some(dead.pid()) {
+                    assert!(Instant::now() < deadline, "the stand-in wrote no pidfile");
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                dead.0.kill().unwrap();
+                dead.0.wait().unwrap();
+                assert!(transport::endpoint_exists());
+                let _started = Started::from(&reported(start()).json);
+            });
+        }
+
+        /// A server on its way out when `start` is run is not in the way
+        /// either: once it is gone, one is started.
+        #[test]
+        fn start_goes_ahead_once_a_server_it_waited_for_is_gone() {
+            staged(
+                "start_goes_ahead_once_a_server_it_waited_for_is_gone",
+                || {
+                    let Some(_leaving) = Holder::that(LEAVES) else {
+                        return;
+                    };
+                    let _started = Started::from(&reported(start_within(AMPLE)).json);
+                },
+            );
+        }
     }
 }

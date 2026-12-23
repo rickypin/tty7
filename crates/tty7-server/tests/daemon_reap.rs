@@ -189,6 +189,11 @@ fn a_seat_holder_with_no_pidfile_is_still_found_and_reaped() {
         .join()
         .unwrap()
         .expect("collect the reaped daemon's exit");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("daemon.lock")).unwrap(),
+        "",
+        "a confirmed reap clears the dead holder's record from the lock file"
+    );
 
     // The user-visible acceptance: the next launch gets the seat instead of
     // standing down and timing out red.
@@ -199,112 +204,6 @@ fn a_seat_holder_with_no_pidfile_is_still_found_and_reaped() {
     tty7_core::daemon::spawn::stop();
     assert_dies(second_pid, "cleanup stop");
     waiter.join().unwrap().expect("collect the second daemon");
-}
-
-/// `reap_stranded` is the road `tty7 server start` takes into the #667
-/// state (the GUI's `ensure_running` deliberately does not reap); it must
-/// clear the survivor the same way `stop` does — after granting the grace a
-/// daemon mid-handoff would need.
-#[test]
-fn reap_stranded_clears_a_seat_holder_with_no_pidfile() {
-    let _gate = serialized();
-    if !holders_are_named() {
-        return;
-    }
-    let dir = pinned_dir();
-    clear_stale_files(dir);
-
-    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
-    let pid = child.id();
-    await_ready(dir);
-    let waiter = collect_on_exit(child);
-
-    std::fs::remove_file(dir.join("daemon.sock")).unwrap();
-    std::fs::remove_file(dir.join("daemon.pid")).unwrap();
-
-    tty7_core::daemon::spawn::reap_stranded();
-
-    assert_dies(pid, "reap_stranded() with no pidfile");
-    waiter
-        .join()
-        .unwrap()
-        .expect("collect the reaped daemon's exit");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("daemon.lock")).unwrap(),
-        "",
-        "a confirmed reap clears the dead holder's record from the lock file"
-    );
-}
-
-/// The grace's other half: a holder that answers the handshake is healthy —
-/// mid-startup, mid-handoff, or simply fine — and `reap_stranded` must leave
-/// it completely alone. This is the guard against the reap ending a daemon
-/// that is carrying every live session across an exec.
-#[test]
-fn a_holder_that_answers_the_handshake_is_left_alone() {
-    let _gate = serialized();
-    let dir = pinned_dir();
-    clear_stale_files(dir);
-
-    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
-    let pid = child.id();
-    await_ready(dir);
-    let waiter = collect_on_exit(child);
-
-    tty7_core::daemon::spawn::reap_stranded();
-
-    assert!(
-        unsafe { libc::kill(pid as libc::pid_t, 0) } == 0,
-        "a healthy daemon must survive reap_stranded untouched"
-    );
-    assert!(
-        PaneClient::at(&dir.join("daemon.sock")).version().is_ok(),
-        "and still be serving on its endpoint"
-    );
-
-    tty7_core::daemon::spawn::stop();
-    assert_dies(pid, "cleanup stop");
-    waiter.join().unwrap().expect("collect the daemon");
-}
-
-/// The startup grace must not excuse a holder that merely *connects*: a
-/// wedged daemon's listener still completes connections out of the kernel's
-/// backlog while answering nothing. Health is an answered handshake — a
-/// live, connectable, silent holder is exactly what the reap is for.
-#[test]
-fn a_connectable_holder_that_answers_nothing_is_still_reaped() {
-    let _gate = serialized();
-    if !holders_are_named() {
-        return;
-    }
-    let dir = pinned_dir();
-    clear_stale_files(dir);
-
-    let child = spawn_daemon_from(Path::new(env!("CARGO_BIN_EXE_tty7-server")), dir);
-    let pid = child.id();
-    await_ready(dir);
-    let waiter = collect_on_exit(child);
-
-    // Frozen mid-service: the kernel keeps completing connections on its
-    // listener, the process answers nothing — the closest reproducible stand-
-    // in for a daemon wedged in its main loop.
-    assert_eq!(
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) },
-        0,
-        "freeze the daemon"
-    );
-    assert!(
-        std::os::unix::net::UnixStream::connect(dir.join("daemon.sock")).is_ok(),
-        "a frozen daemon's endpoint still connects — that is the trap"
-    );
-
-    tty7_core::daemon::spawn::reap_stranded();
-
-    assert_dies(pid, "reap_stranded() against a connectable, silent holder");
-    waiter
-        .join()
-        .unwrap()
-        .expect("collect the reaped daemon's exit");
 }
 
 /// A daemon whose executable was deleted under it — every update that
@@ -399,8 +298,8 @@ impl Drop for Elsewhere {
 }
 
 /// This directory's daemon is gone, and the pid in its pidfile has since gone
-/// to another directory's daemon. Neither `stop` nor `reap_stranded` may
-/// touch it; the record is what is stale.
+/// to another directory's daemon. `stop` may not touch it; the record is what
+/// is stale.
 #[test]
 fn a_stale_pidfile_naming_another_directorys_daemon_does_not_get_it_reaped() {
     let _gate = serialized();
@@ -414,14 +313,6 @@ fn a_stale_pidfile_naming_another_directorys_daemon_does_not_get_it_reaped() {
     assert!(
         !dir.join("daemon.pid").exists(),
         "stop() clears the stale record"
-    );
-
-    std::fs::write(dir.join("daemon.pid"), other.pid().to_string()).unwrap();
-    tty7_core::daemon::spawn::reap_stranded();
-    other.assert_serving("reap_stranded()");
-    assert!(
-        !dir.join("daemon.pid").exists(),
-        "reap_stranded() clears the stale record"
     );
 }
 
@@ -450,10 +341,15 @@ fn stop_ends_this_directorys_daemon_and_not_the_one_a_stale_pidfile_names() {
     other.assert_serving("stop() of this directory");
 }
 
-/// And with this directory's daemon wedged: `reap_stranded` reaps the
-/// process holding the seat, not the one the pidfile names.
+/// And with this directory's daemon wedged, which `stop` alone is there to
+/// end: `tty7 server start` leaves it be, and sends the user here. It still
+/// takes connections, out of the kernel's backlog, and the request to shut
+/// down with them; it acts on neither that nor SIGTERM. The process holding
+/// the seat is reaped all the same, and not the one the pidfile names.
+///
+/// Slow, about 17 seconds: every wait of a stop runs out.
 #[test]
-fn reap_stranded_reaps_the_seat_holder_not_the_pid_in_a_stale_pidfile() {
+fn stop_ends_a_wedged_daemon_and_not_the_one_a_stale_pidfile_names() {
     let _gate = serialized();
     if !holders_are_named() {
         return;
@@ -471,16 +367,20 @@ fn reap_stranded_reaps_the_seat_holder_not_the_pid_in_a_stale_pidfile() {
         0,
         "freeze the daemon"
     );
+    assert!(
+        std::os::unix::net::UnixStream::connect(dir.join("daemon.sock")).is_ok(),
+        "a frozen daemon's endpoint still connects"
+    );
     std::fs::write(dir.join("daemon.pid"), other.pid().to_string()).unwrap();
 
-    tty7_core::daemon::spawn::reap_stranded();
-
-    assert_dies(
-        pid,
-        "reap_stranded() with a pidfile naming another directory's daemon",
+    assert!(
+        tty7_core::daemon::spawn::stop(),
+        "the seat is free once the wedged daemon is gone"
     );
+
+    assert_dies(pid, "stop() of a wedged daemon");
     waiter.join().unwrap().expect("collect the reaped daemon");
-    other.assert_serving("reap_stranded() of this directory");
+    other.assert_serving("stop() of this directory");
 }
 
 /// The lock file's record is a candidate, never the holder by itself. A

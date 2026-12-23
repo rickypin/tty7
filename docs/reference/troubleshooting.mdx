@@ -37,6 +37,13 @@ Start it with `tty7 server start`. If you are an agent or a script,
 **do not** — tell the user instead. Starting a server they did not ask for
 changes what their GUI attaches to.
 
+If `start` says that no server answered and names a pid, a server is there and
+does not answer. It can still be coming up, as it is for a moment in a restart
+in place, with your sessions in it, so `start` leaves it running. Wait a
+moment and run it again. If the server never answers, end it with
+`tty7 server stop` and then start one, or run `tty7 server restart --hard`,
+which does both. Either way **every session in it ends**.
+
 For logs:
 
 ```bash
@@ -65,7 +72,7 @@ information; review logs before sharing them.
 
 A failed handshake no longer automatically kills a daemon that still holds its
 server lock. It reports that the server was left running; retry after a moment.
-An explicit background-server restart still ends its sessions.
+An explicit stop, or a restart that is not in place, still ends its sessions.
 
 ## Panes came back empty
 
