@@ -11,6 +11,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Side, Sizable as _, h_flex,
 };
+use tty7_core::core::machine::TabId;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::core::actions::{
@@ -1941,6 +1942,34 @@ impl Tty7App {
         self.open_shell(Some(spec), at, window, cx);
     }
 
+    /// What a click on an item of tab `id`'s menu runs. Tabs come, go and move
+    /// while a menu is open, so the tab is found by its id when the click
+    /// lands, and nothing is done for one that has gone.
+    fn on_tab(
+        app: &gpui::WeakEntity<Self>,
+        id: TabId,
+        act: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        let app = app.clone();
+        move |_, window, cx| {
+            let _ = app.update(cx, |this, cx| {
+                if let Some(index) = this.tab_index_of(id) {
+                    act(this, index, window, cx);
+                }
+            });
+        }
+    }
+
+    /// Splits go to the tab on screen, so tab `index` is put there first. A
+    /// sleeping one that cannot be woken leaves another tab there, and that one
+    /// is not split in its place.
+    fn split_tab(&mut self, index: usize, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(index, window, cx);
+        if self.active == index {
+            self.split(axis, window, cx);
+        }
+    }
+
     pub(crate) fn tab_context_menu(
         menu: PopupMenu,
         index: usize,
@@ -1953,6 +1982,9 @@ impl Tty7App {
             return menu;
         };
         let this = entity.read(cx);
+        let Some(id) = this.tabs.get(index).map(|t| t.tree_id.get()) else {
+            return menu;
+        };
         // Taken before `this` is let go for the Move to Group submenu below.
         let sidebar =
             cx.global::<Config>().tab_bar_position == crate::core::config::TabBarPosition::Left;
@@ -1979,12 +2011,9 @@ impl Tty7App {
         menu = menu.item(
             PopupMenuItem::new(t(L10nKey::AppMenuRenameTab))
                 .action(Box::new(RenameTab))
-                .on_click({
-                    let app = app.clone();
-                    move |_, window, cx| {
-                        let _ = app.update(cx, |this, cx| this.start_rename(index, window, cx));
-                    }
-                }),
+                .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                    this.start_rename(index, window, cx)
+                })),
         );
 
         let tab = this.tabs.get(index);
@@ -1995,12 +2024,9 @@ impl Tty7App {
                 PopupMenuItem::new(t(L10nKey::TabContextMarkUnread))
                     .action(Box::new(MarkTabUnread))
                     .disabled(!done)
-                    .on_click({
-                        let app = app.clone();
-                        move |_, _window, cx| {
-                            let _ = app.update(cx, |this, cx| this.mark_tab_unread(index, cx));
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, _window, cx| {
+                        this.mark_tab_unread(index, cx)
+                    })),
             );
         }
 
@@ -2011,24 +2037,19 @@ impl Tty7App {
         // or one still connecting — rather than vanishing from under the
         // pointer that came looking for it.
         if tab.is_some_and(|t| t.is_asleep()) {
-            menu = menu.item(PopupMenuItem::new(t(L10nKey::TabContextWake)).on_click({
-                let app = app.clone();
-                move |_, window, cx| {
-                    let _ = app.update(cx, |this, cx| this.wake_tab(index, window, cx));
-                }
-            }));
+            menu = menu.item(PopupMenuItem::new(t(L10nKey::TabContextWake)).on_click(
+                Self::on_tab(app, id, |this, index, window, cx| {
+                    this.wake_tab(index, window, cx);
+                }),
+            ));
         } else if crate::ui::tree_sync::can_hibernate_on(cx, this.workspace) {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::TabContextHibernate))
                     .action(Box::new(HibernateTab))
                     .disabled(!this.can_hibernate_tab(index, cx))
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ =
-                                app.update(cx, |this, cx| this.hibernate_tab(index, window, cx));
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                        this.hibernate_tab(index, window, cx)
+                    })),
             );
         }
 
@@ -2065,36 +2086,33 @@ impl Tty7App {
                         let mut item =
                             PopupMenuItem::new(target.name.clone()).checked(target.checked);
                         if !target.checked {
-                            let app = app.clone();
                             let key = target.key.clone();
-                            item = item.on_click(move |_, _window, cx| {
-                                let _ = app.update(cx, |this, cx| {
+                            item = item.on_click(Self::on_tab(
+                                &app,
+                                id,
+                                move |this, index, _window, cx| {
                                     this.move_tab_to(index, key.clone(), cx)
-                                });
-                            });
+                                },
+                            ));
                         }
                         sub = sub.item(item);
                     }
                     if !targets.is_empty() {
                         sub = sub.separator();
                     }
-                    let remove = app.clone();
-                    let new = app.clone();
                     sub.item(
                         PopupMenuItem::new(t(L10nKey::SidebarRemoveFromGroup))
                             .disabled(!in_kept_group)
-                            .on_click(move |_, _window, cx| {
-                                let _ = remove
-                                    .update(cx, |this, cx| this.set_tab_group(index, None, cx));
-                            }),
+                            .on_click(Self::on_tab(&app, id, |this, index, _window, cx| {
+                                this.set_tab_group(index, None, cx)
+                            })),
                     )
                     .item(
-                        PopupMenuItem::new(t(L10nKey::SidebarNewGroup)).on_click(
-                            move |_, window, cx| {
-                                let _ = new
-                                    .update(cx, |this, cx| this.new_tab_group(index, window, cx));
-                            },
-                        ),
+                        PopupMenuItem::new(t(L10nKey::SidebarNewGroup)).on_click(Self::on_tab(
+                            &app,
+                            id,
+                            |this, index, window, cx| this.new_tab_group(index, window, cx),
+                        )),
                     )
                 },
             );
@@ -2107,13 +2125,9 @@ impl Tty7App {
             menu = menu.separator().item(
                 PopupMenuItem::new(t(L10nKey::AppMenuNewWorktreeTab))
                     .action(Box::new(NewWorktreeTab))
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ =
-                                app.update(cx, |this, cx| this.new_worktree_tab(index, window, cx));
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                        this.new_worktree_tab(index, window, cx)
+                    })),
             );
         }
 
@@ -2130,20 +2144,16 @@ impl Tty7App {
                     .action(Box::new(ForkAgentSession))
                     .disabled(!forkable)
                     .on_click({
-                        let app = app.clone();
                         let source = source.clone();
-                        move |_, window, cx| {
-                            let source = source.clone();
-                            let _ = app.update(cx, |this, cx| {
-                                this.fork_agent_session(
-                                    index,
-                                    source,
-                                    crate::ui::app::ForkPlacement::NewTab,
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }
+                        Self::on_tab(app, id, move |this, index, window, cx| {
+                            this.fork_agent_session(
+                                index,
+                                source.clone(),
+                                crate::ui::app::ForkPlacement::NewTab,
+                                window,
+                                cx,
+                            )
+                        })
                     }),
             );
         }
@@ -2172,28 +2182,16 @@ impl Tty7App {
             .item(
                 PopupMenuItem::new(t(L10nKey::AppMenuSplitRight))
                     .action(Box::new(SplitRight))
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ = app.update(cx, |this, cx| {
-                                this.activate(index, window, cx);
-                                this.split(Axis::Horizontal, window, cx);
-                            });
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                        this.split_tab(index, Axis::Horizontal, window, cx)
+                    })),
             )
             .item(
                 PopupMenuItem::new(t(L10nKey::AppMenuSplitDown))
                     .action(Box::new(SplitDown))
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ = app.update(cx, |this, cx| {
-                                this.activate(index, window, cx);
-                                this.split(Axis::Vertical, window, cx);
-                            });
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                        this.split_tab(index, Axis::Vertical, window, cx)
+                    })),
             );
 
         menu = menu.separator().item(
@@ -2224,24 +2222,17 @@ impl Tty7App {
             .item(
                 PopupMenuItem::new(t(L10nKey::TabContextCloseTab))
                     .action(Box::new(CloseActiveTab))
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ = app.update(cx, |this, cx| this.close_tab(index, window, cx));
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                        this.close_tab(index, window, cx)
+                    })),
             )
             .item(
                 PopupMenuItem::new(t(L10nKey::AppMenuCloseOtherTabs))
                     .action(Box::new(CloseOtherTabs))
                     .disabled(tab_count <= 1)
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ =
-                                app.update(cx, |this, cx| this.close_other_tabs(index, window, cx));
-                        }
-                    }),
+                    .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                        this.close_other_tabs(index, window, cx)
+                    })),
             )
             .item(
                 PopupMenuItem::new(if below_wording {
@@ -2251,13 +2242,9 @@ impl Tty7App {
                 })
                 .action(Box::new(CloseTabsToTheRight))
                 .disabled(index + 1 >= tab_count)
-                .on_click({
-                    let app = app.clone();
-                    move |_, window, cx| {
-                        let _ =
-                            app.update(cx, |this, cx| this.close_tabs_right_of(index, window, cx));
-                    }
-                }),
+                .on_click(Self::on_tab(app, id, |this, index, window, cx| {
+                    this.close_tabs_right_of(index, window, cx)
+                })),
             )
     }
 
@@ -3135,6 +3122,138 @@ mod tests {
                 renaming.input.focus_handle(cx).is_focused(window),
                 "with the box focused for typing"
             );
+        });
+    }
+
+    /// The app with a tab's menu open over it. A right click is not used for
+    /// this: the state it leaves behind holds the menu for good, which gpui's
+    /// tests take for a leak.
+    struct MenuOver {
+        app: gpui::Entity<Tty7App>,
+        menu: gpui::Entity<PopupMenu>,
+    }
+
+    impl Render for MenuOver {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.app.clone())
+                .child(self.menu.clone())
+        }
+    }
+
+    fn tab_ids(app: &Tty7App) -> Vec<TabId> {
+        app.tabs.iter().map(|t| t.tree_id.get()).collect()
+    }
+
+    /// The menu of the second of four tabs is opened, another client closes
+    /// the tab at `closed`, and `keys` pick an item. Comes with the ids the
+    /// tabs had at first.
+    fn pick_after_a_tab_closed(
+        cx: &mut TestAppContext,
+        closed: usize,
+        keys: &str,
+    ) -> (gpui::Entity<Tty7App>, gpui::VisualTestContext, Vec<TabId>) {
+        use gpui::{AppContext as _, Focusable as _};
+
+        let (app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 4);
+        let ids = app.update(&mut vcx, |app, _| tab_ids(app));
+        let menu = vcx.update(|window, cx| {
+            let weak = app.downgrade();
+            let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+                Tty7App::tab_context_menu(menu, 1, false, &weak, window, cx)
+            });
+            let over = cx.new(|_| MenuOver {
+                app: app.clone(),
+                menu: menu.clone(),
+            });
+            window.replace_root(cx, |window, cx| gpui_component::Root::new(over, window, cx));
+            menu
+        });
+        vcx.run_until_parked();
+
+        let delta = tty7_core::core::machine::LayoutDelta::TabClosed { tab: ids[closed] };
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.apply_layout_delta(&delta, window, cx));
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| menu.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes(keys);
+        vcx.run_until_parked();
+        (app, vcx, ids)
+    }
+
+    // The menu starts with Rename Tab and ends with the other three.
+    const RENAME: &str = "down enter";
+    const CLOSE: &str = "up up up enter";
+    const CLOSE_OTHERS: &str = "up up enter";
+    const CLOSE_RIGHT: &str = "up enter";
+
+    /// The menu stays open while another client closes a tab before the one it
+    /// belongs to, and still acts on that one.
+    #[gpui::test]
+    fn a_tab_menu_keeps_to_its_tab_when_the_tabs_move(cx: &mut TestAppContext) {
+        // With the tabs each leaves of the three that remain.
+        let cases: [(&str, &[usize]); 3] =
+            [(CLOSE, &[2, 3]), (CLOSE_OTHERS, &[1]), (CLOSE_RIGHT, &[1])];
+        for (keys, left) in cases {
+            let (app, mut vcx, ids) = pick_after_a_tab_closed(cx, 0, keys);
+            let left: Vec<_> = left.iter().map(|&i| ids[i]).collect();
+            app.update(&mut vcx, |app, _| assert_eq!(tab_ids(app), left, "{keys}"));
+        }
+
+        let (app, mut vcx, ids) = pick_after_a_tab_closed(cx, 0, RENAME);
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.renaming.as_ref().map(|r| r.tab), Some(ids[1]));
+        });
+    }
+
+    /// The tab that takes a closed one's place takes none of what was meant for
+    /// it.
+    #[gpui::test]
+    fn a_tab_menu_does_nothing_once_its_tab_is_gone(cx: &mut TestAppContext) {
+        for keys in [CLOSE, CLOSE_OTHERS, CLOSE_RIGHT, RENAME] {
+            let (app, mut vcx, ids) = pick_after_a_tab_closed(cx, 1, keys);
+            app.update(&mut vcx, |app, _| {
+                assert_eq!(tab_ids(app), [ids[0], ids[2], ids[3]], "{keys}");
+                assert!(app.renaming.is_none());
+            });
+        }
+    }
+
+    /// Only what the one attempt to wake the tab has to say is said: a split of
+    /// the other tab would try for a pane too, and fail the same way.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_that_cannot_be_woken_has_no_other_split_in_its_place(cx: &mut TestAppContext) {
+        use crate::core::session::SessionPane;
+        use gpui_component::WindowExt as _;
+        use tty7_core::daemon::singleton::{Claim, claim};
+
+        let (app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 2);
+        // With the server's seat taken no server is started, so no pane is.
+        let seat = claim();
+        assert!(matches!(seat, Claim::Held(_)), "{seat:?}");
+        app.update_in(&mut vcx, |app, window, cx| {
+            let (view, home) = app.tabs[1].label_view(Some(window), cx);
+            app.tabs[1].asleep = Some(crate::ui::app::Asleep {
+                layout: SessionPane::Leaf {
+                    cwd: None,
+                    pane_id: None,
+                    shell: None,
+                    ssh_spec: None,
+                    agent: None,
+                    agent_session_id: None,
+                    agent_launch_argv: None,
+                },
+                view,
+                home,
+            });
+            app.split_tab(1, Axis::Horizontal, window, cx);
+
+            assert!(app.tabs[1].is_asleep());
+            assert_eq!(window.notifications(cx).len(), 1);
         });
     }
 

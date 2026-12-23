@@ -3029,7 +3029,11 @@ impl Tty7App {
     /// header's pin does — the tab joins in the same edit.
     pub(crate) fn move_tab_to(&mut self, index: usize, key: GroupKey, cx: &mut Context<Self>) {
         match key {
-            GroupKey::Pinned(id) => self.set_tab_group(index, Some(id), cx),
+            GroupKey::Pinned(id) if self.sidebar_groups.contains(id) => {
+                self.set_tab_group(index, Some(id), cx)
+            }
+            // Deleted while the menu that names it was open.
+            GroupKey::Pinned(_) => {}
             GroupKey::Auto(auto) => self.pin_auto_group_with(auto, Some(index), cx),
         }
     }
@@ -5863,6 +5867,23 @@ mod fold_tests {
                 "and the tab is still kept"
             );
             assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(kept)));
+        });
+    }
+
+    /// The menu that names a group can outlive it.
+    #[gpui::test]
+    fn moving_a_tab_to_a_deleted_group_leaves_it_where_it_is(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let kept = folder(app, "/w/kept", cx);
+            let deleted = folder(app, "/w/deleted", cx);
+            app.set_tab_group(0, Some(kept), cx);
+            app.delete_group(deleted, cx);
+
+            app.move_tab_to(0, GroupKey::Pinned(deleted), cx);
+
+            assert_eq!(app.tabs[0].group.get(), Some(kept));
         });
     }
 

@@ -903,7 +903,7 @@ impl Tty7App {
             .then(|| (f.host.id(), f.path.as_path()))
     }
 
-    fn tab_index_of(&self, tab: TabId) -> Option<usize> {
+    pub(crate) fn tab_index_of(&self, tab: TabId) -> Option<usize> {
         self.tabs.iter().position(|t| t.tree_id.get() == tab)
     }
 
