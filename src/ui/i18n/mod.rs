@@ -1811,6 +1811,8 @@ l10n_keys! {
     SftpReplaceTitle,
     SftpReplaceBody,
     Replace,
+    SftpNothingListed,
+    SftpTargetGone,
     SftpErrorInvalidOctalMode,
     PaneRestoredScreenBanner,
     AppRestartServerBodyInPlace,

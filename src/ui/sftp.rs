@@ -11,7 +11,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
-    h_flex, v_flex,
+    WindowExt as _, h_flex, v_flex,
 };
 
 use crate::daemon::protocol::{
@@ -158,6 +158,20 @@ impl SftpRoute {
     }
 }
 
+/// Where an action was started: one pane's connection, and the directory the
+/// panel was showing over it.
+///
+/// Whatever is answered later, a file picker or a question or a form, takes
+/// this along: by the time the answer comes the panel may be somewhere else.
+#[derive(Clone, Debug)]
+struct SftpTarget {
+    route: SftpRoute,
+    cwd: String,
+    /// The directory as a message names it, with its server where that is
+    /// known: two servers can have the same path.
+    place: String,
+}
+
 /// A listing that did not come back: the directory asked for, and why.
 ///
 /// The path is kept because the browser's `cwd` only moves on success, so
@@ -175,6 +189,8 @@ pub(crate) struct SftpPanelState {
     /// menu's `host:path`. Taken from the session rather than the pane's
     /// label, which may be a profile's display name `scp` cannot resolve.
     login: Option<String>,
+    /// The last directory listed over the open pane. Empty until the first
+    /// one is: a path from the pane before means nothing on this one's server.
     pub(crate) cwd: String,
     pub(crate) cwds: std::collections::HashMap<u64, String>,
     /// The side panel has been closed since the browser last opened, so the
@@ -213,6 +229,8 @@ pub(crate) struct SftpPanelState {
     pub(crate) loading: bool,
     nav_gen: u64,
     pub(crate) editing: Option<SftpEdit>,
+    /// Where the form in `editing` was opened.
+    editing_target: Option<SftpTarget>,
     editing_sub: Vec<Subscription>,
     pub(crate) editing_path: Option<gpui::Entity<InputState>>,
     editing_path_sub: Vec<Subscription>,
@@ -237,7 +255,7 @@ impl SftpPanelState {
             open_pane_id: None,
             open_workspace: None,
             login: None,
-            cwd: "/".to_string(),
+            cwd: String::new(),
             cwds: std::collections::HashMap::new(),
             panel_was_closed: true,
             entries: Vec::new(),
@@ -254,6 +272,7 @@ impl SftpPanelState {
             loading: false,
             nav_gen: 0,
             editing: None,
+            editing_target: None,
             editing_sub: Vec::new(),
             editing_path: None,
             editing_path_sub: Vec::new(),
@@ -460,6 +479,55 @@ impl Tty7App {
         }
     }
 
+    /// What the panel is showing, for an action to start on. `None` when it is
+    /// showing no directory: nothing then says where a file would land, or
+    /// which names it would replace.
+    fn sftp_target(&self) -> Option<SftpTarget> {
+        let panel = &self.sftp_panel;
+        panel.open_pane_id?;
+        if panel.cwd.is_empty() || panel.list_error.is_some() {
+            return None;
+        }
+        Some(SftpTarget {
+            route: self.sftp_route(),
+            cwd: panel.cwd.clone(),
+            place: match &panel.login {
+                Some(login) => scp_location(login, &panel.cwd),
+                None => panel.cwd.clone(),
+            },
+        })
+    }
+
+    /// [`Self::sftp_target`] for an action starting now, which says so when
+    /// there is nothing to start on.
+    fn sftp_start_target(&self, window: &mut Window, cx: &mut App) -> Option<SftpTarget> {
+        let target = self.sftp_target();
+        if target.is_none() {
+            window.push_notification(t(L10nKey::SftpNothingListed), cx);
+        }
+        target
+    }
+
+    /// Whether the panel still shows the place an action was started on. When
+    /// it does not, the action is off, and a notification says so: the panel
+    /// may be closed by now, or be about another server.
+    fn sftp_still_shows(&self, target: &SftpTarget, window: &mut Window, cx: &mut App) -> bool {
+        // `/srv/app/`, typed into the path, is the folder a row leads to as
+        // `/srv/app`.
+        let folder = |target: &SftpTarget| target.cwd.trim_end_matches('/').to_string();
+        let shows = self.sftp_target().is_some_and(|now| {
+            now.route.connection_key() == target.route.connection_key()
+                && folder(&now) == folder(target)
+        });
+        if !shows {
+            window.push_notification(
+                t_fmt(L10nKey::SftpTargetGone, &[("place", &target.place)]),
+                cx,
+            );
+        }
+        shows
+    }
+
     fn pane_workspace(
         &self,
         pane_id: u64,
@@ -479,6 +547,7 @@ impl Tty7App {
         self.sftp_panel.open_pane_id = Some(pane_id);
         self.sftp_panel.open_workspace = self.pane_workspace(pane_id, window, cx);
         self.sftp_panel.login = self.pane_scp_login(pane_id, window, cx);
+        self.sftp_panel.cwd.clear();
         self.sftp_panel.entries.clear();
         self.sftp_panel.list_error = None;
         self.sftp_panel.action_error = None;
@@ -567,6 +636,11 @@ impl Tty7App {
         let Some(pane_id) = self.sftp_panel.open_pane_id else {
             return;
         };
+        // Asked to list the current directory before there is one. The pane's
+        // first listing is still on its way, and must not be called off.
+        if path.is_empty() {
+            return;
+        }
         self.sftp_panel.nav_gen = self.sftp_panel.nav_gen.wrapping_add(1);
         let generation = self.sftp_panel.nav_gen;
         self.sftp_panel.loading = true;
@@ -606,7 +680,12 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_refresh(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.sftp_panel.cwd.clone();
+        let cwd = match &self.sftp_panel.list_error {
+            // The pane's first listing failed, so that one is all there is to
+            // ask for again.
+            Some(e) if self.sftp_panel.cwd.is_empty() => e.path.clone(),
+            _ => self.sftp_panel.cwd.clone(),
+        };
         self.sftp_navigate(cwd, cx);
     }
 
@@ -900,6 +979,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(target) = self.sftp_start_target(window, cx) else {
+            return;
+        };
         input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe_in(
             &input,
@@ -913,6 +995,7 @@ impl Tty7App {
             },
         );
         self.sftp_panel.editing = Some(edit);
+        self.sftp_panel.editing_target = Some(target);
         self.sftp_panel.editing_sub = vec![sub];
         cx.notify();
     }
@@ -980,6 +1063,7 @@ impl Tty7App {
     fn sftp_close_edit(&mut self) -> bool {
         let was_open = self.sftp_panel.editing.is_some();
         self.sftp_panel.editing = None;
+        self.sftp_panel.editing_target = None;
         self.sftp_panel.editing_sub.clear();
         was_open
     }
@@ -1001,6 +1085,16 @@ impl Tty7App {
         let Some(pane_id) = self.sftp_panel.open_pane_id else {
             return;
         };
+        // The name typed is one in the directory the form was opened over.
+        // chmod's form holds a whole path, which stays right wherever the
+        // panel has gone since.
+        if let Some(target) = self.sftp_panel.editing_target.clone()
+            && !matches!(self.sftp_panel.editing, Some(SftpEdit::Chmod { .. }))
+            && !self.sftp_still_shows(&target, window, cx)
+        {
+            self.sftp_cancel_edit(window, cx);
+            return;
+        }
         let op = match &self.sftp_panel.editing {
             Some(SftpEdit::NewFolder(input)) => {
                 let name = input.read(cx).value().trim().to_string();
@@ -1053,9 +1147,9 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sftp_panel.open_pane_id.is_none() {
+        let Some(target) = self.sftp_start_target(window, cx) else {
             return;
-        }
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true,
@@ -1065,7 +1159,7 @@ impl Tty7App {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.sftp_upload_paths(paths, window, cx)
+                    this.sftp_upload_to(target, paths, window, cx)
                 });
             }
         })
@@ -1078,6 +1172,21 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(target) = self.sftp_start_target(window, cx) {
+            self.sftp_upload_to(target, paths, window, cx);
+        }
+    }
+
+    fn sftp_upload_to(
+        &mut self,
+        target: SftpTarget,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sftp_still_shows(&target, window, cx) {
+            return;
+        }
         // Uploading into the directory on screen used to overwrite whatever was
         // already there without a word. The listing being shown is the answer —
         // no extra round trip to the far side to find out.
@@ -1087,7 +1196,7 @@ impl Tty7App {
             .filter(|name| self.sftp_panel.entries.iter().any(|e| &e.name == name))
             .collect();
         if clashes.is_empty() {
-            self.sftp_upload_paths_confirmed(paths, cx);
+            self.sftp_upload_confirmed(target, paths, cx);
             return;
         }
         let names = match clashes.len() {
@@ -1108,16 +1217,21 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = this.update(cx, |this, cx| this.sftp_upload_paths_confirmed(paths, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.sftp_still_shows(&target, window, cx) {
+                    this.sftp_upload_confirmed(target, paths, cx);
+                }
+            });
         })
         .detach();
     }
 
-    fn sftp_upload_paths_confirmed(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
-            return;
-        };
-        let cwd = self.sftp_panel.cwd.clone();
+    fn sftp_upload_confirmed(
+        &mut self,
+        target: SftpTarget,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         for path in paths {
             let name = path
                 .file_name()
@@ -1128,13 +1242,13 @@ impl Tty7App {
             }
             let recursive = path.is_dir();
             let spec = SftpTransferSpec {
-                pane_id,
+                pane_id: target.route.pane_id,
                 kind: SftpTransferKind::Upload,
                 local: path,
-                remote: remote_join(&cwd, &name),
+                remote: remote_join(&target.cwd, &name),
                 recursive,
             };
-            match self.sftp_route().transfer_start(spec) {
+            match target.route.transfer_start(spec) {
                 Ok(job_id) => {
                     self.sftp_panel.uploads_awaiting_listing.insert(job_id);
                 }
@@ -1628,7 +1742,8 @@ impl Tty7App {
         let filter = self.sftp_panel.filter_input.read(cx).value().to_string();
         let entries = sorted_filtered_entries(&self.sftp_panel.entries, &filter);
 
-        let show_go_up = self.sftp_panel.cwd != "/" && filter.trim().is_empty();
+        let show_go_up =
+            !matches!(self.sftp_panel.cwd.as_str(), "" | "/") && filter.trim().is_empty();
 
         if entries.is_empty() && !show_go_up {
             // A filter that matched nothing is not an empty directory, and
@@ -1753,11 +1868,12 @@ impl Tty7App {
         } else {
             entry.name.clone()
         };
-        let row_id = SharedString::from(format!("sftp-row-{}", entry.name));
-
         let open_entry = entry.clone();
         let menu_entry = entry.clone();
         let menu_path = remote_join(&self.sftp_panel.cwd, &entry.name);
+        // The whole path, because a row's menu stays open for as long as the
+        // row does: another directory's row of the same name is not this one.
+        let row_id = SharedString::from(format!("sftp-row-{menu_path}"));
         let menu_host_path = self
             .sftp_panel
             .login
@@ -2844,5 +2960,417 @@ mod gpui_tests {
             app.toggle_sftp(window, cx);
         });
         assert_eq!(panel(&app, &mut vcx), (true, RightPanelTab::Files));
+    }
+}
+
+/// Two SSH panes in two tabs, the panel open over the first, and a daemon that
+/// answers for both and keeps what it was asked to change.
+#[cfg(test)]
+mod target_gpui_tests {
+    use crate::core::config::RightPanelTab;
+    use crate::daemon::protocol::{
+        ClientMsg, DaemonMsg, RemoteContext, RemoteKind, SftpEntry, SftpEntryKind, SftpOp,
+        SftpOpResult, SshPhase,
+    };
+    use crate::daemon::transport;
+    use crate::terminal::view::quiet_test_ssh_pane;
+    use crate::ui::app::{Tab, Tty7App, test_window};
+    use crate::ui::i18n::{L10nKey, t};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use crate::ui::sftp::SftpEdit;
+    use gpui::{Context, Entity, TestAppContext, VisualTestContext, Window};
+    use gpui_component::WindowExt as _;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A directory neither server will list.
+    const LOCKED: &str = "/locked";
+
+    struct Servers {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        changes: Arc<Mutex<Vec<String>>>,
+        _panes: Vec<transport::Stream>,
+    }
+
+    fn answer(msg: ClientMsg, home_of_2: &str, changes: &Mutex<Vec<String>>) -> Option<DaemonMsg> {
+        let changed = |what: String| changes.lock().unwrap().push(what);
+        Some(match msg {
+            ClientMsg::SftpList { path, .. } if path == LOCKED => {
+                DaemonMsg::Error("permission denied".into())
+            }
+            ClientMsg::SftpList { .. } => DaemonMsg::SftpEntries(vec![SftpEntry {
+                name: "notes.txt".into(),
+                kind: SftpEntryKind::File,
+                size: 3,
+                mtime: 0,
+                permissions: 0o644,
+                target_is_dir: false,
+            }]),
+            ClientMsg::SftpTransferList { .. } => DaemonMsg::SftpTransferProgress(Vec::new()),
+            ClientMsg::SftpTransferStart(spec) => {
+                changed(format!("{}: upload {}", spec.pane_id, spec.remote));
+                DaemonMsg::SftpTransferStarted { job_id: 1 }
+            }
+            ClientMsg::SftpOp { pane_id, op } => DaemonMsg::SftpOpResult(match op {
+                SftpOp::Realpath { .. } => SftpOpResult::Link(match pane_id {
+                    1 => "/home/one".into(),
+                    _ => home_of_2.into(),
+                }),
+                op => {
+                    changed(format!("{pane_id}: {op:?}"));
+                    SftpOpResult::Done
+                }
+            }),
+            _ => return None,
+        })
+    }
+
+    impl Servers {
+        /// The panel ends up listing `/srv/app` on the first server.
+        fn new(cx: &mut TestAppContext, home_of_2: &'static str) -> Self {
+            crate::ui::i18n::set_locale("en");
+            let (app, mut vcx) = test_window::harness(cx);
+
+            let changes = Arc::new(Mutex::new(Vec::new()));
+            let listener = transport::bind().expect("the scratch endpoint is free");
+            std::thread::spawn({
+                let changes = changes.clone();
+                move || {
+                    for mut stream in listener.incoming().flatten() {
+                        #[cfg(windows)]
+                        let _ = transport::authenticate(&mut stream);
+                        if let Ok(msg) = ClientMsg::read(&mut stream)
+                            && let Some(reply) = answer(msg, home_of_2, &changes)
+                        {
+                            let _ = reply.encode(&mut stream);
+                        }
+                    }
+                }
+            });
+
+            let panes = app.update_in(&mut vcx, |app, window, cx| {
+                let panes = [1, 2].map(|id| {
+                    let (view, mut pane) = quiet_test_ssh_pane(id, window, cx);
+                    DaemonMsg::RemoteContext(Some(RemoteContext {
+                        kind: RemoteKind::NativeSsh,
+                        argv: Vec::new(),
+                        target: format!("server-{id}"),
+                    }))
+                    .encode(&mut pane)
+                    .unwrap();
+                    DaemonMsg::SshStatus {
+                        phase: SshPhase::Connected,
+                    }
+                    .encode(&mut pane)
+                    .unwrap();
+                    app.tabs.push(Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                    pane
+                });
+                app.active = 0;
+                app.right_panel_visible = true;
+                app.right_panel_tab = RightPanelTab::Files;
+                panes
+            });
+
+            let mut this = Self {
+                app,
+                vcx,
+                changes,
+                _panes: panes.into(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !this.shows(1, "/home/one") {
+                assert!(Instant::now() < deadline, "the panel never opened");
+                std::thread::sleep(Duration::from_millis(10));
+                this.settle();
+            }
+            this.go("/srv/app");
+            assert!(this.shows(1, "/srv/app"));
+            this
+        }
+
+        /// Everything asked for so far has come back and been drawn.
+        fn settle(&mut self) {
+            self.app.update_in(&mut self.vcx, |_, _, cx| cx.notify());
+            self.vcx.run_until_parked();
+        }
+
+        fn shows(&mut self, pane: u64, dir: &str) -> bool {
+            self.app.update_in(&mut self.vcx, |app, _, _| {
+                let panel = &app.sftp_panel;
+                panel.open_pane_id == Some(pane) && panel.cwd == dir && !panel.entries.is_empty()
+            })
+        }
+
+        fn go(&mut self, dir: &str) {
+            self.app.update_in(&mut self.vcx, |app, _, cx| {
+                app.sftp_navigate(dir.into(), cx)
+            });
+            self.settle();
+        }
+
+        fn to_server(&mut self, tab: usize) {
+            self.app
+                .update_in(&mut self.vcx, |app, _, _| app.active = tab);
+            self.settle();
+        }
+
+        fn drop_notes(&mut self) {
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                app.sftp_upload_paths(vec![PathBuf::from("/here/notes.txt")], window, cx)
+            });
+        }
+
+        fn changes(&mut self) -> Vec<String> {
+            self.vcx.run_until_parked();
+            self.changes.lock().unwrap().clone()
+        }
+
+        fn toasts(&mut self) -> usize {
+            self.vcx.update(|window, cx| window.notifications(cx).len())
+        }
+    }
+
+    #[gpui::test]
+    fn a_file_dropped_before_the_other_server_is_listed_goes_nowhere(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        s.app.update_in(&mut s.vcx, |app, window, cx| {
+            app.active = 1;
+            app.sftp_sync_pane(Some(2), window, cx);
+            app.sftp_upload_paths(vec![PathBuf::from("/here/notes.txt")], window, cx);
+        });
+        assert!(
+            s.vcx.debug_bounds("sftp-go-up").is_none(),
+            "nor is there a folder to go up from"
+        );
+        assert_eq!(s.changes(), Vec::<String>::new());
+        assert_eq!(s.toasts(), 1, "and says so");
+
+        assert!(s.shows(2, "/home/two"));
+        s.drop_notes();
+        s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+        assert_eq!(s.changes(), ["2: upload /home/two/notes.txt"]);
+    }
+
+    #[gpui::test]
+    fn a_file_dropped_on_a_server_that_would_not_list_goes_nowhere(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, LOCKED);
+        s.to_server(1);
+        s.drop_notes();
+        assert_eq!(s.changes(), Vec::<String>::new());
+        assert_eq!(s.toasts(), 1, "and says so");
+    }
+
+    #[gpui::test]
+    fn refresh_before_the_other_server_is_listed_asks_for_its_own_folder(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        s.to_server(1);
+        s.to_server(0);
+        s.app.update_in(&mut s.vcx, |app, window, cx| {
+            app.active = 1;
+            app.sftp_sync_pane(Some(2), window, cx);
+            app.sftp_refresh(cx);
+        });
+        s.settle();
+        assert!(s.shows(2, "/home/two"), "the first listing still lands");
+    }
+
+    #[gpui::test]
+    fn refresh_on_a_server_that_would_not_list_tries_the_same_folder(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, LOCKED);
+        s.to_server(1);
+        let before = s.app.update_in(&mut s.vcx, |app, _, cx| {
+            let before = app.sftp_panel.nav_gen;
+            app.sftp_refresh(cx);
+            before
+        });
+        s.settle();
+        s.app.update_in(&mut s.vcx, |app, _, _| {
+            assert_ne!(app.sftp_panel.nav_gen, before, "asked again");
+            let error = app.sftp_panel.list_error.as_ref().expect("still locked");
+            assert_eq!(error.path, LOCKED);
+        });
+    }
+
+    #[gpui::test]
+    fn a_file_dropped_on_a_folder_that_would_not_list_goes_nowhere(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        s.go(LOCKED);
+        s.app.update_in(&mut s.vcx, |app, window, cx| {
+            app.sftp_upload_paths(vec![PathBuf::from("/here/new.txt")], window, cx)
+        });
+        assert_eq!(s.changes(), Vec::<String>::new());
+        assert_eq!(s.toasts(), 1, "and says so");
+    }
+
+    #[gpui::test]
+    fn files_picked_after_the_panel_moved_on_go_nowhere(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        let picked = || Some(vec![PathBuf::from("/here/new.txt")]);
+        let pick = |s: &mut Servers| {
+            s.app.update_in(&mut s.vcx, |app, window, cx| {
+                app.sftp_pick_upload(window, cx)
+            });
+        };
+
+        pick(&mut s);
+        s.vcx.simulate_path_prompt_response(|_| picked());
+        assert_eq!(s.changes(), ["1: upload /srv/app/new.txt"], "it stayed");
+        assert_eq!(s.toasts(), 0);
+
+        pick(&mut s);
+        s.go("/srv/app/");
+        s.vcx.simulate_path_prompt_response(|_| picked());
+        assert_eq!(s.changes().len(), 2, "the same folder, typed otherwise");
+        assert_eq!(s.toasts(), 0);
+
+        pick(&mut s);
+        s.go("/srv/other");
+        s.vcx.simulate_path_prompt_response(|_| picked());
+        assert_eq!(s.changes().len(), 2, "another folder");
+        assert_eq!(s.toasts(), 1, "and says so");
+
+        s.go("/srv/app");
+        pick(&mut s);
+        s.to_server(1);
+        s.go("/srv/app");
+        assert!(s.shows(2, "/srv/app"));
+        s.vcx.simulate_path_prompt_response(|_| picked());
+        assert_eq!(s.changes().len(), 2, "another server, the same path");
+        assert_eq!(s.toasts(), 2, "and says so");
+    }
+
+    #[gpui::test]
+    fn a_replace_answered_after_the_panel_moved_on_replaces_nothing(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        s.app.update_in(&mut s.vcx, |app, window, cx| {
+            app.sftp_navigate("/srv/other".into(), cx);
+            app.sftp_upload_paths(vec![PathBuf::from("/here/notes.txt")], window, cx);
+        });
+        s.settle();
+        assert!(s.shows(1, "/srv/other"), "the listing landed meanwhile");
+        s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+        assert_eq!(s.changes(), Vec::<String>::new());
+        assert_eq!(s.toasts(), 1, "and says so");
+
+        s.drop_notes();
+        s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+        assert_eq!(s.changes(), ["1: upload /srv/other/notes.txt"], "it stayed");
+        assert_eq!(s.toasts(), 1);
+    }
+
+    /// Opens a form with `open`, types `name` into it and presses OK.
+    fn fill(
+        s: &mut Servers,
+        name: &str,
+        open: fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>),
+        meanwhile: Option<&str>,
+    ) {
+        s.app.update_in(&mut s.vcx, open);
+        if let Some(dir) = meanwhile {
+            s.go(dir);
+        }
+        s.app.update_in(&mut s.vcx, |app, window, cx| {
+            if let Some(
+                SftpEdit::NewFolder(input)
+                | SftpEdit::Rename { input, .. }
+                | SftpEdit::Chmod { input, .. },
+            ) = &app.sftp_panel.editing
+            {
+                let input = input.clone();
+                input.update(cx, |input, cx| input.set_value(name, window, cx));
+            }
+            app.sftp_commit_edit(window, cx);
+        });
+        s.settle();
+    }
+
+    #[gpui::test]
+    fn a_name_typed_for_one_folder_is_not_used_in_another(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        let rename: fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>) =
+            |app, window, cx| app.sftp_begin_rename("notes.txt".into(), window, cx);
+        let folder = Tty7App::sftp_begin_new_folder;
+
+        fill(&mut s, "old.txt", rename, Some("/srv/other"));
+        fill(&mut s, "logs", folder, Some("/srv/app"));
+        assert_eq!(s.changes(), Vec::<String>::new());
+        assert_eq!(s.toasts(), 2, "and says so, each time");
+        assert!(
+            s.app
+                .update_in(&mut s.vcx, |app, _, _| app.sftp_panel.editing.is_none()),
+            "a form for a folder that is gone goes too"
+        );
+
+        fill(&mut s, "old.txt", rename, None);
+        fill(&mut s, "logs", folder, None);
+        assert_eq!(
+            s.changes(),
+            [
+                r#"1: Rename { from: "/srv/app/notes.txt", to: "/srv/app/old.txt" }"#,
+                r#"1: Mkdir { path: "/srv/app/logs" }"#,
+            ],
+            "it stayed"
+        );
+        assert_eq!(s.toasts(), 2);
+    }
+
+    #[gpui::test]
+    fn a_folder_is_not_made_where_nothing_is_listed(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, LOCKED);
+        s.to_server(1);
+        fill(&mut s, "logs", Tty7App::sftp_begin_new_folder, None);
+        assert_eq!(s.changes(), Vec::<String>::new());
+        assert_eq!(s.toasts(), 1, "and says so");
+    }
+
+    /// The form for the mode has the file's whole path, not just its name.
+    #[gpui::test]
+    fn a_mode_typed_for_a_file_reaches_that_file_from_another_folder(cx: &mut TestAppContext) {
+        let mut s = Servers::new(cx, "/home/two");
+        let chmod: fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>) = |app, window, cx| {
+            let entry = app.sftp_panel.entries[0].clone();
+            app.sftp_begin_chmod(entry, window, cx)
+        };
+        fill(&mut s, "600", chmod, Some("/srv/other"));
+        assert_eq!(
+            s.changes(),
+            [r#"1: Chmod { path: "/srv/app/notes.txt", mode: 384 }"#]
+        );
+    }
+
+    /// Both folders hold a `notes.txt`, so its row is there before and after.
+    #[gpui::test]
+    fn a_row_menu_goes_away_with_the_folder_it_was_opened_in(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px};
+        // gpui-component never lets go of a context menu once opened, which
+        // gpui's check for leaked entities would fail the test for.
+        std::mem::forget(cx.clone());
+        let mut s = Servers::new(cx, "/home/two");
+        let menu_then_delete = |s: &mut Servers, meanwhile: Option<&str>| {
+            let up = s.vcx.debug_bounds("sftp-go-up").expect("a listing");
+            let row = up.center() + point(px(0.), px(super::SFTP_ROW_H));
+            s.vcx
+                .simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+            s.settle();
+            if let Some(dir) = meanwhile {
+                s.go(dir);
+            }
+            // Delete is the last item, one step back from the top.
+            s.vcx.simulate_keystrokes("up enter");
+            s.settle();
+        };
+
+        menu_then_delete(&mut s, Some("/srv/other"));
+        assert!(!s.vcx.has_pending_prompt(), "no menu left to choose from");
+
+        menu_then_delete(&mut s, None);
+        s.vcx.simulate_prompt_answer(t(L10nKey::Delete));
+        assert_eq!(
+            s.changes(),
+            [r#"1: RemoveFile { path: "/srv/other/notes.txt" }"#]
+        );
     }
 }

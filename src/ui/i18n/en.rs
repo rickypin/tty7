@@ -2166,6 +2166,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{names} already exist in this folder. Uploading overwrites them."
         }
         L10nKey::Replace => "Replace",
+        L10nKey::SftpNothingListed => {
+            "No folder listing was showing, so nothing was uploaded or created."
+        }
+        L10nKey::SftpTargetGone => {
+            "The panel no longer shows {place}, so nothing was changed there."
+        }
         L10nKey::SftpErrorInvalidOctalMode => "invalid octal mode",
         L10nKey::SettingsDaemonStaleDescInPlace => {
             "tty7 was updated. The server can swap itself in place and keep your shells; only built-in SSH panes close."
