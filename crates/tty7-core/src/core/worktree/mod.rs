@@ -94,7 +94,7 @@ pub struct ManagedWorktree {
 }
 
 pub fn managed(host: &dyn Host, cwd: &Path) -> Option<ManagedWorktree> {
-    let cwd = host.canonicalize(cwd).ok()?;
+    let cwd = nearest(host, cwd)?;
     let suffix = host.join(Path::new(".tty7"), "worktrees");
     if !cwd.ancestors().any(|a| a.ends_with(&suffix)) {
         return None;
@@ -137,16 +137,21 @@ pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
 
 /// Where `cwd` is on disk. A pane tells its directory as text, and a name that
 /// is not UTF-8 leaves U+FFFD in it, which finds nothing: such a pane is still
-/// somewhere below the last directory that can be found.
+/// somewhere below the last directory that can be found. Any other directory
+/// that is not found is gone.
 fn nearest(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+    let garbled =
+        |text: &std::ffi::OsStr| text.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
     let mut at = cwd;
+    let mut explained = true;
     loop {
         if let Ok(found) = host.canonicalize(at) {
-            return Some(found);
+            return explained.then_some(found);
         }
-        if !at.to_string_lossy().contains(char::REPLACEMENT_CHARACTER) {
+        if !garbled(at.as_os_str()) {
             return None;
         }
+        explained = at.file_name().is_some_and(garbled);
         at = at.parent()?;
     }
 }
@@ -687,6 +692,16 @@ mod tests {
         assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}")]));
         assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}/deep")]));
         assert!(!occupied(&*h, &wt.path, &[repo.join("sub\u{fffd}")]));
+        let found = managed(&*h, &wt.path.join("sub\u{fffd}/deep")).expect("the worktree");
+        assert_eq!(found.path, wt.path);
+        assert!(managed(&*h, &repo.join("sub\u{fffd}")).is_none());
+
+        // A name can also have U+FFFD in it on disk. What is gone below it
+        // is gone.
+        let named = wt.path.join("named\u{fffd}");
+        std::fs::create_dir(&named).unwrap();
+        assert!(occupied(&*h, &wt.path, std::slice::from_ref(&named)));
+        assert!(!occupied(&*h, &wt.path, &[named.join("gone")]));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
