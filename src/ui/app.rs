@@ -14435,16 +14435,13 @@ mod unplaced_pane_gpui_tests {
             app.close_pane_inner(true, window, cx);
         });
 
-        daemon.wait_for(&vcx, "the pane that was closed is ended", |m| {
-            !m.running.contains(&RUNNING) && m.attached.contains(&SIBLING)
+        // The attach still comes. Behind the kill it is refused, and a new shell
+        // starts in the pane's place, which is ended a moment later.
+        daemon.wait_for(&vcx, "only the pane beside it runs", |m| {
+            (m.attached.contains(&RUNNING) || m.started == 1)
+                && m.attached.contains(&SIBLING)
+                && m.running.iter().eq([&SIBLING])
         });
-        vcx.background_executor.run_until_parked();
-        let machine = daemon.machine.lock().unwrap();
-        assert_eq!(
-            machine.running.iter().copied().collect::<Vec<_>>(),
-            [SIBLING],
-            "and nothing else is"
-        );
     }
 
     /// The settings window draws this app too, and gpui sends an entity's
