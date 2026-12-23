@@ -107,11 +107,12 @@ pub fn runs_or_list(shell_program: &str) -> bool {
 /// makes a command of what is left. Whatever types a line it composed asks this
 /// first.
 ///
-/// Line breaks pass. In an open quote they continue the line, which is how a
-/// message of several lines is typed. A name on the line, which someone else may
+/// A line feed passes. In an open quote it continues the line, which is how a
+/// message of several lines is typed. (A carriage return would do the same, but
+/// reaches the shell as a line feed.) A name on the line, which someone else may
 /// have chosen, has no use for one either: hold that to [`char::is_control`].
 pub fn types_as_written(line: &str) -> bool {
-    !line.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r'))
+    !line.contains(|c: char| c.is_control() && c != '\n')
 }
 
 /// Quote `path` as a single argument for the shell the pane is running.
@@ -203,7 +204,7 @@ mod tests {
     #[test]
     fn a_control_character_does_not_type_as_written_however_it_is_quoted() {
         for shell in [Some("zsh"), Some("pwsh"), Some("cmd.exe")] {
-            for name in ["a\tb", "a\u{3}b", "a\u{1b}b", "a\u{4}b", "a\u{7f}b"] {
+            for name in ["a\tb", "a\rb", "a\u{3}b", "a\u{1b}b", "a\u{4}b", "a\u{7f}b"] {
                 let line = quote_for_shell(name, shell);
                 assert!(!types_as_written(&line), "{line:?}");
             }

@@ -1,6 +1,5 @@
 use gpui::{
-    AnyElement, App, Context, Div, Entity, PromptLevel, Subscription, Window, div, prelude::*, px,
-    rems,
+    AnyElement, Context, Div, Entity, PromptLevel, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, WindowExt as _};
@@ -32,20 +31,6 @@ pub(crate) struct WorktreePrompt {
     setup_hint: Option<&'static str>,
     busy: bool,
     _subs: Vec<Subscription>,
-}
-
-/// What the new worktree's first pane was asked to start.
-struct Start {
-    agent: Option<CLIAgent>,
-    task: String,
-}
-
-impl Start {
-    /// The agent's part of the line the first pane is given.
-    fn agent_line(&self, cx: &App) -> Option<String> {
-        self.agent
-            .map(|a| setup::agent_line(a, &self.task, &cx.global::<Config>().agent_launch))
-    }
 }
 
 /// A created worktree, and the setup script its checkout carries.
@@ -147,11 +132,17 @@ impl Tty7App {
                 base
             },
         };
-        let start = Start {
-            agent: p.agent.map(|i| p.agents[i]),
-            task: p.task.read(cx).value().to_string(),
-        };
-        if !start.agent_line(cx).as_deref().is_none_or(types_as_written) {
+        // The agent's part of the line the first pane is given. Composed here,
+        // once: what is typed later has to be what was checked, also when the
+        // agent's launch command is changed in the settings meanwhile.
+        let agent = p.agent.map(|i| {
+            setup::agent_line(
+                p.agents[i],
+                &p.task.read(cx).value(),
+                &cx.global::<Config>().agent_launch,
+            )
+        });
+        if !agent.as_deref().is_none_or(types_as_written) {
             window.push_notification(t(L10nKey::AppControlCharacterNotTyped), cx);
             return;
         }
@@ -178,7 +169,7 @@ impl Tty7App {
             move |this, result, window, cx| match result {
                 Ok(created) => {
                     this.worktree_prompt = None;
-                    this.start_worktree(host_id, created, start, window, cx);
+                    this.start_worktree(host_id, created, agent, window, cx);
                 }
                 Err(e) => {
                     if let Some(p) = this.worktree_prompt.as_mut() {
@@ -203,7 +194,7 @@ impl Tty7App {
         &mut self,
         host: HostId,
         created: Created,
-        start: Start,
+        agent: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -221,7 +212,6 @@ impl Tty7App {
                 cx,
             );
         }
-        let agent = start.agent_line(cx);
         let Some((script, env)) = setup else {
             let line = setup::launch_line(&wt.path, None, agent);
             self.open_worktree_tab(wt, line, window, cx);
