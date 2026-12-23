@@ -14,6 +14,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::core::regular_file;
 use crate::ui::host_ops::Host;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
@@ -243,6 +244,7 @@ fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Resu
     }
     let meta = std::fs::metadata(src)?;
     if !meta.is_dir() {
+        regular_file::refuse_special(src, &meta)?;
         return copy_file(host, src, dest, meta.len());
     }
     host.create_dir(dest, true)?;
@@ -411,6 +413,34 @@ mod tests {
             std::fs::read_to_string(dest_dir.join("note.txt")).unwrap(),
             "hello"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_pipe_is_an_error_and_not_a_wait() {
+        let root = scratch("pipe");
+        let src = root.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&src).status();
+        assert!(made.unwrap().success());
+        let dest_dir = root.join("into");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(copy_into_dir(
+                &*LocalHost::shared(),
+                &[src],
+                &dest_dir,
+                false,
+            ))
+        });
+        let report = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the copy waited for somebody to write to the pipe");
+
+        assert!(report.copied.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].1.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

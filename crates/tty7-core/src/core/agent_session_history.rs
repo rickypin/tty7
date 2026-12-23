@@ -18,6 +18,7 @@ use crate::core::agent_session::{
     AgentSessionId, AgentSessionLogEntry, MAX_AGENT_SESSION_LOG_ENTRIES,
     normalize_agent_session_event,
 };
+use crate::core::regular_file;
 
 pub const HISTORY_DIR_NAME: &str = "agent-session-history";
 pub const HISTORY_FILE_SUFFIX: &str = ".jsonl";
@@ -271,7 +272,7 @@ impl AgentSessionHistoryStore {
                 "agent session history file exceeds the configured cap",
             ));
         }
-        let bytes = std::fs::read(&path)?;
+        let bytes = regular_file::read(&path, self.settings.max_bytes_per_session as u64)?;
         let mut out = Vec::new();
         for line in bytes.split(|b| *b == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {

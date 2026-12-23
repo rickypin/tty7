@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::core::agent_hook_route::{HookBackground, HookLaunch, hook_subagent_id};
 use crate::core::agent_session::{normalize_activity_summary, normalize_reply};
 use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
+use crate::core::regular_file;
 use crate::host::Host;
 
 pub const TTY7_ENV_MARKER: &str = "TTY7";
@@ -1054,8 +1055,7 @@ fn claude_model_catalogs() -> Vec<serde_json::Value> {
     entries
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter(|e| e.metadata().is_ok_and(|m| m.len() <= MAX_CONFIG_BYTES))
-        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|e| regular_file::read(&e.path(), MAX_CONFIG_BYTES).ok())
         .filter_map(|b| serde_json::from_slice(&b).ok())
         .collect()
 }
