@@ -13,6 +13,7 @@ use tty7_core::core::git::status::{HeadState, WorkingTreeStatus};
 
 use crate::core::config::DiffViewMode;
 use crate::ui::app::Tty7App;
+use crate::ui::host_ops::SharedHost;
 use crate::ui::host_registry::HostRegistry;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::scm::state::RepoKey;
@@ -193,13 +194,36 @@ impl Tty7App {
             &guarded_answers(confirm_verb(&op, loss)),
             cx,
         );
+        let asked = status.head.clone();
         cx.spawn_in(window, async move |app, cx| {
             let Ok(1) = answer.await else { return };
             let _ = app.update_in(cx, |app, window, cx| {
-                app.run_git_op(host, repo.root, op, then, window, cx)
+                app.scm_run_agreed(host, repo, asked, op, then, window, cx)
             });
         })
         .detach();
+    }
+
+    /// Run what the user has just agreed to, on the branch the question named.
+    /// It can have been up for long, and another one been checked out.
+    #[allow(clippy::too_many_arguments)]
+    fn scm_run_agreed(
+        &mut self,
+        host: SharedHost,
+        repo: RepoKey,
+        asked: HeadState,
+        op: GitOp,
+        then: Option<ScmFollowUp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scm_read_repo(
+            repo,
+            Some(asked),
+            window,
+            cx,
+            move |app, repo, _, window, cx| app.run_git_op(host, repo.root, op, then, window, cx),
+        );
     }
 
     /// Run a verb that came from the palette or a key binding, which names no
@@ -543,17 +567,12 @@ impl Tty7App {
             &guarded_answers(t(L10nKey::ScmDiscard)),
             cx,
         );
+        let asked = status.head.clone();
         cx.spawn_in(window, async move |app, cx| {
             let Ok(1) = answer.await else { return };
             let _ = app.update_in(cx, |app, window, cx| {
-                app.run_git_op(
-                    host,
-                    repo.root,
-                    first,
-                    second.map(ScmFollowUp::Op),
-                    window,
-                    cx,
-                )
+                let then = second.map(ScmFollowUp::Op);
+                app.scm_run_agreed(host, repo, asked, first, then, window, cx)
             });
         })
         .detach();
@@ -1230,6 +1249,33 @@ mod target_gpui_tests {
             git(&remote, &["for-each-ref", "--format=%(refname)"]),
             "refs/heads/main"
         );
+    }
+
+    #[gpui::test]
+    fn an_answer_is_for_the_branch_the_question_named(cx: &mut TestAppContext) {
+        let repos = Repos::new();
+        let a = repos.root("a");
+        let (app, mut vcx, _panes) = window_in(cx, &a, &repos.root("b"));
+        close_the_panel(&app, &mut vcx);
+        for (intent, action) in [
+            (ScmIntent::CommitAmend, L10nKey::ScmAmendLastCommit),
+            (ScmIntent::DiscardAll, L10nKey::ScmDiscard),
+        ] {
+            git(&a, &["checkout", "--quiet", "main"]);
+            let head = git(&a, &["rev-parse", "HEAD"]);
+            run(&app, &mut vcx, intent);
+            until(&app, &mut vcx, "it never asked", |vcx| {
+                vcx.has_pending_prompt()
+            });
+            git(&a, &["checkout", "--quiet", "-B", "topic"]);
+            let before = told(&app, &mut vcx);
+            vcx.simulate_prompt_answer(t(action));
+            until(&app, &mut vcx, "it never said why", |vcx| {
+                told(&app, vcx) > before
+            });
+            assert_eq!(git(&a, &["rev-parse", "HEAD"]), head, "{intent:?}");
+            assert_eq!(std::fs::read_to_string(a.join("f")).unwrap(), "two\n");
+        }
     }
 
     #[gpui::test]
