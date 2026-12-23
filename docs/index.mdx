@@ -124,7 +124,7 @@ export const CHAPTERS = [
   { key: "cli", label: "Agents drive it", d: 9.5 },
   { key: "prompt", label: "Editor prompt", d: 7.5 },
   { key: "search", label: "⌘P everything", d: 8 },
-  { key: "persist", label: "Quit, keep running", d: 7.5 },
+  { key: "persist", label: "Close, keep running", d: 7.5 },
 ];
 
 export const typed = (s, t, t0, cps = 22) => (t < t0 ? "" : s.slice(0, Math.floor((t - t0) * cps)));
@@ -430,7 +430,7 @@ export const Ico = ({ d }) => (
 export const FEATURES = [
   { t: "Sessions that outlive the app", href: "/getting-started/concepts",
     d: "M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0",
-    p: "A background server owns your shells, not the window. Quit tty7 and your builds keep building. No tmux to learn or configure." },
+    p: "A background server owns your shells, not the window. Close it and your builds keep building. No tmux to learn or configure." },
   { t: "Editor-grade input", href: "/terminal/prompt",
     d: "M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM7 10h.01M11 10h.01M15 10h.01M8 14h8",
     p: "Ghost suggestions from your history, tab completion that explains each flag, syntax highlighting, click-to-place caret, real multi-line editing." },

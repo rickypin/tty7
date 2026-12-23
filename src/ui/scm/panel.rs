@@ -372,7 +372,7 @@ impl Tty7App {
         // Armed-amend is a mode you can forget you are in, which puts it in the
         // same class as `detached` and a rebase in progress above — so it gets
         // their tint, not a chip of its own invention.
-        if self.scm.amend {
+        if self.scm.amends(repo) {
             notes.push(info_chip(
                 t(L10nKey::ScmAmendBadge),
                 warning.opacity(0.16),
@@ -520,8 +520,11 @@ impl Tty7App {
                     None if status.upstream.is_some() => t(L10nKey::ScmSync),
                     None => t(L10nKey::ScmPublishBranch),
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.run_scm_action(ScmIntent::Sync, window, cx);
+                .on_click(cx.listener({
+                    let repo = repo.clone();
+                    move |this, _, window, cx| {
+                        this.run_scm_action_on(repo.clone(), ScmIntent::Sync, window, cx);
+                    }
                 })),
             )
             .into_any_element()
@@ -670,9 +673,11 @@ impl Tty7App {
                         .disabled(unpushable && matches!(intent, ScmIntent::Push))
                         .on_click({
                             let app = app.clone();
+                            let repo = repo.clone();
                             move |_, window, cx| {
-                                let _ = app
-                                    .update(cx, |this, cx| this.run_scm_action(intent, window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.run_scm_action_on(repo.clone(), intent, window, cx)
+                                });
                             }
                         }),
                 );
@@ -1016,7 +1021,7 @@ impl Tty7App {
         status: &WorkingTreeStatus,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plan = commit_plan(status, self.scm.amend, self.scm.draft(repo));
+        let plan = commit_plan(status, self.scm.amends(repo), self.scm.draft(repo));
         let repo_for_button = repo.clone();
         let live = plan.enabled;
         let staged = status.staged().count();
@@ -1097,10 +1102,9 @@ impl Tty7App {
                             .disabled(!live)
                             .when(!live, |b| b.tooltip(t(plan.reason)))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.scm_commit(
+                                this.run_scm_action_on(
                                     repo_for_button.clone(),
-                                    this.scm.amend,
-                                    None,
+                                    ScmIntent::Commit,
                                     window,
                                     cx,
                                 );
@@ -1135,7 +1139,7 @@ impl Tty7App {
         ink: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let amend = self.scm.amend;
+        let amend = self.scm.amends(repo);
         Button::new("scm-commit-menu")
             .custom(commit_half(ink, cx))
             .icon(Icon::new(IconName::ChevronDown))
@@ -1158,9 +1162,11 @@ impl Tty7App {
                     ] {
                         menu = menu.item(PopupMenuItem::new(t(label)).on_click({
                             let app = app.clone();
+                            let repo = repo.clone();
                             move |_, window, cx| {
-                                let _ = app
-                                    .update(cx, |this, cx| this.run_scm_action(intent, window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.run_scm_action_on(repo.clone(), intent, window, cx)
+                                });
                             }
                         }));
                     }
@@ -1172,9 +1178,10 @@ impl Tty7App {
                             .checked(amend)
                             .on_click({
                                 let app = app.clone();
+                                let repo = repo.clone();
                                 move |_, _window, cx| {
                                     let _ = app.update(cx, |this, cx| {
-                                        this.scm.amend = !this.scm.amend;
+                                        this.scm.amend = (!amend).then(|| repo.clone());
                                         cx.notify();
                                     });
                                 }

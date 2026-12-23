@@ -129,11 +129,13 @@ pub enum GitOp {
     },
     Push {
         remote: String,
-        /// The branch to update *on the remote*. The refspec sent is
-        /// `HEAD:<branch>`, never the bare name: a bare name means a *local*
-        /// branch, and a branch tracking a differently-named upstream — `feat`
-        /// created from `origin/main` — would push stale local `main` instead
-        /// of the branch the user is on.
+        /// The local branch to send. Named, and not left to `HEAD`: a checkout
+        /// between the look at the repository and the push would otherwise
+        /// send another branch to this one's upstream.
+        local: String,
+        /// The branch to update *on the remote*, which need not be called
+        /// what the local one is: `feat` created from `origin/main` tracks
+        /// that. So the refspec sent names both.
         branch: String,
         /// First push of a new branch: `-u`.
         set_upstream: bool,
@@ -400,6 +402,7 @@ impl GitOp {
             }
             GitOp::Push {
                 remote,
+                local,
                 branch,
                 set_upstream,
                 force_with_lease,
@@ -416,9 +419,8 @@ impl GitOp {
                     out.push("--force-with-lease".into());
                 }
                 out.push(remote.clone());
-                // `HEAD:` pins the source to the current branch. See the
-                // field's doc — a bare branch name names a local branch.
-                out.push(format!("HEAD:{branch}"));
+                // In full, so that a tag of the same name is not meant.
+                out.push(format!("refs/heads/{local}:refs/heads/{branch}"));
                 vec![out]
             }
         }
@@ -454,11 +456,17 @@ impl GitOp {
             | GitOp::CherryPick { rev, .. }
             | GitOp::Revert { rev, .. }
             | GitOp::Reset { rev, .. } => self.check_rev("revision", rev)?,
-            GitOp::Push { remote, branch, .. } => {
+            GitOp::Push {
+                remote,
+                local,
+                branch,
+                ..
+            } => {
                 self.check_rev("remote", remote)?;
-                // The full branch check, not just the rev one: the name lands
-                // in a `HEAD:<branch>` refspec, where a `:` would smuggle in a
-                // second refspec — and `:foo` alone *deletes* remote `foo`.
+                // The full branch check, not just the rev one: the names land
+                // in a refspec, where a `:` would start its other half — and
+                // an empty first half *deletes* the remote branch.
+                self.check_branch(local)?;
                 self.check_branch(branch)?;
             }
             GitOp::Fetch {
@@ -866,6 +874,7 @@ mod tests {
             for force_with_lease in [false, true] {
                 ops.push(GitOp::Push {
                     remote: "origin".into(),
+                    local: "main".into(),
                     branch: "main".into(),
                     set_upstream,
                     force_with_lease,
@@ -1263,19 +1272,31 @@ mod tests {
         assert_eq!(
             GitOp::Push {
                 remote: "origin".into(),
+                local: "main".into(),
                 branch: "main".into(),
                 set_upstream: false,
                 force_with_lease: false,
             }
             .commands(&born()),
-            // `HEAD:main`, not `main`: a bare name is a *local* branch, and a
-            // branch tracking a differently-named upstream would push the
-            // wrong one.
-            vec![vec!["push", "origin", "HEAD:main"]],
+            vec![vec!["push", "origin", "refs/heads/main:refs/heads/main"]],
+        );
+        // A branch that tracks one of another name goes there, whatever is
+        // checked out by the time this runs.
+        assert_eq!(
+            GitOp::Push {
+                remote: "origin".into(),
+                local: "feat".into(),
+                branch: "main".into(),
+                set_upstream: false,
+                force_with_lease: false,
+            }
+            .commands(&born()),
+            vec![vec!["push", "origin", "refs/heads/feat:refs/heads/main"]],
         );
         assert_eq!(
             GitOp::Push {
                 remote: "origin".into(),
+                local: "main".into(),
                 branch: "main".into(),
                 set_upstream: true,
                 force_with_lease: true,
@@ -1286,7 +1307,7 @@ mod tests {
                 "-u",
                 "--force-with-lease",
                 "origin",
-                "HEAD:main"
+                "refs/heads/main:refs/heads/main"
             ]],
         );
     }
@@ -1313,6 +1334,7 @@ mod tests {
         assert!(
             GitOp::Push {
                 remote: "origin".into(),
+                local: "main".into(),
                 branch: "main".into(),
                 set_upstream: false,
                 force_with_lease: true,
@@ -1383,12 +1405,27 @@ mod tests {
             .is_ok()
         );
 
-        // Push's branch lands in a `HEAD:<branch>` refspec, where a `:` would
-        // start a second refspec — and `:foo` alone deletes remote `foo`.
+        // Push's branches land in a refspec, where a `:` would start its other
+        // half — and `:foo` alone deletes remote `foo`.
         for branch in [":main", "a:b", ""] {
             assert_eq!(
                 GitOp::Push {
                     remote: "origin".into(),
+                    local: branch.into(),
+                    branch: "main".into(),
+                    set_upstream: false,
+                    force_with_lease: false,
+                }
+                .validate()
+                .expect_err("nor may the local one be shaped like a refspec")
+                .kind,
+                GitOpErrorKind::InvalidArgument,
+                "{branch:?}",
+            );
+            assert_eq!(
+                GitOp::Push {
+                    remote: "origin".into(),
+                    local: "main".into(),
                     branch: branch.into(),
                     set_upstream: false,
                     force_with_lease: false,
@@ -1425,6 +1462,7 @@ mod tests {
             },
             GitOp::Push {
                 remote: "origin".into(),
+                local: "main".into(),
                 branch: "main".into(),
                 set_upstream: false,
                 force_with_lease: true,
@@ -1457,6 +1495,7 @@ mod tests {
             },
             GitOp::Push {
                 remote: "origin".into(),
+                local: "main".into(),
                 branch: "main".into(),
                 set_upstream: true,
                 force_with_lease: false,
