@@ -1500,8 +1500,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             {
                 let mut w = &write_stream;
                 if let Err(e) = (DaemonMsg::Spawned { pane_id: id }).encode(&mut w) {
-                    // The stream finds the same, and gives up the seat.
+                    // The stream then ends at once, and gives up the seat.
                     log::warn!("pane {id}: whoever asked for it is gone: {e}");
+                    let _ = w.shutdown(std::net::Shutdown::Both);
                 }
             }
             if screen_restored {
@@ -1547,8 +1548,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             {
                 let mut w = &write_stream;
                 if let Err(e) = (DaemonMsg::Spawned { pane_id: id }).encode(&mut w) {
-                    // The stream finds the same, and gives up the seat.
+                    // The stream then ends at once, and gives up the seat.
                     log::warn!("pane {id}: whoever asked for it is gone: {e}");
+                    let _ = w.shutdown(std::net::Shutdown::Both);
                 }
             }
             stream_pane(pane, id, seat, read_stream, write_stream, registry)
