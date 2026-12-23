@@ -5820,6 +5820,7 @@ name = "tty7-mobile"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "block2",
  "iroh",
  "jni 0.21.1",
