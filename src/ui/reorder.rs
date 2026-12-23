@@ -55,9 +55,22 @@ pub(crate) fn preview(
     })
 }
 
-pub(crate) fn set_pending(state: &ReorderState, surface: &Surface, order: Vec<usize>) {
+/// The list an order is an order of, by id. Another client can change it
+/// between the last frame of a drag and the drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+    Tabs(Vec<TabId>),
+    PinnedGroups(Vec<GroupId>),
+}
+
+pub(crate) fn set_pending(
+    state: &ReorderState,
+    surface: &Surface,
+    order: Vec<usize>,
+    listed: Listed,
+) {
     if let Some(r) = state.borrow().as_ref().filter(|r| r.surface == *surface) {
-        *r.pending.borrow_mut() = Some(order);
+        *r.pending.borrow_mut() = Some((order, listed));
     }
 }
 
@@ -103,11 +116,9 @@ pub(crate) fn set_pin(state: &ReorderState) {
 
 /// What a finished drag asks for.
 pub(crate) struct Landed {
-    /// A new order, from the surface the drag ran over — of the tabs, or for
-    /// [`Surface::PinnedGroups`] of the pinned groups.
-    pub(crate) order: Option<Vec<usize>>,
-    /// The surface `order` is an order of.
-    pub(crate) surface: Option<Surface>,
+    /// A new order, from the surface the drag ran over, and what it is an
+    /// order of.
+    pub(crate) order: Option<(Vec<usize>, Listed)>,
     /// A tab to put in another group, from the group it was held over.
     pub(crate) regroup: Option<(TabId, Regroup)>,
     /// An auto group to pin, from its header being let go above the divider.
@@ -119,7 +130,6 @@ pub(crate) fn take_landed(state: &ReorderState) -> Landed {
     let Some(r) = state.borrow_mut().take() else {
         return Landed {
             order: None,
-            surface: None,
             regroup: None,
             pin: None,
         };
@@ -128,7 +138,6 @@ pub(crate) fn take_landed(state: &ReorderState) -> Landed {
     let regroup = r.regroup.into_inner();
     Landed {
         order: r.pending.into_inner(),
-        surface: Some(r.surface),
         regroup: r.tab.zip(regroup),
         pin,
     }
@@ -204,7 +213,7 @@ pub(crate) struct Reorder {
     grab: Point<Pixels>,
     prev: Cell<usize>,
     generation: Cell<usize>,
-    pending: RefCell<Option<Vec<usize>>>,
+    pending: RefCell<Option<(Vec<usize>, Listed)>>,
     /// The group this drag is being held over, when the pointer has left the
     /// group the tab came from.
     regroup: RefCell<Option<Regroup>>,
@@ -495,10 +504,11 @@ mod tests {
     fn pending_only_survives_the_frame_that_recorded_it() {
         let state: ReorderState = Rc::new(RefCell::new(Some(column(3, 30., 2., 0))));
         let mine = Surface::Strip;
+        let tabs = Listed::Tabs((0..3).map(|_| TabId::new()).collect());
 
         clear_pending(&state);
-        set_pending(&state, &mine, vec![1, 0, 2]);
-        set_pending(&state, &Surface::SidebarGroups, vec![2, 1, 0]);
+        set_pending(&state, &mine, vec![1, 0, 2], tabs.clone());
+        set_pending(&state, &Surface::SidebarGroups, vec![2, 1, 0], tabs.clone());
 
         clear_pending(&state);
         assert_eq!(take_landed(&state).order, None);
@@ -506,8 +516,8 @@ mod tests {
 
         *state.borrow_mut() = Some(column(3, 30., 2., 0));
         clear_pending(&state);
-        set_pending(&state, &mine, vec![1, 0, 2]);
-        assert_eq!(take_landed(&state).order, Some(vec![1, 0, 2]));
+        set_pending(&state, &mine, vec![1, 0, 2], tabs.clone());
+        assert_eq!(take_landed(&state).order, Some((vec![1, 0, 2], tabs)));
     }
 
     /// A group offered on one frame and not the next must not still be there
@@ -560,10 +570,10 @@ mod tests {
         assert_eq!(take_landed(&state).pin, Some(key));
     }
 
-    /// A finished drag says which surface its order is for: the pinned
-    /// headers' order is the list's, not the tabs'.
+    /// A finished drag says what its order is an order of: the pinned headers'
+    /// is the list's, not the tabs'.
     #[test]
-    fn a_landing_names_the_surface_its_order_is_for() {
+    fn a_landing_names_the_list_its_order_is_for() {
         let r = Reorder::new(
             Surface::PinnedGroups,
             0,
@@ -572,12 +582,16 @@ mod tests {
             px(2.),
             point(px(0.), px(0.)),
         );
+        let groups = Listed::PinnedGroups((0..3).map(|_| GroupId::new()).collect());
         let state: ReorderState = Rc::new(RefCell::new(Some(r)));
         clear_pending(&state);
-        set_pending(&state, &Surface::PinnedGroups, vec![1, 0, 2]);
-        let landed = take_landed(&state);
-        assert_eq!(landed.surface, Some(Surface::PinnedGroups));
-        assert_eq!(landed.order, Some(vec![1, 0, 2]));
+        set_pending(
+            &state,
+            &Surface::PinnedGroups,
+            vec![1, 0, 2],
+            groups.clone(),
+        );
+        assert_eq!(take_landed(&state).order, Some((vec![1, 0, 2], groups)));
     }
 
     /// Only an auto header can be pinned by dragging; a drag carrying

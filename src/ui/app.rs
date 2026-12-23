@@ -10323,12 +10323,12 @@ impl Render for Tty7App {
                 // The same for a header let go above the divider: it was
                 // carried there to be pinned, not to be reordered on the way.
                 self.pin_auto_group(key, cx);
-            } else if let Some(order) = landed.order {
-                match landed.surface {
-                    Some(crate::ui::reorder::Surface::PinnedGroups) => {
-                        self.apply_pinned_order(&order, cx)
-                    }
-                    _ => self.apply_tab_order(&order, cx),
+            } else if let Some((order, listed)) = landed.order {
+                // An order for a list that has changed since is dropped.
+                if listed == self.listed_tabs() {
+                    self.apply_tab_order(&order, cx);
+                } else if listed == self.listed_groups() {
+                    self.apply_pinned_order(&order, cx);
                 }
             }
             // Also what ends the pane drag, so it is taken whichever of the two
@@ -13526,22 +13526,34 @@ pub(crate) mod test_window {
     }
 
     /// Picks up what is at `from` and lets it go at `to`, with `meanwhile` run
-    /// just before that.
+    /// just before that. gpui's tests draw after every update, so all of it
+    /// happens in one, and a frame comes in between only if `drawn`.
     pub(crate) fn drag(
         vcx: &mut VisualTestContext,
         from: gpui::Point<gpui::Pixels>,
         to: gpui::Point<gpui::Pixels>,
-        meanwhile: impl FnOnce(&mut VisualTestContext),
+        drawn: bool,
+        meanwhile: impl FnOnce(&mut gpui::Window, &mut gpui::App),
     ) {
-        use gpui::{Modifiers, MouseButton, point, px};
+        use gpui::{InputEvent as _, Modifiers, MouseButton, MouseUpEvent, point, px};
         let held = Some(MouseButton::Left);
         vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
         vcx.simulate_mouse_move(from + point(px(4.), px(4.)), held, Modifiers::none());
         vcx.simulate_mouse_move(to, held, Modifiers::none());
         vcx.run_until_parked();
-        meanwhile(vcx);
-        vcx.run_until_parked();
-        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        vcx.update(|window, cx| {
+            meanwhile(window, cx);
+            if drawn {
+                window.draw(cx).clear();
+            }
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position: to,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
         vcx.run_until_parked();
     }
 

@@ -1043,7 +1043,8 @@ impl Tty7App {
                     .filter_map(|&ix| sections[ix].pinned())
                     .collect();
                 if let Some(order) = reordered_pinned(&all, &shown, p.from, p.target) {
-                    reorder::set_pending(&self.reorder, &Surface::PinnedGroups, order);
+                    let listed = self.listed_groups();
+                    reorder::set_pending(&self.reorder, &Surface::PinnedGroups, order, listed);
                 }
                 p.order.clone()
             }
@@ -1081,7 +1082,8 @@ impl Tty7App {
                 if let (Some(from), Some(to)) = (keyed_keys.get(p.from), keyed_keys.get(p.target))
                     && let Some(order) = regrouped_order(&keys, from, to)
                 {
-                    reorder::set_pending(&self.reorder, &Surface::SidebarGroups, order);
+                    let listed = self.listed_tabs();
+                    reorder::set_pending(&self.reorder, &Surface::SidebarGroups, order, listed);
                 }
                 p.order.clone()
             }
@@ -1903,6 +1905,7 @@ impl Tty7App {
                             &self.reorder,
                             &Surface::SidebarRows(group_key.clone()),
                             order,
+                            self.listed_tabs(),
                         );
                     }
                     p.order.clone()
@@ -3325,6 +3328,14 @@ impl Tty7App {
             tab.group.set(Some(id));
             self.save_session(cx);
         }
+    }
+
+    pub(crate) fn listed_tabs(&self) -> reorder::Listed {
+        reorder::Listed::Tabs(self.tabs.iter().map(|t| t.tree_id.get()).collect())
+    }
+
+    pub(crate) fn listed_groups(&self) -> reorder::Listed {
+        reorder::Listed::PinnedGroups(self.sidebar_groups.pinned.iter().map(|g| g.id).collect())
     }
 
     /// Put the pinned groups in `order` — indices into the list as it stands.
@@ -5882,7 +5893,7 @@ mod fold_tests {
         use tty7_core::core::machine::LayoutDelta;
 
         for pinned in [false, true] {
-            for moved_elsewhere in [false, true] {
+            for (moved_elsewhere, drawn) in [(false, true), (true, true), (true, false)] {
                 let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
                 app.update(&mut vcx, |app, cx| {
                     for (i, dir) in ["/w/a", "/w/b", "/w/c"].into_iter().enumerate() {
@@ -5916,8 +5927,8 @@ mod fold_tests {
                         gpui::point(slots[0].center().x, slots[0].top() - px(HEADER_HEIGHT / 2.));
                     (order(app), header, slots[2].bottom_right())
                 });
-                drag(&mut vcx, from, to, |vcx| {
-                    app.update_in(vcx, |app, window, cx| {
+                drag(&mut vcx, from, to, drawn, |window, cx| {
+                    app.update(cx, |app, cx| {
                         let delta = match pinned {
                             true => {
                                 let mut groups = app.sidebar_groups.clone();
@@ -5942,13 +5953,14 @@ mod fold_tests {
                 };
                 let now = now.map(|i: usize| was[i].clone());
                 app.update(&mut vcx, |app, _| {
-                    assert_eq!(order(app), now, "pinned {pinned}, {moved_elsewhere}");
+                    let case = format!("pinned {pinned}, {moved_elsewhere}, {drawn}");
+                    assert_eq!(order(app), now, "{case}");
                 });
             }
         }
     }
 
-    /// The menu that names a group can outlive it.
+    /// A menu that names a group, or a drag over one, can outlive it.
     #[gpui::test]
     fn moving_a_tab_to_a_deleted_group_leaves_it_where_it_is(cx: &mut TestAppContext) {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);

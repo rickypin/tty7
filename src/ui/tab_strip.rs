@@ -2339,7 +2339,12 @@ impl Tty7App {
         .filter(|p| reorder::dragged_tab(&self.reorder) == Some(self.tabs[p.from].tree_id.get()));
         let display: Vec<usize> = match &preview {
             Some(p) => {
-                reorder::set_pending(&self.reorder, &Surface::Strip, p.order.clone());
+                reorder::set_pending(
+                    &self.reorder,
+                    &Surface::Strip,
+                    p.order.clone(),
+                    self.listed_tabs(),
+                );
                 p.order.clone()
             }
             None => (0..self.tabs.len()).collect(),
@@ -3265,7 +3270,7 @@ mod tests {
         use crate::ui::app::test_window::{drag, harness_with_tabs};
 
         for bar in [TabBarPosition::Top, TabBarPosition::Left] {
-            for moved_elsewhere in [false, true] {
+            for (moved_elsewhere, drawn) in [(false, true), (true, true), (true, false)] {
                 let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
                 vcx.update(|_, cx| {
                     let mut cfg = cx.global::<Config>().clone();
@@ -3283,10 +3288,10 @@ mod tests {
                     };
                     (tab_ids(app), slots[0].center(), slots[2].bottom_right())
                 });
-                drag(&mut vcx, from, to, |vcx| {
+                drag(&mut vcx, from, to, drawn, |window, cx| {
                     let delta =
                         tty7_core::core::machine::LayoutDelta::TabMoved { tab: ids[0], to: 1 };
-                    app.update_in(vcx, |app, window, cx| {
+                    app.update(cx, |app, cx| {
                         if moved_elsewhere {
                             assert!(app.apply_layout_delta(&delta, window, cx));
                             cx.notify();
@@ -3299,7 +3304,8 @@ mod tests {
                     false => [ids[1], ids[2], ids[0]],
                 };
                 app.update(&mut vcx, |app, _| {
-                    assert_eq!(tab_ids(app), order, "{bar:?} bar, {moved_elsewhere}");
+                    let case = format!("{bar:?} bar, {moved_elsewhere}, {drawn}");
+                    assert_eq!(tab_ids(app), order, "{case}");
                 });
             }
         }
