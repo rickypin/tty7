@@ -1506,11 +1506,20 @@ static TEMP_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 /// The temp file a write to `path` goes through, the `n`th of this process.
 /// Named after `path`, but not after all of a long name: the file system takes
-/// 255 bytes at most, and a file with a name that long has to be saved too.
+/// 255 bytes at most, and a file with a name that long has to be saved too. A
+/// hash stands in for the rest, since a pid tells processes apart on one
+/// machine only, and a directory can be shared by several.
 fn temp_file_for(path: &std::path::Path, n: u64) -> PathBuf {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
-    let name = &name[..name.floor_char_boundary(200)];
+    let name = match name.len() {
+        ..=200 => name.to_string(),
+        _ => format!(
+            "{}{:016x}",
+            &name[..name.floor_char_boundary(184)],
+            crate::host::fnv1a64(name.as_bytes())
+        ),
+    };
     dir.join(format!(".{name}.tmp.{}.{n}", std::process::id()))
 }
 
@@ -2567,10 +2576,18 @@ mod tests {
     #[test]
     fn write_atomic_takes_a_name_as_long_as_there_can_be() {
         let dir = TestDir::new("atomic-long");
-        for name in ["a".repeat(255), "é".repeat(127)] {
+        let mut temp_files = std::collections::HashSet::new();
+        let long = "a".repeat(254);
+        for name in [
+            format!("{long}a"),
+            format!("{long}b"),
+            "é".repeat(127),
+            format!("a{}", "é".repeat(127)),
+        ] {
             let target = dir.path().join(name);
             write_atomic(&target, b"new").unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert!(temp_files.insert(temp_file_for(&target, 0)));
         }
     }
 
