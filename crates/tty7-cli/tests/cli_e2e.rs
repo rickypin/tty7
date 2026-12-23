@@ -1792,14 +1792,61 @@ fn worktree_new_sets_up_the_checkout_and_rm_takes_it_down(daemon: &Daemon) {
         "rm took the checkout from under its pane"
     );
     assert!(path.exists());
-    let removed = daemon.run_json(&[
+
+    let rm = [
         "worktree",
         "rm",
         "e2e-wt",
         "--repo",
         repo_arg,
         "--close-panes",
+    ];
+    // A repository of its own is in no snapshot. Refusing over it leaves the
+    // pane alone too.
+    let own = path.join("own");
+    git(&["init", "-q", own.to_str().unwrap()]);
+    let refused = daemon.run(&[&rm[..], &["--force"]].concat());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("own (a git"),
+        "{said}"
+    );
+    let listed = daemon.run_json(&["worktree", "ls", "--repo", repo_arg]);
+    assert_eq!(
+        listed["worktrees"][1]["panes"][0].as_u64(),
+        Some(pane),
+        "{listed}"
+    );
+    std::fs::remove_dir_all(own).unwrap();
+
+    // Nor does a change git was told not to look at, which shows only once
+    // the removal is under way.
+    let hidden = ".worktreeinclude";
+    let tracked = path.join(hidden);
+    let before = std::fs::read(&tracked).unwrap();
+    git(&[
+        "-C",
+        path.to_str().unwrap(),
+        "update-index",
+        "--skip-worktree",
+        hidden,
     ]);
+    std::fs::write(&tracked, "mine").unwrap();
+    let refused = daemon.run(&rm);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("uncommitted"),
+        "{said}"
+    );
+    let listed = daemon.run_json(&["worktree", "ls", "--repo", repo_arg]);
+    assert_eq!(
+        listed["worktrees"][1]["panes"][0].as_u64(),
+        Some(pane),
+        "{listed}"
+    );
+    std::fs::write(&tracked, before).unwrap();
+
+    let removed = daemon.run_json(&rm);
     assert_eq!(removed["snapshot"], "refs/tty7/trash/e2e-wt", "{removed}");
     assert!(!path.exists());
 }

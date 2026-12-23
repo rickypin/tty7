@@ -2238,7 +2238,15 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в refs/tty7/trash/{name}."
         }
-        L10nKey::AppWorktreeRemoveDetailClean => "Worktree закрытой вкладки по пути {path} чистый.",
+        L10nKey::AppWorktreeRemoveDetailClean => {
+            "В worktree закрытой вкладки по пути {path} нет незакоммиченных изменений."
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "Файлы, которые git игнорирует, удалятся вместе с ним и не сохранятся: {files}."
+        }
+        L10nKey::AppWorktreeKept => {
+            "Worktree «{branch}» оставлен: при удалении пропала бы работа, которую нельзя сохранить — {paths}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "Удалить worktree «{branch}»?",
         L10nKey::AppWorktreeDiscardAndRemove => "Отменить изменения и удалить",
         L10nKey::AppWorktreeRemove => "Удалить worktree",

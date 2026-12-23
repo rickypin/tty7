@@ -14,6 +14,12 @@ pub trait Sandbox {
         let _ = (target, link);
         None
     }
+
+    /// Makes a named pipe at `path`, with nobody at either end of it.
+    fn fifo(&self, path: &Path) -> Option<io::Result<()>> {
+        let _ = path;
+        None
+    }
 }
 
 #[macro_export]
@@ -37,6 +43,7 @@ macro_rules! for_each_host_case {
             read_file_roundtrips_bytes,
             read_file_over_max_bytes_errors,
             read_file_on_a_dir_errors,
+            read_file_refuses_what_is_not_a_regular_file,
             write_file_creates_and_overwrites,
             write_file_reports_its_own_metadata,
             write_file_to_missing_parent_errors,
@@ -67,6 +74,8 @@ macro_rules! for_each_host_case {
             search_content_reports_line_column_and_ranges,
             search_content_honours_gitignore_without_a_repo,
             search_content_skips_binary_and_oversized_files,
+            search_content_survives_a_gitignore_that_is_no_file,
+            search_content_reads_nested_and_whitelisting_gitignores,
             search_content_caps_and_says_so,
             search_content_options_change_what_matches,
             search_content_rejects_a_bad_expression,
@@ -402,6 +411,47 @@ pub fn read_file_on_a_dir_errors(h: &dyn Host, sb: &dyn Sandbox) {
     let d = h.join(sandbox, "adir");
     mkdir(h, &d);
     assert!(h.read_file(&d, 1024 * 1024).is_err());
+}
+
+/// A link in a cloned repository can point anywhere, and these are read without
+/// anybody asking for them by name (`.editorconfig`, `.worktreeinclude`).
+pub fn read_file_refuses_what_is_not_a_regular_file(h: &dyn Host, sb: &dyn Sandbox) {
+    let sandbox = sb.path();
+    // `/dev/null` goes first: a host that opens devices is caught on the one
+    // that ends, before it is given the one that does not.
+    for device in ["/dev/null", "/dev/zero"] {
+        let link = h.join(sandbox, &device.replace('/', "-"));
+        let Some(Ok(())) = sb.symlink(Path::new(device), &link) else {
+            return;
+        };
+        let err = h.read_file(&link, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{device}: {err}");
+    }
+
+    let pipe = h.join(sandbox, "pipe");
+    let Some(made) = sb.fifo(&pipe) else {
+        return;
+    };
+    made.unwrap();
+    let err = with_a_late_writer(&pipe, || h.read_file(&pipe, 1024)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// Runs `read`, and if it is still going after a while — waiting for somebody
+/// to write to `pipe` — opens the other end and closes it again. A host that
+/// waits then answers like one that read an empty file, and the case fails on
+/// that instead of hanging.
+fn with_a_late_writer<T>(pipe: &Path, read: impl FnOnce() -> T) -> T {
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let pipe = pipe.to_path_buf();
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(WATCH_TIMEOUT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = std::fs::OpenOptions::new().write(true).open(pipe);
+        }
+    });
+    let out = read();
+    drop(done);
+    out
 }
 
 pub fn write_file_creates_and_overwrites(h: &dyn Host, sb: &dyn Sandbox) {
@@ -1014,6 +1064,67 @@ pub fn search_content_skips_binary_and_oversized_files(h: &dyn Host, sb: &dyn Sa
         files,
         vec!["latin1.txt", "small.txt"],
         "binary and oversized files are stepped past; bad UTF-8 is not"
+    );
+}
+
+pub fn search_content_survives_a_gitignore_that_is_no_file(h: &dyn Host, sb: &dyn Sandbox) {
+    let sandbox = sb.path();
+    write(h, &h.join(sandbox, "top.txt"), "needle\n");
+    let sub = h.join(sandbox, "sub");
+    mkdir(h, &sub);
+    write(h, &h.join(&sub, "inner.txt"), "needle\n");
+    let pipe = h.join(&sub, ".gitignore");
+    let Some(made) = sb.fifo(&pipe) else {
+        return;
+    };
+    made.unwrap();
+
+    let started = Instant::now();
+    let found = with_a_late_writer(&pipe, || {
+        content(h, sandbox, text_query("needle"), ContentLimits::default())
+    });
+    assert!(
+        started.elapsed() < WATCH_TIMEOUT,
+        "the search waited for somebody to write to the pipe"
+    );
+    let mut files = hit_files(&found);
+    files.sort_unstable();
+    assert_eq!(files, vec!["inner.txt", "top.txt"]);
+}
+
+pub fn search_content_reads_nested_and_whitelisting_gitignores(h: &dyn Host, sb: &dyn Sandbox) {
+    let sandbox = sb.path();
+    // The mark some editors put in front is not part of the first pattern.
+    write(
+        h,
+        &h.join(sandbox, ".gitignore"),
+        "\u{feff}*.log\n/only-here.txt\nout/\n!.github\n",
+    );
+    write(h, &h.join(sandbox, "drop.log"), "needle\n");
+    write(h, &h.join(sandbox, "only-here.txt"), "needle\n");
+    write(h, &h.join(sandbox, ".hidden.txt"), "needle\n");
+    let github = h.join(sandbox, ".github");
+    mkdir(h, &github);
+    write(h, &h.join(&github, "ci.yml"), "needle\n");
+    write(h, &h.join(&github, ".dotted.yml"), "needle\n");
+    let sub = h.join(sandbox, "sub");
+    mkdir(h, &sub);
+    write(h, &h.join(&sub, ".gitignore"), "!keep.log\nout/\n");
+    write(h, &h.join(&sub, "keep.log"), "needle\n");
+    write(h, &h.join(&sub, "other.log"), "needle\n");
+    write(h, &h.join(&sub, "only-here.txt"), "needle\n");
+    let out = h.join(&sub, "out");
+    mkdir(h, &out);
+    write(h, &h.join(&out, "built.txt"), "needle\n");
+
+    let found = content(h, sandbox, text_query("needle"), ContentLimits::default());
+    let mut files = hit_files(&found);
+    files.sort_unstable();
+    assert_eq!(
+        files,
+        vec!["ci.yml", "keep.log", "only-here.txt"],
+        "the nearest rule wins, a leading slash holds a pattern to its own directory, \
+         and a dot-entry is searched only when a rule takes it back in"
     );
 }
 

@@ -483,6 +483,8 @@ pub(crate) mod test_support {
     /// config, so a fixture built with LF and read back is a fixture whose
     /// bytes depend on which machine ran the test. A developer's
     /// `status.showUntrackedFiles=no` would hide the files a test just wrote.
+    /// Code that has to see them all the same is tested with it set to `no`,
+    /// as in `core::worktree`: under these it would pass by luck.
     pub(crate) const PINS: [&str; 12] = [
         "-c",
         "user.name=tty7 test",

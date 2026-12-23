@@ -2012,7 +2012,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "The closed tab's worktree at {path} has uncommitted changes. They are saved to refs/tty7/trash/{name} before anything is deleted."
         }
-        L10nKey::AppWorktreeRemoveDetailClean => "The closed tab's worktree at {path} is clean.",
+        L10nKey::AppWorktreeRemoveDetailClean => {
+            "The closed tab's worktree at {path} has no uncommitted changes."
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "Files git ignores are deleted with it and are not saved: {files}."
+        }
+        L10nKey::AppWorktreeKept => {
+            "Kept worktree \"{branch}\": removing it would lose work that cannot be saved — {paths}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "Remove worktree \"{branch}\"?",
         L10nKey::AppWorktreeDiscardAndRemove => "Discard Changes & Remove",
         L10nKey::AppWorktreeRemove => "Remove Worktree",

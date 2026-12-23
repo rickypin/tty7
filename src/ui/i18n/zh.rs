@@ -1871,7 +1871,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash/{name}。"
         }
-        L10nKey::AppWorktreeRemoveDetailClean => "位于 {path} 的已关闭标签页的 worktree 是干净的。",
+        L10nKey::AppWorktreeRemoveDetailClean => {
+            "位于 {path} 的已关闭标签页的 worktree 没有未提交的变更。"
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "被 git 忽略的文件会一并删除，不会保存：{files}。"
+        }
+        L10nKey::AppWorktreeKept => "已保留 worktree“{branch}”：删除会丢失无法保存的内容 — {paths}",
         L10nKey::AppWorktreeRemoveTitle => "删除 worktree“{branch}”？",
         L10nKey::AppWorktreeDiscardAndRemove => "放弃变更并删除",
         L10nKey::AppWorktreeRemove => "删除 worktree",
