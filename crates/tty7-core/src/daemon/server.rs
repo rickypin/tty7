@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind};
@@ -30,6 +31,10 @@ struct Registry {
     leaving: Mutex<usize>,
     /// Woken when the last of them is done with.
     none_leaving: Condvar,
+    /// How many times a wait for them has looked at that number: for a test
+    /// to know how far a wait on another thread has come.
+    #[cfg(test)]
+    looks: AtomicU64,
     next_id: AtomicU64,
     /// Virtual-session registry attached by the daemon startup once the
     /// machine tree exists; hook child routing writes through it.
@@ -42,6 +47,8 @@ impl Registry {
             panes: Mutex::new(HashMap::new()),
             leaving: Mutex::new(0),
             none_leaving: Condvar::new(),
+            #[cfg(test)]
+            looks: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             sessions: OnceLock::new(),
         }
@@ -113,8 +120,8 @@ impl Registry {
 
     /// Takes a pane out of the map, to be closed or let go of by the caller.
     fn remove(&self, id: u64) -> Option<Leaving<'_>> {
-        // Counted before it is out of the map, so that a stop finds it in one
-        // place or the other.
+        // Counted before it is out of the map, so that a stop or a handoff
+        // finds it in one place or the other ([`Self::settled`]).
         *self.leaving() += 1;
         let counted = Counted(self);
         let pane = self.map().remove(&id)?;
@@ -131,23 +138,45 @@ impl Registry {
     }
 
     /// Waits, before this process ends or becomes another, for the panes that
-    /// have left the map to be closed; for [`LEAVING_LIMIT`] at most.
+    /// have left the map to be closed; until `until` at most.
     ///
     /// A shell is hung up, given a moment, and killed if it is still there
     /// then, and only after that do its commands go back to the history file
     /// they belong in. Nobody would do the rest of it for a pane that is no
     /// longer in the map: a shell that ignores its hangup would outlive its
     /// pane, and what was typed in the pane would be lost.
-    fn await_leaving(&self) {
+    fn await_leaving(&self, until: Instant) {
+        let limit = until.saturating_duration_since(Instant::now());
         let (left, _) = self
             .none_leaving
-            .wait_timeout_while(self.leaving(), LEAVING_LIMIT, |left| *left > 0)
+            .wait_timeout_while(self.leaving(), limit, |left| {
+                #[cfg(test)]
+                self.looks.fetch_add(1, Ordering::SeqCst);
+                *left > 0
+            })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *left > 0 {
             log::warn!(
                 "{} panes are still being closed; not waiting for them",
                 *left
             );
+        }
+    }
+
+    /// The panes in the map at a moment when none that has left it is still
+    /// being closed: each pane there was is among these, or closed. That
+    /// moment is waited for, for [`LEAVING_LIMIT`] at most.
+    #[cfg(unix)]
+    fn settled(&self) -> Vec<Arc<DaemonPane>> {
+        let until = Instant::now() + LEAVING_LIMIT;
+        loop {
+            self.await_leaving(until);
+            // A close can begin between the wait and this. With the map held
+            // it cannot take its pane out, and one that has is counted.
+            let map = self.map();
+            if *self.leaving() == 0 || Instant::now() >= until {
+                return map.values().cloned().collect();
+            }
         }
     }
 
@@ -177,7 +206,7 @@ impl Registry {
             let _ = thread.join();
         }
         // And those somebody had begun to close just before.
-        self.await_leaving();
+        self.await_leaving(Instant::now() + LEAVING_LIMIT);
     }
 
     fn all(&self) -> Vec<Arc<DaemonPane>> {
@@ -988,12 +1017,12 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     }
 
     // A pane somebody is closing right now is in neither image's hands: this
-    // one stops at the exec, and the new one is not told of it. Waited for
-    // while this is not a handoff yet, since the wait can take seconds: a
-    // SIGTERM that comes meanwhile is acted on at once. And before the panes
-    // are asked (`ready_crossing`), so that one opened during the wait is
-    // carried like the others.
-    registry.await_leaving();
+    // one stops at the exec, and the new one is not told of it. So its close
+    // is waited for, and the panes to carry are those open when the wait is
+    // over, one opened during it included. All that while this is not a
+    // handoff yet, since the wait can take seconds: a SIGTERM that comes
+    // meanwhile is acted on at once.
+    let panes = registry.settled();
 
     // Before anything is closed: a stop running beside this would leave the
     // new image adopting panes it had already hung up. Held until this
@@ -1028,7 +1057,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     let Crossing {
         carried,
         pinned: _pinned,
-    } = match ready_crossing(registry) {
+    } = match ready_crossing(registry, panes) {
         Ok(crossing) => crossing,
         Err(why) => return anyhow::anyhow!("cannot hand off: {why}"),
     };
@@ -1071,7 +1100,7 @@ struct Crossing {
     pinned: Vec<Arc<DaemonPane>>,
 }
 
-/// Readies the panes for a handoff: carries each across, or closes it before
+/// Readies `panes` for a handoff: carries each across, or closes it before
 /// the exec ([`DaemonPane::carry`]). Every pane is asked before any is closed,
 /// so a broken pane, which a handoff can neither carry nor close unasked,
 /// refuses the whole handoff with nothing closed yet; the refusal names every
@@ -1079,18 +1108,18 @@ struct Crossing {
 /// native-SSH pane listed ahead of a broken one was hung up, and the handoff
 /// then panicked on the broken one, leaving the daemon on its old build.
 ///
-/// The panes asked are those open at that moment. One opened later is neither
-/// carried nor closed, and the exec ends it; one whose close begins later is
-/// carried, and the exec cuts its close short.
+/// `panes` are those that were open a moment ago ([`Registry::settled`]). One
+/// opened since is neither carried nor closed, and the exec ends it; one whose
+/// close has begun since is carried, and the exec cuts its close short.
 #[cfg(unix)]
-fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
+fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Crossing, String> {
     let mut crossing = Crossing {
         carried: Vec::new(),
         pinned: Vec::new(),
     };
     let mut closing = Vec::new();
     let mut broken = Vec::new();
-    for pane in registry.all() {
+    for pane in panes {
         match pane.carry() {
             Ok(Some(carried)) => {
                 crossing.carried.push(carried);
@@ -2298,12 +2327,19 @@ mod tests {
         script_pane(id, "exec cat")
     }
 
-    /// [`cat_pane`], running `script` instead.
+    /// Has this process keep its files, stored screens among them, in the
+    /// directory the scrollback tests pin, rather than in the user's own.
     #[cfg(unix)]
-    fn script_pane(id: u64, script: &str) -> Arc<DaemonPane> {
+    fn pin_test_dir() {
         let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::core::config::set_config_dir(dir);
+    }
+
+    /// [`cat_pane`], running `script` instead.
+    #[cfg(unix)]
+    fn script_pane(id: u64, script: &str) -> Arc<DaemonPane> {
+        pin_test_dir();
         DaemonPane::spawn(
             id,
             Some(std::path::PathBuf::from("/")),
@@ -2682,11 +2718,49 @@ mod tests {
         // Without its terminal it cannot cross, as a native-SSH pane cannot.
         let _terminal = pane.uncarriable_for_test();
 
-        ready_crossing(&reg).expect("the handoff goes ahead");
+        ready_crossing(&reg, reg.all()).expect("the handoff goes ahead");
 
         assert!(reg.get(id).is_none());
         assert_eq!(heard(&on_pane.controller), Heard::Eof);
         assert_eq!(heard(&on_pane.observer), Heard::Eof);
+    }
+
+    /// Waits until a wait for the panes being closed has looked `looks` times
+    /// whether there are any, or `waiting`, which is to do that, is over.
+    #[cfg(unix)]
+    fn await_looks<T>(reg: &Registry, looks: u64, waiting: &std::thread::JoinHandle<T>) {
+        let there = || reg.looks.load(Ordering::SeqCst) >= looks || waiting.is_finished();
+        assert!(holds_within(std::time::Duration::from_secs(20), there));
+    }
+
+    /// A close that begins when a handoff has just seen that there is none to
+    /// wait for: its pane is out of the map before the handoff has looked
+    /// there. The handoff waits for it after all.
+    #[cfg(unix)]
+    #[test]
+    fn a_close_that_begins_as_the_wait_for_closes_ends_is_waited_for() {
+        let reg = Arc::new(Registry::new());
+        let id = 90_896;
+        reg.insert(cat_pane(id));
+        let mut map = reg.map();
+        let settling = std::thread::spawn({
+            let reg = reg.clone();
+            move || reg.settled().len()
+        });
+        await_looks(&reg, 1, &settling);
+        // What `Registry::remove` does, which would wait for the map.
+        *reg.leaving() += 1;
+        let leaving = Leaving {
+            pane: map.remove(&id).expect("the pane"),
+            _counted: Counted(&reg),
+        };
+        drop(map);
+
+        await_looks(&reg, 2, &settling);
+        assert!(!settling.is_finished(), "nobody waits for the close");
+        leaving.close();
+        drop(leaving);
+        assert_eq!(settling.join().expect("the panes"), 0);
     }
 
     /// A handoff waits for a pane that is being closed before it is one, so a
@@ -2707,16 +2781,15 @@ mod tests {
             pane
         };
         reg.insert(broken(open_id));
+        let opened = broken(opened_id);
         let handing_over = std::thread::spawn({
             let reg = reg.clone();
             move || hand_over(&reg, std::path::Path::new("/bin/sh")).to_string()
         });
-        // Time enough to get to the wait. Too little only makes this pass
-        // without having tried anything.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        await_looks(&reg, 1, &handing_over);
         let under_way = crate::daemon::ending::begin_handoff().err();
         let refused_early = handing_over.is_finished();
-        reg.insert(broken(opened_id));
+        reg.insert(opened);
         closing.close();
         drop(closing);
 
@@ -2736,7 +2809,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_run_whose_pane_is_put_to_sleep_leaves_the_stored_screen() {
+        pin_test_dir();
         let reg = Arc::new(Registry::new());
+        // The shared directory's first ids are other tests'.
+        reg.claim_ids_past(90_897);
         let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
@@ -3285,7 +3361,7 @@ mod tests {
         broken.break_for_test();
         // Broken without a terminal handle: refused all the same.
         bare_broken.break_for_test();
-        let why = ready_crossing(&reg)
+        let why = ready_crossing(&reg, reg.all())
             .err()
             .expect("broken panes refuse the handoff");
         assert!(
@@ -3314,8 +3390,8 @@ mod tests {
 
         kill_pane(&reg, broken_id);
         kill_pane(&reg, bare_broken_id);
-        let crossing =
-            ready_crossing(&reg).expect("with the broken panes closed, the handoff goes ahead");
+        let crossing = ready_crossing(&reg, reg.all())
+            .expect("with the broken panes closed, the handoff goes ahead");
         let carried: Vec<(u64, i32)> = crossing
             .carried
             .iter()
@@ -4065,9 +4141,7 @@ mod tests {
     /// tests pin. See [`crate::daemon::pane::a_pane_printing_queries_that_never_reads`].
     #[cfg(unix)]
     fn querying_pane(id: u64) -> Arc<DaemonPane> {
-        let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::core::config::set_config_dir(dir);
+        pin_test_dir();
         crate::daemon::pane::a_pane_printing_queries_that_never_reads(
             id,
             crate::daemon::pane::KITTY_PROBE,
