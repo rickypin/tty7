@@ -26,8 +26,11 @@ thread_local! {
 }
 
 /// `read`, which reads what is not there to be read again. Each thing left out
-/// of it is a warning in the log, which is all that remains of it. A message
-/// is not worth one: the next may be the same, and nothing is lost by it.
+/// of it is a warning in the log. A message is not worth one: the next may be
+/// the same, and nothing is lost by it.
+///
+/// The warning says why, and not what it was: that can be the command line of
+/// an agent, with a token in it.
 pub fn for_good<T>(read: impl FnOnce() -> T) -> T {
     FOR_GOOD.set(true);
     let done = read();
@@ -40,8 +43,8 @@ pub fn read<T: DeserializeOwned>(value: Value) -> Option<T> {
     match T::deserialize(&value) {
         Ok(read) => Some(read),
         Err(e) if FOR_GOOD.get() => {
-            let start: String = value.to_string().chars().take(200).collect();
-            log::warn!("left out what this build cannot read ({e}): {start}");
+            let why: String = e.to_string().chars().take(200).collect();
+            log::warn!("left out for good what this build cannot read: {why}");
             None
         }
         Err(e) => {

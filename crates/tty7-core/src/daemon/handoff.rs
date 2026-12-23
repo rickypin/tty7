@@ -710,9 +710,9 @@ mod tests {
     fn a_pane_whose_record_does_not_parse_costs_no_other() {
         let (terminal, program) = terminal();
         let panes = [
-            carried(7, 31, b"first pane"),
+            carried(7, 90_031, b"first pane"),
             carried(8, terminal, b"lost"),
-            carried(9, 32, b"last pane"),
+            carried(9, 90_032, b"last pane"),
         ];
         let adopted = cross_as(&panes, |manifest| {
             manifest["panes"][1]["size"] = "huge".into();
@@ -761,7 +761,7 @@ mod tests {
             carried(7, terminal, b"first pane"),
             carried(8, terminal, b"claims the first one's"),
             carried(9, file.as_raw_fd(), b"claims no terminal"),
-            carried(10, 32, b"has no terminal to claim"),
+            carried(10, 90_032, b"has no terminal to claim"),
         ];
         let adopted = cross_as(&panes, |manifest| {
             for lost in 1..4 {
