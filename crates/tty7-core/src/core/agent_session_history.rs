@@ -18,6 +18,7 @@ use crate::core::agent_session::{
     AgentSessionId, AgentSessionLogEntry, MAX_AGENT_SESSION_LOG_ENTRIES,
     normalize_agent_session_event,
 };
+use crate::core::regular_file;
 
 pub const HISTORY_DIR_NAME: &str = "agent-session-history";
 pub const HISTORY_FILE_SUFFIX: &str = ".jsonl";
@@ -271,7 +272,7 @@ impl AgentSessionHistoryStore {
                 "agent session history file exceeds the configured cap",
             ));
         }
-        let bytes = std::fs::read(&path)?;
+        let bytes = regular_file::read(&path, self.settings.max_bytes_per_session as u64)?;
         let mut out = Vec::new();
         for line in bytes.split(|b| *b == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -319,7 +320,9 @@ impl AgentSessionHistoryStore {
                 None => true,
                 Some(AgentSessionHistoryState::Active) => false,
                 Some(AgentSessionHistoryState::Terminal { since_ms }) => {
-                    let last_at = last_entry_at_ms(&path).unwrap_or(*since_ms);
+                    let last_at =
+                        last_entry_at_ms(&path, self.settings.max_bytes_per_session as u64)
+                            .unwrap_or(*since_ms);
                     let reference = (*since_ms).max(last_at);
                     now_ms >= reference.saturating_add(ttl_ms)
                 }
@@ -410,8 +413,8 @@ fn encode_entries(
     out
 }
 
-fn last_entry_at_ms(path: &Path) -> Option<u64> {
-    let bytes = std::fs::read(path).ok()?;
+fn last_entry_at_ms(path: &Path, max_bytes: u64) -> Option<u64> {
+    let bytes = regular_file::read(path, max_bytes).ok()?;
     bytes
         .split(|b| *b == b'\n')
         .rev()

@@ -289,6 +289,11 @@ pub trait Host: Send + Sync + 'static {
         self.stat(p).is_ok()
     }
 
+    /// The whole of the file at `p`, following symlinks, and
+    /// [`io::ErrorKind::FileTooLarge`] rather than a part of it when it holds
+    /// more than `max_bytes`. Much of what is read this way was found in a
+    /// repository rather than named by the user, so a pipe or a device must
+    /// not be waited on or read without end.
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>>;
 
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf>;

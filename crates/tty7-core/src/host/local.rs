@@ -9,6 +9,7 @@ use notify::{RecursiveMode, Watcher};
 
 use crate::core::git;
 use crate::core::gitignore::GitignoreChain;
+use crate::core::regular_file;
 use crate::host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, MTime, Meta, Output,
     SearchHit, SharedHost, ShellInventory, WatchHandle, WatchSub, guard_off_ui,
@@ -161,24 +162,7 @@ impl Host for LocalHost {
 
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         guard_off_ui();
-        let md = fs::metadata(p)?;
-        if md.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                format!("{} is a directory", p.display()),
-            ));
-        }
-        if md.len() > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!(
-                    "{} is {} bytes, over the {max_bytes} limit",
-                    p.display(),
-                    md.len()
-                ),
-            ));
-        }
-        fs::read(p)
+        regular_file::read(p, max_bytes)
     }
 
     /// The real path behind `p`, in the spelling the rest of tty7 keys by.
@@ -863,6 +847,17 @@ mod tests {
                 None
             }
         }
+
+        #[cfg(unix)]
+        fn fifo(&self, path: &Path) -> Option<io::Result<()>> {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a valid C string that outlives the call.
+            Some(match unsafe { libc::mkfifo(path.as_ptr(), 0o600) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            })
+        }
     }
 
     fn sandbox() -> (SharedHost, TempSandbox) {
@@ -873,6 +868,22 @@ mod tests {
     }
 
     crate::host_conformance_suite!(local, sandbox);
+
+    /// procfs reports a length of 0 for files that have content, so a length
+    /// can neither rule them out nor stand in for the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_reports_no_length_is_read_and_still_limited() {
+        let (h, _tmp) = sandbox();
+        let status = Path::new("/proc/self/status");
+        assert_eq!(h.stat(status).unwrap().len, 0);
+
+        let whole = h.read_file(status, 64 * 1024).unwrap();
+        assert!(whole.starts_with(b"Name:"), "{} bytes", whole.len());
+
+        let err = h.read_file(status, 16).map(|b| b.len()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge, "{err}");
+    }
 
     #[test]
     fn wsl_shares_are_polled_and_nothing_else_is() {
