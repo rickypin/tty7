@@ -791,6 +791,11 @@ const EXIT_CODE_PROBE_WINDOW: Duration = Duration::from_millis(500);
 
 const EXIT_CODE_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How long closing a pane waits for the last of its output, so that the
+/// clients told of the exit have it first. Whoever closed the pane is waiting
+/// too, so it stays short.
+const CLOSE_OUTPUT_WINDOW: Duration = Duration::from_millis(500);
+
 /// How long a shell this image did not start is given to act on a hangup
 /// before it is killed: what `portable-pty` gives one it started.
 #[cfg(unix)]
@@ -1287,7 +1292,8 @@ pub struct DaemonPane {
     /// native-SSH channel writer, and writes what everyone else queues. See
     /// [`input`].
     input: PaneInput,
-    /// Set during teardown so the reader doesn't emit a spurious exit.
+    /// Set once the pane is hung up, so the reader doesn't report an exit that
+    /// was asked for. [`DaemonPane::close`] is what tells the clients of one.
     shutting_down: Arc<AtomicBool>,
     state: Arc<Mutex<PaneState>>,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -2786,11 +2792,7 @@ impl DaemonPane {
             Err(poisoned) => (poisoned.into_inner(), true),
         };
         if broken || st.subscriber_epoch == epoch {
-            // Its gate is let go of too, waking a reader parked on it.
-            if let Some(ctl) = st.subscriber.take() {
-                ctl.gate.reset();
-            }
-            set_clipboard_permission(&mut st, false);
+            let_go_of_controller(&mut st);
         }
         !st.alive && st.subscriber.is_none()
     }
@@ -3566,12 +3568,86 @@ impl DaemonPane {
         (segments, st.osc_title.clone(), st.ring.appended)
     }
 
+    /// Stops the pane, and tells the clients on it nothing: for a daemon that
+    /// is stopping. Their connections end with it, and what they do then is
+    /// ask the next daemon for the pane.
     pub fn kill(&self) {
         self.hangup();
     }
 
+    /// Stops a pane that its daemon outlives, and sees that the clients still
+    /// on it do not wait for good. Nothing else would: a pane that was stopped
+    /// reports no exit ([`DeathReporter::report`]).
+    ///
+    /// `tty7 run`, and whoever watches the pane (`tty7 exec`, a phone), hear
+    /// that it exited. A window's stream ends without that. To a window an
+    /// exit says that the shell ended of itself, and it takes the pane out of
+    /// its layout; here somebody closed the pane, and what becomes of the
+    /// layout is theirs to say: a tab put to sleep keeps its panes in it.
+    pub fn close(&self) {
+        self.hangup();
+        self.await_last_output();
+        let code = self.reaped_exit_code();
+        let mut st = even_if_broken(&self.state);
+        // Dead to whoever comes to it from here on too: one that looked it up
+        // before it left the registry is told by its replay.
+        if st.alive {
+            st.alive = false;
+            st.exit_code = code;
+        }
+        if st.subscriber.as_ref().is_some_and(|ctl| !ctl.may_stall) {
+            let_go_of_controller(&mut st);
+        }
+        // The streams of those told stay open, as after any exit. They hang up
+        // themselves, and say so on the stream first; on one already closed,
+        // that write is a SIGPIPE, which ends the CLI with nothing reported.
+        let code = st.exit_code;
+        notify(&mut st, DaemonMsg::Exited { code });
+    }
+
+    /// Stops a pane a handoff cannot carry, and lets the clients on it go
+    /// without a word of an exit: their streams end, as the exec ends them
+    /// all, and they ask the new image for the pane. They are let go here,
+    /// and not left to the exec, because it may not happen.
+    #[cfg(unix)]
+    pub fn leave_behind(&self) {
+        self.hangup();
+        let mut st = even_if_broken(&self.state);
+        let_go_of_controller(&mut st);
+        st.observers.clear();
+    }
+
+    /// Waits, on a pane just hung up that somebody is to be told the exit of,
+    /// for its reader to pass on the last of the output and mark the pane
+    /// dead. For [`CLOSE_OUTPUT_WINDOW`] at most: a process that outlived the
+    /// shell and still has the terminal open keeps the reader from its end,
+    /// and so does a `tty7 run` that has stopped reading.
+    fn await_last_output(&self) {
+        let deadline = std::time::Instant::now() + CLOSE_OUTPUT_WINDOW;
+        let done = || {
+            let st = even_if_broken(&self.state);
+            let followed =
+                st.subscriber.as_ref().is_some_and(|ctl| ctl.may_stall) || !st.observers.is_empty();
+            !st.alive || !followed
+        };
+        while !done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(EXIT_CODE_PROBE_INTERVAL);
+        }
+    }
+
+    /// The shell's exit code, if it is known already.
+    fn reaped_exit_code(&self) -> Option<i32> {
+        let mut child = self.pty()?.child.try_lock().ok()?;
+        let status = child.try_wait().ok()??;
+        Some(status.exit_code() as i32)
+    }
+
+    /// Hangs the shell up, once: after that its pid may be another process's,
+    /// and `Drop`, which hangs up a pane nobody closed, can come long after.
     fn hangup(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
         // Nothing more goes in, and input still waiting is answered as dropped.
         self.input.close();
         match &self.backend {
@@ -4328,6 +4404,16 @@ fn attach_subscriber(st: &mut PaneState, subscriber: Sender<DaemonMsg>) -> u64 {
 /// other pane is exactly as permitted as the client controlling it says.
 fn set_clipboard_permission(st: &mut PaneState, controller_says: bool) {
     st.allow_remote_clipboard_write = st.clipboard_write_from_spec.unwrap_or(controller_says);
+}
+
+/// Drops the controller's sender, which ends its stream once its writer has
+/// put out what it had queued. Its gate is let go of too, waking a reader
+/// parked on it.
+fn let_go_of_controller(st: &mut PaneState) {
+    if let Some(ctl) = st.subscriber.take() {
+        ctl.gate.reset();
+    }
+    set_clipboard_permission(st, false);
 }
 
 /// The new controller's gate is a new one, and starts from what its replay
@@ -5657,6 +5743,82 @@ mod tests {
         assert!(err.to_string().contains("the pane has ended"), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(pane.queue_input(b"more").is_err());
+    }
+
+    /// A shell that counts how often it is asked to die.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Counted {
+        shell: Box<dyn Child + Send + Sync>,
+        kills: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(unix)]
+    impl portable_pty::Child for Counted {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            self.shell.try_wait()
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            self.shell.wait()
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            self.shell.process_id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl portable_pty::ChildKiller for Counted {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            self.shell.kill()
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            self.shell.clone_killer()
+        }
+    }
+
+    /// A pane outlives its close for as long as a client stays connected to
+    /// it. By the time it is dropped its shell is long reaped, and the shell's
+    /// pid may be another process's: that one is not signalled.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_pane_does_not_signal_its_shell_again_when_dropped() {
+        let pane = DaemonPane::spawn(
+            91_201,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec sleep 60".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut child = pane.pty().expect("a pty pane").child.lock().unwrap();
+            let shell = std::mem::replace(
+                &mut *child,
+                Box::new(AdoptedChild::new(pane.shell_pid_for_test().expect("a pid"))),
+            );
+            *child = Box::new(Counted {
+                shell,
+                kills: kills.clone(),
+            });
+        }
+
+        pane.close();
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        drop(pane);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
     }
 
     #[test]

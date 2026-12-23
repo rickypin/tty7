@@ -116,6 +116,10 @@ fn main() {
             exec_refuses_a_pane_with_no_prompt_marks,
         ),
         (
+            "run_and_exec_end_when_their_pane_is_closed",
+            run_and_exec_end_when_their_pane_is_closed,
+        ),
+        (
             "send_stdin_delivers_bytes_it_never_echoes",
             send_stdin_delivers_bytes_it_never_echoes,
         ),
@@ -1598,6 +1602,95 @@ fn exec_refuses_a_pane_with_no_prompt_marks(daemon: &Daemon) {
     // Refused before typing: nothing reached the pane.
     let seen = daemon.run_ok(&["capture", &format!("%{pane}"), "--scrollback"]);
     assert!(!seen.contains("never"), "{seen:?}");
+}
+
+/// `tty7 args` started, its output kept for [`ended`].
+fn start(daemon: &Daemon, args: &[&str]) -> Child {
+    daemon
+        .cli(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("could not run tty7 {args:?}: {e}"))
+}
+
+/// What `child` came to, once the pane it was following has been closed.
+fn ended(mut child: Child, what: &str) -> Output {
+    let deadline = Instant::now() + CLOSE_WITHIN;
+    while child.try_wait().expect("ask after tty7").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} still waits {CLOSE_WITHIN:?} after its pane was closed");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().expect("tty7's output")
+}
+
+/// Both follow a command in a pane until it is over. The pane being closed
+/// under them, by a window or by `tty7 pane close`, is over too: before,
+/// neither heard of it, and both waited for good.
+fn run_and_exec_end_when_their_pane_is_closed(daemon: &Daemon) {
+    let listed = || -> Vec<u64> {
+        daemon.run_json(&["pane", "ls", "--all"])["panes"]
+            .as_array()
+            .expect("pane ls --json lists panes")
+            .iter()
+            .filter_map(|p| p["pane"].as_u64())
+            .collect()
+    };
+    let before = listed();
+    let command = one_shot(if cfg!(windows) {
+        "ping -n 600 127.0.0.1"
+    } else {
+        "sleep 600"
+    });
+    let mut args: Vec<&str> = vec!["run", "--json", "--"];
+    args.extend(command.iter().map(String::as_str));
+    let run = start(daemon, &args);
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    let pane = loop {
+        if let Some(new) = listed().into_iter().find(|p| !before.contains(p)) {
+            break new;
+        }
+        assert!(Instant::now() < deadline, "run never opened its pane");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    daemon.run_ok(&["pane", "close", &format!("%{pane}")]);
+    let out = ended(run, "run");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "run fails with the code of its command: {out:?}",
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("run --json prints JSON");
+    assert_eq!(json["pane"], pane, "{json}");
+
+    // `exec` needs a shell with prompt marks; see
+    // `exec_returns_the_commands_output_and_exit_code`.
+    if cfg!(windows) {
+        return;
+    }
+    let created = daemon.run_json(&["new", &workdir()]);
+    let pane = created["pane"].as_u64().expect("new prints the pane id");
+    let address = format!("%{pane}");
+    await_prompt(daemon, &address);
+    let exec = start(daemon, &["exec", &address, "--json", "--", "sleep", "600"]);
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    while daemon.run_json(&["procs", &address])["context"]["at_prompt"] != false {
+        assert!(Instant::now() < deadline, "exec never typed its command");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    daemon.run_ok(&["pane", "close", &address]);
+    let out = ended(exec, "exec");
+    assert_eq!(out.status.code(), Some(1), "exec reports it: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("exited before its shell"), "{stderr}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("exec --json prints JSON");
+    assert_eq!(json["pane_exited"], true, "{json}");
 }
 
 fn send_via_stdin(daemon: &Daemon, args: &[&str], input: &[u8]) -> Output {

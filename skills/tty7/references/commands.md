@@ -81,6 +81,8 @@ the child, so `tty7 run -- cargo test --keep` passes `--keep` to cargo.
   silent fallback.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — `pane ls --all`.
+- Closing its pane, from a window or with `pane close`, stops the command and
+  ends `run`, with the code the command was stopped with.
 
 JSON: `{"pane","exit","exit_code_known","kept"}`, printed **after** the streamed
 output. The combined stream is not valid JSON; read the last line.
@@ -110,6 +112,9 @@ carries the exit code). Refused, with nothing typed:
 |---|---|
 | `--timeout SECS` | Give up after SECS, exit 124. The command is left running; `send %N --key C-c` stops it. With no timeout it waits for as long as the command runs |
 | `--raw` | The output as the pane received it, escapes intact. By default it is replayed through a terminal to text, the way `capture --plain` reads it — which also erases zsh's PROMPT_SP, drawn before the finish mark |
+
+If the pane is closed, or its shell exits, before the prompt is back, `exec`
+exits 1 with `"pane_exited": true`.
 
 A line the shell never starts — an unclosed quote waiting on a continuation
 prompt — never finishes; the timeout message says that is the likely cause.

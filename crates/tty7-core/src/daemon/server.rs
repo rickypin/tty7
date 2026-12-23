@@ -591,9 +591,11 @@ fn takes_the_place_of(registry: &Registry, dead: u64) -> bool {
 /// A stored screen exists so a pane can survive a death nobody chose. A pane
 /// the user closed is not that; keeping its output on disk afterwards would
 /// only be a way for it to turn up in some later restore.
+///
+/// [`DaemonPane::close`] sees to the clients still on it.
 fn kill_pane(registry: &Registry, pane_id: u64) {
     if let Some(pane) = registry.remove(pane_id) {
-        pane.kill();
+        pane.close();
     }
     crate::daemon::scrollback::forget(pane_id);
 }
@@ -619,7 +621,7 @@ fn hibernate_pane(registry: &Registry, pane_id: u64) {
             "pane {pane_id} sleeps without its last screen stored ({e}); it wakes to the one stored before, if any"
         );
     }
-    pane.kill();
+    pane.close();
 }
 
 fn ssh_connection_for(
@@ -1028,7 +1030,10 @@ fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
         // would. Hanging it up here means the far end sees a close rather
         // than a connection that has stopped answering.
         log::info!("pane {id} cannot cross a handoff; closing it");
-        kill_pane(registry, id);
+        if let Some(pane) = registry.remove(id) {
+            pane.leave_behind();
+        }
+        crate::daemon::scrollback::forget(id);
     }
     Ok(crossing)
 }
@@ -2317,6 +2322,157 @@ mod tests {
             took < std::time::Duration::from_secs(2),
             "closing the panes took {took:?}"
         );
+    }
+
+    /// The streams of two clients on a pane: its controller, which is a window
+    /// or a `tty7 run`, and one that watches it.
+    #[cfg(unix)]
+    struct OnPane {
+        controller: mpsc::Receiver<DaemonMsg>,
+        observer: mpsc::Receiver<DaemonMsg>,
+    }
+
+    #[cfg(unix)]
+    impl OnPane {
+        fn new(pane: &DaemonPane, is_run: bool) -> Self {
+            let (tx, controller) = mpsc::channel();
+            pane.attach_with_permissions(tx, false, is_run);
+            let (tx, observer) = mpsc::channel();
+            pane.observe(tx, Arc::new(crate::daemon::pane::OutputGate::new()));
+            Self {
+                controller,
+                observer,
+            }
+        }
+    }
+
+    /// What a stream came to, once nothing has come on it for half a second.
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Heard {
+        Exited,
+        Eof,
+        Nothing,
+    }
+
+    #[cfg(unix)]
+    fn heard(rx: &mpsc::Receiver<DaemonMsg>) -> Heard {
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(DaemonMsg::Exited { .. }) => return Heard::Exited,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Heard::Eof,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Heard::Nothing,
+            }
+        }
+    }
+
+    /// Nobody goes on waiting on a pane that is closed, or put to sleep with
+    /// its tab. Those that follow the program in it are told it exited. A
+    /// window is not, and its stream ends: told of an exit, it would take the
+    /// pane out of its layout, and a tab put to sleep still has it there.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_closed_or_put_to_sleep_leaves_no_client_waiting() {
+        let reg = Registry::new();
+        let stops: [(&str, fn(&Registry, u64)); 2] =
+            [("closed", kill_pane), ("put to sleep", hibernate_pane)];
+        for (n, (how, stop)) in stops.into_iter().enumerate() {
+            let id = 90_821 + 2 * n as u64;
+            // Held here as the threads of its clients' connections hold it.
+            let (window, run) = (cat_pane(id), cat_pane(id + 1));
+            reg.insert(window.clone());
+            reg.insert(run.clone());
+            let on_window = OnPane::new(&window, false);
+            let on_run = OnPane::new(&run, true);
+
+            stop(&reg, id);
+            stop(&reg, id + 1);
+
+            assert_eq!(heard(&on_window.controller), Heard::Eof, "{how}");
+            assert_eq!(heard(&on_window.observer), Heard::Exited, "{how}");
+            assert_eq!(heard(&on_run.controller), Heard::Exited, "{how}");
+            assert_eq!(heard(&on_run.observer), Heard::Exited, "{how}");
+            crate::daemon::scrollback::forget(id);
+            crate::daemon::scrollback::forget(id + 1);
+        }
+    }
+
+    /// A process that outlives the shell and keeps the terminal open keeps
+    /// the pane's reader from its end, but not the clients from hearing that
+    /// the pane is closed, whether they were on it or come to it just after.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_outlives_the_shell_does_not_hold_up_the_news_of_a_close() {
+        let reg = Registry::new();
+        let id = 90_831;
+        // Job control puts it in a group of its own, which the kill misses.
+        let pane = script_pane(
+            id,
+            "set -m; (trap '' HUP; exec sleep 8) & echo started; wait",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pane.scrollback_mark() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the shell started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        reg.insert(pane.clone());
+        let on_run = OnPane::new(&pane, true);
+
+        let closing = std::time::Instant::now();
+        kill_pane(&reg, id);
+        let took = closing.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "closing took {took:?}"
+        );
+        assert_eq!(heard(&on_run.controller), Heard::Exited);
+        assert_eq!(heard(&on_run.observer), Heard::Exited);
+        assert_eq!(heard(&OnPane::new(&pane, true).observer), Heard::Exited);
+    }
+
+    /// A daemon that stops tells nobody that a pane exited: the clients' own
+    /// streams end with it, and they ask the next daemon for their panes.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_tells_no_client_that_its_pane_exited() {
+        let reg = Registry::new();
+        let (window, run) = (cat_pane(90_841), cat_pane(90_842));
+        reg.insert(window.clone());
+        reg.insert(run.clone());
+        let on_window = OnPane::new(&window, false);
+        let on_run = OnPane::new(&run, true);
+
+        reg.drain_and_kill();
+
+        for pane in [&window, &run] {
+            await_not_running(pane.shell_pid_for_test().expect("a shell pid"));
+        }
+        for client in [on_window, on_run] {
+            assert_ne!(heard(&client.controller), Heard::Exited);
+            assert_ne!(heard(&client.observer), Heard::Exited);
+        }
+    }
+
+    /// Nor does a handoff that has to leave a pane behind. That pane is
+    /// stopped before the exec, which may still not happen, so the streams of
+    /// its clients are ended with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_a_handoff_leaves_behind_ends_its_streams_and_reports_no_exit() {
+        let reg = Registry::new();
+        let id = 90_851;
+        let pane = cat_pane(id);
+        reg.insert(pane.clone());
+        let on_pane = OnPane::new(&pane, false);
+        // Without its terminal it cannot cross, as a native-SSH pane cannot.
+        let _terminal = pane.uncarriable_for_test();
+
+        ready_crossing(&reg).expect("the handoff goes ahead");
+
+        assert!(reg.get(id).is_none());
+        assert_eq!(heard(&on_pane.controller), Heard::Eof);
+        assert_eq!(heard(&on_pane.observer), Heard::Eof);
     }
 
     /// A pane slow to answer, here one whose state is held, holds up what
