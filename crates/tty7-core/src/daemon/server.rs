@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind};
@@ -25,6 +25,11 @@ use crate::daemon::transport::{self, Stream};
 /// always taken first, and taking it under this lock would deadlock.
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
+    /// How many panes have left the map and are still being closed: one for
+    /// each [`Leaving`].
+    leaving: Mutex<usize>,
+    /// Woken when the last of them is done with.
+    none_leaving: Condvar,
     next_id: AtomicU64,
     /// Virtual-session registry attached by the daemon startup once the
     /// machine tree exists; hook child routing writes through it.
@@ -35,6 +40,8 @@ impl Registry {
     fn new() -> Self {
         Self {
             panes: Mutex::new(HashMap::new()),
+            leaving: Mutex::new(0),
+            none_leaving: Condvar::new(),
             next_id: AtomicU64::new(1),
             sessions: OnceLock::new(),
         }
@@ -104,8 +111,44 @@ impl Registry {
         self.map().get(&id).cloned()
     }
 
-    fn remove(&self, id: u64) -> Option<Arc<DaemonPane>> {
-        self.map().remove(&id)
+    /// Takes a pane out of the map, to be closed or let go of by the caller.
+    fn remove(&self, id: u64) -> Option<Leaving<'_>> {
+        // Counted before it is out of the map, so that a stop finds it in one
+        // place or the other.
+        *self.leaving() += 1;
+        let counted = Counted(self);
+        let pane = self.map().remove(&id)?;
+        Some(Leaving {
+            pane,
+            _counted: counted,
+        })
+    }
+
+    fn leaving(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.leaving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits, before this process ends or becomes another, for the panes that
+    /// have left the map to be closed; for [`LEAVING_LIMIT`] at most.
+    ///
+    /// A shell is hung up, given a moment, and killed if it is still there
+    /// then, and only after that do its commands go back to the history file
+    /// they belong in. Nobody would do the rest of it for a pane that is no
+    /// longer in the map: a shell that ignores its hangup would outlive its
+    /// pane, and what was typed in the pane would be lost.
+    fn await_leaving(&self) {
+        let (left, _) = self
+            .none_leaving
+            .wait_timeout_while(self.leaving(), LEAVING_LIMIT, |left| *left > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *left > 0 {
+            log::warn!(
+                "{} panes are still being closed; not waiting for them",
+                *left
+            );
+        }
     }
 
     /// Closes every pane, for a daemon that is stopping.
@@ -133,6 +176,8 @@ impl Registry {
         for thread in closing {
             let _ = thread.join();
         }
+        // And those somebody had begun to close just before.
+        self.await_leaving();
     }
 
     fn all(&self) -> Vec<Arc<DaemonPane>> {
@@ -159,6 +204,40 @@ impl Registry {
     /// broken pane says what it last was ([`DaemonPane::info`]).
     fn list(&self) -> Vec<crate::daemon::protocol::PaneInfo> {
         self.all().iter().map(|pane| pane.info()).collect()
+    }
+}
+
+/// How long a stop or a handoff waits for panes that are being closed. A close
+/// takes well under a second, unless something that outlived the shell keeps
+/// its terminal open; and a stop that takes too long is made with a SIGKILL.
+const LEAVING_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A pane taken out of the [`Registry`], which has it counted until this is
+/// dropped. The pane goes first: if nobody else holds it, dropping it is the
+/// last part of closing it.
+struct Leaving<'a> {
+    pane: Arc<DaemonPane>,
+    _counted: Counted<'a>,
+}
+
+impl std::ops::Deref for Leaving<'_> {
+    type Target = Arc<DaemonPane>;
+
+    fn deref(&self) -> &Arc<DaemonPane> {
+        &self.pane
+    }
+}
+
+/// One of [`Registry::leaving`].
+struct Counted<'a>(&'a Registry);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let mut left = self.0.leaving();
+        *left -= 1;
+        if *left == 0 {
+            self.0.none_leaving.notify_all();
+        }
     }
 }
 
@@ -960,6 +1039,11 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
 
     // The new image cannot reap a child it did not start; it starts its own.
     crate::daemon::mobile::stop_for_handoff();
+
+    // A pane somebody is closing right now is in neither image's hands: this
+    // one stops at the exec, and the new one is not told of it. (One whose
+    // close begins after this look still is cut short.)
+    registry.await_leaving();
 
     let failed = crate::daemon::handoff::take_over(
         exe,
@@ -2301,11 +2385,7 @@ mod tests {
             .map(|n| script_pane(90_801 + n, "trap '' HUP; echo deaf; exec cat"))
             .collect();
         for pane in &panes {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while pane.scrollback_mark() == 0 {
-                assert!(std::time::Instant::now() < deadline, "the shell started");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            await_output(pane);
         }
         let pids: Vec<u32> = panes
             .iter()
@@ -2326,6 +2406,46 @@ mod tests {
             took < std::time::Duration::from_secs(2),
             "closing the panes took {took:?}"
         );
+    }
+
+    /// A pane closed just before the stop has left the registry, and its shell
+    /// may still be in the moment it has to act on its hangup. The stop ends
+    /// the process, so it has to see that close through as well: nobody else
+    /// would kill a shell that ignores the hangup.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_waits_for_a_pane_that_is_being_closed() {
+        let reg = Arc::new(Registry::new());
+        let id = 90_871;
+        let pane = script_pane(id, "trap '' HUP; echo deaf; exec cat");
+        await_output(&pane);
+        let pid = pane.shell_pid_for_test().expect("a shell pid");
+        reg.insert(pane);
+        let closing = std::thread::spawn({
+            let reg = reg.clone();
+            move || kill_pane(&reg, id)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reg.get(id).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the close began");
+            std::thread::yield_now();
+        }
+
+        reg.drain_and_kill();
+
+        assert!(!process_running(pid), "the stop left the shell running");
+        closing.join().expect("the close");
+        assert_eq!(*reg.leaving(), 0);
+    }
+
+    /// Waits for `pane` to have put something out.
+    #[cfg(unix)]
+    fn await_output(pane: &DaemonPane) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pane.scrollback_mark() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the shell started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// The streams of two clients on a pane: its controller, which is a window
@@ -2415,11 +2535,7 @@ mod tests {
             id,
             "set -m; (trap '' HUP; exec sleep 8) & echo started; wait",
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while pane.scrollback_mark() == 0 {
-            assert!(std::time::Instant::now() < deadline, "the shell started");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        await_output(&pane);
         reg.insert(pane.clone());
         let on_run = OnPane::new(&pane, true);
 
@@ -2432,6 +2548,46 @@ mod tests {
         );
         assert_eq!(heard(&on_run.controller), Heard::Exited);
         assert_eq!(heard(&on_run.observer), Heard::Exited);
+    }
+
+    /// Those told that a closed pane exited have the last of its output first,
+    /// also what comes a little after its shell is gone. (On Linux: macOS
+    /// takes the terminal from whatever outlives the shell.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_last_output_of_a_closed_pane_comes_before_its_exit() {
+        /// The output on a stream up to the news of the exit.
+        fn until_exit(rx: &mpsc::Receiver<DaemonMsg>) -> String {
+            let mut seen = Vec::new();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(DaemonMsg::Output(bytes)) => seen.extend(bytes),
+                    Ok(DaemonMsg::Exited { .. }) => {
+                        return String::from_utf8_lossy(&seen).into_owned();
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("no exit came: {e}"),
+                }
+            }
+        }
+        let has_last_words = |id| {
+            let reg = Registry::new();
+            // Speaks up 50 ms after the shell is gone, and is over then.
+            let pane = script_pane(
+                id,
+                "set -m; (trap '' HUP; while kill -0 $$; do sleep 0.01; done 2>/dev/null; \
+                 sleep 0.05; echo last_words) & echo started; wait",
+            );
+            await_output(&pane);
+            reg.insert(pane.clone());
+            let on_run = OnPane::new(&pane, true);
+            kill_pane(&reg, id);
+            until_exit(&on_run.controller).contains("last_words")
+                && until_exit(&on_run.observer).contains("last_words")
+        };
+        // The wait for it is a fixed one, which a machine too busy to run the
+        // script in it can use up; without a wait it loses every time.
+        assert!((90_881..90_884).any(has_last_words));
     }
 
     /// A client can look a pane up just before it is stopped, and come to it

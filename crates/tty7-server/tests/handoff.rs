@@ -327,3 +327,69 @@ fn a_shell_closed_after_a_handoff_still_writes_its_history() {
         "closed after a handoff, the shell was killed before it could write its history"
     );
 }
+
+/// A pane that is being closed when the daemon hands over is in neither
+/// image's hands: the old one stops at the exec, and the new one is not told
+/// of it. The handoff waits for the close, so that a shell that ignores its
+/// hangup is still killed.
+#[test]
+fn a_pane_closed_just_before_a_handoff_does_not_outlive_it() {
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let mut session = panes
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn a pane");
+    let pane_id = session.pane_id();
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    // `sleep` rather than the shell: it does not mind losing its terminal.
+    session
+        .input(b"trap '' HUP; echo tty7_pid_$$.; exec sleep 600\r")
+        .expect("the shell takes input");
+    let mut seen = Vec::new();
+    let pid: libc::pid_t = loop {
+        // The command comes back as it was typed first, without a number.
+        seen.extend(collect_until(&mut session, b"."));
+        let text = String::from_utf8_lossy(&seen);
+        if let Some(pid) = text.split("tty7_pid_").find_map(|after| {
+            let (pid, _) = after.split_once('.')?;
+            pid.parse().ok()
+        }) {
+            break pid;
+        }
+    };
+    let running = || {
+        let stat = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let stat = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    assert!(running(), "PRECONDITION: the program in the pane runs");
+
+    let before = daemon.instance();
+    panes.kill(pane_id).expect("close the pane");
+    let deadline = Instant::now() + STREAM_WITHIN;
+    while panes
+        .list()
+        .expect("list the panes")
+        .iter()
+        .any(|pane| pane.pane_id == pane_id)
+    {
+        assert!(Instant::now() < deadline, "the pane was never closed");
+    }
+    panes
+        .hand_off(&Daemon::binary())
+        .expect("the daemon hands over");
+    daemon.await_ready();
+    assert_ne!(daemon.instance(), before, "a new image is answering");
+
+    let outlived = running();
+    if outlived {
+        // SAFETY: a signal to a process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!outlived, "the closed pane's program outlived the handoff");
+}
