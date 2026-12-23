@@ -1505,13 +1505,13 @@ pub fn write_atomic_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Re
 static TEMP_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The temp file a write to `path` goes through, the `n`th of this process.
+/// Named after `path`, but not after all of a long name: the file system takes
+/// 255 bytes at most, and a file with a name that long has to be saved too.
 fn temp_file_for(path: &std::path::Path, n: u64) -> PathBuf {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    dir.join(format!(
-        ".{}.tmp.{}.{n}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        std::process::id()
-    ))
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let name = &name[..name.floor_char_boundary(200)];
+    dir.join(format!(".{name}.tmp.{}.{n}", std::process::id()))
 }
 
 fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
@@ -2561,6 +2561,16 @@ mod tests {
             write_atomic_mode(&target, b"new", private).unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
             assert_eq!(mode(&target), 0o600, "left with {left:o}");
+        }
+    }
+
+    #[test]
+    fn write_atomic_takes_a_name_as_long_as_there_can_be() {
+        let dir = TestDir::new("atomic-long");
+        for name in ["a".repeat(255), "é".repeat(127)] {
+            let target = dir.path().join(name);
+            write_atomic(&target, b"new").unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
         }
     }
 
