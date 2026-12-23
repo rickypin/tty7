@@ -31,7 +31,7 @@ use crate::core::actions::{
     SendBackTab, SendTab, SplitDown, SplitRight, ToggleMaximizePane,
 };
 use crate::core::config::{BellMode, Config, LinkFileOpen, MouseZoomModifier};
-use crate::core::shell_quote::quote_for_shell;
+use crate::core::shell_quote::{quote_for_shell, types_as_written};
 use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
@@ -2548,7 +2548,14 @@ impl TerminalView {
             .write(crate::core::agent_prompt::submit_bytes(prompt));
     }
 
+    /// Types `cmd` at the shell's prompt and submits it; a line that would not
+    /// arrive as written is not typed at all. Callers that can take text from
+    /// outside check it themselves and say why nothing ran.
     pub fn run_command_line(&self, cmd: &str) {
+        if !types_as_written(cmd) {
+            log::warn!("not typing a command that has a control character in it");
+            return;
+        }
         self.terminal.write(format!("{cmd}\r").into_bytes());
     }
 
@@ -13518,6 +13525,25 @@ mod gpui_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("the local editor never engaged at the prompt");
+    }
+
+    /// The tty and the line editor act on a control character inside quotes too,
+    /// so the line that runs would not be the one that was composed.
+    #[gpui::test]
+    fn a_command_line_with_a_control_character_is_not_typed(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness(cx);
+        window
+            .update(cx, |view, _, _| {
+                view.run_command_line("cd '/a\tb'");
+                view.run_command_line("cd '/a\u{3}b'");
+                view.run_command_line("cd '/a\u{1b}b'");
+                view.run_command_line("claude 'one\ntwo'");
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"claude 'one\ntwo'\r".to_vec())
+        );
     }
 
     fn press(
