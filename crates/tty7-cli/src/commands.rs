@@ -3139,6 +3139,8 @@ mod tests {
         )
         .expect_err("%2 is in a tab of api");
         assert!(error.to_string().contains("already in a tab"), "{error:#}");
+        let split = "`tty7 pane split %2 --h`";
+        assert!(error.to_string().contains(split), "{error:#}");
     }
 
     /// The listing is where an orphan is found, so it is where the way out of
