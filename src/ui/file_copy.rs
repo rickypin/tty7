@@ -282,13 +282,21 @@ fn copy_file(host: &dyn Host, src: &Path, dest: &Path, len: u64) -> io::Result<(
         std::fs::copy(src, dest)?;
         return Ok(());
     }
-    if len > REMOTE_FILE_MAX {
-        return Err(io::Error::other(t_fmt(
+    let too_large = || {
+        io::Error::other(t_fmt(
             L10nKey::FileDropTooLarge,
             &[("limit", &(REMOTE_FILE_MAX / (1024 * 1024)).to_string())],
-        )));
+        ))
+    };
+    if len > REMOTE_FILE_MAX {
+        return Err(too_large());
     }
-    let bytes = std::fs::read(src)?;
+    // `len` is from before: the file may have grown since, or be one of those
+    // under `/proc` that never say how long they are.
+    let bytes = regular_file::read(src, REMOTE_FILE_MAX).map_err(|e| match e.kind() {
+        io::ErrorKind::FileTooLarge => too_large(),
+        _ => e,
+    })?;
     host.write_file(dest, &bytes)?;
     Ok(())
 }
