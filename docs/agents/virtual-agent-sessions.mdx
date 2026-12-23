@@ -825,7 +825,10 @@ its own box above the buttons, and Allow works only then. This is the
   as wide as the characters it stands between); an input that says `<U+202E>`
   literally looks the same. ANSI sequences are spelled out too, not stripped as in
   other texts, since a shell would run what is in them.
-- A tab stays a tab in `text`. The page shows it as `→` and spaces.
+- A tab stays a tab in `text`. The page shows it as `→` and spaces, and so looks
+  an input that has the arrow in it.
+- The page wraps a line that is too long for it, and does not mark where. What
+  looks like a line of its own can be the end of the one above.
 - `text` is at most 16384 UTF-8 bytes. A longer one is cut, ends in a line with
   `…`, and has `complete: false`.
 
