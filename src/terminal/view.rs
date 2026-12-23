@@ -13630,7 +13630,9 @@ mod gpui_tests {
         let (client_side, mut from_client) = super::test_stream_pair();
         let mut to_client = from_client.try_clone().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<DaemonMsg>();
-        let (_, gate) = pane.attach_with_permissions(tx, false, false);
+        let (_, gate) = pane
+            .attach_with_permissions(tx, false, false)
+            .expect("the pane runs");
         std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 let drained = gated_len(&msg);

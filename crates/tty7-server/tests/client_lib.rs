@@ -9,6 +9,7 @@ use tty7_core::daemon::protocol::{DaemonMsg, PROTOCOL_VERSION, ShellSpec, WinSiz
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const STREAM_WITHIN: Duration = Duration::from_secs(30);
+const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 struct Daemon {
     child: Child,
@@ -373,4 +374,70 @@ fn input_reaches_the_shell_and_a_reattach_replays_it() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// How a session on a pane that is being closed ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Exited,
+    Eof,
+    StillOpen,
+}
+
+fn how_it_ends(session: &mut tty7_core::client::PaneSession) -> Ended {
+    session
+        .set_recv_timeout(Some(CLOSE_WITHIN))
+        .expect("bound the stream reads");
+    loop {
+        match session.recv() {
+            Ok(DaemonMsg::Exited { .. }) => return Ended::Exited,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ended::StillOpen;
+            }
+            Err(_) => return Ended::Eof,
+        }
+    }
+}
+
+/// A pane closed by one client ends the streams the others have on it.
+/// `tty7 run` and whatever watches the pane (`tty7 exec`, a phone) are told
+/// it exited. A window is not: to a window an exit means its shell ended on
+/// its own, and it would take the pane out of a layout that whoever closed
+/// the pane may be keeping. Its stream just ends. Before, none of them heard
+/// anything, and each waited for good.
+#[test]
+fn a_pane_closed_by_one_client_ends_the_streams_of_the_others() {
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let watch = |pane_id| {
+        let mut watcher = panes.observe(pane_id, size()).expect("observe the pane");
+        watcher
+            .set_recv_timeout(Some(STREAM_WITHIN))
+            .expect("bound the replay reads");
+        watcher.recv().expect("the replay's first frame");
+        watcher
+    };
+
+    let mut run = panes
+        .spawn_may_stall(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn a pane as `tty7 run` does");
+    let mut on_run = watch(run.pane_id());
+    let mut window = panes
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn a pane as a window does");
+    let mut on_window = watch(window.pane_id());
+
+    panes.kill(run.pane_id()).expect("close the first pane");
+    panes.kill(window.pane_id()).expect("close the second pane");
+
+    assert_eq!(how_it_ends(&mut on_run), Ended::Exited, "a watcher");
+    assert_eq!(how_it_ends(&mut run), Ended::Exited, "a `tty7 run`");
+    assert_eq!(how_it_ends(&mut on_window), Ended::Exited, "a watcher");
+    assert_eq!(how_it_ends(&mut window), Ended::Eof, "a window");
 }

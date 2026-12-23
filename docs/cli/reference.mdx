@@ -74,6 +74,9 @@ its code. The command must come after `--`.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — see
   `pane ls --all`.
+- Closing its pane, from a window or with `pane close`, hangs the command up
+  and ends `run`. The code is 1, unless the command took the hangup and exited
+  with one of its own.
 - Output stdout is not taking, say piped into a pager nobody is paging, slows
   the command down; it does not end the run. (The server lets go of any other
   client that takes nothing for 30 seconds.)
