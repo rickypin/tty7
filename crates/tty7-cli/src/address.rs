@@ -22,8 +22,9 @@ pub struct Context {
     pub pane: Option<String>,
     pub ws: Option<String>,
     pub config_dir: Option<String>,
-    /// The command goes to another machine: see [`Self::elsewhere`].
-    pub elsewhere: bool,
+    /// The machine the command goes to, when it is another one: see
+    /// [`Self::elsewhere`].
+    pub elsewhere: Option<String>,
 }
 
 impl Context {
@@ -32,24 +33,34 @@ impl Context {
             pane: std::env::var(ENV_PANE).ok().filter(|v| !v.is_empty()),
             ws: std::env::var(ENV_WS).ok().filter(|v| !v.is_empty()),
             config_dir: std::env::var(ENV_CONFIG_DIR).ok().filter(|v| !v.is_empty()),
-            elsewhere: false,
+            elsewhere: None,
         }
     }
 
     /// The context of a command for another machine, which is none. Every
     /// server counts its panes from one, so the id of the pane this runs in
     /// is likely to be a pane there as well, and somebody else's.
-    pub fn elsewhere(&self) -> Context {
+    pub fn elsewhere(&self, machine: &str) -> Context {
         Context {
             pane: None,
             ws: None,
             config_dir: self.config_dir.clone(),
-            elsewhere: true,
+            elsewhere: Some(machine.to_string()),
+        }
+    }
+
+    /// How a message has a command begin that it tells the user to type, so
+    /// that it goes to the machine the message is about: a pane named in it is
+    /// likely to have a namesake here.
+    pub fn tty7(&self) -> String {
+        match &self.elsewhere {
+            Some(machine) => format!("tty7 -m {machine}"),
+            None => "tty7".to_string(),
         }
     }
 
     fn nothing_named(&self) -> anyhow::Error {
-        anyhow!(if self.elsewhere {
+        anyhow!(if self.elsewhere.is_some() {
             ELSEWHERE
         } else {
             OUTSIDE_SHELL
@@ -165,7 +176,7 @@ mod tests {
             pane: Some("42".into()),
             ws: Some("0d4e1a54-0000-4000-8000-000000000001".into()),
             config_dir: Some("C:\\Users\\me\\AppData\\Roaming\\tty7".into()),
-            elsewhere: false,
+            elsewhere: None,
         }
     }
 

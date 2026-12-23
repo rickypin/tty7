@@ -14,7 +14,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
                   An agent reaches the server through this binary, not through a wire\n\
                   protocol of its own. Inside a tty7 shell, $TTY7_CONFIG_DIR points at\n\
                   the server, and $TTY7_PANE / $TTY7_WS let the address-taking verbs run\n\
-                  with no address given."
+                  with no address given. With -m they need one: both are of this machine."
 )]
 pub struct Cli {
     #[arg(
@@ -187,7 +187,7 @@ pub struct RunArgs {
         long,
         value_name = "WORKSPACE",
         help = "Sets the pane's TTY7_WS and, with --keep, the workspace the kept pane is \
-                filed into; defaults to $TTY7_WS inside a tty7 shell"
+                filed into; defaults to $TTY7_WS inside a tty7 shell, but not with -m"
     )]
     pub ws: Option<String>,
 
@@ -204,7 +204,8 @@ pub struct RunArgs {
 pub struct ExecArgs {
     #[arg(
         value_name = "%PANE",
-        help = "Pane whose shell runs the command; defaults to $TTY7_PANE inside a tty7 shell"
+        help = "Pane whose shell runs the command; defaults to $TTY7_PANE inside a tty7 shell, \
+                but not with -m"
     )]
     pub target: Option<String>,
 
@@ -246,7 +247,7 @@ pub struct ExecArgs {
 pub struct SplitArgs {
     #[arg(
         value_name = "%PANE",
-        help = "Pane to split; defaults to $TTY7_PANE inside a tty7 shell"
+        help = "Pane to split; defaults to $TTY7_PANE inside a tty7 shell, but not with -m"
     )]
     pub target: Option<String>,
 
@@ -392,7 +393,7 @@ impl WaitState {
 pub struct WaitArgs {
     #[arg(
         value_name = "%PANE",
-        help = "Pane to watch; defaults to $TTY7_PANE inside a tty7 shell"
+        help = "Pane to watch; defaults to $TTY7_PANE inside a tty7 shell, but not with -m"
     )]
     pub target: Option<String>,
 
@@ -832,7 +833,7 @@ pub enum ReportedByArg {
 pub struct CaptureArgs {
     #[arg(
         value_name = "%PANE",
-        help = "Pane to read; defaults to $TTY7_PANE inside a tty7 shell"
+        help = "Pane to read; defaults to $TTY7_PANE inside a tty7 shell, but not with -m"
     )]
     pub target: Option<String>,
 
@@ -1083,7 +1084,10 @@ pub enum PaneCmd {
 
     #[command(about = "Close panes; their shells are hung up")]
     Close {
-        #[arg(value_name = "%PANE", help = "Panes to close; defaults to $TTY7_PANE")]
+        #[arg(
+            value_name = "%PANE",
+            help = "Panes to close; defaults to $TTY7_PANE, but not with -m"
+        )]
         targets: Vec<String>,
 
         // `pane ls --all` has been able to *show* the panes an interrupted

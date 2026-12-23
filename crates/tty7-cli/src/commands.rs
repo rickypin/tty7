@@ -59,8 +59,9 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
     {
         bail!("virtual agent session input is local-only and cannot be routed to another machine");
     }
-    let (here, elsewhere) = (ctx, ctx.elsewhere());
-    let ctx = if machine.is_some() { &elsewhere } else { here };
+    let here = ctx;
+    let elsewhere = machine.as_deref().map(|machine| here.elsewhere(machine));
+    let ctx = elsewhere.as_ref().unwrap_or(here);
     match cli.command {
         None => match cli.path {
             // clap has no subcommand for this word, so it landed in [PATH].
@@ -104,7 +105,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::Tab(TabCmd::Close { tab })) => tab_close(&tab, backend),
         Some(Command::Tab(TabCmd::Rename { tab, name })) => tab_rename(&tab, name, backend),
         Some(Command::Tab(TabCmd::Move { tab, index })) => tab_move(&tab, index, backend),
-        Some(Command::Pane(PaneCmd::Ls { ws, all })) => pane_ls(ws.as_deref(), all, backend),
+        Some(Command::Pane(PaneCmd::Ls { ws, all })) => pane_ls(ws.as_deref(), all, ctx, backend),
         Some(Command::Pane(PaneCmd::Close { targets, orphans })) => {
             pane_close(&targets, orphans, ctx, backend)
         }
@@ -465,7 +466,7 @@ fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcom
     if args.keep && workspace.is_none() {
         bail!(
             "`run --keep` keeps the pane alive, so it must be filed into a workspace — {}",
-            if ctx.elsewhere {
+            if ctx.elsewhere.is_some() {
                 "with -m, pass --ws with one of that machine"
             } else {
                 "pass --ws, or run inside a tty7 shell where $TTY7_WS names one"
@@ -814,7 +815,8 @@ fn exec(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
         ),
         ExecEnd::Busy => bail!(
             "pane %{pane} is not at a shell prompt — something is already running there. \
-             `tty7 wait %{pane} --until free` waits for it"
+             `{} wait %{pane} --until free` waits for it",
+            ctx.tty7()
         ),
         _ => {}
     }
@@ -856,8 +858,9 @@ fn exec(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
         ExecEnd::TimedOut { started: true } => {
             eprintln!(
                 "tty7: pane %{pane}: still running after {}s — timed out, and left running \
-                 (`tty7 send %{pane} --key C-c` interrupts it)",
-                args.timeout.unwrap_or_default()
+                 (`{} send %{pane} --key C-c` interrupts it)",
+                args.timeout.unwrap_or_default(),
+                ctx.tty7()
             );
             (124, false, true)
         }
@@ -865,8 +868,9 @@ fn exec(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             eprintln!(
                 "tty7: pane %{pane}: timed out after {}s, and the shell never started the \
                  line — it is most likely waiting on a continuation prompt (an unclosed \
-                 quote or bracket); `tty7 send %{pane} --key C-c` abandons it",
-                args.timeout.unwrap_or_default()
+                 quote or bracket); `{} send %{pane} --key C-c` abandons it",
+                args.timeout.unwrap_or_default(),
+                ctx.tty7()
             );
             (124, false, true)
         }
@@ -1100,7 +1104,8 @@ fn adopt_pane(
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "no pane %{pane} is running on this machine — \
-                 `tty7 pane ls --all` lists every pane the server holds"
+                 `{} pane ls --all` lists every pane the server holds",
+                ctx.tty7()
             )
         })?;
     if let Ok(holder) = resolve::workspace_of_pane(machine, pane) {
@@ -1118,7 +1123,8 @@ fn adopt_pane(
         (None, None) => owner_of(info, machine).ok_or_else(|| {
             anyhow::anyhow!(
                 "%{pane} does not name a workspace that still exists — \
-                 say which one to re-home it into: `tty7 tab new <workspace> --pane %{pane}`"
+                 say which one to re-home it into: `{} tab new <workspace> --pane %{pane}`",
+                ctx.tty7()
             )
         })?,
         _ => resolve_ws(explicit, ctx, machine)?,
@@ -1451,9 +1457,14 @@ fn tab_move(tab: &str, index: u64, backend: &mut dyn Backend) -> Result<Outcome>
     report("", json!({ "tab": tab.to_string(), "to": index }))
 }
 
-fn pane_ls(explicit: Option<&str>, all: bool, backend: &mut dyn Backend) -> Result<Outcome> {
+fn pane_ls(
+    explicit: Option<&str>,
+    all: bool,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
     if all {
-        return pane_ls_all(backend);
+        return pane_ls_all(ctx, backend);
     }
     let machine = fetch_machine(backend)?;
     let only = match explicit {
@@ -1489,7 +1500,7 @@ fn pane_ls(explicit: Option<&str>, all: bool, backend: &mut dyn Backend) -> Resu
 /// Panes with no holder are the ones every tree-walking listing misses: an
 /// interrupted `tty7 run` leaves its pane running with nothing referencing it,
 /// and until it shows up here there is no way to find or stop it.
-fn pane_ls_all(backend: &mut dyn Backend) -> Result<Outcome> {
+fn pane_ls_all(ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     let machine = fetch_machine(backend)?;
     let running = backend.list_panes()?;
     let held: Vec<(u64, WorkspaceId)> = machine
@@ -1520,9 +1531,10 @@ fn pane_ls_all(backend: &mut dyn Backend) -> Result<Outcome> {
         .count();
     let mut human = output::registry_table(&running, &|pane| holder(pane).map(|ws| ws.to_string()));
     if orphans > 0 {
+        let tty7 = ctx.tty7();
         human.push_str(&format!(
-            "\n{orphans} pane(s) held by no workspace — `tty7 tab new --pane %<id>` puts one \
-             back in a tab, `tty7 pane close %<id>` stops one, `tty7 pane close --orphans` \
+            "\n{orphans} pane(s) held by no workspace — `{tty7} tab new --pane %<id>` puts one \
+             back in a tab, `{tty7} pane close %<id>` stops one, `{tty7} pane close --orphans` \
              stops all of them\n"
         ));
     }
@@ -1920,11 +1932,12 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             // session (#840); when they did ask, the hint below carries the
             // reason freeness never answered instead.
             if current == WaitState::NoAgent && !watch_free {
-                human.push_str(
+                human.push_str(&format!(
                     "\nnothing is reporting agent status in this pane — for a plain command \
-                     wait `--until free`, and for an agent check `tty7 agents` for a missing \
+                     wait `--until free`, and for an agent check `{} agents` for a missing \
                      status hook",
-                );
+                    ctx.tty7()
+                ));
             }
             // Freeness was asked for and never came back with a verdict. This
             // is the whole answer to "why did nothing happen for --timeout
@@ -5536,6 +5549,19 @@ mod tests {
             "{:?}",
             backend.control_calls
         );
+        // And without a workspace it is not reported to one of the same id.
+        backend.control_calls.clear();
+        let line = [&["tty7", "-m", "devbox"], &start[..]].concat();
+        let err = execute(cli(&line), &ctx, &mut backend).unwrap_err();
+        assert_eq!(err.to_string(), "workspace required");
+        assert!(
+            !backend
+                .control_calls
+                .iter()
+                .any(|call| matches!(call, ControlRequest::AgentSessionReport { .. })),
+            "{:?}",
+            backend.control_calls
+        );
 
         // A pane with this one's number is not the shell that runs the command.
         backend.exec_run = exec_run(ExecEnd::Busy, b"");
@@ -5546,7 +5572,42 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(!err.contains("this shell"), "{err}");
+        assert_eq!(backend.execs.len(), 1);
+        assert_eq!(backend.execs[0].0, 5);
+        assert!(err.contains("something is already running there"), "{err}");
+        assert!(
+            err.contains("`tty7 -m devbox wait %5 --until free`"),
+            "{err}"
+        );
+    }
+
+    /// What a message about another machine tells the user to type goes to
+    /// that machine: the panes it is about have namesakes here.
+    #[test]
+    fn a_command_suggested_about_another_machine_goes_there() {
+        let mut backend = mock();
+        backend.registry = vec![pane_info(37, None)];
+        let ctx = Context::default();
+        let out = human(run_cli(
+            &["tty7", "-m", "devbox", "pane", "ls", "--all"],
+            &ctx,
+            &mut backend,
+        ));
+        for said in [
+            "`tty7 -m devbox tab new --pane %<id>`",
+            "`tty7 -m devbox pane close %<id>`",
+            "`tty7 -m devbox pane close --orphans`",
+        ] {
+            assert!(out.contains(said), "{out}");
+        }
+        for (pane, said) in [
+            ("%37", "`tty7 -m devbox tab new <workspace> --pane %37`"),
+            ("%38", "`tty7 -m devbox pane ls --all`"),
+        ] {
+            let line = ["tty7", "-m", "devbox", "tab", "new", "--pane", pane];
+            let err = execute(cli(&line), &ctx, &mut backend).unwrap_err();
+            assert!(err.to_string().contains(said), "{err}");
+        }
     }
 
     #[test]
