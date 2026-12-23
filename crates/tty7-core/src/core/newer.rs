@@ -29,8 +29,8 @@ thread_local! {
 /// of it is a warning in the log. A message is not worth one: the next may be
 /// the same, and nothing is lost by it.
 ///
-/// The warning says why, and not what it was: that can be the command line of
-/// an agent, with a token in it.
+/// The warning says why, and leaves out the rest of what it was: in that can be
+/// the command line of an agent, with a token in it.
 pub fn for_good<T>(read: impl FnOnce() -> T) -> T {
     FOR_GOOD.set(true);
     let done = read();
