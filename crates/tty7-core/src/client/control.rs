@@ -752,6 +752,7 @@ mod tests {
                         req_id,
                         reply: ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
                             task: None,
+                            operation: None,
                             id,
                             revision: 3,
                             entries: vec![AgentSessionLogEntry {

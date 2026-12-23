@@ -1055,11 +1055,13 @@ impl Tty7App {
 mod tests {
     use super::*;
     use tty7_core::core::agent_session::{
-        AgentSessionSummary, MAX_AGENT_SESSION_PROMPT_BYTES, ReportedBy, SessionCapabilities,
-        SessionOutcome, SessionPhase, WaitingKind,
+        AgentSessionDecision, AgentSessionSummary, MAX_AGENT_SESSION_PROMPT_BYTES, ReportedBy,
+        SessionCapabilities, SessionOutcome, SessionPhase, WaitingKind, WaitingSummary,
     };
     use tty7_core::core::cli_agent::AgentStatus;
     use tty7_core::core::session::WorkspaceId;
+    use tty7_core::core::tool_operation::ToolOperation;
+    use tty7_core::daemon::control::RequestedOperation;
 
     fn session_id(n: u128) -> AgentSessionId {
         format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
@@ -1806,15 +1808,33 @@ mod tests {
     #[cfg(unix)]
     impl Page {
         fn open(cx: &mut gpui::TestAppContext, log: Vec<AgentSessionLogEntry>) -> Self {
-            use tty7_core::core::machine::{Machine, Workspace};
             let (app, mut vcx, streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
             let dir = vcx.update(|_, cx| {
                 crate::ui::local_link::LocalLink::install_test_agent_sessions_link(cx)
             });
-            let ws = app.read_with(&vcx, |app, _| app.workspace);
             let id = session_id(1);
-            let session = summary(ws, id);
-            vcx.update(|_, cx| {
+            let mut page = Self {
+                app,
+                vcx,
+                id,
+                _streams: streams,
+                _dir: dir,
+            };
+            page.show(|_| ());
+            page.app.update_in(&mut page.vcx, |app, _, cx| {
+                assert!(app.select_agent_session(id, cx));
+            });
+            page.load(1, log);
+            page
+        }
+
+        /// Put the session on the page's machine, as it stands after `change`.
+        fn show(&mut self, change: impl FnOnce(&mut AgentSessionSummary)) {
+            use tty7_core::core::machine::{Machine, Workspace};
+            let ws = self.app.read_with(&self.vcx, |app, _| app.workspace);
+            let mut session = summary(ws, self.id);
+            change(&mut session);
+            self.vcx.update(|_, cx| {
                 crate::ui::machine_mirror::MachineMirrors::install(
                     cx,
                     tty7_core::host::HostId::LOCAL,
@@ -1828,18 +1848,31 @@ mod tests {
                     },
                 );
             });
-            app.update_in(&mut vcx, |app, _, cx| {
-                assert!(app.select_agent_session(id, cx));
+        }
+
+        /// The agent asks for permission, and the daemon says for what.
+        fn ask(&mut self, revision: u64, text: &str, complete: bool, task: Option<&str>) {
+            let request_id = format!("ask-{revision}");
+            self.show(|session| {
+                session.revision = revision;
+                session.status = AgentStatus::Waiting;
+                session.capabilities.decision_via_hook = true;
+                session.waiting = Some(WaitingSummary {
+                    kind: WaitingKind::Permission,
+                    summary: Some("what it is, in a line ".repeat(20)),
+                    request_id: Some(request_id.clone()),
+                    since_ms: 1000,
+                });
             });
-            let mut page = Self {
-                app,
-                vcx,
-                id,
-                _streams: streams,
-                _dir: dir,
+            let operation = RequestedOperation {
+                request_id,
+                operation: ToolOperation {
+                    tool: "Bash".into(),
+                    text: text.into(),
+                    complete,
+                },
             };
-            page.load(1, log);
-            page
+            self.load_reply(revision, Vec::new(), task, Some(operation));
         }
 
         /// Put a log on the page as a fetch would.
@@ -1852,6 +1885,16 @@ mod tests {
             revision: u64,
             entries: Vec<AgentSessionLogEntry>,
             task: Option<&str>,
+        ) {
+            self.load_reply(revision, entries, task, None);
+        }
+
+        fn load_reply(
+            &mut self,
+            revision: u64,
+            entries: Vec<AgentSessionLogEntry>,
+            task: Option<&str>,
+            operation: Option<RequestedOperation>,
         ) {
             use crate::ui::agent_session_data::{
                 AGENT_SESSION_LOG_DEBOUNCE, AgentSessionLogAvailability,
@@ -1873,6 +1916,7 @@ mod tests {
                     request.token,
                     Ok(tty7_core::daemon::control::AgentSessionLogReply {
                         task: task.map(str::to_string),
+                        operation,
                         id,
                         revision,
                         entries,
@@ -2008,6 +2052,103 @@ mod tests {
         assert!(row.bottom() <= timeline.bottom() && timeline.size.height > px(32.));
         page.click("agent-session-task");
         assert!(page.bounds("agent-session-task-text").is_none());
+    }
+
+    /// Whoever clicks Allow has the whole of it in front of them, or a bar that
+    /// says there is more, and the buttons, however little room there is.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_long_operation_scrolls_and_leaves_the_buttons_on_the_page(cx: &mut gpui::TestAppContext) {
+        let mut page = Page::open(cx, Vec::new());
+        page.vcx.simulate_resize(gpui::size(px(720.), px(520.)));
+        page.ask(2, "ls", true, None);
+        let short = page.drawn("agent-session-operation-text");
+
+        let lines = "a line of the command that goes on for a while\n".repeat(150);
+        let task = "a line of the task that goes on for a while\n".repeat(150);
+        page.ask(3, &lines, true, Some(&task));
+        page.click("agent-session-task");
+        page.click("agent-session-details-toggle");
+        let text = page.drawn("agent-session-operation-text");
+        let frame = page.drawn("agent-session-operation");
+        assert!(text.size.height > short.size.height + px(60.), "{text:?}");
+        assert!(text.bottom() <= frame.bottom(), "{text:?} in {frame:?}");
+        for button in [
+            "agent-session-decision-allow",
+            "agent-session-decision-deny",
+        ] {
+            let bounds = page.drawn(button);
+            assert!(bounds.top() >= frame.bottom(), "{bounds:?} on {frame:?}");
+            assert!(bounds.bottom() < px(520.), "{button} is out: {bounds:?}");
+        }
+        assert!(page.drawn("agent-session-decision").top() >= px(0.));
+
+        // Read to its end, and the next request opens at its start.
+        let hidden = |page: &mut Page| {
+            page.drawn("agent-session-operation-text").top()
+                - page.drawn("agent-session-operation-lines").top()
+        };
+        assert!(hidden(&mut page) <= px(0.));
+        page.vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: text.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-500.))),
+            ..Default::default()
+        });
+        page.draw();
+        assert!(hidden(&mut page) > px(400.));
+        page.ask(4, &lines, true, Some(&task));
+        assert!(hidden(&mut page) <= px(0.), "opened past its start");
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn allow_keeps_its_place_and_does_nothing_without_the_whole_operation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut page = Page::open(cx, Vec::new());
+        let (allow, deny) = (
+            "agent-session-decision-allow",
+            "agent-session-decision-deny",
+        );
+        page.ask(2, "make\nmake install", true, None);
+        let places = (page.drawn(allow).left(), page.drawn(deny).left());
+        let refused = |page: &mut Page, request: &str| {
+            page.draw();
+            assert_eq!(
+                (page.drawn(allow).left(), page.drawn(deny).left()),
+                places,
+                "a button moved to where the other one is next"
+            );
+            let sent = page.app.update_in(&mut page.vcx, |app, _, cx| {
+                let allow = AgentSessionDecision::Allow;
+                app.decide_agent_session(session_id(1), request.into(), allow, cx)
+            });
+            assert!(!sent, "allowed without the whole of it");
+        };
+
+        page.ask(3, "make\n…", false, None);
+        assert!(page.bounds("agent-session-operation").is_some());
+        refused(&mut page, "ask-3");
+
+        // The next request is there before what it asks for.
+        page.show(|session| {
+            session.revision = 4;
+            session.status = AgentStatus::Waiting;
+            session.capabilities.decision_via_hook = true;
+            session.waiting = Some(WaitingSummary {
+                kind: WaitingKind::Permission,
+                summary: None,
+                request_id: Some("ask-4".into()),
+                since_ms: 1000,
+            });
+        });
+        page.draw();
+        assert!(page.bounds("agent-session-operation").is_none());
+        refused(&mut page, "ask-4");
+
+        // A daemon that has nothing to say of it.
+        page.load(4, Vec::new());
+        refused(&mut page, "ask-4");
     }
 
     #[cfg(unix)]

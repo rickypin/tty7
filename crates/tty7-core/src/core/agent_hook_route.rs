@@ -16,6 +16,7 @@ use crate::core::agent_session::{
     normalize_request_id, normalize_task, normalize_title, normalize_tool_name,
 };
 use crate::core::cli_agent::{AgentPrompt, AgentPromptKind, AgentReadout, CLIAgent};
+use crate::core::tool_operation::ToolOperation;
 
 /// Caps agreed for the hook fields that were not frozen by Phase 0.
 pub const HOOK_MODE_MAX_BYTES: usize = 128;
@@ -159,6 +160,9 @@ pub struct HookPayload {
     pub request_id: Option<String>,
     /// The hook bridge can wait for an allow/deny decision through this hook.
     pub decision_via_hook: bool,
+    /// All of what the tool call a decision is asked about would do. It goes
+    /// with the pending decision, and not into the session's events.
+    pub operation: Option<ToolOperation>,
     /// What the host says about the tool call a tool report is about.
     pub call: Option<ActivityCall>,
     /// What the agent handed back, in full rather than as a summary.
@@ -372,6 +376,10 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         .get("call")
         .and_then(|call| ActivityCall::deserialize(call).ok())
         .and_then(|call| call.normalized());
+    let operation = value
+        .get("operation")
+        .and_then(|operation| ToolOperation::deserialize(operation).ok())
+        .and_then(ToolOperation::normalized);
     let launched = value
         .get("launched")
         .and_then(|launched| HookLaunch::deserialize(launched).ok())
@@ -414,6 +422,7 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         prompt,
         request_id,
         decision_via_hook,
+        operation,
         call,
         reply,
         launched,

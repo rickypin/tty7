@@ -5293,6 +5293,7 @@ mod tests {
         let session_id = session.id;
         let log = AgentSessionLogReply {
             task: None,
+            operation: None,
             id: session_id,
             revision: 1,
             entries: vec![AgentSessionLogEntry {

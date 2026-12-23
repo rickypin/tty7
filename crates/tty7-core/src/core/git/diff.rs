@@ -833,7 +833,7 @@ fn parse_quoted_pair(s: &str) -> Vec<String> {
 /// carries a character git always quotes (a control character or a `"` —
 /// `core.quotePath=false` stops the quoting of non-ASCII only), bare
 /// otherwise.
-fn unquote_path(s: &str) -> String {
+pub(crate) fn unquote_path(s: &str) -> String {
     let s = s.trim_end_matches(['\n', '\r']);
     match s
         .strip_prefix('"')

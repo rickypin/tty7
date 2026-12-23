@@ -7,7 +7,9 @@ use gpui_component::{ActiveTheme as _, WindowExt as _};
 use crate::core::cli_agent::CLIAgent;
 use crate::core::config::Config;
 use crate::core::shell_quote::types_as_written;
-use crate::core::worktree::{NewWorktree, WorktreeDefaults, WorktreeRequest, setup};
+use crate::core::worktree::{
+    Blockers, ManagedWorktree, NewWorktree, WorktreeDefaults, WorktreeRequest, setup,
+};
 use crate::ui::app::Tty7App;
 use crate::ui::dialog::{self, Tone};
 use crate::ui::host_ops::HostId;
@@ -37,6 +39,45 @@ pub(crate) struct WorktreePrompt {
 struct Created {
     wt: NewWorktree,
     setup: Option<(setup::Setup, Vec<(&'static str, String)>)>,
+}
+
+/// What the offer to remove a closed tab's worktree says is in it.
+pub(crate) fn removal_detail(wt: &ManagedWorktree) -> String {
+    let path = wt.path.display().to_string();
+    let name = wt
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut detail = if wt.dirty {
+        t_fmt(
+            L10nKey::AppWorktreeRemoveDetailDirty,
+            &[("path", &path), ("name", &name)],
+        )
+    } else {
+        t_fmt(L10nKey::AppWorktreeRemoveDetailClean, &[("path", &path)])
+    };
+    if wt.ignored.total > 0 {
+        detail.push('\n');
+        detail.push_str(&t_fmt(
+            L10nKey::AppWorktreeRemoveDetailIgnored,
+            &[("files", &wt.ignored.to_string())],
+        ));
+    }
+    detail
+}
+
+/// Why a closed tab's worktree is not offered for removal, if it is not.
+pub(crate) fn kept_notice(wt: &ManagedWorktree) -> Option<String> {
+    (!wt.blocked.is_empty()).then(|| {
+        t_fmt(
+            L10nKey::AppWorktreeKept,
+            &[
+                ("branch", &wt.branch),
+                ("paths", &Blockers(&wt.blocked).to_string()),
+            ],
+        )
+    })
 }
 
 impl Tty7App {
@@ -464,6 +505,54 @@ impl Tty7App {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::worktree::{Blocker, Ignored};
+    use crate::ui::i18n::{SUPPORTED_LANGUAGES, set_locale};
+
+    #[test]
+    fn the_offer_names_the_ignored_files_that_go_and_what_cannot_be_saved() {
+        let mut wt = ManagedWorktree {
+            path: "/repo/.tty7/worktrees/quiet-otter".into(),
+            branch: "otter".into(),
+            main_root: "/repo".into(),
+            dirty: false,
+            ignored: Ignored::default(),
+            blocked: Vec::new(),
+        };
+        for lang in SUPPORTED_LANGUAGES {
+            set_locale(lang.code);
+            wt.blocked.clear();
+            for dirty in [false, true] {
+                wt.dirty = dirty;
+                wt.ignored = Ignored::default();
+                let bare = removal_detail(&wt);
+                assert!(bare.contains("quiet-otter"), "{bare}");
+                assert_eq!(bare.lines().count(), 1, "{bare}");
+                wt.ignored = Ignored {
+                    named: vec![".env".into(), "x.db".into(), "target/".into()],
+                    total: 5,
+                };
+                let detail = removal_detail(&wt);
+                assert!(detail.starts_with(&bare), "{detail}");
+                assert!(detail.contains(".env, x.db, target/ (+2)"), "{detail}");
+                assert!(!detail.contains('{'), "{detail}");
+            }
+
+            assert_eq!(kept_notice(&wt), None);
+            wt.blocked = vec![Blocker {
+                path: "vendor/own".into(),
+                why: "a git repository of its own",
+            }];
+            let kept = kept_notice(&wt).unwrap();
+            assert!(kept.contains("otter"), "{kept}");
+            assert!(kept.contains("vendor/own (a git"), "{kept}");
+            assert!(!kept.contains('{'), "{kept}");
+        }
     }
 }
 

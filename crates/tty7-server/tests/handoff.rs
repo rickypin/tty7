@@ -35,6 +35,8 @@ impl Daemon {
             .arg("--daemon")
             .arg("--config-dir")
             .arg(dir.path())
+            .env("HOME", dir.path())
+            .env_remove("HISTFILE")
             .env("TTY7_DATA_DIR", dir.path())
             .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
             .stdin(Stdio::null())
@@ -323,4 +325,139 @@ fn a_pane_in_a_directory_that_is_not_utf8_crosses_with_its_directory() {
         .expect("the shell takes input");
     collect_until(&mut session, b"in:only_in_there:");
     session.kill().expect("kill the pane");
+}
+
+/// Whether a bash that ran a command, and was then closed from outside, left
+/// it in its history file. bash writes that file as it exits, so this is
+/// whether it was given the time to.
+///
+/// `cross` hands the daemon over to a new image in between.
+fn a_closed_bash_leaves_its_history(cross: bool) -> bool {
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let bash = ShellSpec {
+        program: "/bin/bash".into(),
+        args: Vec::new(),
+        args_are_tty7_defaults: false,
+    };
+    let mut session = panes
+        .spawn(None, size(), Some(bash), None, None)
+        .expect("spawn a bash pane");
+    let pane_id = session.pane_id();
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    // Wait for a prompt, not for output: bash keeps no history while it runs
+    // what comes before one, and a hangup it takes there saves nothing.
+    session
+        .input(b"echo tty7_typed\rPS1='tty7_prompt_$((40 + 2)) '\r")
+        .expect("the shell takes input");
+    collect_until(&mut session, b"tty7_prompt_42");
+    drop(session);
+
+    if cross {
+        let before = daemon.instance();
+        panes
+            .hand_off(&Daemon::binary())
+            .expect("the daemon hands over");
+        daemon.await_ready();
+        assert_ne!(daemon.instance(), before, "a new image is answering");
+    }
+
+    panes.kill(pane_id).expect("close the pane");
+    let history = daemon.dir.path().join(".bash_history");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if std::fs::read_to_string(&history).is_ok_and(|h| h.contains("echo tty7_typed")) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Closing a pane hangs its shell up and gives it a moment to act on that
+/// before killing it, which is when bash and zsh write their history. A pane
+/// that came through a handoff gets that moment too: the new image did not
+/// start its shell, and used to kill it with no wait at all, so the shells
+/// open the longest lost everything typed in them.
+#[test]
+fn a_shell_closed_after_a_handoff_still_writes_its_history() {
+    // The moment is a fixed one, which a machine too busy to run the shell in
+    // it can use up; a shell that is not given any loses every time.
+    let kept = |cross| (0..3).any(|_| a_closed_bash_leaves_its_history(cross));
+    assert!(
+        kept(false),
+        "PRECONDITION: a bash closed in the daemon that started it writes its history"
+    );
+    assert!(
+        kept(true),
+        "closed after a handoff, the shell was killed before it could write its history"
+    );
+}
+
+/// A pane that is being closed when the daemon hands over is in neither
+/// image's hands: the old one stops at the exec, and the new one is not told
+/// of it. The handoff waits for the close, so that a shell that ignores its
+/// hangup is still killed.
+#[test]
+fn a_pane_closed_just_before_a_handoff_does_not_outlive_it() {
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let mut session = panes
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn a pane");
+    let pane_id = session.pane_id();
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    // `sleep` rather than the shell: it does not mind losing its terminal.
+    session
+        .input(b"trap '' HUP; echo tty7_pid_$$.; exec sleep 600\r")
+        .expect("the shell takes input");
+    let mut seen = Vec::new();
+    let pid: libc::pid_t = loop {
+        // The command comes back as it was typed first, without a number.
+        seen.extend(collect_until(&mut session, b"."));
+        let text = String::from_utf8_lossy(&seen);
+        if let Some(pid) = text.split("tty7_pid_").find_map(|after| {
+            let (pid, _) = after.split_once('.')?;
+            pid.parse().ok()
+        }) {
+            break pid;
+        }
+    };
+    let running = || {
+        let stat = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let stat = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    assert!(running(), "PRECONDITION: the program in the pane runs");
+
+    let before = daemon.instance();
+    panes.kill(pane_id).expect("close the pane");
+    let deadline = Instant::now() + STREAM_WITHIN;
+    while panes
+        .list()
+        .expect("list the panes")
+        .iter()
+        .any(|pane| pane.pane_id == pane_id)
+    {
+        assert!(Instant::now() < deadline, "the pane was never closed");
+    }
+    panes
+        .hand_off(&Daemon::binary())
+        .expect("the daemon hands over");
+    daemon.await_ready();
+    assert_ne!(daemon.instance(), before, "a new image is answering");
+
+    let outlived = running();
+    if outlived {
+        // SAFETY: a signal to a process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!outlived, "the closed pane's program outlived the handoff");
 }

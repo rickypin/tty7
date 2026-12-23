@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Window, div, prelude::*, px, rems};
 use gpui_component::input::Input;
+use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use tty7_core::core::agent_session::{
     AgentSessionAction, AgentSessionActionBlocker, AgentSessionDecision, AgentSessionId,
@@ -18,6 +19,7 @@ use tty7_core::core::agent_session::{
     sanitize_single_line, validate_decision_request_id,
 };
 use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
+use tty7_core::core::tool_operation::ToolOperation;
 
 use crate::core::session::WorkspaceStore;
 use crate::ui::agent_session_data::{
@@ -148,14 +150,69 @@ impl AgentSessionDecisionBlocker {
 pub(crate) struct AgentSessionDecisionView {
     /// Render the waiting/decision block at all (only while actively Waiting).
     pub visible: bool,
-    /// Capability and host checks passed, so Allow/Deny controls can appear.
+    /// Capability and host checks passed, so the request can be answered here.
+    /// What with depends on `operation`; see [`AgentSessionDecisionView::can`].
     pub available: bool,
     pub blocker: Option<AgentSessionDecisionBlocker>,
     pub reason: Option<String>,
     pub request_id: Option<String>,
     pub kind: Option<WaitingKind>,
     pub summary: Option<String>,
+    /// What the request asks for. `None` when it cannot be answered here.
+    pub operation: Option<OperationView>,
     pub status: Option<AgentSessionDecisionStatus>,
+}
+
+impl AgentSessionDecisionView {
+    /// Allow approves the whole operation, so it takes the whole operation on
+    /// the page. Deny approves nothing.
+    pub(crate) fn can(&self, decision: AgentSessionDecision) -> bool {
+        self.available
+            && match decision {
+                AgentSessionDecision::Allow => {
+                    matches!(self.operation, Some(OperationView::Whole(_)))
+                }
+                AgentSessionDecision::Deny => true,
+            }
+    }
+}
+
+/// How much the page has of what a request asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OperationView {
+    /// The log that carries it has not been read since the request came.
+    Loading,
+    Whole(ToolOperation),
+    /// Not all of it: a text too long, or a daemon or a hook that does not
+    /// say.
+    Part(Option<ToolOperation>),
+}
+
+/// The operation behind `request_id`. One that belongs to another request is
+/// as good as none.
+fn operation_view(
+    request_id: &str,
+    revision: u64,
+    log_status: &AgentSessionLogStatus,
+    log: Option<&CachedAgentSessionLog>,
+) -> OperationView {
+    if let Some(asked) = log
+        .and_then(|log| log.operation.as_ref())
+        .filter(|asked| asked.request_id == request_id)
+    {
+        let operation = asked.operation.clone();
+        return if operation.complete {
+            OperationView::Whole(operation)
+        } else {
+            OperationView::Part(Some(operation))
+        };
+    }
+    let read = log.is_some_and(|log| log.revision >= revision);
+    if read || matches!(log_status, AgentSessionLogStatus::Failed { .. }) {
+        OperationView::Part(None)
+    } else {
+        OperationView::Loading
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,12 +323,20 @@ fn session_label(name: &str) -> String {
     )
 }
 
-pub(crate) fn waiting_line(summary: &AgentSessionSummary, now_ms: u64) -> Option<String> {
+/// What the session waits for, as a line of the header. The start of a request
+/// that is answered below is not repeated here: it would be read in place of
+/// the whole.
+pub(crate) fn waiting_line(
+    summary: &AgentSessionSummary,
+    decision: &AgentSessionDecisionView,
+    now_ms: u64,
+) -> Option<String> {
     let waiting = summary.waiting.as_ref()?;
     let kind = waiting_kind_label(waiting.kind);
     let summary_text = waiting
         .summary
         .as_deref()
+        .filter(|_| !decision.available)
         .map(|s| sanitize_single_line(s, HEADER_TEXT_BYTES))
         .filter(|s| !s.is_empty());
     let waited = compact_age(now_ms.saturating_sub(waiting.since_ms) / 1000);
@@ -436,11 +501,14 @@ pub(crate) fn fork_view_with_launch(
 /// waiting details they apply to. Buttons appear only when the session is
 /// actively Waiting, the summary declares `decision_via_hook`, the agent has a
 /// real decision-capable hook, and the connected daemon negotiated the
-/// additive decision feature.
+/// additive decision feature. Allow needs the whole operation in the cached
+/// log on top of that.
 pub(crate) fn decision_view(
     summary: &AgentSessionSummary,
     availability: AgentSessionLogAvailability,
     stale: bool,
+    log_status: &AgentSessionLogStatus,
+    log: Option<&CachedAgentSessionLog>,
     status: Option<&AgentSessionDecisionStatus>,
 ) -> AgentSessionDecisionView {
     let Some(waiting) = summary.waiting.as_ref() else {
@@ -469,6 +537,7 @@ pub(crate) fn decision_view(
             request_id,
             kind: Some(waiting.kind),
             summary: waiting_summary,
+            operation: None,
             status: status.cloned(),
         };
     }
@@ -498,6 +567,9 @@ pub(crate) fn decision_view(
         request_id,
         kind: Some(waiting.kind),
         summary: waiting_summary,
+        operation: raw_request_id
+            .filter(|_| blocker.is_none())
+            .map(|id| operation_view(id, summary.revision, log_status, log)),
         status: status.cloned(),
     }
 }
@@ -569,7 +641,8 @@ pub(crate) fn detail_view_with_launch(
     let dismiss_reason = dismiss_blocker(summary, availability, stale);
     let resume = resume_view_with_launch(summary, remote_workspace, offline, launch_argv);
     let fork = fork_view_with_launch(summary, remote_workspace, offline, launch_argv);
-    let waiting = waiting_line(summary, now_ms);
+    let decision = decision_view(summary, availability, stale, log_status, cached_log, None);
+    let waiting = waiting_line(summary, &decision, now_ms);
     let active = matches!(
         summary.phase,
         SessionPhase::Starting | SessionPhase::Running
@@ -637,7 +710,7 @@ pub(crate) fn detail_view_with_launch(
         },
         resume,
         fork,
-        decision: decision_view(summary, availability, stale, None),
+        decision,
     }
 }
 
@@ -768,12 +841,13 @@ impl Tty7App {
     pub(crate) fn render_agent_session_detail(
         &self,
         id: AgentSessionId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let foreground = theme.foreground;
+        let danger = theme.danger;
         let Some(summary) = WorkspaceStore::agent_session_in_mirror(cx, self.workspace, id) else {
             return v_flex()
                 .id("agent-session-detail-missing")
@@ -813,7 +887,15 @@ impl Tty7App {
             .and_then(|waiting| waiting.request_id.as_deref());
         let decision_status = decision_request_id
             .and_then(|request_id| self.agent_session_decisions.status_for(id, request_id));
-        model.decision = decision_view(&summary, decision_availability, stale, decision_status);
+        model.decision = decision_view(
+            &summary,
+            decision_availability,
+            stale,
+            &log_status,
+            cached.as_ref(),
+            decision_status,
+        );
+        model.waiting = waiting_line(&summary, &model.decision, now_ms);
         // A subagent launched by another is under a row with a name of its own.
         if let Some(ParentRef::Session { id: parent }) = &summary.parent
             && let Some(parent) =
@@ -828,7 +910,9 @@ impl Tty7App {
         // One line for what it is, one for how it stands and what can be done
         // about it. The rest is behind "Details".
         let mut header = v_flex()
-            .flex_none()
+            .id("agent-session-header")
+            .min_h_0()
+            .overflow_y_scroll()
             .gap_2()
             .child(
                 div()
@@ -970,115 +1054,14 @@ impl Tty7App {
                     .child(waiting),
             );
         }
-        if model.decision.visible {
-            let decision = &model.decision;
-            let mut block = v_flex()
-                .id("agent-session-decision")
-                .gap_1()
-                .p_2()
-                .rounded(crate::ui::rounding::ROW_RADIUS)
-                .bg(theme.secondary.opacity(0.35))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(muted)
-                        .child(t(L10nKey::AgentSessionDecisionTitle)),
-                );
-            if let Some(kind) = decision.kind {
-                block = block.child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(foreground)
-                        .child(waiting_kind_label(kind).to_string())
-                        .when_some(decision.summary.clone(), |row, summary| {
-                            row.child(div().text_color(muted).child(summary))
-                        }),
-                );
-            }
-            if let Some(request_id) = decision.request_id.clone() {
-                block = block.child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(t(L10nKey::AgentSessionDecisionRequestId))
-                        .child(
-                            div()
-                                .font_family("monospace")
-                                .text_color(foreground)
-                                .child(request_id),
-                        ),
-                );
-            }
-            if let Some(status) = decision.status.as_ref() {
-                let (message, danger) = decision_status_message(status);
-                block = block.child(
-                    div()
-                        .text_xs()
-                        .text_color(if danger { theme.danger } else { muted })
-                        .child(message),
-                );
-            }
-            if decision.available {
-                let locked = decision.status.as_ref().is_some_and(|status| {
-                    matches!(
-                        status,
-                        AgentSessionDecisionStatus::Sending { .. }
-                            | AgentSessionDecisionStatus::Sent { .. }
-                            | AgentSessionDecisionStatus::Gone { .. }
-                            | AgentSessionDecisionStatus::Resolved { .. }
-                    )
-                });
-                let enabled = !locked;
-                let request_id = decision.request_id.clone().unwrap_or_default();
-                let allow_request_id = request_id.clone();
-                let allow_id = id;
-                let mut allow = action_button(
-                    "agent-session-decision-allow",
-                    t(L10nKey::AgentSessionDecisionAllow).to_string(),
-                    enabled,
-                    cx,
-                );
-                if enabled {
-                    allow = allow.on_click(cx.listener(move |this, _, _window, cx| {
-                        this.decide_agent_session(
-                            allow_id,
-                            allow_request_id.clone(),
-                            AgentSessionDecision::Allow,
-                            cx,
-                        );
-                    }));
-                }
-                let deny_request_id = request_id;
-                let deny_id = id;
-                let mut deny = action_button(
-                    "agent-session-decision-deny",
-                    t(L10nKey::AgentSessionDecisionDeny).to_string(),
-                    enabled,
-                    cx,
-                );
-                if enabled {
-                    deny = deny.on_click(cx.listener(move |this, _, _window, cx| {
-                        this.decide_agent_session(
-                            deny_id,
-                            deny_request_id.clone(),
-                            AgentSessionDecision::Deny,
-                            cx,
-                        );
-                    }));
-                }
-                block = block.child(h_flex().items_center().gap_2().child(allow).child(deny));
-            } else if let Some(reason) = decision.reason.clone() {
-                block = block.child(div().text_xs().text_color(muted).child(reason));
-            }
-            header = header.child(block);
-        }
+        // The rest of the page gives way to the question and its buttons.
+        let decision = model
+            .decision
+            .visible
+            .then(|| self.render_agent_session_decision(id, &model.decision, window, cx));
+        let mut below = Vec::new();
         if let Some(current) = model.current.clone() {
-            header = header.child(
+            below.push(
                 h_flex()
                     .debug_selector(|| "agent-session-current".into())
                     .w_full()
@@ -1099,7 +1082,8 @@ impl Tty7App {
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_color(foreground)
                             .child(current),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
@@ -1150,7 +1134,7 @@ impl Tty7App {
                 input_panel = input_panel.child(div().text_xs().text_color(muted).child(notice));
             }
             if let Some(status) = input_view.status.clone() {
-                let color = if status.danger { theme.danger } else { muted };
+                let color = if status.danger { danger } else { muted };
                 input_panel = input_panel.child(
                     div()
                         .id("agent-session-input-status")
@@ -1159,11 +1143,11 @@ impl Tty7App {
                         .child(status.text),
                 );
             }
-            header = header.child(input_panel);
+            below.push(input_panel.into_any_element());
         }
 
         if details_open {
-            header = header.child(self.render_agent_session_facts(
+            below.push(self.render_agent_session_facts(
                 &model,
                 input_view.notice.clone().filter(|_| !input_view.visible),
                 cx,
@@ -1177,9 +1161,162 @@ impl Tty7App {
             .text_color(foreground)
             .p(px(24.))
             .gap_4()
-            .child(header)
+            .child(
+                v_flex()
+                    .min_h_0()
+                    .gap_2()
+                    .child(header)
+                    .children(decision)
+                    .when(!below.is_empty(), |page| {
+                        page.child(
+                            v_flex()
+                                .id("agent-session-below")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .gap_2()
+                                .children(below),
+                        )
+                    }),
+            )
             .child(self.render_agent_session_timeline(id, &model.timeline, now_ms, cx))
             .into_any_element()
+    }
+
+    /// What the agent waits for a yes to, and the buttons to answer it with.
+    fn render_agent_session_decision(
+        &self,
+        id: AgentSessionId,
+        decision: &AgentSessionDecisionView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let danger = theme.danger;
+        let operation = match &decision.operation {
+            Some(OperationView::Whole(operation) | OperationView::Part(Some(operation))) => {
+                Some(operation)
+            }
+            _ => None,
+        };
+        let note = |text: String, color| div().text_xs().text_color(color).child(text);
+        let mut block = v_flex()
+            .id("agent-session-decision")
+            .debug_selector(|| "agent-session-decision".into())
+            .flex_none()
+            .gap_1()
+            .p_2()
+            .rounded(crate::ui::rounding::ROW_RADIUS)
+            .bg(theme.secondary.opacity(0.35))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(t(L10nKey::AgentSessionDecisionTitle)),
+            );
+        if let Some(kind) = decision.kind {
+            // The summary is only the start of what is shown whole below.
+            let summary = decision.summary.clone().filter(|_| operation.is_none());
+            block = block.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(foreground)
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(waiting_kind_label(kind).to_string()),
+                    )
+                    .when_some(summary, |row, summary| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(muted)
+                                .child(summary),
+                        )
+                    }),
+            );
+        }
+        if let Some(request_id) = decision.request_id.clone() {
+            block = block.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t(L10nKey::AgentSessionDecisionRequestId))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_color(foreground)
+                            .child(request_id),
+                    ),
+            );
+        }
+        if let Some(operation) = operation {
+            let request_id = decision.request_id.as_deref().unwrap_or_default();
+            block = block.child(render_operation(request_id, operation, window, cx));
+        }
+        if let Some(status) = decision.status.as_ref() {
+            let (message, failed) = decision_status_message(status);
+            block = block.child(note(message, if failed { danger } else { muted }));
+        }
+        match &decision.operation {
+            Some(OperationView::Loading) => {
+                let text = t(L10nKey::AgentSessionDecisionLoading).to_string();
+                block = block.child(note(text, muted));
+            }
+            Some(OperationView::Part(_)) => {
+                let text = t(L10nKey::AgentSessionDecisionIncomplete).to_string();
+                block = block.child(note(text, danger));
+            }
+            Some(OperationView::Whole(_)) | None => {}
+        }
+        if decision.available {
+            let answered = decision.status.as_ref().is_some_and(|status| {
+                matches!(
+                    status,
+                    AgentSessionDecisionStatus::Sending { .. }
+                        | AgentSessionDecisionStatus::Sent { .. }
+                        | AgentSessionDecisionStatus::Gone { .. }
+                        | AgentSessionDecisionStatus::Resolved { .. }
+                )
+            });
+            let request_id = decision.request_id.clone().unwrap_or_default();
+            let button = |button_id, label, reply| {
+                let enabled = !answered && decision.can(reply);
+                let request_id = request_id.clone();
+                action_button(button_id, t(label).to_string(), enabled, cx)
+                    .debug_selector(move || button_id.into())
+                    .when(enabled, |button| {
+                        button.on_click(cx.listener(move |this, _, _window, cx| {
+                            this.decide_agent_session(id, request_id.clone(), reply, cx);
+                        }))
+                    })
+            };
+            // Allow keeps its place when it does nothing: a request can become
+            // one it answers at any moment, and it must not turn up under a
+            // click meant for Deny.
+            let allow = button(
+                "agent-session-decision-allow",
+                L10nKey::AgentSessionDecisionAllow,
+                AgentSessionDecision::Allow,
+            );
+            let deny = button(
+                "agent-session-decision-deny",
+                L10nKey::AgentSessionDecisionDeny,
+                AgentSessionDecision::Deny,
+            );
+            block = block.child(h_flex().items_center().gap_2().child(allow).child(deny));
+        } else if let Some(reason) = decision.reason.clone() {
+            block = block.child(note(reason, muted));
+        }
+        block.into_any_element()
     }
 
     /// What the session was asked to do: how it begins, or the whole of it in a
@@ -1349,6 +1486,82 @@ impl Tty7App {
     }
 }
 
+/// Text with every tab as something that spaces are not: what looks like one
+/// argument can be two, or a line of a makefile no recipe.
+fn show_tabs(text: &str) -> String {
+    text.replace('\t', "→   ")
+}
+
+/// The operation in a frame of its own, so that none of its text passes for a
+/// part of the page, and never so high that the buttons leave the window. The
+/// bar stays: a line that is out of sight has to be known to be there.
+fn render_operation(
+    request_id: &str,
+    operation: &ToolOperation,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    // Its own for each request, or the next one opens where this one was left.
+    let key = format!("agent-session-operation-{request_id}");
+    let scroll = window
+        .use_keyed_state(key, cx, |_, _| gpui::ScrollHandle::new())
+        .read(cx)
+        .clone();
+    let theme = cx.theme();
+    let most = rems(16.)
+        .to_pixels(window.rem_size())
+        .min(window.viewport_size().height * 0.3);
+    v_flex()
+        .debug_selector(|| "agent-session-operation".into())
+        .w_full()
+        .min_w_0()
+        .rounded(crate::ui::rounding::ROW_RADIUS)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .text_color(theme.foreground)
+        .child(
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_color(theme.muted_foreground)
+                .child(operation.tool.clone()),
+        )
+        .child(
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id("agent-session-operation-text")
+                        .debug_selector(|| "agent-session-operation-text".into())
+                        .w_full()
+                        .max_h(most)
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .p_2()
+                        .whitespace_normal()
+                        .child(
+                            div()
+                                .debug_selector(|| "agent-session-operation-lines".into())
+                                .child(show_tabs(&operation.text)),
+                        ),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&scroll)
+                            .id("agent-session-operation-bar")
+                            .scrollbar_show(ScrollbarShow::Always),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
 fn header_line(
     label: &'static str,
     value: String,
@@ -1420,6 +1633,7 @@ mod tests {
         ReportedBy, SessionCapabilities, SessionGroup, WaitingSummary,
     };
     use tty7_core::core::session::WorkspaceId;
+    use tty7_core::daemon::control::RequestedOperation;
 
     fn session_id(n: u128) -> AgentSessionId {
         format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
@@ -1975,30 +2189,65 @@ mod tests {
         s
     }
 
+    /// The log as read since `s` began to wait, with what it waits for.
+    fn asked(s: &AgentSessionSummary, complete: bool) -> CachedAgentSessionLog {
+        let mut log = CachedAgentSessionLog::from_parts(s.id, s.revision, Vec::new(), false);
+        log.operation = Some(RequestedOperation {
+            request_id: s.waiting.as_ref().unwrap().request_id.clone().unwrap(),
+            operation: ToolOperation {
+                tool: "Bash".into(),
+                text: "cargo test".into(),
+                complete,
+            },
+        });
+        log
+    }
+
+    fn ready(log: &CachedAgentSessionLog) -> AgentSessionLogStatus {
+        AgentSessionLogStatus::Ready {
+            revision: log.revision,
+            truncated: false,
+        }
+    }
+
     #[test]
     fn decision_view_offers_buttons_only_when_waiting_capable_and_supported() {
         let mut s = decision_waiting_summary(20, "claude");
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let log = asked(&s, true);
+        let view_of = |s: &AgentSessionSummary, availability, stale| {
+            decision_view(s, availability, stale, &ready(&log), Some(&log), None)
+        };
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert!(view.visible && view.available);
+        assert!(view.can(AgentSessionDecision::Allow) && view.can(AgentSessionDecision::Deny));
         assert_eq!(view.blocker, None);
         assert_eq!(view.reason, None);
         assert_eq!(view.request_id.as_deref(), Some("req-1"));
         assert_eq!(view.kind, Some(WaitingKind::Permission));
         assert_eq!(view.summary.as_deref(), Some("Bash: cargo test"));
+        let named = |s: &AgentSessionSummary, view: &AgentSessionDecisionView| {
+            waiting_line(s, view, 1_002_000)
+                .unwrap()
+                .contains("cargo test")
+        };
+        assert!(!named(&s, &view), "the request is shown with its buttons");
 
         // Capability false, unsupported agent, or unsupported kind removes the
         // buttons and keeps an explicit reason.
         s.capabilities.decision_via_hook = false;
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert!(view.visible && !view.available);
         assert_eq!(
             view.blocker,
             Some(AgentSessionDecisionBlocker::UnsupportedCapability)
         );
         assert!(view.reason.is_some());
+        assert_eq!(view.operation, None);
+        assert!(!view.can(AgentSessionDecision::Allow) && !view.can(AgentSessionDecision::Deny));
+        assert!(named(&s, &view), "nothing else would show the request");
         s.capabilities.decision_via_hook = true;
         s.agent = "pi".into();
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert!(view.visible && !view.available);
         assert_eq!(
             view.blocker,
@@ -2006,13 +2255,13 @@ mod tests {
         );
         s.agent = "codex".into();
         s.waiting.as_mut().unwrap().kind = WaitingKind::Other;
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert_eq!(
             view.blocker,
             Some(AgentSessionDecisionBlocker::UnsupportedKind)
         );
         s.waiting.as_mut().unwrap().kind = WaitingKind::Question;
-        let question = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let question = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert!(question.available);
         assert_eq!(question.kind, Some(WaitingKind::Question));
 
@@ -2024,7 +2273,7 @@ mod tests {
             Some("x".repeat(200).as_str()),
         ] {
             s.waiting.as_mut().unwrap().request_id = raw.map(str::to_string);
-            let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+            let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
             assert!(view.visible && !view.available);
             assert_eq!(
                 view.blocker,
@@ -2036,29 +2285,92 @@ mod tests {
         s.waiting.as_mut().unwrap().request_id = Some("req-2".into());
 
         // Old daemon/peer, offline remote, and stale summaries hide buttons.
-        let view = decision_view(&s, AgentSessionLogAvailability::Unsupported, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Unsupported, false);
         assert!(view.visible && !view.available);
         assert_eq!(
             view.blocker,
             Some(AgentSessionDecisionBlocker::UnsupportedServer)
         );
-        let view = decision_view(&s, AgentSessionLogAvailability::Offline, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Offline, false);
         assert_eq!(view.blocker, Some(AgentSessionDecisionBlocker::Offline));
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, true, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, true);
         assert_eq!(view.blocker, Some(AgentSessionDecisionBlocker::Offline));
         assert!(view.reason.is_some());
 
         // No active waiting means no decision block at all; ended waiting
         // carries the NotWaiting reason but offers no buttons.
         s.status = AgentStatus::Done;
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert!(!view.visible && !view.available);
         assert_eq!(view.blocker, Some(AgentSessionDecisionBlocker::NotWaiting));
         s.waiting = None;
-        let view = decision_view(&s, AgentSessionLogAvailability::Supported, false, None);
+        let view = view_of(&s, AgentSessionLogAvailability::Supported, false);
         assert!(!view.visible && !view.available);
         assert_eq!(view.blocker, None);
         assert_eq!(view.reason, None);
+    }
+
+    /// Allow is there when all that it approves is on the page, and for the
+    /// request it was asked with. Everything else can only be denied.
+    #[test]
+    fn allow_takes_the_whole_operation_of_this_very_request() {
+        let s = decision_waiting_summary(21, "claude");
+        let view_of = |status: &AgentSessionLogStatus, log: Option<&CachedAgentSessionLog>| {
+            let view = decision_view(
+                &s,
+                AgentSessionLogAvailability::Supported,
+                false,
+                status,
+                log,
+                None,
+            );
+            assert!(view.can(AgentSessionDecision::Deny));
+            (view.can(AgentSessionDecision::Allow), view.operation)
+        };
+        let whole = asked(&s, true);
+        let operation = whole.operation.clone().unwrap().operation;
+        assert_eq!(
+            view_of(&ready(&whole), Some(&whole)),
+            (true, Some(OperationView::Whole(operation.clone())))
+        );
+
+        let cut = asked(&s, false);
+        let part = ToolOperation {
+            complete: false,
+            ..operation
+        };
+        assert_eq!(
+            view_of(&ready(&cut), Some(&cut)),
+            (false, Some(OperationView::Part(Some(part))))
+        );
+
+        // A daemon or a hook from before there was anything to say.
+        let mut silent = whole.clone();
+        silent.operation = None;
+        let nothing = (false, Some(OperationView::Part(None)));
+        assert_eq!(view_of(&ready(&silent), Some(&silent)), nothing);
+
+        // What was asked before is not what is asked now.
+        let mut other = whole.clone();
+        other.operation.as_mut().unwrap().request_id = "req-0".into();
+        assert_eq!(view_of(&ready(&other), Some(&other)), nothing);
+        other.revision = s.revision - 1;
+        let loading = (false, Some(OperationView::Loading));
+        assert_eq!(view_of(&ready(&other), Some(&other)), loading);
+        assert_eq!(view_of(&AgentSessionLogStatus::Idle, None), loading);
+        let failed = AgentSessionLogStatus::Failed {
+            revision: s.revision,
+            message: "boom".into(),
+        };
+        assert_eq!(view_of(&failed, None), nothing);
+    }
+
+    #[test]
+    fn a_tab_does_not_pass_for_spaces() {
+        assert_eq!(
+            show_tabs("all:\n\trm a\tb    c"),
+            "all:\n→   rm a→   b    c"
+        );
     }
 
     #[test]
@@ -2122,6 +2434,8 @@ mod tests {
             L10nKey::AgentSessionDecisionTimedOut,
             L10nKey::AgentSessionDecisionGone,
             L10nKey::AgentSessionDecisionResolved,
+            L10nKey::AgentSessionDecisionLoading,
+            L10nKey::AgentSessionDecisionIncomplete,
             L10nKey::AgentSessionDecisionUnsupportedCapability,
             L10nKey::AgentSessionDecisionUnsupportedServer,
             L10nKey::AgentSessionDecisionOffline,

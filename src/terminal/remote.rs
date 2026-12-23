@@ -4608,7 +4608,9 @@ mod replay_tests {
         let (client_side, daemon_side) = socket_pair();
         let mut daemon_write = daemon_side.try_clone().expect("clone the daemon half");
         let (tx, rx) = std::sync::mpsc::channel::<DaemonMsg>();
-        let (epoch, gate) = pane.attach_with_permissions(tx, false, false);
+        let (epoch, gate) = pane
+            .attach_with_permissions(tx, false, false)
+            .expect("an open pane");
         let forward = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 let drained = tty7_core::daemon::pane::gated_len(&msg);
