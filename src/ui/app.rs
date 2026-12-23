@@ -4593,7 +4593,15 @@ impl Tty7App {
                     verify,
                     &crate::ui::ssh_connect::config_alias_resolver,
                 );
-                self.open_native_ssh_tab(Box::new(spec), None, window, cx);
+                match spec {
+                    Ok(spec) => self.open_native_ssh_tab(Box::new(spec), None, window, cx),
+                    Err(e) => crate::ui::ssh_connect::report_refused(
+                        L10nKey::AppSshConnectionFailed,
+                        &e,
+                        window,
+                        cx,
+                    ),
+                }
             }
             Err(reason) => self.push_ssh_connect_error(reason, cx),
         }
@@ -5073,7 +5081,17 @@ impl Tty7App {
             Some((Some(spec), remote, cwd)) => {
                 let start_dir = inherited_start_dir(OpenedFrom::SameSshHost, cwd, true);
                 let place = self.spawn_group(None, cx).on_host(remote.map(|r| r.target));
-                let spec = crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx);
+                let spec = match crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx) {
+                    Ok(spec) => spec,
+                    Err(e) => {
+                        return crate::ui::ssh_connect::report_refused(
+                            L10nKey::AppSshConnectionFailed,
+                            &e,
+                            window,
+                            cx,
+                        );
+                    }
+                };
                 let before = self.tabs.len();
                 self.open_native_ssh_tab(spec, start_dir, window, cx);
                 if self.tabs.len() > before
@@ -5359,10 +5377,18 @@ impl Tty7App {
             // dialled; one handed in by a caller was just built from that host
             // and needs no second pass.
             None => match target.read(cx).ssh_spec() {
-                Some(spec) => (
-                    SpawnAs::Ssh(crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx)),
-                    OpenedFrom::SameSshHost,
-                ),
+                Some(spec) => match crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx) {
+                    Ok(spec) => (SpawnAs::Ssh(spec), OpenedFrom::SameSshHost),
+                    Err(e) => {
+                        crate::ui::ssh_connect::report_refused(
+                            L10nKey::AppSshConnectionFailed,
+                            &e,
+                            window,
+                            cx,
+                        );
+                        return None;
+                    }
+                },
                 None => (
                     SpawnAs::Shell(target.read(cx).shell_spec()),
                     OpenedFrom::LocalShell,
@@ -9978,6 +10004,32 @@ pub(crate) mod render_probe {
     }
 }
 
+/// What this app has asked the daemon to start, so that a test can tell a
+/// connection that was refused from one that was tried and failed.
+#[cfg(test)]
+pub(crate) mod spawn_probe {
+    use crate::daemon::protocol::NativeSshSpec;
+    use std::cell::RefCell;
+
+    #[derive(Debug)]
+    pub(crate) enum Spawn {
+        Ssh(NativeSshSpec),
+        Shell,
+    }
+
+    thread_local! {
+        static ASKED: RefCell<Vec<Spawn>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(spawn: Spawn) {
+        ASKED.with_borrow_mut(|asked| asked.push(spawn));
+    }
+
+    pub(crate) fn take() -> Vec<Spawn> {
+        ASKED.take()
+    }
+}
+
 impl Tty7App {
     fn render_remote_workspace_strip(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if self.tabs.is_empty() {
@@ -11703,7 +11755,26 @@ fn session_to_pane(
             };
             if restore.is_none() {
                 if let Some(spec) = ssh_spec.clone() {
-                    let resolved = crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx);
+                    let resolved =
+                        match crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx) {
+                            Ok(resolved) => resolved,
+                            // Not dialled, and no local shell in its place: whoever
+                            // typed into that would take it for the host. Said
+                            // later, because a window being restored cannot show
+                            // anything yet.
+                            Err(e) => {
+                                log::error!("native SSH pane not restored: {e}");
+                                window.defer(cx, move |window, cx| {
+                                    crate::ui::ssh_connect::report_refused(
+                                        L10nKey::AppSshReconnectFailed,
+                                        &e,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                return None;
+                            }
+                        };
                     // A native SSH leaf's recorded cwd is the far shell's own
                     // report, so it is where the redialled shell starts.
                     match new_terminal_native(font_size, cwd.clone(), resolved, window, cx) {
@@ -11786,6 +11857,8 @@ pub(crate) fn new_terminal(
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) -> anyhow::Result<PaneSlot> {
+    #[cfg(test)]
+    spawn_probe::record(spawn_probe::Spawn::Shell);
     if matches!(
         crate::terminal::PaneRoute::for_workspace(workspace.as_ref()),
         crate::terminal::PaneRoute::Local
@@ -12036,6 +12109,8 @@ pub(crate) fn new_terminal_native(
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) -> anyhow::Result<Entity<TerminalView>> {
+    #[cfg(test)]
+    spawn_probe::record(spawn_probe::Spawn::Ssh((*spec).clone()));
     let parts = TerminalView::spawn_native_ssh_terminal(spec, remote_start_dir)?;
     let view = cx.new(|cx| {
         let mut view = TerminalView::from_native_ssh_parts(parts, window, cx);
@@ -13905,6 +13980,187 @@ mod ssh_rebuild_gpui_tests {
             "the pure-SSH tab is permanently invisible, not held — holding it \
              would freeze ordering and active-tab sync for the whole window"
         );
+    }
+}
+
+/// Every way this window has of dialling a saved host refuses one whose jump
+/// host is gone, and dials it through the jump again once it is back.
+#[cfg(test)]
+mod missing_jump_gpui_tests {
+    use super::test_window::harness;
+    use super::*;
+    use crate::core::ssh_profile::{AuthMode, SshProfile};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use gpui::TestAppContext;
+
+    /// Logs in with the agent, so that no test asks the system keychain.
+    fn saved(name: &str) -> SshProfile {
+        let mut profile = SshProfile::new(name);
+        profile.host = format!("{name}.example.com");
+        profile.auth = AuthMode::Agent;
+        profile
+    }
+
+    /// A window whose only tab is a pane on `web`, a host whose jump host is
+    /// not saved, and that jump host.
+    fn window_on_web(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Tty7App>,
+        gpui::VisualTestContext,
+        uuid::Uuid,
+        SshProfile,
+        crate::daemon::transport::Stream,
+    ) {
+        let (app, mut vcx) = harness(cx);
+        let bastion = saved("bastion");
+        let mut web = saved("web");
+        web.jump_host = Some(bastion.id);
+        let id = web.id;
+        let stream = app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = vec![web];
+            let (view, stream) =
+                crate::terminal::view::quiet_test_ssh_pane_of(1, Some(id), window, cx);
+            app.tabs
+                .push(Tab::new(Pane::leaf(PaneSlot::Ready(view.clone()))));
+            app.active = 0;
+            window.focus(&view.read(cx).focus_handle.clone(), cx);
+            stream
+        });
+        vcx.run_until_parked();
+        spawn_probe::take();
+        (app, vcx, id, bastion, stream)
+    }
+
+    /// What has to hold once a way to reach `web` was taken. `said` is how many
+    /// notifications the refusal takes.
+    fn assert_refused(app: &Entity<Tty7App>, vcx: &mut gpui::VisualTestContext, said: usize) {
+        vcx.run_until_parked();
+        let asked = spawn_probe::take();
+        assert!(
+            asked.is_empty(),
+            "nothing is dialled, and no local shell stands in: {asked:?}"
+        );
+        app.update_in(vcx, |app, window, cx| {
+            use gpui_component::WindowExt as _;
+            assert_eq!(app.tabs.len(), 1, "no tab stands in for the host");
+            assert_eq!(window.notifications(cx).len(), said, "the refusal is said");
+            assert!(cx.global::<Config>().ssh_profile_frecency.is_empty());
+        });
+    }
+
+    /// `act` is one way to reach `web`.
+    fn refuses_until_the_jump_is_back(
+        cx: &mut TestAppContext,
+        act: impl Fn(&mut Tty7App, uuid::Uuid, &mut Window, &mut Context<Tty7App>),
+    ) {
+        let (app, mut vcx, id, bastion, _stream) = window_on_web(cx);
+        app.update_in(&mut vcx, |app, window, cx| act(app, id, window, cx));
+        assert_refused(&app, &mut vcx, 1);
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles.push(bastion);
+            act(app, id, window, cx)
+        });
+        match &spawn_probe::take()[..] {
+            [spawn_probe::Spawn::Ssh(spec)] => {
+                assert_eq!(spec.host, "web.example.com");
+                assert_eq!(
+                    spec.jump.as_ref().map(|jump| jump.host.as_str()),
+                    Some("bastion.example.com")
+                );
+            }
+            other => panic!("with its jump host back, web is dialled, not {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn from_the_host_list(cx: &mut TestAppContext) {
+        refuses_until_the_jump_is_back(cx, |app, id, window, cx| {
+            app.connect_ssh_profile(id, window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn as_a_split(cx: &mut TestAppContext) {
+        refuses_until_the_jump_is_back(cx, |app, id, window, cx| {
+            app.connect_ssh_profile_at(id, SpawnWhere::Split, window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn as_a_new_tab_from_its_own_pane(cx: &mut TestAppContext) {
+        refuses_until_the_jump_is_back(cx, |app, _, window, cx| app.new_tab(window, cx));
+    }
+
+    #[gpui::test]
+    fn as_a_split_of_its_own_pane(cx: &mut TestAppContext) {
+        refuses_until_the_jump_is_back(cx, |app, _, window, cx| {
+            app.split_into(Axis::Horizontal, None, window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn on_reconnect(cx: &mut TestAppContext) {
+        refuses_until_the_jump_is_back(cx, |app, _, window, cx| {
+            app.tabs[0].pane.terminals()[0].update(cx, |view, _| view.terminal.exited = true);
+            app.restart_ssh_session(window, cx)
+        });
+    }
+
+    /// The same restore a reopened tab and a restart of the app go through. The
+    /// tab stays asleep, and says so as well.
+    #[gpui::test]
+    fn when_a_tab_wakes(cx: &mut TestAppContext) {
+        let (app, mut vcx, _, _, _stream) = window_on_web(cx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.put_to_sleep(0, window, cx);
+            assert!(!app.wake_tab(0, window, cx));
+            assert!(app.tabs[0].is_asleep(), "it can be woken later");
+        });
+        assert_refused(&app, &mut vcx, 2);
+    }
+
+    /// A window restored on one: the refusal comes while there is nothing yet to
+    /// show it in.
+    #[gpui::test]
+    fn when_a_window_opens_on_it(cx: &mut TestAppContext) {
+        let (_app, mut vcx) = harness(cx);
+        let mut web = saved("web");
+        web.jump_host = Some(uuid::Uuid::new_v4());
+        let mut spec: crate::daemon::protocol::NativeSshSpec =
+            serde_json::from_str(r#"{"host":"web","port":22,"user":"me","auth_mode":"agent"}"#)
+                .unwrap();
+        spec.profile_id = Some(web.id.to_string());
+        let pane = serde_json::json!({ "Leaf": { "ssh_spec": spec } });
+        let session: Session =
+            serde_json::from_value(serde_json::json!({ "tabs": [{ "pane": pane }] })).unwrap();
+        vcx.update(|_, cx| cx.global_mut::<Config>().ssh_profiles = vec![web]);
+        spawn_probe::take();
+
+        let window = vcx.cx.add_window(|window, cx| {
+            let app = cx.new(|cx| Tty7App::with_session(None, Some(session), window, cx));
+            gpui_component::Root::new(app, window, cx)
+        });
+        vcx.run_until_parked();
+        let asked = spawn_probe::take();
+        assert!(asked.is_empty(), "{asked:?}");
+        gpui::VisualTestContext::from_window(window.into(), &vcx.cx).update(|window, cx| {
+            use gpui_component::WindowExt as _;
+            assert_eq!(window.notifications(cx).len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_typed_jump_that_names_no_machine_is_not_dialled(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        spawn_probe::take();
+        app.update_in(&mut vcx, |app, window, cx| {
+            use gpui_component::WindowExt as _;
+            app.open_typed_ssh_connect("ssh -J bastion:99999 web.example.com", window, cx);
+            assert_eq!(window.notifications(cx).len(), 1);
+        });
+        assert!(spawn_probe::take().is_empty());
     }
 }
 

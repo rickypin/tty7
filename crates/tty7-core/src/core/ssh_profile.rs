@@ -15,7 +15,18 @@ pub struct SshProfile {
     #[serde(default = "default_port")]
     pub port: u16,
     pub user: String,
+    /// The saved host this one is reached through. An id that no saved host
+    /// carries means the jump host is gone, and the connection is refused.
     pub jump_host: Option<Uuid>,
+    /// The `ProxyJump` value an ssh config import found for this host. With
+    /// `jump_host` set it only records where that link came from; without, it
+    /// is the way to the host: hops that one link to a saved host cannot say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+    /// The jump host, or the lack of one, was set in the host form, so an
+    /// import leaves it alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jump_chosen: bool,
     pub proxy_command: Option<String>,
     pub socks_proxy: Option<HostPort>,
     pub http_proxy: Option<HostPort>,
@@ -56,6 +67,8 @@ impl Default for SshProfile {
             port: default_port(),
             user: String::new(),
             jump_host: None,
+            proxy_jump: None,
+            jump_chosen: false,
             proxy_command: None,
             socks_proxy: None,
             http_proxy: None,
@@ -97,6 +110,23 @@ impl SshProfile {
     pub fn connect_string(&self) -> String {
         to_connect_string(self)
     }
+
+    /// What to call this host: its name, or its address when it has none.
+    pub fn title(&self) -> String {
+        match self.name.trim() {
+            "" => to_connect_string(self),
+            name => name.to_string(),
+        }
+    }
+}
+
+/// The hops of a `ProxyJump` value, in the order they are travelled.
+pub fn proxy_jump_hops(value: &str) -> Vec<&str> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|hop| !hop.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -400,6 +430,21 @@ mod tests {
         )
         .unwrap();
         assert!(!off.shell_integration);
+    }
+
+    /// Both are additions to a file older builds read too: a host without them
+    /// is written as it always was, and one saved before them has neither.
+    #[test]
+    fn the_jump_fields_are_written_only_when_set() {
+        let mut profile = SshProfile::new("prod");
+        let plain = serde_json::to_string(&profile).unwrap();
+        assert!(!plain.contains("proxy_jump") && !plain.contains("jump_chosen"));
+        assert_eq!(serde_json::from_str::<SshProfile>(&plain).unwrap(), profile);
+
+        profile.proxy_jump = Some("a,me@b:2222".into());
+        profile.jump_chosen = true;
+        let full = serde_json::to_string(&profile).unwrap();
+        assert_eq!(serde_json::from_str::<SshProfile>(&full).unwrap(), profile);
     }
 
     #[test]

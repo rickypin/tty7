@@ -37,7 +37,8 @@ instead of a password echoing into your shell.
   <Accordion title="An alias from ~/.ssh/config">
     Type an alias you already have and tty7 resolves it natively — common fields,
     best effort — then connects over russh. **Settings → SSH → Import from
-    ~/.ssh/config** turns aliases into real profiles.
+    ~/.ssh/config** turns aliases into real profiles, and keeps the
+    [jump hosts](#jump-hosts) they are reached through.
 
     <Note>
       `Match`, `canonicalize*`, and GSSAPI directives are not supported, and
@@ -61,7 +62,7 @@ instead of a password echoing into your shell.
 | **Host** | Hostname or IP |
 | **User** | Login user — blank resolves at connect time |
 | **Auth** | *Auto* (tries every applicable method), *GSSAPI*, *Password*, *Key*, *Agent*, or *2FA* |
-| **Jump host** | Another profile, or a `ProxyJump` chain |
+| **Jump host** | Another profile, or the `ProxyJump` the host was imported with — see [Jump hosts](#jump-hosts) |
 | **Port forwarding** | Rules opened with the connection |
 
 **Defaults** at the top of the list is inherited by every host, so a setting you
@@ -85,6 +86,30 @@ Deleting a profile drops its keychain credentials and forgets the remote
 workspace entries that connected through it — the confirmation counts them
 first. The sessions on the machine itself keep running; [what happens to its
 entries →](/remote/workspaces#deleting-a-profile)
+
+### Jump hosts
+
+A host is reached through another saved profile: put that profile's name in its
+**ProxyJump** field. Blank connects directly.
+
+A host imported from `~/.ssh/config` keeps its `ProxyJump`. When that is one
+alias with a profile of its own, the host is linked to the profile. Anything
+more — `me@bastion:2222` where the profile has another user or port, several
+hops like `outer,inner`, an address with no profile — is kept as written and
+followed hop by hop, with each hop looked up in `~/.ssh/config` at connect time.
+The field shows such a value and can be cleared or changed to a profile's name,
+but a new one cannot be typed there.
+
+Importing again brings a host's jump up to date with the file, unless you set it
+yourself in the form: then yours stays, as long as that profile is saved. A
+`ProxyJump` line that is gone from the file changes nothing.
+
+A jump host that is missing never turns into a direct connection. If the profile
+a host jumps through has been deleted, or a hop is not an address, the
+connection fails with the name of the host to fix, and nothing is dialed.
+Deleting a profile others jump through lists them at the confirmation.
+Afterwards they show **(no longer saved)** as their jump host until you give
+them another one, or clear the field to connect directly.
 
 ### Advanced
 

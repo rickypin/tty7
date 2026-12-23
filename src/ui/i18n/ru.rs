@@ -499,6 +499,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsJumpHostSelf => {
             "Хост не может быть промежуточным для самого себя, поэтому профиль не сохранится."
         }
+        L10nKey::SettingsJumpHostMissing => "(больше не сохранён)",
+        L10nKey::SettingsRemoveHostStrands => {
+            "Через этот хост подключаются: {hosts}. Они не подключатся, пока вы не укажете для них другой промежуточный хост."
+        }
         L10nKey::SettingsNoneSummary => "(нет)",
         L10nKey::SettingsNoneLower => "нет",
         L10nKey::SettingsPortForwarding => "Проброс портов",
@@ -1965,6 +1969,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherSaveAsHost => "Сохранить как SSH-хост…",
         L10nKey::SshSaveDroppedJumpHost => {
             "Промежуточный хост не сохранён. Сохранённый хост подключается через другой сохранённый хост."
+        }
+        L10nKey::SshJumpMissing => {
+            "Промежуточный хост для {host} больше не сохранён, поэтому подключение не выполнялось. Укажите для {host} другой промежуточный хост в настройках."
+        }
+        L10nKey::SshJumpUnreadable => {
+            "«{hop}» в ProxyJump хоста {host} — не адрес, поэтому подключение не выполнялось."
         }
         L10nKey::SwitcherOpenInNewWindow => "Открыть в новом окне",
         L10nKey::SwitcherRename => "Переименовать…",

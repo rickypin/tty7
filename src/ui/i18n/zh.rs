@@ -425,6 +425,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsJumpHostDesc => "用于中转的另一个主机配置的名称（留空 = 直连）。",
         L10nKey::SettingsJumpHostUnknown => "没有名为 {jump_name} 的主机配置——不会被保存。",
         L10nKey::SettingsJumpHostSelf => "主机不能把自己当作跳板——不会被保存。",
+        L10nKey::SettingsJumpHostMissing => "（已不在主机列表中）",
+        L10nKey::SettingsRemoveHostStrands => {
+            "这些主机经由它连接：{hosts}。删除后，在为它们另设跳板主机之前都无法连接。"
+        }
         L10nKey::SettingsNoneSummary => "（无）",
         L10nKey::SettingsPortForwarding => "端口转发",
         L10nKey::SettingsRulesOpenedWithConnection => "1 条规则，随连接打开",
@@ -1613,6 +1617,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherEditHost => "编辑主机…",
         L10nKey::SwitcherSaveAsHost => "保存为 SSH 主机…",
         L10nKey::SshSaveDroppedJumpHost => "未导入跳板机设置：跳板机必须是另一个已保存的主机。",
+        L10nKey::SshJumpMissing => {
+            "{host} 的跳板主机已不在主机列表中，因此没有发起连接。请在设置中为 {host} 另设跳板主机。"
+        }
+        L10nKey::SshJumpUnreadable => {
+            "{host} 的 ProxyJump 中的“{hop}”不是有效地址，因此没有发起连接。"
+        }
         L10nKey::SwitcherOpenInNewWindow => "在新窗口中打开",
         L10nKey::SwitcherRename => "重命名…",
         L10nKey::SwitcherPickAWorkspace => "选一个工作区查看它的标签页。",

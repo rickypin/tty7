@@ -12,13 +12,14 @@ use crate::daemon::protocol::{
 };
 
 use super::app::{SpawnAs, SpawnWhere, Tty7App};
+use super::i18n::{L10nKey, t, t_fmt};
 
 impl Tty7App {
     pub(crate) fn native_ssh_spec_for_profile(
         &self,
         profile: &SshProfile,
         cx: &gpui::App,
-    ) -> NativeSshSpec {
+    ) -> Result<NativeSshSpec, JumpError> {
         let cfg = cx.global::<Config>();
         build_native_ssh_spec(
             profile,
@@ -56,8 +57,11 @@ impl Tty7App {
         else {
             return;
         };
+        let spec = match self.native_ssh_spec_for_profile(&profile, cx) {
+            Ok(spec) => Box::new(spec),
+            Err(e) => return report_refused(L10nKey::AppSshConnectionFailed, &e, window, cx),
+        };
         self.bump_ssh_frecency(profile_id, cx);
-        let spec = Box::new(self.native_ssh_spec_for_profile(&profile, cx));
         match at {
             SpawnWhere::NewTab => self.open_native_ssh_tab(spec, None, window, cx),
             SpawnWhere::Split => {
@@ -87,7 +91,10 @@ impl Tty7App {
                 cx.global::<Config>().verify_host_keys,
                 &config_alias_resolver,
             );
-            self.open_native_ssh_tab(Box::new(spec), None, window, cx);
+            match spec {
+                Ok(spec) => self.open_native_ssh_tab(Box::new(spec), None, window, cx),
+                Err(e) => report_refused(L10nKey::AppSshConnectionFailed, &e, window, cx),
+            }
             return;
         }
         let port = qc.port_or_default();
@@ -97,8 +104,10 @@ impl Tty7App {
         if let Some(user) = qc.user {
             profile.user = user;
         }
-        let spec = Box::new(self.native_ssh_spec_for_profile(&profile, cx));
-        self.open_native_ssh_tab(spec, None, window, cx);
+        match self.native_ssh_spec_for_profile(&profile, cx) {
+            Ok(spec) => self.open_native_ssh_tab(Box::new(spec), None, window, cx),
+            Err(e) => report_refused(L10nKey::AppSshConnectionFailed, &e, window, cx),
+        }
     }
 
     pub(crate) fn restart_ssh_session(
@@ -119,16 +128,10 @@ impl Tty7App {
         let Some(spec) = dead_spec else {
             return;
         };
-        let resolved = self.resolve_restart_spec(spec, cx);
-        self.respawn_native_ssh_in_place(&view, resolved, window, cx);
-    }
-
-    fn resolve_restart_spec(
-        &self,
-        spec: Box<crate::daemon::protocol::NativeSshSpec>,
-        cx: &gpui::App,
-    ) -> Box<crate::daemon::protocol::NativeSshSpec> {
-        resolve_persisted_ssh_spec(spec, cx)
+        match resolve_persisted_ssh_spec(spec, cx) {
+            Ok(resolved) => self.respawn_native_ssh_in_place(&view, resolved, window, cx),
+            Err(e) => report_refused(L10nKey::AppSshReconnectFailed, &e, window, cx),
+        }
     }
 
     fn focused_pane_view(
@@ -204,10 +207,7 @@ impl Tty7App {
                 use gpui_component::WindowExt as _;
                 // Silently dropping the hop would leave a host that saves fine and
                 // then cannot be reached.
-                window.push_notification(
-                    crate::ui::i18n::t(crate::ui::i18n::L10nKey::SshSaveDroppedJumpHost),
-                    cx,
-                );
+                window.push_notification(t(L10nKey::SshSaveDroppedJumpHost), cx);
             }
         });
     }
@@ -229,11 +229,13 @@ impl Tty7App {
             // write back to. Saving one lands a profile of our own carrying
             // everything the alias resolved to, under the alias's name.
             RemoteTarget::Alias { alias } => match config_alias_resolver(alias) {
-                Some((resolved, _)) => {
-                    let mut profile = resolved;
-                    profile.id = Uuid::new_v4();
-                    profile.name = alias.clone();
-                    profile.group = None;
+                Some((resolved, proxy_jump)) => {
+                    let profile = profile_of_alias(
+                        alias,
+                        resolved,
+                        proxy_jump,
+                        &cx.global::<Config>().ssh_profiles,
+                    );
                     self.open_ssh_profile_form(profile, window, cx);
                 }
                 None => self.open_ssh_profile_new_from_target(alias.clone(), window, cx),
@@ -327,10 +329,51 @@ pub(crate) fn ssh_profiles_by_frecency(cx: &gpui::App) -> Vec<SshProfile> {
     profiles
 }
 
+/// Why a host was not connected to: the jump host it is reached through cannot
+/// be worked out. Going there directly instead would show the network, and
+/// perhaps the host's password, to a machine the user meant to keep behind the
+/// jump, so there is no spec at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JumpError {
+    /// `host` is linked to a saved host that is not there any more.
+    Missing { host: String },
+    /// `host` has a `ProxyJump` value whose `hop` names no machine.
+    Unreadable { host: String, hop: String },
+}
+
+impl std::fmt::Display for JumpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&match self {
+            Self::Missing { host } => t_fmt(L10nKey::SshJumpMissing, &[("host", host)]),
+            Self::Unreadable { host, hop } => {
+                t_fmt(L10nKey::SshJumpUnreadable, &[("host", host), ("hop", hop)])
+            }
+        })
+    }
+}
+
+impl std::error::Error for JumpError {}
+
+/// Say that a connection was not made. `key` is the sentence for what was
+/// tried, with a place for the reason.
+pub(crate) fn report_refused(
+    key: L10nKey,
+    why: &JumpError,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    use gpui_component::WindowExt as _;
+    let said = why.to_string();
+    window.push_notification(
+        crate::ui::host_ops::failure(t_fmt(key, &[("error", &said)]), why),
+        cx,
+    );
+}
+
 pub(crate) fn resolve_persisted_ssh_spec(
     spec: Box<crate::daemon::protocol::NativeSshSpec>,
     cx: &gpui::App,
-) -> Box<crate::daemon::protocol::NativeSshSpec> {
+) -> Result<Box<crate::daemon::protocol::NativeSshSpec>, JumpError> {
     let cfg = cx.global::<Config>();
     let profile = spec
         .profile_id
@@ -338,22 +381,43 @@ pub(crate) fn resolve_persisted_ssh_spec(
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .and_then(|id| cfg.ssh_profiles.iter().find(|p| p.id == id).cloned());
     match profile {
-        Some(p) => Box::new(build_native_ssh_spec(
+        Some(p) => build_native_ssh_spec(
             &p,
             &cfg.ssh_profiles,
             &OsCredentialStore,
             cfg.verify_host_keys,
-        )),
-        None => spec,
+        )
+        .map(Box::new),
+        None => Ok(spec),
     }
 }
 
+/// Everything the daemon needs to dial `profile`, or why it must not be dialled.
+///
+/// Every connection to a saved host is built here, so this is where a jump host
+/// that is not there stops it.
 pub(crate) fn build_native_ssh_spec(
     profile: &SshProfile,
     profiles: &[SshProfile],
     store: &dyn CredentialStore,
     global_verify_host_keys: bool,
-) -> NativeSshSpec {
+) -> Result<NativeSshSpec, JumpError> {
+    build_spec(
+        profile,
+        profiles,
+        store,
+        global_verify_host_keys,
+        &config_alias_resolver,
+    )
+}
+
+fn build_spec(
+    profile: &SshProfile,
+    profiles: &[SshProfile],
+    store: &dyn CredentialStore,
+    global_verify_host_keys: bool,
+    resolve_alias: &AliasResolver<'_>,
+) -> Result<NativeSshSpec, JumpError> {
     let mut visited = HashSet::new();
     visited.insert(profile.id);
     build_spec_inner(
@@ -361,6 +425,7 @@ pub(crate) fn build_native_ssh_spec(
         profiles,
         store,
         global_verify_host_keys,
+        resolve_alias,
         &mut visited,
     )
 }
@@ -370,8 +435,42 @@ fn build_spec_inner(
     profiles: &[SshProfile],
     store: &dyn CredentialStore,
     global_verify_host_keys: bool,
+    resolve_alias: &AliasResolver<'_>,
     visited: &mut HashSet<Uuid>,
-) -> NativeSshSpec {
+) -> Result<NativeSshSpec, JumpError> {
+    // Before the keychain is asked for anything: a host that is not going to
+    // be dialled has no use for its password.
+    let jump = match (profile.jump_host, &profile.proxy_jump) {
+        // A loop is cut where it closes.
+        (Some(id), _) if visited.contains(&id) => None,
+        (Some(id), _) => {
+            let jump = profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| JumpError::Missing {
+                    host: profile.title(),
+                })?;
+            visited.insert(id);
+            Some(Box::new(build_spec_inner(
+                jump,
+                profiles,
+                store,
+                global_verify_host_keys,
+                resolve_alias,
+                visited,
+            )?))
+        }
+        (None, Some(raw)) => resolve_jump_chain(
+            raw,
+            &profile.title(),
+            store,
+            global_verify_host_keys,
+            resolve_alias,
+            &mut spellings_of(profile),
+        )?,
+        (None, None) => None,
+    };
+
     let identity_files = profile.expanded_identity_files();
 
     let password = if matches!(profile.auth, AuthMode::Auto | AuthMode::Password) {
@@ -407,26 +506,7 @@ fn build_spec_inner(
         }
     }
 
-    let jump = profile
-        .jump_host
-        .and_then(|id| {
-            if visited.contains(&id) {
-                return None;
-            }
-            profiles.iter().find(|p| p.id == id)
-        })
-        .map(|jp| {
-            visited.insert(jp.id);
-            Box::new(build_spec_inner(
-                jp,
-                profiles,
-                store,
-                global_verify_host_keys,
-                visited,
-            ))
-        });
-
-    NativeSshSpec {
+    Ok(NativeSshSpec {
         host: profile.host.clone(),
         port: profile.port,
         user: crate::core::ssh_profile::login_user(&profile.user),
@@ -450,15 +530,12 @@ fn build_spec_inner(
         remote_clipboard_write: profile.remote_clipboard_write,
         login_script: profile.login_scripts.clone(),
         // What the pane calls itself before the remote shell says anything.
-        // A nameless profile — every host imported from `~/.ssh/config` is
-        // one — falls back to its address rather than to nothing, which is
-        // what left ad-hoc connections all sharing the name "tty7" (#438).
-        display_name: Some(match profile.name.trim() {
-            "" => crate::core::ssh_profile::to_connect_string(profile),
-            name => name.to_string(),
-        }),
+        // A nameless profile falls back to its address rather than to nothing,
+        // which is what left ad-hoc connections all sharing the name "tty7"
+        // (#438).
+        display_name: Some(profile.title()),
         profile_id: Some(profile.id.to_string()),
-    }
+    })
 }
 
 /// What a tab's host row opens when it is taken.
@@ -550,6 +627,25 @@ pub(crate) fn profile_from_live_spec(spec: &NativeSshSpec) -> SshProfile {
         compression: spec.algorithms.compression.clone(),
     };
     profile.name = crate::core::ssh_profile::to_connect_string(&profile);
+    profile
+}
+
+/// A profile of our own for an ssh config alias, ready to be saved: what the
+/// alias resolved to, under its name, reached the way an import would have it.
+fn profile_of_alias(
+    alias: &str,
+    resolved: SshProfile,
+    proxy_jump: Option<String>,
+    profiles: &[SshProfile],
+) -> SshProfile {
+    let mut profile = resolved;
+    profile.id = Uuid::new_v4();
+    profile.name = alias.to_string();
+    profile.group = None;
+    if let Some(raw) = proxy_jump {
+        (profile.jump_host, profile.proxy_jump) =
+            crate::core::ssh_config::jump_from_config(profile.id, &raw, profiles);
+    }
     profile
 }
 
@@ -656,78 +752,121 @@ pub(crate) fn native_spec_from_transient_profile(
     store: &dyn CredentialStore,
     global_verify_host_keys: bool,
     resolve_alias: &AliasResolver<'_>,
-) -> NativeSshSpec {
-    let mut spec = build_native_ssh_spec(profile, &[], store, global_verify_host_keys);
-    if let Some(raw) = proxy_jump {
-        let mut visited = HashSet::new();
-        visited.insert(profile.name.clone());
-        spec.jump = resolve_jump_chain(
-            &raw,
-            store,
-            global_verify_host_keys,
-            resolve_alias,
-            &mut visited,
-        );
-    }
-    spec
+) -> Result<NativeSshSpec, JumpError> {
+    let profile = SshProfile {
+        proxy_jump,
+        ..profile.clone()
+    };
+    build_spec(&profile, &[], store, global_verify_host_keys, resolve_alias)
 }
 
+/// The ways a hop can name the host it leads to, for a chain to start from.
+fn spellings_of(profile: &SshProfile) -> HashSet<String> {
+    let SshProfile {
+        name, user, port, ..
+    } = profile;
+    HashSet::from([
+        name.clone(),
+        format!("{name}:{port}"),
+        format!("{user}@{name}"),
+        format!("{user}@{name}:{port}"),
+    ])
+}
+
+/// The connection that carries the one to `host`, from its `ProxyJump` value.
+///
+/// Meeting a hop that is in `visited` closes a loop, and the loop is cut there:
+/// with `Host *` sending everything through the bastion, that is how the bastion
+/// itself is reached.
 fn resolve_jump_chain(
     raw: &str,
+    host: &str,
     store: &dyn CredentialStore,
     verify: bool,
     resolve_alias: &AliasResolver<'_>,
     visited: &mut HashSet<String>,
-) -> Option<Box<NativeSshSpec>> {
-    let hops: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    build_jump_from_hops(&hops, store, verify, resolve_alias, visited)
+) -> Result<Option<Box<NativeSshSpec>>, JumpError> {
+    let hops = crate::core::ssh_profile::proxy_jump_hops(raw);
+    if hops.is_empty() {
+        return Err(JumpError::Unreadable {
+            host: host.to_string(),
+            hop: raw.to_string(),
+        });
+    }
+    build_jump_from_hops(&hops, host, store, verify, resolve_alias, visited)
 }
 
 fn build_jump_from_hops(
     hops: &[&str],
+    host: &str,
     store: &dyn CredentialStore,
     verify: bool,
     resolve_alias: &AliasResolver<'_>,
     visited: &mut HashSet<String>,
-) -> Option<Box<NativeSshSpec>> {
-    let (last, earlier) = hops.split_last()?;
-    if !visited.insert((*last).to_string()) {
-        return None;
-    }
-    let (profile, own_jump) = match resolve_alias(last) {
-        Some((profile, own_jump)) => (profile, if earlier.is_empty() { own_jump } else { None }),
-        None => (transient_profile_from_target(last)?, None),
+) -> Result<Option<Box<NativeSshSpec>>, JumpError> {
+    let Some((last, earlier)) = hops.split_last() else {
+        return Ok(None);
     };
-    let mut spec = build_native_ssh_spec(&profile, &[], store, verify);
-    spec.jump = if !earlier.is_empty() {
-        build_jump_from_hops(earlier, store, verify, resolve_alias, visited)
+    let hop = crate::core::ssh_profile::parse_quick_connect(last).ok_or_else(|| {
+        JumpError::Unreadable {
+            host: host.to_string(),
+            hop: last.to_string(),
+        }
+    })?;
+    if !visited.insert(last.to_string()) {
+        return Ok(None);
+    }
+    // The alias is only the host part of a hop. A user or port written with it
+    // wins over the ones in the file, as it does for `ssh`.
+    let (mut profile, own_jump) = resolve_alias(&hop.host).unwrap_or_else(|| {
+        let mut profile = SshProfile::new(hop.host.clone());
+        profile.host = hop.host.clone();
+        (profile, None)
+    });
+    if let Some(user) = hop.user {
+        profile.user = user;
+    }
+    if let Some(port) = hop.port {
+        profile.port = port;
+    }
+    let jump = if !earlier.is_empty() {
+        build_jump_from_hops(earlier, host, store, verify, resolve_alias, visited)?
     } else if let Some(own_jump) = own_jump {
-        resolve_jump_chain(&own_jump, store, verify, resolve_alias, visited)
+        resolve_jump_chain(&own_jump, &hop.host, store, verify, resolve_alias, visited)?
     } else {
         None
     };
-    Some(Box::new(spec))
-}
-
-fn transient_profile_from_target(target: &str) -> Option<SshProfile> {
-    let qc = crate::core::ssh_profile::parse_quick_connect(target)?;
-    let mut profile = SshProfile::new(qc.host.clone());
-    profile.port = qc.port_or_default();
-    profile.host = qc.host;
-    if let Some(user) = qc.user {
-        profile.user = user;
-    }
-    Some(profile)
+    let mut spec = build_spec(&profile, &[], store, verify, resolve_alias)?;
+    spec.jump = jump;
+    Ok(Some(Box::new(spec)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::keychain::InMemoryCredentialStore;
+    use crate::core::keychain::{CredentialResult, InMemoryCredentialStore};
+
+    /// The spec of a host whose way there is known, without looking at the
+    /// `~/.ssh/config` of the machine the test runs on.
+    fn build_native_ssh_spec(
+        profile: &SshProfile,
+        profiles: &[SshProfile],
+        store: &dyn CredentialStore,
+        verify: bool,
+    ) -> NativeSshSpec {
+        build_spec(profile, profiles, store, verify, &|_| None).expect("the host can be reached")
+    }
+
+    fn native_spec_from_transient_profile(
+        profile: &SshProfile,
+        proxy_jump: Option<String>,
+        store: &dyn CredentialStore,
+        verify: bool,
+        resolve_alias: &AliasResolver<'_>,
+    ) -> NativeSshSpec {
+        super::native_spec_from_transient_profile(profile, proxy_jump, store, verify, resolve_alias)
+            .expect("the host can be reached")
+    }
 
     fn profile(name: &str, host: &str, user: &str) -> SshProfile {
         let mut p = SshProfile::new(name);
@@ -954,6 +1093,180 @@ mod tests {
         let jump = spec.jump.expect("first hop resolves");
         assert_eq!(jump.host, "b.example.com");
         assert!(jump.jump.is_none(), "cycle back to `a` is cut");
+    }
+
+    /// A store that must not be asked: a host that is not going to be dialled
+    /// has no use for its password.
+    struct Untouched;
+
+    impl CredentialStore for Untouched {
+        fn get(&self, _: &str, account: &str) -> CredentialResult<Option<String>> {
+            panic!("the keychain was asked for {account}");
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> CredentialResult<()> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str, _: &str) -> CredentialResult<()> {
+            unreachable!()
+        }
+    }
+
+    fn refusal(profile: &SshProfile, profiles: &[SshProfile]) -> JumpError {
+        build_spec(profile, profiles, &Untouched, true, &|_| None)
+            .expect_err("there is no way to this host")
+    }
+
+    #[test]
+    fn a_host_whose_jump_host_is_gone_gets_no_spec_and_no_password() {
+        let mut web = profile("web", "10.0.0.5", "deploy");
+        web.jump_host = Some(Uuid::new_v4());
+        let e = refusal(&web, std::slice::from_ref(&web));
+        assert_eq!(e, JumpError::Missing { host: "web".into() });
+        assert!(e.to_string().contains("web"), "the host is named: {e}");
+
+        web.name = String::new();
+        let e = refusal(&web, std::slice::from_ref(&web));
+        assert!(e.to_string().contains("deploy@10.0.0.5"), "{e}");
+    }
+
+    #[test]
+    fn a_jump_missing_further_along_stops_the_connection_too() {
+        let mut bastion = profile("bastion", "bastion.example.com", "jump");
+        bastion.jump_host = Some(Uuid::new_v4());
+        let mut web = profile("web", "10.0.0.5", "deploy");
+        web.jump_host = Some(bastion.id);
+        assert_eq!(
+            refusal(&web, &[web.clone(), bastion]),
+            JumpError::Missing {
+                host: "bastion".into()
+            },
+            "the host to mend is the one whose jump is missing"
+        );
+    }
+
+    /// Every hop, first to last, as `user@host:port`.
+    fn hops(spec: &NativeSshSpec) -> Vec<String> {
+        let mut hops = Vec::new();
+        let mut at = spec.jump.as_deref();
+        while let Some(hop) = at {
+            hops.insert(0, format!("{}@{}:{}", hop.user, hop.host, hop.port));
+            at = hop.jump.as_deref();
+        }
+        hops
+    }
+
+    #[test]
+    fn an_imported_chain_is_followed_hop_by_hop() {
+        let store = InMemoryCredentialStore::new();
+        let mut web = profile("web", "10.0.0.5", "deploy");
+        web.proxy_jump = Some("a@outer.example.com, b@inner.example.com:2222".into());
+        let spec = build_native_ssh_spec(&web, &[web.clone()], &store, true);
+        assert_eq!(
+            hops(&spec),
+            ["a@outer.example.com:22", "b@inner.example.com:2222"]
+        );
+
+        // Under a host it is the jump of, the chain comes along.
+        let mut db = profile("db", "10.0.0.9", "deploy");
+        db.jump_host = Some(web.id);
+        let spec = build_native_ssh_spec(&db, &[db.clone(), web], &store, true);
+        assert_eq!(
+            hops(&spec),
+            [
+                "a@outer.example.com:22",
+                "b@inner.example.com:2222",
+                "deploy@10.0.0.5:22"
+            ]
+        );
+    }
+
+    /// A hop is looked up by its host part. The user and port written with it
+    /// are not part of the name, and win over the alias's own.
+    #[test]
+    fn a_hop_is_looked_up_by_its_alias_and_keeps_its_own_user_and_port() {
+        let store = InMemoryCredentialStore::new();
+        let web = profile("web", "10.0.0.5", "deploy");
+        // A `Host *` block makes every name resolve, to itself at worst.
+        let resolve = |alias: &str| {
+            let host = match alias {
+                "bastion" => "bastion.example.com",
+                other => other,
+            };
+            Some((profile(alias, host, "jump"), None))
+        };
+        let via = |jump: &str| {
+            hops(&native_spec_from_transient_profile(
+                &web,
+                Some(jump.to_string()),
+                &store,
+                true,
+                &resolve,
+            ))
+        };
+        assert_eq!(via("bastion"), ["jump@bastion.example.com:22"]);
+        assert_eq!(via("me@bastion:2222"), ["me@bastion.example.com:2222"]);
+    }
+
+    #[test]
+    fn a_proxy_jump_that_names_no_machine_is_refused() {
+        let mut web = profile("web", "10.0.0.5", "deploy");
+        for (jump, hop) in [
+            ("bastion:99999", "bastion:99999"),
+            ("bad:port,bastion", "bad:port"),
+            (",", ","),
+        ] {
+            web.proxy_jump = Some(jump.into());
+            let e = refusal(&web, &[]);
+            assert_eq!(
+                e,
+                JumpError::Unreadable {
+                    host: "web".into(),
+                    hop: hop.into()
+                }
+            );
+            let said = e.to_string();
+            assert!(said.contains("web") && said.contains(hop), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_alias_kept_as_a_host_keeps_its_jump() {
+        let bastion = profile("bastion", "bastion.example.com", "jump");
+        let kept = |jump: &str| {
+            let alias = profile("web", "10.0.0.5", "deploy");
+            let kept = profile_of_alias("web", alias, Some(jump.into()), &[bastion.clone()]);
+            (kept.jump_host, kept.proxy_jump)
+        };
+        assert_eq!(
+            kept("bastion"),
+            (Some(bastion.id), Some("bastion".to_string()))
+        );
+        assert_eq!(kept("a,b"), (None, Some("a,b".to_string())));
+    }
+
+    /// `Host *` with a `ProxyJump` sends the bastion through itself, and that
+    /// is where the chain has to end; the same name on another port is another
+    /// machine.
+    #[test]
+    fn a_chain_ends_where_it_meets_a_machine_it_already_followed() {
+        let store = InMemoryCredentialStore::new();
+        let through = |name: &str, jump: &'static str| {
+            let resolve =
+                move |alias: &str| Some((profile(alias, alias, "u"), Some(jump.to_string())));
+            hops(&native_spec_from_transient_profile(
+                &profile(name, name, "u"),
+                Some(jump.to_string()),
+                &store,
+                true,
+                &resolve,
+            ))
+        };
+        assert_eq!(through("web", "bastion"), ["u@bastion:22"]);
+        assert!(through("bastion", "bastion").is_empty());
+        assert!(through("bastion", "u@bastion").is_empty());
+        assert_eq!(through("web", "web:2222"), ["u@web:2222"]);
+        assert_eq!(through("web", "gw,gw:2222"), ["u@gw:22", "u@gw:2222"]);
+        assert_eq!(through("web", "a,b"), ["u@a:22", "u@b:22"]);
     }
 
     #[test]

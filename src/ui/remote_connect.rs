@@ -283,35 +283,38 @@ fn spec_from(
                 .iter()
                 .find(|p| p.id == *id)
                 .ok_or_else(|| t(L10nKey::RemoteProfileMissing).to_string())?;
-            Ok(crate::ui::ssh_connect::build_native_ssh_spec(
+            crate::ui::ssh_connect::build_native_ssh_spec(
                 profile,
                 &cfg.ssh_profiles,
                 store,
                 cfg.verify_host_keys,
-            ))
+            )
+            .map_err(|e| e.to_string())
         }
         RemoteTarget::Alias { alias } => {
             let resolved = crate::core::ssh_config::resolve_alias_to_profile(alias)
                 .ok_or_else(|| t_fmt(L10nKey::RemoteAliasMissing, &[("alias", alias)]))?;
-            Ok(crate::ui::ssh_connect::native_spec_from_transient_profile(
+            crate::ui::ssh_connect::native_spec_from_transient_profile(
                 &resolved.profile,
                 resolved.proxy_jump,
                 store,
                 cfg.verify_host_keys,
                 &crate::ui::ssh_connect::config_alias_resolver,
-            ))
+            )
+            .map_err(|e| e.to_string())
         }
         RemoteTarget::Direct { user, host, port } => {
             let mut profile = crate::core::ssh_profile::SshProfile::new(host.clone());
             profile.host = host.clone();
             profile.user = user.clone();
             profile.port = *port;
-            Ok(crate::ui::ssh_connect::build_native_ssh_spec(
+            crate::ui::ssh_connect::build_native_ssh_spec(
                 &profile,
                 &cfg.ssh_profiles,
                 store,
                 cfg.verify_host_keys,
-            ))
+            )
+            .map_err(|e| e.to_string())
         }
         RemoteTarget::Wsl { .. } => Err(t(L10nKey::RemoteWslNoSsh).to_string()),
         RemoteTarget::LocalStdio { .. } => Err(t(L10nKey::RemoteLocalStdioNoSsh).to_string()),
@@ -1480,6 +1483,7 @@ mod tests {
             &crate::core::keychain::InMemoryCredentialStore::new(),
             false,
         )
+        .expect("a host with no jump")
     }
 
     /// `SshProfile::new` takes a *name*, and the address lives in a separate

@@ -73,9 +73,7 @@ impl Tty7App {
         let profiles = cfg.ssh_profiles.clone();
         let adding = editing.filter(|id| !profiles.iter().any(|p| p.id == *id));
         let by_name = |a: &SshProfile, b: &SshProfile| {
-            host_title(a)
-                .to_lowercase()
-                .cmp(&host_title(b).to_lowercase())
+            a.title().to_lowercase().cmp(&b.title().to_lowercase())
         };
 
         // The recent few: the ones actually connected to, most-used first,
@@ -424,7 +422,7 @@ impl Tty7App {
                     },
                 )
             }
-            (false, Some(p)) => (host_title(p), host_address(p, cx)),
+            (false, Some(p)) => (p.title(), host_address(p, cx)),
             (false, None) => (t(L10nKey::SettingsNewHost).to_string(), String::new()),
         };
         let blank_title = editing && p.is_none() && title == t(L10nKey::SettingsNewHost);
@@ -433,6 +431,10 @@ impl Tty7App {
         // already keeps. While editing, the line is the form's live preview
         // and stays.
         let echo = !editing && address == title;
+        // Said in the address line, and in a colour that is not the one of a
+        // host that works: nothing connects to it until the jump is mended.
+        let jump_missing =
+            !editing && p.is_some_and(|p| jump_is_missing(p, &cx.global::<Config>().ssh_profiles));
         let (meta, meta_color) = if dirty {
             (t(L10nKey::SettingsUnsaved).to_string(), tk.warning)
         } else if live {
@@ -489,7 +491,7 @@ impl Tty7App {
                                 .font_family(Tk::mono(cx))
                                 .text_size(fs(11.))
                                 .line_height(px(15.))
-                                .text_color(tk.muted)
+                                .text_color(if jump_missing { tk.danger } else { tk.muted })
                                 .truncate()
                                 .child(address),
                         )
@@ -554,12 +556,8 @@ impl Tty7App {
         let tk = Tk::of(cx);
         let id = p.id;
         let cfg = cx.global::<Config>();
-        let jump = p.jump_host.and_then(|j| {
-            cfg.ssh_profiles
-                .iter()
-                .find(|q| q.id == j)
-                .map(|q| host_title(q))
-        });
+        let jump = jump_label(p, &cfg.ssh_profiles);
+        let jump_missing = jump_is_missing(p, &cfg.ssh_profiles);
         let fields: Vec<(&str, String)> = [
             ("HostName", Some(p.host.clone())),
             (
@@ -594,6 +592,7 @@ impl Tty7App {
                     .gap(px(6.))
                     .text_size(fs(12.))
                     .children(fields.into_iter().map(|(k, v)| {
+                        let missing = jump_missing && k == "ProxyJump";
                         h_flex()
                             .line_height(px(17.))
                             .child(
@@ -610,7 +609,7 @@ impl Tty7App {
                                     .truncate()
                                     .font_family(mono.clone())
                                     .text_size(fs(11.5))
-                                    .text_color(tk.fg)
+                                    .text_color(if missing { tk.danger } else { tk.fg })
                                     .child(v),
                             )
                     })),
@@ -709,6 +708,15 @@ impl Tty7App {
             .or(errors.http.as_ref())
             .map(|e| e.message());
         let can_save = errors.is_empty() && (dirty || !saved);
+        // Read when the first click has asked the question, so the second one
+        // is taken knowing what else stops working.
+        let stranded: Vec<String> = match confirm_remove {
+            true => hosts_through(id, &cx.global::<Config>().ssh_profiles)
+                .into_iter()
+                .map(SshProfile::title)
+                .collect(),
+            false => Vec::new(),
+        };
 
         let field = |label: &'static str, input: &Entity<InputState>, bad: bool| {
             let focused = self.settings_input_focused(input, cx);
@@ -820,6 +828,18 @@ impl Tty7App {
             .when_some(error, |v, e| {
                 v.child(div().text_size(fs(12.)).text_color(tk.danger).child(e))
             })
+            .when(!stranded.is_empty(), |v| {
+                v.child(
+                    div()
+                        .debug_selector(|| "ssh-remove-stranded".into())
+                        .text_size(fs(12.))
+                        .text_color(tk.danger)
+                        .child(t_fmt(
+                            L10nKey::SettingsRemoveHostStrands,
+                            &[("hosts", &stranded.join(", "))],
+                        )),
+                )
+            })
             .child(
                 h_flex()
                     .gap(px(8.))
@@ -899,16 +919,8 @@ impl Tty7App {
     }
 }
 
-fn host_title(p: &SshProfile) -> String {
-    if p.name.is_empty() {
-        to_connect_string(p)
-    } else {
-        p.name.clone()
-    }
-}
-
 /// `user@host:port  via jump`, the way the row's second line reads.
-fn host_address(p: &SshProfile, cx: &App) -> String {
+pub(super) fn host_address(p: &SshProfile, cx: &App) -> String {
     let mut addr = String::new();
     if !p.user.is_empty() {
         addr.push_str(&p.user);
@@ -918,13 +930,7 @@ fn host_address(p: &SshProfile, cx: &App) -> String {
     if p.port != DEFAULT_SSH_PORT {
         addr.push_str(&format!(":{}", p.port));
     }
-    if let Some(jump) = p.jump_host.and_then(|j| {
-        cx.global::<Config>()
-            .ssh_profiles
-            .iter()
-            .find(|q| q.id == j)
-            .map(host_title)
-    }) {
+    if let Some(jump) = jump_label(p, &cx.global::<Config>().ssh_profiles) {
         addr.push_str(&format!("  via {jump}"));
     }
     addr

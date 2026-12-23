@@ -1,7 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::core::ssh_profile::{ForwardKind, ForwardRule, HostPort, SshProfile as ManagedProfile};
+use uuid::Uuid;
+
+use crate::core::ssh_profile::{
+    ForwardKind, ForwardRule, HostPort, SshProfile as ManagedProfile, parse_quick_connect,
+    proxy_jump_hops,
+};
 
 const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_CONFIG_FILES: usize = 256;
@@ -432,16 +437,17 @@ pub fn merge_imported(
     imported: Vec<ImportedProfile>,
 ) -> MergeStats {
     let mut stats = MergeStats::default();
-    let mut jump_targets: Vec<(String, String)> = Vec::new();
+    // Resolved after the hosts are all in, because a jump may name one that
+    // comes later. With each goes whether its host was counted as unchanged.
+    let mut jumps: Vec<(String, String, bool)> = Vec::new();
 
     for entry in imported {
         let ImportedProfile {
             profile,
             proxy_jump,
         } = entry;
-        if let Some(raw) = proxy_jump {
-            jump_targets.push((profile.name.clone(), raw));
-        }
+        let name = profile.name.clone();
+        let mut unchanged = false;
         match existing.iter_mut().find(|p| p.name == profile.name) {
             Some(current) => {
                 // Asked before the assignments below, and only about the fields
@@ -457,6 +463,7 @@ pub fn merge_imported(
                 if changed {
                     stats.updated += 1;
                 } else {
+                    unchanged = true;
                     stats.unchanged += 1;
                 }
                 current.host = profile.host;
@@ -475,31 +482,88 @@ pub fn merge_imported(
                 existing.push(profile);
             }
         }
+        if let Some(raw) = proxy_jump {
+            jumps.push((name, raw, unchanged));
+        }
     }
 
-    for (name, raw) in jump_targets {
-        let Some(target_alias) = jump_alias(&raw) else {
+    for (name, raw, unchanged) in jumps {
+        let Some(ix) = existing.iter().position(|p| p.name == name) else {
             continue;
         };
-        let target_id = existing
-            .iter()
-            .find(|p| p.name == target_alias)
-            .map(|p| p.id);
-        if let Some(profile) = existing.iter_mut().find(|p| p.name == name) {
-            profile.jump_host = target_id;
+        if jump_was_chosen(&existing[ix], &raw, existing) {
+            continue;
         }
+        let (jump_host, proxy_jump) = jump_from_config(existing[ix].id, &raw, existing);
+        let current = &mut existing[ix];
+        // Where the link came from is a note for the next import, not a change
+        // to the host.
+        let way = |jump: Option<Uuid>, text: &Option<String>| match jump {
+            Some(id) => (Some(id), None),
+            None => (None, text.clone()),
+        };
+        if unchanged && way(current.jump_host, &current.proxy_jump) != way(jump_host, &proxy_jump) {
+            stats.unchanged -= 1;
+            stats.updated += 1;
+        }
+        current.jump_host = jump_host;
+        current.proxy_jump = proxy_jump;
+        current.jump_chosen = false;
     }
 
     stats
 }
 
-#[allow(dead_code)]
-fn jump_alias(raw: &str) -> Option<String> {
-    let first = raw.split(',').next().unwrap_or(raw).trim();
-    if first.is_empty() {
-        return None;
+/// What a `ProxyJump` value makes of the host `own`: the saved host to link it
+/// to, if there is one, and the value itself.
+///
+/// A link is one hop to a host as it is saved. `a,b`, `me@bastion:2222` for a
+/// bastion saved with another user or port, and an address nobody saved all say
+/// more than that, so for them there is only the value, which the connection
+/// is then built from.
+///
+/// A host that names itself, as `Host *` makes the bastion do, has no jump:
+/// `ssh` connects to it directly.
+pub fn jump_from_config(
+    own: Uuid,
+    raw: &str,
+    profiles: &[ManagedProfile],
+) -> (Option<Uuid>, Option<String>) {
+    let link = match proxy_jump_hops(raw)[..] {
+        [hop] => parse_quick_connect(hop).and_then(|hop| {
+            let named = profiles.iter().find(|p| p.name == hop.host)?;
+            let as_saved = hop.user.is_none_or(|user| user == named.user)
+                && hop.port.is_none_or(|port| port == named.port);
+            as_saved.then_some(named.id)
+        }),
+        _ => None,
+    };
+    if link == Some(own) {
+        return (None, None);
     }
-    crate::core::ssh_profile::parse_quick_connect(first).map(|q| q.host)
+    (link, Some(raw.to_string()))
+}
+
+/// Whether `host`'s jump is one somebody chose, which an import must not
+/// replace with the file's.
+///
+/// Hosts saved before `jump_chosen` existed cannot say. What an import made of
+/// `raw` then was a link to the host its first hop names, so any other link was
+/// made by hand. A link to a host that is no longer saved is nobody's choice
+/// any more, and the file may mend it.
+fn jump_was_chosen(host: &ManagedProfile, raw: &str, profiles: &[ManagedProfile]) -> bool {
+    let Some(id) = host.jump_host else {
+        return host.jump_chosen;
+    };
+    if !profiles.iter().any(|p| p.id == id) {
+        return false;
+    }
+    let first_hop = proxy_jump_hops(raw)
+        .first()
+        .and_then(|hop| parse_quick_connect(hop))
+        .and_then(|hop| profiles.iter().find(|p| p.name == hop.host));
+    host.jump_chosen
+        || (host.proxy_jump.is_none() && first_hop.is_none_or(|imported| imported.id != id))
 }
 
 struct HostBlock {
@@ -1167,26 +1231,175 @@ mod tests {
         assert!(by_name("wan").is_empty());
     }
 
+    /// Hosts saved from `config`, on top of what `existing` holds.
+    fn import_into(existing: &mut Vec<ManagedProfile>, root: &Path, config: &str) -> MergeStats {
+        let file = root.join("config");
+        std::fs::write(&file, config).unwrap();
+        merge_imported(existing, import_profiles_from(file, root))
+    }
+
+    fn named<'a>(profiles: &'a [ManagedProfile], name: &str) -> &'a ManagedProfile {
+        profiles.iter().find(|p| p.name == name).unwrap()
+    }
+
+    fn unchanged(hosts: usize) -> MergeStats {
+        MergeStats {
+            unchanged: hosts,
+            ..MergeStats::default()
+        }
+    }
+
     #[test]
     fn merge_resolves_proxy_jump_to_profile_id() {
         let root = temp_root("import-jump");
-        let ssh = root.join(".ssh");
-        std::fs::create_dir_all(&ssh).unwrap();
-        std::fs::write(
-            ssh.join("config"),
-            "Host prod\n  HostName 10.0.0.5\n  ProxyJump me@bastion:2222\nHost bastion\n  HostName jump\n",
-        )
-        .unwrap();
-
+        let config = "Host prod\n  ProxyJump bastion\n\
+                      Host staging\n  ProxyJump me@bastion:2222\n\
+                      Host bastion\n  HostName jump\n  User me\n  Port 2222\n";
         let mut existing = Vec::new();
-        merge_imported(
-            &mut existing,
-            import_profiles_from(ssh.join("config"), &root),
-        );
+        import_into(&mut existing, &root, config);
 
-        let bastion_id = existing.iter().find(|p| p.name == "bastion").unwrap().id;
-        let prod = existing.iter().find(|p| p.name == "prod").unwrap();
-        assert_eq!(prod.jump_host, Some(bastion_id));
+        let bastion_id = named(&existing, "bastion").id;
+        assert_eq!(named(&existing, "prod").jump_host, Some(bastion_id));
+        assert_eq!(
+            named(&existing, "staging").jump_host,
+            Some(bastion_id),
+            "the user and port are the saved host's own"
+        );
+    }
+
+    /// One link to a saved host has room for one hop, and none for another
+    /// user or port. What does not fit is kept as it was written.
+    #[test]
+    fn a_proxy_jump_that_is_more_than_a_saved_host_is_kept_as_written() {
+        let root = temp_root("import-jump-text");
+        for jump in [
+            "admin@bastion.example.com",
+            "bastion.example.com",
+            "me@bastion:2222",
+            "bastion:2222",
+            "bastion,inner",
+            "bastion:99999",
+        ] {
+            let config = format!("Host prod\n  ProxyJump {jump}\nHost bastion inner\n  Port 22\n");
+            let mut existing = Vec::new();
+            import_into(&mut existing, &root, &config);
+            let prod = named(&existing, "prod");
+            assert_eq!(
+                (prod.jump_host, prod.proxy_jump.as_deref()),
+                (None, Some(jump)),
+                "{jump}"
+            );
+
+            let snapshot = existing.clone();
+            assert_eq!(import_into(&mut existing, &root, &config), unchanged(3));
+            assert_eq!(existing, snapshot, "{jump}");
+        }
+    }
+
+    /// An import that cut the jump short, or lost it, is mended by the next
+    /// one, which counts as a change.
+    #[test]
+    fn importing_again_mends_a_jump_an_older_import_lost() {
+        let root = temp_root("import-jump-mend");
+        let mut existing = vec![ManagedProfile::new("bastion"), ManagedProfile::new("prod")];
+        for profile in &mut existing {
+            profile.host = profile.name.clone();
+        }
+        let bastion_id = existing[0].id;
+        for (older, jump) in [
+            (None, "admin@bastion.example.com"),
+            (Some(bastion_id), "me@bastion:2222"),
+            (Some(bastion_id), "bastion,inner"),
+        ] {
+            existing[1].jump_host = older;
+            existing[1].proxy_jump = None;
+            let config = format!("Host prod\n  ProxyJump {jump}\nHost bastion\n");
+            let stats = import_into(&mut existing, &root, &config);
+            assert_eq!((stats.updated, stats.unchanged), (1, 1), "{jump}");
+            assert_eq!(existing[1].jump_host, None);
+            assert_eq!(existing[1].proxy_jump.as_deref(), Some(jump));
+        }
+    }
+
+    #[test]
+    fn a_jump_host_somebody_chose_survives_an_import() {
+        let root = temp_root("import-jump-chosen");
+        let import = |existing: &mut Vec<ManagedProfile>, jump: &str| {
+            import_into(
+                existing,
+                &root,
+                &format!("Host prod\n  ProxyJump {jump}\nHost bastion\n"),
+            )
+        };
+        let mut existing = vec![ManagedProfile::new("gateway")];
+        import(&mut existing, "bastion");
+        let gateway_id = named(&existing, "gateway").id;
+        let bastion_id = named(&existing, "bastion").id;
+        let choose = |existing: &mut Vec<ManagedProfile>, jump: Option<Uuid>, marked: bool| {
+            let prod = existing.iter_mut().find(|p| p.name == "prod").unwrap();
+            prod.jump_host = jump;
+            prod.proxy_jump = None;
+            prod.jump_chosen = marked;
+        };
+
+        // Another host than the file's, saved by this version or by one that
+        // did not mark it.
+        for marked in [true, false] {
+            choose(&mut existing, Some(gateway_id), marked);
+            for jump in ["bastion", "me@bastion:2222", "nobody.example.com"] {
+                assert_eq!(import(&mut existing, jump), unchanged(2), "{jump}");
+                let prod = named(&existing, "prod");
+                assert_eq!(
+                    (prod.jump_host, &prod.proxy_jump),
+                    (Some(gateway_id), &None)
+                );
+            }
+        }
+        // The saved host, where the file has its own user and port for it.
+        choose(&mut existing, Some(bastion_id), true);
+        import(&mut existing, "me@bastion:2222");
+        assert_eq!(named(&existing, "prod").jump_host, Some(bastion_id));
+        // No jump at all.
+        choose(&mut existing, None, true);
+        import(&mut existing, "bastion");
+        let prod = named(&existing, "prod");
+        assert_eq!((prod.jump_host, &prod.proxy_jump), (None, &None));
+
+        // A choice that is not saved any more has nothing left to keep.
+        choose(&mut existing, Some(Uuid::new_v4()), true);
+        assert_eq!(import(&mut existing, "bastion").updated, 1);
+        assert_eq!(named(&existing, "prod").jump_host, Some(bastion_id));
+    }
+
+    /// What came from the file follows the file.
+    #[test]
+    fn an_imported_jump_changes_with_the_file() {
+        let root = temp_root("import-jump-follow");
+        let mut existing = Vec::new();
+        for jump in ["bastion", "other", "a,b", "bastion"] {
+            let config = format!("Host prod\n  ProxyJump {jump}\nHost bastion other\n  User me\n");
+            import_into(&mut existing, &root, &config);
+            let link = existing.iter().find(|p| p.name == jump).map(|p| p.id);
+            let prod = named(&existing, "prod");
+            assert_eq!(prod.jump_host, link, "{jump}");
+            assert_eq!(prod.proxy_jump.as_deref(), Some(jump));
+        }
+    }
+
+    /// `Host *` sends everything through the bastion, the bastion included,
+    /// which `ssh` reads as no jump for the bastion.
+    #[test]
+    fn a_bastion_named_for_every_host_is_not_its_own_jump() {
+        let root = temp_root("import-jump-self");
+        let mut existing = Vec::new();
+        import_into(
+            &mut existing,
+            &root,
+            "Host prod bastion\n  User me\nHost *\n  ProxyJump bastion\n",
+        );
+        let bastion = named(&existing, "bastion");
+        assert_eq!((bastion.jump_host, &bastion.proxy_jump), (None, &None));
+        assert_eq!(named(&existing, "prod").jump_host, Some(bastion.id));
     }
 
     #[test]

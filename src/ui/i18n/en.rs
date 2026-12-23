@@ -474,6 +474,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsJumpHostDesc => "Profile to tunnel through; blank connects directly.",
         L10nKey::SettingsJumpHostUnknown => "No host profile named {jump_name} — won't be saved.",
         L10nKey::SettingsJumpHostSelf => "A host can't be its own jump host — won't be saved.",
+        L10nKey::SettingsJumpHostMissing => "(no longer saved)",
+        L10nKey::SettingsRemoveHostStrands => {
+            "These hosts connect through this one: {hosts}. They will not connect until you give them another jump host."
+        }
         L10nKey::SettingsNoneSummary => "(none)",
         L10nKey::SettingsPortForwarding => "Port forwarding",
         L10nKey::SettingsRulesOpenedWithConnection => "1 rule, opened with the connection",
@@ -1740,6 +1744,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SwitcherSaveAsHost => "Save as SSH Host…",
         L10nKey::SshSaveDroppedJumpHost => {
             "The jump host was left out — a saved host reaches its jump through another saved host."
+        }
+        L10nKey::SshJumpMissing => {
+            "The jump host of {host} is no longer saved, so nothing was dialed. Give {host} another jump host in Settings."
+        }
+        L10nKey::SshJumpUnreadable => {
+            "“{hop}” in the ProxyJump of {host} is not an address, so nothing was dialed."
         }
         L10nKey::SwitcherOpenInNewWindow => "Open in New Window",
         L10nKey::SwitcherRename => "Rename…",

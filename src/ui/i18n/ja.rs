@@ -485,6 +485,10 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsJumpHostSelf => {
             "ホストを自分自身のジャンプホストにはできません — 保存されません"
         }
+        L10nKey::SettingsJumpHostMissing => "（保存済みホストにありません）",
+        L10nKey::SettingsRemoveHostStrands => {
+            "次のホストはこのホストを経由して接続します: {hosts}。別のジャンプホストを設定するまで接続できなくなります。"
+        }
         L10nKey::SettingsNoneSummary => "(なし)",
         L10nKey::SettingsPortForwarding => "ポートフォワーディング",
         L10nKey::SettingsRulesOpenedWithConnection => "接続と同時に開くルール 1 件",
@@ -1802,6 +1806,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherSaveAsHost => "SSH ホストとして保存…",
         L10nKey::SshSaveDroppedJumpHost => {
             "踏み台ホストは引き継がれません — 保存済みホストの踏み台は別の保存済みホストである必要があります"
+        }
+        L10nKey::SshJumpMissing => {
+            "{host} のジャンプホストは保存済みホストにないため、接続しませんでした。設定で {host} に別のジャンプホストを指定してください。"
+        }
+        L10nKey::SshJumpUnreadable => {
+            "{host} の ProxyJump にある「{hop}」はアドレスとして読み取れないため、接続しませんでした。"
         }
         L10nKey::SwitcherOpenInNewWindow => "新しいウィンドウで開く",
         L10nKey::SwitcherRename => "名前を変更…",
