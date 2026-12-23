@@ -5818,6 +5818,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_closed_pane_does_not_signal_its_shell_again_when_dropped() {
+        // A pane that is dropped settles its history file, wherever those are.
+        let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::core::config::set_config_dir(dir);
         let pane = DaemonPane::spawn(
             91_201,
             Some(PathBuf::from("/")),

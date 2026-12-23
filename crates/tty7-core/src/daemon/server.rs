@@ -1495,23 +1495,19 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 }
             };
             log::info!("pane {id} spawned");
+            let seat = Seat::take(&pane, allow_remote_clipboard_write, may_stall);
             registry.insert(pane.clone());
             {
                 let mut w = &write_stream;
-                DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
+                if let Err(e) = (DaemonMsg::Spawned { pane_id: id }).encode(&mut w) {
+                    // The stream finds the same, and gives up the seat.
+                    log::warn!("pane {id}: whoever asked for it is gone: {e}");
+                }
             }
             if screen_restored {
                 store_restored_screen(&registry, &pane);
             }
-            stream_pane(
-                pane,
-                id,
-                read_stream,
-                write_stream,
-                registry,
-                allow_remote_clipboard_write,
-                may_stall,
-            )
+            stream_pane(pane, id, seat, read_stream, write_stream, registry)
         }
 
         ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
@@ -1546,20 +1542,16 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 }
             };
             log::info!("pane {id} spawned");
+            let seat = Seat::take(&pane, allow_remote_clipboard_write, false);
             registry.insert(pane.clone());
             {
                 let mut w = &write_stream;
-                DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
+                if let Err(e) = (DaemonMsg::Spawned { pane_id: id }).encode(&mut w) {
+                    // The stream finds the same, and gives up the seat.
+                    log::warn!("pane {id}: whoever asked for it is gone: {e}");
+                }
             }
-            stream_pane(
-                pane,
-                id,
-                read_stream,
-                write_stream,
-                registry,
-                allow_remote_clipboard_write,
-                false,
-            )
+            stream_pane(pane, id, seat, read_stream, write_stream, registry)
         }
 
         ClientMsg::Attach {
@@ -1568,15 +1560,10 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             allow_remote_clipboard_write,
         } => match registry.get(pane_id) {
             Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
-            Some(pane) => stream_pane(
-                pane,
-                pane_id,
-                read_stream,
-                write_stream,
-                registry,
-                allow_remote_clipboard_write,
-                false,
-            ),
+            Some(pane) => {
+                let seat = Seat::take(&pane, allow_remote_clipboard_write, false);
+                stream_pane(pane, pane_id, seat, read_stream, write_stream, registry)
+            }
             None => refuse_gone(write_stream, pane_id),
         },
 
@@ -2000,31 +1987,43 @@ fn forward_pane_connection(
         .ok_or_else(|| "pane is not a ready native-ssh session".to_string())
 }
 
+/// The controller's place on a pane, and what the pane has for it.
+///
+/// Whoever spawned the pane takes it before the pane is in the registry, where
+/// others find it: somebody can close it as soon as they do, and the one who
+/// spawned it is told that it exited, not that there is no such pane.
+struct Seat {
+    epoch: u64,
+    gate: Arc<crate::daemon::pane::OutputGate>,
+    rx: Receiver<DaemonMsg>,
+}
+
+impl Seat {
+    /// `None` on a pane that was stopped.
+    fn take(
+        pane: &DaemonPane,
+        allow_remote_clipboard_write: bool,
+        may_stall: bool,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<DaemonMsg>();
+        let (epoch, gate) =
+            pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall)?;
+        Some(Self { epoch, gate, rx })
+    }
+}
+
 fn stream_pane(
     pane: Arc<DaemonPane>,
     id: u64,
+    seat: Option<Seat>,
     read_stream: Stream,
     write_stream: Stream,
     registry: Arc<Registry>,
-    allow_remote_clipboard_write: bool,
-    may_stall: bool,
 ) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let Some((epoch, gate)) =
-        pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall)
-    else {
+    let Some(seat) = seat else {
         return refuse_gone(write_stream, id);
     };
-    run_stream(
-        pane,
-        id,
-        epoch,
-        gate,
-        rx,
-        read_stream,
-        write_stream,
-        registry,
-    )
+    run_stream(pane, id, seat, read_stream, write_stream, registry)
 }
 
 fn stream_observer(
@@ -2089,19 +2088,17 @@ fn observe_loop<R: std::io::Read>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_stream(
     pane: Arc<DaemonPane>,
     id: u64,
-    epoch: u64,
-    gate: Arc<crate::daemon::pane::OutputGate>,
-    rx: Receiver<DaemonMsg>,
+    seat: Seat,
     mut read_stream: Stream,
     write_stream: Stream,
     registry: Arc<Registry>,
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
 
+    let Seat { epoch, gate, rx } = seat;
     // Blocking reads: when this controller is displaced its writer's channel
     // closes, and the writer shuts our read side down on its way out (see
     // spawn_writer), so the read below returns instead of hanging.
@@ -2376,12 +2373,6 @@ mod tests {
         script_pane(id, "exec cat")
     }
 
-    /// [`cat_pane`] whose shell runs in `cwd`.
-    #[cfg(unix)]
-    fn cat_pane_in(id: u64, cwd: std::path::PathBuf) -> Arc<DaemonPane> {
-        script_pane_in(id, "exec cat", cwd)
-    }
-
     /// [`cat_pane`], running `script` instead.
     #[cfg(unix)]
     fn script_pane(id: u64, script: &str) -> Arc<DaemonPane> {
@@ -2480,8 +2471,8 @@ mod tests {
 
     /// A stop waits out the moment a shell gets to act on its hangup once,
     /// not once a pane. These shells ignore the hangup, so each takes all of
-    /// it: 200 ms, so four seconds one after another, when what asks for the
-    /// stop kills a daemon that is still there after six.
+    /// it: 200 ms, so four seconds one after another, and as long before the
+    /// server that is to come after this one can start.
     #[cfg(unix)]
     #[test]
     fn a_stop_gives_every_shell_its_moment_at_once() {
@@ -2627,6 +2618,70 @@ mod tests {
         }
     }
 
+    /// A pane can be found, and closed, as soon as it is in the registry. The
+    /// client that asked for it is on it by then, and hears that it exited: told
+    /// instead that there is no such pane, `tty7 run` has no exit code to give.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_closed_as_soon_as_it_is_found_ends_for_the_one_who_opened_it() {
+        pin_test_dir();
+        for round in 0..20 {
+            let reg = Arc::new(Registry::new());
+            let id = 90_840 + round;
+            reg.next_id.store(id, std::sync::atomic::Ordering::Relaxed);
+            let closing = {
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    while reg.get(id).is_none() {
+                        std::hint::spin_loop();
+                    }
+                    kill_pane(&reg, id);
+                })
+            };
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let served = {
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_conn(server, reg);
+                })
+            };
+            let spawn = ClientMsg::Spawn {
+                cwd: Some("/".into()),
+                size: crate::daemon::protocol::WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                shell: Some(crate::daemon::protocol::ShellSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exec cat".into()],
+                    args_are_tty7_defaults: false,
+                }),
+                owner: None,
+                workspace: None,
+                restore: None,
+                allow_remote_clipboard_write: false,
+                may_stall: true,
+            };
+            spawn.encode(&mut client).unwrap();
+            loop {
+                match DaemonMsg::read(&mut client) {
+                    Ok(DaemonMsg::Exited { .. }) => break,
+                    Ok(DaemonMsg::Error(e)) => panic!("round {round}: {e}"),
+                    Ok(_) => {}
+                    Err(e) => panic!("round {round}: the stream ended: {e}"),
+                }
+            }
+            drop(client);
+            closing.join().unwrap();
+            served.join().unwrap();
+        }
+    }
+
     /// A process that outlives the shell and keeps the terminal open keeps
     /// the pane's reader from its end, but not the clients from hearing that
     /// the pane is closed.
@@ -2636,10 +2691,7 @@ mod tests {
         let reg = Registry::new();
         let id = 90_831;
         // Job control puts it in a group of its own, which the kill misses.
-        let pane = script_pane(
-            id,
-            "set -m; (trap '' HUP; exec sleep 8) & echo started; wait",
-        );
+        let pane = script_pane(id, "set -m; (trap '' HUP; echo deaf; exec sleep 8) & wait");
         await_output(&pane);
         reg.insert(pane.clone());
         let on_run = OnPane::new(&pane, true);
@@ -3010,7 +3062,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let odd = directory_named(parent.path(), b"d\xff");
         let reg = Arc::new(Registry::new());
-        reg.insert(cat_pane_in(odd_id, odd.clone()));
+        reg.insert(script_pane_in(odd_id, "exec cat", odd.clone()));
         reg.insert(cat_pane(plain_id));
 
         let mut listed: Vec<_> = match ask(&reg, ClientMsg::List) {
@@ -3092,7 +3144,7 @@ mod tests {
         let reg = Arc::new(Registry::new());
         reg.next_id
             .store(90_811, std::sync::atomic::Ordering::Relaxed);
-        reg.insert(cat_pane_in(90_810, odd.clone()));
+        reg.insert(script_pane_in(90_810, "exec cat", odd.clone()));
 
         let open = |cwd: std::path::PathBuf| {
             let spawn = ClientMsg::Spawn {

@@ -1642,7 +1642,7 @@ fn run_and_exec_end_when_their_pane_is_closed(daemon: &Daemon) {
     };
     let before = listed();
     let command = one_shot(if cfg!(windows) {
-        "ping -n 600 127.0.0.1"
+        "ping -n 600 127.0.0.1 >nul"
     } else {
         "sleep 600"
     });
@@ -1664,8 +1664,10 @@ fn run_and_exec_end_when_their_pane_is_closed(daemon: &Daemon) {
         Some(1),
         "run fails with the code of its command: {out:?}",
     );
+    // After what the pane printed, which on Windows a console does unasked.
+    let report = out.stdout.windows(2).rposition(|two| two == b"{\"");
     let json: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("run --json prints JSON");
+        serde_json::from_slice(&out.stdout[report.unwrap_or(0)..]).expect("run --json prints JSON");
     assert_eq!(json["pane"], pane, "{json}");
 
     // `exec` needs a shell with prompt marks; see

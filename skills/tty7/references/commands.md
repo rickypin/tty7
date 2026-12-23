@@ -114,8 +114,8 @@ carries the exit code). Refused, with nothing typed:
 | `--timeout SECS` | Give up after SECS, exit 124. The command is left running; `send %N --key C-c` stops it. With no timeout it waits for as long as the command runs |
 | `--raw` | The output as the pane received it, escapes intact. By default it is replayed through a terminal to text, the way `capture --plain` reads it — which also erases zsh's PROMPT_SP, drawn before the finish mark |
 
-If the pane is closed, or its shell exits, before the prompt is back, `exec`
-exits 1 with `"pane_exited": true`.
+If the pane is closed, or its shell exits, while the command runs, `exec` exits 1
+with `"pane_exited": true`.
 
 A line the shell never starts — an unclosed quote waiting on a continuation
 prompt — never finishes; the timeout message says that is the likely cause.
