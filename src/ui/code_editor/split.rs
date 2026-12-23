@@ -741,6 +741,27 @@ mod gpui_tests {
         assert_eq!(recorded, state);
     }
 
+    /// The record is one document for every tab, and a path that is not UTF-8
+    /// cannot be written into it: that file is left out, and the rest kept.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_file_whose_name_is_not_utf8_is_not_recorded(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        open_rs(
+            &app,
+            &mut vcx,
+            std::ffi::OsStr::from_bytes(b"/split/\xff.rs"),
+        );
+        open_rs(&app, &mut vcx, "/split/b.rs");
+        app.update(&mut vcx, |app, cx| app.editor_record_sessions(cx));
+        let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
+        let recorded = vcx.update(|_, cx| editor_session::get(cx, tab)).unwrap();
+        assert_eq!(recorded.files, [PathBuf::from("/split/b.rs")]);
+        assert_eq!(recorded.active, 0);
+    }
+
     #[gpui::test]
     fn a_split_with_nothing_on_the_left_still_comes_back(cx: &mut TestAppContext) {
         // The left group held only untitled or remote buffers, which are

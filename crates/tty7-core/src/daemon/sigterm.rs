@@ -830,8 +830,9 @@ mod tests {
         );
         // Had the exec happened, this process would be a shell, refusing
         // `--daemon` with a status of its own.
+        let staged = crate::daemon::handoff::stage(&[]).expect("stage a handoff of no panes");
         let failed =
-            crate::daemon::handoff::take_over(std::path::Path::new("/bin/sh"), Vec::new(), 1, None);
+            crate::daemon::handoff::take_over(std::path::Path::new("/bin/sh"), staged, 1, None);
         assert!(
             failed
                 .to_string()

@@ -43,6 +43,16 @@ impl Sandbox for TempSandbox {
             None
         }
     }
+
+    fn fifo(&self, path: &Path) -> Option<io::Result<()>> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string that outlives the call.
+        Some(match unsafe { libc::mkfifo(path.as_ptr(), 0o600) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        })
+    }
 }
 
 fn stdio_host() -> (SharedHost, TempSandbox) {
