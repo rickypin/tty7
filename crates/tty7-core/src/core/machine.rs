@@ -160,7 +160,11 @@ pub struct Workspace {
     /// Virtual agent-session summaries in this workspace, kept sorted by
     /// `(created_at, id)` ascending. Only the summary allowlist lives here:
     /// event logs stay in the owning daemon's memory ring.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::core::newer::items"
+    )]
     pub agent_sessions: Vec<AgentSessionSummary>,
     /// Tabs closed from this workspace that ⌘⇧T can still put back, oldest
     /// first (#1021).
@@ -507,7 +511,7 @@ pub struct PaneRecord {
     pub osc_title: Option<String>,
     #[serde(default)]
     pub ssh_spec: Option<Box<NativeSshSpec>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     pub agent: Option<AgentFacts>,
     /// What the pane is actually running, resolved: the spawn's override if it
     /// had one, otherwise the shell the config named at the time.
@@ -544,7 +548,7 @@ pub struct AgentFacts {
     pub session_id: Option<String>,
     #[serde(default)]
     pub launch_argv: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     pub status: Option<crate::core::cli_agent::AgentStatus>,
 }
 
@@ -555,7 +559,7 @@ pub struct PaneSeed {
     pub cwd: Option<String>,
     #[serde(default)]
     pub ssh_spec: Option<Box<NativeSshSpec>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     pub agent: Option<AgentFacts>,
     /// See [`PaneRecord::shell`]. Carried here too so a pane that reaches the
     /// tree as a seed — a split, a `tty7` CLI call — names its shell from the
@@ -839,6 +843,8 @@ pub type RegisteredHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 pub struct MachineStore {
     path: PathBuf,
+    /// See [`Self::is_whole`].
+    whole: bool,
     state: Mutex<Machine>,
     liveness: Mutex<Option<LivenessProbe>>,
     registered: Mutex<Option<RegisteredHook>>,
@@ -916,9 +922,10 @@ fn agent_session_limit(scope: AgentSessionLimitScope, limit: usize) -> io::Error
 impl MachineStore {
     pub fn open(path: impl Into<PathBuf>) -> Arc<MachineStore> {
         let path = path.into();
-        let machine = load_machine(&path);
+        let (machine, whole) = load_machine(&path);
         Arc::new(MachineStore {
             path,
+            whole,
             state: Mutex::new(machine),
             liveness: Mutex::new(None),
             registered: Mutex::new(None),
@@ -971,6 +978,13 @@ impl MachineStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether this is the tree that was last written. When that could not be
+    /// read, this began as an older copy or as nothing at all, and a pane it
+    /// does not name is not one that nobody wants any more.
+    pub fn is_whole(&self) -> bool {
+        self.whole
     }
 
     pub fn machine(&self) -> Machine {
@@ -2136,22 +2150,23 @@ fn clamp_ratio(ratio: f32) -> io::Result<f32> {
     Ok(ratio.clamp(0.05, 0.95))
 }
 
-fn load_machine(path: &Path) -> Machine {
+/// The tree, and whether it is the one last written ([`MachineStore::is_whole`]).
+fn load_machine(path: &Path) -> (Machine, bool) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Machine::default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Machine::default(), true),
         Err(e) => {
             log::warn!("could not read {}; quarantining it: {e}", path.display());
             crate::core::config::quarantine_by_rename(path);
-            return load_a_backup(path).unwrap_or_default();
+            return (load_a_backup(path).unwrap_or_default(), false);
         }
     };
     match parse_machine(&text) {
-        Ok(machine) => machine,
+        Ok(machine) => (machine, true),
         Err(e) => {
             log::warn!("{} does not parse ({e}); quarantining it", path.display());
             crate::core::config::quarantine(path);
-            load_a_backup(path).unwrap_or_default()
+            (load_a_backup(path).unwrap_or_default(), false)
         }
     }
 }
@@ -3600,6 +3615,7 @@ mod tests {
 
         let store = MachineStore::open(&path);
         assert!(store.machine().workspaces.is_empty());
+        assert!(!store.is_whole());
         store.workspace_create(None, None, None).unwrap();
         let aside = std::fs::read_to_string(path.with_extension("json.corrupt")).unwrap();
         assert_eq!(aside, "{ this is not json");
@@ -3769,10 +3785,61 @@ mod tests {
             3,
             "the layout comes back from the kept generation"
         );
+        assert!(!store.is_whole(), "which may lack the latest panes");
         assert!(
             path.with_extension("json.corrupt").exists(),
             "and the unparseable document is still kept for inspection"
         );
+    }
+
+    /// The tree goes back to an older build with the server, and over the wire
+    /// to an older window. An agent that build has never heard of is no agent
+    /// there, and the rest of the tree is what it was.
+    #[test]
+    fn an_agent_this_build_does_not_know_costs_nothing_but_itself() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(MACHINE_FILE);
+        let (store, _dir, ws, tab) = store_with_tab();
+        store
+            .pane_split(ws, 1, Axis::Horizontal, 0.5, seed(2, "/work"), false, None)
+            .unwrap();
+        let mut newer = serde_json::to_value(store.machine()).unwrap();
+        for (pane, agent) in [
+            (
+                0,
+                serde_json::json!({ "agent": "NotYetInvented", "session_id": "s" }),
+            ),
+            (
+                1,
+                serde_json::json!({ "agent": "Pi", "status": "dreaming" }),
+            ),
+        ] {
+            newer["panes"][pane]["agent"] = agent;
+        }
+        newer["workspaces"][0]["agent_sessions"] = serde_json::json!([{ "phase": "limbo" }]);
+        std::fs::write(&path, newer.to_string()).unwrap();
+
+        let store = MachineStore::open(&path);
+
+        assert!(store.is_whole());
+        assert!(!path.with_extension("json.corrupt").exists());
+        let machine = store.machine();
+        assert_eq!(machine.workspaces[0].tabs[0].id, tab.id);
+        assert_eq!(machine.workspaces[0].tabs[0].root.pane_ids(), [1, 2]);
+        assert!(machine.workspaces[0].agent_sessions.is_empty());
+        assert_eq!(machine.panes.len(), 2);
+        assert_eq!(machine.panes[0].agent, None);
+        let known = machine.panes[1]
+            .agent
+            .as_ref()
+            .expect("a known agent stays");
+        assert_eq!((known.agent, known.status), (CLIAgent::Pi, None));
+
+        let delta = serde_json::json!({ "pane_facts": { "pane": newer["panes"][0] } });
+        match serde_json::from_value(delta).expect("the delta is read") {
+            LayoutDelta::PaneFacts { pane } => assert_eq!((pane.id, pane.agent), (1, None)),
+            other => panic!("expected the pane's facts, got {other:?}"),
+        }
     }
 
     #[test]

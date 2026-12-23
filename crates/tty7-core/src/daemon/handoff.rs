@@ -81,6 +81,14 @@ struct Manifest {
     panes: Vec<PaneRecord>,
 }
 
+/// [`Manifest`] as it is read: the panes one by one, so that a record this
+/// build cannot read costs that pane alone.
+#[derive(Deserialize)]
+struct ReadManifest {
+    next_pane_id: u64,
+    panes: Vec<serde_json::Value>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PaneRecord {
     id: u64,
@@ -102,16 +110,19 @@ struct PaneRecord {
     cwd_bytes: Option<Vec<u8>>,
     #[serde(default)]
     osc_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     shell: Option<crate::daemon::protocol::ShellSpec>,
     shell_active: bool,
     at_prompt: bool,
     last_exit: Option<i32>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     remote: Option<crate::daemon::protocol::RemoteContext>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     agent: Option<crate::core::cli_agent::CLIAgent>,
     #[serde(default)]
     agent_pid: Option<u32>,
     agent_argv: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     #[serde(default)]
     head_modes: Option<Vec<u8>>,
@@ -436,7 +447,7 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
         return None;
     }
     let manifest_len = u32::from_le_bytes(raw[..4].try_into().ok()?) as usize;
-    let manifest: Manifest = match raw.get(4..4 + manifest_len).map(serde_json::from_slice) {
+    let manifest: ReadManifest = match raw.get(4..4 + manifest_len).map(serde_json::from_slice) {
         Some(Ok(manifest)) => manifest,
         Some(Err(e)) => {
             log::error!("the handoff manifest does not parse: {e}");
@@ -451,6 +462,26 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
     let mut cursor = 4 + manifest_len;
     let mut panes = Vec::with_capacity(manifest.panes.len());
     for record in manifest.panes {
+        // Where the next pane's ring begins, whatever becomes of this one.
+        let ring_len = record["ring_len"].as_u64().unwrap_or(0) as usize;
+        let master_fd = record["master_fd"]
+            .as_i64()
+            .and_then(|fd| RawFd::try_from(fd).ok());
+        let record: PaneRecord = match serde_json::from_value(record) {
+            Ok(record) => record,
+            Err(e) => {
+                log::error!("the handoff's record of a pane does not parse: {e}");
+                cursor += ring_len;
+                // Nobody would ever read this terminal again, and a program
+                // in it would hang on its next write.
+                if let Some(fd) = master_fd {
+                    // SAFETY: the pane's own descriptor, which nothing in this
+                    // image has taken.
+                    unsafe { libc::close(fd) };
+                }
+                continue;
+            }
+        };
         let end = cursor + record.ring_len as usize;
         let ring = raw
             .get(cursor..end)
@@ -579,6 +610,86 @@ mod tests {
         );
         assert_eq!(adopted.panes[0].ring[0].bytes, b"first pane");
         assert_eq!(adopted.panes[1].cwd, Some(PathBuf::from("/work")));
+    }
+
+    /// What the new image reads of `panes` once `change` has been at the
+    /// manifest, as a build from another day would have written it.
+    fn cross_as(panes: &[Carried], change: impl FnOnce(&mut serde_json::Value)) -> Adopted {
+        let mut staged = stage(panes).expect("stage the blob");
+        staged.seal(10).expect("finish the blob");
+        let mut raw = Vec::new();
+        staged.file.read_to_end(&mut raw).expect("read the blob");
+        let (len, rest) = raw.split_at(4);
+        let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let mut manifest = serde_json::from_slice(&rest[..len]).expect("a manifest is JSON");
+        change(&mut manifest);
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut file = anonymous_file().expect("temp file");
+        for part in [
+            &u32::try_from(manifest.len()).unwrap().to_le_bytes()[..],
+            &manifest,
+            &rest[len..],
+        ] {
+            file.write_all(part).expect("write");
+        }
+        file.seek(std::io::SeekFrom::Start(0)).expect("rewind");
+        adopt(std::os::fd::IntoRawFd::into_raw_fd(file)).expect("read it back")
+    }
+
+    /// A handoff can go to an older build. What a newer one says about a pane
+    /// that this one has never heard of, an agent say, is left out; the shell
+    /// is carried like any other.
+    #[test]
+    fn a_pane_with_an_agent_this_build_does_not_know_is_still_carried() {
+        let mut running = carried(7, 31, b"first pane");
+        running.agent = Some(crate::core::cli_agent::CLIAgent::Pi);
+        running.agent_pid = Some(5151);
+        let adopted = cross_as(&[running, carried(9, 32, b"second pane")], |manifest| {
+            let pane = &mut manifest["panes"][0];
+            assert_eq!(pane["agent"], "Pi");
+            pane["agent"] = "NotYetInvented".into();
+            pane["agent_session"] = serde_json::json!({ "status": "dreaming", "turns": 3 });
+            pane["remote"] = serde_json::json!({ "kind": "teleport" });
+        });
+        assert_eq!(adopted.next_pane_id, 10);
+        assert_eq!(adopted.panes.len(), 2);
+        let first = &adopted.panes[0];
+        assert_eq!((first.id, first.master_fd), (7, 31));
+        assert_eq!(first.agent, None);
+        assert_eq!(first.remote, None);
+        assert_eq!(
+            first.agent_session.as_ref().map(|state| state.turns),
+            Some(3),
+            "only the status is not known"
+        );
+        assert_eq!(first.ring[0].bytes, b"first pane");
+        assert_eq!(adopted.panes[1].ring[0].bytes, b"second pane");
+    }
+
+    /// A record that cannot be read at all costs its own pane and no other,
+    /// and its terminal is closed, so that what runs in it is hung up.
+    #[test]
+    fn a_pane_whose_record_does_not_parse_costs_no_other() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        let theirs = std::os::fd::IntoRawFd::into_raw_fd(theirs);
+        let panes = [
+            carried(7, 31, b"first pane"),
+            carried(8, theirs, b"lost"),
+            carried(9, 32, b"last pane"),
+        ];
+        let adopted = cross_as(&panes, |manifest| {
+            manifest["panes"][1]["size"] = "huge".into();
+        });
+        let ids: Vec<u64> = adopted.panes.iter().map(|pane| pane.id).collect();
+        assert_eq!(ids, [7, 9]);
+        assert_eq!(adopted.panes[1].ring[0].bytes, b"last pane");
+        ours.set_nonblocking(true).unwrap();
+        assert_eq!(
+            (&ours)
+                .read(&mut [0u8; 1])
+                .expect("the other end is closed"),
+            0
+        );
     }
 
     /// The blob is read by whichever build comes next, an older one included:

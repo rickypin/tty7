@@ -1,0 +1,48 @@
+//! Reading what a newer build wrote.
+//!
+//! The machine tree, a handoff's record of the panes and the messages between
+//! a window and a server all cross between builds, in both directions: a
+//! server is handed over to an older build, a window is older than the server
+//! it is on. A newer build has agents and statuses this one has never heard
+//! of. One of those is taken as nothing, where it stands; read strictly it
+//! fails all that is written around it, which is every pane of a handoff, or
+//! the whole tree.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+/// `value`, unless this build cannot read it.
+pub fn read<T: DeserializeOwned>(value: Value) -> Option<T> {
+    T::deserialize(value)
+        .inspect_err(|e| log::debug!("left out what this build cannot read: {e}"))
+        .ok()
+}
+
+/// An optional field, which reads as none if this build cannot read it.
+pub fn or_none<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(Option::<Value>::deserialize(from)?.and_then(read))
+}
+
+/// A field that reads as its default if this build cannot read it.
+pub fn or_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(read(Value::deserialize(from)?).unwrap_or_default())
+}
+
+/// A list, without the items this build cannot read.
+pub fn items<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let items = Vec::<Value>::deserialize(from)?;
+    Ok(items.into_iter().filter_map(read).collect())
+}
