@@ -7,6 +7,7 @@ use crate::core::agent_session::{
     clip_chars_with_mark, normalize_activity_summary, normalize_reply,
 };
 use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
+use crate::core::regular_file;
 use crate::core::tool_operation::ToolOperation;
 use crate::host::Host;
 
@@ -1076,8 +1077,7 @@ fn claude_model_catalogs() -> Vec<serde_json::Value> {
     entries
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter(|e| e.metadata().is_ok_and(|m| m.len() <= MAX_CONFIG_BYTES))
-        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|e| regular_file::read(&e.path(), MAX_CONFIG_BYTES).ok())
         .filter_map(|b| serde_json::from_slice(&b).ok())
         .collect()
 }
@@ -6148,6 +6148,56 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
                 "{agent} reported an idle notification as a block"
             );
         }
+    }
+
+    /// These files hold API keys as well as hooks, and a user who closed one to
+    /// everybody else did not ask for that to change.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_come_and_go_without_opening_the_config_to_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let host = local_host();
+        let mut covered = 0;
+        for agent in HookAgent::ALL {
+            // Installing these two runs the agent's own CLI. They write through
+            // `HookTarget::write` as the rest do.
+            if matches!(agent, HookAgent::Muse | HookAgent::Codex) {
+                continue;
+            }
+            let home = tempfile::tempdir().unwrap();
+            let at = |exe: &str| HookTarget {
+                host: &*host,
+                home: home.path().to_path_buf(),
+                exe: PathBuf::from(exe),
+            };
+            let (old, new) = (at("/opt/old/tty7-app"), at("/opt/new/tty7-app"));
+            let config = agent.target_path(&new);
+            // `XDG_CONFIG_HOME` and the like point some of them elsewhere, and a
+            // test writes nowhere but in its own directory.
+            if !config.starts_with(home.path()) {
+                continue;
+            }
+            covered += 1;
+            let private = || {
+                let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{agent:?}");
+            };
+
+            install_hooks(&old, agent).unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            install_hooks(&old, agent).unwrap();
+            private();
+            // What a refresh does to hooks of an older tty7.
+            install_hooks(&new, agent).unwrap();
+            private();
+            assert_eq!(hooks_state(&new, agent), HooksState::Installed, "{agent:?}");
+            uninstall_hooks(&new, agent).unwrap();
+            // A file that is all tty7's goes with the hooks.
+            if config.exists() {
+                private();
+            }
+        }
+        assert!(covered >= 10, "only {covered} agents were looked at");
     }
 
     #[test]

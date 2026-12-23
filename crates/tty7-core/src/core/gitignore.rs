@@ -2,7 +2,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ignore::gitignore::Gitignore;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::core::config::strip_bom;
+use crate::core::regular_file;
+
+/// The largest `.gitignore` that is read. One past it counts for nothing, as
+/// one that cannot be read does.
+const MAX_GITIGNORE_BYTES: u64 = 8 << 20;
 
 #[derive(Default, Clone)]
 pub struct GitignoreChain {
@@ -11,34 +18,33 @@ pub struct GitignoreChain {
 
 impl GitignoreChain {
     pub fn is_ignored(&mut self, path: &Path, is_dir: bool, root: &Path) -> bool {
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let mut state = false;
+        self.verdict(path, is_dir, root) == Some(true)
+    }
+
+    /// Whether the rules between `root` and `path` ignore it, or `None` when
+    /// none of them is about it: `Some(false)` is a path a rule took back in.
+    pub fn verdict(&mut self, path: &Path, is_dir: bool, root: &Path) -> Option<bool> {
+        let parent = path.parent()?;
+        let mut state = None;
         let mut chain: Vec<&Path> = parent
             .ancestors()
             .take_while(|a| a.starts_with(root))
             .collect();
         chain.reverse();
         for dir in chain {
-            let gi = self
-                .matchers
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| {
-                    let file = dir.join(".gitignore");
-                    file.is_file().then(|| {
-                        let (gi, _err) = Gitignore::new(&file);
-                        Arc::new(gi)
-                    })
-                })
-                .clone();
-            let Some(gi) = gi else { continue };
+            if !self.matchers.contains_key(dir) {
+                let gi = load(dir).map(Arc::new);
+                self.matchers.insert(dir.to_path_buf(), gi);
+            }
+            let Some(Some(gi)) = self.matchers.get(dir) else {
+                continue;
+            };
             let Ok(rel) = path.strip_prefix(dir) else {
                 continue;
             };
             match gi.matched(rel, is_dir) {
-                ignore::Match::Ignore(_) => state = true,
-                ignore::Match::Whitelist(_) => state = false,
+                ignore::Match::Ignore(_) => state = Some(true),
+                ignore::Match::Whitelist(_) => state = Some(false),
                 ignore::Match::None => {}
             }
         }
@@ -60,6 +66,20 @@ impl GitignoreChain {
     pub fn is_empty(&self) -> bool {
         self.matchers.is_empty()
     }
+}
+
+/// The rules in `dir`'s own `.gitignore`. The file is read here rather than by
+/// the `ignore` crate, which opens whatever has the name and reads it to its
+/// end.
+fn load(dir: &Path) -> Option<Gitignore> {
+    let bytes = regular_file::read(&dir.join(".gitignore"), MAX_GITIGNORE_BYTES).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut builder = GitignoreBuilder::new(dir);
+    for line in strip_bom(&text).lines() {
+        // A pattern that does not parse is left out, and the rest still count.
+        let _ = builder.add_line(None, line);
+    }
+    builder.build().ok()
 }
 
 #[cfg(test)]
@@ -90,6 +110,19 @@ mod tests {
         assert!(chain.is_ignored(&root.join("keep/other.log"), false, &root));
         assert!(!chain.is_ignored(&root.join("keep/important.log"), false, &root));
         assert!(!chain.is_ignored(&root.join("a.txt"), false, &root));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// As in git, for which a pattern is bytes.
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_rules() {
+        let root = scratch("bytes");
+        std::fs::write(root.join(".gitignore"), b"caf\xe9\n*.log\n").unwrap();
+
+        let mut chain = GitignoreChain::default();
+        assert!(chain.is_ignored(&root.join("a.log"), false, &root));
+        assert!(!chain.is_ignored(&root.join("cafe"), false, &root));
 
         let _ = std::fs::remove_dir_all(&root);
     }

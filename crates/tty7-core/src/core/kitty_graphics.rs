@@ -34,6 +34,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+use crate::core::regular_file;
+
 /// Cap on a single APC payload (one chunk) we'll buffer before abandoning it.
 /// `terminal-browser` chunks direct transmissions into 4 KiB base64 pieces, but
 /// the spec only *recommends* chunking — a sender is free to put a whole frame
@@ -490,7 +493,8 @@ pub enum Medium {
     File,
     /// `t=s` — a POSIX shared-memory object name.
     Shared,
-    /// `t=t` — a temporary file (deleted after reading).
+    /// `t=t` — a temporary file, deleted after reading if its path says it is
+    /// one.
     TempFile,
 }
 
@@ -864,9 +868,10 @@ impl MediumTransfer {
     /// `mmap`ing the POSIX shm object this transfer names, then unlinking it (a
     /// [`Medium::TempFile`] and any shm object are one-shot handoffs the sender
     /// expects the terminal to consume and remove; a plain [`Medium::File`] is
-    /// left in place). Runs on the daemon reader thread of a *local* pane, where
-    /// the name resolves on this host. Returns `None` if the name is unusable or
-    /// the object can't be read.
+    /// left in place, and so is a temp file that [`spent_temp_file`] cannot
+    /// tell from anybody else's). Runs on the daemon reader thread of a *local*
+    /// pane, where the name resolves on this host. Returns `None` if the name is
+    /// unusable or the object can't be read.
     ///
     /// The pixels come back *uncompressed* unless the sender set `o=z`: a sender
     /// that reaches for shared memory does so precisely to avoid the zlib the
@@ -919,41 +924,23 @@ impl MediumTransfer {
 
     #[cfg(unix)]
     fn read_file(&self) -> Option<Vec<u8>> {
-        use std::io::Read as _;
         use std::os::unix::ffi::OsStringExt;
         let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(self.name.clone()));
 
-        // Read through a bounded reader, not `fs::read`. The name is attacker
-        // -reachable (any program that can write to the pty picks it), and
-        // `fs::read` on `/dev/zero` never returns — on the daemon *reader*
-        // thread, which would wedge the pane's whole output path. Refusing
-        // anything that isn't a regular file also keeps us off fifos and
-        // devices, where the open itself can block.
-        let file = std::fs::File::open(&path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() as usize > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX_IMAGE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return None;
-        }
+        // Not `fs::read`. The name is attacker-reachable (any program that can
+        // write to the pty picks it), and this is the daemon *reader* thread:
+        // waiting on a pipe, or reading `/dev/zero` to its end, would wedge the
+        // pane's whole output path.
+        let (bytes, read) = regular_file::read_with_metadata(&path, MAX_IMAGE_BYTES as u64).ok()?;
 
         let out = self.slice_region(&bytes)?;
         // A temp file is the sender's one-shot handoff: remove it after reading
         // so the browser's per-frame temp files don't pile up. A named `t=f`
         // file is the sender's to manage; leave it.
-        //
-        // Only unlink inside a known temp directory. `name` is an arbitrary path
-        // out of an escape sequence — `cat`ing a hostile file is enough to send
-        // one — so an unqualified `remove_file` here would delete anything the
-        // user can, `~/.ssh/id_ed25519` included. The spec requires this check
-        // for exactly that reason.
-        if self.medium == Medium::TempFile && path_is_in_temp_dir(&path) {
-            let _ = std::fs::remove_file(&path);
+        if self.medium == Medium::TempFile
+            && let Some(spent) = spent_temp_file(&path, &read)
+        {
+            let _ = std::fs::remove_file(spent);
         }
         Some(out)
     }
@@ -975,9 +962,15 @@ impl MediumTransfer {
         let cname = std::ffi::CString::new(self.name.clone()).ok()?;
         // SAFETY: FFI. `shm_open` with O_RDONLY on a name the sender created;
         // we only ever read, mmap read-only, and always munmap/close/unlink on
-        // every exit path below.
+        // every exit path below, but for what is no shm object at all.
         unsafe {
-            let fd = libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0);
+            // On Linux the object is a file under `/dev/shm`, where the name can
+            // belong to a pipe instead, whose open would wait for a writer.
+            #[cfg(target_os = "linux")]
+            let flags = libc::O_RDONLY | libc::O_NONBLOCK;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::O_RDONLY;
+            let fd = libc::shm_open(cname.as_ptr(), flags, 0);
             if fd < 0 {
                 return None;
             }
@@ -986,10 +979,14 @@ impl MediumTransfer {
             // Refuse an object bigger than a frame can carry rather than mapping
             // and copying it out only for the send to fail downstream.
             let mut st: libc::stat = std::mem::zeroed();
-            if libc::fstat(fd, &mut st) != 0
-                || st.st_size <= 0
-                || st.st_size as u64 > MAX_IMAGE_BYTES as u64
-            {
+            let sized = libc::fstat(fd, &mut st) == 0;
+            // Only there: macOS does not report an shm object as a regular file.
+            #[cfg(target_os = "linux")]
+            if sized && st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                libc::close(fd);
+                return None;
+            }
+            if !sized || st.st_size <= 0 || st.st_size as u64 > MAX_IMAGE_BYTES as u64 {
                 libc::close(fd);
                 libc::shm_unlink(cname.as_ptr());
                 return None;
@@ -1018,8 +1015,36 @@ impl MediumTransfer {
     }
 }
 
+/// The file to unlink once a `t=t` handoff naming `path` has been read, or
+/// `None` if it has to stay. `read` is the metadata of the file that was read.
+///
+/// `path` comes out of an escape sequence — `cat`ing a hostile file is enough to
+/// send one — so an unqualified unlink would delete anything the user can. The
+/// protocol asks for two things of a file before it is deleted, and both are
+/// asked here of the path with its links resolved, which is also the one that
+/// is returned: it is in a known temp directory, and `tty-graphics-protocol` is
+/// in its full path.
+///
+/// It must also still be the file that was read: a sender may already have put
+/// the next frame in its place.
+#[cfg(unix)]
+fn spent_temp_file(path: &std::path::Path, read: &std::fs::Metadata) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    const MARK: &[u8] = b"tty-graphics-protocol";
+
+    let real = path.canonicalize().ok()?;
+    memchr::memmem::find(real.as_os_str().as_bytes(), MARK)?;
+    if !path_is_in_temp_dir(&real) {
+        return None;
+    }
+    let now = std::fs::symlink_metadata(&real).ok()?;
+    ((now.dev(), now.ino()) == (read.dev(), read.ino())).then_some(real)
+}
+
 /// Whether `path` sits inside a directory the platform hands out for temp files,
-/// which is the only place a `t=t` handoff may be unlinked.
+/// which is the only place a `t=t` handoff may be unlinked (see
+/// [`spent_temp_file`]).
 ///
 /// Compares *canonicalized* paths so `/tmp/../home/me/.ssh/id_ed25519` — which
 /// has the right prefix textually — doesn't pass. On macOS `TMPDIR` is a
@@ -1637,7 +1662,10 @@ mod tests {
         // confirm the file is deleted afterward (the one-shot handoff contract).
         let rgba = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("tty7-kitty-test-{}.rgba", std::process::id()));
+        let path = dir.join(format!(
+            "tty-graphics-protocol-tty7-test-{}.rgba",
+            std::process::id()
+        ));
         std::fs::write(&path, rgba).unwrap();
         let t = MediumTransfer {
             medium: Medium::TempFile,
@@ -1699,6 +1727,98 @@ mod tests {
             victim.exists(),
             "a path outside the temp dir must survive a t=t handoff"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_temp_file_whose_name_does_not_claim_the_protocol_is_shown_and_kept() {
+        // Agents and build tools keep whole working trees under `/tmp`, so
+        // being there does not make a file a handoff.
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, [7u8; 8]).unwrap();
+        // Naming the string on the way does not put it in the file's path.
+        let marked = dir.path().join("tty-graphics-protocol");
+        std::fs::create_dir(&marked).unwrap();
+        let round_about = marked.join("..").join("notes.txt");
+
+        for path in [&notes, &round_about] {
+            let img = temp_file_transfer(path).resolve().expect("still shown");
+            assert_eq!(img.data, [7u8; 8]);
+            assert!(notes.exists(), "{} was deleted", path.display());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_a_temp_file_is_not_what_gets_deleted() {
+        // The checks are made on the file the name leads to, so that is the
+        // file they allow to be deleted, not a link that sits somewhere else.
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("tty-graphics-protocol-frame.rgba");
+        std::fs::write(&frame, [7u8; 8]).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&frame, &link).unwrap();
+
+        assert!(temp_file_transfer(&link).resolve().is_some());
+        assert!(!frame.exists());
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_temp_file_replaced_since_it_was_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tty-graphics-protocol-frame.rgba");
+        std::fs::write(&path, [1u8; 8]).unwrap();
+        let read = std::fs::metadata(&path).unwrap();
+        assert!(spent_temp_file(&path, &read).is_some());
+
+        let next = dir.path().join("next");
+        std::fs::write(&next, [2u8; 8]).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(spent_temp_file(&path, &read), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_transfer_naming_a_pipe_is_refused_without_waiting_for_a_writer() {
+        fn resolve_in_time(transfer: MediumTransfer) -> Option<Image> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(transfer.resolve()));
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the reader thread waited for somebody to write to the pipe")
+        }
+        fn make_fifo(path: &std::path::Path) {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("tty-graphics-protocol-pipe");
+        make_fifo(&pipe);
+        for medium in [Medium::File, Medium::TempFile] {
+            let mut t = temp_file_transfer(&pipe);
+            t.medium = medium;
+            assert_eq!(resolve_in_time(t), None);
+            assert!(pipe.exists());
+        }
+
+        // There a shared memory object is a file in a directory anybody can
+        // make a pipe in.
+        #[cfg(target_os = "linux")]
+        {
+            let name = format!("tty7-kitty-test-{}", std::process::id());
+            let pipe = std::path::Path::new("/dev/shm").join(&name);
+            make_fifo(&pipe);
+            let mut t = temp_file_transfer(std::path::Path::new(&format!("/{name}")));
+            t.medium = Medium::Shared;
+            let outcome = std::panic::catch_unwind(|| resolve_in_time(t));
+            let kept = pipe.exists();
+            let _ = std::fs::remove_file(&pipe);
+            assert_eq!(outcome.expect("answered in time"), None);
+            assert!(kept, "a pipe is not an object to take back");
+        }
     }
 
     #[test]
