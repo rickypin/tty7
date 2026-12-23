@@ -646,6 +646,17 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{path} — this pane has not said which directory it is in, so a relative path has no base"
         }
         L10nKey::LinkFileMissing => "{path} — nothing at that path",
+        L10nKey::LinkFileFarEnd => {
+            "{target} — the file is on another machine, and this pane has no way to open it"
+        }
+        L10nKey::LinkOpenAsk => "Open this link in another app?",
+        L10nKey::LinkTooLongToShow => {
+            "Link not opened: its target has {count} characters, too many to show in full"
+        }
+        L10nKey::LinkTargetCut => "{target} (cut off, {count} characters in all)",
+        L10nKey::LinkTargetCutWithHost => {
+            "{target} (cut off, {count} characters in all; host: {host})"
+        }
         L10nKey::LinkDirOutsideTree => {
             "{path} — on another machine, and outside every folder the Files panel has open"
         }
@@ -1949,6 +1960,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ComposerCmdUser => "User command",
         L10nKey::ComposerAgentAsking => {
             "{agent} is asking something. Answer it in the terminal, then send."
+        }
+        L10nKey::ComposerSentInPart => {
+            "Only part of the message reached {agent}, and it has not been sent. When typing works here again, press Enter in the box to send the rest."
         }
         L10nKey::CmdFindNext => "Find Next",
         L10nKey::CmdFindPrevious => "Find Previous",

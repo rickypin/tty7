@@ -569,6 +569,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LinkFileNotUnder => "{path}：{dir} 下没有这个文件",
         L10nKey::LinkFileNoDirectory => "{path}：当前窗格未上报工作目录，无法解析相对路径",
         L10nKey::LinkFileMissing => "{path}：路径不存在",
+        L10nKey::LinkFileFarEnd => "{target}：文件在另一台机器上，当前窗格无法打开",
+        L10nKey::LinkOpenAsk => "用其他应用打开这个链接？",
+        L10nKey::LinkTooLongToShow => "链接未打开：目标有 {count} 个字符，无法完整显示",
+        L10nKey::LinkTargetCut => "{target}（未显示完整，共 {count} 个字符）",
+        L10nKey::LinkTargetCutWithHost => "{target}（未显示完整，共 {count} 个字符，主机：{host}）",
         L10nKey::LinkDirOutsideTree => "{path}：它在另一台机器上，也不在文件面板打开的任何目录里",
         L10nKey::OpenFilesWith => "打开文件方式",
         L10nKey::SettingsOpenFilesWithDesc => "可用 {path}、{line}、{column}，留空用默认应用。",
@@ -1812,6 +1817,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ComposerCmdProject => "项目命令",
         L10nKey::ComposerCmdUser => "用户命令",
         L10nKey::ComposerAgentAsking => "{agent} 正在等你回答，请先在终端里回答再发送。",
+        L10nKey::ComposerSentInPart => {
+            "消息只有一部分到了 {agent}，还没有发送。这里恢复输入后，在输入框里按回车发送剩下的部分。"
+        }
         L10nKey::CmdFindNext => "查找下一个",
         L10nKey::CmdFindPrevious => "查找上一个",
         L10nKey::CmdCopy => "复制",

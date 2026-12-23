@@ -173,6 +173,27 @@ pub(crate) fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
     }
 }
 
+/// Whether `pid` is a process that has not exited. Unlike [`wait_for_exit`],
+/// this counts one that cannot be opened for want of rights: there is one.
+pub(crate) fn is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let result = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        result != WAIT_OBJECT_0
+    }
+}
+
 /// Terminates every pid in order and waits for each to release its image,
 /// all bounded by the one `deadline` — never a fresh timeout per process.
 /// Callers pass parents after children when a parent could respawn one.

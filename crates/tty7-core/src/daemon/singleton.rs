@@ -185,9 +185,13 @@ pub enum Seat {
     /// This process holds it, as far as the kernel can say: the seat is held
     /// and the process has this directory's lock file open. See [`seat`].
     HeldBy(u32),
-    /// It is held, by a process none of the records name — or the question
-    /// could not be put. Nothing can be done to it safely.
+    /// It is held, by a process none of the records name. Nothing can be done
+    /// to it safely.
     HeldByUnnamed,
+    /// There is a lock file, and whether anybody holds it cannot be told: it
+    /// could not be opened, or not be asked for its lock. A server that finds
+    /// it so serves without the seat ([`Claim::Unavailable`]).
+    Unknown,
 }
 
 /// Who holds this config directory's server seat.
@@ -230,11 +234,11 @@ pub fn seat_among(known: &[u32]) -> Seat {
         return Seat::Free;
     };
     // No `create`: a lock file that does not exist has never had a holder.
-    // One that exists and cannot be opened may well have one.
+    // One that exists and cannot be opened may have one, or none.
     let file = match File::options().read(true).open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Seat::Free,
-        Err(_) => return Seat::HeldByUnnamed,
+        Err(_) => return Seat::Unknown,
     };
     loop {
         // LOCK_SH is enough to conflict with a holder's LOCK_EX while keeping
@@ -246,7 +250,7 @@ pub fn seat_among(known: &[u32]) -> Seat {
         match std::io::Error::last_os_error().raw_os_error() {
             Some(libc::EWOULDBLOCK) => break,
             Some(libc::EINTR) => continue,
-            _ => return Seat::HeldByUnnamed,
+            _ => return Seat::Unknown,
         }
     }
     let me = std::process::id();
@@ -277,7 +281,7 @@ pub fn seat_among(known: &[u32]) -> Seat {
 pub fn holder_pid() -> Option<u32> {
     match seat() {
         Seat::HeldBy(pid) => Some(pid),
-        Seat::Free | Seat::HeldByUnnamed => None,
+        Seat::Free | Seat::HeldByUnnamed | Seat::Unknown => None,
     }
 }
 
@@ -1382,12 +1386,13 @@ mod tests {
         );
     }
 
-    /// A lock file that cannot be opened is not a free seat: it may well have
-    /// a holder. Reading it as free is what let a stop remove a live daemon's
-    /// endpoint and report success.
+    /// A lock file that cannot be opened is neither a held seat nor a free
+    /// one: it may have a holder. Reading it as free is what let a stop remove
+    /// a live daemon's endpoint and report success, and reading it as held
+    /// kept `tty7 server start` from starting any server at all.
     #[cfg(unix)]
     #[test]
-    fn a_lock_file_that_cannot_be_opened_is_held_by_someone_unnamed() {
+    fn a_lock_file_that_cannot_be_opened_tells_of_no_holder_and_no_free_seat() {
         use std::os::unix::fs::PermissionsExt as _;
 
         if unsafe { libc::geteuid() } == 0 {
@@ -1406,7 +1411,7 @@ mod tests {
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = Readable(&path);
-        assert_eq!(seat(), Seat::HeldByUnnamed);
+        assert_eq!(seat(), Seat::Unknown);
         assert_eq!(
             with_seat_free(|lock| lock.set_len(0).is_ok()),
             None,

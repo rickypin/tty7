@@ -252,7 +252,7 @@ fn shell_word(arg: &str) -> String {
 
 /// `text` with every unseen character spelled out, and whether all of it fits
 /// `max` bytes. Cut, it ends in a mark. The result passes through unchanged.
-fn visible(text: &str, max: usize, multiline: bool) -> (String, bool) {
+pub fn visible(text: &str, max: usize, multiline: bool) -> (String, bool) {
     let mark = if multiline { "\n…" } else { "…" };
     let mut out = String::new();
     let mut cut_at = 0;

@@ -19,6 +19,7 @@ use super::completion::{self, CandidateKind, CompletionSession};
 use super::element::{GridSnapshot, RenderCell, TerminalElement};
 use super::highlight::{self, TokenKind};
 use super::hold::{GapHold, Verdict};
+use super::link_url::{self, FileUrl, UrlKind};
 use super::remote::RemoteTerminal;
 use super::reverse_search::{self, ReverseSearch};
 use super::scrollbar::{GridScroll, TerminalScrollHandle};
@@ -305,6 +306,10 @@ const SCROLL_GESTURE_IDLE: std::time::Duration = std::time::Duration::from_milli
 /// the platform modifier is held. A wheel detent is one step on its own, so
 /// this only ever applies to the continuous stream a gesture produces.
 const ZOOM_SCROLL_LINES: f32 = 3.0;
+/// How much of an OSC 8 link's target its label shows, in bytes.
+const LINK_LABEL_MAX: usize = 300;
+/// The rows at the bottom of the grid that a label that long may cover.
+const LINK_LABEL_ROWS: usize = 6;
 
 fn cwd_is_on_host(pane_runs_remotely: bool, host_is_local: bool) -> bool {
     match pane_runs_remotely {
@@ -599,6 +604,22 @@ pub(super) struct HoveredLink {
     /// the kind of small lie that teaches people to stop trusting the
     /// underline.
     pub armed: bool,
+    /// Where an OSC 8 link goes. Its text need not say, so the pane does, for
+    /// as long as the pointer is on it. `None` for a link that is its own text.
+    pub declared: Option<String>,
+}
+
+/// Whose file a `file:` URL in a pane is.
+enum FileUrlPlace {
+    /// This machine's.
+    Here(FileUrl),
+    /// The pane's host's.
+    PaneHost(FileUrl),
+    /// Some machine's that the URL names and this pane says nothing about, or
+    /// there is no path to be read out of it.
+    Unknown,
+    /// The far end's, of a pane that has no host to ask there.
+    FarEnd,
 }
 
 enum LoopbackOpen {
@@ -2293,17 +2314,32 @@ impl TerminalView {
         crate::terminal::PaneRoute::for_workspace(self.workspace.as_ref())
     }
 
-    fn accepts_input(&self, cx: &gpui::App) -> bool {
+    /// The workspace whose link decides whether this pane takes input.
+    fn input_workspace(&self) -> Option<crate::core::session::WorkspaceId> {
         // A local pane has no `PaneWorkspace`, but the window that owns it can
         // still have been taken over by a remote client.
-        let Some(ws) = self
-            .workspace()
+        self.workspace()
             .map(|w| w.workspace)
             .or(self.owner_workspace)
-        else {
-            return true;
-        };
-        crate::ui::remote_workspace::workspace_accepts_input(cx, ws)
+    }
+
+    fn accepts_input(&self, cx: &gpui::App) -> bool {
+        self.input_workspace()
+            .is_none_or(|ws| crate::ui::remote_workspace::workspace_accepts_input(cx, ws))
+    }
+
+    /// Why [`Self::send_to_pty`] writes nothing now, in words for the user;
+    /// `None` while it does write.
+    pub(super) fn input_refusal(&self, cx: &gpui::App) -> Option<String> {
+        let notice = self
+            .input_workspace()
+            .and_then(|ws| crate::ui::remote_workspace::workspace_input_notice(cx, ws));
+        match notice {
+            Some(notice) => Some(notice.to_string()),
+            None if !self.terminal.exited => None,
+            None if self.terminal.child_exited() => Some(self.ended_title(&self.default_title)),
+            None => Some(t(L10nKey::RemoteNoticeDisconnected).to_string()),
+        }
     }
 
     /// See [`RemoteTerminal::replay_settled`]: raised once the link this pane
@@ -3593,14 +3629,17 @@ impl TerminalView {
         self.scroll_frac = 0.;
     }
 
-    pub(super) fn send_to_pty(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    /// Whether the bytes were written: a pane that has ended, or whose
+    /// workspace this window does not drive just now, drops them.
+    pub(super) fn send_to_pty(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         if self.terminal.exited || !self.accepts_input(cx) {
-            return;
+            return false;
         }
         self.terminal.write(bytes.to_vec());
         self.cursor_visible = true;
         self.jump_to_prompt();
         cx.notify();
+        true
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -6695,12 +6734,33 @@ impl TerminalView {
     /// whole window's frame in hand. Failing to get it leaves the previous
     /// frame's answers in place, which is the same bargain the grid makes in
     /// [`TerminalElement::build_grid`].
-    fn sync_frame_facts(&mut self) {
+    ///
+    /// And whether the OSC 8 link under the pointer is still the one its label
+    /// is about: output and scrolling both put another one there without the
+    /// pointer moving, and that one is what a click would open.
+    fn sync_frame_facts(&mut self, cx: &mut Context<Self>) {
         let Some(term) = self.terminal.term.try_lock_unfair() else {
             return;
         };
         self.frame_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         self.frame_has_selection = term.selection.is_some();
+        // Not over a full-screen application until the modifier is down, as in
+        // `hover_link_at`.
+        let under_pointer = self
+            .last_hover_cell
+            .filter(|&(col, _)| col < term.columns())
+            .filter(|_| self.link_modifier_down || !self.frame_alt_screen)
+            .and_then(|(col, row)| {
+                term.grid()[Self::grid_line(&term, row)?][Column(col)].hyperlink()
+            });
+        drop(term);
+        let labelled = self
+            .hovered_link
+            .as_ref()
+            .and_then(|link| link.declared.as_deref());
+        if under_pointer.as_ref().map(|link| link.uri()) != labelled {
+            self.recompute_link_hover(cx);
+        }
     }
 
     /// The scrollback bar, laid down the right edge of the grid.
@@ -6948,10 +7008,86 @@ impl TerminalView {
         true
     }
 
+    /// Follows a URL that [`Self::resolve_link_at`] did not turn into a path.
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match UrlKind::of(url) {
+            UrlKind::Web => self.open_web_url(url, window, cx),
+            UrlKind::File => match self.file_url_place(url) {
+                FileUrlPlace::Here(file) => cx.open_url(&file.url),
+                FileUrlPlace::Unknown => self.ask_to_open_url(url, window, cx),
+                // The desktop would show this machine's file of that name.
+                FileUrlPlace::PaneHost(_) | FileUrlPlace::FarEnd => {
+                    let target = link_url::label(url, LINK_LABEL_MAX);
+                    window.push_notification(
+                        t_fmt(L10nKey::LinkFileFarEnd, &[("target", &target)]),
+                        cx,
+                    );
+                }
+            },
+            UrlKind::Other => self.ask_to_open_url(url, window, cx),
+        }
+    }
+
+    /// Asks before `url` goes to whichever app has claimed its scheme, with
+    /// all of it on the card. Cancel is the answer Return gives: the click was
+    /// on a text that may have said something else.
+    fn ask_to_open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let whole = link_url::whole_target(url).filter(|target| {
+            crate::ui::prompt::shows_whole(t(L10nKey::LinkOpenAsk), target, window, cx)
+        });
+        let Some(target) = whole else {
+            window.push_notification(too_long_to_show(url), cx);
+            return;
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            t(L10nKey::LinkOpenAsk),
+            Some(&target),
+            &[
+                gpui::PromptButton::cancel(t(L10nKey::Cancel)),
+                gpui::PromptButton::new(t(L10nKey::AppMenuOpenLink)),
+            ],
+            cx,
+        );
+        let url = url.to_string();
+        cx.spawn(async move |this, cx| {
+            if let Ok(1) = answer.await {
+                let _ = this.update(cx, |_, cx| cx.open_url(&url));
+            }
+        })
+        .detach();
+    }
+
+    /// Whose file a `file:` URL in this pane is: the same path is there on more
+    /// than one machine, and only the pane knows which one wrote the URL.
+    fn file_url_place(&self, url: &str) -> FileUrlPlace {
+        let file = FileUrl::parse(url);
+        if !self.host_id.is_local() {
+            return file.map_or(FileUrlPlace::FarEnd, FileUrlPlace::PaneHost);
+        }
+        let in_wsl = self
+            .remote_context()
+            .is_some_and(|remote| remote.kind == crate::daemon::protocol::RemoteKind::Wsl);
+        let from_here =
+            self.paths_are_local() || in_wsl && file.as_ref().is_some_and(FileUrl::is_for_windows);
+        if !from_here {
+            return FileUrlPlace::FarEnd;
+        }
+        let machine = crate::ui::remote_connect::client_hostname();
+        match file {
+            Some(file) if file.is_on(&machine, cfg!(windows)) => FileUrlPlace::Here(file),
+            _ => FileUrlPlace::Unknown,
+        }
+    }
+
+    fn open_web_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         match self.forwarded_loopback_url(url, cx) {
             LoopbackOpen::Forwarded(url) => cx.open_url(&url),
-            LoopbackOpen::NotLoopback => cx.open_url(url),
+            LoopbackOpen::NotLoopback => match super::loopback::parse_loopback_url(url) {
+                // One without a scheme names no app to the desktop.
+                Some(loopback) => cx.open_url(&loopback.normalized()),
+                None => cx.open_url(url),
+            },
             LoopbackOpen::ForwardFailed(reason) => {
                 window.push_notification(reason, cx);
             }
@@ -7090,7 +7226,8 @@ impl TerminalView {
         ) {
             return false;
         }
-        cell.c.is_whitespace()
+        // A space inside an OSC 8 link opens it like the rest of its text.
+        cell.c.is_whitespace() && cell.hyperlink().is_none()
     }
 
     pub fn refresh_link_hover(&mut self, armed: bool, cx: &mut Context<Self>) -> bool {
@@ -7130,9 +7267,26 @@ impl TerminalView {
         include_loopback: bool,
         cx: &mut Context<Self>,
     ) -> Option<HoveredLink> {
-        match self.resolve_link_at(col, row, true, include_loopback, cx) {
-            LinkAt::Found(_, runs) => Some(HoveredLink { runs, armed }),
-            LinkAt::Unresolved { .. } | LinkAt::None => None,
+        let line = self.link_line_at(col, row)?;
+        let declared = match &line {
+            GridLink::Hyperlink(uri, runs) => Some((uri.clone(), runs.clone())),
+            GridLink::Text(..) => None,
+        };
+        // An OSC 8 link is one whatever its target turns out to be, and the
+        // lookup is still wanted: it is what asks a remote host about a file.
+        let found = self.resolve_link_line(line, true, include_loopback, cx);
+        match (declared, found) {
+            (Some((uri, runs)), _) => Some(HoveredLink {
+                runs,
+                armed,
+                declared: Some(uri),
+            }),
+            (None, LinkAt::Found(_, runs)) => Some(HoveredLink {
+                runs,
+                armed,
+                declared: None,
+            }),
+            (None, LinkAt::Unresolved { .. } | LinkAt::None) => None,
         }
     }
 
@@ -7144,12 +7298,25 @@ impl TerminalView {
         include_loopback: bool,
         cx: &mut Context<Self>,
     ) -> LinkAt {
-        let Some(line) = self.link_line_at(col, row) else {
-            return LinkAt::None;
-        };
+        match self.link_line_at(col, row) {
+            Some(line) => self.resolve_link_line(line, include_files, include_loopback, cx),
+            None => LinkAt::None,
+        }
+    }
+
+    fn resolve_link_line(
+        &mut self,
+        line: GridLink,
+        include_files: bool,
+        include_loopback: bool,
+        cx: &mut Context<Self>,
+    ) -> LinkAt {
         let (text, points, click_idx) = match line {
             GridLink::Hyperlink(uri, runs) => {
-                return LinkAt::Found(LinkTarget::Url(uri), runs);
+                return match self.file_url_path(&uri, true) {
+                    Some((path, style)) => self.resolve_file_url(path, style, runs, cx),
+                    None => LinkAt::Found(LinkTarget::Url(uri), runs),
+                };
             }
             GridLink::Text(text, points, click_idx) => (text, points, click_idx),
         };
@@ -7164,26 +7331,9 @@ impl TerminalView {
             true => self.link_roots(cx),
             false => super::search::LinkRoots::default(),
         };
-        let local = self.host_id.is_local();
-        // Before the first probe, not after: `retarget` empties the cache when
-        // the host has changed, and doing that between recording a wanted path
-        // and draining it would throw the question away unasked.
-        self.link_probes.retarget(self.host_id);
-        let probes = &mut self.link_probes;
-        let mut pending = false;
-        let mut probe = |path: &std::path::Path, require_file: bool| {
-            let answer = match local {
-                true => super::search::local_probe(path, require_file),
-                false => probes.probe(path, require_file),
-            };
-            pending |= matches!(answer, super::search::Probe::Unknown);
-            answer
-        };
-        let link = super::search::link_at(&text, click_idx, &roots, files, &mut probe);
-        // `probe` holds the cache borrow; nothing below touches it, so the
-        // borrow ends here and `self` is whole again for the flush.
-        self.flush_link_probes(cx);
-
+        let (link, pending) = self.with_link_probe(cx, |probe| {
+            super::search::link_at(&text, click_idx, &roots, files, probe)
+        });
         let link = link.or_else(|| {
             include_loopback.then(|| {
                 super::loopback::loopback_url_span_at(&text, click_idx).map(|(start, end, url)| {
@@ -7199,6 +7349,12 @@ impl TerminalView {
             Some(link) => {
                 let term = self.terminal.term.lock();
                 let runs = super::smart_select::row_runs(&term, &points[link.start..=link.end]);
+                drop(term);
+                if let LinkTarget::Url(url) = &link.target
+                    && let Some((path, style)) = self.file_url_path(url, false)
+                {
+                    return self.resolve_file_url(path, style, runs, cx);
+                }
                 LinkAt::Found(link.target, runs)
             }
             // Nothing answered. Hand back what the token *said* so a click can
@@ -7213,9 +7369,99 @@ impl TerminalView {
         }
     }
 
+    /// Runs a lookup that has to know which paths exist where this pane's
+    /// files are, and says whether an answer it wanted is still to come.
+    fn with_link_probe<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        look: impl FnOnce(&mut dyn FnMut(&std::path::Path, bool) -> super::search::Probe) -> R,
+    ) -> (R, bool) {
+        let local = self.host_id.is_local();
+        // Before the first probe, not after: `retarget` empties the cache when
+        // the host has changed, and doing that between recording a wanted path
+        // and draining it would throw the question away unasked.
+        self.link_probes.retarget(self.host_id);
+        let probes = &mut self.link_probes;
+        let mut pending = false;
+        let found = look(&mut |path, require_file| {
+            let answer = match local {
+                true => super::search::local_probe(path, require_file),
+                false => probes.probe(path, require_file),
+            };
+            pending |= matches!(answer, super::search::Probe::Unknown);
+            answer
+        });
+        self.flush_link_probes(cx);
+        (found, pending)
+    }
+
+    /// The path a `file:` URL on the grid is opened by, and how that path is
+    /// spelled. `None` for any other URL, and for one that is left to
+    /// [`Self::open_url`].
+    ///
+    /// `declared` is an OSC 8 link, which goes the way a path does: a program
+    /// chose the file, and the desktop would run it if it can be run. One
+    /// written out on this machine still goes to the desktop, which is how a
+    /// report's `file:///…/index.html` gets to the browser.
+    fn file_url_path(
+        &self,
+        url: &str,
+        declared: bool,
+    ) -> Option<(String, super::search::PathStyle)> {
+        if UrlKind::of(url) != UrlKind::File {
+            return None;
+        }
+        match self.file_url_place(url) {
+            FileUrlPlace::PaneHost(file) => Some((file.path, self.link_path_style())),
+            FileUrlPlace::Here(file) if declared => {
+                Some((file.path, super::search::PathStyle::NATIVE))
+            }
+            _ => None,
+        }
+    }
+
+    /// Looks up the path of a `file:` URL as if it had been printed as one.
+    fn resolve_file_url(
+        &mut self,
+        path: String,
+        style: super::search::PathStyle,
+        runs: Vec<(Point, Point)>,
+        cx: &mut Context<Self>,
+    ) -> LinkAt {
+        let candidate = super::search::FileCandidate {
+            start: 0,
+            end: 0,
+            path,
+            line: None,
+            column: None,
+        };
+        let roots = super::search::LinkRoots {
+            dirs: Vec::new(),
+            local_home: false,
+            style,
+        };
+        let (found, pending) = self.with_link_probe(cx, |probe| {
+            super::search::resolve_candidate(&candidate, &roots, probe)
+        });
+        match found {
+            Some((path, is_dir)) => LinkAt::Found(
+                LinkTarget::File {
+                    path,
+                    line: None,
+                    column: None,
+                    is_dir,
+                },
+                runs,
+            ),
+            None => LinkAt::Unresolved { candidate, pending },
+        }
+    }
+
     /// The logical line under a cell, or the OSC 8 hyperlink that cell
     /// declares — which wins outright, because the emitter said what it meant.
     fn link_line_at(&self, col: usize, row: usize) -> Option<GridLink> {
+        #[cfg(test)]
+        link_line_probe::record();
         let term = self.terminal.term.lock();
         let line = Self::grid_line(&term, row)?;
         if col >= term.columns() {
@@ -7922,6 +8168,46 @@ impl TerminalView {
         Some(Self::notice_pill(text, cx))
     }
 
+    /// Where the OSC 8 link under the pointer goes, in a corner of the grid the
+    /// way a browser shows it: at the bottom, or at the top for a link down
+    /// there, so that it is not over the link.
+    fn render_link_target(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let target = self.hovered_link.as_ref()?.declared.as_deref()?;
+        let (_, row) = self.last_hover_cell?;
+        let size = self.terminal.size();
+        // A few lines of it, however narrow the pane is.
+        let text = link_url::label(target, (size.cols * 3).clamp(60, LINK_LABEL_MAX));
+        let at_the_top = row >= size.rows / 2 && row + LINK_LABEL_ROWS >= size.rows;
+        let theme = cx.theme();
+        Some(
+            div()
+                .absolute()
+                .top(px(GRID_PAD_Y))
+                .left(px(GRID_PAD_X))
+                .w(self.cell_width * size.cols as f32)
+                .h(self.line_height * size.rows as f32)
+                .flex()
+                .flex_col()
+                .items_start()
+                .when(!at_the_top, |grid| grid.justify_end())
+                .child(
+                    div()
+                        .debug_selector(|| "link-target".into())
+                        .max_w(px(560.).min(self.cell_width * size.cols as f32))
+                        .px_2()
+                        .py_1()
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(px(6.))
+                        .font_family(self.font.family.clone())
+                        .text_size(px(12.))
+                        .text_color(theme.foreground)
+                        .child(text),
+                ),
+        )
+    }
+
     fn kind_color(&self, kind: TokenKind, cx: &App) -> gpui::Hsla {
         let theme = cx.theme();
         match kind {
@@ -7994,7 +8280,7 @@ impl Drop for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_frame_facts();
+        self.sync_frame_facts(cx);
         self.sync_typeahead_owner();
         self.sync_scrollbar();
         self.sync_composer(window, cx);
@@ -8034,6 +8320,7 @@ impl Render for TerminalView {
         };
         let integration_notice = self.render_integration_notice(cx);
         let remote_completion_notice = self.render_remote_completion_notice(cx);
+        let link_target = self.render_link_target(cx);
 
         let menu_focus = self.focus_handle.clone();
         let has_selection = self.any_selection();
@@ -8177,6 +8464,7 @@ impl Render for TerminalView {
             .children(reverse_search_menu)
             .children(integration_notice)
             .children(remote_completion_notice)
+            .children(link_target)
             .children(composer_over)
             .context_menu(move |menu, window, cx| {
                 // Suppressing the popup means handing back an item-less menu:
@@ -8324,6 +8612,30 @@ impl Render for TerminalView {
                     .menu(t(L10nKey::AppMenuClosePaneTab), Box::new(CloseActiveTab))
             })
     }
+}
+
+/// Says that a link was not opened because its target has no room on the
+/// card, and hands the target over for the user to look at elsewhere.
+fn too_long_to_show(url: &str) -> gpui_component::notification::Notification {
+    use gpui_component::button::Button;
+
+    struct LinkTooLong;
+    let count = url.chars().count().to_string();
+    let url = url.to_string();
+    // It stays until it is dismissed, so the next one takes its place.
+    gpui_component::notification::Notification::new()
+        .id::<LinkTooLong>()
+        .message(t_fmt(L10nKey::LinkTooLongToShow, &[("count", &count)]))
+        .action(move |_, _, cx| {
+            let url = url.clone();
+            Button::new("copy-link-target")
+                .debug_selector(|| "copy-link-target".into())
+                .label(t(L10nKey::AppMenuCopy))
+                .on_click(cx.listener(move |notice, _, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    notice.dismiss(window, cx);
+                }))
+        })
 }
 
 /// The header the link section of the context menu wears: the file's own
@@ -11249,6 +11561,22 @@ mod tests {
     }
 }
 
+/// How often a link's line was lifted out of the grid.
+#[cfg(test)]
+mod link_line_probe {
+    thread_local! {
+        static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        READS.set(READS.get() + 1);
+    }
+
+    pub(super) fn take() -> usize {
+        READS.take()
+    }
+}
+
 /// A connected pair of [`crate::daemon::transport::Stream`]s, one for each end
 /// of a pane's link to its daemon.
 ///
@@ -12680,6 +13008,7 @@ mod gpui_tests {
                         Point::new(Line(23), Column(3)),
                     )],
                     armed: true,
+                    declared: None,
                 });
                 view.set_grid_size(80, 24, px(8.), px(17.), 1., cx);
                 assert_eq!(view.last_hover_cell, Some((0, 23)));
@@ -12837,6 +13166,541 @@ mod gpui_tests {
             "the name, so the menu is not as wide as the path"
         );
         assert_eq!(link_menu_label(std::path::Path::new("/")), "/");
+    }
+
+    /// A pane whose first row is `see #1234 now`, the number an OSC 8 link to
+    /// `uri`.
+    fn pane_with_osc8(
+        cx: &mut TestAppContext,
+        uri: &str,
+    ) -> (
+        gpui::WindowHandle<gpui_component::Root>,
+        Entity<TerminalView>,
+        Stream,
+    ) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        print_osc8(cx, &view, &mut daemon, uri);
+        (window, view, daemon)
+    }
+
+    fn print_osc8(
+        cx: &mut TestAppContext,
+        view: &Entity<TerminalView>,
+        daemon: &mut Stream,
+        uri: &str,
+    ) {
+        DaemonMsg::Output(
+            format!("\x1b[H\x1b[Ksee \x1b]8;;{uri}\x1b\\#1234\x1b]8;;\x1b\\ now").into_bytes(),
+        )
+        .encode(daemon)
+        .unwrap();
+        wait_for_view(cx, view, "the link to be printed", |view, _| {
+            let term = view.terminal.term.lock();
+            term.grid()[Line(0)][Column(5)]
+                .hyperlink()
+                .is_some_and(|link| link.uri() == uri)
+        });
+    }
+
+    /// The same pane with nothing but `text` on it, from the first cell on.
+    fn print_plain(
+        cx: &mut TestAppContext,
+        view: &Entity<TerminalView>,
+        daemon: &mut Stream,
+        text: &str,
+    ) {
+        DaemonMsg::Output(format!("\x1b[H\x1b[2J{text}").into_bytes())
+            .encode(daemon)
+            .unwrap();
+        wait_for_view(cx, view, "the plain text", |view, _| {
+            let term = view.terminal.term.lock();
+            let cols = term.columns();
+            text.chars().enumerate().all(|(at, c)| {
+                let cell = &term.grid()[Line((at / cols) as i32)][Column(at % cols)];
+                cell.c == c && cell.hyperlink().is_none()
+            })
+        });
+    }
+
+    fn wait_for_view(
+        cx: &mut TestAppContext,
+        view: &Entity<TerminalView>,
+        what: &str,
+        mut done: impl FnMut(&mut TerminalView, &mut Context<TerminalView>) -> bool,
+    ) {
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if view.update(cx, |view, cx| done(view, cx)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("waited too long for {what}");
+    }
+
+    fn click_link(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+        col: usize,
+    ) -> bool {
+        // Not `window.update`: that holds the root, which a notice goes to.
+        let mut vcx = gpui::VisualTestContext::from_window((*window).into(), cx);
+        let taken = vcx
+            .update(|window, cx| view.update(cx, |view, cx| view.open_link_at(col, 0, window, cx)));
+        vcx.run_until_parked();
+        taken
+    }
+
+    /// What the pane asked the app to open, as it asks.
+    fn asked_files(
+        cx: &mut TestAppContext,
+        view: &Entity<TerminalView>,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<(std::path::PathBuf, bool)>>> {
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let out = asked.clone();
+        cx.update(|cx| {
+            cx.subscribe(view, move |_, ev: &super::OpenFileRequested, _| {
+                out.borrow_mut().push((ev.path.clone(), ev.is_dir));
+            })
+            .detach();
+        });
+        asked
+    }
+
+    fn notices_shown(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+    ) -> usize {
+        use gpui_component::WindowExt as _;
+        gpui::VisualTestContext::from_window((*window).into(), cx)
+            .update(|window, cx| window.notifications(cx).len())
+    }
+
+    #[gpui::test]
+    fn an_osc8_link_to_the_web_or_a_mail_address_opens_at_once(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        for uri in [
+            "https://example.com/a?b=1#c",
+            "HTTP://example.com/",
+            "ftp://example.com/pub",
+            "mailto:me@example.com",
+        ] {
+            print_osc8(cx, &view, &mut daemon, uri);
+            assert!(click_link(cx, &window, &view, 5));
+            assert_eq!(cx.opened_url().as_deref(), Some(uri));
+            assert!(!cx.has_pending_prompt(), "{uri} asks nothing");
+        }
+        print_osc8(cx, &view, &mut daemon, "localhost:3000/app");
+        assert!(click_link(cx, &window, &view, 5));
+        assert!(!cx.has_pending_prompt(), "a server here is the browser's");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("http://localhost:3000/app"),
+            "and is spelled so that no other app can take it"
+        );
+    }
+
+    /// A program on another machine names its own `localhost`, with a scheme or
+    /// without: either way the port is brought here.
+    #[gpui::test]
+    fn an_osc8_link_to_a_remote_loopback_port_is_forwarded(cx: &mut TestAppContext) {
+        use crate::daemon::protocol::{ClientMsg, LoopbackForward, WorkspaceOp};
+        use crate::daemon::transport;
+
+        let (window, view, mut daemon) = rooted_harness(cx);
+        view.update(cx, |view, cx| {
+            bind_to_a_disconnected_remote_workspace(view, cx);
+        });
+        let listener = transport::bind().expect("the scratch endpoint is free");
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                #[cfg(windows)]
+                let _ = transport::authenticate(&mut stream);
+                if let Ok(ClientMsg::OnWorkspace(req)) = ClientMsg::read(&mut stream)
+                    && let WorkspaceOp::EnsureLoopback { remote_port, .. } = req.op
+                {
+                    let local_port = remote_port + 1;
+                    let _ = DaemonMsg::LoopbackForward(LoopbackForward { local_port })
+                        .encode(&mut stream);
+                }
+            }
+        });
+        for (uri, opened) in [
+            ("http://localhost:3000/app", "http://127.0.0.1:3001/app"),
+            ("localhost:4000/app", "http://127.0.0.1:4001/app"),
+            ("127.0.0.1:5000", "http://127.0.0.1:5001"),
+        ] {
+            print_osc8(cx, &view, &mut daemon, uri);
+            assert!(click_link(cx, &window, &view, 5));
+            assert!(!cx.has_pending_prompt(), "{uri} asks nothing");
+            assert_eq!(cx.opened_url().as_deref(), Some(opened), "{uri}");
+        }
+    }
+
+    #[gpui::test]
+    fn an_osc8_link_for_any_other_app_asks_with_the_whole_target(cx: &mut TestAppContext) {
+        let uri = format!("vscode://settings/{}\u{202e}end", "a".repeat(400));
+        let (window, view, _daemon) = pane_with_osc8(cx, &uri);
+
+        assert!(click_link(cx, &window, &view, 5));
+        assert_eq!(cx.opened_url(), None, "nothing opens before the answer");
+        let (_, detail) = cx.pending_prompt().expect("a question");
+        assert_eq!(
+            detail,
+            format!("vscode://settings/{}<U+202E>end", "a".repeat(400)),
+            "all of it, with what cannot be seen spelled out"
+        );
+        cx.simulate_prompt_answer(t(L10nKey::Cancel));
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None, "and Cancel opens nothing");
+
+        assert!(click_link(cx, &window, &view, 5));
+        cx.simulate_prompt_answer(t(L10nKey::AppMenuOpenLink));
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), Some(uri), "Open hands over what was shown");
+    }
+
+    /// Return and Escape both leave the link alone.
+    #[gpui::test]
+    fn the_question_about_a_link_is_cancelled_by_return(cx: &mut TestAppContext) {
+        let (window, view, _daemon) = pane_with_osc8(cx, "vscode://settings/x");
+        cx.update(|cx| {
+            crate::ui::theme::apply_theme(None, cx);
+            crate::ui::prompt::install(cx);
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        for key in ["enter", "escape"] {
+            vcx.update(|window, cx| {
+                view.update(cx, |view, cx| view.open_link_at(5, 0, window, cx))
+            });
+            vcx.run_until_parked();
+            assert!(vcx.update(|window, cx| crate::ui::prompt::is_open_in(window, cx)));
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            assert!(!vcx.update(|window, cx| crate::ui::prompt::is_open_in(window, cx)));
+            assert_eq!(vcx.opened_url(), None, "{key}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_target_too_long_to_show_is_not_opened(cx: &mut TestAppContext) {
+        let uri = format!("vscode://settings/{}", "a".repeat(5000));
+        let (window, view, _daemon) = pane_with_osc8(cx, &uri);
+        assert!(click_link(cx, &window, &view, 5));
+        assert!(
+            !cx.has_pending_prompt(),
+            "no Open for what is not all shown"
+        );
+        assert_eq!(cx.opened_url(), None);
+        assert_eq!(notices_shown(cx, &window), 1, "and it says so");
+
+        // The notice hands over what the card had no room for. The pane's
+        // window here draws none, so another one shows it.
+        struct Shown(Entity<gpui_component::notification::Notification>);
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone()
+            }
+        }
+        use gpui_component::WindowExt as _;
+        let notice = gpui::VisualTestContext::from_window(window.into(), cx)
+            .update(|window, cx| window.notifications(cx)[0].clone());
+        let window = cx.add_window(|_, _| Shown(notice));
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let copy = vcx.debug_bounds("copy-link-target").expect("a Copy button");
+        vcx.simulate_click(copy.center(), Modifiers::none());
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|item| item.text()),
+            Some(uri)
+        );
+    }
+
+    /// How much there is room for is the window's to say.
+    #[gpui::test]
+    fn a_target_is_asked_about_only_where_all_of_it_shows(cx: &mut TestAppContext) {
+        let uri = format!("vscode://settings/{}", "a".repeat(900));
+        let (window, view, _daemon) = pane_with_osc8(cx, &uri);
+        for (height, asks) in [(520., false), (1000., true)] {
+            gpui::VisualTestContext::from_window(window.into(), cx)
+                .simulate_resize(gpui::size(px(720.), px(height)));
+            assert!(click_link(cx, &window, &view, 5));
+            assert_eq!(cx.has_pending_prompt(), asks, "{height}");
+            assert_eq!(cx.opened_url(), None);
+        }
+    }
+
+    /// The pointer crosses many cells, and a line can be long.
+    #[gpui::test]
+    fn a_hover_reads_its_line_once(cx: &mut TestAppContext) {
+        let (_window, view, mut daemon) = pane_with_osc8(cx, "https://example.com/");
+        view.update(cx, |view, cx| {
+            super::link_line_probe::take();
+            assert!(view.hover_link_at(5, 0, false, cx));
+            assert_eq!(super::link_line_probe::take(), 1, "an OSC 8 link");
+        });
+        print_plain(cx, &view, &mut daemon, "https://example.com/");
+        view.update(cx, |view, cx| {
+            view.clear_hovered_link(cx);
+            super::link_line_probe::take();
+            assert!(view.hover_link_at(5, 0, false, cx));
+            assert_eq!(super::link_line_probe::take(), 1, "plain text");
+        });
+    }
+
+    /// On this machine an OSC 8 `file:` link is a path: it goes where the
+    /// setting sends one, and the menu is about it. One written out keeps
+    /// going to the desktop, which is where it always went.
+    #[gpui::test]
+    fn a_file_url_on_this_machine_opens_the_file(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("tty7-osc8-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, b"here").unwrap();
+        let url = url::Url::from_file_path(&file).unwrap().to_string();
+
+        let (window, view, mut daemon) = pane_with_osc8(cx, &url);
+        let asked = asked_files(cx, &view);
+        assert!(click_link(cx, &window, &view, 5));
+        assert_eq!(asked.take(), [(file.clone(), false)]);
+        assert_eq!(cx.opened_url(), None);
+        view.update(cx, |view, cx| {
+            view.record_menu_link(5, 0, cx);
+            assert_eq!(view.menu_link_path(), Some(file.as_path()));
+        });
+
+        let gone = url::Url::from_file_path(dir.join("gone")).unwrap();
+        print_osc8(cx, &view, &mut daemon, gone.as_str());
+        assert!(click_link(cx, &window, &view, 5));
+        assert_eq!(asked.take(), []);
+        assert_eq!(
+            notices_shown(cx, &window),
+            1,
+            "a file that is gone is reported"
+        );
+        view.update(cx, |view, cx| {
+            assert!(view.hover_link_at(5, 0, false, cx));
+            let link = view.hovered_link.as_ref().unwrap();
+            assert_eq!(link.declared.as_deref(), Some(gone.as_str()), "and named");
+        });
+
+        print_plain(cx, &view, &mut daemon, &url);
+        assert!(click_link(cx, &window, &view, 0));
+        assert_eq!(asked.take(), []);
+        assert_eq!(cx.opened_url(), Some(url));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_file_url_naming_another_machine_asks_first(cx: &mut TestAppContext) {
+        let uri = "file://build-box.example/etc/hosts";
+        let (window, view, mut daemon) = pane_with_osc8(cx, uri);
+        assert!(click_link(cx, &window, &view, 5));
+        assert_eq!(cx.opened_url(), None);
+        assert_eq!(cx.pending_prompt().expect("a question").1, uri);
+        cx.simulate_prompt_answer(t(L10nKey::Cancel));
+
+        print_plain(cx, &view, &mut daemon, uri);
+        assert!(click_link(cx, &window, &view, 0));
+        assert_eq!(cx.opened_url(), None);
+        assert!(cx.has_pending_prompt(), "written out as well");
+    }
+
+    /// `/etc/hosts` is on both machines, and only the pane's own is meant.
+    #[gpui::test]
+    fn a_file_url_in_a_remote_pane_opens_the_file_there(cx: &mut TestAppContext) {
+        use crate::terminal::link_probe::Existence;
+
+        let uri = "file://build-box/etc/hosts";
+        let (window, view, mut daemon) = pane_with_osc8(cx, uri);
+        let asked = asked_files(cx, &view);
+        view.update(cx, |view, cx| {
+            bind_to_a_disconnected_remote_workspace(view, cx);
+        });
+        let hosts = std::path::PathBuf::from("/etc/hosts");
+
+        let try_both = |cx: &mut TestAppContext, daemon: &mut Stream| {
+            for plain in [false, true] {
+                match plain {
+                    false => print_osc8(cx, &view, daemon, uri),
+                    true => print_plain(cx, &view, daemon, &format!("see {uri}")),
+                }
+                click_link(cx, &window, &view, 5);
+                assert_eq!(cx.opened_url(), None, "never this machine's copy");
+                assert!(!cx.has_pending_prompt(), "nor an offer to open it");
+            }
+        };
+
+        try_both(cx, &mut daemon);
+        assert_eq!(asked.take(), [], "the host has not answered yet");
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.link_probes.take_wanted(),
+                [hosts.clone()],
+                "it is asked"
+            );
+            view.link_probes
+                .land(vec![(hosts.clone(), Existence::File)]);
+        });
+        try_both(cx, &mut daemon);
+        assert_eq!(
+            asked.take(),
+            [(hosts.clone(), false), (hosts.clone(), false)]
+        );
+
+        view.update(cx, |view, _| {
+            view.link_probes.land(vec![(hosts, Existence::Missing)]);
+        });
+        try_both(cx, &mut daemon);
+        assert_eq!(asked.take(), []);
+        assert_eq!(notices_shown(cx, &window), 2, "a miss is reported");
+    }
+
+    /// An `ssh` typed into a local shell: the file is at the far end, and
+    /// nothing here can reach it.
+    #[gpui::test]
+    fn a_file_url_from_the_far_end_of_an_ssh_opens_nothing(cx: &mut TestAppContext) {
+        let file = std::env::temp_dir().join(format!("tty7-osc8-far-{}.txt", std::process::id()));
+        std::fs::write(&file, b"local").unwrap();
+        let url = url::Url::from_file_path(&file).unwrap().to_string();
+        let (window, view, mut daemon) = pane_with_osc8(cx, &url);
+        let asked = asked_files(cx, &view);
+        DaemonMsg::RemoteContext(Some(crate::daemon::protocol::RemoteContext {
+            kind: crate::daemon::protocol::RemoteKind::Ssh,
+            argv: vec!["ssh".into(), "box".into()],
+            target: "box".into(),
+        }))
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_view(cx, &view, "the ssh session", |view, _| {
+            view.remote_context().is_some()
+        });
+
+        assert!(click_link(cx, &window, &view, 5));
+        assert_eq!(notices_shown(cx, &window), 1, "it says why");
+        print_plain(cx, &view, &mut daemon, &url);
+        assert!(click_link(cx, &window, &view, 0));
+        assert_eq!(notices_shown(cx, &window), 2);
+        assert_eq!(cx.opened_url(), None);
+        assert_eq!(asked.take(), []);
+        assert!(!cx.has_pending_prompt());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// A distro's files are not at that path on the Windows side, but a URL with
+    /// a drive in it was written for that side.
+    #[gpui::test]
+    fn a_file_url_in_a_wsl_pane_goes_by_the_side_it_is_written_for(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        DaemonMsg::RemoteContext(Some(crate::daemon::protocol::RemoteContext {
+            kind: crate::daemon::protocol::RemoteKind::Wsl,
+            argv: vec!["wsl.exe".into()],
+            target: "Ubuntu".into(),
+        }))
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_view(cx, &view, "the distro", |view, _| {
+            view.remote_context().is_some()
+        });
+        let mut click = |cx: &mut TestAppContext, url: &str| {
+            print_plain(cx, &view, &mut daemon, url);
+            assert!(click_link(cx, &window, &view, 0));
+        };
+
+        click(cx, "file:///home/me/report.html");
+        assert_eq!(cx.opened_url(), None);
+        assert_eq!(notices_shown(cx, &window), 1);
+        click(cx, "file:///C:/Users/me/report.html");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("file:///C:/Users/me/report.html")
+        );
+        click(cx, "file://wsl.localhost/Ubuntu/home/me/report");
+        assert!(cx.has_pending_prompt(), "a share is asked about");
+    }
+
+    /// The text of an OSC 8 link says nothing about where it goes, so the
+    /// pointer does: before the modifier is down, and for as long as the
+    /// pointer is on it.
+    #[gpui::test]
+    fn a_hovered_osc8_link_shows_its_target(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = pane_with_osc8(cx, "https://example.com/one");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let at = |vcx: &mut gpui::VisualTestContext, col: usize, row: usize| {
+            let geom = view.read_with(vcx, |view, _| view.cell_geom.expect("a painted grid"));
+            point(
+                geom.origin.x + geom.cell_width * (col as f32 + 0.5),
+                geom.origin.y + geom.line_height * (row as f32 + 0.5),
+            )
+        };
+        let shown = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.debug_bounds("link-target")
+        };
+        let here = |vcx: &mut gpui::VisualTestContext, col, row| {
+            let at = at(vcx, col, row);
+            vcx.simulate_mouse_move(at, None, Modifiers::none());
+            shown(vcx)
+        };
+
+        assert!(here(&mut vcx, 1, 0).is_none(), "`see` is no link");
+        let label = here(&mut vcx, 5, 0).expect("the target of the link");
+        let row_end = view.read_with(&vcx, |view, _| {
+            view.cell_geom.unwrap().origin.y + view.line_height
+        });
+        assert!(label.top() >= row_end, "beside the link, not over it");
+        assert!(here(&mut vcx, 11, 0).is_none(), "and gone past its end");
+        assert!(here(&mut vcx, 5, 0).is_some());
+        vcx.simulate_event(gpui::MouseExitEvent::default());
+        assert!(shown(&mut vcx).is_none(), "and with the pointer");
+
+        // At the foot of the pane the label moves out of the way.
+        let foot = view.read_with(&vcx, |view, _| view.terminal.size().rows - 1);
+        let at_foot = format!("\x1b[{};1H\x1b]8;;https://example.com/z\x1b\\a z", foot + 1);
+        DaemonMsg::Output(at_foot.into_bytes())
+            .encode(&mut daemon)
+            .unwrap();
+        wait_for_view(&mut vcx, &view, "the last row", |view, _| {
+            view.terminal.term.lock().grid()[Line(foot as i32)][Column(2)].c == 'z'
+        });
+        let label = here(&mut vcx, 1, foot).expect("a space in a link is part of it");
+        let row = at(&mut vcx, 1, foot).y;
+        assert!(label.bottom() < row, "over the grid, not over the link");
+        DaemonMsg::Output(b"\x1b]8;;\x1b\\".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+
+        // Something else is printed under a pointer that does not move.
+        assert!(here(&mut vcx, 5, 0).is_some());
+        print_osc8(&mut vcx, &view, &mut daemon, "https://example.com/two");
+        wait_for_view(&mut vcx, &view, "the label to follow", |view, _| {
+            let link = view.hovered_link.as_ref();
+            link.and_then(|link| link.declared.as_deref()) == Some("https://example.com/two")
+        });
+        assert!(shown(&mut vcx).is_some());
+        DaemonMsg::Output(b"\x1b[H\x1b[2Jplain text".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        wait_for_view(&mut vcx, &view, "the label to go", |view, _| {
+            view.hovered_link.is_none()
+        });
+        assert!(shown(&mut vcx).is_none());
+
+        // Over a full-screen application it waits for the modifier.
+        print_osc8(&mut vcx, &view, &mut daemon, "https://example.com/one");
+        assert!(here(&mut vcx, 5, 0).is_some());
+        DaemonMsg::Output(b"\x1b[?1049h".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        print_osc8(&mut vcx, &view, &mut daemon, "https://example.com/one");
+        wait_for_view(&mut vcx, &view, "the label to go", |view, _| {
+            view.on_alt_screen() && view.hovered_link.is_none()
+        });
+        assert!(shown(&mut vcx).is_none());
+        let link = at(&mut vcx, 5, 0);
+        vcx.simulate_mouse_move(link, None, Modifiers::secondary_key());
+        assert!(shown(&mut vcx).is_some());
     }
 
     /// Runs out the wait a new title is held for.
@@ -16884,6 +17748,625 @@ mod gpui_tests {
                 });
             })
             .unwrap();
+    }
+
+    /// A pane with `agent` in its foreground and the composer open on it.
+    fn composing(
+        cx: &mut TestAppContext,
+        agent: crate::core::cli_agent::CLIAgent,
+    ) -> (
+        gpui::WindowHandle<gpui_component::Root>,
+        Entity<TerminalView>,
+        Stream,
+    ) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        DaemonMsg::Agent(Some(agent)).encode(&mut daemon).unwrap();
+        DaemonMsg::Output(b"\x1b[?2004h".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        let ready = (0..2000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.update(|cx| {
+                let v = view.read(cx);
+                let bracketed = v
+                    .terminal
+                    .term
+                    .lock()
+                    .mode()
+                    .contains(TermMode::BRACKETED_PASTE);
+                v.agent() == Some(agent) && bracketed
+            })
+        });
+        assert!(ready, "the agent never came up in the pane");
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.toggle_composer(window, cx));
+            })
+            .unwrap();
+        (window, view, daemon)
+    }
+
+    /// Run `f` on the composer's pane in its window. Not through the window's
+    /// handle, which holds the `Root` a notice goes to.
+    fn in_window<R>(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+        f: impl FnOnce(&mut TerminalView, &mut Window, &mut Context<TerminalView>) -> R,
+    ) -> R {
+        let done = cx
+            .update_window((*window).into(), |_, window, cx| {
+                view.update(cx, |v, cx| f(v, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        done
+    }
+
+    fn type_in_box(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+        text: &str,
+    ) {
+        in_window(cx, window, view, |v, window, cx| {
+            let input = v.composer.as_ref().unwrap().input.clone();
+            input.update(cx, |s, cx| s.insert(text, window, cx));
+        });
+    }
+
+    fn attach_in_box(cx: &mut TestAppContext, view: &Entity<TerminalView>, files: &[&str]) {
+        view.update(cx, |v, _| {
+            let attached = &mut v.composer.as_mut().unwrap().attached;
+            attached.extend(files.iter().map(|f| f.to_string()));
+        });
+    }
+
+    /// Press Enter in the box, and let only the writes that wait for nothing
+    /// go out.
+    fn enter_in_box(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+    ) {
+        in_window(cx, window, view, |v, window, cx| {
+            v.submit_composer(window, cx)
+        });
+    }
+
+    /// The composer as the pane's next view would have it.
+    fn reopen_box(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+        view: &Entity<TerminalView>,
+    ) {
+        in_window(cx, window, view, |v, window, cx| {
+            v.composer = None;
+            v.sync_composer(window, cx);
+        });
+    }
+
+    /// Let every write the composer has queued come due.
+    fn settle_box(cx: &mut TestAppContext) {
+        for _ in 0..40 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+    }
+
+    fn in_box(cx: &mut TestAppContext, view: &Entity<TerminalView>) -> (String, Vec<String>) {
+        cx.update(|cx| {
+            let c = view.read(cx).composer.as_ref().unwrap();
+            (c.input.read(cx).value().to_string(), c.attached.clone())
+        })
+    }
+
+    /// How many notices the window shows, which are then cleared away.
+    fn notices(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<gpui_component::Root>,
+    ) -> usize {
+        cx.update_window((*window).into(), |_, window, cx| {
+            let shown = window.notifications(cx).len();
+            window.clear_notifications(cx);
+            shown
+        })
+        .unwrap()
+    }
+
+    /// The next `n` writes the daemon gets.
+    fn writes(cx: &mut TestAppContext, daemon: &mut Stream, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|_| pumped_input(cx, daemon, 40).expect("the pane is sent the rest"))
+            .collect()
+    }
+
+    /// A pane that takes no input is not sent the message, and the message
+    /// stays where it is, whatever it is that keeps the pane from taking it.
+    #[gpui::test]
+    fn enter_in_the_composer_keeps_the_draft_while_the_pane_takes_no_input(
+        cx: &mut TestAppContext,
+    ) {
+        type Set = fn(&mut TerminalView, &mut Context<TerminalView>);
+        let cuts: [(&str, Set, Set); 3] = [
+            (
+                "the link to the workspace is down",
+                |v, cx| {
+                    bind_to_a_disconnected_remote_workspace(v, cx);
+                },
+                |v, _| v.set_workspace(None),
+            ),
+            (
+                "another client drives the workspace",
+                |v, cx| {
+                    let ws = crate::core::session::WorkspaceId::new();
+                    crate::ui::local_link::LocalLink::preempt_for_test(cx, ws, "laptop");
+                    v.owner_workspace = Some(ws);
+                },
+                |v, _| v.owner_workspace = None,
+            ),
+            (
+                "the pane's own link is gone",
+                |v, _| v.terminal.exited = true,
+                |v, _| v.terminal.exited = false,
+            ),
+        ];
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        let held = ("one\ntwo".to_string(), vec!["/tmp/a.png".to_string()]);
+        for (why, cut, mend) in cuts {
+            type_in_box(cx, &window, &view, &held.0);
+            attach_in_box(cx, &view, &["/tmp/a.png"]);
+            in_window(cx, &window, &view, |v, window, cx| {
+                let input = v.composer.as_ref().unwrap().input.clone();
+                let inside = gpui_component::input::Position::new(0, 2);
+                input.update(cx, |s, cx| s.set_cursor_position(inside, window, cx));
+            });
+            view.update(cx, |v, cx| cut(v, cx));
+            enter_in_box(cx, &window, &view);
+            assert_eq!(in_box(cx, &view), held, "{why}");
+            let caret = cx.update(|cx| {
+                let c = view.read(cx).composer.as_ref().unwrap();
+                c.input.read(cx).cursor()
+            });
+            assert_eq!(caret, 2, "{why}: the box is not touched at all");
+            assert_eq!(notices(cx, &window), 1, "{why}: and it is said");
+            enter_in_box(cx, &window, &view);
+            settle_box(cx);
+            assert_eq!(in_box(cx, &view), held, "{why}, still");
+            assert_eq!(next_input_until_timeout(&mut daemon), None, "{why}");
+            notices(cx, &window);
+
+            view.update(cx, |v, cx| mend(v, cx));
+            enter_in_box(cx, &window, &view);
+            settle_box(cx);
+            assert_eq!(
+                writes(cx, &mut daemon, 2),
+                ["\x1b[200~one\ntwo /tmp/a.png\x1b[201~", "\r"],
+                "{why}: once it is not, Enter sends what was kept"
+            );
+            assert_eq!(in_box(cx, &view), Default::default());
+            assert_eq!(notices(cx, &window), 0);
+        }
+    }
+
+    /// The agent has the text and the pane stops taking input before the
+    /// Enter. The Enter is still owed: it goes out by itself once it can, and
+    /// what was typed in the box since is the next message, not more of this
+    /// one.
+    #[gpui::test]
+    fn a_message_cut_off_before_its_enter_is_sent_by_the_next_one(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["first"]);
+
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert_eq!(in_box(cx, &view), Default::default(), "the agent has it");
+        assert_eq!(notices(cx, &window), 1, "it is said that it is not sent");
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(notices(cx, &window), 1, "and again on another Enter");
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+
+        // The pane's next view knows of it too.
+        view.update(cx, |v, _| v.terminal.exited = false);
+        reopen_box(cx, &window, &view);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 1), ["\r"]);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None, "sent once");
+
+        type_in_box(cx, &window, &view, "second");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["second"]);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        view.update(cx, |v, _| v.terminal.exited = false);
+        type_in_box(cx, &window, &view, "third");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["\r"]);
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "the next message waits for the Enter to be read by itself"
+        );
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["third", "\r"]);
+        assert_eq!(in_box(cx, &view), Default::default());
+    }
+
+    /// The process behind the pane exits before the Enter. What was sent next
+    /// is back in the box and it is said that the pane has ended, but not that
+    /// the rest can be sent: nothing is ever read there again.
+    #[gpui::test]
+    fn a_message_cut_off_by_the_end_of_the_process_is_not_said_to_go_on(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["first"]);
+        type_in_box(cx, &window, &view, "second");
+        enter_in_box(cx, &window, &view);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert!(view.update(cx, |v, _| v.sent_in_part()).is_some());
+        notices(cx, &window);
+
+        DaemonMsg::Exited { code: Some(0) }
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..500 {
+            if view.update(cx, |v, _| v.terminal.child_exited()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(view.update(cx, |v, _| v.terminal.child_exited()));
+        assert_eq!(view.update(cx, |v, _| v.sent_in_part()), None);
+        enter_in_box(cx, &window, &view);
+        assert_eq!(notices(cx, &window), 1, "that it has ended is said");
+        assert_eq!(in_box(cx, &view), ("second".to_string(), Vec::new()));
+    }
+
+    /// OpenCode takes each file as a paste of its own. The ones that had not
+    /// gone out come back as files, a message sent right behind comes back
+    /// whole, and neither writes over what is being typed. Sent again, it all
+    /// goes on where the first message stopped.
+    #[gpui::test]
+    fn what_a_cut_off_message_had_left_goes_back_to_the_box(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::OpenCode);
+        let cut_off_at_the_second_file = |cx: &mut TestAppContext, daemon: &mut Stream| {
+            type_in_box(cx, &window, &view, "look");
+            attach_in_box(cx, &view, &["/tmp/a.png", "/tmp/b.png"]);
+            enter_in_box(cx, &window, &view);
+            for _ in 0..2 {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(50));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                writes(cx, daemon, 3),
+                [
+                    "\x1b[200~look\x1b[201~",
+                    " ",
+                    "\x1b[200~/tmp/a.png\x1b[201~"
+                ]
+            );
+        };
+        cut_off_at_the_second_file(cx, &mut daemon);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        let b = || vec!["/tmp/b.png".to_string()];
+        assert_eq!(in_box(cx, &view), (String::new(), b()));
+        assert_eq!(notices(cx, &window), 1);
+        view.update(cx, |v, _| v.terminal.exited = false);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(
+            writes(cx, &mut daemon, 3),
+            [" ", "\x1b[200~/tmp/b.png\x1b[201~", "\r"],
+            "what the agent has is not sent again"
+        );
+        assert_eq!(in_box(cx, &view), Default::default());
+
+        // Another message behind it, and the beginning of a third with the
+        // caret inside.
+        cut_off_at_the_second_file(cx, &mut daemon);
+        type_in_box(cx, &window, &view, "then this");
+        attach_in_box(cx, &view, &["/tmp/c.png"]);
+        enter_in_box(cx, &window, &view);
+        in_window(cx, &window, &view, |v, window, cx| {
+            let input = v.composer.as_ref().unwrap().input.clone();
+            input.update(cx, |s, cx| {
+                s.set_value("typed", window, cx);
+                s.set_cursor_position(gpui_component::input::Position::new(0, 2), window, cx);
+            });
+            window.focus(&v.focus_handle, cx);
+        });
+        attach_in_box(cx, &view, &["/tmp/b.png", "/tmp/d.png"]);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert_eq!(notices(cx, &window), 1);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+        in_window(cx, &window, &view, |v, window, _| {
+            assert!(
+                v.focus_handle.is_focused(window),
+                "the keyboard stays where it is"
+            );
+        });
+        type_in_box(cx, &window, &view, "|");
+        let files = ["/tmp/b.png", "/tmp/c.png", "/tmp/d.png"];
+        assert_eq!(
+            in_box(cx, &view),
+            (
+                "then this\nty|ped".to_string(),
+                files.map(String::from).to_vec()
+            ),
+            "nothing is lost, each message on its line, the caret where it was"
+        );
+        view.update(cx, |v, _| v.terminal.exited = false);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(
+            writes(cx, &mut daemon, 9),
+            [
+                " ",
+                "\x1b[200~then this\nty|ped\x1b[201~",
+                " ",
+                "\x1b[200~/tmp/b.png\x1b[201~",
+                " ",
+                "\x1b[200~/tmp/c.png\x1b[201~",
+                " ",
+                "\x1b[200~/tmp/d.png\x1b[201~",
+                "\r"
+            ]
+        );
+        assert_eq!(in_box(cx, &view), Default::default());
+
+        // Given up with Ctrl+C, there is no rest any more.
+        cut_off_at_the_second_file(cx, &mut daemon);
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        view.update(cx, |v, _| v.terminal.exited = false);
+        in_window(cx, &window, &view, |v, window, cx| {
+            v.composer_interrupt(window, cx)
+        });
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+    }
+
+    /// Text in the agent's own input is cleared before a message goes in, and
+    /// its shell mode left. Neither is done to the beginning of the message
+    /// that is being gone on with, and the mode is still left for the next.
+    #[gpui::test]
+    fn the_beginning_of_a_cut_off_message_is_not_cleared_away(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Qwen);
+        // Qwen Code's input, as it draws it, over the bottom of the screen.
+        let draw = |cx: &mut TestAppContext, daemon: &mut Stream, line: &str| {
+            let (cols, lines) = cx.update(|cx| {
+                let term = view.read(cx).terminal.term.lock();
+                (term.columns(), term.screen_lines())
+            });
+            let rule = "─".repeat(cols);
+            DaemonMsg::Output(
+                format!(
+                    "\x1b[2J\x1b[{};1H{rule}\x1b[{};1H{line}\x1b[{};1H{rule}\x1b[{};1H  smoke",
+                    lines - 3,
+                    lines - 2,
+                    lines - 1,
+                    lines
+                )
+                .into_bytes(),
+            )
+            .encode(daemon)
+            .unwrap();
+            let drawn = (0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.update(|cx| {
+                    let term = view.read(cx).terminal.term.lock();
+                    let row = &term.grid()[Line(lines as i32 - 3)];
+                    line.chars()
+                        .enumerate()
+                        .all(|(i, want)| row[Column(i)].c == want)
+                        && term.grid()[Line(lines as i32 - 1)][Column(2)].c == 's'
+                })
+            });
+            assert!(drawn, "{line}");
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.sync_composer(window, cx);
+                assert!(matches!(
+                    v.presence(),
+                    crate::terminal::composer::Presence::Covering(_)
+                ));
+            });
+        };
+        let cut = |cx: &mut TestAppContext| {
+            view.update(cx, |v, _| v.terminal.exited = true);
+            settle_box(cx);
+            view.update(cx, |v, _| v.terminal.exited = false);
+        };
+
+        // Cut off behind the `!`, which has a write of its own.
+        type_in_box(cx, &window, &view, "!ls");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["!"]);
+        cut(cx);
+        assert_eq!(in_box(cx, &view).0, "ls");
+        draw(cx, &mut daemon, "!   Type your message or @path/to/file");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(
+            writes(cx, &mut daemon, 1),
+            ["\x1b[200~ls\x1b[201~"],
+            "typed into the shell mode the `!` began"
+        );
+
+        // And again before the Enter.
+        cut(cx);
+        assert_eq!(in_box(cx, &view).0, "");
+        draw(cx, &mut daemon, "! ls");
+        type_in_box(cx, &window, &view, "hello");
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(
+            writes(cx, &mut daemon, 4),
+            ["\r", "\x1b", "\x1b[200~hello\x1b[201~", "\r"],
+            "the command runs, and the message after it is not run as one"
+        );
+    }
+
+    /// The pane's link dies and a new one is adopted: the draft that Enter
+    /// did not send goes out over the new link.
+    #[gpui::test]
+    fn a_kept_draft_goes_out_over_the_new_link(cx: &mut TestAppContext) {
+        let (window, view, daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        type_in_box(cx, &window, &view, "hello");
+        drop(daemon);
+        let ended = (0..2000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+            cx.update(|cx| view.read(cx).terminal.exited)
+        });
+        assert!(ended);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(in_box(cx, &view).0, "hello");
+        assert_eq!(notices(cx, &window), 1);
+
+        let (client, mut daemon) = super::test_stream_pair();
+        view.update(cx, |v, cx| {
+            v.adopt_relink(
+                client,
+                Vec::new(),
+                &crate::terminal::PaneRoute::Local,
+                TermSize::new(80, 24),
+                8,
+                17,
+                cx,
+            )
+            .unwrap();
+        });
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["hello", "\r"]);
+        assert_eq!(in_box(cx, &view), Default::default());
+    }
+
+    /// The model list types a command too. It is not shown as picked when it
+    /// did not go out, and is not typed onto a message left in the agent's
+    /// input.
+    #[gpui::test]
+    fn a_model_is_not_picked_on_a_pane_that_takes_no_input(cx: &mut TestAppContext) {
+        use crate::terminal::composer::Picker;
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        let pick = |cx: &mut TestAppContext| {
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.pick(Picker::Model, "opus", window, cx);
+                v.composer.as_ref().unwrap().model.is_some()
+            })
+        };
+        view.update(cx, |v, _| v.terminal.exited = true);
+        assert!(!pick(cx));
+        assert_eq!(notices(cx, &window), 1);
+
+        view.update(cx, |v, _| v.terminal.exited = false);
+        type_in_box(cx, &window, &view, "first");
+        enter_in_box(cx, &window, &view);
+        assert!(pick(cx), "behind the message, and shown at once");
+        view.update(cx, |v, _| v.terminal.exited = true);
+        settle_box(cx);
+        assert!(
+            cx.update(|cx| view.read(cx).composer.as_ref().unwrap().model.is_none()),
+            "until it turns out not to have gone out"
+        );
+        assert_eq!(notices(cx, &window), 1);
+
+        view.update(cx, |v, _| v.terminal.exited = false);
+        assert!(!pick(cx));
+        assert_eq!(notices(cx, &window), 1);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["first", "\r"]);
+        assert!(pick(cx));
+        settle_box(cx);
+        assert_eq!(writes(cx, &mut daemon, 2), ["/model opus", "\r"]);
+    }
+
+    /// Ctrl+C in an empty box empties the agent's input, and with it goes what
+    /// was left there. So does the agent going away.
+    #[gpui::test]
+    fn an_owed_enter_is_forgotten_with_the_input_it_was_for(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = composing(cx, crate::core::cli_agent::CLIAgent::Claude);
+        let cut_off = |cx: &mut TestAppContext, daemon: &mut Stream| {
+            type_in_box(cx, &window, &view, "first");
+            enter_in_box(cx, &window, &view);
+            view.update(cx, |v, _| v.terminal.exited = true);
+            settle_box(cx);
+            view.update(cx, |v, _| v.terminal.exited = false);
+            assert_eq!(writes(cx, daemon, 1), ["first"]);
+        };
+        cut_off(cx, &mut daemon);
+        in_window(cx, &window, &view, |v, window, cx| {
+            v.composer_interrupt(window, cx)
+        });
+        assert_eq!(writes(cx, &mut daemon, 1), ["\x03"]);
+        enter_in_box(cx, &window, &view);
+        reopen_box(cx, &window, &view);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+
+        // The agent goes, with no session known that would go with it.
+        cut_off(cx, &mut daemon);
+        for agent in [None, Some(crate::core::cli_agent::CLIAgent::Claude)] {
+            DaemonMsg::Agent(agent).encode(&mut daemon).unwrap();
+            let seen = (0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.update(|cx| view.read(cx).agent() == agent)
+            });
+            assert!(seen);
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.sync_composer(window, cx)
+            });
+        }
+        reopen_box(cx, &window, &view);
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+
+        // A session the pane had not heard of yet is not a new one; the one
+        // that follows it is.
+        let session = |cx: &mut TestAppContext, daemon: &mut Stream, id: &str| {
+            DaemonMsg::AgentStatus(Some(crate::core::cli_agent::AgentSessionState {
+                session_id: Some(id.into()),
+                ..Default::default()
+            }))
+            .encode(daemon)
+            .unwrap();
+            let seen = (0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.update(|cx| {
+                    let session = view.read(cx).agent_session();
+                    session.is_some_and(|s| s.session_id.as_deref() == Some(id))
+                })
+            });
+            assert!(seen);
+            in_window(cx, &window, &view, |v, window, cx| {
+                v.sync_composer(window, cx)
+            });
+        };
+        cut_off(cx, &mut daemon);
+        session(cx, &mut daemon, "one");
+        enter_in_box(cx, &window, &view);
+        assert_eq!(writes(cx, &mut daemon, 1), ["\r"]);
+        cut_off(cx, &mut daemon);
+        session(cx, &mut daemon, "two");
+        enter_in_box(cx, &window, &view);
+        settle_box(cx);
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
     }
 
     /// The selection that seeds the search query is the thing being searched

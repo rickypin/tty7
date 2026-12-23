@@ -19,8 +19,9 @@
 //! against.
 
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, PromptButton, PromptHandle, PromptLevel,
-    PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px, rems,
+    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Pixels, PromptButton,
+    PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px,
+    rems,
 };
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
@@ -115,6 +116,68 @@ const ALERT_W_WIDE: f32 = 460.;
 
 /// How far down the alert sits, at most.
 const ALERT_TOP: f32 = 180.;
+
+/// The card's insets and gaps, and the leading of its two paragraphs.
+const PAD_X: f32 = 20.;
+const PAD_TOP: f32 = 20.;
+const PAD_BOTTOM: f32 = 16.;
+const DETAIL_GAP: f32 = 4.;
+const ANSWERS_GAP: f32 = 16.;
+const ANSWER_GAP: f32 = 8.;
+const MESSAGE_LEADING: f32 = 1.4;
+const DETAIL_LEADING: f32 = 1.45;
+
+/// Lower than the switcher's drop: an alert is read, not typed into, and v5
+/// sets it at eye height. A short window pulls it up rather than pushing the
+/// buttons off the bottom.
+fn alert_top(window: &Window) -> f32 {
+    (window.viewport_size().height.as_f32() * 0.22).clamp(16., ALERT_TOP)
+}
+
+/// Whether a question of up to two answers has all of `message` and `detail`
+/// on its card, with the answers, in a window of this size and font.
+///
+/// The card does not scroll, so what has no room is cut off. The answers are
+/// last on it: made too small later, the window loses them before any text.
+pub(crate) fn shows_whole(message: &str, detail: &str, window: &Window, cx: &App) -> bool {
+    const BORDER: f32 = 1.;
+    let viewport = window.viewport_size();
+    let rem = window.rem_size();
+    let width = px(ALERT_W).min(viewport.width * 0.9) - px(2. * (PAD_X + BORDER));
+    let height = |text: &str, size: f32, leading: f32, weight: FontWeight| -> Option<Pixels> {
+        let style = gpui::TextStyle {
+            font_family: cx.theme().font_family.clone(),
+            font_weight: weight,
+            ..Default::default()
+        };
+        let lines = window
+            .text_system()
+            .shape_text(
+                text.to_string().into(),
+                rems(size).to_pixels(rem),
+                &[style.to_run(text.len())],
+                Some(width),
+                None,
+            )
+            .ok()?;
+        let line_height = window.pixel_snap(rems(size * leading).to_pixels(rem));
+        Some(
+            lines
+                .iter()
+                .fold(px(0.), |sum, line| sum + line.size(line_height).height),
+        )
+    };
+    let Some(message) = height(message, TEXT, MESSAGE_LEADING, FontWeight::SEMIBOLD) else {
+        return false;
+    };
+    let Some(detail) = height(detail, TAB_TEXT, DETAIL_LEADING, FontWeight::NORMAL) else {
+        return false;
+    };
+    // Long labels put the second answer on a row of its own.
+    let answers = 2. * dialog::BUTTON_H + ANSWER_GAP;
+    let around = PAD_TOP + DETAIL_GAP + ANSWERS_GAP + answers + PAD_BOTTOM + 2. * BORDER;
+    px(alert_top(window) + around) + message + detail <= viewport.height
+}
 
 pub(crate) struct TextPrompt {
     message: String,
@@ -229,7 +292,8 @@ impl Render for TextPrompt {
                     cx.emit(PromptResponse(ix));
                     cx.stop_propagation();
                 }),
-            );
+            )
+            .debug_selector(|| format!("prompt-answer-{ix}"));
             match self.stands_apart(ix) {
                 true => apart.push(button),
                 false => packed.push(button),
@@ -241,19 +305,20 @@ impl Render for TextPrompt {
         // answers under it. The title wraps: cut short, a question no longer
         // asks anything.
         let text = v_flex()
-            .gap(px(4.))
+            .gap(px(DETAIL_GAP))
             .min_w_0()
             .child(
                 div()
                     .text_size(rems(TEXT))
-                    .line_height(rems(TEXT * 1.4))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .line_height(rems(TEXT * MESSAGE_LEADING))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(self.message.clone()),
             )
             .children(self.detail.clone().map(|detail| {
                 div()
+                    .debug_selector(|| "prompt-detail".into())
                     .text_size(rems(TAB_TEXT))
-                    .line_height(rems(TAB_TEXT * 1.45))
+                    .line_height(rems(TAB_TEXT * DETAIL_LEADING))
                     .text_color(muted)
                     .child(detail)
             }));
@@ -265,7 +330,7 @@ impl Render for TextPrompt {
             .flex_wrap()
             .justify_end()
             .items_center()
-            .gap(px(8.))
+            .gap(px(ANSWER_GAP))
             .children(apart)
             .child(div().flex_1())
             .children(packed);
@@ -276,17 +341,12 @@ impl Render for TextPrompt {
         };
         let card = dialog::card("prompt-card", self.message.clone(), width, cx)
             .max_w(gpui::relative(0.9))
-            .gap(px(16.))
-            .pt(px(20.))
-            .px(px(20.))
-            .pb(px(16.))
+            .gap(px(ANSWERS_GAP))
+            .pt(px(PAD_TOP))
+            .px(px(PAD_X))
+            .pb(px(PAD_BOTTOM))
             .child(text)
             .child(answers);
-
-        // Lower than the switcher's drop: an alert is read, not typed into,
-        // and v5 sets it at eye height. A short window pulls it up rather
-        // than pushing the buttons off the bottom.
-        let top = (window.viewport_size().height.as_f32() * 0.22).clamp(16., ALERT_TOP);
 
         div()
             .id("text-prompt")
@@ -320,7 +380,7 @@ impl Render for TextPrompt {
             .flex_col()
             .items_center()
             .justify_start()
-            .pt(px(top))
+            .pt(px(alert_top(window)))
             .child(card)
     }
 }
@@ -328,7 +388,7 @@ impl Render for TextPrompt {
 #[cfg(test)]
 mod tests {
     use super::TextPrompt;
-    use gpui::{AppContext as _, PromptButton, TestAppContext};
+    use gpui::{AppContext as _, PromptButton, TestAppContext, px, size};
 
     fn prompt(cx: &mut TestAppContext, answers: &[PromptButton]) -> gpui::Entity<TextPrompt> {
         cx.update(|cx| {
@@ -426,6 +486,91 @@ mod tests {
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert_eq!(answer.try_recv().ok().flatten(), Some(0));
+    }
+
+    /// Puts the question up in a window of `size` and says where its detail and
+    /// its second answer are.
+    fn laid_out(
+        vcx: &mut gpui::VisualTestContext,
+        size: gpui::Size<gpui::Pixels>,
+        detail: &str,
+    ) -> [gpui::Bounds<gpui::Pixels>; 2] {
+        vcx.simulate_resize(size);
+        let _answer = vcx.update(|window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                "Open?",
+                Some(detail),
+                &[PromptButton::cancel("Cancel"), PromptButton::new("Open")],
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        ["prompt-detail", "prompt-answer-1"].map(|part| vcx.debug_bounds(part).expect(part))
+    }
+
+    /// Asked about a text that [`super::shows_whole`] passes, the card has all
+    /// of it and the answers; and it passes about as much as the card holds.
+    #[gpui::test]
+    fn a_text_that_fits_is_on_the_card_with_its_answers(cx: &mut TestAppContext) {
+        let (_app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        vcx.update(|_, cx| super::install(cx));
+        for font_size in [16., 22.] {
+            vcx.update(|_, cx| {
+                cx.global_mut::<crate::core::config::Config>().ui_font_size = font_size;
+            });
+            for (size, unit) in [
+                (size(px(720.), px(520.)), "a"),
+                (size(px(720.), px(520.)), "\u{1f512}"),
+                (size(px(1200.), px(900.)), "a"),
+                (size(px(1200.), px(900.)), "/a-b"),
+                // Narrower than the card is wide.
+                (size(px(300.), px(520.)), "a"),
+            ] {
+                vcx.simulate_resize(size);
+                vcx.run_until_parked();
+                assert_eq!(vcx.update(|window, _| window.rem_size()), px(font_size));
+                let fits = |vcx: &mut gpui::VisualTestContext, n: usize| {
+                    vcx.update(|window, cx| {
+                        super::shows_whole("Open?", &unit.repeat(n), window, cx)
+                    })
+                };
+                let most = (1..5000).take_while(|&n| fits(&mut vcx, n)).count();
+                assert!(most > 0 && most < 4999, "{unit} in {size:?}: {most}");
+
+                let [detail, open] = laid_out(&mut vcx, size, &unit.repeat(most));
+                assert!(detail.bottom() <= open.top(), "{unit} in {size:?}");
+                // What is left is the second row of answers, which these do not
+                // need, and less than a line of text.
+                let spare = size.height - open.bottom() - px(super::PAD_BOTTOM);
+                let row = px(crate::ui::dialog::BUTTON_H + super::ANSWER_GAP);
+                let line = px(font_size * super::TAB_TEXT * super::DETAIL_LEADING);
+                assert!(spare >= row, "{unit} in {size:?}: {spare:?}");
+                assert!(
+                    spare <= row + line + px(2.),
+                    "{unit} in {size:?}: {spare:?}"
+                );
+            }
+        }
+    }
+
+    /// A window made smaller under a question loses the answer before it loses
+    /// any of what the answer is about.
+    #[gpui::test]
+    fn no_answer_is_in_sight_without_all_of_the_text(cx: &mut TestAppContext) {
+        let (_app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        vcx.update(|_, cx| super::install(cx));
+        let text = "a".repeat(1000);
+        let [whole, _] = laid_out(&mut vcx, size(px(1200.), px(1200.)), &text);
+        let mut out_of_sight = 0;
+        for height in (200..1200).step_by(20) {
+            let height = px(height as f32);
+            let [detail, open] = laid_out(&mut vcx, size(px(1200.), height), &text);
+            assert_eq!(detail.size, whole.size, "{height:?}");
+            assert!(detail.bottom() <= open.top(), "{height:?}");
+            out_of_sight += usize::from(open.top() >= height);
+        }
+        assert!(out_of_sight > 0, "the window did get too small");
     }
 
     #[gpui::test]

@@ -10,9 +10,9 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor,
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId, Font,
     FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba,
-    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, Window, fill, outline, point, px,
-    relative, size,
+    LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Rgba, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, Window, fill,
+    outline, point, px, relative, size,
 };
 use gpui_component::ActiveTheme as _;
 
@@ -2171,6 +2171,12 @@ impl TerminalElement {
                     v.select_autoscroll(overshoot, col, left, cx);
                 }
             });
+        });
+
+        // A label left behind would go on naming a link nobody points at.
+        let view = self.view.clone();
+        window.on_mouse_event(move |_: &MouseExitEvent, _phase, _window, cx| {
+            view.update(cx, |v, cx| v.clear_hovered_link(cx));
         });
 
         let view = self.view.clone();

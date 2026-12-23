@@ -77,6 +77,14 @@ impl LocalLink {
         link.instance_since = Some(std::time::Instant::now());
     }
 
+    /// Have another client drive `ws`, as far as this window's own books go.
+    #[cfg(test)]
+    pub(crate) fn preempt_for_test(cx: &mut App, ws: WorkspaceId, by: &str) {
+        cx.default_global::<LocalLink>()
+            .claims
+            .preempt(ws, by.into());
+    }
+
     /// Whether the local daemon advertised `feature` on its control hello —
     /// [`HostLinks::peer_supports`](crate::ui::remote_connect::HostLinks::peer_supports)
     /// for this machine. `false` while the link is down, for the same reason.
@@ -1560,6 +1568,12 @@ mod claims_tests {
             assert!(!crate::ui::remote_workspace::workspace_accepts_input(
                 cx, ws
             ));
+            assert_eq!(
+                crate::ui::remote_workspace::workspace_input_notice(cx, ws),
+                Some(crate::ui::i18n::t(
+                    crate::ui::i18n::L10nKey::RemoteNoticePreempted
+                ))
+            );
             assert_eq!(LocalLink::preempted(cx), vec![ws]);
 
             LocalLink::take_back(cx, ws);
