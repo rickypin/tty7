@@ -2235,6 +2235,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "{names} はこのフォルダに既に存在します。アップロードすると上書きされます。"
         }
         L10nKey::Replace => "置き換える",
+        L10nKey::SftpNothingListed => {
+            "フォルダの一覧が表示されていなかったため、アップロードも作成も行いませんでした。"
+        }
+        L10nKey::SftpTargetGone => {
+            "パネルは {place} を表示していないため、そこには何も変更を加えませんでした。"
+        }
         L10nKey::SftpErrorInvalidOctalMode => "無効な 8 進数モードです",
         L10nKey::SettingsDaemonStaleDescInPlace => {
             "tty7 が更新されました。server はその場で入れ替わり、シェルは続きます。内蔵 SSH のペインだけ閉じます"
