@@ -1420,11 +1420,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 allow_remote_clipboard_write,
                 false,
             ),
-            None => {
-                let mut w = write_stream;
-                DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
-                Ok(())
-            }
+            None => refuse_gone(write_stream, pane_id),
         },
 
         // The size is accepted but deliberately not applied: an observer is
@@ -1435,11 +1431,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         ClientMsg::Observe { pane_id, size: _ } => match registry.get(pane_id) {
             Some(pane) if pane.is_broken() => refuse_broken(write_stream, pane_id),
             Some(pane) => stream_observer(pane, read_stream, write_stream),
-            None => {
-                let mut w = write_stream;
-                DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
-                Ok(())
-            }
+            None => refuse_gone(write_stream, pane_id),
         },
 
         ClientMsg::List => {
@@ -1834,6 +1826,12 @@ fn refuse_broken(write_stream: Stream, pane_id: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn refuse_gone(write_stream: Stream, pane_id: u64) -> anyhow::Result<()> {
+    let mut w = write_stream;
+    DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
+    Ok(())
+}
+
 fn forward_pane_connection(
     registry: &Registry,
     pane_id: u64,
@@ -1855,7 +1853,11 @@ fn stream_pane(
     may_stall: bool,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let (epoch, gate) = pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall);
+    let Some((epoch, gate)) =
+        pane.attach_with_permissions(tx, allow_remote_clipboard_write, may_stall)
+    else {
+        return refuse_gone(write_stream, id);
+    };
     run_stream(
         pane,
         id,
@@ -1879,7 +1881,9 @@ fn stream_observer(
     // on a connection nothing will ever be sent down again.
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let gate = Arc::new(crate::daemon::pane::OutputGate::new());
-    let observer_id = pane.observe(tx, gate.clone());
+    let Some(observer_id) = pane.observe(tx, gate.clone()) else {
+        return refuse_gone(write_stream, pane.id);
+    };
     let writer = spawn_writer(pane.id, rx, write_stream, gate);
 
     observe_loop(
@@ -2400,7 +2404,7 @@ mod tests {
 
     /// A process that outlives the shell and keeps the terminal open keeps
     /// the pane's reader from its end, but not the clients from hearing that
-    /// the pane is closed, whether they were on it or come to it just after.
+    /// the pane is closed.
     #[cfg(unix)]
     #[test]
     fn a_process_that_outlives_the_shell_does_not_hold_up_the_news_of_a_close() {
@@ -2428,7 +2432,52 @@ mod tests {
         );
         assert_eq!(heard(&on_run.controller), Heard::Exited);
         assert_eq!(heard(&on_run.observer), Heard::Exited);
-        assert_eq!(heard(&OnPane::new(&pane, true).observer), Heard::Exited);
+    }
+
+    /// A client can look a pane up just before it is stopped, and come to it
+    /// when those who were on it have been seen to. It hears what it would
+    /// have a moment later. An exit would have a window take the pane out of
+    /// its layout, and of nothing at all it would wait for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_comes_to_a_stopped_pane_hears_there_is_none() {
+        let reg = Arc::new(Registry::new());
+        let stops: [(&str, fn(&Registry, u64)); 3] = [
+            ("closed", kill_pane),
+            ("put to sleep", hibernate_pane),
+            ("left behind", |reg, id| {
+                reg.remove(id).expect("the pane").leave_behind()
+            }),
+        ];
+        let size = crate::daemon::protocol::WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        };
+        for (n, (how, stop)) in stops.into_iter().enumerate() {
+            let pane_id = 90_861 + n as u64;
+            let pane = cat_pane(pane_id);
+            reg.insert(pane.clone());
+            stop(&reg, pane_id);
+            // As the client that looked it up before that still has it.
+            reg.insert(pane);
+            for come in [
+                ClientMsg::Attach {
+                    pane_id,
+                    size,
+                    allow_remote_clipboard_write: false,
+                },
+                ClientMsg::Observe { pane_id, size },
+            ] {
+                match ask(&reg, come) {
+                    Some(DaemonMsg::Error(m)) if m == format!("no such pane {pane_id}") => {}
+                    other => panic!("{how}: expected to hear of no pane, got {other:?}"),
+                }
+            }
+            reg.remove(pane_id);
+            crate::daemon::scrollback::forget(pane_id);
+        }
     }
 
     /// A daemon that stops tells nobody that a pane exited: the clients' own

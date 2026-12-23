@@ -2682,24 +2682,34 @@ impl DaemonPane {
             .expect("spawn daemon pane reader thread")
     }
 
-    pub fn attach(&self, subscriber: Sender<DaemonMsg>) -> u64 {
-        self.attach_with_permissions(subscriber, false, false).0
+    pub fn attach(&self, subscriber: Sender<DaemonMsg>) -> Option<u64> {
+        let (epoch, _) = self.attach_with_permissions(subscriber, false, false)?;
+        Some(epoch)
     }
 
     /// Makes `subscriber` the pane's controller, replaying the pane to it
     /// first. Returns the controller's epoch and the gate its stream's
     /// writer credits what it puts out back to.
+    ///
+    /// `None` for a pane that was stopped: the client looked it up just before
+    /// it left the registry, and is to be told what it would have been just
+    /// after, that there is no such pane. Those who were on the pane have been
+    /// seen to by then, or are about to be, and nothing would see to this one.
     pub fn attach_with_permissions(
         &self,
         subscriber: Sender<DaemonMsg>,
         allow_remote_clipboard_write: bool,
         may_stall: bool,
-    ) -> (u64, Arc<OutputGate>) {
+    ) -> Option<(u64, Arc<OutputGate>)> {
         // Asked before the state lock, not under it: the probe takes the pty
         // master's lock, and every other caller that holds both takes them in
         // this order.
         let foreground_command = self.has_foreground_command();
         let mut st = self.state.lock().unwrap();
+        // Under the lock, which a stop takes after it has set this.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return None;
+        }
         let attached = attach_subscriber_with_permissions(
             &mut st,
             subscriber,
@@ -2716,7 +2726,7 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        attached
+        Some(attached)
     }
 
     /// Whether a program other than the shell is in the foreground, for
@@ -2797,9 +2807,13 @@ impl DaemonPane {
         !st.alive && st.subscriber.is_none()
     }
 
-    pub fn observe(&self, observer: Sender<DaemonMsg>, gate: Arc<OutputGate>) -> u64 {
+    /// `None` as in [`Self::attach_with_permissions`].
+    pub fn observe(&self, observer: Sender<DaemonMsg>, gate: Arc<OutputGate>) -> Option<u64> {
         let foreground_command = self.has_foreground_command();
         let mut st = self.state.lock().unwrap();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return None;
+        }
         let id = observe_subscriber(&mut st, observer, gate, foreground_command);
         let nudge = redraw_nudge(
             &mut st,
@@ -2810,7 +2824,7 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        id
+        Some(id)
     }
 
     /// A message for one observer alone, such as a refusal of what it sent.
@@ -3589,8 +3603,6 @@ impl DaemonPane {
         self.await_last_output();
         let code = self.reaped_exit_code();
         let mut st = even_if_broken(&self.state);
-        // Dead to whoever comes to it from here on too: one that looked it up
-        // before it left the registry is told by its replay.
         if st.alive {
             st.alive = false;
             st.exit_code = code;
@@ -9619,7 +9631,9 @@ mod tests {
         let (first_tx, _first_rx) = mpsc::channel();
         pane.attach_with_permissions(first_tx, false, false);
         let (tx, rx) = mpsc::channel();
-        let (_, gate) = pane.attach_with_permissions(tx, false, false);
+        let (_, gate) = pane
+            .attach_with_permissions(tx, false, false)
+            .expect("an open pane");
 
         let full = std::time::Instant::now() + Duration::from_secs(30);
         while gate.queued_bytes() < OutputGate::HIGH_WATER && std::time::Instant::now() < full {
