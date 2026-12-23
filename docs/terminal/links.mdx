@@ -8,13 +8,9 @@ pointer underline; click to open one.
 
 ## URLs
 
-Anything that looks like a URL is detected, including one the shell wrapped
-across two lines — tty7 stitches it back together before opening it.
-
-A web or mail address (`http`, `https`, `ftp`, `mailto`) opens right away. A
-link for any other app, such as `vscode:` or `ssh:`, asks first and shows the
-whole target; <kbd>Return</kbd> and <kbd>Esc</kbd> both cancel. A target too
-long to be shown whole is not opened.
+A URL written out in the output is detected if it starts with `http://`,
+`https://`, `ftp://` or `file://`, including one the shell wrapped across two
+lines — tty7 stitches it back together before opening it.
 
 Turn detection off with **Settings → Terminal → Links → Detect URLs**
 (`link_url: false`).
@@ -28,6 +24,12 @@ pane. A character that could not be seen is spelled out, as in `<U+202E>`, and
 a long target is cut and says so. In a full-screen application, hold
 <kbd>⌘</kbd> to see it.
 
+Such a link can have any scheme. A web or mail address (`http`, `https`, `ftp`,
+`mailto`) opens right away. A link for any other app, such as `vscode:` or
+`ssh:`, asks first and shows the whole target; <kbd>Return</kbd> and
+<kbd>Esc</kbd> both cancel. A target too long to be shown whole in the window
+is not opened, and the notification that says so can copy it.
+
 ### `file:` URLs
 
 A `file:` URL means a file on the machine the pane is on:
@@ -35,12 +37,19 @@ A `file:` URL means a file on the machine the pane is on:
 - In a pane on another machine it opens from there, in tty7's own editor, like
   a [file path](#files).
 - In a pane running `ssh` typed into a local shell it is not opened, and a
-  notification says why. The same goes for a WSL pane, unless the URL has a
-  Windows drive in it, which means the Windows side.
+  notification says why.
+- In a WSL pane one with a Windows drive in it means the Windows side, a
+  `wsl.localhost` or `wsl$` share asks first, and any other is not opened.
 - On this machine, one written out in the output opens in the default app, so
   a report's `file:///…/index.html` goes to the browser. Behind another text it
   opens the way a file path does. One that names another machine asks first,
   like a link for another app.
+
+tty7 does not recognize every `ssh` typed into a shell: not one on Windows, not
+one given a command to run, and not most with a port forward. What such a
+session prints is taken for output of this machine, and so is what any `ssh`
+left in the scrollback once it has ended. A path in it, or a `file:` URL that
+names no machine, opens this machine's file.
 
 ## Files
 

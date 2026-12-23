@@ -8,17 +8,20 @@
 
 use tty7_core::core::tool_operation::visible;
 
+use super::loopback::parse_loopback_url;
 use super::search::drive_root;
 use crate::ui::i18n::{L10nKey, t_fmt};
 
-/// The most of a target the question about it shows, in bytes. The card does
-/// not scroll, so this much has to fit on it; a longer one is not opened.
+/// The longest target that is asked about, in bytes: more is not read before it
+/// is agreed to. Whether the window has room for one is `prompt::shows_whole`'s
+/// to say.
 const MAX_ASKED: usize = 1000;
 
 /// What decides whether a URL is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UrlKind {
     /// The browser's or the mail app's, which take links from anyone: it opens.
+    /// A bare `localhost:3000/a` is one, as [`parse_loopback_url`] reads it.
     Web,
     /// `file:`. It names a file on one machine, which need not be this one.
     File,
@@ -42,6 +45,8 @@ impl UrlKind {
         match scheme.to_ascii_lowercase().as_str() {
             "file" => UrlKind::File,
             "http" | "https" | "ftp" | "mailto" if well_formed => UrlKind::Web,
+            // What stands before its colon is a host, not a scheme.
+            _ if well_formed && parse_loopback_url(url).is_some() => UrlKind::Web,
             _ => UrlKind::Other,
         }
     }
@@ -167,6 +172,9 @@ mod tests {
             "https://例え.jp/",
             "ftp://example.com/pub",
             "mailto:me@example.com?subject=hi",
+            "localhost:3000/app",
+            "127.0.0.1:3000",
+            "[::1]:3000/?q=1",
         ] {
             assert_eq!(UrlKind::of(url), UrlKind::Web, "{url}");
         }
@@ -183,6 +191,10 @@ mod tests {
             "https://example.com/a b",
             "https://example.com/\u{85}",
             "https://example.com/\"",
+            "localhost",
+            "localhost:app",
+            "localhost:3000/\"",
+            "localhost.example.com:3000",
         ] {
             assert_eq!(UrlKind::of(url), UrlKind::Other, "{url}");
         }

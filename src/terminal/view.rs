@@ -7014,9 +7014,11 @@ impl TerminalView {
     /// all of it on the card. Cancel is the answer Return gives: the click was
     /// on a text that may have said something else.
     fn ask_to_open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = link_url::whole_target(url) else {
-            let count = url.chars().count().to_string();
-            window.push_notification(t_fmt(L10nKey::LinkTooLongToShow, &[("count", &count)]), cx);
+        let whole = link_url::whole_target(url).filter(|target| {
+            crate::ui::prompt::shows_whole(t(L10nKey::LinkOpenAsk), target, window, cx)
+        });
+        let Some(target) = whole else {
+            window.push_notification(too_long_to_show(url), cx);
             return;
         };
         let answer = window.prompt(
@@ -7063,7 +7065,11 @@ impl TerminalView {
     fn open_web_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         match self.forwarded_loopback_url(url, cx) {
             LoopbackOpen::Forwarded(url) => cx.open_url(&url),
-            LoopbackOpen::NotLoopback => cx.open_url(url),
+            LoopbackOpen::NotLoopback => match super::loopback::parse_loopback_url(url) {
+                // One without a scheme names no app to the desktop.
+                Some(loopback) => cx.open_url(&loopback.normalized()),
+                None => cx.open_url(url),
+            },
             LoopbackOpen::ForwardFailed(reason) => {
                 window.push_notification(reason, cx);
             }
@@ -7243,13 +7249,14 @@ impl TerminalView {
         include_loopback: bool,
         cx: &mut Context<Self>,
     ) -> Option<HoveredLink> {
-        let declared = match self.link_line_at(col, row) {
-            Some(GridLink::Hyperlink(uri, runs)) => Some((uri, runs)),
-            _ => None,
+        let line = self.link_line_at(col, row)?;
+        let declared = match &line {
+            GridLink::Hyperlink(uri, runs) => Some((uri.clone(), runs.clone())),
+            GridLink::Text(..) => None,
         };
         // An OSC 8 link is one whatever its target turns out to be, and the
         // lookup is still wanted: it is what asks a remote host about a file.
-        let found = self.resolve_link_at(col, row, true, include_loopback, cx);
+        let found = self.resolve_link_line(line, true, include_loopback, cx);
         match (declared, found) {
             (Some((uri, runs)), _) => Some(HoveredLink {
                 runs,
@@ -7273,9 +7280,19 @@ impl TerminalView {
         include_loopback: bool,
         cx: &mut Context<Self>,
     ) -> LinkAt {
-        let Some(line) = self.link_line_at(col, row) else {
-            return LinkAt::None;
-        };
+        match self.link_line_at(col, row) {
+            Some(line) => self.resolve_link_line(line, include_files, include_loopback, cx),
+            None => LinkAt::None,
+        }
+    }
+
+    fn resolve_link_line(
+        &mut self,
+        line: GridLink,
+        include_files: bool,
+        include_loopback: bool,
+        cx: &mut Context<Self>,
+    ) -> LinkAt {
         let (text, points, click_idx) = match line {
             GridLink::Hyperlink(uri, runs) => {
                 return match self.file_url_path(&uri, true) {
@@ -7425,6 +7442,8 @@ impl TerminalView {
     /// The logical line under a cell, or the OSC 8 hyperlink that cell
     /// declares — which wins outright, because the emitter said what it meant.
     fn link_line_at(&self, col: usize, row: usize) -> Option<GridLink> {
+        #[cfg(test)]
+        link_line_probe::record();
         let term = self.terminal.term.lock();
         let line = Self::grid_line(&term, row)?;
         if col >= term.columns() {
@@ -8575,6 +8594,30 @@ impl Render for TerminalView {
                     .menu(t(L10nKey::AppMenuClosePaneTab), Box::new(CloseActiveTab))
             })
     }
+}
+
+/// Says that a link was not opened because its target has no room on the
+/// card, and hands the target over for the user to look at elsewhere.
+fn too_long_to_show(url: &str) -> gpui_component::notification::Notification {
+    use gpui_component::button::Button;
+
+    struct LinkTooLong;
+    let count = url.chars().count().to_string();
+    let url = url.to_string();
+    // It stays until it is dismissed, so the next one takes its place.
+    gpui_component::notification::Notification::new()
+        .id::<LinkTooLong>()
+        .message(t_fmt(L10nKey::LinkTooLongToShow, &[("count", &count)]))
+        .action(move |_, _, cx| {
+            let url = url.clone();
+            Button::new("copy-link-target")
+                .debug_selector(|| "copy-link-target".into())
+                .label(t(L10nKey::AppMenuCopy))
+                .on_click(cx.listener(move |notice, _, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    notice.dismiss(window, cx);
+                }))
+        })
 }
 
 /// The header the link section of the context menu wears: the file's own
@@ -11498,6 +11541,22 @@ mod tests {
     }
 }
 
+/// How often a link's line was lifted out of the grid.
+#[cfg(test)]
+mod link_line_probe {
+    thread_local! {
+        static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        READS.set(READS.get() + 1);
+    }
+
+    pub(super) fn take() -> usize {
+        READS.take()
+    }
+}
+
 /// A connected pair of [`crate::daemon::transport::Stream`]s, one for each end
 /// of a pane's link to its daemon.
 ///
@@ -13212,6 +13271,51 @@ mod gpui_tests {
             assert_eq!(cx.opened_url().as_deref(), Some(uri));
             assert!(!cx.has_pending_prompt(), "{uri} asks nothing");
         }
+        print_osc8(cx, &view, &mut daemon, "localhost:3000/app");
+        assert!(click_link(cx, &window, &view, 5));
+        assert!(!cx.has_pending_prompt(), "a server here is the browser's");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("http://localhost:3000/app"),
+            "and is spelled so that no other app can take it"
+        );
+    }
+
+    /// A program on another machine names its own `localhost`, with a scheme or
+    /// without: either way the port is brought here.
+    #[gpui::test]
+    fn an_osc8_link_to_a_remote_loopback_port_is_forwarded(cx: &mut TestAppContext) {
+        use crate::daemon::protocol::{ClientMsg, LoopbackForward, WorkspaceOp};
+        use crate::daemon::transport;
+
+        let (window, view, mut daemon) = rooted_harness(cx);
+        view.update(cx, |view, cx| {
+            bind_to_a_disconnected_remote_workspace(view, cx);
+        });
+        let listener = transport::bind().expect("the scratch endpoint is free");
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                #[cfg(windows)]
+                let _ = transport::authenticate(&mut stream);
+                if let Ok(ClientMsg::OnWorkspace(req)) = ClientMsg::read(&mut stream)
+                    && let WorkspaceOp::EnsureLoopback { remote_port, .. } = req.op
+                {
+                    let local_port = remote_port + 1;
+                    let _ = DaemonMsg::LoopbackForward(LoopbackForward { local_port })
+                        .encode(&mut stream);
+                }
+            }
+        });
+        for (uri, opened) in [
+            ("http://localhost:3000/app", "http://127.0.0.1:3001/app"),
+            ("localhost:4000/app", "http://127.0.0.1:4001/app"),
+            ("127.0.0.1:5000", "http://127.0.0.1:5001"),
+        ] {
+            print_osc8(cx, &view, &mut daemon, uri);
+            assert!(click_link(cx, &window, &view, 5));
+            assert!(!cx.has_pending_prompt(), "{uri} asks nothing");
+            assert_eq!(cx.opened_url().as_deref(), Some(opened), "{uri}");
+        }
     }
 
     #[gpui::test]
@@ -13270,6 +13374,59 @@ mod gpui_tests {
         );
         assert_eq!(cx.opened_url(), None);
         assert_eq!(notices(cx, &window), 1, "and it says so");
+
+        // The notice hands over what the card had no room for. The pane's
+        // window here draws none, so another one shows it.
+        struct Shown(Entity<gpui_component::notification::Notification>);
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone()
+            }
+        }
+        use gpui_component::WindowExt as _;
+        let notice = gpui::VisualTestContext::from_window(window.into(), cx)
+            .update(|window, cx| window.notifications(cx)[0].clone());
+        let window = cx.add_window(|_, _| Shown(notice));
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let copy = vcx.debug_bounds("copy-link-target").expect("a Copy button");
+        vcx.simulate_click(copy.center(), Modifiers::none());
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|item| item.text()),
+            Some(uri)
+        );
+    }
+
+    /// How much there is room for is the window's to say.
+    #[gpui::test]
+    fn a_target_is_asked_about_only_where_all_of_it_shows(cx: &mut TestAppContext) {
+        let uri = format!("vscode://settings/{}", "a".repeat(900));
+        let (window, view, _daemon) = pane_with_osc8(cx, &uri);
+        for (height, asks) in [(520., false), (1000., true)] {
+            gpui::VisualTestContext::from_window(window.into(), cx)
+                .simulate_resize(gpui::size(px(720.), px(height)));
+            assert!(click_link(cx, &window, &view, 5));
+            assert_eq!(cx.has_pending_prompt(), asks, "{height}");
+            assert_eq!(cx.opened_url(), None);
+        }
+    }
+
+    /// The pointer crosses many cells, and a line can be long.
+    #[gpui::test]
+    fn a_hover_reads_its_line_once(cx: &mut TestAppContext) {
+        let (_window, view, mut daemon) = pane_with_osc8(cx, "https://example.com/");
+        view.update(cx, |view, cx| {
+            super::link_line_probe::take();
+            assert!(view.hover_link_at(5, 0, false, cx));
+            assert_eq!(super::link_line_probe::take(), 1, "an OSC 8 link");
+        });
+        print_plain(cx, &view, &mut daemon, "https://example.com/");
+        view.update(cx, |view, cx| {
+            view.clear_hovered_link(cx);
+            super::link_line_probe::take();
+            assert!(view.hover_link_at(5, 0, false, cx));
+            assert_eq!(super::link_line_probe::take(), 1, "plain text");
+        });
     }
 
     /// On this machine an OSC 8 `file:` link is a path: it goes where the
