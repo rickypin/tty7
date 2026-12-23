@@ -127,7 +127,8 @@ struct PaneRecord {
     #[serde(default)]
     head_modes: Option<Vec<u8>>,
     /// Length of this pane's ring in the data section, which follows the
-    /// manifest in pane order.
+    /// manifest in pane order. [`adopt`] reads it before the record.
+    #[serde(skip_deserializing)]
     ring_len: u32,
 }
 
@@ -426,6 +427,31 @@ fn set_cloexec(fd: RawFd, on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Closes the terminal of a pane whose record could not be read: nobody would
+/// ever read it again, and a program in it would hang on its next write.
+///
+/// Unless the number may be somebody else's, in a record there is no other
+/// reason to believe. `named` are the descriptors of all the records.
+fn close_lost_terminal(fd: Option<RawFd>, named: &[RawFd]) {
+    let its_own = |fd: &RawFd| {
+        *fd > libc::STDERR_FILENO
+            && named.iter().filter(|other| *other == fd).count() == 1
+            && unsafe { libc::isatty(*fd) } == 1
+    };
+    match fd.filter(its_own) {
+        // SAFETY: a terminal, so not the seat or anything else this image has
+        // opened since the exec; not one it was started on; and no pane that
+        // is adopted has it.
+        Some(fd) => {
+            unsafe { libc::close(fd) };
+        }
+        None => log::error!(
+            "its terminal is left open: {fd:?} is not surely that, so what runs in it is \
+             neither served nor ended"
+        ),
+    }
+}
+
 /// Read back what the previous image left on `fd`.
 ///
 /// A blob that cannot be read is not recoverable and not worth pretending
@@ -459,36 +485,43 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
         }
     };
 
-    let mut cursor = 4 + manifest_len;
+    let master_fd = |record: &serde_json::Value| {
+        let fd = record["master_fd"].as_i64();
+        fd.and_then(|fd| RawFd::try_from(fd).ok())
+    };
+    let named: Vec<RawFd> = manifest.panes.iter().filter_map(master_fd).collect();
+
+    // Where the next pane's ring begins, for as long as that is known.
+    let mut next_ring = Some(4 + manifest_len);
     let mut panes = Vec::with_capacity(manifest.panes.len());
     for record in manifest.panes {
-        // Where the next pane's ring begins, whatever becomes of this one.
-        let ring_len = record["ring_len"].as_u64().unwrap_or(0) as usize;
-        let master_fd = record["master_fd"]
-            .as_i64()
-            .and_then(|fd| RawFd::try_from(fd).ok());
-        let record: PaneRecord = match serde_json::from_value(record) {
+        let ring = next_ring.and_then(|start| {
+            let len = usize::try_from(record["ring_len"].as_u64()?).ok()?;
+            raw.get(start..start.checked_add(len)?)
+        });
+        if next_ring.is_some() && ring.is_none() {
+            // Better no screen than another pane's.
+            log::error!(
+                "the handoff does not say where the screen of pane {} ends; it and those after \
+                 it come up without theirs",
+                record["id"]
+            );
+        }
+        next_ring = next_ring.zip(ring).map(|(start, ring)| start + ring.len());
+        let fd = master_fd(&record);
+        let parsed = crate::core::newer::for_good(|| serde_json::from_value(record));
+        let record: PaneRecord = match parsed {
             Ok(record) => record,
             Err(e) => {
                 log::error!("the handoff's record of a pane does not parse: {e}");
-                cursor += ring_len;
-                // Nobody would ever read this terminal again, and a program
-                // in it would hang on its next write.
-                if let Some(fd) = master_fd {
-                    // SAFETY: the pane's own descriptor, which nothing in this
-                    // image has taken.
-                    unsafe { libc::close(fd) };
-                }
+                close_lost_terminal(fd, &named);
                 continue;
             }
         };
-        let end = cursor + record.ring_len as usize;
-        let ring = raw
-            .get(cursor..end)
+        let ring = ring
             .and_then(crate::daemon::scrollback::decode)
             .map(|(segments, _)| segments)
             .unwrap_or_default();
-        cursor = end;
         panes.push(Carried {
             id: record.id,
             owner: record.owner,
@@ -650,6 +683,7 @@ mod tests {
             pane["agent"] = "NotYetInvented".into();
             pane["agent_session"] = serde_json::json!({ "status": "dreaming", "turns": 3 });
             pane["remote"] = serde_json::json!({ "kind": "teleport" });
+            pane["shell"] = "a shell".into();
         });
         assert_eq!(adopted.next_pane_id, 10);
         assert_eq!(adopted.panes.len(), 2);
@@ -657,9 +691,13 @@ mod tests {
         assert_eq!((first.id, first.master_fd), (7, 31));
         assert_eq!(first.agent, None);
         assert_eq!(first.remote, None);
+        assert_eq!(first.shell_spec, None);
         assert_eq!(
-            first.agent_session.as_ref().map(|state| state.turns),
-            Some(3),
+            first
+                .agent_session
+                .as_ref()
+                .map(|state| (state.status, state.turns)),
+            Some((crate::core::cli_agent::AgentStatus::Idle, 3)),
             "only the status is not known"
         );
         assert_eq!(first.ring[0].bytes, b"first pane");
@@ -670,11 +708,10 @@ mod tests {
     /// and its terminal is closed, so that what runs in it is hung up.
     #[test]
     fn a_pane_whose_record_does_not_parse_costs_no_other() {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a pair");
-        let theirs = std::os::fd::IntoRawFd::into_raw_fd(theirs);
+        let (terminal, program) = terminal();
         let panes = [
             carried(7, 31, b"first pane"),
-            carried(8, theirs, b"lost"),
+            carried(8, terminal, b"lost"),
             carried(9, 32, b"last pane"),
         ];
         let adopted = cross_as(&panes, |manifest| {
@@ -683,13 +720,91 @@ mod tests {
         let ids: Vec<u64> = adopted.panes.iter().map(|pane| pane.id).collect();
         assert_eq!(ids, [7, 9]);
         assert_eq!(adopted.panes[1].ring[0].bytes, b"last pane");
-        ours.set_nonblocking(true).unwrap();
-        assert_eq!(
-            (&ours)
-                .read(&mut [0u8; 1])
-                .expect("the other end is closed"),
-            0
+        assert!(hung_up(&program));
+    }
+
+    /// The master of a new terminal, for a pane to be carried with, and the
+    /// side the pane's program has.
+    fn terminal() -> (RawFd, std::fs::File) {
+        let (mut master, mut slave) = (-1, -1);
+        // `*const` on Linux and `*mut` on macOS.
+        let (name, modes, size) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut::<libc::termios>(),
+            std::ptr::null_mut::<libc::winsize>(),
         );
+        let opened = unsafe { libc::openpty(&mut master, &mut slave, name, modes, size) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        let program = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(slave) };
+        (master, program)
+    }
+
+    /// Whether the master of the terminal `program` is on has been closed.
+    fn hung_up(program: &std::fs::File) -> bool {
+        let mut fd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(program),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut fd, 1, 0) } >= 0);
+        fd.revents & libc::POLLHUP != 0
+    }
+
+    /// What a record that cannot be read says its terminal is may be wrong as
+    /// well: only what is surely that pane's own is closed.
+    #[test]
+    fn a_record_that_does_not_parse_closes_nothing_of_anyone_else() {
+        use std::os::fd::AsRawFd as _;
+        let (terminal, program) = terminal();
+        let file = std::fs::File::open("/dev/null").expect("something else that is open");
+        let panes = [
+            carried(7, terminal, b"first pane"),
+            carried(8, terminal, b"claims the first one's"),
+            carried(9, file.as_raw_fd(), b"claims no terminal"),
+            carried(10, 32, b"has no terminal to claim"),
+        ];
+        let adopted = cross_as(&panes, |manifest| {
+            for lost in 1..4 {
+                manifest["panes"][lost]["size"] = "huge".into();
+            }
+            manifest["panes"][3]["master_fd"] = "none".into();
+        });
+        assert_eq!(adopted.panes.len(), 1);
+        assert!(!hung_up(&program), "a served pane lost its terminal");
+        file.metadata().expect("still open");
+        unsafe { libc::close(terminal) };
+    }
+
+    /// The screens follow one another, so with the length of one the place of
+    /// all after it is lost. None of them is given what may be another's.
+    #[test]
+    fn a_screen_of_unknown_length_leaves_no_pane_with_the_screen_of_another() {
+        let panes = [
+            carried(7, 31, b"first pane"),
+            carried(8, 32, b"other pane"),
+            carried(9, 33, b"third pane"),
+        ];
+        for len in [
+            serde_json::Value::Null,
+            "ten".into(),
+            (-1).into(),
+            1_000_000.into(),
+            u64::MAX.into(),
+        ] {
+            let adopted = cross_as(&panes, |manifest| {
+                manifest["panes"][1]["ring_len"] = len.clone();
+            });
+            let screens: Vec<_> = adopted
+                .panes
+                .iter()
+                .map(|pane| (pane.id, pane.ring.first().map(|segment| &segment.bytes[..])))
+                .collect();
+            assert_eq!(
+                screens,
+                [(7, Some(&b"first pane"[..])), (8, None), (9, None)],
+                "{len}"
+            );
+        }
     }
 
     /// The blob is read by whichever build comes next, an older one included:

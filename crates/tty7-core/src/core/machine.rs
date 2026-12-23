@@ -2172,7 +2172,8 @@ fn load_machine(path: &Path) -> (Machine, bool) {
 }
 
 fn parse_machine(text: &str) -> serde_json::Result<Machine> {
-    let mut machine = serde_json::from_str::<Machine>(crate::core::config::strip_bom(text))?;
+    let text = crate::core::config::strip_bom(text);
+    let mut machine = crate::core::newer::for_good(|| serde_json::from_str::<Machine>(text))?;
     for pane in &mut machine.panes {
         pane.live = false;
     }
@@ -3816,7 +3817,11 @@ mod tests {
         ] {
             newer["panes"][pane]["agent"] = agent;
         }
-        newer["workspaces"][0]["agent_sessions"] = serde_json::json!([{ "phase": "limbo" }]);
+        let known = agent_summary(ws, 1, agent_session_id(1));
+        let mut unknown = serde_json::to_value(&known).unwrap();
+        unknown["phase"] = "limbo".into();
+        newer["workspaces"][0]["agent_sessions"] =
+            serde_json::json!([unknown, serde_json::to_value(&known).unwrap()]);
         std::fs::write(&path, newer.to_string()).unwrap();
 
         let store = MachineStore::open(&path);
@@ -3826,7 +3831,8 @@ mod tests {
         let machine = store.machine();
         assert_eq!(machine.workspaces[0].tabs[0].id, tab.id);
         assert_eq!(machine.workspaces[0].tabs[0].root.pane_ids(), [1, 2]);
-        assert!(machine.workspaces[0].agent_sessions.is_empty());
+        let sessions = machine.workspaces[0].agent_sessions.iter();
+        assert_eq!(sessions.map(|s| s.id).collect::<Vec<_>>(), [known.id]);
         assert_eq!(machine.panes.len(), 2);
         assert_eq!(machine.panes[0].agent, None);
         let known = machine.panes[1]

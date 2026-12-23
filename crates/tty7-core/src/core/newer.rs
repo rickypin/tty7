@@ -7,16 +7,48 @@
 //! of. One of those is taken as nothing, where it stands; read strictly it
 //! fails all that is written around it, which is every pane of a handoff, or
 //! the whole tree.
+//!
+//! What is left out is not kept anywhere: a tree read this way is without it
+//! the next time it is written. That goes as well for a file that was damaged
+//! and is still JSON, a number where a name belongs, say. It cannot be told
+//! from what a newer build writes, so the rest of that file is used, and not
+//! the backup, which may still have had the part.
+
+use std::cell::Cell;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+thread_local! {
+    /// Whether this thread is in [`for_good`].
+    static FOR_GOOD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `read`, which reads what is not there to be read again. Each thing left out
+/// of it is a warning in the log, which is all that remains of it. A message
+/// is not worth one: the next may be the same, and nothing is lost by it.
+pub fn for_good<T>(read: impl FnOnce() -> T) -> T {
+    FOR_GOOD.set(true);
+    let done = read();
+    FOR_GOOD.set(false);
+    done
+}
+
 /// `value`, unless this build cannot read it.
 pub fn read<T: DeserializeOwned>(value: Value) -> Option<T> {
-    T::deserialize(value)
-        .inspect_err(|e| log::debug!("left out what this build cannot read: {e}"))
-        .ok()
+    match T::deserialize(&value) {
+        Ok(read) => Some(read),
+        Err(e) if FOR_GOOD.get() => {
+            let start: String = value.to_string().chars().take(200).collect();
+            log::warn!("left out what this build cannot read ({e}): {start}");
+            None
+        }
+        Err(e) => {
+            log::debug!("left out what this build cannot read: {e}");
+            None
+        }
+    }
 }
 
 /// An optional field, which reads as none if this build cannot read it.

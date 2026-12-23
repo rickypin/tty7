@@ -2403,7 +2403,10 @@ mod tests {
         );
         assert!(DaemonMsg::from_frame(kind::AGENT, b"\"Pi".to_vec()).is_err());
         match read(kind::AGENT_STATUS, br#"{"status":"dreaming","turns":3}"#) {
-            DaemonMsg::AgentStatus(Some(state)) => assert_eq!(state.turns, 3),
+            DaemonMsg::AgentStatus(Some(state)) => {
+                let idle = crate::core::cli_agent::AgentStatus::Idle;
+                assert_eq!((state.status, state.turns), (idle, 3));
+            }
             other => panic!("expected a status, got {other:?}"),
         }
     }

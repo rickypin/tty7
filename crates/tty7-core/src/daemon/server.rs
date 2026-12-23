@@ -2704,10 +2704,10 @@ mod tests {
     }
 
     /// A tree that could not be read names none of the panes that were in it.
-    /// Their screens are what it is restored with once somebody has put it
-    /// back, so nothing is swept on its word.
+    /// Their screens and commands are what it is restored with once somebody
+    /// has put it back, so nothing is swept on its word.
     #[test]
-    fn a_tree_that_was_not_read_has_no_stored_screen_swept() {
+    fn a_tree_that_was_not_read_has_no_screen_or_history_swept() {
         use crate::core::machine::{MACHINE_FILE, MachineStore, OBSERVE_SLOT};
         let _slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
         let shared = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
@@ -2727,6 +2727,9 @@ mod tests {
         crate::daemon::scrollback::store(id, 1, &screen, None, || true)
             .expect("nobody else is at it")
             .expect("store a screen");
+        let history = crate::daemon::history::path_for(id).expect("a place for it");
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, b"was typed\n").unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join(MACHINE_FILE), b"{ not json").unwrap();
         let store = MachineStore::open(dir.path().join(MACHINE_FILE));
@@ -2735,9 +2738,13 @@ mod tests {
         sweep_what_no_pane_wants(&Registry::new());
 
         crate::core::machine::withdraw_observations();
-        let kept = crate::daemon::scrollback::load(id).is_some();
+        let kept = (
+            crate::daemon::scrollback::load(id).is_some(),
+            history.exists(),
+        );
         crate::daemon::scrollback::forget(id);
-        assert!(kept, "the screen was swept");
+        let _ = std::fs::remove_file(&history);
+        assert_eq!(kept, (true, true), "the screen or the history was swept");
     }
 
     /// A screen that could not be stored is tried again at the next pass,
