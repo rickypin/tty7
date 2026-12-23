@@ -270,7 +270,7 @@ pub(crate) enum AfterUnsaved {
     /// Take these files out of that tab's strip — Close Others and Close to
     /// the Right.
     CloseFiles(TabId, Vec<BufferId>),
-    ClosePane,
+    ClosePane(gpui::EntityId),
     CloseWindow,
     Quit,
 }
@@ -2719,7 +2719,7 @@ impl Tty7App {
                     }
                 }
             }
-            AfterUnsaved::ClosePane => self.close_pane_after_unsaved(window, cx),
+            AfterUnsaved::ClosePane(pane) => self.close_pane_after_unsaved(pane, window, cx),
             AfterUnsaved::CloseWindow => self.close_window_after_unsaved(window, cx),
             AfterUnsaved::Quit => self.quit_after_unsaved(window, cx),
         }
@@ -4111,6 +4111,7 @@ mod tests {
 #[cfg(test)]
 mod close_gpui_tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
+    use tty7_core::core::machine::LayoutDelta;
 
     use super::nav::gpui_tests::open_rs;
     use super::*;
@@ -4177,6 +4178,110 @@ mod close_gpui_tests {
                 .all(|t| t.tree_id.get() != tab)),
             "only now is ⌘W the terminal's"
         );
+    }
+
+    /// The first of two tabs has an unsaved file and one pane, and closing that
+    /// pane has raised the question about the file. The second tab is then
+    /// brought to the front by another client.
+    fn asked_about_the_first_tabs_file(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Tty7App>,
+        VisualTestContext,
+        Vec<crate::daemon::transport::Stream>,
+        [TabId; 2],
+    ) {
+        let (app, mut vcx, streams) = harness_with_tabs(cx, 2);
+        crate::ui::i18n::set_locale("en");
+        let id = open_rs(&app, &mut vcx, "/close/a.rs");
+        settle(&mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.buffer_mut(id).unwrap().dirty = true;
+            app.focus_active(window, cx);
+        });
+        vcx.dispatch_action(CloseActiveTab);
+        assert!(vcx.has_pending_prompt());
+
+        let tabs = app.read_with(&vcx, |app, _| [0, 1].map(|i| app.tabs[i].tree_id.get()));
+        elsewhere(
+            &app,
+            &mut vcx,
+            LayoutDelta::ActiveTabChanged { tab: tabs[1] },
+        );
+        (app, vcx, streams, tabs)
+    }
+
+    fn elsewhere(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, delta: LayoutDelta) {
+        app.update_in(vcx, |app, window, cx| {
+            assert!(app.apply_layout_delta(&delta, window, cx));
+        });
+        vcx.run_until_parked();
+    }
+
+    fn discard(vcx: &mut VisualTestContext) {
+        vcx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+        vcx.run_until_parked();
+    }
+
+    /// The tabs, each with the number of its panes.
+    fn layout(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> Vec<(TabId, usize)> {
+        app.read_with(vcx, |app, _| {
+            app.tabs
+                .iter()
+                .map(|t| (t.tree_id.get(), t.pane.leaves().len()))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn the_answer_about_a_file_closes_the_pane_that_was_to_close(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams, tabs) = asked_about_the_first_tabs_file(cx);
+        discard(&mut vcx);
+        assert_eq!(layout(&app, &mut vcx), [(tabs[1], 1)]);
+
+        let (app, mut vcx, _streams, tabs) = asked_about_the_first_tabs_file(cx);
+        elsewhere(&app, &mut vcx, LayoutDelta::TabClosed { tab: tabs[0] });
+        discard(&mut vcx);
+        assert_eq!(layout(&app, &mut vcx), [(tabs[1], 1)], "gone by itself");
+    }
+
+    /// Another client splits the tab while the question about its file is up.
+    /// The tab stays then, and the pane that was to close is asked about if it
+    /// has to be.
+    #[gpui::test]
+    fn the_answer_about_a_file_leaves_a_pane_opened_since(cx: &mut TestAppContext) {
+        use crate::core::config::{Config, ConfirmClose};
+
+        for mode in [ConfirmClose::Never, ConfirmClose::Always] {
+            let (app, mut vcx, _streams, tabs) = asked_about_the_first_tabs_file(cx);
+            let (asked, _stream) = app.update_in(&mut vcx, |app, window, cx| {
+                let mut cfg = cx.global::<Config>().clone();
+                cfg.confirm_close = mode;
+                cx.set_global(cfg);
+
+                let (new, stream) = crate::terminal::view::quiet_test_pane(3, window, cx);
+                let asked = app.tabs[0].pane.first_leaf().unwrap().entity_id();
+                assert!(app.tabs[0].pane.split_leaf(
+                    asked,
+                    gpui::Axis::Horizontal,
+                    false,
+                    crate::ui::pane::PaneSlot::Ready(new)
+                ));
+                (asked, stream)
+            });
+            discard(&mut vcx);
+            if mode == ConfirmClose::Always {
+                let (title, _) = vcx.pending_prompt().expect("a second question");
+                assert_eq!(title, t(L10nKey::ClosePaneBusyTitle));
+                vcx.simulate_prompt_answer(t(L10nKey::Close));
+                vcx.run_until_parked();
+            }
+
+            assert_eq!(layout(&app, &mut vcx), [(tabs[0], 1), (tabs[1], 1)]);
+            app.read_with(&vcx, |app, _| {
+                assert_ne!(app.tabs[0].pane.first_leaf().unwrap().entity_id(), asked);
+            });
+        }
     }
 
     /// A tab switched to keeps its focus in its terminal, even with an empty

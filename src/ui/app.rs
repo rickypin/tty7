@@ -1267,10 +1267,11 @@ pub struct Tty7App {
 /// What a raised close question is about. Tabs are named by their id, not their
 /// index: a tab that exits on its own while the question is on screen shifts
 /// every index after it, and answering "Close" must not then end a bystander.
+/// A pane is named by its view, since another tab can be in front by then.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseTarget {
     Tab(tty7_core::core::machine::TabId),
-    Pane,
+    Pane(gpui::EntityId),
     /// Close Other Tabs, keeping this one.
     OtherTabs(tty7_core::core::machine::TabId),
     /// Close Tabs to the Right of this one.
@@ -5427,33 +5428,23 @@ impl Tty7App {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_pane_inner(false, window, cx);
-    }
-
-    /// `confirmed` is set only by the answer to this pane's own close question,
-    /// so it travels with the close rather than being read back off shared
-    /// state a second, unrelated close could have overwritten.
-    fn close_pane_inner(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Closing the last pane closes the tab, and with it the files only
         // this tab's editor shows.
-        if !confirmed
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.pane.leaves().len() <= 1)
+        if let Some(tab) = self.tabs.get(self.active)
+            && let [only] = tab.pane.leaves().as_slice()
         {
             let unsaved = self.editor_unsaved_in_tab(self.active);
             if self.editor_guard_unsaved(
                 unsaved,
-                crate::ui::code_editor::AfterUnsaved::ClosePane,
+                crate::ui::code_editor::AfterUnsaved::ClosePane(only.entity_id()),
                 window,
                 cx,
             ) {
                 return;
             }
         }
-        if !confirmed && let Some(reason) = self.focused_pane_close_reason(window, cx) {
-            self.ask_before_closing(CloseTarget::Pane, reason, window, cx);
+        if let Some((pane, reason)) = self.focused_pane_close_reason(window, cx) {
+            self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx);
             return;
         }
         self.maximized = None;
@@ -5469,11 +5460,9 @@ impl Tty7App {
             None => return,
         };
         match outcome {
-            // The last pane takes its tab with it. The question was already
-            // asked about this very pane, so carry the answer across rather
-            // than letting the tab re-derive the same reason and ask again.
+            // The last pane takes its tab with it.
             CloseOutcome::RemoveSelf => {
-                self.close_tab_inner(self.active, confirmed, window, cx);
+                self.close_tab(self.active, window, cx);
             }
             CloseOutcome::NotFound => {
                 let single = self
@@ -5481,7 +5470,7 @@ impl Tty7App {
                     .get(self.active)
                     .is_some_and(|tab| tab.pane.leaves().len() <= 1);
                 if single {
-                    self.close_tab_inner(self.active, confirmed, window, cx);
+                    self.close_tab(self.active, window, cx);
                 }
             }
             CloseOutcome::Collapsed => {
@@ -5495,9 +5484,40 @@ impl Tty7App {
         }
     }
 
-    /// The pane close a question about unsaved files was holding up.
-    pub(crate) fn close_pane_after_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_pane_inner(false, window, cx);
+    /// The pane close a question about unsaved files was holding up. `pane`
+    /// was the only one of its tab when that was asked.
+    pub(crate) fn close_pane_after_unsaved(
+        &mut self,
+        pane: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_with_pane(pane) else {
+            return;
+        };
+        if self.tabs[index].pane.leaves().len() == 1 {
+            self.close_tab(index, window, cx);
+        } else if let Some(view) = self.pane_view(pane) {
+            match self.leaf_close_reason(&view, cx) {
+                Some(reason) => {
+                    self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx)
+                }
+                None => self.close_view(view, window, cx),
+            }
+        }
+    }
+
+    fn tab_with_pane(&self, pane: gpui::EntityId) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == pane))
+    }
+
+    fn pane_view(&self, pane: gpui::EntityId) -> Option<Entity<TerminalView>> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.pane.terminals())
+            .find(|view| view.entity_id() == pane)
     }
 
     fn on_child_exited(
@@ -5506,23 +5526,28 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = view.entity_id();
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == id))
-        else {
-            return;
-        };
         if view.read(cx).ssh_disconnected() {
             cx.notify();
             return;
         }
+        self.close_view(view, window, cx);
+    }
+
+    /// Close one pane without asking: it has ended, or it has been asked about.
+    /// It need not be in the tab on screen.
+    fn close_view(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_with_pane(view.entity_id()) else {
+            return;
+        };
         match self.tabs[index].pane.close_leaf(view.entity_id()) {
-            // Not the asking close: the pane is already gone, so there is no
-            // tab left to keep open if the answer were Cancel. Unsaved editor
-            // files it had are handed to the tab in front instead (see
-            // `editor_sync`).
+            // Not the asking close: there is nothing left to ask about the
+            // pane. Unsaved editor files its tab still has are handed to the
+            // tab in front instead (see `editor_sync`).
             CloseOutcome::RemoveSelf => self.close_tab_inner(index, true, window, cx),
             CloseOutcome::NotFound => {}
             CloseOutcome::Collapsed => {
@@ -6419,7 +6444,9 @@ impl Tty7App {
         self.close_tab_inner(index, false, window, cx);
     }
 
-    /// See [`Self::close_pane_inner`] for what `confirmed` carries.
+    /// `confirmed` is for a close there is nothing left to ask about. It
+    /// travels with the close rather than being read back off shared state a
+    /// second, unrelated close could have overwritten.
     fn close_tab_inner(
         &mut self,
         index: usize,
@@ -9246,11 +9273,12 @@ impl Tty7App {
         self.close_prompt_open = true;
         // ⌘W closes a pane, but when it is the only one in its tab the tab goes
         // with it — the question has to name what actually disappears.
-        let ends_the_tab = matches!(target, CloseTarget::Tab(_))
-            || self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.pane.leaves().len() <= 1);
+        let ends_the_tab = match target {
+            CloseTarget::Pane(pane) => self
+                .tab_with_pane(pane)
+                .is_some_and(|i| self.tabs[i].pane.leaves().len() == 1),
+            _ => true,
+        };
         let (title, body) = close_prompt(ends_the_tab, &reason);
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -9280,7 +9308,11 @@ impl Tty7App {
                             this.close_tab_inner(i, true, window, cx);
                         }
                     }
-                    CloseTarget::Pane => this.close_pane_inner(true, window, cx),
+                    CloseTarget::Pane(pane) => {
+                        if let Some(view) = this.pane_view(pane) {
+                            this.close_view(view, window, cx);
+                        }
+                    }
                     CloseTarget::OtherTabs(id) => {
                         if let Some(i) = this.tabs.iter().position(|t| t.tree_id.get() == id) {
                             this.close_other_tabs_inner(i, true, window, cx);
@@ -9343,13 +9375,17 @@ impl Tty7App {
         specific.or((mode == ConfirmClose::Always).then_some(CloseReason::Idle))
     }
 
-    fn focused_pane_close_reason(&self, window: &Window, cx: &App) -> Option<CloseReason> {
+    fn focused_pane_close_reason(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(gpui::EntityId, CloseReason)> {
         let leaf = self
             .tabs
             .get(self.active)?
             .pane
             .focused_or_first(window, cx)?;
-        self.leaf_close_reason(&leaf, cx)
+        Some((leaf.entity_id(), self.leaf_close_reason(&leaf, cx)?))
     }
 
     pub(crate) fn select_settings_section(
@@ -15667,6 +15703,128 @@ mod hibernate_gpui_tests {
             assert_eq!(leaf_pane_id(&closed.pane), layout_id);
             assert!(!closed.hibernated, "reopening brings it back awake");
         });
+    }
+}
+
+/// The answer to a close question closes what the question was about, whatever
+/// has become of the window in the meantime.
+#[cfg(test)]
+mod close_question_gpui_tests {
+    use gpui::{Axis, Entity, TestAppContext, VisualTestContext};
+    use tty7_core::core::machine::{LayoutDelta, TabId};
+
+    use super::{Config, L10nKey, PaneSlot, Tty7App, t};
+    use crate::core::config::ConfirmClose;
+    use crate::daemon::transport::Stream;
+    use crate::terminal::view::quiet_test_pane;
+    use crate::ui::app::test_window::harness_with_tabs;
+
+    /// Two tabs in a window that asks before every close. The first tab is in
+    /// front and has two panes, with the focus in the first.
+    fn asking(cx: &mut TestAppContext) -> (Entity<Tty7App>, VisualTestContext, Vec<Stream>) {
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 2);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.confirm_close = ConfirmClose::Always;
+            cx.set_global(cfg);
+
+            let (beside, stream) = quiet_test_pane(3, window, cx);
+            streams.push(stream);
+            let first = app.tabs[0].pane.first_leaf().expect("a pane");
+            assert!(app.tabs[0].pane.split_leaf(
+                first.entity_id(),
+                Axis::Horizontal,
+                false,
+                PaneSlot::Ready(beside)
+            ));
+            app.focus_leaf(&first, window, cx);
+        });
+        vcx.run_until_parked();
+        (app, vcx, streams)
+    }
+
+    /// The ids of the tabs, each with those of its panes.
+    fn layout(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> Vec<(TabId, Vec<u64>)> {
+        app.read_with(vcx, |app, cx| {
+            let panes = |tab: &super::Tab| {
+                let views = tab.pane.terminals();
+                views.iter().map(|view| view.read(cx).pane_id).collect()
+            };
+            app.tabs
+                .iter()
+                .map(|tab| (tab.tree_id.get(), panes(tab)))
+                .collect()
+        })
+    }
+
+    /// Asks to close the pane with the focus, and gives the question's title.
+    fn ask(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> String {
+        app.update_in(vcx, |app, window, cx| app.close_pane(window, cx));
+        vcx.pending_prompt().expect("a question").0
+    }
+
+    fn elsewhere(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, delta: LayoutDelta) {
+        app.update_in(vcx, |app, window, cx| {
+            assert!(app.apply_layout_delta(&delta, window, cx));
+        });
+        vcx.run_until_parked();
+    }
+
+    fn close(vcx: &mut VisualTestContext) {
+        vcx.simulate_prompt_answer(t(L10nKey::Close));
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_pane_asked_about_is_closed_behind_another_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = asking(cx);
+        let [(asked, _), (front, _)] = layout(&app, &mut vcx)[..] else {
+            panic!("two tabs");
+        };
+
+        assert_eq!(ask(&app, &mut vcx), t(L10nKey::ClosePaneBusyTitle));
+        elsewhere(&app, &mut vcx, LayoutDelta::ActiveTabChanged { tab: front });
+        close(&mut vcx);
+        assert_eq!(
+            layout(&app, &mut vcx),
+            [(asked, vec![3]), (front, vec![2])],
+            "one pane of two is closed"
+        );
+
+        elsewhere(&app, &mut vcx, LayoutDelta::ActiveTabChanged { tab: asked });
+        assert_eq!(ask(&app, &mut vcx), t(L10nKey::CloseTabBusyTitle));
+        elsewhere(&app, &mut vcx, LayoutDelta::ActiveTabChanged { tab: front });
+        close(&mut vcx);
+        assert_eq!(
+            layout(&app, &mut vcx),
+            [(front, vec![2])],
+            "the last pane takes its own tab with it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_pane_asked_about_is_closed_without_the_focus(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = asking(cx);
+
+        ask(&app, &mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| app.cycle_pane(true, window, cx));
+        close(&mut vcx);
+
+        assert_eq!(layout(&app, &mut vcx)[0].1, [3]);
+    }
+
+    #[gpui::test]
+    fn no_other_pane_is_closed_for_one_that_has_gone(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = asking(cx);
+        let [(asked, _), (front, _)] = layout(&app, &mut vcx)[..] else {
+            panic!("two tabs");
+        };
+
+        ask(&app, &mut vcx);
+        elsewhere(&app, &mut vcx, LayoutDelta::TabClosed { tab: asked });
+        close(&mut vcx);
+
+        assert_eq!(layout(&app, &mut vcx), [(front, vec![2])]);
     }
 }
 
