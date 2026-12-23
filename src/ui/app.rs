@@ -6561,20 +6561,20 @@ impl Tty7App {
             },
             move |_this, found, cx| {
                 let Some(wt) = found else { return };
-                let path = wt.path.display().to_string();
-                let name = wt
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let detail = if wt.dirty {
-                    t_fmt(
-                        L10nKey::AppWorktreeRemoveDetailDirty,
-                        &[("path", &path), ("name", &name)],
-                    )
-                } else {
-                    t_fmt(L10nKey::AppWorktreeRemoveDetailClean, &[("path", &path)])
-                };
+                // Nothing to offer: `remove` would refuse.
+                if let Some(kept) = crate::ui::worktree_prompt::kept_notice(&wt) {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            window.push_notification(
+                                gpui_component::notification::Notification::warning(kept),
+                                cx,
+                            )
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                let detail = crate::ui::worktree_prompt::removal_detail(&wt);
                 let title = t_fmt(L10nKey::AppWorktreeRemoveTitle, &[("branch", &wt.branch)]);
                 let level = if wt.dirty {
                     PromptLevel::Warning

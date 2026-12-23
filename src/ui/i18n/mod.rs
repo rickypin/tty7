@@ -1695,6 +1695,8 @@ l10n_keys! {
     ConfigUnreadableReload,
     AppWorktreeRemoveDetailDirty,
     AppWorktreeRemoveDetailClean,
+    AppWorktreeRemoveDetailIgnored,
+    AppWorktreeKept,
     AppWorktreeRemoveTitle,
     AppWorktreeDiscardAndRemove,
     AppWorktreeRemove,

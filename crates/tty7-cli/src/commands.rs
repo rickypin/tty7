@@ -1358,40 +1358,42 @@ fn worktree_rm(
         .filter(|p| p.alive && p.cwd.as_deref().is_some_and(|c| c.starts_with(&wt.path)))
         .map(|p| p.pane_id)
         .collect();
-    if !occupying.is_empty() {
+    if !occupying.is_empty() && !close_panes {
         let list = occupying
             .iter()
             .map(|p| format!("%{p}"))
             .collect::<Vec<_>>()
             .join(" ");
-        if !close_panes {
-            bail!(
-                "{list} still working in {} — close them, or pass --close-panes",
-                wt.path.display()
-            );
-        }
-        // A dirty checkout is refused before anything is closed, so a
-        // missing --force does not cost the panes.
-        if wt.dirty && !force {
-            bail!(
-                "{} has uncommitted changes — pass --force to remove it anyway (they are snapshotted first)",
-                wt.path.display()
-            );
-        }
-        for pane in &occupying {
-            backend.kill_pane(*pane)?;
-        }
+        bail!(
+            "{list} still working in {} — close them, or pass --close-panes",
+            wt.path.display()
+        );
     }
-    let removed = worktree::remove(&*host, &wt, force).map_err(|e| {
-        anyhow::anyhow!(if wt.dirty && !force {
-            format!("{e} — pass --force to remove it anyway (they are snapshotted first)")
-        } else {
-            e
-        })
-    })?;
+    // Both are refused before anything is closed, so a missing --force does
+    // not cost the panes.
+    if !wt.blocked.is_empty() {
+        bail!(
+            "{} has work in it that cannot be saved, --force or not — move, push or delete it first: {}",
+            wt.path.display(),
+            worktree::Blockers(&wt.blocked)
+        );
+    }
+    if wt.dirty && !force {
+        bail!(
+            "{} has uncommitted changes — pass --force to remove it anyway (they are snapshotted first)",
+            wt.path.display()
+        );
+    }
+    for pane in &occupying {
+        backend.kill_pane(*pane)?;
+    }
+    let removed = worktree::remove(&*host, &wt, force).map_err(anyhow::Error::msg)?;
     let mut notes = vec![format!("removed {}", wt.path.display())];
     if let Some(snapshot) = &removed.snapshot {
         notes.push(format!("last state in {snapshot}"));
+    }
+    if removed.ignored.total > 0 {
+        notes.push(format!("ignored files not saved: {}", removed.ignored));
     }
     if removed.branch_kept {
         notes.push(format!("kept branch {} (unmerged commits)", wt.branch));

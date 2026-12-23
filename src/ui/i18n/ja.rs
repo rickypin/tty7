@@ -2071,7 +2071,13 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "閉じたタブの {path} にあるワークツリーには未コミットの変更があります。削除前に refs/tty7/trash/{name} へ保存します"
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
-            "閉じたタブの {path} にあるワークツリーはクリーンです"
+            "閉じたタブの {path} にあるワークツリーに未コミットの変更はありません"
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "git が無視するファイルも一緒に削除され、保存されません: {files}"
+        }
+        L10nKey::AppWorktreeKept => {
+            "ワークツリー「{branch}」を残しました。削除すると、保存できない作業が失われます: {paths}"
         }
         L10nKey::AppWorktreeRemoveTitle => "ワークツリー「{branch}」を削除しますか？",
         L10nKey::AppWorktreeDiscardAndRemove => "変更を破棄して削除",

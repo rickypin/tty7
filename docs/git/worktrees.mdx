@@ -100,7 +100,7 @@ The directory is listed in `.git/info/exclude`, so it never shows up in
 
 Closing a worktree tab offers to remove the worktree with it:
 
-- **Clean tree** — *Remove Worktree* or *Keep*.
+- **No uncommitted changes** — *Remove Worktree* or *Keep*.
 - **Dirty tree** — the dialog says so, and removing requires the explicit
   *Discard Changes & Remove*.
 
@@ -111,6 +111,20 @@ change can come back:
 ```bash
 git checkout refs/tty7/trash/<name> -- .
 ```
+
+Files git ignores (`.env`, a local database, `target/`) are not in that
+snapshot, and go for good. The dialog names them.
+
+Some work a snapshot cannot hold, and a worktree with any of it is kept. tty7
+says where it is, for you to move, push or delete first:
+
+- a git repository of its own inside the worktree, another worktree included;
+- a submodule with uncommitted changes, with a stash, or with commits that no
+  remote branch has;
+- files in the directory of a submodule that is not checked out.
+
+A repository deeper inside an ignored directory is not looked for, and goes with
+that directory.
 
 The branch is deleted only if it is merged; otherwise tty7 says it kept it.
 *Keep* leaves the worktree on disk, and `tty7 worktree ls` finds it later.
