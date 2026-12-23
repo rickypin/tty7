@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -35,11 +37,30 @@ pub enum PendingState {
 
 pub struct RetryRequested;
 
+/// Whether the pane a slot is reattaching to is to be ended when it comes up.
+///
+/// Closing the slot ends the pane by name, but over a link that may well be
+/// down: that is what keeps a slot waiting. The reattach on its way is then
+/// the one thing left that reaches the pane.
+#[derive(Clone, Debug, Default)]
+pub struct EndOnArrival(Rc<Cell<bool>>);
+
+impl EndOnArrival {
+    pub fn set(&self) {
+        self.0.set(true);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.get()
+    }
+}
+
 pub struct PendingPane {
     pub focus_handle: FocusHandle,
     pub machine: SharedString,
     pub state: PendingState,
     pub spawn: PendingSpawn,
+    pub end_on_arrival: EndOnArrival,
     /// Retries made without anyone pressing Try Again. See
     /// [`PendingPane::next_auto_retry`].
     auto_retries: u32,
@@ -68,6 +89,7 @@ impl PendingPane {
             machine: machine.into(),
             state: PendingState::Connecting,
             spawn,
+            end_on_arrival: EndOnArrival::default(),
             auto_retries: 0,
         }
     }

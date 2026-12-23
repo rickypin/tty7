@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 
 use crate::core::git::ops::{GitOp, GitOpError, GitOpErrorKind, GitOpOutcome, run_op};
-use crate::core::git::status::{StatusIndex, StatusProbe, WorkingTreeStatus, probe_status};
+use crate::core::git::status::{
+    HeadState, StatusIndex, StatusProbe, WorkingTreeStatus, probe_status,
+};
 use crate::ui::app::Tty7App;
 use crate::ui::host_ops::{ByHost, Host, HostId, HostOps, InFlight, SharedHost, WatchSub};
 
@@ -341,6 +343,25 @@ enum ProbeLanding {
     Status(Arc<WorkingTreeStatus>, Arc<StatusIndex>),
     NotARepo,
     Unreachable(String),
+}
+
+impl ProbeLanding {
+    /// `catch_unwind` because a panic on the pool thread would skip the
+    /// landing entirely — and with it `probes.finish`, wedging this
+    /// repository's refresh for the life of the process.
+    fn read(host: &dyn Host, dir: &Path) -> ProbeLanding {
+        let probe =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe_status(host, dir)));
+        match probe {
+            Ok(StatusProbe::Status(status)) => {
+                let index = StatusIndex::build(&status);
+                ProbeLanding::Status(Arc::new(*status), Arc::new(index))
+            }
+            Ok(StatusProbe::NotARepo) => ProbeLanding::NotARepo,
+            Ok(StatusProbe::Unreachable(reason)) => ProbeLanding::Unreachable(reason),
+            Err(_) => ProbeLanding::Unreachable("git status panicked".to_string()),
+        }
+    }
 }
 
 /// The last probe that could not reach git: when, so `is_stale` can rest, and
@@ -706,23 +727,7 @@ impl Tty7App {
         HostOps::run_detached(
             host,
             cx,
-            move |h| {
-                // `catch_unwind` because a panic on the pool thread would skip
-                // the landing entirely — and with it `probes.finish`, wedging
-                // this repository's refresh for the life of the process.
-                let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    probe_status(h, &probe_root)
-                }));
-                match probe {
-                    Ok(StatusProbe::Status(status)) => {
-                        let index = StatusIndex::build(&status);
-                        ProbeLanding::Status(Arc::new(*status), Arc::new(index))
-                    }
-                    Ok(StatusProbe::NotARepo) => ProbeLanding::NotARepo,
-                    Ok(StatusProbe::Unreachable(reason)) => ProbeLanding::Unreachable(reason),
-                    Err(_) => ProbeLanding::Unreachable("git status panicked".to_string()),
-                }
-            },
+            move |h| ProbeLanding::read(h, &probe_root),
             move |cx, result| {
                 let data = cx.default_global::<ScmData>();
                 // `finish` says whether the epoch held still while this was in
@@ -800,6 +805,74 @@ impl Tty7App {
                     // landing.
                     let _ = this.update(cx, |app, cx| app.scm_invalidate(id, &root, cx));
                 }
+            },
+        );
+    }
+
+    /// Read the repository `dir` is in, now, and go on with what it says.
+    ///
+    /// For what is about to be written. The status the panel draws from is
+    /// read while somebody looks at it, and a moment after a change: with the
+    /// panel closed it can be hours old, and name a branch that is no longer
+    /// checked out. `seen` is what the user has on screen as they ask, if
+    /// anything. Should the repository be on another branch than that, nothing
+    /// is done, and it says so; the panel then shows the branch it is on.
+    ///
+    /// `then` gets the root to write from, and does not run when there is no
+    /// repository or it cannot be asked; those are said too.
+    pub(crate) fn scm_read_now(
+        &mut self,
+        host: SharedHost,
+        dir: PathBuf,
+        seen: Option<HeadState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, PathBuf, Arc<WorkingTreeStatus>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        use crate::ui::i18n::{L10nKey, t, t_fmt};
+        let id = host.id();
+        let wipe = cx.default_global::<ScmData>().wipe;
+        HostOps::run_in(
+            host,
+            window,
+            cx,
+            move |h| ProbeLanding::read(h, &dir),
+            move |app, read, window, cx| {
+                let data = cx.default_global::<ScmData>();
+                // The machine went away meanwhile, and what it said with it.
+                if data.wipe != wipe {
+                    return;
+                }
+                let (status, index) = match read {
+                    ProbeLanding::Status(status, index) => (status, index),
+                    ProbeLanding::NotARepo => {
+                        let note = t(L10nKey::PanelNotAGitRepo).to_string();
+                        gpui_component::WindowExt::push_notification(window, note, cx);
+                        return;
+                    }
+                    ProbeLanding::Unreachable(reason) => {
+                        let note =
+                            gpui_component::notification::Notification::error(git_reason(&reason))
+                                .title(t_fmt(L10nKey::GitOpFailed, &[("op", "status")]));
+                        gpui_component::WindowExt::push_notification(window, note, cx);
+                        return;
+                    }
+                };
+                let root = status.root.clone();
+                // A probe may have landed since this was read, with something
+                // newer. So it counts as read never: the next look at the
+                // panel reads once more.
+                data.read_at.remove(id, root.as_path());
+                data.status.insert(id, root.clone(), Arc::clone(&status));
+                data.index.insert(id, root.clone(), index);
+                cx.refresh_windows();
+                if seen.is_some_and(|seen| seen.branch() != status.head.branch()) {
+                    let note = t_fmt(L10nKey::ScmBranchMoved, &[("branch", &status.head.label())]);
+                    gpui_component::WindowExt::push_notification(window, note, cx);
+                    return;
+                }
+                then(app, root, status, window, cx);
             },
         );
     }
@@ -1148,15 +1221,14 @@ impl Tty7App {
         // the mode they had chosen. See `scm_commit_landed`.
         let was_commit = matches!(op, GitOp::Commit { .. });
         if let GitOp::Commit { message, .. } = &op {
-            self.scm.amend = false;
-            self.scm.committing = Some((
-                crate::ui::scm::state::RepoKey {
-                    host: id,
-                    root: root.clone(),
-                },
-                head.clone(),
-                message.clone(),
-            ));
+            let repo = crate::ui::scm::state::RepoKey {
+                host: id,
+                root: root.clone(),
+            };
+            if self.scm.amends(&repo) {
+                self.scm.amend = None;
+            }
+            self.scm.committing = Some((repo, head.clone(), message.clone()));
         }
 
         let op_root = root.clone();
