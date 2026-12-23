@@ -59,6 +59,8 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
     {
         bail!("virtual agent session input is local-only and cannot be routed to another machine");
     }
+    let (here, elsewhere) = (ctx, ctx.elsewhere());
+    let ctx = if machine.is_some() { &elsewhere } else { here };
     match cli.command {
         None => match cli.path {
             // clap has no subcommand for this word, so it landed in [PATH].
@@ -174,7 +176,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::Server(ServerCmd::Logs)) => {
             local_server(machine.as_deref(), "logs", crate::server::logs)
         }
-        Some(Command::Doctor) => doctor(ctx, backend),
+        Some(Command::Doctor) => doctor(here, backend),
     }
 }
 
@@ -462,8 +464,12 @@ fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcom
     };
     if args.keep && workspace.is_none() {
         bail!(
-            "`run --keep` keeps the pane alive, so it must be filed into a workspace — \
-             pass --ws, or run inside a tty7 shell where $TTY7_WS names one"
+            "`run --keep` keeps the pane alive, so it must be filed into a workspace — {}",
+            if ctx.elsewhere {
+                "with -m, pass --ws with one of that machine"
+            } else {
+                "pass --ws, or run inside a tty7 shell where $TTY7_WS names one"
+            }
         );
     }
     let pane = backend.run_spawn(RunSpec {
@@ -2429,6 +2435,7 @@ mod tests {
     use clap::Parser;
     use tty7_core::core::cli_agent::CLIAgent;
     use tty7_core::core::machine::Tab;
+    use tty7_core::daemon::control::AgentSessionReport;
 
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("test invocations use the documented grammar")
@@ -5211,11 +5218,15 @@ mod tests {
 
         let ctx = Context {
             pane: Some("7".into()),
-            ws: None,
             config_dir: Some("/cfg/tty7".into()),
+            ..Context::default()
         };
         let out = human(run_cli(&["tty7", "doctor"], &ctx, &mut doctor_backend()));
         assert!(out.contains("set (/cfg/tty7)"), "{out}");
+        // It reports what this shell has set, whichever machine it asks.
+        let line = ["tty7", "-m", "devbox", "doctor"];
+        let out = human(run_cli(&line, &ctx, &mut doctor_backend()));
+        assert!(out.contains("set (7)"), "{out}");
     }
 
     /// Missing hooks are the reason a perfectly healthy-looking agent never
@@ -5451,6 +5462,91 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("this shell"), "{err}");
+    }
+
+    /// Pane ids are small numbers every server counts for itself, so this
+    /// shell's own is likely to be a pane of the other machine too.
+    #[test]
+    fn a_command_for_another_machine_never_takes_this_shells_pane() {
+        let ctx = Context {
+            pane: Some("5".into()),
+            ws: Some(two_workspace_machine().workspaces[0].id.to_string()),
+            ..Context::default()
+        };
+        for verb in [
+            &["split", "--h"][..],
+            &["send", "echo hi"],
+            &["send", "--enter"],
+            &["exec", "--", "ls"],
+            &["capture"],
+            &["procs"],
+            &["wait", "--until", "free"],
+            &["pane", "close"],
+            &["ws", "tree"],
+            &["tab", "ls"],
+            &["tab", "new"],
+            &["run", "--keep", "--", "ls"],
+        ] {
+            let mut backend = mock();
+            let line = [&["tty7", "-m", "devbox"], verb].concat();
+            let err = match execute(cli(&line), &ctx, &mut backend) {
+                Err(err) => err.to_string(),
+                Ok(_) => panic!("{verb:?} found a target by itself"),
+            };
+            assert!(err.contains("with -m, pass"), "{verb:?}: {err}");
+            assert!(
+                backend.sent.is_empty()
+                    && backend.execs.is_empty()
+                    && backend.captured.is_empty()
+                    && backend.procs_calls.is_empty()
+                    && backend.killed.is_empty()
+                    && backend.spawned.is_empty()
+                    && backend.runs.is_empty(),
+                "{verb:?} did something all the same"
+            );
+        }
+
+        let mut backend = mock();
+        run_cli(
+            &["tty7", "-m", "devbox", "send", "%3", "hi"],
+            &ctx,
+            &mut backend,
+        );
+        assert_eq!(backend.sent, [(3, b"hi".to_vec())]);
+        run_cli(
+            &["tty7", "-m", "devbox", "run", "--", "ls"],
+            &ctx,
+            &mut backend,
+        );
+        assert_eq!(backend.runs[0].workspace, None);
+
+        // Nor is it the parent of a session reported there.
+        backend.control_calls.clear();
+        let start = ["agent-session", "start", "--agent", "pi"];
+        let ws = backend.machine.workspaces[0].id.to_string();
+        let line = [&["tty7", "-m", "devbox"], &start[..], &["--workspace", &ws]].concat();
+        let _ = execute(cli(&line), &ctx, &mut backend);
+        assert!(
+            backend.control_calls.iter().any(|call| matches!(
+                call,
+                ControlRequest::AgentSessionReport {
+                    report: AgentSessionReport::Start { identity, .. }
+                } if identity.parent.is_none()
+            )),
+            "{:?}",
+            backend.control_calls
+        );
+
+        // A pane with this one's number is not the shell that runs the command.
+        backend.exec_run = exec_run(ExecEnd::Busy, b"");
+        let err = execute(
+            cli(&["tty7", "-m", "devbox", "exec", "%5", "--", "ls"]),
+            &ctx,
+            &mut backend,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("this shell"), "{err}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use tty7_core::core::session::WorkspaceId;
 
 pub const ENV_PANE: &str = "TTY7_PANE";
@@ -12,11 +12,18 @@ pub const ENV_CONFIG_DIR: &str = "TTY7_CONFIG_DIR";
 
 pub const OUTSIDE_SHELL: &str = "not inside a tty7 shell — pass an explicit %pane/@tab/workspace";
 
+/// What `$TTY7_PANE` and `$TTY7_WS` are told as when a command goes to another
+/// machine.
+pub const ELSEWHERE: &str = "with -m, pass an explicit %pane/@tab/workspace of that machine — \
+     $TTY7_PANE and $TTY7_WS name ones of this machine";
+
 #[derive(Debug, Clone, Default)]
 pub struct Context {
     pub pane: Option<String>,
     pub ws: Option<String>,
     pub config_dir: Option<String>,
+    /// The command goes to another machine: see [`Self::elsewhere`].
+    pub elsewhere: bool,
 }
 
 impl Context {
@@ -25,7 +32,28 @@ impl Context {
             pane: std::env::var(ENV_PANE).ok().filter(|v| !v.is_empty()),
             ws: std::env::var(ENV_WS).ok().filter(|v| !v.is_empty()),
             config_dir: std::env::var(ENV_CONFIG_DIR).ok().filter(|v| !v.is_empty()),
+            elsewhere: false,
         }
+    }
+
+    /// The context of a command for another machine, which is none. Every
+    /// server counts its panes from one, so the id of the pane this runs in
+    /// is likely to be a pane there as well, and somebody else's.
+    pub fn elsewhere(&self) -> Context {
+        Context {
+            pane: None,
+            ws: None,
+            config_dir: self.config_dir.clone(),
+            elsewhere: true,
+        }
+    }
+
+    fn nothing_named(&self) -> anyhow::Error {
+        anyhow!(if self.elsewhere {
+            ELSEWHERE
+        } else {
+            OUTSIDE_SHELL
+        })
     }
 }
 
@@ -105,7 +133,7 @@ pub fn pane_or_context(explicit: Option<&str>, ctx: &Context) -> Result<u64> {
     }
     match &ctx.pane {
         Some(v) => pane_from_env(v),
-        None => bail!(OUTSIDE_SHELL),
+        None => Err(ctx.nothing_named()),
     }
 }
 
@@ -124,7 +152,7 @@ pub fn workspace_or_context(explicit: Option<&str>, ctx: &Context) -> Result<Wor
     }
     match &ctx.ws {
         Some(v) => Ok(parse_workspace(v)),
-        None => bail!(OUTSIDE_SHELL),
+        None => Err(ctx.nothing_named()),
     }
 }
 
@@ -137,6 +165,7 @@ mod tests {
             pane: Some("42".into()),
             ws: Some("0d4e1a54-0000-4000-8000-000000000001".into()),
             config_dir: Some("C:\\Users\\me\\AppData\\Roaming\\tty7".into()),
+            elsewhere: false,
         }
     }
 
