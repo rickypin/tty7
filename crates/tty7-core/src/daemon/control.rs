@@ -485,7 +485,7 @@ pub enum ControlRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneAgentState {
     pub pane_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     pub agent: Option<crate::core::cli_agent::CLIAgent>,
     pub state: crate::core::cli_agent::AgentSessionState,
 }
@@ -682,7 +682,10 @@ pub enum ReplyOk {
     Output(Output),
     WatchId(u64),
     Shells(ShellInventory),
-    AgentSessions(Vec<crate::core::agent_history::PastSession>),
+    AgentSessions(
+        #[serde(deserialize_with = "crate::core::newer::items")]
+        Vec<crate::core::agent_history::PastSession>,
+    ),
     AgentSessionReport(AgentSessionReportAck),
     AgentSessionLog(AgentSessionLogReply),
     AgentSessionDecision(AgentSessionDecisionAck),
@@ -2731,6 +2734,29 @@ mod tests {
             let got = ControlClientMsg::read(&mut Cursor::new(&buf)).unwrap();
             assert_eq!(&got, msg, "client message did not survive the round trip");
         }
+    }
+
+    /// One agent an older client has never heard of must not cost it the
+    /// reply, and with that the whole control link.
+    #[test]
+    fn a_reply_that_names_an_agent_this_build_does_not_know_is_still_read() {
+        let past = |agent| {
+            serde_json::json!({
+                "agent": agent, "id": "s", "cwd": null, "title": "t", "branch": null, "updated": 1,
+            })
+        };
+        let sessions =
+            serde_json::json!({ "agent_sessions": [past("NotYetInvented"), past("Pi")] });
+        match serde_json::from_value(sessions).expect("the reply is read") {
+            ReplyOk::AgentSessions(sessions) => {
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].agent, crate::core::cli_agent::CLIAgent::Pi);
+            }
+            other => panic!("expected the sessions, got {other:?}"),
+        }
+        let state = serde_json::json!({ "pane_id": 4, "agent": "NotYetInvented", "state": {} });
+        let state: PaneAgentState = serde_json::from_value(state).expect("the state is read");
+        assert_eq!((state.pane_id, state.agent), (4, None));
     }
 
     #[test]

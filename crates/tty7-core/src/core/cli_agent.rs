@@ -6,6 +6,10 @@ pub use crate::core::pending_prompt::{
     AgentPrompt, AgentPromptKind, AgentQuestion, AgentQuestionOption,
 };
 
+/// Read from another build, one this build does not know is no agent
+/// ([`crate::core::newer`]). A build from before that rule fails on it, and
+/// with it on every pane of a handoff and on the whole machine tree: once a
+/// kind is added here, a server that has run it must not go back to one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CLIAgent {
     Claude,
@@ -1071,7 +1075,7 @@ pub enum AgentStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionState {
-    #[serde(default = "AgentSessionState::default_status")]
+    #[serde(default, deserialize_with = "crate::core::newer::or_default")]
     pub status: AgentStatus,
     #[serde(default)]
     pub message: Option<String>,
@@ -1167,10 +1171,6 @@ impl AgentStatus {
 }
 
 impl AgentSessionState {
-    fn default_status() -> AgentStatus {
-        AgentStatus::Idle
-    }
-
     /// Whether a turn is in flight: the only statuses a user interrupt or a
     /// lost `Stop` can leave behind.
     pub fn mid_turn(&self) -> bool {

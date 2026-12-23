@@ -391,6 +391,11 @@ fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
 /// daemon's panes and the windows have had time to put their trees back. Both
 /// take the same set, because a pane whose screen is still worth restoring is
 /// exactly a pane whose commands are still worth carrying.
+///
+/// Neither sweeps while the tree is not the one last written
+/// ([`MachineStore::is_whole`](crate::core::machine::MachineStore::is_whole)):
+/// it names none of the panes it lost, and their screens and commands are what
+/// a tree put back by hand would restore them from.
 fn spawn_snapshot_keeper(registry: Arc<Registry>) {
     let spawned = std::thread::Builder::new()
         .name("tty7-scrollback".into())
@@ -407,21 +412,25 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
                         kill_pane(&registry, pane);
                     }
                 }
-                let restorable = restorable_pane_ids(&registry);
-                // The registry asked again in the sweep's turn: a pane started
-                // since the list was drawn up may have stored its screen
-                // already, and a restored one is about to be what its
-                // window's tree names.
-                crate::daemon::scrollback::sweep(|id| {
-                    restorable.contains(&id) || registry.get(id).is_some()
-                });
-                crate::daemon::history::sweep(&restorable);
+                sweep_what_no_pane_wants(&registry);
                 kept.forget_closed(&registry);
             }
         });
     if let Err(e) = spawned {
         log::warn!("could not start the scrollback writer: {e}");
     }
+}
+
+fn sweep_what_no_pane_wants(registry: &Registry) {
+    if crate::core::machine::observed_store().is_some_and(|tree| !tree.is_whole()) {
+        return;
+    }
+    let restorable = restorable_pane_ids(registry);
+    // The registry asked again in the sweep's turn: a pane started since the
+    // list was drawn up may have stored its screen already, and a restored one
+    // is about to be what its window's tree names.
+    crate::daemon::scrollback::sweep(|id| restorable.contains(&id) || registry.get(id).is_some());
+    crate::daemon::history::sweep(&restorable);
 }
 
 /// Store `pane`'s screen as it is now, if `wanted` still says so once it is
@@ -2692,6 +2701,50 @@ mod tests {
         assert_eq!(reg.len(), 0);
         await_not_running(working_shell);
         crate::daemon::scrollback::forget(working_id);
+    }
+
+    /// A tree that could not be read names none of the panes that were in it.
+    /// Their screens and commands are what it is restored with once somebody
+    /// has put it back, so nothing is swept on its word.
+    #[test]
+    fn a_tree_that_was_not_read_has_no_screen_or_history_swept() {
+        use crate::core::machine::{MACHINE_FILE, MachineStore, OBSERVE_SLOT};
+        let _slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
+        std::fs::create_dir_all(&shared).unwrap();
+        crate::core::config::set_config_dir(shared);
+        let id = 90_901;
+        let size = crate::daemon::protocol::WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        };
+        let screen = [crate::daemon::scrollback::Segment {
+            size,
+            bytes: b"was here".to_vec(),
+        }];
+        crate::daemon::scrollback::store(id, 1, &screen, None, || true)
+            .expect("nobody else is at it")
+            .expect("store a screen");
+        let history = crate::daemon::history::path_for(id).expect("a place for it");
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, b"was typed\n").unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(MACHINE_FILE), b"{ not json").unwrap();
+        let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+        crate::core::machine::publish_observations(&store);
+
+        sweep_what_no_pane_wants(&Registry::new());
+
+        crate::core::machine::withdraw_observations();
+        let kept = (
+            crate::daemon::scrollback::load(id).is_some(),
+            history.exists(),
+        );
+        crate::daemon::scrollback::forget(id);
+        let _ = std::fs::remove_file(&history);
+        assert_eq!(kept, (true, true), "the screen or the history was swept");
     }
 
     /// A screen that could not be stored is tried again at the next pass,
