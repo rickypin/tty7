@@ -372,7 +372,7 @@ impl Tty7App {
         // Armed-amend is a mode you can forget you are in, which puts it in the
         // same class as `detached` and a rebase in progress above — so it gets
         // their tint, not a chip of its own invention.
-        if self.scm.amend {
+        if self.scm.amends(repo) {
             notes.push(info_chip(
                 t(L10nKey::ScmAmendBadge),
                 warning.opacity(0.16),
@@ -1021,7 +1021,7 @@ impl Tty7App {
         status: &WorkingTreeStatus,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plan = commit_plan(status, self.scm.amend, self.scm.draft(repo));
+        let plan = commit_plan(status, self.scm.amends(repo), self.scm.draft(repo));
         let repo_for_button = repo.clone();
         let live = plan.enabled;
         let staged = status.staged().count();
@@ -1139,7 +1139,7 @@ impl Tty7App {
         ink: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let amend = self.scm.amend;
+        let amend = self.scm.amends(repo);
         Button::new("scm-commit-menu")
             .custom(commit_half(ink, cx))
             .icon(Icon::new(IconName::ChevronDown))
@@ -1178,9 +1178,10 @@ impl Tty7App {
                             .checked(amend)
                             .on_click({
                                 let app = app.clone();
+                                let repo = repo.clone();
                                 move |_, _window, cx| {
                                     let _ = app.update(cx, |this, cx| {
-                                        this.scm.amend = !this.scm.amend;
+                                        this.scm.amend = (!amend).then(|| repo.clone());
                                         cx.notify();
                                     });
                                 }

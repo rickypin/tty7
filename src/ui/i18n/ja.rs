@@ -1516,7 +1516,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ScmNothingToCommit => "コミットするものがありません",
         L10nKey::ScmNetworkBusy => "このリポジトリでは別のネットワーク操作が実行中です",
         L10nKey::ScmBranchMoved => {
-            "実行しませんでした。リポジトリは現在 {branch} にいます。そのブランチでよければ、もう一度実行してください。"
+            "中止しました。リポジトリは現在 {branch} にいます。そのブランチでよければ、もう一度実行してください。"
         }
         L10nKey::ScmCommitNeedsMessage => "先にコミットメッセージを入力してください",
         L10nKey::ScmDetailFilesFailed => "ファイル一覧を読み込めませんでした",

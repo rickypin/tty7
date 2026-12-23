@@ -860,8 +860,10 @@ impl Tty7App {
                     }
                 };
                 let root = status.root.clone();
-                // `read_at` stays as it is: when this was read is not known to
-                // the epoch, so the next look at the panel reads once more.
+                // A probe may have landed since this was read, with something
+                // newer. So it counts as read never: the next look at the
+                // panel reads once more.
+                data.read_at.remove(id, root.as_path());
                 data.status.insert(id, root.clone(), Arc::clone(&status));
                 data.index.insert(id, root.clone(), index);
                 cx.refresh_windows();
@@ -1219,15 +1221,14 @@ impl Tty7App {
         // the mode they had chosen. See `scm_commit_landed`.
         let was_commit = matches!(op, GitOp::Commit { .. });
         if let GitOp::Commit { message, .. } = &op {
-            self.scm.amend = false;
-            self.scm.committing = Some((
-                crate::ui::scm::state::RepoKey {
-                    host: id,
-                    root: root.clone(),
-                },
-                head.clone(),
-                message.clone(),
-            ));
+            let repo = crate::ui::scm::state::RepoKey {
+                host: id,
+                root: root.clone(),
+            };
+            if self.scm.amends(&repo) {
+                self.scm.amend = None;
+            }
+            self.scm.committing = Some((repo, head.clone(), message.clone()));
         }
 
         let op_root = root.clone();

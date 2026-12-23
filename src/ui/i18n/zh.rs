@@ -1354,7 +1354,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ScmNothingToCommit => "没有可提交的内容",
         L10nKey::ScmNetworkBusy => "这个仓库还有一个网络操作在进行中",
         L10nKey::ScmBranchMoved => {
-            "这次没有执行：仓库现在在 {branch} 上。如果就是要对它操作，请再点一次。"
+            "已停下：仓库现在在 {branch} 上。如果就是要对它操作，请再点一次。"
         }
         L10nKey::ScmCommitNeedsMessage => "先写一条提交信息",
         L10nKey::ScmDetailFilesFailed => "无法读取文件列表",

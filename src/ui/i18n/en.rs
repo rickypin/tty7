@@ -1446,7 +1446,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ScmNothingToCommit => "Nothing to commit",
         L10nKey::ScmNetworkBusy => "Another network operation is still running for this repository",
         L10nKey::ScmBranchMoved => {
-            "Nothing was done: the repository is on {branch} now. Do it again if you mean that branch."
+            "Stopped: the repository is on {branch} now. Do it again if you mean that branch."
         }
         L10nKey::ScmCommitNeedsMessage => "Write a commit message first",
         L10nKey::ScmDetailFilesFailed => "The file list could not be read",

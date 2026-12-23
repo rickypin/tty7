@@ -47,12 +47,12 @@ pub(crate) enum ScmIntent {
 }
 
 impl ScmIntent {
-    /// Whether it changes or sends the branch that is checked out, with no
-    /// question first that says which one that is.
+    /// Whether it changes or sends the branch that is checked out.
     fn takes_the_branch(self) -> bool {
         matches!(
             self,
             ScmIntent::Commit
+                | ScmIntent::CommitAmend
                 | ScmIntent::CommitAndPush
                 | ScmIntent::CommitAndSync
                 | ScmIntent::Sync
@@ -72,13 +72,21 @@ impl ScmIntent {
 /// drops the follow-up.
 #[derive(Clone, Debug)]
 pub(crate) enum ScmFollowUp {
-    /// Push the current branch, re-reading the (by then updated) status.
-    Push,
-    /// Pull, then push — the whole sync sequence.
-    Sync,
+    /// Push, re-reading the (by then updated) status. For the branch the
+    /// first half ran on: another one checked out meanwhile is not sent.
+    Push(HeadState),
+    /// Pull, then push — the whole sync sequence. For that branch as well.
+    Sync(HeadState),
     /// One more operation, run without a second confirmation: the prompt that
     /// approved the first half covered this one too.
     Op(GitOp),
+}
+
+/// What a commit asked for in the panel goes by: the switch and the text as
+/// they were at that moment, and not once the repository has been read.
+struct CommitForm {
+    amend: bool,
+    message: String,
 }
 
 impl Tty7App {
@@ -226,7 +234,7 @@ impl Tty7App {
             gpui_component::WindowExt::push_notification(window, note, cx);
             return;
         };
-        let (id, amend) = (host.id(), self.scm.amend);
+        let id = host.id();
         self.scm_read_now(
             host,
             cwd,
@@ -234,14 +242,9 @@ impl Tty7App {
             window,
             cx,
             move |app, root, status, window, cx| {
-                app.scm_act(
-                    RepoKey { host: id, root },
-                    &status,
-                    intent,
-                    amend,
-                    window,
-                    cx,
-                )
+                let repo = RepoKey { host: id, root };
+                let form = app.scm_commit_form(&repo, cx);
+                app.scm_act(repo, &status, intent, form, window, cx)
             },
         );
     }
@@ -259,19 +262,31 @@ impl Tty7App {
             cx.notify();
             return;
         }
-        let amend = self.scm.amend;
         // What the user has in view as they ask.
         let seen = (intent.takes_the_branch() && self.scm_on_screen(cx))
             .then(|| crate::terminal::git_data::status_of(cx, repo.host, &repo.root))
             .flatten()
             .map(|status| status.head.clone());
+        self.scm_run(repo, intent, seen, window, cx);
+    }
+
+    /// `seen` is the head this is meant for, if it is known.
+    fn scm_run(
+        &mut self,
+        repo: RepoKey,
+        intent: ScmIntent,
+        seen: Option<HeadState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = self.scm_commit_form(&repo, cx);
         self.scm_read_repo(
             repo,
             seen,
             window,
             cx,
             move |app, repo, status, window, cx| {
-                app.scm_act(repo, &status, intent, amend, window, cx)
+                app.scm_act(repo, &status, intent, form, window, cx)
             },
         );
     }
@@ -283,19 +298,17 @@ impl Tty7App {
         if !self.scm_on_screen(cx) {
             return None;
         }
+        let (host, cwd) = self.scm_pane_target(window, cx)?;
+        let host = host.id();
+        // Before the pick: the panel shows none while the pane is in none.
+        let root = self.scm.roots.get(&(host, cwd))?.1.clone()?;
         if self.scm.override_tab == Some(self.active)
             && let Some(picked) = &self.scm.repo_override
             && HostRegistry::lookup(cx, picked.host).is_some()
         {
             return Some(picked.clone());
         }
-        let (host, cwd) = self.scm_pane_target(window, cx)?;
-        let host = host.id();
-        let (_, root) = self.scm.roots.get(&(host, cwd))?;
-        Some(RepoKey {
-            host,
-            root: root.clone()?,
-        })
+        Some(RepoKey { host, root })
     }
 
     fn scm_on_screen(&self, cx: &gpui::App) -> bool {
@@ -341,10 +354,11 @@ impl Tty7App {
         repo: RepoKey,
         status: &WorkingTreeStatus,
         intent: ScmIntent,
-        amend: bool,
+        form: CommitForm,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let head = || status.head.clone();
         match intent {
             ScmIntent::Refresh => {
                 self.scm_invalidate(repo.host, &repo.root, cx);
@@ -353,13 +367,21 @@ impl Tty7App {
             ScmIntent::StageAll => self.scm_op(repo, GitOp::StageAll, window, cx),
             ScmIntent::UnstageAll => self.scm_op(repo, GitOp::UnstageAll, window, cx),
             ScmIntent::DiscardAll => self.scm_discard_all(repo, status, window, cx),
-            ScmIntent::Commit => self.scm_commit_on(repo, status, amend, None, window, cx),
-            ScmIntent::CommitAmend => self.scm_commit_on(repo, status, true, None, window, cx),
+            ScmIntent::Commit => self.scm_commit_on(repo, status, form, None, window, cx),
+            ScmIntent::CommitAmend => {
+                let form = CommitForm {
+                    amend: true,
+                    ..form
+                };
+                self.scm_commit_on(repo, status, form, None, window, cx)
+            }
             ScmIntent::CommitAndPush => {
-                self.scm_commit_on(repo, status, amend, Some(ScmFollowUp::Push), window, cx)
+                let then = ScmFollowUp::Push(head());
+                self.scm_commit_on(repo, status, form, Some(then), window, cx)
             }
             ScmIntent::CommitAndSync => {
-                self.scm_commit_on(repo, status, amend, Some(ScmFollowUp::Sync), window, cx)
+                let then = ScmFollowUp::Sync(head());
+                self.scm_commit_on(repo, status, form, Some(then), window, cx)
             }
             ScmIntent::Sync => self.scm_sync_on(repo, status, window, cx),
             ScmIntent::Push => self.scm_push_on(repo, status, window, cx),
@@ -394,12 +416,12 @@ impl Tty7App {
         &mut self,
         repo: RepoKey,
         status: &WorkingTreeStatus,
-        amend: bool,
+        form: CommitForm,
         then: Option<ScmFollowUp>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let message = self.scm_message(&repo, cx);
+        let CommitForm { amend, message } = form;
         let plan = crate::ui::scm::panel::commit_plan(status, amend, &message);
         if !plan.enabled {
             // The panel's own button exposes this through disabled + tooltip;
@@ -435,6 +457,13 @@ impl Tty7App {
             window,
             cx,
         );
+    }
+
+    fn scm_commit_form(&self, repo: &RepoKey, cx: &gpui::App) -> CommitForm {
+        CommitForm {
+            amend: self.scm.amends(repo),
+            message: self.scm_message(repo, cx),
+        }
     }
 
     /// What the commit box holds for a repository, whether or not it is the
@@ -591,7 +620,7 @@ impl Tty7App {
                 GitOp::Pull {
                     mode: PullMode::FfOnly,
                 },
-                Some(ScmFollowUp::Push),
+                Some(ScmFollowUp::Push(status.head.clone())),
                 window,
                 cx,
             );
@@ -611,8 +640,8 @@ impl Tty7App {
     ) {
         let repo = RepoKey { host, root };
         match follow {
-            ScmFollowUp::Push => self.run_scm_action_on(repo, ScmIntent::Push, window, cx),
-            ScmFollowUp::Sync => self.run_scm_action_on(repo, ScmIntent::Sync, window, cx),
+            ScmFollowUp::Push(head) => self.scm_run(repo, ScmIntent::Push, Some(head), window, cx),
+            ScmFollowUp::Sync(head) => self.scm_run(repo, ScmIntent::Sync, Some(head), window, cx),
             ScmFollowUp::Op(op) => {
                 let Some(shared) = HostRegistry::get(cx, repo.host) else {
                     return;
@@ -1003,7 +1032,8 @@ mod target_gpui_tests {
         assert_eq!(detail, format!("{} (topic)", b.display()));
         vcx.simulate_prompt_answer(t(L10nKey::ScmDiscard));
         until(&app, &mut vcx, "nothing was discarded", |_| {
-            std::fs::read_to_string(b.join("f")).unwrap() == "two\n"
+            // Not there for a moment, while git writes it anew.
+            std::fs::read_to_string(b.join("f")).is_ok_and(|f| f == "two\n")
         });
         assert_eq!(std::fs::read_to_string(a.join("f")).unwrap(), "two\n");
     }
@@ -1054,6 +1084,11 @@ mod target_gpui_tests {
         let nowhere = tempfile::tempdir().unwrap();
         let nowhere = std::fs::canonicalize(nowhere.path()).unwrap();
         let (app, mut vcx, _panes) = window_in(cx, &a, &nowhere);
+        // One picked on that tab before is not what the panel shows there.
+        app.update(&mut vcx, |app, _| {
+            app.scm.repo_override = app.scm.repo.clone();
+            app.scm.override_tab = Some(1);
+        });
 
         // With the panel open on it, saying that there is none, and closed.
         for close in [false, true] {
@@ -1136,6 +1171,65 @@ mod target_gpui_tests {
         until(&app, &mut vcx, "nothing was pushed", |_| {
             git(&remote, &["for-each-ref", "--format=%(refname)"]).contains("refs/heads/topic")
         });
+    }
+
+    /// The switch is thrown for one repository, and the text is what stood
+    /// there as the commit was asked for.
+    #[gpui::test]
+    fn a_commit_goes_by_the_form_as_it_was_for_that_repository(cx: &mut TestAppContext) {
+        let repos = Repos::new();
+        let (a, b) = (repos.root("a"), repos.root("b"));
+        let first = git(&b, &["rev-parse", "HEAD"]);
+        let (app, mut vcx, _panes) = window_in(cx, &a, &b);
+        let key = |root: &Path| RepoKey {
+            host: HostId::LOCAL,
+            root: root.to_path_buf(),
+        };
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.scm.amend = Some(key(&a));
+            app.scm.drafts.insert(key(&b), "asked".into());
+            app.run_scm_action_on(key(&b), ScmIntent::Commit, window, cx);
+            app.scm.drafts.insert(key(&b), "typed since".into());
+        });
+        until(&app, &mut vcx, "nothing was committed", |vcx| {
+            assert!(!vcx.has_pending_prompt(), "not an amend, which asks");
+            git(&b, &["rev-parse", "HEAD"]) != first
+        });
+        assert_eq!(git(&b, &["log", "-1", "--format=%s"]), "asked");
+        assert_eq!(git(&b, &["rev-parse", "HEAD^"]), first);
+        app.update(&mut vcx, |app, _| assert!(app.scm.amends(&key(&a))));
+    }
+
+    #[gpui::test]
+    fn the_push_after_a_commit_is_for_the_branch_that_was_committed_to(cx: &mut TestAppContext) {
+        let repos = Repos::new();
+        let (a, remote) = (repos.root("a"), repos.root("remote"));
+        let (app, mut vcx, _panes) = window_in(cx, &a, &repos.root("b"));
+        close_the_panel(&app, &mut vcx);
+        // Checks another branch out in the moment between the two.
+        let hook = a.join(".git/hooks/post-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngit checkout --quiet -b topic\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        app.update_in(&mut vcx, |app, window, cx| {
+            let input = app.scm.commit_input.clone().expect("the panel made it");
+            input.update(cx, |input, cx| input.set_value("two", window, cx));
+        });
+        let before = told(&app, &mut vcx);
+
+        run(&app, &mut vcx, ScmIntent::CommitAndPush);
+        until(&app, &mut vcx, "it never said why", |vcx| {
+            told(&app, vcx) > before
+        });
+        assert_eq!(git(&a, &["log", "-1", "--format=%s", "topic"]), "two");
+        assert_eq!(
+            git(&remote, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
     }
 
     #[gpui::test]

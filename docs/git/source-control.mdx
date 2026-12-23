@@ -62,9 +62,9 @@ All*, *Unstage All*, *Discard All*, *Create Branch*, *Sync*, *Push*, *Pull*,
 it lives only in the dropdown.
 
 They act on the repository the panel shows. With the panel closed that is the
-focused pane's, wherever the panel was before. A push, a pull or a commit does
-nothing if the branch has changed since the panel last read it: a notification
-says so, the panel shows the new one, and the next try goes through.
+focused pane's, wherever the panel was before. While the panel is open, a push,
+a pull or a commit is not started if another branch has been checked out than
+the one it shows: a notification says so, and the panel shows the new one.
 
 <Warning>
   Checking out does not stash for you. A dirty tree that would be clobbered
