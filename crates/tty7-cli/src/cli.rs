@@ -1040,8 +1040,8 @@ pub enum WorktreeCmd {
     },
 
     #[command(
-        about = "Remove a tty7 worktree and its branch if merged; its last state stays under \
-                 refs/tty7/trash/<name>"
+        about = "Remove a tty7 worktree and its branch if merged; its last state, except for \
+                 files git ignores, stays under refs/tty7/trash/<name>"
     )]
     Rm {
         #[arg(value_name = "NAME|PATH")]

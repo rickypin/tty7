@@ -8,18 +8,23 @@
 //! - **Remove** files a snapshot of the checkout, uncommitted work included,
 //!   under `refs/tty7/trash/<name>` before deleting anything, so even "Discard
 //!   Changes & Remove" can be undone with `git checkout refs/tty7/trash/<name>`.
+//!   Work a snapshot cannot hold stops the removal ([`survey`]). Files git
+//!   ignores do not: they go, and the user is told which.
 //! - **Names** are never reused: that snapshot ref retires the name. An agent
 //!   keys its session history by directory, and a new worktree at an old path
 //!   would open onto another task's conversations.
 
 pub mod include;
 pub mod setup;
+mod survey;
 
 use std::path::{Path, PathBuf};
 
 use crate::core::codename::Names;
 use crate::core::git::git_path;
 use crate::host::Host;
+use survey::Survey;
+pub use survey::{Blocker, Blockers, Ignored};
 
 /// Where removed worktrees leave their last state.
 const TRASH_REFS: &str = "refs/tty7/trash";
@@ -39,6 +44,8 @@ pub struct Removed {
     pub snapshot: Option<String>,
     /// `git branch -d` refused: the branch has commits nothing else has.
     pub branch_kept: bool,
+    /// Files that went with the checkout and are not in the snapshot.
+    pub ignored: Ignored,
 }
 
 #[derive(Debug, Clone)]
@@ -91,9 +98,40 @@ pub struct ManagedWorktree {
     pub branch: String,
     pub main_root: PathBuf,
     pub dirty: bool,
+    /// Files git ignores, which a removal deletes for good.
+    pub ignored: Ignored,
+    /// What [`remove`] refuses over, `force` or not.
+    pub blocked: Vec<Blocker>,
 }
 
+/// The tty7 worktree `cwd` is in, if it is in one.
 pub fn managed(host: &dyn Host, cwd: &Path) -> Option<ManagedWorktree> {
+    let (path, branch, main_root) = locate(host, cwd)?;
+    looked_over(host, path, branch, main_root)
+        .inspect_err(|e| log::warn!("{e}"))
+        .ok()
+}
+
+fn looked_over(
+    host: &dyn Host,
+    path: PathBuf,
+    branch: String,
+    main_root: PathBuf,
+) -> Result<ManagedWorktree, String> {
+    let found = survey::survey(host, &path, false)
+        .map_err(|e| format!("cannot look {} over: {e}", path.display()))?;
+    Ok(ManagedWorktree {
+        path,
+        branch,
+        main_root,
+        dirty: found.dirty,
+        ignored: found.ignored,
+        blocked: found.blocked,
+    })
+}
+
+/// Its checkout, its branch and the main checkout.
+fn locate(host: &dyn Host, cwd: &Path) -> Option<(PathBuf, String, PathBuf)> {
     let cwd = nearest(host, cwd)?;
     let suffix = host.join(Path::new(".tty7"), "worktrees");
     if !cwd.ancestors().any(|a| a.ends_with(&suffix)) {
@@ -116,15 +154,7 @@ pub fn managed(host: &dyn Host, cwd: &Path) -> Option<ManagedWorktree> {
         return None;
     }
     let branch = git(host, &path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
-    let dirty = !git(host, &path, &["status", "--porcelain"])
-        .ok()?
-        .is_empty();
-    Some(ManagedWorktree {
-        path,
-        branch,
-        main_root,
-        dirty,
-    })
+    Some((path, branch, main_root))
 }
 
 pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
@@ -156,15 +186,45 @@ fn nearest(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Removed, String> {
-    let path = wt.path.to_str().ok_or("worktree path is not valid UTF-8")?;
-    if wt.dirty && !force {
+/// Why [`remove`] would refuse over what the checkout holds, or over a lock,
+/// if it would: for a caller with something to undo first. The snapshot or git
+/// can still fail after this. Unlike [`find`] this sees a change the index was
+/// told to hide, and takes the mark off, so it is for a checkout about to be
+/// deleted.
+pub fn check_removal(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<(), String> {
+    last_look(host, wt, force).map(drop)
+}
+
+fn last_look(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Survey, String> {
+    let now = survey::survey(host, &wt.path, true)
+        .map_err(|e| format!("could not look the worktree over, so nothing was removed: {e}"))?;
+    if !now.blocked.is_empty() {
+        return Err(format!(
+            "{} has work in it that cannot be saved, so nothing was removed: {}",
+            wt.path.display(),
+            Blockers(&now.blocked)
+        ));
+    }
+    if now.locked {
+        return Err(format!(
+            "{} is locked; `git worktree unlock` it first",
+            wt.path.display()
+        ));
+    }
+    if now.dirty && !force {
         return Err(format!("{} has uncommitted changes", wt.path.display()));
     }
+    Ok(now)
+}
+
+pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Removed, String> {
+    let path = wt.path.to_str().ok_or("worktree path is not valid UTF-8")?;
+    // `wt` is what the user was asked about, and the answer can take hours.
+    let now = last_look(host, wt, force)?;
     // Uncommitted work is only thrown away once it is safe somewhere else.
-    let snapshot = match snapshot(host, wt) {
+    let snapshot = match snapshot(host, wt, &now) {
         Ok(r) => Some(r),
-        Err(e) if wt.dirty => {
+        Err(e) if now.dirty => {
             return Err(format!(
                 "could not save the uncommitted changes, so nothing was removed: {e}"
             ));
@@ -174,7 +234,8 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
             None
         }
     };
-    let mut args = vec!["worktree", "remove"];
+    let mut args = survey::PINNED.to_vec();
+    args.extend(["worktree", "remove"]);
     if force {
         args.push("--force");
     }
@@ -185,30 +246,58 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
     Ok(Removed {
         snapshot,
         branch_kept,
+        ignored: now.ignored,
     })
 }
 
 /// File the checkout's state under [`TRASH_REFS`]`/<name>`: its commit, or a
 /// stash-shaped commit on top of it when there are changes, untracked files
 /// included.
-fn snapshot(host: &dyn Host, wt: &ManagedWorktree) -> Result<String, String> {
+fn snapshot(host: &dyn Host, wt: &ManagedWorktree, now: &Survey) -> Result<String, String> {
     let name = wt
         .path
         .file_name()
         .ok_or("worktree has no name")?
         .to_string_lossy()
         .into_owned();
+    const MESSAGE: &str = "tty7: removed worktree";
     let head = || git(host, &wt.path, &["rev-parse", "HEAD"]);
-    let commit = if wt.dirty {
+    let run = |args: &[&str]| git(host, &wt.path, &[&survey::PINNED[..], args].concat());
+    let commit = if now.dirty {
+        // `add` can leave out a submodule that is set to be ignored.
+        for some in now.submodules.chunks(100) {
+            let mut args = vec!["update-index", "--"];
+            args.extend(some.iter().map(String::as_str));
+            run(&args)?;
+        }
         // `stash create` only sees the index. The checkout is about to go, so
         // staging everything in it costs nothing.
-        git(host, &wt.path, &["add", "-A"])?;
-        let made = git(
-            host,
-            &wt.path,
-            &["stash", "create", "tty7: removed worktree"],
-        )?;
-        if made.is_empty() { head()? } else { made }
+        run(&["add", "-A"])?;
+        let stash = run(&["stash", "create", MESSAGE]).unwrap_or_default();
+        if !stash.is_empty() {
+            stash
+        } else {
+            // `stash` has nothing to say of a submodule moved to another
+            // commit, and fails over a directory that is a link now. The
+            // index has both.
+            let tree = run(&["write-tree"])?;
+            if tree == run(&["rev-parse", "HEAD^{tree}"])? {
+                head()?
+            } else {
+                run(&[
+                    "-c",
+                    "user.name=tty7",
+                    "-c",
+                    "user.email=tty7@localhost",
+                    "commit-tree",
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    MESSAGE,
+                    &tree,
+                ])?
+            }
+        }
     } else {
         head()?
     };
@@ -227,6 +316,8 @@ pub struct Listed {
     pub main: bool,
     /// Made by tty7, under `.tty7/worktrees/`.
     pub managed: bool,
+    /// `git worktree lock` keeps it from being removed.
+    pub locked: bool,
 }
 
 /// Every checkout of the repo `cwd` is in, the main one first.
@@ -242,7 +333,12 @@ pub fn list(host: &dyn Host, cwd: &Path) -> Result<Vec<Listed>, String> {
                 main: found.is_empty(),
                 path,
                 branch: None,
+                locked: false,
             });
+        } else if line == "locked" || line.starts_with("locked ") {
+            if let Some(last) = found.last_mut() {
+                last.locked = true;
+            }
         } else if let (Some(branch), Some(last)) = (line.strip_prefix("branch "), found.last_mut())
         {
             last.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
@@ -263,7 +359,9 @@ pub fn find(host: &dyn Host, cwd: &Path, target: &str) -> Result<ManagedWorktree
     if !host.exists(&path) {
         return Err(format!("no worktree at {}", path.display()));
     }
-    managed(host, &path).ok_or_else(|| format!("{} is not a worktree tty7 made", path.display()))
+    let (path, branch, main_root) = locate(host, &path)
+        .ok_or_else(|| format!("{} is not a worktree tty7 made", path.display()))?;
+    looked_over(host, path, branch, main_root)
 }
 
 /// Names removed worktrees left behind.
@@ -479,10 +577,58 @@ mod tests {
         let dir = scratch(name);
         sh(&dir, &["git", "init", "-q"]);
         assert!(crate::core::git::test_support::pin_repo_config(&dir));
+        // The setting that would make git call a checkout with new files in it
+        // clean. Nothing here may go by it.
+        sh(&dir, &["git", "config", "status.showUntrackedFiles", "no"]);
         std::fs::write(dir.join("a.txt"), "a").unwrap();
         sh(&dir, &["git", "add", "."]);
         sh(&dir, &["git", "commit", "-q", "-m", "init"]);
         dir
+    }
+
+    /// The test's own look at a checkout, whatever the repo is set to.
+    fn status(dir: &Path) -> String {
+        git(
+            &*h(),
+            dir,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )
+        .unwrap()
+    }
+
+    /// A repository with a commit in it.
+    fn init(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(dir, &["git", "init", "-q"]);
+        assert!(crate::core::git::test_support::pin_repo_config(dir));
+        sh(dir, &["git", "commit", "-q", "--allow-empty", "-m", "own"]);
+    }
+
+    /// `repo` with a submodule at `lib`, and a worktree of it. The submodule
+    /// is checked out there with `update` arguments, if any are given.
+    fn with_submodule(name: &str, update: Option<&[&str]>) -> (PathBuf, PathBuf, PathBuf) {
+        let lib = temp_repo(&format!("{name}-lib"));
+        std::fs::write(lib.join("a.txt"), "newer").unwrap();
+        sh(&lib, &["git", "commit", "-q", "-a", "-m", "newer"]);
+        let repo = temp_repo(name);
+        let path = lib.to_str().unwrap().replace('\\', "/");
+        let url = format!("file:///{}", path.trim_start_matches('/'));
+        const FILES: [&str; 3] = ["git", "-c", "protocol.file.allow=always"];
+        let add = ["submodule", "add", "-q", &url, "lib"];
+        sh(&repo, &[&FILES[..], &add].concat());
+        // Not on the tip, so that there is something to move it to.
+        sh(&repo.join("lib"), &["git", "checkout", "-q", "HEAD~1"]);
+        sh(&repo, &["git", "add", "."]);
+        sh(&repo, &["git", "commit", "-q", "-m", "lib"]);
+        let wt = create(&*h(), &repo, &req("sub-wt")).unwrap().path;
+        if let Some(update) = update {
+            let init = ["submodule", "update", "-q", "--init"];
+            sh(&wt, &[&FILES[..], &init, update].concat());
+            assert!(crate::core::git::test_support::pin_repo_config(
+                &wt.join("lib")
+            ));
+        }
+        (lib, repo, wt)
     }
 
     fn h() -> crate::host::SharedHost {
@@ -530,7 +676,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(git(&*h, &repo, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(status(&repo), "");
         assert!(
             create(&*h, &repo, &req("quiet-otter"))
                 .unwrap_err()
@@ -688,7 +834,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(git(&*h, &wt.path, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(status(&wt.path), "");
 
         let m = managed(&*h, &wt.path).unwrap();
         remove(&*h, &m, false).unwrap();
@@ -803,7 +949,7 @@ mod tests {
         assert!(!wt.path.join("local/cfg/b.txt").exists());
         assert!(!wt.path.join(".env.other").exists());
         assert!(!wt.path.join("loose.txt").exists());
-        assert_eq!(git(&*h, &wt.path, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(status(&wt.path), "");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -927,10 +1073,7 @@ mod tests {
         create(&*h, &repo, &req("legacy-wt")).unwrap();
         create(&*h, &repo, &req("legacy-wt2")).unwrap();
         assert!(!repo.join(".tty7/.gitignore").exists());
-        assert_eq!(
-            git(&*h, &repo, &["status", "--porcelain"]).unwrap(),
-            "?? .tty7/"
-        );
+        assert_eq!(status(&repo), "?? .tty7/");
         let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(
             exclude
@@ -939,6 +1082,440 @@ mod tests {
                 .count(),
             1
         );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_new_file_is_seen_and_saved_when_git_is_set_to_hide_it() {
+        let h = h();
+        let repo = temp_repo("hidden");
+        let wt = create(&*h, &repo, &req("hidden-wt")).unwrap();
+        std::fs::write(wt.path.join("new.txt"), "new").unwrap();
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(m.dirty);
+        assert!(remove(&*h, &m, false).unwrap_err().contains("uncommitted"));
+        assert!(wt.path.join("new.txt").exists());
+        remove(&*h, &m, true).unwrap();
+        assert_eq!(
+            git(&*h, &repo, &["show", "refs/tty7/trash/hidden-wt:new.txt"]).unwrap(),
+            "new"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The prompt shows what was there when the tab closed, and may be
+    /// answered much later.
+    #[test]
+    fn what_changed_after_the_checkout_was_looked_at_is_not_lost() {
+        let h = h();
+        let repo = temp_repo("later");
+        let wt = create(&*h, &repo, &req("later-wt")).unwrap();
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(!m.dirty);
+        std::fs::write(wt.path.join("late.txt"), "late").unwrap();
+        assert!(remove(&*h, &m, false).is_err());
+        assert!(wt.path.join("late.txt").exists());
+        remove(&*h, &m, true).unwrap();
+        assert_eq!(
+            git(&*h, &repo, &["show", "refs/tty7/trash/later-wt:late.txt"]).unwrap(),
+            "late"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Between the look and the deletion there is only git's own check.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_during_a_removal_stops_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let h = h();
+        let repo = temp_repo("during");
+        let wt = create(&*h, &repo, &req("during-wt")).unwrap();
+        let late = wt.path.join("late.txt");
+        // Runs when the snapshot is filed, which is after the look.
+        let hooks = repo.join(".git/own-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        // Hooks are looked for where the user's settings say.
+        let set = ["git", "config", "core.hooksPath", hooks.to_str().unwrap()];
+        sh(&repo, &set);
+        let hook = hooks.join("reference-transaction");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho late > '{}'\n", late.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(!m.dirty && !late.exists());
+        assert!(remove(&*h, &m, false).is_err());
+        assert!(late.exists(), "the hook ran, and what it left is there");
+        assert!(wt.path.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn remove_refuses_while_a_repository_of_its_own_is_inside() {
+        let h = h();
+        let repo = temp_repo("inner");
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::write(repo.join("src/deep/lib.rs"), "").unwrap();
+        std::fs::write(repo.join(".gitignore"), "/scratch/\n").unwrap();
+        sh(&repo, &["git", "add", "."]);
+        sh(&repo, &["git", "commit", "-q", "-m", "src"]);
+        let wt = create(&*h, &repo, &req("inner-wt")).unwrap();
+        // New; in a new directory; ignored; around tracked files.
+        for inside in ["own", "notes/own", "scratch", "src/deep"] {
+            let own = wt.path.join(inside);
+            init(&own);
+            let m = managed(&*h, &wt.path).unwrap();
+            for force in [false, true] {
+                let e = remove(&*h, &m, force).unwrap_err();
+                assert!(
+                    e.contains(&format!("{inside} (a git repository of its own)")),
+                    "{inside}: {e}"
+                );
+            }
+            assert!(own.join(".git").exists(), "{inside}");
+            if inside == "src/deep" {
+                std::fs::remove_dir_all(own.join(".git")).unwrap();
+            } else {
+                std::fs::remove_dir_all(&own).unwrap();
+            }
+        }
+
+        // A link to one takes nothing with it.
+        #[cfg(unix)]
+        {
+            let away = scratch("inner-away");
+            init(&away);
+            std::fs::remove_dir_all(wt.path.join("src/deep")).unwrap();
+            std::os::unix::fs::symlink(&away, wt.path.join("src/deep")).unwrap();
+            assert_eq!(managed(&*h, &wt.path).unwrap().blocked, []);
+            let _ = std::fs::remove_dir_all(&away);
+        }
+
+        // A worktree of the same repo, out of git's sight.
+        let other = wt.path.join("scratch/trees/other");
+        let add = ["git", "worktree", "add", "-q", "-b", "other"];
+        sh(&wt.path, &[&add[..], &[other.to_str().unwrap()]].concat());
+        let m = managed(&*h, &wt.path).unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("scratch/trees/other (a worktree)"), "{e}");
+        sh(
+            &repo,
+            &["git", "worktree", "remove", other.to_str().unwrap()],
+        );
+
+        remove(&*h, &m, true).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn remove_refuses_over_files_in_a_submodule_that_is_not_checked_out() {
+        let h = h();
+        let (lib, repo, wt) = with_submodule("sub-empty", None);
+        let m = managed(&*h, &wt).unwrap();
+        std::fs::write(wt.join("lib/notes.txt"), "notes").unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(
+            e.contains("lib (a submodule that is not checked out"),
+            "{e}"
+        );
+        // One that git cannot read stops it as well.
+        std::fs::create_dir(wt.join("lib/.git")).unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(
+            e.contains("nothing was removed") && e.contains("lib/.git"),
+            "{e}"
+        );
+        sh(&wt, &["git", "update-index", "--skip-worktree", "lib"]);
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("git cannot read"), "{e}");
+        sh(&wt, &["git", "update-index", "--no-skip-worktree", "lib"]);
+        std::fs::remove_dir(wt.join("lib/.git")).unwrap();
+        std::fs::remove_file(wt.join("lib/notes.txt")).unwrap();
+        remove(&*h, &m, false).unwrap();
+        assert!(!wt.exists());
+        for dir in [lib, repo] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn remove_refuses_over_work_that_only_a_submodule_has() {
+        let h = h();
+        let (lib, repo, wt) = with_submodule("sub-work", Some(&[]));
+        let sub = wt.join("lib");
+        let refused = |why: &str| {
+            let m = managed(&*h, &wt).unwrap();
+            let e = remove(&*h, &m, true).unwrap_err();
+            assert!(e.contains(&format!("lib ({why})")), "{e}");
+            assert!(sub.join("a.txt").exists());
+        };
+        let uncommitted = "a submodule with uncommitted changes";
+        let unpushed = "a submodule with commits that no remote branch has";
+
+        // Both the repo and the submodule are set to say nothing about it.
+        sh(&wt, &["git", "config", "submodule.lib.ignore", "all"]);
+        sh(&sub, &["git", "config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(sub.join("new.txt"), "new").unwrap();
+        refused(uncommitted);
+        std::fs::remove_file(sub.join("new.txt")).unwrap();
+        std::fs::write(sub.join("a.txt"), "changed").unwrap();
+        refused(uncommitted);
+        sh(&sub, &["git", "stash", "-q"]);
+        refused(unpushed);
+        sh(&sub, &["git", "stash", "drop", "-q"]);
+
+        // On a branch that is not checked out, and tagged but not pushed.
+        sh(&sub, &["git", "checkout", "-q", "-b", "mine"]);
+        sh(
+            &sub,
+            &["git", "commit", "-q", "--allow-empty", "-m", "mine"],
+        );
+        sh(&sub, &["git", "tag", "v1"]);
+        sh(&sub, &["git", "checkout", "-q", "--detach", "origin/HEAD"]);
+        refused(unpushed);
+        sh(&sub, &["git", "push", "-q", "origin", "mine"]);
+
+        // All of it is somewhere else now. The commit it was moved to is what
+        // is left to save, and `git stash` does not see that one.
+        let m = managed(&*h, &wt).unwrap();
+        remove(&*h, &m, true).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(
+            git(&*h, &repo, &["rev-parse", "refs/tty7/trash/sub-wt:lib"]).unwrap(),
+            git(&*h, &lib, &["rev-parse", "HEAD"]).unwrap()
+        );
+        for dir in [lib, repo] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_commit_a_shallow_submodule_was_cloned_at_is_not_taken_for_new_work() {
+        let h = h();
+        let (lib, repo, wt) = with_submodule("sub-shallow", Some(&["--depth", "1"]));
+        let sub = wt.join("lib");
+        assert!(sub.join("a.txt").exists());
+        let m = managed(&*h, &wt).unwrap();
+        sh(
+            &sub,
+            &["git", "commit", "-q", "--allow-empty", "-m", "mine"],
+        );
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("commits that no remote branch has"), "{e}");
+        sh(&sub, &["git", "reset", "-q", "--hard", "HEAD~1"]);
+        remove(&*h, &m, true).unwrap();
+        assert!(!wt.exists());
+        for dir in [lib, repo] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_change_the_index_was_told_to_hide_is_saved() {
+        let h = h();
+        let repo = temp_repo("marks");
+        for (name, prepare) in [
+            ("skip", &["update-index", "--skip-worktree", "a.txt"][..]),
+            ("assume", &["update-index", "--assume-unchanged", "a.txt"]),
+            // Marks every file git writes, `reset --hard` rewriting the lot.
+            ("stat", &["config", "core.ignoreStat", "true"]),
+        ] {
+            let wt = create(&*h, &repo, &req(name)).unwrap();
+            git(&*h, &wt.path, prepare).unwrap();
+            if name == "stat" {
+                std::fs::write(wt.path.join("a.txt"), "x").unwrap();
+                sh(&wt.path, &["git", "reset", "-q", "--hard"]);
+            }
+            std::fs::write(wt.path.join("a.txt"), name).unwrap();
+            assert_eq!(status(&wt.path), "", "git does not see the change");
+            let m = managed(&*h, &wt.path).unwrap();
+            let e = remove(&*h, &m, false).unwrap_err();
+            assert!(e.contains("uncommitted"), "{name}: {e}");
+            remove(&*h, &m, true).unwrap();
+            assert_eq!(
+                git(
+                    &*h,
+                    &repo,
+                    &["show", &format!("refs/tty7/trash/{name}:a.txt")]
+                )
+                .unwrap(),
+                name
+            );
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A link to nothing in the place of a file git was told to skip. A look
+    /// through the link says there is no file, as for one that was deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_in_the_place_of_a_skipped_file_is_saved() {
+        let h = h();
+        let repo = temp_repo("dangling");
+        for (name, link) in [("linked", true), ("gone", false)] {
+            let wt = create(&*h, &repo, &req(name)).unwrap();
+            let file = wt.path.join("a.txt");
+            git(&*h, &wt.path, &["update-index", "--skip-worktree", "a.txt"]).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            if link {
+                std::os::unix::fs::symlink("no/such/file", &file).unwrap();
+            }
+            assert_eq!(status(&wt.path), "");
+            let m = managed(&*h, &wt.path).unwrap();
+            // What the mark is for: the file is not wanted here.
+            assert_eq!(remove(&*h, &m, false).is_err(), link, "{name}");
+            if link {
+                remove(&*h, &m, true).unwrap();
+                let saved = ["show", "refs/tty7/trash/linked:a.txt"];
+                assert_eq!(git(&*h, &repo, &saved).unwrap(), "no/such/file");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Git's output is read as text, which for a name that is not UTF-8 is
+    /// not the name. The directory is looked into all the same, and does not
+    /// stop a removal by its name alone.
+    ///
+    /// Linux only: APFS refuses such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repository_in_a_directory_that_is_not_utf8_is_found() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let h = h();
+        let repo = temp_repo("latin1");
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"src/d\xff"));
+        std::fs::create_dir_all(repo.join(odd)).unwrap();
+        std::fs::write(repo.join(odd).join("lib.rs"), "").unwrap();
+        sh(&repo, &["git", "add", "."]);
+        sh(&repo, &["git", "commit", "-q", "-m", "src"]);
+        let wt = create(&*h, &repo, &req("latin1-wt")).unwrap();
+        init(&wt.path.join(odd));
+        assert_eq!(status(&wt.path), "");
+        let m = managed(&*h, &wt.path).unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("(a git repository of its own)"), "{e}");
+        std::fs::remove_dir_all(wt.path.join(odd).join(".git")).unwrap();
+
+        // Paths that git has to be given back, which can only be done as text.
+        let file = wt.path.join(odd).join("lib.rs");
+        let set = |mark: &str| {
+            let mut git = std::process::Command::new("git");
+            git.args(["update-index", mark, "--"]).arg(&file);
+            assert!(git.current_dir(&wt.path).status().unwrap().success());
+        };
+        set("--skip-worktree");
+        std::fs::write(&file, "changed").unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("not UTF-8"), "{e}");
+        std::fs::write(&file, "").unwrap();
+        set("--no-skip-worktree");
+
+        remove(&*h, &m, false).unwrap();
+        assert!(!wt.path.exists());
+
+        // One added like a submodule, whose work would have to be looked into.
+        let wt = create(&*h, &repo, &req("latin1-link")).unwrap();
+        init(&wt.path.join(odd).join("own"));
+        sh(&wt.path, &["git", "add", "."]);
+        sh(&wt.path, &["git", "commit", "-q", "-m", "link"]);
+        let m = managed(&*h, &wt.path).unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("(a submodule whose name is not UTF-8)"), "{e}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_locked_worktree_is_refused_before_anything_is_closed() {
+        let h = h();
+        let repo = temp_repo("locked");
+        let wt = create(&*h, &repo, &req("locked-wt")).unwrap();
+        let path = wt.path.to_str().unwrap();
+        let m = managed(&*h, &wt.path).unwrap();
+        for reason in [&[][..], &["--reason", "in use"]] {
+            sh(
+                &repo,
+                &[&["git", "worktree", "lock"], reason, &[path]].concat(),
+            );
+            let e = check_removal(&*h, &m, true).unwrap_err();
+            assert!(e.contains("is locked"), "{e}");
+            sh(&repo, &["git", "worktree", "unlock", path]);
+        }
+        check_removal(&*h, &m, false).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_sparse_checkout_is_not_taken_for_one_with_changes() {
+        let h = h();
+        let repo = temp_repo("sparse");
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::create_dir(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "").unwrap();
+        std::fs::write(repo.join("docs/a.md"), "").unwrap();
+        sh(&repo, &["git", "add", "."]);
+        sh(&repo, &["git", "commit", "-q", "-m", "dirs"]);
+        let wt = create(&*h, &repo, &req("sparse-wt")).unwrap();
+        sh(&wt.path, &["git", "sparse-checkout", "set", "src"]);
+        assert!(!wt.path.join("docs").exists());
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(!m.dirty);
+
+        // One it left out is there after all, and git is set to expect that.
+        let expect = "sparse.expectFilesOutsideOfPatterns";
+        sh(&repo, &["git", "config", expect, "true"]);
+        std::fs::create_dir(wt.path.join("docs")).unwrap();
+        std::fs::write(wt.path.join("docs/a.md"), "mine").unwrap();
+        assert_eq!(status(&wt.path), "", "git does not see the change");
+        let changed = managed(&*h, &wt.path).unwrap();
+        assert!(changed.dirty);
+        remove(&*h, &changed, true).unwrap();
+        assert!(!wt.path.exists());
+        let saved = "refs/tty7/trash/sparse-wt:docs/a.md";
+        assert_eq!(git(&*h, &repo, &["show", saved]).unwrap(), "mine");
+
+        let wt = create(&*h, &repo, &req("sparse-wt-2")).unwrap();
+        sh(&wt.path, &["git", "sparse-checkout", "set", "src"]);
+        let m = managed(&*h, &wt.path).unwrap();
+        remove(&*h, &m, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn ignored_files_are_named_and_counted_without_going_into_directories() {
+        let h = h();
+        let repo = temp_repo("ign");
+        std::fs::write(repo.join(".gitignore"), "/target/\n/build/\n.env*\n*.db\n").unwrap();
+        sh(&repo, &["git", "add", "."]);
+        sh(&repo, &["git", "commit", "-q", "-m", "ignore"]);
+        let wt = create(&*h, &repo, &req("ign-wt")).unwrap();
+        assert_eq!(
+            managed(&*h, &wt.path).unwrap().ignored,
+            survey::Ignored::default()
+        );
+        for file in [
+            "build/out",
+            "target/a/1",
+            "target/a/2",
+            "target/b",
+            ".env",
+            "x.db",
+        ] {
+            let p = wt.path.join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(!m.dirty);
+        assert_eq!(m.ignored.total, 4);
+        assert_eq!(m.ignored.to_string(), ".env, x.db, build/ (+1)");
+        let removed = remove(&*h, &m, false).unwrap();
+        assert_eq!(removed.ignored, m.ignored);
         let _ = std::fs::remove_dir_all(&repo);
     }
 }
