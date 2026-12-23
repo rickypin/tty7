@@ -13266,7 +13266,7 @@ mod gpui_tests {
         asked
     }
 
-    fn notices(
+    fn notices_shown(
         cx: &mut TestAppContext,
         window: &gpui::WindowHandle<gpui_component::Root>,
     ) -> usize {
@@ -13391,7 +13391,7 @@ mod gpui_tests {
             "no Open for what is not all shown"
         );
         assert_eq!(cx.opened_url(), None);
-        assert_eq!(notices(cx, &window), 1, "and it says so");
+        assert_eq!(notices_shown(cx, &window), 1, "and it says so");
 
         // The notice hands over what the card had no room for. The pane's
         // window here draws none, so another one shows it.
@@ -13472,7 +13472,11 @@ mod gpui_tests {
         print_osc8(cx, &view, &mut daemon, gone.as_str());
         assert!(click_link(cx, &window, &view, 5));
         assert_eq!(asked.take(), []);
-        assert_eq!(notices(cx, &window), 1, "a file that is gone is reported");
+        assert_eq!(
+            notices_shown(cx, &window),
+            1,
+            "a file that is gone is reported"
+        );
         view.update(cx, |view, cx| {
             assert!(view.hover_link_at(5, 0, false, cx));
             let link = view.hovered_link.as_ref().unwrap();
@@ -13548,7 +13552,7 @@ mod gpui_tests {
         });
         try_both(cx, &mut daemon);
         assert_eq!(asked.take(), []);
-        assert_eq!(notices(cx, &window), 2, "a miss is reported");
+        assert_eq!(notices_shown(cx, &window), 2, "a miss is reported");
     }
 
     /// An `ssh` typed into a local shell: the file is at the far end, and
@@ -13572,10 +13576,10 @@ mod gpui_tests {
         });
 
         assert!(click_link(cx, &window, &view, 5));
-        assert_eq!(notices(cx, &window), 1, "it says why");
+        assert_eq!(notices_shown(cx, &window), 1, "it says why");
         print_plain(cx, &view, &mut daemon, &url);
         assert!(click_link(cx, &window, &view, 0));
-        assert_eq!(notices(cx, &window), 2);
+        assert_eq!(notices_shown(cx, &window), 2);
         assert_eq!(cx.opened_url(), None);
         assert_eq!(asked.take(), []);
         assert!(!cx.has_pending_prompt());
@@ -13604,7 +13608,7 @@ mod gpui_tests {
 
         click(cx, "file:///home/me/report.html");
         assert_eq!(cx.opened_url(), None);
-        assert_eq!(notices(cx, &window), 1);
+        assert_eq!(notices_shown(cx, &window), 1);
         click(cx, "file:///C:/Users/me/report.html");
         assert_eq!(
             cx.opened_url().as_deref(),
