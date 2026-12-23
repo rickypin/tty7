@@ -108,7 +108,7 @@ A jump host that is missing never turns into a direct connection. If the profile
 a host jumps through has been deleted, or a hop is blank or not an address, the
 connection fails with the name of the host to fix, and nothing is dialed. A
 sleeping tab with a pane on such a host stays asleep, and a closed one stays
-closed, rather than coming back without that pane.
+closed unless that pane is still running, rather than coming back without it.
 
 Deleting a profile others jump through lists them at the confirmation, the ones
 that reach it through another host included. Afterwards the hosts that named it

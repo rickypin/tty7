@@ -852,7 +852,8 @@ fn build_jump_from_hops(
         profile.port = port;
     }
     if !visited.insert(Stop::of(&profile)) {
-        return Ok(None);
+        // Only this hop is left out. What is written before it still leads here.
+        return build_jump_from_hops(earlier, host, store, verify, resolve_alias, visited);
     }
     let jump = if !earlier.is_empty() {
         build_jump_from_hops(earlier, host, store, verify, resolve_alias, visited)?
@@ -1240,6 +1241,7 @@ mod tests {
             ("bad:port,bastion", "bad:port"),
             (",", ","),
             ("outer,,inner", "outer,,inner"),
+            ("bad:port,bastion,bastion", "bad:port"),
             ("bastion,", "bastion,"),
             (", bastion", ", bastion"),
         ] {
@@ -1306,6 +1308,11 @@ mod tests {
         }
         assert!(through("gw", "gw:2200").is_empty());
         assert_eq!(through("web", "gw:2200,gw"), ["u@gw:2200"]);
+        assert_eq!(
+            through("web", "a,gw:2200,gw"),
+            ["u@a:22", "u@gw:2200"],
+            "a hop named twice does not take the ones before it along"
+        );
         assert_eq!(through("web", "a,b"), ["u@a:22", "u@b:22"]);
     }
 
