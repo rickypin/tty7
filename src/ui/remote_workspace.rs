@@ -3056,6 +3056,16 @@ pub(crate) fn workspace_accepts_input(cx: &gpui::App, workspace: WorkspaceId) ->
         .is_none_or(|s| s.accepts_input())
 }
 
+/// Why [`workspace_accepts_input`] says no, in words for the user.
+pub(crate) fn workspace_input_notice(
+    cx: &gpui::App,
+    workspace: WorkspaceId,
+) -> Option<&'static str> {
+    RemoteLinks::status_of(cx, workspace)
+        .or_else(|| crate::ui::local_link::LocalLink::status_of(cx, workspace))
+        .and_then(|s| s.input_notice())
+}
+
 /// Whether another client is driving `workspace` — on a remote machine, or on
 /// this one.
 pub(crate) fn workspace_is_preempted(cx: &gpui::App, workspace: WorkspaceId) -> bool {

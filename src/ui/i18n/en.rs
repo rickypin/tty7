@@ -1940,6 +1940,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ComposerAgentAsking => {
             "{agent} is asking something. Answer it in the terminal, then send."
         }
+        L10nKey::ComposerSentInPart => {
+            "Only part of the message reached {agent}, and it has not been sent. When typing works here again, press Enter in the box to send the rest."
+        }
         L10nKey::CmdFindNext => "Find Next",
         L10nKey::CmdFindPrevious => "Find Previous",
         L10nKey::CmdCopy => "Copy",
