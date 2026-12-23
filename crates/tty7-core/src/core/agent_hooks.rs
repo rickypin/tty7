@@ -6058,6 +6058,56 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         }
     }
 
+    /// These files hold API keys as well as hooks, and a user who closed one to
+    /// everybody else did not ask for that to change.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_come_and_go_without_opening_the_config_to_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let host = local_host();
+        let mut covered = 0;
+        for agent in HookAgent::ALL {
+            // Installing these two runs the agent's own CLI. They write through
+            // `HookTarget::write` as the rest do.
+            if matches!(agent, HookAgent::Muse | HookAgent::Codex) {
+                continue;
+            }
+            let home = tempfile::tempdir().unwrap();
+            let at = |exe: &str| HookTarget {
+                host: &*host,
+                home: home.path().to_path_buf(),
+                exe: PathBuf::from(exe),
+            };
+            let (old, new) = (at("/opt/old/tty7-app"), at("/opt/new/tty7-app"));
+            let config = agent.target_path(&new);
+            // `XDG_CONFIG_HOME` and the like point some of them elsewhere, and a
+            // test writes nowhere but in its own directory.
+            if !config.starts_with(home.path()) {
+                continue;
+            }
+            covered += 1;
+            let private = || {
+                let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{agent:?}");
+            };
+
+            install_hooks(&old, agent).unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            install_hooks(&old, agent).unwrap();
+            private();
+            // What a refresh does to hooks of an older tty7.
+            install_hooks(&new, agent).unwrap();
+            private();
+            assert_eq!(hooks_state(&new, agent), HooksState::Installed, "{agent:?}");
+            uninstall_hooks(&new, agent).unwrap();
+            // A file that is all tty7's goes with the hooks.
+            if config.exists() {
+                private();
+            }
+        }
+        assert!(covered >= 10, "only {covered} agents were looked at");
+    }
+
     #[test]
     fn uninstalling_goose_takes_its_generated_plugin_dirs_with_it() {
         let root = std::env::temp_dir().join(format!("tty7-goose-test-{}", std::process::id()));
