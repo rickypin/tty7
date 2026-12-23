@@ -57,9 +57,11 @@ still a workspace, opened from the same switcher.
 Here is the part that matters. **The window does not own your shells — a
 background server does.**
 
-Quitting tty7 closes the window and leaves that server running. Your build keeps
-building, your agent keeps working, your SSH session stays up. Open tty7 again
-and it reattaches to exactly what was there.
+Closing the window leaves that server running, and tty7 in the tray. Your build
+keeps building, your agent keeps working, your SSH session stays up. Open a
+window again and it reattaches to exactly what was there. With the
+[tray icon](/agents/status#the-tray-icon) off, closing the last window ends the
+app, and the server still runs.
 
 This is also why:
 
@@ -68,8 +70,9 @@ This is also why:
 - **A crash is not a catastrophe.** Panes come back showing what was on them:
   a capped tail of each pane's output is kept on disk and handed to the pane
   that reopens on its id.
-- **Stopping is explicit.** *Quit and Stop Server…* in the tray menu is the only
-  ordinary way to end everything, and it warns you first.
+- **Stopping is explicit.** Quitting (the menu, the shortcut, or *Quit and Stop
+  Server…* in the tray menu) is the only ordinary way to end everything on this
+  computer, and it warns you first. Servers on other machines keep running.
 
 <Warning>
   Restarting the server ends every process in every pane on that machine —
@@ -79,7 +82,7 @@ This is also why:
 
 ### What survives what
 
-| | Close a tab | Quit tty7 | Stop the server | Reboot |
+| | Close a tab | Close the window | Quit tty7 | Reboot |
 |---|:--:|:--:|:--:|:--:|
 | The shell keeps running | ✗ | ✓ | ✗ | ✗ |
 | The layout comes back | ✗ | ✓ | ✓ | ✓ |

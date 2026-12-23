@@ -21,7 +21,7 @@
 
 <br />
 
-<a href="assets/tour.mp4"><img src="assets/tour.webp" alt="One-minute tour of tty7: agents across repos, one agent driving another through the CLI, the prompt editor, diffs, dragging panes, and sessions that survive quitting the app" width="900" /></a>
+<a href="assets/tour.mp4"><img src="assets/tour.webp" alt="One-minute tour of tty7: agents across repos, one agent driving another through the CLI, the prompt editor, diffs, dragging panes, and sessions that outlive the window" width="900" /></a>
 
 <sub>▶ <a href="assets/tour.mp4">Watch in full quality</a></sub>
 
@@ -33,7 +33,7 @@ A background server owns your shells and panes — not the window. Everything
 below follows from that.
 
 - **Performance** — ~2× the throughput of Alacritty, Ghostty, or Kitty ([benchmarks](#benchmarks))
-- **Persistent sessions** — quit the app and your shells keep running; after a reboot, layout, screen, and supported agent conversations come back. No tmux
+- **Persistent sessions** — close the window and your shells keep running; after quitting or a reboot, layout, screen, and supported agent conversations come back. No tmux
 - **Agent-aware** — Claude Code, Codex & co.: status, notifications, and git context for every repo at once
 - **Scriptable by agents** — one agent opens a pane for another, hands off a task, waits, and reads the result, with or without the GUI running
 - **Editor-grade input** — suggestions, completion, highlighting, history search, with no plugin to install
