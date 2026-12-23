@@ -5030,16 +5030,19 @@ impl Tty7App {
                     let pending = pending.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(delay).await;
-                        let _ = this.update_in(cx, |app, window, cx| {
-                            let still_there = app.tabs.iter().any(|tab| {
-                                tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
-                            });
-                            // Try Again got there first, or the tab is gone.
-                            if !still_there || !pending.read(cx).is_failed() {
-                                return;
-                            }
-                            pending.update(cx, |p, cx| p.retrying(cx));
-                            start_pane_spawn(pending.clone(), window, cx);
+                        // Not `this.update_in`, see `start_pane_spawn`.
+                        let _ = cx.update(|window, cx| {
+                            this.update(cx, |app, cx| {
+                                let still_there = app.tabs.iter().any(|tab| {
+                                    tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
+                                });
+                                // Try Again got there first, or the tab is gone.
+                                if !still_there || !pending.read(cx).is_failed() {
+                                    return;
+                                }
+                                pending.update(cx, |p, cx| p.retrying(cx));
+                                start_pane_spawn(pending.clone(), window, cx);
+                            })
                         });
                     })
                     .detach();
@@ -5052,7 +5055,8 @@ impl Tty7App {
             .iter()
             .any(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id));
         if !still_there {
-            release_unplaced_pane(parts, cx.background_executor());
+            let wanted = !pending.read(cx).end_on_arrival.is_set();
+            release_unplaced_pane(parts, wanted, cx.background_executor());
             return;
         }
         let was_focused = pending.read(cx).focus_handle.contains_focused(window, cx);
@@ -5513,8 +5517,8 @@ impl Tty7App {
                 .leaves()
                 .into_iter()
                 .find(|l| l.contains_focused(window, cx))
-                .and_then(|l| pane_to_end(&l, cx))
         });
+        let ending = focused.as_ref().and_then(|l| pane_to_end(l, cx));
         let outcome = match self.tabs.get_mut(self.active) {
             Some(tab) => tab.pane.close_focused(window, cx),
             None => return,
@@ -5536,9 +5540,13 @@ impl Tty7App {
                 }
             }
             CloseOutcome::Collapsed => {
-                if let Some((pane, route, _)) = focused {
+                if let Some((pane, route, _)) = ending {
                     kill_pane_off_thread(route, pane, cx.background_executor());
                 }
+                focused
+                    .and_then(|l| end_on_arrival(&l, cx))
+                    .iter()
+                    .for_each(|pane| pane.set());
                 self.focus_active(window, cx);
                 self.save_session(cx);
                 cx.notify();
@@ -6514,6 +6522,12 @@ impl Tty7App {
             .iter()
             .filter_map(|slot| pane_to_end(slot, cx))
             .collect();
+        let coming: Vec<_> = self.tabs[index]
+            .pane
+            .leaves()
+            .iter()
+            .filter_map(|slot| end_on_arrival(slot, cx))
+            .collect();
         // Where the machine keeps closed tabs, the tab is closed into its list
         // and the machine stops the panes: a kill from here would drop the
         // screens a reopen restores from. That happens in the sync the
@@ -6531,10 +6545,12 @@ impl Tty7App {
                 route: crate::terminal::PaneRoute::for_workspace(
                     self.window_workspace(cx).as_ref(),
                 ),
+                coming,
             };
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
         } else {
             self.remember_closed_here(snapshot.clone());
+            coming.iter().for_each(|pane| pane.set());
         }
         for (pane, route) in match remembered {
             true => here,
@@ -6570,6 +6586,7 @@ impl Tty7App {
             // the window was told to re-pull just now. Close it the way a
             // machine without the list would: kept here, ended from here.
             self.remember_closed_here(snapshot);
+            unsent.coming.iter().for_each(|pane| pane.set());
             for pane in unsent.panes {
                 kill_pane_off_thread(unsent.route.clone(), pane, cx.background_executor());
             }
@@ -11869,11 +11886,15 @@ pub(crate) fn new_terminal(
         .map(|w| crate::ui::remote_connect::target_label(cx, &w.target))
         .unwrap_or_else(|| t(L10nKey::AppLocalServerName).to_string());
     let pending = cx.new(|cx| crate::ui::pending_pane::PendingPane::new(machine, spawn, cx));
-    cx.subscribe_in(
+    // Not `subscribe_in`, see `start_pane_spawn`.
+    let (this, own_window) = (cx.weak_entity(), window.window_handle());
+    App::subscribe(
+        cx,
         &pending,
-        window,
-        |_app, pending, _: &crate::ui::pending_pane::RetryRequested, window, cx| {
-            start_pane_spawn(pending.clone(), window, cx);
+        move |pending, _: &crate::ui::pending_pane::RetryRequested, cx| {
+            let _ = own_window.update(cx, |_, window, cx| {
+                this.update(cx, |_, cx| start_pane_spawn(pending, window, cx))
+            });
         },
     )
     .detach();
@@ -11890,6 +11911,7 @@ fn start_pane_spawn(
 ) {
     let spawn = pending.read(cx).spawn.clone();
     let slot_id = pending.entity_id();
+    let end_on_arrival = pending.read(cx).end_on_arrival.clone();
     let font_size = spawn.font_size;
     cx.spawn_in(window, async move |this, cx| {
         let parts = cx
@@ -11917,7 +11939,7 @@ fn start_pane_spawn(
         });
         // Still here: the window it was for closed in the meantime.
         if let Some(Ok(parts)) = parts {
-            release_unplaced_pane(parts, cx.background_executor());
+            release_unplaced_pane(parts, !end_on_arrival.is_set(), cx.background_executor());
         }
     })
     .detach();
@@ -11930,13 +11952,15 @@ fn start_pane_spawn(
 /// end: a window lets go of its slots by showing another workspace, by drawing
 /// its layout again or by closing, and in all of those the pane goes on.
 /// Dropping the parts is what detaches from it. Where the user closed the pane
-/// itself, the close ended it; see [`pane_to_end`].
+/// itself it is not `wanted`: the close ended it (see [`pane_to_end`]), and it
+/// is ended again here in case that did not get through.
 fn release_unplaced_pane(
     parts: crate::terminal::view::ShellParts,
+    wanted: bool,
     executor: &gpui::BackgroundExecutor,
 ) {
     let pane = parts.pane_id;
-    if parts.restored {
+    if parts.restored && wanted {
         log::info!("pane {pane} reattached after its slot went away; detaching");
         return;
     }
@@ -11962,6 +11986,13 @@ fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneR
             let route = crate::terminal::PaneRoute::for_workspace(spawn.workspace.as_ref());
             Some((spawn.restore_pane?, route, false))
         }
+    }
+}
+
+fn end_on_arrival(slot: &PaneSlot, cx: &App) -> Option<crate::ui::pending_pane::EndOnArrival> {
+    match slot {
+        PaneSlot::Ready(_) => None,
+        PaneSlot::Connecting(pending) => Some(pending.read(cx).end_on_arrival.clone()),
     }
 }
 
@@ -14040,6 +14071,10 @@ mod unplaced_pane_gpui_tests {
         attached: Vec<u64>,
         detached: Vec<u64>,
         started: u64,
+        /// How many more connections do not get through to the machine.
+        unreachable: u32,
+        /// How many more kills do not.
+        unheard_kills: u32,
     }
 
     struct FakeDaemon {
@@ -14107,11 +14142,15 @@ mod unplaced_pane_gpui_tests {
         loop {
             let (kind, payload) = read_frame(&mut stream)?;
             if kind == ROUTE_KIND {
+                let mut machine = machine.lock().unwrap();
+                let ok = machine.unreachable == 0;
+                machine.unreachable = machine.unreachable.saturating_sub(1);
+                drop(machine);
                 let ack = serde_json::to_vec(&RouteAck {
-                    ok: true,
+                    ok,
                     link: None,
                     action: None,
-                    error: None,
+                    error: (!ok).then(|| "no route".into()),
                 })?;
                 write_frame(&mut stream, ROUTE_KIND, &ack)?;
                 continue;
@@ -14139,6 +14178,7 @@ mod unplaced_pane_gpui_tests {
                     pane = Some(pane_id);
                     DaemonMsg::Spawned { pane_id }.encode(&mut stream)?;
                 }
+                ClientMsg::Kill { .. } if machine.unheard_kills > 0 => machine.unheard_kills -= 1,
                 ClientMsg::Kill { pane_id } => {
                     machine.running.remove(&pane_id);
                 }
@@ -14247,7 +14287,42 @@ mod unplaced_pane_gpui_tests {
 
     #[gpui::test(iterations = 8)]
     fn closing_a_tab_that_is_still_reattaching_ends_its_pane(cx: &mut TestAppContext) {
+        close_a_tab(cx, 0);
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn closing_a_split_that_is_still_reattaching_ends_its_pane(cx: &mut TestAppContext) {
+        close_a_split(cx, 0);
+    }
+
+    /// The link that keeps a slot waiting is the one its close goes over. The
+    /// kill can be lost on it and the attach already on its way still land.
+    #[gpui::test(iterations = 8)]
+    fn a_pane_whose_close_was_not_heard_is_ended_when_it_lands(cx: &mut TestAppContext) {
+        close_a_tab(cx, 1);
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn a_split_whose_close_was_not_heard_is_ended_when_it_lands(cx: &mut TestAppContext) {
+        close_a_split(cx, 1);
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn a_close_that_was_not_heard_outlives_the_window(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::running(&[RUNNING]);
+        daemon.machine.lock().unwrap().unheard_kills = 1;
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_tab_inner(0, true, window, cx);
+            window.remove_window();
+        });
+        drop(app);
+        daemon.wait_for(&vcx, "the pane is ended", |m| m.running.is_empty());
+    }
+
+    fn close_a_tab(cx: &mut TestAppContext, unheard_kills: u32) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        daemon.machine.lock().unwrap().unheard_kills = unheard_kills;
         let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING), None]);
         app.update_in(&mut vcx, |app, window, cx| {
             app.close_tab_inner(0, true, window, cx)
@@ -14259,10 +14334,10 @@ mod unplaced_pane_gpui_tests {
         app.update_in(&mut vcx, |app, _, _| assert_eq!(app.tabs.len(), 1));
     }
 
-    #[gpui::test(iterations = 8)]
-    fn closing_a_split_that_is_still_reattaching_ends_its_pane(cx: &mut TestAppContext) {
+    fn close_a_split(cx: &mut TestAppContext, unheard_kills: u32) {
         const SIBLING: u64 = 4243;
         let daemon = FakeDaemon::running(&[RUNNING, SIBLING]);
+        daemon.machine.lock().unwrap().unheard_kills = unheard_kills;
         let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
         app.update_in(&mut vcx, |app, window, cx| {
             let sibling = connecting_slot(app, Some(SIBLING), window, cx);
@@ -14322,6 +14397,61 @@ mod unplaced_pane_gpui_tests {
         assert_eq!(daemon.machine.lock().unwrap().running.len(), 1);
     }
 
+    /// A slot that could not reach its machine asks again on its own, and when
+    /// told to. That too was left to the window that drew the app last.
+    #[gpui::test(iterations = 4)]
+    fn a_retry_comes_up_in_its_own_window_whatever_settings_does(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING, RUNNING + 1]);
+        let (app, mut vcx) = connecting_window(cx, &[]);
+        for (tab, by_hand) in [false, true].into_iter().enumerate() {
+            daemon.machine.lock().unwrap().unreachable = 1;
+            let pane = RUNNING + tab as u64;
+            let slot = app.update_in(&mut vcx, |app, window, cx| {
+                let slot = connecting_slot(app, Some(pane), window, cx);
+                app.tabs.push(Tab::new(Pane::leaf(slot.clone())));
+                slot
+            });
+            let PaneSlot::Connecting(pending) = slot else {
+                unreachable!()
+            };
+            daemon.wait_for(&vcx, "the machine is not reached", |_| {
+                pending.read_with(&vcx, |pending, _| pending.is_failed())
+            });
+
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.open_settings_window_then(window, cx, None)
+            });
+            vcx.run_until_parked();
+            let (settings, _) = app
+                .read_with(&vcx, |app, _| app.settings_window)
+                .expect("the settings window is open");
+            settings
+                .update(&mut vcx, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    window.remove_window();
+                })
+                .unwrap();
+            if by_hand {
+                pending.update(&mut vcx, |pending, cx| {
+                    pending.retrying(cx);
+                    cx.emit(crate::ui::pending_pane::RetryRequested);
+                });
+            } else {
+                vcx.background_executor
+                    .advance_clock(Duration::from_secs(2));
+            }
+            daemon.wait_for(&vcx, "the pane is reattached", |m| {
+                m.attached.contains(&pane)
+            });
+            app.read_with(&vcx, |app, _| {
+                assert!(
+                    matches!(app.tabs[tab].pane.leaves()[0], PaneSlot::Ready(_)),
+                    "and takes its slot"
+                )
+            });
+        }
+    }
+
     #[gpui::test(iterations = 8)]
     fn a_window_closed_while_its_panes_come_up_ends_only_the_new_ones(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::running(&[RUNNING]);
@@ -14350,7 +14480,7 @@ pub(crate) mod quit_gpui_tests {
     use crate::ui::i18n::{L10nKey, t};
     use crate::ui::pane::{Pane, PaneSlot};
     use crate::ui::windows::{LeftForTest, ServerAtQuit, WindowRegistry};
-    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::time::{Duration, Instant};
 
     /// The app, with its own prompt cards when `cards` and gpui's test prompts
@@ -14673,8 +14803,47 @@ pub(crate) mod quit_gpui_tests {
         });
         kept.vcx.update(|window, _| window.remove_window());
         assert!(!left(cx));
-        cx.update(|cx| crate::ui::windows::quit(cx, ServerAtQuit::Stop));
-        assert!(left(cx), "with no window left there is nobody to ask");
+        cx.update(|cx| crate::ui::windows::quit(cx, ServerAtQuit::Leave));
+        assert!(
+            left(cx),
+            "with no window left there is nothing to ask about"
+        );
+    }
+
+    /// Quit by `quit` once the only window is gone, its entry still there: the
+    /// server is not to stop unasked, so a window comes up to ask in.
+    pub(crate) fn quit_without_a_window(cx: &mut TestAppContext, quit: impl FnOnce(&mut App)) {
+        launch(cx, true);
+        let mut gone = open_window(cx);
+        gone.vcx.update(|window, _| window.remove_window());
+        cx.update(|cx| {
+            // A workspace to come back to: a fresh one would open a shell.
+            let kept = crate::core::session::WindowView::default();
+            crate::core::session::WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    active: Some(kept.id),
+                    views: vec![kept],
+                },
+            );
+            quit(cx)
+        });
+        assert!(!left(cx), "nobody was asked about the server");
+        let asked = cx.update(|cx| {
+            let workspace = WindowRegistry::most_recent(cx).expect("a window was opened");
+            WindowRegistry::window_for(cx, workspace)
+                .unwrap()
+                .update(cx, |_, window, cx| {
+                    crate::ui::prompt::is_open_in(window, cx)
+                })
+        });
+        assert!(asked.unwrap(), "and asks there");
+    }
+
+    /// The menu bar's Quit on a Mac, with the app retired to the tray.
+    #[gpui::test]
+    fn a_quit_without_a_window_opens_one_to_ask_in(cx: &mut TestAppContext) {
+        quit_without_a_window(cx, |cx| crate::ui::windows::quit(cx, ServerAtQuit::Stop));
     }
 
     /// The version-mismatch prompt's Quit, which keeps the server.

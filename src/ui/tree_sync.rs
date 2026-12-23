@@ -152,6 +152,8 @@ pub(crate) struct Retiring {
     /// The tab's panes on the window's machine.
     pub panes: Vec<u64>,
     pub route: crate::terminal::PaneRoute,
+    /// For those the window was still reattaching to.
+    pub coming: Vec<crate::ui::pending_pane::EndOnArrival>,
 }
 
 /// Records that the user closed `tab` in this window, which is what lets the
@@ -327,8 +329,14 @@ fn end_unsent_retirements(cx: &mut App, retired: &mut Vec<Retiring>, dropped: &[
         let Some(at) = retired.iter().position(|r| r.tab == *tab) else {
             continue;
         };
-        let Retiring { panes, route, .. } = retired.remove(at);
+        let Retiring {
+            panes,
+            route,
+            coming,
+            ..
+        } = retired.remove(at);
         log::info!("the machine never took closed tab {tab}; ending its panes from here");
+        coming.iter().for_each(|pane| pane.set());
         cx.background_executor()
             .spawn(async move {
                 for pane in panes {
@@ -3659,6 +3667,7 @@ mod tests {
             tab,
             panes,
             route: crate::terminal::PaneRoute::Local,
+            coming: Vec::new(),
         }
     }
 
@@ -3721,6 +3730,29 @@ mod tests {
         assert!(remember_closes(&mut ops, &mut waiting).is_empty());
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].tab, tab);
+    }
+
+    /// Ended from here over a link that just failed the close, so a pane whose
+    /// reattach is on its way has to be ended when it lands.
+    #[gpui::test]
+    fn a_close_the_machine_never_took_ends_what_is_still_coming(cx: &mut gpui::TestAppContext) {
+        let tab = TabId::new();
+        let coming = crate::ui::pending_pane::EndOnArrival::default();
+        let mut retired = vec![Retiring {
+            coming: vec![coming.clone()],
+            ..retiring(tab, Vec::new())
+        }];
+        let close = |tab| ControlRequest::TabCloseRemembered {
+            workspace: WorkspaceId::new(),
+            tab,
+            panes: Vec::new(),
+        };
+        cx.update(|cx| {
+            end_unsent_retirements(cx, &mut retired, &[close(TabId::new())]);
+            assert!(!coming.is_set(), "another tab's close");
+            end_unsent_retirements(cx, &mut retired, &[close(tab)]);
+        });
+        assert!(coming.is_set() && retired.is_empty());
     }
 
     /// A reopened tab comes back as the restore reads one: same shape, each

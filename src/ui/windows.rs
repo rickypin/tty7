@@ -209,32 +209,55 @@ pub(crate) enum ServerAtQuit {
     Leave,
 }
 
-/// Quit, after asking in a workspace window. With no window there is nothing
-/// to lose here and nowhere to ask, so the app just goes.
+/// Quit, after asking in a workspace window.
 ///
 /// Deferred: a chord is dispatched inside its window's own update, and until
 /// that is over the window cannot be asked in.
 pub(crate) fn quit(cx: &mut App, server: ServerAtQuit) {
-    cx.defer(move |cx| {
-        if !ask_to_quit(cx, server) {
-            leave(cx);
-        }
-    });
+    cx.defer(move |cx| quit_in_any(cx, server));
 }
 
 /// Take a quit on in `workspace`'s window, or in another if that one is gone.
 pub(crate) fn quit_through(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) {
     cx.defer(move |cx| {
-        if !ask_in(cx, workspace, server) && !ask_to_quit(cx, server) {
-            leave(cx);
+        if !ask_in(cx, workspace, server) {
+            quit_in_any(cx, server);
         }
     });
+}
+
+/// With no window on screen there is no file to lose, but one is opened to ask
+/// about the server in. Retiring to the tray leaves every shell running, so
+/// there can be a whole session behind an app without windows. "Anything still
+/// running in your shells is terminated" is the one thing standing between a
+/// quit and all of it, and a confirmation needs a window to appear in. Stopping
+/// the server here instead would take the shells with no way to say no.
+fn quit_in_any(cx: &mut App, server: ServerAtQuit) {
+    if ask_to_quit(cx, server) {
+        return;
+    }
+    if server == ServerAtQuit::Leave {
+        return leave(cx);
+    }
+    reopen(cx);
+    if ask_to_quit(cx, server) {
+        return;
+    }
+    // The window would not open, so nothing can be confirmed in it. Quit still
+    // has to work: a tray whose only exit is inert strands the app.
+    log::warn!("no window to confirm the quit in; stopping the server anyway");
+    cx.spawn(async move |cx| {
+        cx.background_spawn(async { crate::daemon::spawn::stop() })
+            .await;
+        cx.update(leave);
+    })
+    .detach();
 }
 
 /// Start the quit in a workspace window, the last used one first, and say
 /// whether there was one. Its answers carry the quit out, so the caller has
 /// nothing more to do. Not for calling from inside a window's update.
-pub(crate) fn ask_to_quit(cx: &mut App, server: ServerAtQuit) -> bool {
+fn ask_to_quit(cx: &mut App, server: ServerAtQuit) -> bool {
     while let Some(workspace) = WindowRegistry::most_recent(cx) {
         if ask_in(cx, workspace, server) {
             return true;
