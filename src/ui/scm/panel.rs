@@ -520,8 +520,11 @@ impl Tty7App {
                     None if status.upstream.is_some() => t(L10nKey::ScmSync),
                     None => t(L10nKey::ScmPublishBranch),
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.run_scm_action(ScmIntent::Sync, window, cx);
+                .on_click(cx.listener({
+                    let repo = repo.clone();
+                    move |this, _, window, cx| {
+                        this.run_scm_action_on(repo.clone(), ScmIntent::Sync, window, cx);
+                    }
                 })),
             )
             .into_any_element()
@@ -670,9 +673,11 @@ impl Tty7App {
                         .disabled(unpushable && matches!(intent, ScmIntent::Push))
                         .on_click({
                             let app = app.clone();
+                            let repo = repo.clone();
                             move |_, window, cx| {
-                                let _ = app
-                                    .update(cx, |this, cx| this.run_scm_action(intent, window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.run_scm_action_on(repo.clone(), intent, window, cx)
+                                });
                             }
                         }),
                 );
@@ -1097,10 +1102,9 @@ impl Tty7App {
                             .disabled(!live)
                             .when(!live, |b| b.tooltip(t(plan.reason)))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.scm_commit(
+                                this.run_scm_action_on(
                                     repo_for_button.clone(),
-                                    this.scm.amend,
-                                    None,
+                                    ScmIntent::Commit,
                                     window,
                                     cx,
                                 );
@@ -1158,9 +1162,11 @@ impl Tty7App {
                     ] {
                         menu = menu.item(PopupMenuItem::new(t(label)).on_click({
                             let app = app.clone();
+                            let repo = repo.clone();
                             move |_, window, cx| {
-                                let _ = app
-                                    .update(cx, |this, cx| this.run_scm_action(intent, window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.run_scm_action_on(repo.clone(), intent, window, cx)
+                                });
                             }
                         }));
                     }

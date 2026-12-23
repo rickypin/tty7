@@ -61,6 +61,11 @@ All*, *Unstage All*, *Discard All*, *Create Branch*, *Sync*, *Push*, *Pull*,
 *Fetch* — so those are bindable. Checking out is a pick rather than a verb, so
 it lives only in the dropdown.
 
+They act on the repository the panel shows. With the panel closed that is the
+focused pane's, wherever the panel was before. A push, a pull or a commit does
+nothing if the branch has changed since the panel last read it: a notification
+says so, the panel shows the new one, and the next try goes through.
+
 <Warning>
   Checking out does not stash for you. A dirty tree that would be clobbered
   makes git refuse the checkout, and tty7 shows you git's own refusal as a

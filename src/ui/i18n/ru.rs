@@ -1569,6 +1569,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::ScmStashAll => "Спрятать всё",
         L10nKey::ScmNothingToCommit => "Нет изменений для коммита",
         L10nKey::ScmNetworkBusy => "Для этого репозитория ещё выполняется другая сетевая операция",
+        L10nKey::ScmBranchMoved => {
+            "Ничего не сделано: репозиторий теперь на {branch}. Повторите, если нужна именно эта ветка."
+        }
         L10nKey::ScmCommitNeedsMessage => "Сначала напишите сообщение коммита",
         L10nKey::ScmDetailFilesFailed => "Не удалось прочитать список файлов",
         L10nKey::ScmTimeNow => "сейчас",
