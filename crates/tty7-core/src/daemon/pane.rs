@@ -3550,6 +3550,20 @@ impl DaemonPane {
         }
     }
 
+    /// The directory the pane is in, by its own name, where [`Self::info`]'s
+    /// reaches a client as text. `None` for a pane on another machine: the
+    /// name is not this machine's to look up.
+    pub(crate) fn local_cwd(&self) -> Option<PathBuf> {
+        let (cwd, remote) = {
+            let st = even_if_broken(&self.state);
+            (st.cwd.clone(), st.remote.is_some())
+        };
+        if remote || self.pty().is_none() {
+            return None;
+        }
+        cwd.or_else(|| self.foreground_cwd())
+    }
+
     pub(crate) fn remote_context(&self) -> Option<RemoteContext> {
         let cached = even_if_broken(&self.state).remote.clone();
         cached.or_else(|| self.foreground_remote_context())
@@ -6141,6 +6155,43 @@ mod tests {
             ended.as_ref().is_err_and(|e| e.contains("not running")),
             "{ended:?}"
         );
+    }
+
+    /// What a pane in an ssh session says of its directory is a name on the
+    /// far machine, even where this one has a directory of that name.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_pane_on_another_machine_has_no_directory_on_this_one() {
+        let pane = DaemonPane::spawn(
+            1,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let here = pane.local_cwd();
+        {
+            let mut st = pane.state.lock().unwrap();
+            st.remote = Some(RemoteContext {
+                kind: RemoteKind::Ssh,
+                argv: vec!["ssh".into(), "build-box".into()],
+                target: "build-box".into(),
+            });
+            st.cwd = Some(PathBuf::from("/usr"));
+        }
+        let there = pane.local_cwd();
+        pane.kill();
+        assert_eq!(here, Some(PathBuf::from("/")));
+        assert_eq!(there, None);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

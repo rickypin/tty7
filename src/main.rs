@@ -549,7 +549,7 @@ fn apply_font_thicken(thicken: bool) {
 /// created the application. The native callback queues requests; UI state is
 /// then changed on gpui's application loop.
 fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
-    use crate::core::default_terminal::{ExternalOpen, parse_open_url};
+    use crate::core::default_terminal::{ExternalOpen, man_command, parse_open_url};
 
     for raw in urls {
         let request = match parse_open_url(&raw) {
@@ -575,11 +575,7 @@ fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
             }
             ExternalOpen::Ssh(ssh) => crate::ui::windows::quick_connect_from_url(cx, ssh),
             ExternalOpen::ManPage { section, page } => {
-                let mut command = String::from("man");
-                for argument in section.iter().chain(std::iter::once(&page)) {
-                    command.push(' ');
-                    command.push_str(&crate::core::shell_quote::quote_for_shell(argument, None));
-                }
+                let command = man_command(section.as_deref(), &page);
                 crate::ui::windows::run_local_command(cx, std::env::temp_dir(), command);
             }
         }

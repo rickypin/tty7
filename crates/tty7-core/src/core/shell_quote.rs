@@ -27,6 +27,10 @@
 //!
 //! A leading `~/` stays outside the quotes: quoting it would make it a literal
 //! and lose the home expansion the user is asking for.
+//!
+//! Quotes are for the shell, and a line typed at a prompt passes the tty and
+//! the line editor first. No quoting carries a control character past those;
+//! see [`types_as_written`].
 
 /// Characters that need no quoting in any shell we target.
 fn is_bare(c: char) -> bool {
@@ -94,6 +98,21 @@ pub fn runs_or_list(shell_program: &str) -> bool {
     ];
     let base = base_name(shell_program);
     OR_LIST.iter().any(|s| base.eq_ignore_ascii_case(s))
+}
+
+/// Whether `line`, typed at a prompt, reaches the shell as it is written.
+///
+/// The tty and the shell's line editor act on a control character before the
+/// shell sees a quote around it: a tab completes, and ^C drops the line and
+/// makes a command of what is left. Whatever types a line it composed asks this
+/// first.
+///
+/// A line feed passes. In an open quote it continues the line, which is how a
+/// message of several lines is typed. (A carriage return would do the same, but
+/// reaches the shell as a line feed.) A name on the line, which someone else may
+/// have chosen, has no use for one either: hold that to [`char::is_control`].
+pub fn types_as_written(line: &str) -> bool {
+    !line.contains(|c: char| c.is_control() && c != '\n')
 }
 
 /// Quote `path` as a single argument for the shell the pane is running.
@@ -181,6 +200,18 @@ pub fn unquote_word(word: &str, quoting: Quoting) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_character_does_not_type_as_written_however_it_is_quoted() {
+        for shell in [Some("zsh"), Some("pwsh"), Some("cmd.exe")] {
+            for name in ["a\tb", "a\rb", "a\u{3}b", "a\u{1b}b", "a\u{4}b", "a\u{7f}b"] {
+                let line = quote_for_shell(name, shell);
+                assert!(!types_as_written(&line), "{line:?}");
+            }
+        }
+        assert!(types_as_written("cd '/tmp/my dir' && claude 'one\ntwo'"));
+        assert!(types_as_written("cd /tmp/дом/日本"));
+    }
 
     #[test]
     fn only_shells_with_an_or_list_are_handed_one() {

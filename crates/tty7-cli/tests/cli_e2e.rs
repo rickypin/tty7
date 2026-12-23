@@ -1838,6 +1838,15 @@ fn worktree_new_sets_up_the_checkout_and_rm_takes_it_down(daemon: &Daemon) {
     let ws = daemon.run_json(&["new", &workdir()]);
     let ws = ws["id"].as_str().expect("new prints the workspace id");
     let repo_arg = repo.to_str().unwrap();
+    let untypeable = daemon.run(&[
+        "worktree", "new", "e2e-tab", "--ws", ws, "--repo", repo_arg, "--agent", "claude",
+        "--task", "a\tb",
+    ]);
+    assert!(!untypeable.status.success(), "a tab was typed at a prompt");
+    assert!(
+        !repo.join(".tty7/worktrees").exists(),
+        "and a worktree made for it"
+    );
     let made = daemon.run_json(&["worktree", "new", "e2e-wt", "--ws", ws, "--repo", repo_arg]);
     let path = std::path::PathBuf::from(made["path"].as_str().expect("new prints the path"));
     let pane = made["pane"].as_u64().expect("worktree new prints the pane");

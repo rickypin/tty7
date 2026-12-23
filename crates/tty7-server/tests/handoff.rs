@@ -259,6 +259,74 @@ fn a_handoff_to_something_that_will_not_exec_leaves_the_daemon_serving() {
     session.kill().expect("kill the pane");
 }
 
+/// A pane in a directory whose name is not UTF-8 is listed, crosses a handoff,
+/// and takes the name across as it is: a pane opened afterwards by the text
+/// the new image gives a client for it starts in the directory itself.
+///
+/// Linux only: APFS refuses such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pane_in_a_directory_that_is_not_utf8_crosses_with_its_directory() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let before_instance = daemon.instance();
+    let work = tempfile::TempDir::new().unwrap();
+    let odd = work.path().join(std::ffi::OsStr::from_bytes(b"d\xff"));
+    std::fs::create_dir(&odd).expect("a directory whose name is not UTF-8");
+    std::fs::write(odd.join("only_in_there"), b"").unwrap();
+    let as_text = PathBuf::from(odd.to_string_lossy().into_owned());
+
+    let mut session = panes
+        .spawn(
+            Some(work.path().to_path_buf()),
+            size(),
+            Some(interactive_shell()),
+            None,
+            None,
+        )
+        .expect("spawn an interactive pane");
+    let pane_id = session.pane_id();
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    session.input(b"cd d*\r").expect("the shell takes input");
+    let cwd_of = |id: u64| {
+        let listed = panes.list().expect("the daemon lists its panes");
+        listed.into_iter().find(|p| p.pane_id == id)?.cwd
+    };
+    // This shell does not report its directory; the daemon looks for itself,
+    // when the pane prints something and not on every read.
+    let deadline = Instant::now() + STREAM_WITHIN;
+    while cwd_of(pane_id).as_ref() != Some(&as_text) {
+        assert!(Instant::now() < deadline, "the daemon never saw the `cd`");
+        std::thread::sleep(Duration::from_millis(100));
+        session.input(b"\r").expect("the shell takes input");
+    }
+    drop(session);
+
+    panes
+        .hand_off(&Daemon::binary())
+        .expect("the daemon hands over");
+    daemon.await_ready();
+    assert_ne!(daemon.instance(), before_instance, "a new image answers");
+    let told = cwd_of(pane_id).expect("the pane crossed, and its directory with it");
+    assert_eq!(told, as_text);
+
+    let mut session = panes
+        .spawn(Some(told), size(), Some(interactive_shell()), None, None)
+        .expect("spawn a pane beside it");
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    session
+        .input(b"echo in:$(ls):\r")
+        .expect("the shell takes input");
+    collect_until(&mut session, b"in:only_in_there:");
+    session.kill().expect("kill the pane");
+}
+
 /// Whether a bash that ran a command, and was then closed from outside, left
 /// it in its history file. bash writes that file as it exits, so this is
 /// whether it was given the time to.

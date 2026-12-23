@@ -94,7 +94,7 @@ pub struct ManagedWorktree {
 }
 
 pub fn managed(host: &dyn Host, cwd: &Path) -> Option<ManagedWorktree> {
-    let cwd = host.canonicalize(cwd).ok()?;
+    let cwd = nearest(host, cwd)?;
     let suffix = host.join(Path::new(".tty7"), "worktrees");
     if !cwd.ancestors().any(|a| a.ends_with(&suffix)) {
         return None;
@@ -132,7 +132,28 @@ pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
         return false;
     };
     cwds.iter()
-        .any(|c| host.canonicalize(c).is_ok_and(|c| c.starts_with(&path)))
+        .any(|c| nearest(host, c).is_some_and(|c| c.starts_with(&path)))
+}
+
+/// Where `cwd` is on disk. A pane tells its directory as text, and a name that
+/// is not UTF-8 leaves U+FFFD in it, which finds nothing: such a pane is still
+/// somewhere below the last directory that can be found. Any other directory
+/// that is not found is gone.
+fn nearest(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+    let garbled =
+        |text: &std::ffi::OsStr| text.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
+    let mut at = cwd;
+    let mut explained = true;
+    loop {
+        if let Ok(found) = host.canonicalize(at) {
+            return explained.then_some(found);
+        }
+        if !garbled(at.as_os_str()) {
+            return None;
+        }
+        explained = at.file_name().is_some_and(garbled);
+        at = at.parent()?;
+    }
 }
 
 pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Removed, String> {
@@ -387,11 +408,16 @@ pub fn create(host: &dyn Host, cwd: &Path, req: &WorktreeRequest) -> Result<NewW
         .and_then(Path::parent)
         .expect(".tty7/worktrees sits two levels under the main checkout")
         .to_path_buf();
+    let path = host.join(&dir, &req.name);
+    // The first line of a worktree's tab is typed and opens with a `cd` here
+    // (`setup::launch_line`).
+    if path.to_string_lossy().contains(char::is_control) {
+        return Err(format!("the path {path:?} has a control character"));
+    }
     host.create_dir(&dir, true)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     exclude(host, &main_root);
 
-    let path = host.join(&dir, &req.name);
     if host.exists(&path) {
         return Err(format!("{} already exists", path.display()));
     }
@@ -557,6 +583,34 @@ mod tests {
     }
 
     #[test]
+    fn create_refuses_a_path_that_cannot_be_typed() {
+        let h = h();
+        let repo = temp_repo("ctl");
+        let mut r = req("fine");
+        r.name = "a\tb".into();
+        assert!(
+            create(&*h, &repo, &r)
+                .unwrap_err()
+                .contains("control character")
+        );
+        assert!(!repo.join(".tty7").exists(), "nothing was made first");
+        assert!(!branch_exists(&*h, &repo, "fine"));
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // Windows has no such directory names.
+        #[cfg(unix)]
+        {
+            let repo = temp_repo("ctl\u{3}repo");
+            assert!(
+                create(&*h, &repo, &req("fine"))
+                    .unwrap_err()
+                    .contains("control character")
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    #[test]
     fn create_from_a_linked_worktree_lands_in_the_main_repo() {
         let h = h();
         let repo = temp_repo("nest");
@@ -658,6 +712,29 @@ mod tests {
         assert!(occupied(&*h, &wt.path, &[repo.clone(), inside]));
         assert!(!occupied(&*h, &wt.path, std::slice::from_ref(&repo)));
         assert!(!occupied(&*h, &wt.path, &[wt.path.join("gone")]));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A pane in a directory whose name is not UTF-8 tells it with U+FFFD for
+    /// what does not decode, and no such path exists.
+    #[test]
+    fn a_cwd_told_only_in_part_still_occupies_the_worktree() {
+        let h = h();
+        let repo = temp_repo("occ-lossy");
+        let wt = create(&*h, &repo, &req("occ-lossy-wt")).unwrap();
+        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}")]));
+        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}/deep")]));
+        assert!(!occupied(&*h, &wt.path, &[repo.join("sub\u{fffd}")]));
+        let found = managed(&*h, &wt.path.join("sub\u{fffd}/deep")).expect("the worktree");
+        assert_eq!(found.path, wt.path);
+        assert!(managed(&*h, &repo.join("sub\u{fffd}")).is_none());
+
+        // A name can also have U+FFFD in it on disk. What is gone below it
+        // is gone.
+        let named = wt.path.join("named\u{fffd}");
+        std::fs::create_dir(&named).unwrap();
+        assert!(occupied(&*h, &wt.path, std::slice::from_ref(&named)));
+        assert!(!occupied(&*h, &wt.path, &[named.join("gone")]));
         let _ = std::fs::remove_dir_all(&repo);
     }
 

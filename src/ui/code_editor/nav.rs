@@ -1197,9 +1197,9 @@ pub(super) mod gpui_tests {
     pub(crate) fn open_rs(
         app: &Entity<Tty7App>,
         vcx: &mut VisualTestContext,
-        path: &str,
+        path: impl Into<PathBuf>,
     ) -> BufferId {
-        let path = PathBuf::from(path);
+        let path = path.into();
         app.update_in(vcx, |app, window, cx| {
             let host = app.active_host(cx).expect("a host");
             let tab = app.nav_tab().expect("a tab");
