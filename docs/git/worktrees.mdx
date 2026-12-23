@@ -112,6 +112,9 @@ change can come back:
 git checkout refs/tty7/trash/<name> -- .
 ```
 
+The snapshot holds the files as they are. A version that is only staged, with
+the file changed again since, is not kept.
+
 Files git ignores (`.env`, a local database, `target/`) are not in that
 snapshot, and go for good. The dialog names them.
 

@@ -11,7 +11,8 @@
 //! - files git ignores, which go without a snapshot ([`Survey::ignored`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use super::include::join_rel;
 use super::{git, list};
@@ -109,6 +110,8 @@ pub(super) struct Survey {
     pub blocked: Vec<Blocker>,
     /// Submodules of the checkout itself that are checked out.
     pub submodules: Vec<String>,
+    /// `git worktree lock` keeps it.
+    pub locked: bool,
 }
 
 /// Look `root` over. With `reveal`, changes the index was told to hide are
@@ -128,13 +131,16 @@ pub(super) fn survey(host: &dyn Host, root: &Path, reveal: bool) -> Result<Surve
     };
     let dirty = look.checkout(root, "")?;
     // A worktree of this same repo is found even inside an ignored directory.
+    let mut locked = false;
     for other in list(host, root)? {
-        if other.path != root
-            && let Ok(rel) = other.path.strip_prefix(root)
-            && host.exists(&other.path)
-        {
+        if other.path == root {
+            locked = other.locked;
+        } else if let Ok(rel) = other.path.strip_prefix(root) {
             let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
-            look.blocked.entry(rel.join("/")).or_insert("a worktree");
+            let rel = rel.join("/");
+            if meant(host, root, &rel).iter().any(|path| host.exists(path)) {
+                look.blocked.entry(rel).or_insert("a worktree");
+            }
         }
     }
     let mut named = look.files;
@@ -152,6 +158,7 @@ pub(super) fn survey(host: &dyn Host, root: &Path, reveal: bool) -> Result<Surve
             .map(|(path, why)| Blocker { path, why })
             .collect(),
         submodules: look.submodules,
+        locked,
     })
 }
 
@@ -223,7 +230,7 @@ impl Look<'_> {
         // Git passes over a `.git` in a directory it ignores or has files of
         // its own in, so those are looked at one by one.
         for d in ignored_dirs.into_iter().chain(index.dirs) {
-            if self.has_git(&join_rel(host, dir, &d)) {
+            if meant(host, dir, &d).iter().any(|dir| self.has_git(dir)) {
                 nested.push(d);
             }
         }
@@ -235,17 +242,23 @@ impl Look<'_> {
 
         for link in index.links {
             let path = join_rel(host, dir, &link);
+            let name = within(&link);
             match host.stat(&path) {
                 Ok(meta) if meta.is_dir && !meta.is_symlink => {}
                 // Gone, or something else now: an ordinary change.
                 Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if not_utf8(&link) {
+                        self.blocked
+                            .insert(name, "a submodule whose name is not UTF-8");
+                    }
+                    continue;
+                }
                 Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
             }
             let held = host
                 .read_dir(&path, None)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let name = within(&link);
             let why = if held.is_empty() {
                 continue;
             } else if !held.iter().any(|e| e.name == ".git") {
@@ -340,12 +353,16 @@ impl Index {
                 .is_ok_and(|v| v == "true")
         };
         if !self.skipped.is_empty() && !sparse() {
-            let there: Vec<&str> = self
-                .skipped
-                .iter()
-                .filter(|p| host.exists(&join_rel(host, dir, p)))
-                .map(String::as_str)
-                .collect();
+            let mut there: Vec<&str> = Vec::new();
+            for path in &self.skipped {
+                if is_there(host, &join_rel(host, dir, path))? {
+                    there.push(path);
+                } else if not_utf8(path) {
+                    return Err(format!(
+                        "git is told to skip {path}, and its name is not UTF-8"
+                    ));
+                }
+            }
             for some in there.chunks(100) {
                 let mut args = vec!["update-index", "--no-skip-worktree", "--"];
                 args.extend(some);
@@ -359,6 +376,53 @@ impl Index {
         }
         Ok(())
     }
+}
+
+/// Whether there is anything at `path`, a link to nothing included.
+fn is_there(host: &dyn Host, path: &Path) -> Result<bool, String> {
+    if host.stat(path).is_ok() {
+        return Ok(true);
+    }
+    // A stat goes through links, and fails for other reasons too. The
+    // directory says what is in it.
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    match host.read_dir(dir, None) {
+        Ok(held) => Ok(held.iter().any(|e| e.name.as_str() == name)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(format!("cannot read {}: {e}", dir.display())),
+    }
+}
+
+/// Whether `path` can be the text of a name that is not UTF-8. That text is
+/// all there is of such a name here, and leads nowhere on disk.
+fn not_utf8(path: &str) -> bool {
+    path.contains(char::REPLACEMENT_CHARACTER)
+}
+
+/// What `rel`, a path git printed, can stand for in `dir`: itself, and on this
+/// machine each name that is not UTF-8 and reads like it. A remote host only
+/// gives the text of a name.
+fn meant(host: &dyn Host, dir: &Path, rel: &str) -> Vec<PathBuf> {
+    if !not_utf8(rel) || !host.id().is_local() {
+        return vec![join_rel(host, dir, rel)];
+    }
+    let mut found = vec![dir.to_path_buf()];
+    for part in rel.split('/') {
+        if !not_utf8(part) {
+            found.iter_mut().for_each(|path| path.push(part));
+            continue;
+        }
+        found = found
+            .iter()
+            .filter_map(|path| std::fs::read_dir(path).ok())
+            .flat_map(|held| held.flatten())
+            .filter(|e| e.file_name().to_string_lossy() == part)
+            .map(|e| e.path())
+            .collect();
+    }
+    found
 }
 
 /// Whether a branch, the stash or a detached HEAD has a commit that no

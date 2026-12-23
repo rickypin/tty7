@@ -165,9 +165,11 @@ pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
         .any(|c| host.canonicalize(c).is_ok_and(|c| c.starts_with(&path)))
 }
 
-/// Why [`remove`] would refuse, if it would: for a caller with something to
-/// undo first. Unlike [`find`] this sees a change the index was told to hide,
-/// and takes the mark off, so it is for a checkout about to be deleted.
+/// Why [`remove`] would refuse over what the checkout holds, or over a lock,
+/// if it would: for a caller with something to undo first. The snapshot or git
+/// can still fail after this. Unlike [`find`] this sees a change the index was
+/// told to hide, and takes the mark off, so it is for a checkout about to be
+/// deleted.
 pub fn check_removal(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<(), String> {
     last_look(host, wt, force).map(drop)
 }
@@ -180,6 +182,12 @@ fn last_look(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Surve
             "{} has work in it that cannot be saved, so nothing was removed: {}",
             wt.path.display(),
             Blockers(&now.blocked)
+        ));
+    }
+    if now.locked {
+        return Err(format!(
+            "{} is locked; `git worktree unlock` it first",
+            wt.path.display()
         ));
     }
     if now.dirty && !force {
@@ -287,6 +295,8 @@ pub struct Listed {
     pub main: bool,
     /// Made by tty7, under `.tty7/worktrees/`.
     pub managed: bool,
+    /// `git worktree lock` keeps it from being removed.
+    pub locked: bool,
 }
 
 /// Every checkout of the repo `cwd` is in, the main one first.
@@ -302,7 +312,12 @@ pub fn list(host: &dyn Host, cwd: &Path) -> Result<Vec<Listed>, String> {
                 main: found.is_empty(),
                 path,
                 branch: None,
+                locked: false,
             });
+        } else if line == "locked" || line.starts_with("locked ") {
+            if let Some(last) = found.last_mut() {
+                last.locked = true;
+            }
         } else if let (Some(branch), Some(last)) = (line.strip_prefix("branch "), found.last_mut())
         {
             last.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
@@ -1041,8 +1056,12 @@ mod tests {
         let wt = create(&*h, &repo, &req("during-wt")).unwrap();
         let late = wt.path.join("late.txt");
         // Runs when the snapshot is filed, which is after the look.
-        let hook = repo.join(".git/hooks/reference-transaction");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let hooks = repo.join(".git/own-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        // Hooks are looked for where the user's settings say.
+        let set = ["git", "config", "core.hooksPath", hooks.to_str().unwrap()];
+        sh(&repo, &set);
+        let hook = hooks.join("reference-transaction");
         std::fs::write(
             &hook,
             format!("#!/bin/sh\necho late > '{}'\n", late.display()),
@@ -1051,9 +1070,9 @@ mod tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let m = managed(&*h, &wt.path).unwrap();
         assert!(!m.dirty && !late.exists());
-        let e = remove(&*h, &m, false).unwrap_err();
-        assert!(e.contains("untracked"), "{e}");
-        assert!(late.exists());
+        assert!(remove(&*h, &m, false).is_err());
+        assert!(late.exists(), "the hook ran, and what it left is there");
+        assert!(wt.path.join("a.txt").exists());
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -1250,6 +1269,106 @@ mod tests {
                 name
             );
         }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A link to nothing in the place of a file git was told to skip. A look
+    /// through the link says there is no file, as for one that was deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_in_the_place_of_a_skipped_file_is_saved() {
+        let h = h();
+        let repo = temp_repo("dangling");
+        for (name, link) in [("linked", true), ("gone", false)] {
+            let wt = create(&*h, &repo, &req(name)).unwrap();
+            let file = wt.path.join("a.txt");
+            git(&*h, &wt.path, &["update-index", "--skip-worktree", "a.txt"]).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            if link {
+                std::os::unix::fs::symlink("no/such/file", &file).unwrap();
+            }
+            assert_eq!(status(&wt.path), "");
+            let m = managed(&*h, &wt.path).unwrap();
+            // What the mark is for: the file is not wanted here.
+            assert_eq!(remove(&*h, &m, false).is_err(), link, "{name}");
+            if link {
+                remove(&*h, &m, true).unwrap();
+                let saved = ["show", "refs/tty7/trash/linked:a.txt"];
+                assert_eq!(git(&*h, &repo, &saved).unwrap(), "no/such/file");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Git's output is read as text, which for a name that is not UTF-8 is
+    /// not the name. The directory is looked into all the same, and does not
+    /// stop a removal by its name alone.
+    ///
+    /// Linux only: APFS refuses such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repository_in_a_directory_that_is_not_utf8_is_found() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let h = h();
+        let repo = temp_repo("latin1");
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"src/d\xff"));
+        std::fs::create_dir_all(repo.join(odd)).unwrap();
+        std::fs::write(repo.join(odd).join("lib.rs"), "").unwrap();
+        sh(&repo, &["git", "add", "."]);
+        sh(&repo, &["git", "commit", "-q", "-m", "src"]);
+        let wt = create(&*h, &repo, &req("latin1-wt")).unwrap();
+        init(&wt.path.join(odd));
+        assert_eq!(status(&wt.path), "");
+        let m = managed(&*h, &wt.path).unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("(a git repository of its own)"), "{e}");
+        std::fs::remove_dir_all(wt.path.join(odd).join(".git")).unwrap();
+
+        // Paths that git has to be given back, which can only be done as text.
+        let file = wt.path.join(odd).join("lib.rs");
+        let set = |mark: &str| {
+            let mut git = std::process::Command::new("git");
+            git.args(["update-index", mark, "--"]).arg(&file);
+            assert!(git.current_dir(&wt.path).status().unwrap().success());
+        };
+        set("--skip-worktree");
+        std::fs::write(&file, "changed").unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("not UTF-8"), "{e}");
+        std::fs::write(&file, "").unwrap();
+        set("--no-skip-worktree");
+
+        remove(&*h, &m, false).unwrap();
+        assert!(!wt.path.exists());
+
+        // One added like a submodule, whose work would have to be looked into.
+        let wt = create(&*h, &repo, &req("latin1-link")).unwrap();
+        init(&wt.path.join(odd).join("own"));
+        sh(&wt.path, &["git", "add", "."]);
+        sh(&wt.path, &["git", "commit", "-q", "-m", "link"]);
+        let m = managed(&*h, &wt.path).unwrap();
+        let e = remove(&*h, &m, true).unwrap_err();
+        assert!(e.contains("(a submodule whose name is not UTF-8)"), "{e}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_locked_worktree_is_refused_before_anything_is_closed() {
+        let h = h();
+        let repo = temp_repo("locked");
+        let wt = create(&*h, &repo, &req("locked-wt")).unwrap();
+        let path = wt.path.to_str().unwrap();
+        let m = managed(&*h, &wt.path).unwrap();
+        for reason in [&[][..], &["--reason", "in use"]] {
+            sh(
+                &repo,
+                &[&["git", "worktree", "lock"], reason, &[path]].concat(),
+            );
+            let e = check_removal(&*h, &m, true).unwrap_err();
+            assert!(e.contains("is locked"), "{e}");
+            sh(&repo, &["git", "worktree", "unlock", path]);
+        }
+        check_removal(&*h, &m, false).unwrap();
         let _ = std::fs::remove_dir_all(&repo);
     }
 
