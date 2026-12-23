@@ -2036,6 +2036,7 @@ impl Tty7App {
                 ),
                 cx,
             );
+            self.editor_saves_failed(id);
             return;
         }
         if let Some(f) = self.buffer_mut(id) {
@@ -4187,6 +4188,34 @@ mod close_gpui_tests {
                 .all(|t| t.tree_id.get() != tab)),
             "only now is ⌘W the terminal's"
         );
+    }
+
+    /// A quit that waits for a new file to be saved is over when the place
+    /// picked for it is taken by another open file. Left waiting, it would go
+    /// ahead at some later save.
+    #[gpui::test]
+    fn a_save_onto_another_open_file_ends_the_close_that_waited_for_it(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        open_rs(&app, &mut vcx, "/close/a.rs");
+        open_rs(&app, &mut vcx, "/close/b.rs");
+        settle(&mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let ids = app.tab_code().unwrap().files.clone();
+            let [saved, other] = ids[..] else {
+                panic!("two files are open: {ids:?}")
+            };
+            let tab = app.tabs[0].tree_id.get();
+            for ids in [vec![saved], vec![other]] {
+                app.editor.waiters.push(SaveWaiter {
+                    ids,
+                    then: AfterUnsaved::CloseTab(tab),
+                });
+            }
+            app.editor_save_to(saved, "/close/b.rs".into(), false, window, cx);
+            let waiting: Vec<_> = app.editor.waiters.iter().map(|w| w.ids.clone()).collect();
+            assert_eq!(waiting, [vec![other]]);
+        });
     }
 
     /// A tab switched to keeps its focus in its terminal, even with an empty

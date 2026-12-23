@@ -71,11 +71,12 @@ Closing the window leaves the background server running. Your shells, builds,
 and agent turns keep going, tty7 stays in the tray while its icon is on, and
 opening a window again reattaches to them.
 
-**Quit** stops the server along with the app, whether you pick it from the menu,
-press its shortcut in any tty7 window, or use **Quit and Stop Server…** in the
-tray icon's menu. It says so plainly before it does it: anything still running in
-your shells is terminated, while your tabs and layout are kept and reopen with
-fresh shells. Files with unsaved edits, in any window, are asked about first.
+**Quit** stops the server on this computer along with the app, whether you pick
+it from the menu, press its shortcut in any tty7 window, or use **Quit and Stop
+Server…** in the tray icon's menu. It says so plainly before it does it: anything
+still running in that server's shells is terminated, while your tabs and layout
+are kept and reopen with fresh shells. A workspace on another machine keeps
+running there. Files with unsaved edits, in any window, are asked about first.
 
 <Note>
   This is why there is no tmux in the picture. The persistence is not a feature

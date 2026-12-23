@@ -231,7 +231,7 @@ pub(crate) fn quit_through(cx: &mut App, workspace: WorkspaceId, server: ServerA
 /// there can be a whole session behind an app without windows. "Anything still
 /// running in your shells is terminated" is the one thing standing between a
 /// quit and all of it, and a confirmation needs a window to appear in. Stopping
-/// the server here instead would take the shells with no way to say no.
+/// the server without one would take the shells with no way to say no.
 fn quit_in_any(cx: &mut App, server: ServerAtQuit) {
     if ask_to_quit(cx, server) {
         return;
@@ -245,13 +245,8 @@ fn quit_in_any(cx: &mut App, server: ServerAtQuit) {
     }
     // The window would not open, so nothing can be confirmed in it. Quit still
     // has to work: a tray whose only exit is inert strands the app.
-    log::warn!("no window to confirm the quit in; stopping the server anyway");
-    cx.spawn(async move |cx| {
-        cx.background_spawn(async { crate::daemon::spawn::stop() })
-            .await;
-        cx.update(leave);
-    })
-    .detach();
+    log::warn!("no window to confirm the quit in; leaving the server running");
+    leave(cx);
 }
 
 /// Start the quit in a workspace window, the last used one first, and say

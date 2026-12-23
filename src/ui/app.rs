@@ -2157,8 +2157,8 @@ impl Tty7App {
         self.tabs
             .iter()
             .flat_map(|tab| tab.pane.leaves())
-            .filter_map(|slot| end_on_arrival(&slot, cx))
-            .for_each(|pane| pane.set());
+            .filter_map(|slot| still_coming(&slot, cx))
+            .for_each(|pane| pane.end.set());
     }
 
     pub(crate) fn teardown_workspace_forwards(&self, cx: &gpui::App) {
@@ -5554,9 +5554,9 @@ impl Tty7App {
                     kill_pane_off_thread(route, pane, cx.background_executor());
                 }
                 focused
-                    .and_then(|l| end_on_arrival(&l, cx))
+                    .and_then(|l| still_coming(&l, cx))
                     .iter()
-                    .for_each(|pane| pane.set());
+                    .for_each(|pane| pane.end.set());
                 self.focus_active(window, cx);
                 self.save_session(cx);
                 cx.notify();
@@ -6536,7 +6536,7 @@ impl Tty7App {
             .pane
             .leaves()
             .iter()
-            .filter_map(|slot| end_on_arrival(slot, cx))
+            .filter_map(|slot| still_coming(slot, cx))
             .collect();
         // Where the machine keeps closed tabs, the tab is closed into its list
         // and the machine stops the panes: a kill from here would drop the
@@ -6560,7 +6560,7 @@ impl Tty7App {
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
         } else {
             self.remember_closed_here(snapshot.clone());
-            coming.iter().for_each(|pane| pane.set());
+            coming.iter().for_each(|pane| pane.end.set());
         }
         for (pane, route) in match remembered {
             true => here,
@@ -6596,7 +6596,7 @@ impl Tty7App {
             // the window was told to re-pull just now. Close it the way a
             // machine without the list would: kept here, ended from here.
             self.remember_closed_here(snapshot);
-            unsent.coming.iter().for_each(|pane| pane.set());
+            unsent.coming.iter().for_each(|pane| pane.end.set());
             for pane in unsent.panes {
                 kill_pane_off_thread(unsent.route.clone(), pane, cx.background_executor());
             }
@@ -11999,10 +11999,16 @@ fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneR
     }
 }
 
-fn end_on_arrival(slot: &PaneSlot, cx: &App) -> Option<crate::ui::pending_pane::EndOnArrival> {
+fn still_coming(slot: &PaneSlot, cx: &App) -> Option<crate::ui::tree_sync::Coming> {
     match slot {
         PaneSlot::Ready(_) => None,
-        PaneSlot::Connecting(pending) => Some(pending.read(cx).end_on_arrival.clone()),
+        PaneSlot::Connecting(pending) => {
+            let pending = pending.read(cx);
+            Some(crate::ui::tree_sync::Coming {
+                pane: pending.spawn.restore_pane,
+                end: pending.end_on_arrival.clone(),
+            })
+        }
     }
 }
 
@@ -14085,6 +14091,9 @@ mod unplaced_pane_gpui_tests {
         unreachable: u32,
         /// How many more kills do not.
         unheard_kills: u32,
+        killed: Vec<u64>,
+        /// Connections it has not seen the end of.
+        open: u32,
     }
 
     struct FakeDaemon {
@@ -14112,8 +14121,10 @@ mod unplaced_pane_gpui_tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let machine = served.clone();
+                    machine.lock().unwrap().open += 1;
                     std::thread::spawn(move || {
                         let _ = serve(stream, &machine);
+                        machine.lock().unwrap().open -= 1;
                     });
                 }
             });
@@ -14137,6 +14148,24 @@ mod unplaced_pane_gpui_tests {
                 assert!(Instant::now() < deadline, "{what}: {seen}");
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+    }
+
+    impl FakeDaemon {
+        /// Everything sent to the machine so far has reached it, and nobody is
+        /// attached any more. Each kill has a connection of its own, which the
+        /// machine can come to last.
+        fn wait_until_quiet(&self, cx: &VisualTestContext) {
+            const NOBODY: u64 = 1;
+            cx.background_executor.run_until_parked();
+            // Connections are taken in turn, so this one is behind the rest.
+            crate::terminal::RemoteTerminal::kill_pane_on(
+                &crate::terminal::PaneRoute::Local,
+                NOBODY,
+            );
+            self.wait_for(cx, "nothing left to do", |m| {
+                m.killed.contains(&NOBODY) && m.open == 0
+            });
         }
     }
 
@@ -14191,6 +14220,7 @@ mod unplaced_pane_gpui_tests {
                 ClientMsg::Kill { .. } if machine.unheard_kills > 0 => machine.unheard_kills -= 1,
                 ClientMsg::Kill { pane_id } => {
                     machine.running.remove(&pane_id);
+                    machine.killed.push(pane_id);
                 }
                 ClientMsg::Detach => machine.detached.extend(pane),
                 _ => {}
@@ -14270,7 +14300,7 @@ mod unplaced_pane_gpui_tests {
         daemon.wait_for(&vcx, "the late attach lets go", |m| {
             m.detached == [RUNNING] || !m.running.contains(&RUNNING)
         });
-        vcx.background_executor.run_until_parked();
+        daemon.wait_until_quiet(&vcx);
         let machine = daemon.machine.lock().unwrap();
         assert_eq!(machine.attached, [RUNNING], "the attach did land");
         assert!(
@@ -14315,6 +14345,27 @@ mod unplaced_pane_gpui_tests {
     #[gpui::test(iterations = 8)]
     fn a_split_whose_close_was_not_heard_is_ended_when_it_lands(cx: &mut TestAppContext) {
         close_a_split(cx, 1);
+    }
+
+    /// With no reattach on its way, the close is all that ends the pane.
+    #[gpui::test(iterations = 4)]
+    fn closing_a_tab_whose_reattach_failed_ends_its_pane(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        daemon.machine.lock().unwrap().unreachable = 1;
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        let PaneSlot::Connecting(pending) =
+            app.read_with(&vcx, |app, _| app.tabs[0].pane.leaves()[0].clone())
+        else {
+            unreachable!()
+        };
+        daemon.wait_for(&vcx, "the machine is not reached", |_| {
+            pending.read_with(&vcx, |pending, _| pending.is_failed())
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_tab_inner(0, true, window, cx)
+        });
+        daemon.wait_for(&vcx, "the pane is ended", |m| m.running.is_empty());
+        assert!(daemon.machine.lock().unwrap().attached.is_empty());
     }
 
     #[gpui::test(iterations = 8)]
@@ -14490,6 +14541,7 @@ mod unplaced_pane_gpui_tests {
         daemon.wait_for(&vcx, "the new shell is ended", |m| {
             m.started == 1 && m.detached.contains(&RUNNING) && !m.running.contains(&STARTED)
         });
+        daemon.wait_until_quiet(&vcx);
         let machine = daemon.machine.lock().unwrap();
         assert!(
             machine.running.contains(&RUNNING),
@@ -14859,13 +14911,10 @@ pub(crate) mod quit_gpui_tests {
         assert!(!left(cx), "nobody was asked about the server");
         let asked = cx.update(|cx| {
             let workspace = WindowRegistry::most_recent(cx).expect("a window was opened");
-            WindowRegistry::window_for(cx, workspace)
-                .unwrap()
-                .update(cx, |_, window, cx| {
-                    crate::ui::prompt::is_open_in(window, cx)
-                })
+            let app = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade());
+            app.expect("and has its app").read(cx).quit_prompt_open
         });
-        assert!(asked.unwrap(), "and asks there");
+        assert!(asked, "and asks about the server there");
     }
 
     /// The menu bar's Quit on a Mac, with the app retired to the tray.
