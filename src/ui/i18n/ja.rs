@@ -655,6 +655,17 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "{path} — このペインはどのディレクトリにいるかを報告していないため、相対パスの起点がありません"
         }
         L10nKey::LinkFileMissing => "{path} — そのパスには何もありません",
+        L10nKey::LinkFileFarEnd => {
+            "{target} — このファイルは別のマシン上にあり、このペインからは開けません"
+        }
+        L10nKey::LinkOpenAsk => "このリンクを別のアプリで開きますか？",
+        L10nKey::LinkTooLongToShow => {
+            "リンクを開きませんでした: リンク先が {count} 文字あり、全体を表示できません"
+        }
+        L10nKey::LinkTargetCut => "{target}（途中まで表示、全 {count} 文字）",
+        L10nKey::LinkTargetCutWithHost => {
+            "{target}（途中まで表示、全 {count} 文字、ホスト: {host}）"
+        }
         L10nKey::LinkDirOutsideTree => {
             "{path} — 別のマシン上にあり、ファイルパネルで開いているどのフォルダにも含まれていません"
         }

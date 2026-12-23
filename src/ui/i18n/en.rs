@@ -642,6 +642,17 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{path} — this pane has not said which directory it is in, so a relative path has no base"
         }
         L10nKey::LinkFileMissing => "{path} — nothing at that path",
+        L10nKey::LinkFileFarEnd => {
+            "{target} — the file is on another machine, and this pane has no way to open it"
+        }
+        L10nKey::LinkOpenAsk => "Open this link in another app?",
+        L10nKey::LinkTooLongToShow => {
+            "Link not opened: its target has {count} characters, too many to show in full"
+        }
+        L10nKey::LinkTargetCut => "{target} (cut off, {count} characters in all)",
+        L10nKey::LinkTargetCutWithHost => {
+            "{target} (cut off, {count} characters in all; host: {host})"
+        }
         L10nKey::LinkDirOutsideTree => {
             "{path} — on another machine, and outside every folder the Files panel has open"
         }

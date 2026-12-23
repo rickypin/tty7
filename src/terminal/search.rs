@@ -878,7 +878,7 @@ impl PathStyle {
 /// The drive letter a path starts with, and everything after the colon — only
 /// when a separator follows it, which is what makes it absolute. `C:\x` and
 /// `c:/x` are; `C:x`, `C:` and `12:30` are not.
-fn drive_root(path: &str) -> Option<(char, &str)> {
+pub(super) fn drive_root(path: &str) -> Option<(char, &str)> {
     let mut chars = path.chars();
     let drive = chars.next().filter(char::is_ascii_alphabetic)?;
     let rest = path.strip_prefix(drive)?.strip_prefix(':')?;
