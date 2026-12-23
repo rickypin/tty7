@@ -35,7 +35,9 @@ Set inside every tty7 pane, inherited by anything you launch from one.
 | `TTY7_CONFIG_DIR` | The server's config dir. How the CLI finds the right server's sockets — you never pass a socket path. |
 
 Outside a tty7 shell the address-taking verbs fail with
-`not inside a tty7 shell — pass an explicit %pane/@tab/workspace`.
+`not inside a tty7 shell — pass an explicit %pane/@tab/workspace`. With `-m` they
+ask for one too: pane ids start from one on every machine, so this shell's pane
+and workspace are not taken for ones over there.
 
 ## Exit codes
 
