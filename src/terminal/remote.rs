@@ -180,7 +180,8 @@ impl PtySource {
 pub struct PaneWorkspace {
     pub workspace: crate::core::session::WorkspaceId,
     pub target: crate::core::session::RemoteTarget,
-    pub spec: Option<Box<NativeSshSpec>>,
+    /// How to reach the machine over SSH, or why it must not be tried.
+    pub spec: Result<Box<NativeSshSpec>, String>,
     /// The name the workspace answers to — its own label, or its machine's
     /// when it has none. A pane keeps answering to this name when its link
     /// dies (#438 gave SSH panes their host here; without this, a workspace
@@ -216,25 +217,18 @@ impl PaneWorkspace {
                 }
                 RouteHeader::local_stdio(program.clone(), &argv)
             }
-            (_, Some(spec)) => RouteHeader::ssh((**spec).clone()),
-            (_, None) => {
+            (_, Ok(spec)) => RouteHeader::ssh((**spec).clone()),
+            (_, Err(why)) => {
                 // Deliberately not the target: a `Profile` spells itself as
                 // its config UUID in `Display` and in `Debug` alike, and a
-                // deleted profile is exactly what empties `spec` here. This
+                // deleted profile is one reason to have no `spec` here. This
                 // sentence is not only logged — `land_pane` hands it to the
                 // pending pane, which prints the reason verbatim under
                 // "could not reach {machine}", so the UUID reached the screen
                 // (#485). The workspace's own name is what every other
                 // surface calls this thing.
-                return Err(match self.label.as_deref() {
-                    Some(label) => anyhow::anyhow!(
-                        "{label} has no SSH connection details, so its panes cannot be routed"
-                    ),
-                    None => anyhow::anyhow!(
-                        "this workspace has no SSH connection details, so its panes \
-                         cannot be routed"
-                    ),
-                });
+                let label = self.label.as_deref().unwrap_or("this workspace");
+                return Err(anyhow::anyhow!("{label} cannot be routed: {why}"));
             }
         };
         Ok(header.for_pane())
@@ -2730,7 +2724,7 @@ impl RemoteTerminal {
     ) -> Option<WorkspaceRequest> {
         Some(WorkspaceRequest {
             workspace: ws.workspace,
-            spec: ws.spec.clone()?,
+            spec: ws.spec.clone().ok()?,
             view_pane,
             op,
         })
@@ -5343,7 +5337,7 @@ mod route_header_tests {
         PaneWorkspace {
             workspace: WorkspaceId::new(),
             target,
-            spec: None,
+            spec: Err("that saved SSH profile no longer exists".into()),
             label: label.map(str::to_string),
             resize_echo: false,
             size_lease: false,
@@ -5777,7 +5771,7 @@ mod tests {
                 host: "build-box".into(),
                 port: 22,
             },
-            spec: Some(Box::new(
+            spec: Ok(Box::new(
                 serde_json::from_str(
                     r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#,
                 )
@@ -5830,7 +5824,7 @@ mod tests {
             target: crate::core::session::RemoteTarget::Wsl {
                 distro: "Ubuntu-22.04".into(),
             },
-            spec: None,
+            spec: Err("no SSH connection".into()),
             label: None,
             resize_echo: false,
             size_lease: false,
@@ -5849,7 +5843,7 @@ mod tests {
                 program: "/tmp/tty7-server".into(),
                 args: vec!["--stdio".into()],
             },
-            spec: None,
+            spec: Err("no SSH connection".into()),
             label: None,
             resize_echo: false,
             size_lease: false,
@@ -5873,7 +5867,7 @@ mod tests {
             target: crate::core::session::RemoteTarget::Alias {
                 alias: "build-box".into(),
             },
-            spec: None,
+            spec: Err("no SSH connection".into()),
             label: None,
             resize_echo: false,
             size_lease: false,

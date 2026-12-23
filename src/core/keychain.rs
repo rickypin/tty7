@@ -71,8 +71,20 @@ pub trait CredentialStore: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsCredentialStore;
 
+#[cfg(test)]
+thread_local! {
+    /// How many secrets a test's own thread has asked the system for.
+    pub(crate) static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl CredentialStore for OsCredentialStore {
     fn get(&self, service: &str, account: &str) -> CredentialResult<Option<String>> {
+        // What the machine a test runs on has saved is none of the test's.
+        #[cfg(test)]
+        ASKED.set(ASKED.get() + 1);
+        if cfg!(test) {
+            return Ok(None);
+        }
         let entry = keyring::Entry::new(service, account)
             .map_err(|e| CredentialError::Backend(e.to_string()))?;
         match entry.get_password() {

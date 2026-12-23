@@ -22,7 +22,7 @@ use crate::core::keychain::{
     CredentialRef, CredentialStore as _, OsCredentialStore, key_account_from_contents,
 };
 use crate::core::ssh_profile::{
-    Algorithms, AuthMode, ForwardKind, ForwardRule, HostPort, SshProfile, to_connect_string,
+    Algorithms, AuthMode, ForwardKind, ForwardRule, HostPort, SshProfile,
 };
 use crate::ui::app::{
     FONT_SIZE_STEP, LINE_HEIGHT_STEP, TITLE_BAR_HEIGHT, ThemeEdit, Tty7App, UI_FONT_SIZE_STEP,
@@ -1455,6 +1455,7 @@ pub(crate) struct SshProfileForm {
     loaded_key: Option<String>,
 
     jump: Entity<InputState>,
+    loaded_jump: LoadedJump,
 
     forwards: Vec<ForwardRuleForm>,
 
@@ -1737,6 +1738,55 @@ impl SshFormErrors {
     }
 }
 
+/// What the jump field said when the form opened, and what that stood for.
+///
+/// The field is one line of text, and the profile says more: a name can belong
+/// to two hosts, a jump host can be gone, and an imported `ProxyJump` is not a
+/// name at all. So a field nobody changed saves what it was opened on, and only
+/// a changed one is looked up.
+#[derive(Debug, Clone, Default)]
+struct LoadedJump {
+    shown: String,
+    host: Option<Uuid>,
+    proxy_jump: Option<String>,
+    chosen: bool,
+}
+
+/// How a host is reached, unless it is reached directly: the saved host it goes
+/// through, the hops an import found for it, or that the saved host is gone.
+fn jump_label(profile: &SshProfile, profiles: &[SshProfile]) -> Option<String> {
+    match profile.jump_host {
+        Some(id) => Some(match profiles.iter().find(|p| p.id == id) {
+            Some(jump) => jump.title(),
+            None => t(L10nKey::SettingsJumpHostMissing).to_string(),
+        }),
+        None => profile.proxy_jump.clone(),
+    }
+}
+
+/// Whether a host is linked to a jump host that is not saved any more, which
+/// means it cannot be connected to.
+fn jump_is_missing(profile: &SshProfile, profiles: &[SshProfile]) -> bool {
+    profile
+        .jump_host
+        .is_some_and(|id| !profiles.iter().any(|p| p.id == id))
+}
+
+/// The hosts that cannot be reached once `id` is no longer saved: the ones that
+/// jump through it, and the ones that jump through those.
+fn hosts_through(id: Uuid, profiles: &[SshProfile]) -> Vec<&SshProfile> {
+    let mut found: Vec<&SshProfile> = Vec::new();
+    while let Some(next) = profiles.iter().find(|p| {
+        p.id != id
+            && !found.iter().any(|f| f.id == p.id)
+            && p.jump_host
+                .is_some_and(|jump| jump == id || found.iter().any(|f| f.id == jump))
+    }) {
+        found.push(next);
+    }
+    found
+}
+
 /// The SSH profile form as plain text, lifted out of the `InputState` entities
 /// it lives in. The rules that turn it into a profile are the part worth
 /// testing, and a GPUI entity is not something a unit test can hand them, so
@@ -1750,6 +1800,7 @@ pub(crate) struct SshFormDraft {
     port: String,
     user: String,
     jump: String,
+    loaded_jump: LoadedJump,
     proxy_command: String,
     socks: String,
     http: String,
@@ -1807,24 +1858,32 @@ fn validate_ssh_draft(draft: SshFormDraft, profiles: &[SshProfile]) -> (SshProfi
     // nobody has: the lookup returned `None`, the profile saved as a direct
     // connection, and reopening the form showed an empty field.
     let jump_name = draft.jump.trim();
-    let jump_host = if jump_name.is_empty() {
-        None
-    } else {
-        let named = |p: &&SshProfile| p.name == jump_name;
-        // Duplicate names resolve to whichever profile comes first, as they
-        // always have. The one profile that can never be the answer is the one
-        // being edited, and typing its own name is worth saying out loud
-        // rather than quietly connecting direct.
-        match profiles.iter().filter(named).find(|p| p.id != draft.id) {
-            Some(p) => Some(p.id),
-            None => {
-                errors.jump = Some(match profiles.iter().any(|p| p.name == jump_name) {
-                    true => SshFieldError::JumpIsSelf,
-                    false => SshFieldError::JumpUnknown(jump_name.to_string()),
-                });
-                None
-            }
+    let loaded = draft.loaded_jump;
+    let (jump_host, proxy_jump, jump_chosen) = if jump_name == loaded.shown.trim() {
+        if loaded.host == Some(draft.id) {
+            errors.jump = Some(SshFieldError::JumpIsSelf);
         }
+        (loaded.host, loaded.proxy_jump, loaded.chosen)
+    } else if jump_name.is_empty() {
+        (None, None, true)
+    } else {
+        // Duplicate names resolve to whichever profile comes first, as they
+        // always have, and a nameless one goes by its address only where no
+        // name is meant. The one profile that can never be the answer is the
+        // one being edited, and typing its own name is worth saying out loud
+        // rather than quietly connecting direct.
+        let mut others = profiles.iter().filter(|p| p.id != draft.id);
+        let jump = others
+            .clone()
+            .find(|p| p.name == jump_name)
+            .or_else(|| others.find(|p| p.title() == jump_name));
+        if jump.is_none() {
+            errors.jump = Some(match profiles.iter().any(|p| p.title() == jump_name) {
+                true => SshFieldError::JumpIsSelf,
+                false => SshFieldError::JumpUnknown(jump_name.to_string()),
+            });
+        }
+        (jump.map(|p| p.id), None, true)
     };
 
     let proxy = |text: &str, default_port: u16, slot: &mut Option<SshFieldError>| {
@@ -1848,6 +1907,8 @@ fn validate_ssh_draft(draft: SshFormDraft, profiles: &[SshProfile]) -> (SshProfi
         port,
         user: draft.user.trim().to_string(),
         jump_host,
+        proxy_jump,
+        jump_chosen,
         proxy_command: (!proxy_command.is_empty()).then(|| proxy_command.to_string()),
         socks_proxy,
         http_proxy,
@@ -2258,22 +2319,18 @@ impl Tty7App {
             });
             return;
         }
-        let jump_name = profile
-            .jump_host
-            .and_then(|id| {
-                cx.global::<Config>()
-                    .ssh_profiles
-                    .iter()
-                    .find(|p| p.id == id)
-                    .map(|p| p.name.clone())
-            })
-            .unwrap_or_default();
+        let loaded_jump = LoadedJump {
+            shown: jump_label(profile, &cx.global::<Config>().ssh_profiles).unwrap_or_default(),
+            host: profile.jump_host,
+            proxy_jump: profile.proxy_jump.clone(),
+            chosen: profile.jump_chosen,
+        };
 
         let name = seed_hinted(window, cx, &profile.name, t(L10nKey::SettingsNameHint));
         let host = seed_hinted(window, cx, &profile.host, t(L10nKey::SettingsHostHint));
         let port = seed_input(window, cx, &profile.port.to_string(), false);
         let user = seed_hinted(window, cx, &profile.user, t(L10nKey::SettingsUserHint));
-        let jump = seed_input(window, cx, &jump_name, false);
+        let jump = seed_input(window, cx, &loaded_jump.shown, false);
         let forwards: Vec<ForwardRuleForm> = profile
             .forwards
             .iter()
@@ -2436,6 +2493,7 @@ impl Tty7App {
             loaded_endpoint: (profile.user.clone(), profile.host.clone(), profile.port),
             loaded_key,
             jump,
+            loaded_jump,
             forwards,
             identity_files,
             proxy_command,
@@ -2494,6 +2552,7 @@ impl Tty7App {
             port: val(&form.port),
             user: val(&form.user),
             jump: val(&form.jump),
+            loaded_jump: form.loaded_jump.clone(),
             proxy_command: val(&form.proxy_command),
             socks: val(&form.socks),
             http: val(&form.http),
@@ -3747,6 +3806,164 @@ mod tests {
         assert_eq!(profile.jump_host, None);
     }
 
+    /// The form as it opens on `host`, saved without touching the jump field.
+    fn saved_untouched(host: &SshProfile, profiles: &[SshProfile]) -> SshProfile {
+        let shown = jump_label(host, profiles).unwrap_or_default();
+        let draft = SshFormDraft {
+            id: host.id,
+            jump: shown.clone(),
+            loaded_jump: LoadedJump {
+                shown,
+                host: host.jump_host,
+                proxy_jump: host.proxy_jump.clone(),
+                chosen: host.jump_chosen,
+            },
+            ..draft_with_host()
+        };
+        validate_ssh_draft(draft, profiles).0
+    }
+
+    fn jump_of(p: &SshProfile) -> (Option<Uuid>, Option<&str>, bool) {
+        (p.jump_host, p.proxy_jump.as_deref(), p.jump_chosen)
+    }
+
+    #[test]
+    fn a_jump_field_nobody_changed_keeps_what_it_stood_for() {
+        let twin = SshProfile::new("bastion");
+        let bastion = SshProfile::new("bastion");
+        let mut nameless = SshProfile::new("");
+        nameless.host = "10.0.0.1".to_string();
+        let profiles = [twin, bastion.clone(), nameless.clone()];
+
+        let mut web = SshProfile::new("web");
+        for (jump_host, proxy_jump) in [
+            (Some(bastion.id), Some("bastion")),
+            (Some(bastion.id), None),
+            (Some(nameless.id), None),
+            (Some(Uuid::new_v4()), None),
+            (None, Some("me@bastion:2222")),
+            (None, Some("outer, inner")),
+            (None, None),
+        ] {
+            for chosen in [true, false] {
+                web.jump_host = jump_host;
+                web.proxy_jump = proxy_jump.map(str::to_string);
+                web.jump_chosen = chosen;
+                assert_eq!(jump_of(&saved_untouched(&web, &profiles)), jump_of(&web));
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_jump_field_is_the_users_own_choice() {
+        let mut nameless = SshProfile::new("");
+        nameless.host = "10.0.0.1".to_string();
+        let gone = LoadedJump {
+            shown: "gone".to_string(),
+            host: Some(Uuid::new_v4()),
+            proxy_jump: Some("gone".to_string()),
+            chosen: false,
+        };
+        let save = |jump: &str| {
+            let draft = SshFormDraft {
+                jump: jump.to_string(),
+                loaded_jump: gone.clone(),
+                ..draft_with_host()
+            };
+            validate_ssh_draft(draft, std::slice::from_ref(&nameless))
+        };
+        let (profile, errors) = save("10.0.0.1");
+        assert!(errors.is_empty(), "a nameless host goes by its address");
+        assert_eq!(jump_of(&profile), (Some(nameless.id), None, true));
+
+        let (profile, errors) = save("");
+        assert!(errors.is_empty());
+        assert_eq!(jump_of(&profile), (None, None, true), "blank is direct");
+
+        let (_, errors) = save("gone too");
+        assert_eq!(
+            errors.jump,
+            Some(SshFieldError::JumpUnknown("gone too".to_string()))
+        );
+    }
+
+    /// A nameless host goes by its address only where no host has that name.
+    #[test]
+    fn a_jump_host_is_looked_up_by_its_name_first() {
+        let mut nameless = SshProfile::new("");
+        nameless.host = "gateway".to_string();
+        let mut gateway = SshProfile::new("gateway");
+        gateway.host = "bastion.example.com".to_string();
+        let save = |id: Uuid| {
+            let draft = SshFormDraft {
+                id,
+                jump: "gateway".to_string(),
+                ..draft_with_host()
+            };
+            validate_ssh_draft(draft, &[nameless.clone(), gateway.clone()])
+        };
+        let (profile, errors) = save(Uuid::new_v4());
+        assert!(errors.is_empty());
+        assert_eq!(jump_of(&profile), (Some(gateway.id), None, true));
+
+        // The host being edited cannot be meant by its own name.
+        let (profile, errors) = save(gateway.id);
+        assert!(errors.is_empty());
+        assert_eq!(profile.jump_host, Some(nameless.id));
+    }
+
+    #[test]
+    fn a_host_saved_as_its_own_jump_still_has_to_be_mended() {
+        let mut me = SshProfile::new("prod");
+        me.jump_host = Some(me.id);
+        let draft = SshFormDraft {
+            id: me.id,
+            jump: "prod".to_string(),
+            loaded_jump: LoadedJump {
+                shown: "prod".to_string(),
+                host: me.jump_host,
+                ..LoadedJump::default()
+            },
+            ..draft_with_host()
+        };
+        let (_, errors) = validate_ssh_draft(draft, &[me]);
+        assert_eq!(errors.jump, Some(SshFieldError::JumpIsSelf));
+    }
+
+    #[test]
+    fn the_hosts_stranded_by_a_removal_are_the_ones_behind_it() {
+        let host = |name: &str, jump: Option<&SshProfile>| {
+            let mut p = SshProfile::new(name);
+            p.jump_host = jump.map(|j| j.id);
+            p
+        };
+        let bastion = host("bastion", None);
+        let web = host("web", Some(&bastion));
+        let db = host("db", Some(&web));
+        let mut ring = host("ring", Some(&db));
+        let elsewhere = host("elsewhere", Some(&ring));
+        ring.jump_host = Some(elsewhere.id);
+        let direct = host("direct", None);
+        // Listed before the host it depends on, which must not hide it.
+        let profiles = [
+            db,
+            web.clone(),
+            bastion.clone(),
+            direct.clone(),
+            ring,
+            elsewhere,
+        ];
+        let names = |id| -> Vec<&str> {
+            hosts_through(id, &profiles)
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(bastion.id), ["web", "db"]);
+        assert_eq!(names(web.id), ["db"]);
+        assert!(names(direct.id).is_empty());
+    }
+
     #[test]
     fn a_bare_proxy_host_takes_the_scheme_default_port() {
         let draft = SshFormDraft {
@@ -4060,6 +4277,64 @@ mod gpui_tests {
             vcx.update(|_, cx| app.read(cx).ssh_form_dirty(cx)),
             "a password typed into the form is an unsaved change"
         );
+    }
+
+    /// Removing a host others jump through names them before the second click.
+    /// After it they keep a jump host that is not there, which the page shows
+    /// and an editor opened on one of them leaves as it is.
+    #[gpui::test]
+    fn removing_a_jump_host_names_the_hosts_behind_it(cx: &mut TestAppContext) {
+        use crate::core::ssh_profile::SshProfile;
+        use crate::ui::i18n::{L10nKey, t};
+
+        let (app, mut vcx) = harness(cx);
+        // Neither names an address, so opening an editor asks the keychain
+        // nothing.
+        let bastion = SshProfile::new("bastion");
+        let mut web = SshProfile::new("web");
+        web.jump_host = Some(bastion.id);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_settings_section(SettingsSection::Ssh, window, cx);
+            app.update_config(cx, |cfg| {
+                cfg.ssh_profiles = vec![bastion.clone(), web.clone()]
+            });
+            app.ssh_form_load(&bastion, window, cx);
+        });
+        vcx.simulate_resize(size(px(1100.), px(900.)));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("ssh-remove-stranded").is_none());
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.active_settings_mut().unwrap().ssh_confirm_remove = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("ssh-remove-stranded").is_some());
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.delete_profile_confirmed(bastion.id, cx);
+            let saved = cx.global::<Config>().ssh_profiles.clone();
+            assert_eq!(saved, [web.clone()], "web still says it has a jump");
+            assert!(super::jump_is_missing(&saved[0], &saved));
+            assert_eq!(
+                super::hosts::host_address(&saved[0], cx),
+                format!("  via {}", t(L10nKey::SettingsJumpHostMissing))
+            );
+
+            app.ssh_form_load(&web, window, cx);
+            assert!(!app.ssh_form_dirty(cx), "there is nothing to save");
+            let (kept, _) = app.ssh_form_collect(cx).unwrap();
+            assert_eq!(kept.jump_host, Some(bastion.id));
+        });
+        vcx.run_until_parked();
+
+        // Removing a host nobody jumps through strands nobody.
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.active_settings_mut().unwrap().ssh_confirm_remove = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("ssh-remove-stranded").is_none());
     }
 
     #[gpui::test]

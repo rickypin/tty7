@@ -16,6 +16,7 @@ use crate::daemon::install::{
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, NativeSshSpec};
 use crate::daemon::router::RouteHeader;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::ssh_connect::JumpError;
 use tty7_core::host::remote::RemoteHost;
 use tty7_core::host::{Host as _, HostId};
 
@@ -260,21 +261,30 @@ fn endpoint_label(user: &str, host: &str, port: u16) -> String {
 }
 
 pub fn spec_for(target: &RemoteTarget, cx: &App) -> Result<NativeSshSpec, String> {
-    spec_from(target, cx, &crate::core::keychain::OsCredentialStore)
+    spec_from(target, cx, &crate::core::keychain::OsCredentialStore)?.map_err(|e| e.to_string())
 }
 
 /// [`spec_for`] with no secrets in it, built without asking the keychain for
 /// any: for callers that only describe the route, which run on the UI thread
 /// and would strip the password again the moment they had it.
 pub fn public_spec_for(target: &RemoteTarget, cx: &App) -> Result<NativeSshSpec, String> {
-    spec_from(target, cx, &crate::core::keychain::NoCredentials)
+    spec_from(target, cx, &crate::core::keychain::NoCredentials)?.map_err(|e| e.to_string())
 }
 
+/// The jump host that keeps `target` from being dialled, if that is what does.
+pub(crate) fn why_not_jumped(target: &RemoteTarget, cx: &App) -> Option<JumpError> {
+    spec_from(target, cx, &crate::core::keychain::NoCredentials)
+        .ok()?
+        .err()
+}
+
+/// The outer error is a target there is nothing to dial for: its profile or
+/// alias is gone, or it is not reached over SSH.
 fn spec_from(
     target: &RemoteTarget,
     cx: &App,
     store: &dyn crate::core::keychain::CredentialStore,
-) -> Result<NativeSshSpec, String> {
+) -> Result<Result<NativeSshSpec, JumpError>, String> {
     let cfg = cx.global::<Config>();
     match target {
         RemoteTarget::Profile { id } => {
@@ -1480,6 +1490,7 @@ mod tests {
             &crate::core::keychain::InMemoryCredentialStore::new(),
             false,
         )
+        .expect("a host with no jump")
     }
 
     /// `SshProfile::new` takes a *name*, and the address lives in a separate

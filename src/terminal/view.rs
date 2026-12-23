@@ -705,7 +705,7 @@ pub(super) fn loopback_plan(
         if ws.shares_localhost() {
             return LoopbackPlan::NoForwardNeeded;
         }
-        if ws.spec.is_none() {
+        if ws.spec.is_err() {
             log::warn!("remote workspace has no connection spec; not forwarding localhost links");
             return LoopbackPlan::Direct;
         }
@@ -1248,7 +1248,7 @@ fn remote_paste_spec<'a>(
         if ws.shares_localhost() {
             return None;
         }
-        return ws.spec.as_deref();
+        return ws.spec.as_deref().ok();
     }
     ssh_spec
 }
@@ -5993,7 +5993,7 @@ impl TerminalView {
             // list over, and its panes complete through the `\\wsl$` share
             // instead — so only a spec-carrying (SSH) workspace claims the
             // remote-listing path.
-            None => self.workspace.as_ref().is_some_and(|w| w.spec.is_some()),
+            None => self.workspace.as_ref().is_some_and(|w| w.spec.is_ok()),
         };
         if !owned {
             return None;
@@ -9799,14 +9799,16 @@ mod tests {
         PaneWorkspace {
             workspace: WorkspaceId::new(),
             target,
-            spec: with_spec.then(|| {
-                Box::new(
-                    serde_json::from_str(
-                        r#"{"host":"dev.box","port":22,"user":"me","auth_mode":"auto"}"#,
+            spec: with_spec
+                .then(|| {
+                    Box::new(
+                        serde_json::from_str(
+                            r#"{"host":"dev.box","port":22,"user":"me","auth_mode":"auto"}"#,
+                        )
+                        .unwrap(),
                     )
-                    .unwrap(),
-                )
-            }),
+                })
+                .ok_or_else(|| "no SSH connection".to_string()),
             label: None,
             resize_echo: false,
             size_lease: false,
@@ -11532,7 +11534,7 @@ mod tests {
         let ws = PaneWorkspace {
             workspace: WorkspaceId::new(),
             target: target.clone(),
-            spec: None,
+            spec: Err("no SSH connection".into()),
             label: None,
             resize_echo: false,
             size_lease: false,
@@ -11550,7 +11552,7 @@ mod tests {
         let sibling = PaneWorkspace {
             workspace: WorkspaceId::new(),
             target,
-            spec: None,
+            spec: Err("no SSH connection".into()),
             label: None,
             resize_echo: false,
             size_lease: false,
@@ -16908,7 +16910,7 @@ mod gpui_tests {
         view.set_workspace(Some(PaneWorkspace {
             workspace: id,
             target: host.target,
-            spec: Some(Box::new(
+            spec: Ok(Box::new(
                 serde_json::from_str(
                     r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#,
                 )
@@ -17167,7 +17169,7 @@ mod gpui_tests {
                 view.set_workspace(Some(PaneWorkspace {
                     workspace: WorkspaceId::new(),
                     target: RemoteTarget::direct("me", "build-box", 22),
-                    spec: None,
+                    spec: Err("no SSH connection".into()),
                     label: Some("hummingbot".into()),
                     resize_echo: false,
                     size_lease: false,

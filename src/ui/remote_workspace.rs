@@ -433,17 +433,22 @@ impl Tty7App {
         if self.can_spawn_locally(cx) {
             return true;
         }
-        match self.window_workspace(cx) {
-            Some(ws) if ws.route_header().is_ok() => true,
-            _ => {
-                let machine = self.remote_machine_label(cx);
-                window.push_notification(
-                    t_fmt(L10nKey::RemoteNoConnectionDetails, &[("machine", &machine)]),
-                    cx,
-                );
-                false
-            }
+        let ws = self.window_workspace(cx);
+        if ws.as_ref().is_some_and(|ws| ws.route_header().is_ok()) {
+            return true;
         }
+        // The host to mend is then not the machine, which is still saved.
+        if let Some(why) = ws.and_then(|ws| remote_connect::why_not_jumped(&ws.target, cx)) {
+            let key = L10nKey::AppSshConnectionFailed;
+            crate::ui::ssh_connect::report_refused(key, &why, window, cx);
+            return false;
+        }
+        let machine = self.remote_machine_label(cx);
+        window.push_notification(
+            t_fmt(L10nKey::RemoteNoConnectionDetails, &[("machine", &machine)]),
+            cx,
+        );
+        false
     }
 
     pub(crate) fn window_workspace(
@@ -1314,7 +1319,6 @@ pub(crate) fn pane_workspace_for(
 ) -> Option<crate::terminal::PaneWorkspace> {
     let host = WorkspaceStore::remote_ref(cx, workspace)?;
     let spec = remote_connect::public_spec_for(&host.target, cx)
-        .ok()
         .map(|spec| Box::new(spec.without_secrets()));
     // Answered here because the terminal cannot ask the network itself: the
     // host's control hello carries the pane daemon's features, and the route
@@ -2229,16 +2233,10 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
     let label = remote_connect::target_label(cx, &target);
     let header = match remote_connect::control_route(&target, cx) {
         Ok(header) => header,
-        Err(e) => {
-            RemoteLinks::mark(cx, host, |link| {
-                link.last_error = Some(e.clone());
-                link.state = LinkState::Failed(e);
-                link.next_attempt = None;
-                link.attempting = false;
-            });
-            cx.refresh_windows();
-            return;
-        }
+        // Nothing was dialled, and the attempt still failed like any other: the
+        // strip says why, and the clock tries again, because what is wrong is
+        // in the host list and may be put right there at any time.
+        Err(e) => return finish_attempt(cx, host, &target, Err(e)),
     };
     let claims: Vec<(String, Claim)> = {
         let open = workspaces_on(cx, host);
@@ -3885,6 +3883,69 @@ mod tests {
 
             pump_tick(cx);
             assert_eq!(attempt(cx), 1, "rescheduling the next try adds nothing");
+        });
+    }
+
+    /// A workspace on a saved host whose jump host is gone is not dialled: not
+    /// for its link, not for a pane, and the reason is what each of them shows.
+    /// The link keeps its clock, so putting the jump back is enough.
+    #[gpui::test]
+    fn a_workspace_whose_jump_host_is_gone_says_so_and_is_not_dialled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::core::config::pin_test_config_dir();
+            let mut bastion = crate::core::ssh_profile::SshProfile::new("bastion");
+            bastion.host = "bastion.example.com".into();
+            bastion.auth = crate::core::ssh_profile::AuthMode::Agent;
+            let mut web = bastion.clone();
+            web.id = uuid::Uuid::new_v4();
+            web.name = "web".into();
+            web.host = "web.example.com".into();
+            web.jump_host = Some(bastion.id);
+            let target = RemoteTarget::Profile { id: web.id };
+            let host = target.host_id();
+            cx.set_global(crate::core::config::Config::default());
+            cx.global_mut::<crate::core::config::Config>().ssh_profiles = vec![web];
+            crate::ui::windows::WindowRegistry::init(cx);
+            let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
+                target.clone(),
+                WorkspaceId::new(),
+            ));
+            entry.open = true;
+            let id = entry.id;
+            WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    views: vec![entry],
+                    active: None,
+                },
+            );
+            let why = remote_connect::spec_for(&target, cx).expect_err("there is no way there");
+            assert!(why.contains("web"), "the host is named: {why}");
+            assert_eq!(
+                remote_connect::public_spec_for(&target, cx),
+                Err(why.clone())
+            );
+
+            pump_tick(cx);
+            RemoteLinks::mark(cx, host, |link| link.next_attempt = Some(Instant::now()));
+            pump_tick(cx);
+            let link = &cx.default_global::<RemoteLinks>().machines[&host];
+            assert!(!link.attempting, "nothing is on its way");
+            assert_eq!(link.state, LinkState::Reconnecting);
+            assert_eq!(link.backoff.attempt(), 1, "the next try waits longer");
+            assert_eq!(link.last_error.as_ref(), Some(&why));
+
+            let pane = pane_workspace_for(cx, id).expect("the workspace is remote");
+            let refusal = pane.route_header().expect_err("no route").to_string();
+            assert!(refusal.contains(&why), "{refusal}");
+
+            cx.global_mut::<crate::core::config::Config>()
+                .ssh_profiles
+                .push(bastion);
+            let spec = remote_connect::spec_for(&target, cx).expect("the jump is back");
+            assert_eq!(spec.jump.expect("a jump").host, "bastion.example.com");
         });
     }
 

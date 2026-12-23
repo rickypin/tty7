@@ -474,6 +474,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsJumpHostDesc => "Profile to tunnel through; blank connects directly.",
         L10nKey::SettingsJumpHostUnknown => "No host profile named {jump_name} — won't be saved.",
         L10nKey::SettingsJumpHostSelf => "A host can't be its own jump host — won't be saved.",
+        L10nKey::SettingsJumpHostMissing => "(no longer saved)",
+        L10nKey::SettingsRemoveHostStrands => {
+            "These hosts connect through this one: {hosts}. They will not connect until you change the jump host of the ones that use it directly."
+        }
         L10nKey::SettingsNoneSummary => "(none)",
         L10nKey::SettingsPortForwarding => "Port forwarding",
         L10nKey::SettingsRulesOpenedWithConnection => "1 rule, opened with the connection",
@@ -1755,6 +1759,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SshSaveDroppedJumpHost => {
             "The jump host was left out — a saved host reaches its jump through another saved host."
         }
+        L10nKey::SshJumpMissing => {
+            "The jump host of {host} is no longer saved, so nothing was dialed. Give {host} another jump host in Settings."
+        }
+        L10nKey::SshJumpUnreadable => {
+            "“{hop}” in the ProxyJump of {host} is not an address, so nothing was dialed."
+        }
         L10nKey::SwitcherOpenInNewWindow => "Open in New Window",
         L10nKey::SwitcherRename => "Rename…",
         L10nKey::SwitcherPickAWorkspace => "Pick a workspace to see its tabs.",
@@ -2040,6 +2050,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppWorktreeRemove => "Remove Worktree",
         L10nKey::AppWorktreeKeep => "Keep",
         L10nKey::AppReopenTabFailed => "Could not reopen the tab: no terminal started",
+        L10nKey::AppReopenTabRefused => "Could not reopen the tab: {error}",
         L10nKey::AppOpenTerminalFailed => "Could not open a terminal: {error}",
         L10nKey::AppTabsNotRestored => "{count} tabs from last time could not be reopened",
         L10nKey::AppFullscreenEntered => "Fullscreen — press {key} to leave",
@@ -2368,6 +2379,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TabContextWake => "Wake",
         L10nKey::TabTooltipAsleep => "Hibernated — select to wake",
         L10nKey::TabWakeFailed => "Could not wake the tab: none of its panes could be started",
+        L10nKey::TabWakeRefused => "Could not wake the tab: {error}",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "Issues",
         L10nKey::GitHubPulls => "Pull Requests",

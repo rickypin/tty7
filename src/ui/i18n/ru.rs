@@ -499,6 +499,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsJumpHostSelf => {
             "Хост не может быть промежуточным для самого себя, поэтому профиль не сохранится."
         }
+        L10nKey::SettingsJumpHostMissing => "(больше не сохранён)",
+        L10nKey::SettingsRemoveHostStrands => {
+            "Через этот хост подключаются: {hosts}. Они не подключатся, пока вы не смените промежуточный хост у тех, для кого этот указан напрямую."
+        }
         L10nKey::SettingsNoneSummary => "(нет)",
         L10nKey::SettingsNoneLower => "нет",
         L10nKey::SettingsPortForwarding => "Проброс портов",
@@ -1860,6 +1864,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::TabContextWake => "Возобновить",
         L10nKey::TabTooltipAsleep => "В спящем режиме. Выберите, чтобы возобновить",
         L10nKey::TabWakeFailed => "Не удалось возобновить вкладку: ни одна панель не запустилась",
+        L10nKey::TabWakeRefused => "Не удалось возобновить вкладку: {error}",
         L10nKey::RemoteStripDisconnected => "Нет соединения с {machine}",
         L10nKey::RemoteStripConnecting => "Подключение к {machine}…",
         L10nKey::RemoteStripReconnecting => "Переподключение к {machine}…",
@@ -1979,6 +1984,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherSaveAsHost => "Сохранить как SSH-хост…",
         L10nKey::SshSaveDroppedJumpHost => {
             "Промежуточный хост не сохранён. Сохранённый хост подключается через другой сохранённый хост."
+        }
+        L10nKey::SshJumpMissing => {
+            "Промежуточный хост для {host} больше не сохранён, поэтому подключение не выполнялось. Укажите для {host} другой промежуточный хост в настройках."
+        }
+        L10nKey::SshJumpUnreadable => {
+            "«{hop}» в ProxyJump хоста {host} — не адрес, поэтому подключение не выполнялось."
         }
         L10nKey::SwitcherOpenInNewWindow => "Открыть в новом окне",
         L10nKey::SwitcherRename => "Переименовать…",
@@ -2266,6 +2277,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemove => "Удалить worktree",
         L10nKey::AppWorktreeKeep => "Оставить",
         L10nKey::AppReopenTabFailed => "Не удалось вернуть вкладку: терминал не запустился",
+        L10nKey::AppReopenTabRefused => "Не удалось вернуть вкладку: {error}",
         L10nKey::AppOpenTerminalFailed => "Не удалось открыть терминал: {error}",
         L10nKey::AppTabsNotRestored => "Не удалось восстановить вкладки прошлого сеанса: {count}",
         L10nKey::AppFullscreenEntered => "Полный экран. Чтобы выйти, нажмите {key}",
