@@ -2317,6 +2317,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionTimedOut => "发送决定超时。",
         L10nKey::AgentSessionDecisionGone => "此请求已不再等待决定。",
         L10nKey::AgentSessionDecisionResolved => "请求已解决。",
+        L10nKey::AgentSessionDecisionLoading => "正在加载代理请求的内容…",
+        L10nKey::AgentSessionDecisionIncomplete => "这里显示不全，请回到代理里查看并回答。",
         L10nKey::AgentSessionDecisionUnsupportedCapability => "此代理不支持通过钩子作出决定。",
         L10nKey::AgentSessionDecisionUnsupportedServer => "此服务器不支持决定回复。",
         L10nKey::AgentSessionDecisionOffline => "节点离线；重新连接前无法作出决定。",

@@ -2462,8 +2462,15 @@ impl Tty7App {
         };
         let availability = self.agent_session_decision_availability(cx);
         let stale = self.agent_sessions_stale(cx);
-        let view = crate::ui::agent_session::decision_view(&summary, availability, stale, None);
-        if !view.available || view.request_id.as_deref() != Some(request_id.as_str()) {
+        let view = crate::ui::agent_session::decision_view(
+            &summary,
+            availability,
+            stale,
+            self.agent_session_logs.status(),
+            self.agent_session_logs.cached_log(id),
+            None,
+        );
+        if !view.can(decision) || view.request_id.as_deref() != Some(request_id.as_str()) {
             return false;
         }
         let Some(token) = self
@@ -16389,9 +16396,10 @@ mod agent_session_fetch_tests {
     };
     use tty7_core::core::cli_agent::AgentStatus;
     use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::core::tool_operation::ToolOperation;
     use tty7_core::daemon::control::{
         AgentSessionInputAck, AgentSessionInputState, AgentSessionInputStatusReply,
-        AgentSessionLogReply, ControlClient, ControlHello,
+        AgentSessionLogReply, ControlClient, ControlHello, RequestedOperation,
     };
     use tty7_core::host::{Host, HostId};
 
@@ -16691,6 +16699,35 @@ mod agent_session_fetch_tests {
         }
     }
 
+    /// The page has read what `session` waits for a decision on.
+    fn read_operation(
+        app: &gpui::Entity<super::Tty7App>,
+        vcx: &mut gpui::VisualTestContext,
+        session: &AgentSessionSummary,
+        complete: bool,
+    ) {
+        use crate::ui::agent_session_data::AGENT_SESSION_LOG_DEBOUNCE;
+        let waiting = session.waiting.as_ref().expect("a session that waits");
+        let mut reply = log_reply(session, session.revision, Vec::new());
+        reply.operation = Some(RequestedOperation {
+            request_id: waiting.request_id.clone().expect("a request id"),
+            operation: ToolOperation {
+                tool: "Bash".into(),
+                text: "cargo test".into(),
+                complete,
+            },
+        });
+        app.update(vcx, |app, _| {
+            let now = Instant::now();
+            let supported = AgentSessionLogAvailability::Supported;
+            let logs = &mut app.agent_session_logs;
+            logs.select(session.id, session.revision, now, supported);
+            let due = now + AGENT_SESSION_LOG_DEBOUNCE;
+            let request = logs.poll_due(due).expect("a fetch is due");
+            assert!(logs.complete(request.token, Ok(reply), due));
+        });
+    }
+
     fn log_reply(
         session: &AgentSessionSummary,
         revision: u64,
@@ -16698,6 +16735,7 @@ mod agent_session_fetch_tests {
     ) -> AgentSessionLogReply {
         AgentSessionLogReply {
             task: None,
+            operation: None,
             id: session.id,
             revision,
             entries,
@@ -17179,9 +17217,26 @@ mod agent_session_fetch_tests {
                 cx,
             ));
         });
+        // So is an Allow of something the page has not shown, or not all of.
+        vcx.update(|_, cx| install_mirror(cx, ws, &session));
+        let mut cut = session.clone();
+        cut.revision -= 1;
+        for shown in [None, Some(&cut)] {
+            if let Some(cut) = shown {
+                read_operation(&app, &mut vcx, cut, false);
+            }
+            app.update(&mut vcx, |app, cx| {
+                assert!(!app.decide_agent_session(
+                    session.id,
+                    "req-app-1".into(),
+                    AgentSessionDecision::Allow,
+                    cx,
+                ));
+            });
+        }
         assert!(state.lock().unwrap().decision_calls.is_empty());
 
-        vcx.update(|_, cx| install_mirror(cx, ws, &session));
+        read_operation(&app, &mut vcx, &session, true);
         app.update(&mut vcx, |app, cx| {
             assert!(app.decide_agent_session(
                 session.id,
@@ -17296,6 +17351,7 @@ mod agent_session_fetch_tests {
         third.status = AgentStatus::Waiting;
         third.waiting.as_mut().unwrap().kind = WaitingKind::Permission;
         vcx.update(|_, cx| install_mirror(cx, ws, &third));
+        read_operation(&app, &mut vcx, &third, true);
         state.lock().unwrap().decision_error = Some((io::ErrorKind::TimedOut, "timed out".into()));
         app.update(&mut vcx, |app, cx| {
             assert!(app.decide_agent_session(

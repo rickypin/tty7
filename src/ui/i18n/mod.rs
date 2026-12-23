@@ -1978,6 +1978,8 @@ l10n_keys! {
     AgentSessionDecisionTimedOut,
     AgentSessionDecisionGone,
     AgentSessionDecisionResolved,
+    AgentSessionDecisionLoading,
+    AgentSessionDecisionIncomplete,
     AgentSessionDecisionUnsupportedCapability,
     AgentSessionDecisionUnsupportedServer,
     AgentSessionDecisionOffline,

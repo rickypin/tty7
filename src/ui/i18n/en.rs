@@ -2493,6 +2493,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionDecisionTimedOut => "Sending the decision timed out.",
         L10nKey::AgentSessionDecisionGone => "This request is no longer waiting for a decision.",
         L10nKey::AgentSessionDecisionResolved => "The request was resolved.",
+        L10nKey::AgentSessionDecisionLoading => "Loading what the agent asks for…",
+        L10nKey::AgentSessionDecisionIncomplete => {
+            "Not all of the request can be shown here. Read and answer it in the agent."
+        }
         L10nKey::AgentSessionDecisionUnsupportedCapability => {
             "This agent does not support decisions through hooks."
         }

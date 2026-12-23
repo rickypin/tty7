@@ -32,7 +32,16 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
+        Self::start_in(tempfile::TempDir::new().unwrap())
+    }
+
+    fn start_with_config(config: &str) -> Daemon {
         let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        Self::start_in(dir)
+    }
+
+    fn start_in(dir: tempfile::TempDir) -> Daemon {
         let control_sock = dir.path().join("control.sock");
         let pane_sock = dir.path().join("daemon.sock");
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_tty7-server"));
@@ -1652,6 +1661,230 @@ while :; do sleep 0.2; done
         pane_before_deny,
         "deny decision changed pane state or injected input"
     );
+}
+
+/// Allow approves the whole tool call, so whoever is asked is shown the whole
+/// of it, and is not offered Allow when that is not possible. What the call
+/// holds goes to whoever asks for the page, and nowhere else.
+#[test]
+fn an_approval_shows_the_whole_operation_and_is_refused_without_it() {
+    use tty7_core::core::agent_session::AgentSessionDecision;
+    use tty7_core::daemon::control::RequestedOperation;
+
+    let daemon = Daemon::start_with_config(r#"{"agent_session_history": true}"#);
+    let client = daemon.control();
+    let ws = create_workspace(&client, "approvals");
+    let decider = ControlClient::connect_at(
+        &daemon.control_sock,
+        &ControlHello::host_rpc("decider", "test").with_agent_session_decisions(),
+    )
+    .expect("decision-enabled handshake");
+
+    let command = format!(
+        "cd build &&\n\tmake {}\nrm -r old-output",
+        "CHECK=on ".repeat(80).trim_end()
+    );
+    let content = "first line\n\tsecond line\nlast line of the file\n";
+    // A string of these characters reads the same in Rust and in JSON.
+    let write = |path: &str, content: &str| {
+        format!(r#""Write","tool_input":{{"file_path":{path:?},"content":{content:?}}}"#)
+    };
+    let calls = [
+        format!(r#""Bash","tool_input":{{"command":{command:?}}}"#),
+        write("/work/notes.txt", content),
+        write("/work/big.txt", &"x".repeat(64 * 1024)),
+    ];
+
+    let dir = daemon.dir.path();
+    let setup = dir.join("setup");
+    let mut script = format!(
+        r#"#!/bin/bash
+HOOK={hook}
+printf '{{"session_id":"main-session","agent_pid":%d}}' "$$" | "$HOOK" agent-hook claude prompt-submit
+touch {setup}
+"#,
+        hook = quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
+        setup = quote(&setup),
+    );
+    let step = |name: &str, n: usize| dir.join(format!("{name}{n}"));
+    for (n, call) in calls.iter().enumerate() {
+        let payload = format!(r#"{{"session_id":"main-session","tool_name":{call}}}"#);
+        std::fs::write(step("payload", n), payload).unwrap();
+        script.push_str(&format!(
+            r#"while [[ ! -f {go} ]]; do sleep 0.05; done
+"$HOOK" agent-hook claude permission-request < {payload} > {out}
+touch {done}
+"#,
+            go = quote(&step("go", n)),
+            payload = quote(&step("payload", n)),
+            out = quote(&step("out", n)),
+            done = quote(&step("done", n)),
+        ));
+    }
+    script.push_str("while :; do sleep 0.2; done\n");
+    let script_path = dir.join("approvals.sh");
+    std::fs::write(&script_path, script).unwrap();
+
+    let pane = daemon
+        .panes()
+        .spawn(
+            Some(dir.to_path_buf()),
+            WinSize {
+                cols: 100,
+                rows: 30,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            Some(ShellSpec {
+                program: "/bin/bash".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("exec -a claude /bin/bash {}", quote(&script_path)),
+                ],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            Some(ws.id.to_string()),
+        )
+        .expect("spawn fake Claude pane");
+    let pane_id = pane.pane_id();
+    create_tab(&client, ws.id, pane_id, dir);
+    wait_file(&setup, "the Claude prompt-submit hook");
+    wait_until(
+        || {
+            agent_states(&client).iter().any(|state| {
+                state.pane_id == pane_id
+                    && state.state.session_id.as_deref() == Some("main-session")
+            })
+        },
+        "the pane's Claude session id",
+    );
+    let row = client
+        .agent_session_start(AgentSessionReport::Start {
+            id: None,
+            identity: AgentSessionIdentity {
+                parent: Some(ParentRef::Pane { pane: pane_id }),
+                agent: "claude".into(),
+                external_id: Some("main-session".into()),
+                external_sub_id: None,
+                instance: None,
+            },
+            title: Some("approvals".into()),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            project_root: None,
+            group: None,
+            workspace: Some(ws.id),
+            resumable: false,
+            capabilities: Default::default(),
+            reported_by: ReportedBy::Trace,
+        })
+        .expect("start main virtual row");
+
+    let mut asked = String::new();
+    let mut ask = |n: usize| -> (String, RequestedOperation) {
+        std::fs::write(step("go", n), "go").unwrap();
+        let mut waiting = None;
+        wait_until(
+            || {
+                waiting = machine(&client)
+                    .agent_session(row.id)
+                    .filter(|summary| summary.capabilities.decision_via_hook)
+                    .and_then(|summary| summary.waiting.clone())
+                    .filter(|waiting| waiting.request_id.as_ref() != Some(&asked));
+                waiting.is_some()
+            },
+            "the permission request on the row",
+        );
+        let waiting = waiting.unwrap();
+        asked = waiting.request_id.unwrap();
+        // The report arrives first, and what it asks to decide right after.
+        let mut operation = None;
+        wait_until(
+            || {
+                let log = client
+                    .agent_session_log(row.id, None)
+                    .expect("read the log");
+                operation = log.operation;
+                operation.is_some()
+            },
+            "what is asked",
+        );
+        let operation = operation.unwrap();
+        assert_eq!(operation.request_id, asked);
+        (waiting.summary.unwrap(), operation)
+    };
+    let answer = |request_id: &str, decision| {
+        decider.request(ControlRequest::AgentSessionDecision {
+            id: row.id,
+            request_id: request_id.to_string(),
+            decision,
+        })
+    };
+
+    let (summary, asked) = ask(0);
+    assert!(summary.ends_with('…'), "cut without a word: {summary}");
+    assert_eq!(asked.operation.tool, "Bash");
+    assert_eq!(asked.operation.text, command);
+    assert!(asked.operation.complete);
+    answer(&asked.request_id, AgentSessionDecision::Allow).expect("allow the whole command");
+    wait_file(&step("done", 0), "the allowed hook returning");
+    let out = std::fs::read_to_string(step("out", 0)).unwrap();
+    assert!(out.contains("\"behavior\":\"allow\""), "{out}");
+    let log = client.agent_session_log(row.id, None).unwrap();
+    assert_eq!(log.operation, None, "an answered request is still open");
+
+    let (summary, asked) = ask(1);
+    assert_eq!(summary, "/work/notes.txt");
+    assert_eq!(asked.operation.tool, "Write");
+    assert_eq!(
+        asked.operation.text,
+        format!("file_path: /work/notes.txt\n\n{content}")
+    );
+    assert!(asked.operation.complete);
+    // Neither the tree every client gets, nor the disk, holds what is written.
+    let held = |text: &str| text.contains("notes.txt");
+    let tells = |text: &str| text.contains("last line of the file");
+    let tree = format!("{:?}", machine(&client));
+    assert!(held(&tree) && !tells(&tree), "{tree}");
+    let mut on_disk = String::new();
+    wait_until(
+        || {
+            on_disk = std::fs::read_to_string(daemon.machine_file()).unwrap_or_default();
+            held(&on_disk)
+        },
+        "the tree on disk",
+    );
+    assert!(!tells(&on_disk), "{on_disk}");
+    let history = dir.join("agent-session-history");
+    wait_until(
+        || {
+            on_disk = std::fs::read_dir(&history)
+                .into_iter()
+                .flatten()
+                .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap_or_default())
+                .collect();
+            held(&on_disk)
+        },
+        "the history the config turned on",
+    );
+    assert!(!tells(&on_disk), "{on_disk}");
+    answer(&asked.request_id, AgentSessionDecision::Allow).expect("allow the whole file");
+    wait_file(&step("done", 1), "the second allowed hook returning");
+
+    let (_, asked) = ask(2);
+    assert_eq!(asked.operation.tool, "Write");
+    assert!(!asked.operation.complete);
+    let refused = answer(&asked.request_id, AgentSessionDecision::Allow)
+        .expect_err("allowed what nobody could read");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        !step("done", 2).exists(),
+        "a refused answer let the hook go"
+    );
+    answer(&asked.request_id, AgentSessionDecision::Deny).expect("deny it all the same");
+    wait_file(&step("done", 2), "the denied hook returning");
+    let out = std::fs::read_to_string(step("out", 2)).unwrap();
+    assert!(out.contains("\"behavior\":\"deny\""), "{out}");
 }
 
 /// A pane is spawned first and put in the tree after, and what runs in it can

@@ -637,28 +637,53 @@ pub fn normalize_task(input: &str) -> String {
     clip_with_mark(input, MAX_AGENT_SESSION_TASK_BYTES)
 }
 
+/// Stands where a text was cut, so that a reader does not take the part for
+/// the whole.
+const CUT_MARK: char = '…';
+
 /// Multi-line text cut to `max_bytes`, with a mark where it was cut so that a
 /// reader does not take the part for the whole.
 fn clip_with_mark(input: &str, max_bytes: usize) -> String {
-    const MARK: &str = "\n…";
     let whole = sanitize_multiline(input, usize::MAX);
     if whole.len() <= max_bytes {
         return whole;
     }
-    let kept = truncate_utf8_bytes(&whole, max_bytes.saturating_sub(MARK.len()));
-    format!("{}{MARK}", kept.trim_end())
+    let kept = truncate_utf8_bytes(&whole, max_bytes.saturating_sub(1 + CUT_MARK.len_utf8()));
+    format!("{}\n{CUT_MARK}", kept.trim_end())
+}
+
+/// One line of a summary, ending in a mark where it was cut.
+fn clip_summary(input: &str) -> String {
+    let whole = sanitize_single_line(input, usize::MAX);
+    if whole.len() <= MAX_AGENT_SESSION_SUMMARY_BYTES {
+        return whole;
+    }
+    let kept = truncate_utf8_bytes(
+        &whole,
+        MAX_AGENT_SESSION_SUMMARY_BYTES - CUT_MARK.len_utf8(),
+    );
+    format!("{}{CUT_MARK}", kept.trim_end())
+}
+
+/// `text` cut to `max` characters, the last of them a mark when it was cut.
+pub(crate) fn clip_chars_with_mark(text: &str, max: usize) -> String {
+    if text.chars().nth(max).is_none() {
+        return text.to_string();
+    }
+    let kept = truncate_chars(text, max.saturating_sub(1));
+    format!("{}{CUT_MARK}", kept.trim_end())
 }
 
 pub fn normalize_activity_summary(input: &str) -> String {
-    sanitize_single_line(input, MAX_AGENT_SESSION_SUMMARY_BYTES)
+    clip_summary(input)
 }
 
 pub fn normalize_waiting_summary(input: &str) -> String {
-    sanitize_single_line(input, MAX_AGENT_SESSION_SUMMARY_BYTES)
+    clip_summary(input)
 }
 
 pub fn normalize_error_message(input: &str) -> String {
-    sanitize_single_line(input, MAX_AGENT_SESSION_SUMMARY_BYTES)
+    clip_summary(input)
 }
 
 pub fn normalize_tool_name(input: &str) -> String {
@@ -1105,7 +1130,7 @@ fn error_current(message: &str) -> String {
     } else {
         format!("error: {message}")
     };
-    truncate_utf8_bytes(&raw, MAX_AGENT_SESSION_SUMMARY_BYTES).to_string()
+    clip_summary(&raw)
 }
 
 fn apply_event_kind(
@@ -1397,6 +1422,20 @@ mod tests {
         assert!(long.len() <= MAX_AGENT_SESSION_TASK_BYTES);
         assert!(long.ends_with("长\n…"));
         assert_eq!(normalize_task(&long), long, "cut once, not at every step");
+
+        let fits = "x".repeat(MAX_AGENT_SESSION_SUMMARY_BYTES);
+        for normalize in [
+            normalize_activity_summary,
+            normalize_waiting_summary,
+            normalize_error_message,
+        ] {
+            assert_eq!(normalize(&fits), fits);
+            let long = normalize(&"长 ".repeat(MAX_AGENT_SESSION_SUMMARY_BYTES));
+            assert!(long.len() <= MAX_AGENT_SESSION_SUMMARY_BYTES);
+            assert!(long.ends_with("长…"), "{long}");
+            assert_eq!(normalize(&long), long);
+        }
+        assert!(error_current(&fits).ends_with("x…"), "the prefix cut it");
     }
 
     #[test]

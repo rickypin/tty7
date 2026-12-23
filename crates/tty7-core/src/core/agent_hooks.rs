@@ -3,8 +3,11 @@ use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::core::agent_hook_route::{HookBackground, HookLaunch, hook_subagent_id};
-use crate::core::agent_session::{normalize_activity_summary, normalize_reply};
+use crate::core::agent_session::{
+    clip_chars_with_mark, normalize_activity_summary, normalize_reply,
+};
 use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
+use crate::core::tool_operation::ToolOperation;
 use crate::host::Host;
 
 pub const TTY7_ENV_MARKER: &str = "TTY7";
@@ -813,7 +816,7 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     if let Some(message) = body.get_mut("message")
         && let Some(text) = message.as_str()
     {
-        *message = clip_chars(text, MESSAGE_MAX).into();
+        *message = clip_chars_with_mark(text, MESSAGE_MAX).into();
     }
     // Antigravity names the session after the conversation, in camelCase.
     // Scoped to it: the alias table is last-write-wins, and another agent's
@@ -860,11 +863,7 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     // Only a real tool input can carry an agent decision (and only then can
     // the agent act on allow/deny stdout). Synthetic/legacy reports that name
     // a tool but omit the input stay observational and never block the hook.
-    let has_tool_input = payload
-        .get("tool_input")
-        .or_else(|| payload.get("toolInput"))
-        .or_else(|| payload.get("args"))
-        .is_some_and(|value| !value.is_null());
+    let has_tool_input = crate::core::tool_operation::tool_input(&payload).is_some();
     if has_prompt
         && has_tool_input
         && crate::core::agent_session::agent_supports_hook_decisions(agent)
@@ -872,6 +871,13 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     {
         body["request_id"] = serde_json::Value::String(fresh_decision_request_id());
         body["decision_via_hook"] = serde_json::Value::Bool(true);
+        // The decision covers the whole input, so whoever takes it is shown
+        // the whole input, and not only the prompt's summary.
+        if let Some(operation) = ToolOperation::from_hook_payload(&payload)
+            && let Ok(operation) = serde_json::to_value(operation)
+        {
+            body["operation"] = operation;
+        }
     }
     body.to_string()
 }
@@ -899,12 +905,13 @@ fn fresh_prompt_id() -> String {
 const TTY_BODY_MAX: usize = 4 * 1024;
 
 /// The report as the tty fallback sends it. A subagent's task, its calls and
-/// its answer never go that way: the terminal is on screen, and nothing that
-/// reads a report from it has a use for them. What does go is what the pane
-/// itself shows: a question or a request for permission, and the summaries of
-/// the pane's own agent, which for a launch is the subagent's name. A
-/// subagent's failed call does not go at all: whoever reads the terminal takes
-/// a report for the pane's own, whose status never heard of one.
+/// its answer never go that way, nor does all that a request asks to run: the
+/// terminal is on screen, and nothing that reads a report from it has a use
+/// for them. What does go is what the pane itself shows: a question or a
+/// request for permission, and the summaries of the pane's own agent, which
+/// for a launch is the subagent's name. A subagent's failed call does not go
+/// at all: whoever reads the terminal takes a report for the pane's own, whose
+/// status never heard of one.
 fn tty_body<'a>(event: &str, body: &'a str) -> Option<std::borrow::Cow<'a, str>> {
     if event == TOOL_FAILED {
         return None;
@@ -921,11 +928,12 @@ fn tty_body<'a>(event: &str, body: &'a str) -> Option<std::borrow::Cow<'a, str>>
             "background",
             "reply",
             "call",
+            "operation",
             "summary",
             "tool_summary",
         ]
     } else {
-        &["launched", "background", "reply", "call"]
+        &["launched", "background", "reply", "call", "operation"]
     };
     let mut cut = false;
     for key in private {
@@ -1166,12 +1174,6 @@ fn reply_model_in(jsonl: &str, reply: &str, prompt_id: Option<&str>) -> Option<S
 /// fills a status line, and every byte of the sequence is a byte another
 /// writer on the same tty can cut in on.
 const MESSAGE_MAX: usize = 200;
-
-fn clip_chars(text: &str, max: usize) -> &str {
-    text.char_indices()
-        .nth(max)
-        .map_or(text, |(i, _)| &text[..i])
-}
 
 #[cfg(unix)]
 fn write_to_controlling_tty(bytes: &[u8]) -> bool {
@@ -5201,8 +5203,10 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             "permission-request",
             &serde_json::json!({ "message": "允许".repeat(1000) }).to_string(),
         );
-        assert_eq!(ev.message.map(|m| m.chars().count()), Some(MESSAGE_MAX));
-        assert_eq!(clip_chars("short", MESSAGE_MAX), "short");
+        let message = ev.message.unwrap();
+        assert_eq!(message.chars().count(), MESSAGE_MAX);
+        assert!(message.ends_with('…'), "{message}");
+        assert_eq!(clip_chars_with_mark("short", MESSAGE_MAX), "short");
     }
 
     #[test]
@@ -5359,8 +5363,62 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             "permission-request",
             r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,
         );
-        let sent = tty_body("permission-request", &small);
-        assert_eq!(sent.as_deref(), Some(&*small), "a prompt that fits stays");
+        let sent = tty_body("permission-request", &small).unwrap();
+        let mut small: serde_json::Value = serde_json::from_str(&small).unwrap();
+        small.as_object_mut().unwrap().remove("operation");
+        let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(sent, small, "a prompt that fits stays");
+    }
+
+    /// Whoever answers a request is shown all of it; the terminal, which only
+    /// takes the status, never gets it.
+    #[test]
+    fn a_request_that_can_be_answered_carries_all_it_asks_for() {
+        use crate::core::agent_hook_route::parse_hook_payload;
+
+        let command = format!("cd build &&\n\tmake {}\nrm -r old", "A=1 ".repeat(200));
+        let bash = serde_json::json!({
+            "session_id": "s-1", "tool_name": "Bash", "tool_input": {"command": command},
+        });
+        for agent in ["claude", "codex"] {
+            let body = build_hook_body(agent, "permission-request", &bash.to_string());
+            let operation = parse_hook_payload(body.as_bytes())
+                .unwrap()
+                .operation
+                .expect("an operation");
+            assert_eq!(operation.tool, "Bash");
+            assert_eq!(operation.text, command);
+            assert!(operation.complete);
+
+            let mut of_a_subagent = bash.clone();
+            of_a_subagent["agent_id"] = "a-1".into();
+            for payload in [&bash, &of_a_subagent] {
+                let body = build_hook_body(agent, "permission-request", &payload.to_string());
+                let tty = tty_body("permission-request", &body).unwrap();
+                assert!(!tty.contains("rm -r old"), "{tty}");
+                assert!(!tty.contains("operation"), "{tty}");
+            }
+        }
+
+        // Nobody can answer these from here.
+        for (agent, event) in [("pi", "permission-request"), ("claude", "tool-start")] {
+            let body = build_hook_body(agent, event, &bash.to_string());
+            assert!(!body.contains("rm -r old"), "{agent} {event}: {body}");
+        }
+
+        // A report that says nothing of it, or something else by the name.
+        for operation in [serde_json::Value::Null, serde_json::json!("ls")] {
+            let mut body: serde_json::Value = serde_json::from_str(&build_hook_body(
+                "claude",
+                "permission-request",
+                &bash.to_string(),
+            ))
+            .unwrap();
+            body["operation"] = operation;
+            let payload = parse_hook_payload(body.to_string().as_bytes()).unwrap();
+            assert_eq!(payload.operation, None);
+            assert!(payload.decision_via_hook, "the rest of the report stands");
+        }
     }
 
     #[test]

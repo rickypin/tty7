@@ -197,6 +197,7 @@ pub use crate::core::machine::{
     Axis, LayoutDelta, Machine, PaneSeed, ReopenedTab, Side, Tab, TabId,
 };
 pub use crate::core::session::WorkspaceId;
+use crate::core::tool_operation::ToolOperation;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -765,6 +766,19 @@ pub struct AgentSessionLogReply {
     /// entry, so it is here however much of the log is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// What the session waits for a decision on, while the daemon holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<RequestedOperation>,
+}
+
+/// All that Allow would approve, and the request it belongs to. It is here and
+/// not in the log or the summary because those are kept, and sent to every
+/// client; this is for the one that is asked to decide.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestedOperation {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub operation: ToolOperation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2113,6 +2127,7 @@ mod tests {
             })),
             ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
                 task: None,
+                operation: None,
                 id: sample_agent_session_id(),
                 revision: 2,
                 entries: vec![AgentSessionLogEntry {
@@ -2525,6 +2540,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ReplyOk::AgentSessionLog(AgentSessionLogReply {
                 task: None,
+                operation: None,
                 id,
                 revision: 1,
                 entries: Vec::new(),

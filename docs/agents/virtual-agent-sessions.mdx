@@ -420,6 +420,9 @@ Limits and sanitization:
   UTF-8 bytes. A call with no field left is absent.
 - `Waiting.summary` max 512 UTF-8 bytes; `Waiting.request_id` max 128 chars.
 - `Error.message` max 512 UTF-8 bytes.
+- A summary, `description`, or `error` that was cut ends in `…`, which counts
+  toward its limit. `Waiting.summary` only says which request it is; what a
+  decision is taken by is the [operation](#answering-a-request-from-tty7).
 - Byte truncation clips at the largest UTF-8 character boundary not exceeding
   the limit. Character truncation uses Rust `chars()` (Unicode scalar values).
 - Before truncation, strip ANSI escape/CSI/OSC sequences and all C0/C1 control
@@ -465,6 +468,9 @@ pub struct AgentSessionLogEntry {
   to be evicted. Like the ring it is in
   memory only and gone after a daemon restart. A reattach drops a task that came
   from a prompt and keeps one that came with the launch.
+- What a request that can be answered from tty7 asks for, its
+  [operation](#answering-a-request-from-tty7), is kept with the pending decision
+  and goes with it. It is never a ring entry.
 
 ### Machine tree persistence
 
@@ -493,7 +499,9 @@ pub agent_sessions: Vec<AgentSessionSummary>,
 
 - `revision` starts at 1 when a summary is created.
 - It increments by exactly 1 for every applied report that mutates any summary
-  field, enters/updates/clears a waiting episode, or appends/evicts a log entry.
+  field, enters/updates/clears a waiting episode, or appends/evicts a log entry,
+  and once more when the operation of a waiting request can be read, which is
+  right after its `Waiting` event.
   A metadata-only update that changes nothing, an identical duplicate event, an
   event ignored because the session is already `ended`, and a reattach that
   changes nothing do not increment it. Accepted operations return the resulting
@@ -659,8 +667,12 @@ subagents and are used for nothing else:
   when the hook got that list. Only ids: no description or command. Left out
   when Claude does not say, or when one that belongs on it has no usable id.
 
+A fifth, `operation`, is in every report the hook waits for an answer to, a
+subagent's or not: `{tool, text, complete}`, all that the request asks for. See
+[Answering a request from tty7](#answering-a-request-from-tty7).
+
 They go to the daemon's socket only. The fallback that writes a report to the
-pane's terminal strips all four, and from a report with an `agent_id` the
+pane's terminal strips all five, and from a report with an `agent_id` the
 summaries as well; the failed call of a subagent is not written there at all,
 since the pane would take it for a call of its own. The reports of a Pi have no
 `agent_id` and keep their summaries there. A question or a permission request is
@@ -672,7 +684,8 @@ Because the Pi/Claude hook templates and body fields change, bump the hooks
 outdated detection so an installed bridge from the previous template reports
 `Outdated` and reinstalls; template/state tests must pin that transition.
 Hooks never forward raw transcripts, `agent_end.messages`, `transcript_path`,
-raw `tool_input` JSON, tool output, or environment variables. They read a
+tool output, or environment variables, and what is in a `tool_input` only as the
+fields above: whole in `operation`, and otherwise as a summary. They read a
 transcript in two cases: the end of Claude's at `Stop`, for the pane's readout,
 and the first line of a Codex subagent's own, for the name Codex gave it. Two
 parts of a tool's result are sent: the error of a subagent's failed call (≤512
@@ -776,6 +789,55 @@ A subagent's report leaves the status of its pane alone. It does count as a sign
 of life: a turn that waits for a subagent is not given up on as stale while the
 subagent reports.
 
+### Answering a request from tty7
+
+A session with `decision_via_hook` can be answered on its page: the hook holds
+the agent's request while the daemon waits, 60 seconds at most, for Allow or
+Deny. Only Claude and Codex have such hooks, and only a report with a tool input
+is held. Codex's subagents are not: they ask in Codex's own window. Neither are
+sessions started through `tty7 trace`, whose hooks are off, nor Pi and the other
+agents; their requests are shown and have no buttons.
+
+Allow approves the agent's whole tool call. So the page shows the whole of it, in
+its own box above the buttons, and offers Allow only then. This is the
+**operation**, which the hook makes from the tool's input:
+
+| Tool | `text` |
+|---|---|
+| Any with a `command` (`Bash`, `PowerShell`, `apply_patch`) | The command as it is, with its lines and tabs. An argument list is quoted the way a POSIX shell needs it, so that where each argument ends shows. |
+| `Write`, `NotebookEdit` | What is written. |
+| `Edit`, `MultiEdit` | `- ` before each old line and `+ ` before each new one. |
+| Any other, and a known one with an input of another shape | The input as JSON. |
+
+- Every other field of the input is a `name: value` line above that text, sorted
+  by name, the file's path and the agent's own `description` included. Nothing is
+  left out.
+- A character that shows nothing or changes how others read is spelled out, as
+  `<U+202E>`: controls, direction marks, zero-width characters, variation
+  selectors, blanks other than the ordinary space. ANSI sequences are spelled out
+  too, not stripped as in other texts, since a shell would run what is in them.
+- `text` is at most 16384 UTF-8 bytes. A longer one is cut, ends in a line with
+  `…`, and has `complete: false`.
+
+Without a complete operation there is no Allow. The page says that not all of the
+request can be shown there and that it is to be answered in the agent, and keeps
+Deny. The daemon refuses an Allow for such a request as well, with
+`invalid_input`, and goes on waiting; so this also holds for a client that knows
+nothing of operations. Mixed versions:
+
+| Older part | What happens |
+|---|---|
+| Hook (`tty7-server` that the agent runs) or daemon | No operation arrives: Deny only. On a remote machine this lasts until its server is updated. |
+| Window | It shows the summary, as before, and its Allow is refused when the operation is missing or incomplete. |
+
+The operation can hold a file's contents or a secret in a command. It is in the
+memory of the daemon that holds the request, for as long as it can be answered,
+and is sent to a client that asks for the session's log, over the same one hop to
+a remote machine as the log itself. It is not in the ring, `machine.json`, the
+optional local history, tree snapshots or deltas, notifications, the terminal
+fallback, or anything the mobile gateway sends. The window keeps it with the log
+it has read, in memory.
+
 ## Control protocol and feature negotiation
 
 ### Types
@@ -869,6 +931,24 @@ pub struct AgentSessionLogReply {
     /// What the session was asked to do, when the daemon knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// What the session waits for a decision on, while the daemon holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<RequestedOperation>,
+}
+
+/// On the wire: {"request_id","tool","text","complete"}.
+pub struct RequestedOperation {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub operation: ToolOperation,
+}
+
+pub struct ToolOperation {
+    pub tool: String,
+    pub text: String,
+    /// Missing means no.
+    #[serde(default)]
+    pub complete: bool,
 }
 ```
 
@@ -1048,6 +1128,7 @@ sessions are rejected.
 | `AGENT_SESSION_SWEEP_INTERVAL` | 30 s | Background cleanup tick; also swept lazily before capacity checks and reads. |
 | `notify_on_agent_session_waiting` | `true` | Config switch for the one-per-Waiting-episode notification. |
 | `MAX_AGENT_SESSION_TASK_BYTES` | 8192 | The task kept beside a session's ring. |
+| `MAX_TOOL_OPERATION_BYTES` | 16384 (16 KiB) | What a request that can be answered from tty7 asks for. |
 
 Truncation limits are fixed (not configurable in Phase 1–3): title 120
 characters; prompt 4096 bytes; reply 8192 bytes; tool summary/current/waiting
@@ -1205,8 +1286,9 @@ tty7 agent-session show <ID> [--json]
   JSON: {"agent_session":AgentSessionSummary}.
 
 tty7 agent-session log <ID> [--limit N] [--json]
-  JSON: {"id","revision","entries":[...],"truncated","task"}; "task" is absent
-  when unknown. Human output starts with a "task:" line when it is known.
+  JSON: {"id","revision","entries":[...],"truncated","task","operation"};
+  "task" is absent when unknown, and "operation" unless a request waits for a
+  decision. Human output starts with a "task:" line when it is known.
 
 tty7 agent-session dismiss <ID>
   No output on success; --json prints {"id":...,"dismissed":true}.
@@ -1234,15 +1316,16 @@ WORKSPACE columns. `tty7 wait` does not wait on virtual sessions in Phase 1–3.
 | Surface | What it may contain |
 |---|---|
 | Machine tree (`Workspace.agent_sessions`) | Exactly the `AgentSessionSummary` allowlist fields above. No prompt text, reply text, event log, tool arguments, raw hook payload, transcript, environment, launch argv, or pid. `title`, `current`, and `waiting.summary` are already sanitized/clipped summaries. |
-| Daemon memory ring and task | Normalized events with the field caps above, and the task each session was given, owned by the daemon running the session. In memory only; never serialized to `machine.json`, never pushed in events/layout, no files, no inbox. The one exception is `agent_session_history`, off by default, which keeps the ring's entries (not the task) in a local file. Served on demand locally or through one authenticated, feature-negotiated host/peer hop to the owning daemon; never cached or persisted by a forwarder and never forwarded to the mobile gateway. |
-| Hook bridge | Allowlisted summary fields only (see [Hook ownership routing](#hook-ownership-routing)); clips message/prompt/tool summary; for a subagent also its name and task, what each call is for, a failed call's error, and what it handed back, all clipped; never sends full transcript, `agent_end.messages`, `transcript_path`, raw `tool_input`, other tool output, or environment. `TTY7_TRACED=1` suppresses hooks. |
+| Daemon memory ring and task | Normalized events with the field caps above, and the task each session was given, owned by the daemon running the session. In memory only; never serialized to `machine.json`, never pushed in events/layout, no files, no inbox. The one exception is `agent_session_history`, off by default, which keeps the ring's entries (not the task) in a local file. While a request can be answered from tty7, also the whole of what it asks for (see [Answering a request from tty7](#answering-a-request-from-tty7)), in memory only without exception. Served on demand locally or through one authenticated, feature-negotiated host/peer hop to the owning daemon; never cached or persisted by a forwarder and never forwarded to the mobile gateway. |
+| Hook bridge | Allowlisted summary fields only (see [Hook ownership routing](#hook-ownership-routing)); clips message/prompt/tool summary; for a subagent also its name and task, what each call is for, a failed call's error, and what it handed back, all clipped; for a request that can be answered from tty7 the whole tool input, up to 16 KiB and to the daemon's socket only; never sends full transcript, `agent_end.messages`, `transcript_path`, other tool output, or environment. `TTY7_TRACED=1` suppresses hooks. |
 | Mobile gateway / phone | No virtual sessions and no logs by default in Phase 1–3. Gateway output tree is unchanged; no new protocol fields, no `PROTOCOL_VERSION` bump. |
 | Remote peer | Summaries travel through the peer's machine tree, `WorkspaceTree`, and `LayoutDelta`. When both sides declare `feature::AGENT_SESSIONS`, a remote client may one-hop forward `AgentSessionLog` to the owning daemon, which answers from its memory ring; the forwarder does not cache, persist, or push log bodies. Old peers without the feature receive summaries only and are never sent the log request. While a node is offline, the local mirror keeps the last synced summaries with a stale marker and disables dismiss/log until reconnect. |
 
 Sanitization: strip ANSI/CSI/OSC and C0/C1 controls, collapse single-line
 fields, then clip on a UTF-8 character boundary to the caps. This is field
-allowlisting plus truncation, not a semantic secret scanner: raw tool input,
-transcripts, and environment are never ingested. Users should avoid putting
+allowlisting plus truncation, not a semantic secret scanner: transcripts and
+environment are never ingested, and a tool's input only to ask for a decision on
+it. Users should avoid putting
 secrets in titles/prompts that they expect to remain in the summary/ring.
 
 The privacy boundary still holds with peer forwarding: the authoritative event
