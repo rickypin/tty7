@@ -13515,6 +13515,26 @@ pub(crate) mod test_window {
         vcx.run_until_parked();
     }
 
+    /// Picks up what is at `from` and lets it go at `to`, with `meanwhile` run
+    /// just before that.
+    pub(crate) fn drag(
+        vcx: &mut VisualTestContext,
+        from: gpui::Point<gpui::Pixels>,
+        to: gpui::Point<gpui::Pixels>,
+        meanwhile: impl FnOnce(&mut VisualTestContext),
+    ) {
+        use gpui::{Modifiers, MouseButton, point, px};
+        let held = Some(MouseButton::Left);
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(from + point(px(4.), px(4.)), held, Modifiers::none());
+        vcx.simulate_mouse_move(to, held, Modifiers::none());
+        vcx.run_until_parked();
+        meanwhile(vcx);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+
     pub(crate) fn harness_with_pane(
         cx: &mut TestAppContext,
     ) -> (

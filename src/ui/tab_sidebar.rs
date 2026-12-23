@@ -1033,7 +1033,8 @@ impl Tty7App {
             &Surface::PinnedGroups,
             pinned_slots.len(),
             pointer,
-        );
+        )
+        .filter(|p| reorder::dragged_group(&self.reorder) == sections[pinned_slots[p.from]].key);
         let pinned_display: Vec<usize> = match &pinned_preview {
             Some(p) => {
                 let all: Vec<GroupId> = groups.pinned.iter().map(|g| g.id).collect();
@@ -1069,7 +1070,8 @@ impl Tty7App {
             &Surface::SidebarGroups,
             keyed_groups,
             pointer,
-        );
+        )
+        .filter(|p| reorder::dragged_group(&self.reorder) == sections[keyed_slots[p.from]].key);
         let keyed_keys: Vec<AutoKey> = keyed_slots
             .iter()
             .filter_map(|&ix| sections[ix].key.as_ref()?.auto().cloned())
@@ -1213,7 +1215,11 @@ impl Tty7App {
                 &Surface::SidebarRows(group_key.clone()),
                 visible.len(),
                 pointer,
-            );
+            )
+            .filter(|p| {
+                let from = &self.tabs[visible[p.from]];
+                reorder::dragged_tab(&self.reorder) == Some(from.tree_id.get())
+            });
             // A group whose rows all sit on the same branch with the same
             // diff says so once, on its header, instead of once per row.
             // Four copies of `pr-818 +94 −26` under one heading describe the
@@ -2071,7 +2077,7 @@ impl Tty7App {
                             }
                             HeaderSlot::Auto(s) => (Surface::SidebarGroups, s, group_slots.clone()),
                         };
-                        let auto = auto_key_here.clone();
+                        let key = group_key.clone();
                         crate::ui::reorder::cursor_grab(header).on_drag(DragGroup, {
                             let state = self.reorder.clone();
                             move |_drag, grab, _window, cx| {
@@ -2084,10 +2090,8 @@ impl Tty7App {
                                     px(GROUP_GAP),
                                     grab,
                                 );
-                                // An auto header says which group it is, so
-                                // letting it go above the divider can pin it.
-                                *state.borrow_mut() = Some(match auto.clone() {
-                                    Some(key) => reorder.of_auto(key),
+                                *state.borrow_mut() = Some(match key.clone() {
+                                    Some(key) => reorder.of_group(key),
                                     None => reorder,
                                 });
                                 cx.new(|_| DragGroup)
@@ -5868,6 +5872,80 @@ mod fold_tests {
             );
             assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(kept)));
         });
+    }
+
+    /// The same goes for a group picked up by its header, pinned or not: it is
+    /// that group the drag moves, or none.
+    #[gpui::test]
+    fn a_drag_moves_no_other_group_once_its_own_has_moved(cx: &mut TestAppContext) {
+        use crate::ui::app::test_window::drag;
+        use tty7_core::core::machine::LayoutDelta;
+
+        for pinned in [false, true] {
+            for moved_elsewhere in [false, true] {
+                let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+                app.update(&mut vcx, |app, cx| {
+                    for (i, dir) in ["/w/a", "/w/b", "/w/c"].into_iter().enumerate() {
+                        match pinned {
+                            true => {
+                                let group = folder(app, dir, cx);
+                                app.set_tab_group(i, Some(group), cx);
+                            }
+                            false => plant_repo(app, i, dir, dir, cx),
+                        }
+                    }
+                    cx.notify();
+                });
+                vcx.run_until_parked();
+
+                let order = |app: &mut Tty7App| -> Vec<String> {
+                    match pinned {
+                        true => {
+                            let pinned = app.sidebar_groups.pinned.iter();
+                            pinned.map(|g| format!("{:?}", g.id)).collect()
+                        }
+                        false => {
+                            let tabs = app.tabs.iter();
+                            tabs.map(|t| format!("{:?}", t.tree_id.get())).collect()
+                        }
+                    }
+                };
+                let (was, from, to) = app.update(&mut vcx, |app, _| {
+                    let slots = app.sidebar_slots.borrow().clone();
+                    let header =
+                        gpui::point(slots[0].center().x, slots[0].top() - px(HEADER_HEIGHT / 2.));
+                    (order(app), header, slots[2].bottom_right())
+                });
+                drag(&mut vcx, from, to, |vcx| {
+                    app.update_in(vcx, |app, window, cx| {
+                        let delta = match pinned {
+                            true => {
+                                let mut groups = app.sidebar_groups.clone();
+                                groups.pinned.swap(0, 1);
+                                LayoutDelta::GroupsChanged { groups }
+                            }
+                            false => LayoutDelta::TabMoved {
+                                tab: app.tabs[0].tree_id.get(),
+                                to: 1,
+                            },
+                        };
+                        if moved_elsewhere {
+                            assert!(app.apply_layout_delta(&delta, window, cx));
+                            cx.notify();
+                        }
+                    });
+                });
+
+                let now = match moved_elsewhere {
+                    true => [1, 0, 2],
+                    false => [1, 2, 0],
+                };
+                let now = now.map(|i: usize| was[i].clone());
+                app.update(&mut vcx, |app, _| {
+                    assert_eq!(order(app), now, "pinned {pinned}, {moved_elsewhere}");
+                });
+            }
+        }
     }
 
     /// The menu that names a group can outlive it.

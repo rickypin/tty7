@@ -28,6 +28,8 @@ pub(crate) struct Preview {
     pub(crate) held: Pixels,
 }
 
+/// The caller still has to see that the item at [`Preview::from`] is the one
+/// being dragged: another client can move the items during a drag.
 pub(crate) fn preview(
     state: &ReorderState,
     surface: &Surface,
@@ -95,7 +97,7 @@ pub(crate) fn set_regroup(state: &ReorderState, target: Regroup) {
 /// down before it is let go reorders instead.
 pub(crate) fn set_pin(state: &ReorderState) {
     if let Some(r) = state.borrow().as_ref().filter(|r| !r.suspended.get()) {
-        r.pin.set(r.auto.is_some());
+        r.pin.set(r.auto_group().is_some());
     }
 }
 
@@ -122,8 +124,8 @@ pub(crate) fn take_landed(state: &ReorderState) -> Landed {
             pin: None,
         };
     };
+    let pin = r.auto_group().filter(|_| r.pin.get()).cloned();
     let regroup = r.regroup.into_inner();
-    let pin = r.pin.get().then_some(r.auto).flatten();
     Landed {
         order: r.pending.into_inner(),
         surface: Some(r.surface),
@@ -144,7 +146,13 @@ pub(crate) fn dragged_tab(state: &ReorderState) -> Option<TabId> {
 /// The auto group a *sidebar header* drag picked up, if it is one.
 pub(crate) fn dragged_auto_group(state: &ReorderState) -> Option<AutoKey> {
     let state = state.borrow();
-    state.as_ref().filter(|r| !r.suspended.get())?.auto.clone()
+    let r = state.as_ref().filter(|r| !r.suspended.get())?;
+    r.auto_group().cloned()
+}
+
+/// The group whose sidebar header is being dragged, pinned or auto.
+pub(crate) fn dragged_group(state: &ReorderState) -> Option<GroupKey> {
+    state.borrow().as_ref()?.group.clone()
 }
 
 /// The tab a *sidebar row* drag picked up.
@@ -200,9 +208,8 @@ pub(crate) struct Reorder {
     /// The group this drag is being held over, when the pointer has left the
     /// group the tab came from.
     regroup: RefCell<Option<Regroup>>,
-    /// The auto group whose header this drag picked up, for the one gesture
-    /// that pins: carrying it above the divider.
-    auto: Option<AutoKey>,
+    /// The group whose header this drag picked up.
+    group: Option<GroupKey>,
     /// Set on the frames the carried auto header is above the divider.
     pin: Cell<bool>,
     /// The tab this drag picked up, for the surfaces that drag tabs. `None` on
@@ -232,7 +239,7 @@ impl Reorder {
             generation: Cell::new(0),
             pending: RefCell::new(None),
             regroup: RefCell::new(None),
-            auto: None,
+            group: None,
             pin: Cell::new(false),
             tab: None,
             suspended: Cell::new(false),
@@ -245,10 +252,16 @@ impl Reorder {
         self
     }
 
-    /// Names the auto group whose header this drag is carrying.
-    pub(crate) fn of_auto(mut self, key: AutoKey) -> Self {
-        self.auto = Some(key);
+    /// Names the group whose header this drag is carrying.
+    pub(crate) fn of_group(mut self, key: GroupKey) -> Self {
+        self.group = Some(key);
         self
+    }
+
+    /// The one gesture that pins a group is carrying an auto group's header
+    /// above the divider.
+    fn auto_group(&self) -> Option<&AutoKey> {
+        self.group.as_ref().and_then(GroupKey::auto)
     }
 
     pub(crate) fn covers(&self, surface: &Surface, len: usize) -> bool {
@@ -533,7 +546,7 @@ mod tests {
     #[test]
     fn a_pin_lasts_only_as_long_as_the_header_is_above_the_divider() {
         let key = AutoKey::Repo("/w/r".into());
-        let fresh = || Some(column(3, 30., 2., 0).of_auto(key.clone()));
+        let fresh = || Some(column(3, 30., 2., 0).of_group(GroupKey::Auto(key.clone())));
 
         let state: ReorderState = Rc::new(RefCell::new(fresh()));
         clear_pending(&state);
