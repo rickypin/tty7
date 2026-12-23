@@ -76,7 +76,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
             ),
             path => launch_gui(path, machine.as_deref(), backend),
         },
-        Some(Command::Ls) | Some(Command::Ws(WsCmd::Ls)) => ws_ls(backend),
+        Some(Command::Ls) | Some(Command::Ws(WsCmd::Ls)) => ws_ls(ctx, backend),
         Some(Command::Ws(WsCmd::Tree { ws })) => ws_tree(ws.as_deref(), ctx, backend),
         Some(Command::Ws(WsCmd::New { name })) => ws_new(name, backend),
         Some(Command::Ws(WsCmd::Rename { ws, name })) => ws_rename(&ws, name, backend),
@@ -313,11 +313,11 @@ fn workspace_summary(ws: &Workspace) -> Value {
     })
 }
 
-fn ws_ls(backend: &mut dyn Backend) -> Result<Outcome> {
+fn ws_ls(ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     let machine = fetch_machine(backend)?;
     let summaries: Vec<Value> = machine.workspaces.iter().map(workspace_summary).collect();
     report(
-        output::workspace_table(&machine),
+        output::workspace_table(&machine, &ctx.tty7()),
         json!({ "workspaces": summaries }),
     )
 }
@@ -1110,9 +1110,10 @@ fn adopt_pane(
         })?;
     if let Ok(holder) = resolve::workspace_of_pane(machine, pane) {
         bail!(
-            "%{pane} is already in a tab of workspace {} — `tty7 pane split` adds \
-             to that tab, and `tty7 tab new --pane` is for panes no tab holds",
-            resolve::short_id(&holder.id)
+            "%{pane} is already in a tab of workspace {} — `{tty7} pane split %{pane} --h` adds \
+             to that tab, and `{tty7} tab new --pane` is for panes no tab holds",
+            resolve::short_id(&holder.id),
+            tty7 = ctx.tty7()
         );
     }
     // A pane the tree still knows nothing about, addressed with no workspace,
@@ -5585,8 +5586,20 @@ mod tests {
     /// that machine: the panes it is about have namesakes here.
     #[test]
     fn a_command_suggested_about_another_machine_goes_there() {
+        // A machine can be named by a user and a host, and a user anyhow.
+        let ctx = Context::default().elsewhere("John Smith@devbox:22");
+        assert_eq!(ctx.tty7(), "tty7 -m 'John Smith@devbox:22'");
+
+        let mut backend = MockBackend::with_machine(Machine::default());
+        let out = human(run_cli(
+            &["tty7", "-m", "devbox", "ls"],
+            &Context::default(),
+            &mut backend,
+        ));
+        assert!(out.contains("`tty7 -m devbox new <path>`"), "{out}");
+
         let mut backend = mock();
-        backend.registry = vec![pane_info(37, None)];
+        backend.registry = vec![pane_info(1, None), pane_info(37, None)];
         let ctx = Context::default();
         let out = human(run_cli(
             &["tty7", "-m", "devbox", "pane", "ls", "--all"],
@@ -5603,6 +5616,7 @@ mod tests {
         for (pane, said) in [
             ("%37", "`tty7 -m devbox tab new <workspace> --pane %37`"),
             ("%38", "`tty7 -m devbox pane ls --all`"),
+            ("%1", "`tty7 -m devbox pane split %1 --h`"),
         ] {
             let line = ["tty7", "-m", "devbox", "tab", "new", "--pane", pane];
             let err = execute(cli(&line), &ctx, &mut backend).unwrap_err();

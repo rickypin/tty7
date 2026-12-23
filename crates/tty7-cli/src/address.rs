@@ -54,7 +54,12 @@ impl Context {
     /// likely to have a namesake here.
     pub fn tty7(&self) -> String {
         match &self.elsewhere {
-            Some(machine) => format!("tty7 -m {machine}"),
+            Some(machine) => {
+                let shell = std::env::var("SHELL").ok();
+                let machine =
+                    tty7_core::core::shell_quote::quote_for_shell(machine, shell.as_deref());
+                format!("tty7 -m {machine}")
+            }
             None => "tty7".to_string(),
         }
     }

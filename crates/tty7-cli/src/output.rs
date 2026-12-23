@@ -108,9 +108,10 @@ fn render_row(out: &mut String, cells: &mut dyn Iterator<Item = String>, widths:
     out.push('\n');
 }
 
-pub fn workspace_table(machine: &Machine) -> String {
+/// `tty7` is how a command suggested here begins; see `Context::tty7`.
+pub fn workspace_table(machine: &Machine, tty7: &str) -> String {
     if machine.workspaces.is_empty() {
-        return "no workspaces — `tty7 new <path>` starts one\n".to_string();
+        return format!("no workspaces — `{tty7} new <path>` starts one\n");
     }
     let rows: Vec<Vec<String>> = machine
         .workspaces
@@ -568,7 +569,7 @@ mod tests {
     #[test]
     fn the_workspace_table_is_one_line_per_workspace() {
         let m = two_workspace_machine();
-        let rendered = workspace_table(&m);
+        let rendered = workspace_table(&m, "tty7");
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines.len(), 3, "header plus two workspaces:\n{rendered}");
         assert!(lines[0].starts_with("WORKSPACE"));
@@ -579,7 +580,7 @@ mod tests {
 
     #[test]
     fn an_empty_machine_says_how_to_start() {
-        let rendered = workspace_table(&Machine::default());
+        let rendered = workspace_table(&Machine::default(), "tty7");
         assert!(rendered.contains("tty7 new"), "{rendered}");
     }
 
