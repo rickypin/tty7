@@ -2155,6 +2155,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::ComposerAgentAsking => {
             "{agent} задал вопрос. Ответьте в терминале, затем отправьте сообщение."
         }
+        L10nKey::ComposerSentInPart => {
+            "До {agent} дошла только часть сообщения, и оно не отправлено. Когда ввод здесь снова заработает, нажмите Enter в поле, чтобы отправить остальное."
+        }
         L10nKey::ComposerModeDefault => "Спрашивать перед правками",
         L10nKey::ComposerModeAcceptEdits => "Разрешать правки",
         L10nKey::ComposerModePlan => "Планирование",
