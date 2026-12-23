@@ -427,7 +427,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsJumpHostSelf => "主机不能把自己当作跳板——不会被保存。",
         L10nKey::SettingsJumpHostMissing => "（已不在主机列表中）",
         L10nKey::SettingsRemoveHostStrands => {
-            "这些主机经由它连接：{hosts}。删除后，在为它们另设跳板主机之前都无法连接。"
+            "这些主机经由它连接：{hosts}。删除后它们都无法连接，直到其中直接以它为跳板主机的那些改了跳板设置。"
         }
         L10nKey::SettingsNoneSummary => "（无）",
         L10nKey::SettingsPortForwarding => "端口转发",
@@ -1893,6 +1893,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemove => "删除 worktree",
         L10nKey::AppWorktreeKeep => "保留",
         L10nKey::AppReopenTabFailed => "无法重新打开标签页：没有启动终端",
+        L10nKey::AppReopenTabRefused => "无法重新打开标签页：{error}",
         L10nKey::AppOpenTerminalFailed => "无法打开终端：{error}",
         L10nKey::AppTabsNotRestored => "上次的 {count} 个标签页没能重新打开",
         L10nKey::AppFullscreenEntered => "已进入全屏，按 {key} 退出",
@@ -2200,6 +2201,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::TabContextWake => "唤醒",
         L10nKey::TabTooltipAsleep => "已休眠，选中即可唤醒",
         L10nKey::TabWakeFailed => "无法唤醒标签页：其中的窗格都无法启动",
+        L10nKey::TabWakeRefused => "无法唤醒标签页：{error}",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "议题",
         L10nKey::GitHubPulls => "拉取请求",

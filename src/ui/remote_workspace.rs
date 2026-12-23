@@ -433,17 +433,22 @@ impl Tty7App {
         if self.can_spawn_locally(cx) {
             return true;
         }
-        match self.window_workspace(cx) {
-            Some(ws) if ws.route_header().is_ok() => true,
-            _ => {
-                let machine = self.remote_machine_label(cx);
-                window.push_notification(
-                    t_fmt(L10nKey::RemoteNoConnectionDetails, &[("machine", &machine)]),
-                    cx,
-                );
-                false
-            }
+        let ws = self.window_workspace(cx);
+        if ws.as_ref().is_some_and(|ws| ws.route_header().is_ok()) {
+            return true;
         }
+        // The host to mend is then not the machine, which is still saved.
+        if let Some(why) = ws.and_then(|ws| remote_connect::why_not_jumped(&ws.target, cx)) {
+            let key = L10nKey::AppSshConnectionFailed;
+            crate::ui::ssh_connect::report_refused(key, &why, window, cx);
+            return false;
+        }
+        let machine = self.remote_machine_label(cx);
+        window.push_notification(
+            t_fmt(L10nKey::RemoteNoConnectionDetails, &[("machine", &machine)]),
+            cx,
+        );
+        false
     }
 
     pub(crate) fn window_workspace(
@@ -3890,9 +3895,8 @@ mod tests {
             web.jump_host = Some(bastion.id);
             let target = RemoteTarget::Profile { id: web.id };
             let host = target.host_id();
-            let mut config = crate::core::config::Config::default();
-            config.ssh_profiles = vec![web];
-            cx.set_global(config);
+            cx.set_global(crate::core::config::Config::default());
+            cx.global_mut::<crate::core::config::Config>().ssh_profiles = vec![web];
             crate::ui::windows::WindowRegistry::init(cx);
             let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
                 target.clone(),

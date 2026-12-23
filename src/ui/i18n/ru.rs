@@ -501,7 +501,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsJumpHostMissing => "(больше не сохранён)",
         L10nKey::SettingsRemoveHostStrands => {
-            "Через этот хост подключаются: {hosts}. Они не подключатся, пока вы не укажете для них другой промежуточный хост."
+            "Через этот хост подключаются: {hosts}. Они не подключатся, пока вы не смените промежуточный хост у тех, для кого этот указан напрямую."
         }
         L10nKey::SettingsNoneSummary => "(нет)",
         L10nKey::SettingsNoneLower => "нет",
@@ -1853,6 +1853,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::TabContextWake => "Возобновить",
         L10nKey::TabTooltipAsleep => "В спящем режиме. Выберите, чтобы возобновить",
         L10nKey::TabWakeFailed => "Не удалось возобновить вкладку: ни одна панель не запустилась",
+        L10nKey::TabWakeRefused => "Не удалось возобновить вкладку: {error}",
         L10nKey::RemoteStripDisconnected => "Нет соединения с {machine}",
         L10nKey::RemoteStripConnecting => "Подключение к {machine}…",
         L10nKey::RemoteStripReconnecting => "Переподключение к {machine}…",
@@ -2262,6 +2263,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemove => "Удалить worktree",
         L10nKey::AppWorktreeKeep => "Оставить",
         L10nKey::AppReopenTabFailed => "Не удалось вернуть вкладку: терминал не запустился",
+        L10nKey::AppReopenTabRefused => "Не удалось вернуть вкладку: {error}",
         L10nKey::AppOpenTerminalFailed => "Не удалось открыть терминал: {error}",
         L10nKey::AppTabsNotRestored => "Не удалось восстановить вкладки прошлого сеанса: {count}",
         L10nKey::AppFullscreenEntered => "Полный экран. Чтобы выйти, нажмите {key}",

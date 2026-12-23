@@ -476,7 +476,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsJumpHostSelf => "A host can't be its own jump host — won't be saved.",
         L10nKey::SettingsJumpHostMissing => "(no longer saved)",
         L10nKey::SettingsRemoveHostStrands => {
-            "These hosts connect through this one: {hosts}. They will not connect until you give them another jump host."
+            "These hosts connect through this one: {hosts}. They will not connect until you change the jump host of the ones that use it directly."
         }
         L10nKey::SettingsNoneSummary => "(none)",
         L10nKey::SettingsPortForwarding => "Port forwarding",
@@ -2036,6 +2036,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppWorktreeRemove => "Remove Worktree",
         L10nKey::AppWorktreeKeep => "Keep",
         L10nKey::AppReopenTabFailed => "Could not reopen the tab: no terminal started",
+        L10nKey::AppReopenTabRefused => "Could not reopen the tab: {error}",
         L10nKey::AppOpenTerminalFailed => "Could not open a terminal: {error}",
         L10nKey::AppTabsNotRestored => "{count} tabs from last time could not be reopened",
         L10nKey::AppFullscreenEntered => "Fullscreen — press {key} to leave",
@@ -2364,6 +2365,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TabContextWake => "Wake",
         L10nKey::TabTooltipAsleep => "Hibernated — select to wake",
         L10nKey::TabWakeFailed => "Could not wake the tab: none of its panes could be started",
+        L10nKey::TabWakeRefused => "Could not wake the tab: {error}",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "Issues",
         L10nKey::GitHubPulls => "Pull Requests",

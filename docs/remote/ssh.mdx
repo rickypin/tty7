@@ -105,11 +105,15 @@ yourself in the form: then yours stays, as long as that profile is saved. A
 `ProxyJump` line that is gone from the file changes nothing.
 
 A jump host that is missing never turns into a direct connection. If the profile
-a host jumps through has been deleted, or a hop is not an address, the
-connection fails with the name of the host to fix, and nothing is dialed.
-Deleting a profile others jump through lists them at the confirmation.
-Afterwards they show **(no longer saved)** as their jump host until you give
-them another one, or clear the field to connect directly.
+a host jumps through has been deleted, or a hop is blank or not an address, the
+connection fails with the name of the host to fix, and nothing is dialed. A
+sleeping tab with a pane on such a host stays asleep, and a closed one stays
+closed, rather than coming back without that pane.
+
+Deleting a profile others jump through lists them at the confirmation, the ones
+that reach it through another host included. Afterwards the hosts that named it
+as their jump host show **(no longer saved)**. Give those another one, or clear
+the field to connect directly, and the hosts behind them connect again too.
 
 ### Advanced
 

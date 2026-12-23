@@ -487,7 +487,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsJumpHostMissing => "（保存済みホストにありません）",
         L10nKey::SettingsRemoveHostStrands => {
-            "次のホストはこのホストを経由して接続します: {hosts}。別のジャンプホストを設定するまで接続できなくなります。"
+            "次のホストはこのホストを経由して接続します: {hosts}。削除すると、このホストを直接ジャンプホストにしているものの設定を変更するまで、いずれも接続できなくなります。"
         }
         L10nKey::SettingsNoneSummary => "(なし)",
         L10nKey::SettingsPortForwarding => "ポートフォワーディング",
@@ -2097,6 +2097,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemove => "ワークツリーを削除",
         L10nKey::AppWorktreeKeep => "保持",
         L10nKey::AppReopenTabFailed => "タブを開き直せませんでした: ターミナルが起動しませんでした",
+        L10nKey::AppReopenTabRefused => "タブを開き直せませんでした: {error}",
         L10nKey::AppOpenTerminalFailed => "ターミナルを開けませんでした: {error}",
         L10nKey::AppTabsNotRestored => "前回のタブ {count} 個を開き直せませんでした",
         L10nKey::AppFullscreenEntered => "全画面表示 — 解除するには {key}",
@@ -2434,6 +2435,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::TabContextWake => "復帰",
         L10nKey::TabTooltipAsleep => "休止中 — 選択すると復帰",
         L10nKey::TabWakeFailed => "タブを復帰できませんでした：どのペインも起動できません",
+        L10nKey::TabWakeRefused => "タブを復帰できませんでした：{error}",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "イシュー",
         L10nKey::GitHubPulls => "プルリクエスト",

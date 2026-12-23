@@ -16,6 +16,7 @@ use crate::daemon::install::{
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, NativeSshSpec};
 use crate::daemon::router::RouteHeader;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::ssh_connect::JumpError;
 use tty7_core::host::remote::RemoteHost;
 use tty7_core::host::{Host as _, HostId};
 
@@ -260,21 +261,30 @@ fn endpoint_label(user: &str, host: &str, port: u16) -> String {
 }
 
 pub fn spec_for(target: &RemoteTarget, cx: &App) -> Result<NativeSshSpec, String> {
-    spec_from(target, cx, &crate::core::keychain::OsCredentialStore)
+    spec_from(target, cx, &crate::core::keychain::OsCredentialStore)?.map_err(|e| e.to_string())
 }
 
 /// [`spec_for`] with no secrets in it, built without asking the keychain for
 /// any: for callers that only describe the route, which run on the UI thread
 /// and would strip the password again the moment they had it.
 pub fn public_spec_for(target: &RemoteTarget, cx: &App) -> Result<NativeSshSpec, String> {
-    spec_from(target, cx, &crate::core::keychain::NoCredentials)
+    spec_from(target, cx, &crate::core::keychain::NoCredentials)?.map_err(|e| e.to_string())
 }
 
+/// The jump host that keeps `target` from being dialled, if that is what does.
+pub(crate) fn why_not_jumped(target: &RemoteTarget, cx: &App) -> Option<JumpError> {
+    spec_from(target, cx, &crate::core::keychain::NoCredentials)
+        .ok()?
+        .err()
+}
+
+/// The outer error is a target there is nothing to dial for: its profile or
+/// alias is gone, or it is not reached over SSH.
 fn spec_from(
     target: &RemoteTarget,
     cx: &App,
     store: &dyn crate::core::keychain::CredentialStore,
-) -> Result<NativeSshSpec, String> {
+) -> Result<Result<NativeSshSpec, JumpError>, String> {
     let cfg = cx.global::<Config>();
     match target {
         RemoteTarget::Profile { id } => {
@@ -283,38 +293,35 @@ fn spec_from(
                 .iter()
                 .find(|p| p.id == *id)
                 .ok_or_else(|| t(L10nKey::RemoteProfileMissing).to_string())?;
-            crate::ui::ssh_connect::build_native_ssh_spec(
+            Ok(crate::ui::ssh_connect::build_native_ssh_spec(
                 profile,
                 &cfg.ssh_profiles,
                 store,
                 cfg.verify_host_keys,
-            )
-            .map_err(|e| e.to_string())
+            ))
         }
         RemoteTarget::Alias { alias } => {
             let resolved = crate::core::ssh_config::resolve_alias_to_profile(alias)
                 .ok_or_else(|| t_fmt(L10nKey::RemoteAliasMissing, &[("alias", alias)]))?;
-            crate::ui::ssh_connect::native_spec_from_transient_profile(
+            Ok(crate::ui::ssh_connect::native_spec_from_transient_profile(
                 &resolved.profile,
                 resolved.proxy_jump,
                 store,
                 cfg.verify_host_keys,
                 &crate::ui::ssh_connect::config_alias_resolver,
-            )
-            .map_err(|e| e.to_string())
+            ))
         }
         RemoteTarget::Direct { user, host, port } => {
             let mut profile = crate::core::ssh_profile::SshProfile::new(host.clone());
             profile.host = host.clone();
             profile.user = user.clone();
             profile.port = *port;
-            crate::ui::ssh_connect::build_native_ssh_spec(
+            Ok(crate::ui::ssh_connect::build_native_ssh_spec(
                 &profile,
                 &cfg.ssh_profiles,
                 store,
                 cfg.verify_host_keys,
-            )
-            .map_err(|e| e.to_string())
+            ))
         }
         RemoteTarget::Wsl { .. } => Err(t(L10nKey::RemoteWslNoSsh).to_string()),
         RemoteTarget::LocalStdio { .. } => Err(t(L10nKey::RemoteLocalStdioNoSsh).to_string()),

@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::core::config::Config;
-use crate::core::keychain::{CredentialStore, OsCredentialStore, key_account_from_contents};
+use crate::core::keychain::{
+    CredentialStore, NoCredentials, OsCredentialStore, key_account_from_contents,
+};
 use crate::core::ssh_profile::{
     Algorithms, AuthMode, ForwardKind, ForwardRule, HostPort, SshProfile,
 };
@@ -363,11 +365,10 @@ pub(crate) fn report_refused(
     cx: &mut gpui::App,
 ) {
     use gpui_component::WindowExt as _;
-    let said = why.to_string();
-    window.push_notification(
-        crate::ui::host_ops::failure(t_fmt(key, &[("error", &said)]), why),
-        cx,
-    );
+    let said = t_fmt(key, &[("error", &why.to_string())]);
+    #[cfg(test)]
+    super::app::spawn_probe::record_refusal(said.clone());
+    window.push_notification(crate::ui::host_ops::failure(said, why), cx);
 }
 
 pub(crate) fn resolve_persisted_ssh_spec(
@@ -375,14 +376,9 @@ pub(crate) fn resolve_persisted_ssh_spec(
     cx: &gpui::App,
 ) -> Result<Box<crate::daemon::protocol::NativeSshSpec>, JumpError> {
     let cfg = cx.global::<Config>();
-    let profile = spec
-        .profile_id
-        .as_deref()
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        .and_then(|id| cfg.ssh_profiles.iter().find(|p| p.id == id).cloned());
-    match profile {
+    match saved_host_of(&spec, cfg) {
         Some(p) => build_native_ssh_spec(
-            &p,
+            p,
             &cfg.ssh_profiles,
             &OsCredentialStore,
             cfg.verify_host_keys,
@@ -390,6 +386,25 @@ pub(crate) fn resolve_persisted_ssh_spec(
         .map(Box::new),
         None => Ok(spec),
     }
+}
+
+/// Why [`resolve_persisted_ssh_spec`] would refuse `spec`, for a caller that
+/// has to know before it begins. No secret is looked up for the answer.
+pub(crate) fn why_not_redialled(spec: &NativeSshSpec, cx: &gpui::App) -> Option<JumpError> {
+    let cfg = cx.global::<Config>();
+    let profile = saved_host_of(spec, cfg)?;
+    build_native_ssh_spec(
+        profile,
+        &cfg.ssh_profiles,
+        &NoCredentials,
+        cfg.verify_host_keys,
+    )
+    .err()
+}
+
+fn saved_host_of<'a>(spec: &NativeSshSpec, cfg: &'a Config) -> Option<&'a SshProfile> {
+    let id = Uuid::parse_str(spec.profile_id.as_deref()?).ok()?;
+    cfg.ssh_profiles.iter().find(|p| p.id == id)
 }
 
 /// Everything the daemon needs to dial `profile`, or why it must not be dialled.
@@ -466,7 +481,7 @@ fn build_spec_inner(
             store,
             global_verify_host_keys,
             resolve_alias,
-            &mut spellings_of(profile),
+            &mut HashSet::from([Stop::of(profile)]),
         )?,
         (None, None) => None,
     };
@@ -760,34 +775,44 @@ pub(crate) fn native_spec_from_transient_profile(
     build_spec(&profile, &[], store, global_verify_host_keys, resolve_alias)
 }
 
-/// The ways a hop can name the host it leads to, for a chain to start from.
-fn spellings_of(profile: &SshProfile) -> HashSet<String> {
-    let SshProfile {
-        name, user, port, ..
-    } = profile;
-    HashSet::from([
-        name.clone(),
-        format!("{name}:{port}"),
-        format!("{user}@{name}"),
-        format!("{user}@{name}:{port}"),
-    ])
+/// A login a chain of jumps leads through, or to. The same name with another
+/// user or port is another one: a host can run a second server, and be reached
+/// through the first.
+#[derive(PartialEq, Eq, Hash)]
+struct Stop {
+    name: String,
+    user: String,
+    port: u16,
+}
+
+impl Stop {
+    fn of(profile: &SshProfile) -> Self {
+        Self {
+            name: profile.name.clone(),
+            user: crate::core::ssh_profile::login_user(&profile.user),
+            port: profile.port,
+        }
+    }
 }
 
 /// The connection that carries the one to `host`, from its `ProxyJump` value.
 ///
-/// Meeting a hop that is in `visited` closes a loop, and the loop is cut there:
-/// with `Host *` sending everything through the bastion, that is how the bastion
-/// itself is reached.
+/// A hop that is in `visited` closes a loop, and the loop is cut there: with
+/// `Host *` sending everything through the bastion, that is how the bastion
+/// itself is reached. It is also what ends the walk, because a file names only
+/// so many hosts and each is followed once.
 fn resolve_jump_chain(
     raw: &str,
     host: &str,
     store: &dyn CredentialStore,
     verify: bool,
     resolve_alias: &AliasResolver<'_>,
-    visited: &mut HashSet<String>,
+    visited: &mut HashSet<Stop>,
 ) -> Result<Option<Box<NativeSshSpec>>, JumpError> {
     let hops = crate::core::ssh_profile::proxy_jump_hops(raw);
-    if hops.is_empty() {
+    // A blank between two commas is a hop somebody meant to fill in, and there
+    // is nothing of it to show but the value it is missing from.
+    if hops.contains(&"") {
         return Err(JumpError::Unreadable {
             host: host.to_string(),
             hop: raw.to_string(),
@@ -802,7 +827,7 @@ fn build_jump_from_hops(
     store: &dyn CredentialStore,
     verify: bool,
     resolve_alias: &AliasResolver<'_>,
-    visited: &mut HashSet<String>,
+    visited: &mut HashSet<Stop>,
 ) -> Result<Option<Box<NativeSshSpec>>, JumpError> {
     let Some((last, earlier)) = hops.split_last() else {
         return Ok(None);
@@ -813,9 +838,6 @@ fn build_jump_from_hops(
             hop: last.to_string(),
         }
     })?;
-    if !visited.insert(last.to_string()) {
-        return Ok(None);
-    }
     // The alias is only the host part of a hop. A user or port written with it
     // wins over the ones in the file, as it does for `ssh`.
     let (mut profile, own_jump) = resolve_alias(&hop.host).unwrap_or_else(|| {
@@ -828,6 +850,9 @@ fn build_jump_from_hops(
     }
     if let Some(port) = hop.port {
         profile.port = port;
+    }
+    if !visited.insert(Stop::of(&profile)) {
+        return Ok(None);
     }
     let jump = if !earlier.is_empty() {
         build_jump_from_hops(earlier, host, store, verify, resolve_alias, visited)?
@@ -1214,6 +1239,9 @@ mod tests {
             ("bastion:99999", "bastion:99999"),
             ("bad:port,bastion", "bad:port"),
             (",", ","),
+            ("outer,,inner", "outer,,inner"),
+            ("bastion,", "bastion,"),
+            (", bastion", ", bastion"),
         ] {
             web.proxy_jump = Some(jump.into());
             let e = refusal(&web, &[]);
@@ -1234,7 +1262,8 @@ mod tests {
         let bastion = profile("bastion", "bastion.example.com", "jump");
         let kept = |jump: &str| {
             let alias = profile("web", "10.0.0.5", "deploy");
-            let kept = profile_of_alias("web", alias, Some(jump.into()), &[bastion.clone()]);
+            let saved = std::slice::from_ref(&bastion);
+            let kept = profile_of_alias("web", alias, Some(jump.into()), saved);
             (kept.jump_host, kept.proxy_jump)
         };
         assert_eq!(
@@ -1244,29 +1273,68 @@ mod tests {
         assert_eq!(kept("a,b"), (None, Some("a,b".to_string())));
     }
 
+    /// The hops on the way to `target`, where the file has `Host *` with
+    /// `ProxyJump jump`, `User u`, and port 2200 for `gw`.
+    fn through(target: &str, jump: &str) -> Vec<String> {
+        let resolve = |alias: &str| {
+            let mut p = profile(alias, alias, "u");
+            if alias == "gw" {
+                p.port = 2200;
+            }
+            Some((p, Some(jump.to_string())))
+        };
+        let typed = crate::core::ssh_profile::parse_quick_connect(target).unwrap();
+        let mut target = resolve(&typed.host).unwrap().0;
+        target.user = typed.user.unwrap_or(target.user);
+        target.port = typed.port.unwrap_or(target.port);
+        hops(&native_spec_from_transient_profile(
+            &target,
+            Some(jump.to_string()),
+            &InMemoryCredentialStore::new(),
+            true,
+            &resolve,
+        ))
+    }
+
     /// `Host *` with a `ProxyJump` sends the bastion through itself, and that
-    /// is where the chain has to end; the same name on another port is another
-    /// machine.
+    /// is where the chain has to end, however the hop is spelled.
     #[test]
     fn a_chain_ends_where_it_meets_a_machine_it_already_followed() {
-        let store = InMemoryCredentialStore::new();
-        let through = |name: &str, jump: &'static str| {
-            let resolve =
-                move |alias: &str| Some((profile(alias, alias, "u"), Some(jump.to_string())));
-            hops(&native_spec_from_transient_profile(
-                &profile(name, name, "u"),
-                Some(jump.to_string()),
-                &store,
-                true,
-                &resolve,
-            ))
-        };
         assert_eq!(through("web", "bastion"), ["u@bastion:22"]);
-        assert!(through("bastion", "bastion").is_empty());
-        assert!(through("bastion", "u@bastion").is_empty());
-        assert_eq!(through("web", "web:2222"), ["u@web:2222"]);
-        assert_eq!(through("web", "gw,gw:2222"), ["u@gw:22", "u@gw:2222"]);
+        for hop in ["bastion", "u@bastion", "bastion:22", "u@bastion:22"] {
+            assert!(through("bastion", hop).is_empty(), "{hop}");
+        }
+        assert!(through("gw", "gw:2200").is_empty());
+        assert_eq!(through("web", "gw:2200,gw"), ["u@gw:2200"]);
         assert_eq!(through("web", "a,b"), ["u@a:22", "u@b:22"]);
+    }
+
+    /// The same name with another port or user is another machine, whichever
+    /// of the two is the one that is written out.
+    #[test]
+    fn a_hop_with_another_port_or_user_is_not_a_loop() {
+        assert_eq!(through("web", "web:2222"), ["u@web:2222"]);
+        assert_eq!(through("web:2222", "u@web"), ["u@web:22"]);
+        assert_eq!(through("web:2222", "web"), ["u@web:22"]);
+        assert_eq!(through("gw:22", "gw"), ["u@gw:2200"]);
+        assert_eq!(through("me@web", "web"), ["u@web:22"]);
+        assert_eq!(through("web", "me@web"), ["me@web:22"]);
+        assert_eq!(through("web", "gw,gw:2222"), ["u@gw:2200", "u@gw:2222"]);
+    }
+
+    /// Left blank, the user is this machine's, so naming it changes nothing.
+    #[test]
+    fn a_loop_is_seen_through_a_user_left_blank() {
+        let me = crate::core::ssh_profile::login_user("");
+        let resolve = |_: &str| None;
+        let spec = native_spec_from_transient_profile(
+            &profile("bastion", "bastion", ""),
+            Some(format!("{me}@bastion")),
+            &InMemoryCredentialStore::new(),
+            true,
+            &resolve,
+        );
+        assert!(spec.jump.is_none());
     }
 
     #[test]
@@ -1336,6 +1404,7 @@ mod tests {
                     profile("bastion", "bastion.example.com", "jump"),
                     Some("prod".to_string()),
                 )),
+                "prod" => Some((prod.clone(), Some("bastion".to_string()))),
                 _ => None,
             }
         };

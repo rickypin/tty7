@@ -120,13 +120,11 @@ impl SshProfile {
     }
 }
 
-/// The hops of a `ProxyJump` value, in the order they are travelled.
+/// The hops of a `ProxyJump` value, in the order they are travelled. A blank
+/// one is among them, for the caller to refuse: a chain with a hop missing is
+/// not the chain without it.
 pub fn proxy_jump_hops(value: &str) -> Vec<&str> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hop| !hop.is_empty())
-        .collect()
+    value.split(',').map(str::trim).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

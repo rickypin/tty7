@@ -522,8 +522,8 @@ pub fn merge_imported(
 /// more than that, so for them there is only the value, which the connection
 /// is then built from.
 ///
-/// A host that names itself, as `Host *` makes the bastion do, has no jump:
-/// `ssh` connects to it directly.
+/// A host that names itself, as `Host *` makes the bastion do, has no jump, or
+/// there would be no way to it.
 pub fn jump_from_config(
     own: Uuid,
     raw: &str,
@@ -1279,6 +1279,8 @@ mod tests {
             "bastion:2222",
             "bastion,inner",
             "bastion:99999",
+            "bastion,",
+            ",bastion",
         ] {
             let config = format!("Host prod\n  ProxyJump {jump}\nHost bastion inner\n  Port 22\n");
             let mut existing = Vec::new();
@@ -1386,8 +1388,8 @@ mod tests {
         }
     }
 
-    /// `Host *` sends everything through the bastion, the bastion included,
-    /// which `ssh` reads as no jump for the bastion.
+    /// `Host *` sends everything through the bastion, the bastion included. A
+    /// host cannot be the way to itself, so it is saved with no jump.
     #[test]
     fn a_bastion_named_for_every_host_is_not_its_own_jump() {
         let root = temp_root("import-jump-self");

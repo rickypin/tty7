@@ -1867,14 +1867,18 @@ fn validate_ssh_draft(draft: SshFormDraft, profiles: &[SshProfile]) -> (SshProfi
     } else if jump_name.is_empty() {
         (None, None, true)
     } else {
-        let named = |p: &&SshProfile| p.title() == jump_name;
         // Duplicate names resolve to whichever profile comes first, as they
-        // always have. The one profile that can never be the answer is the one
-        // being edited, and typing its own name is worth saying out loud
+        // always have, and a nameless one goes by its address only where no
+        // name is meant. The one profile that can never be the answer is the
+        // one being edited, and typing its own name is worth saying out loud
         // rather than quietly connecting direct.
-        let jump = profiles.iter().filter(named).find(|p| p.id != draft.id);
+        let mut others = profiles.iter().filter(|p| p.id != draft.id);
+        let jump = others
+            .clone()
+            .find(|p| p.name == jump_name)
+            .or_else(|| others.find(|p| p.title() == jump_name));
         if jump.is_none() {
-            errors.jump = Some(match profiles.iter().any(|p| named(&p)) {
+            errors.jump = Some(match profiles.iter().any(|p| p.title() == jump_name) {
                 true => SshFieldError::JumpIsSelf,
                 false => SshFieldError::JumpUnknown(jump_name.to_string()),
             });
@@ -3881,6 +3885,31 @@ mod tests {
             errors.jump,
             Some(SshFieldError::JumpUnknown("gone too".to_string()))
         );
+    }
+
+    /// A nameless host goes by its address only where no host has that name.
+    #[test]
+    fn a_jump_host_is_looked_up_by_its_name_first() {
+        let mut nameless = SshProfile::new("");
+        nameless.host = "gateway".to_string();
+        let mut gateway = SshProfile::new("gateway");
+        gateway.host = "bastion.example.com".to_string();
+        let save = |id: Uuid| {
+            let draft = SshFormDraft {
+                id,
+                jump: "gateway".to_string(),
+                ..draft_with_host()
+            };
+            validate_ssh_draft(draft, &[nameless.clone(), gateway.clone()])
+        };
+        let (profile, errors) = save(Uuid::new_v4());
+        assert!(errors.is_empty());
+        assert_eq!(jump_of(&profile), (Some(gateway.id), None, true));
+
+        // The host being edited cannot be meant by its own name.
+        let (profile, errors) = save(gateway.id);
+        assert!(errors.is_empty());
+        assert_eq!(profile.jump_host, Some(nameless.id));
     }
 
     #[test]
