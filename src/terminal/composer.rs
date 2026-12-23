@@ -38,8 +38,11 @@ use gpui::{
     SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::input::{self, Input, InputEvent, InputState, RopeExt as _};
+use gpui_component::notification::Notification;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, h_flex};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, Size, WindowExt as _, h_flex,
+};
 
 use super::view::{GRID_PAD_X, GRID_PAD_Y, TerminalView, pasted_paths_text, types_cleanly};
 use crate::core::cli_agent::{AgentStatus, CLIAgent};
@@ -118,10 +121,40 @@ const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 // Sending
 
 /// One write of a submission, and how long to wait before making it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Step {
     pub delay: Duration,
     pub bytes: Vec<u8>,
+    /// What of the message this write carries, as the box had it. It goes back
+    /// there when the pane stops taking input before the write is made.
+    pub draft: Draft,
+}
+
+/// A message, or a part of one, the way the box holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Draft {
+    pub text: String,
+    pub attached: Vec<String>,
+}
+
+impl Draft {
+    fn text(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            attached: Vec::new(),
+        }
+    }
+
+    fn file(path: &str) -> Self {
+        Self {
+            text: String::new(),
+            attached: vec![path.to_string()],
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.text.trim().is_empty() && self.attached.is_empty()
+    }
 }
 
 /// The writes that hand `text` to `agent` and press Enter on it.
@@ -196,11 +229,13 @@ pub(super) fn submit_plan(agent: CLIAgent, text: &str, bracketed: bool) -> Vec<S
         steps.push(Step {
             delay,
             bytes: b"!".to_vec(),
+            draft: Draft::text("!"),
         });
         body = rest;
         delay = SETTLE;
     }
 
+    let draft = Draft::text(body);
     let spaced;
     // Where the last word starts is a matter of Gemini's escaping and quoting,
     // so any `@` will do: a space after the message costs nothing. Not after a
@@ -231,7 +266,11 @@ pub(super) fn submit_plan(agent: CLIAgent, text: &str, bracketed: bool) -> Vec<S
             true => tty7_core::core::paste::bracket(body.as_bytes()),
             false => body.as_bytes().to_vec(),
         };
-        steps.push(Step { delay, bytes });
+        steps.push(Step {
+            delay,
+            bytes,
+            draft,
+        });
     }
 
     let enter_delay = match (steps.is_empty(), agent) {
@@ -243,6 +282,7 @@ pub(super) fn submit_plan(agent: CLIAgent, text: &str, bracketed: bool) -> Vec<S
     steps.push(Step {
         delay: enter_delay,
         bytes: b"\r".to_vec(),
+        ..Step::default()
     });
     steps
 }
@@ -321,11 +361,24 @@ pub(super) fn submit_message(
     bracketed: bool,
 ) -> Vec<Step> {
     if attached.is_empty() || !bracketed || !attaches_pasted_paths(agent) {
-        return submit_plan(
-            agent,
-            &compose_message(agent, text, attached, shell),
-            bracketed,
-        );
+        let message = compose_message(agent, text, attached, shell);
+        let mut steps = submit_plan(agent, &message, bracketed);
+        if !attached.is_empty() {
+            // The files went into the text as words. In the box they are files.
+            let text = text.trim_end();
+            let text = match steps.len() > 2 {
+                // The `!` has a write of its own.
+                true => text.strip_prefix('!').unwrap_or(text),
+                false => text,
+            };
+            if let Some(body) = steps.iter_mut().rev().nth(1) {
+                body.draft = Draft {
+                    text: text.to_string(),
+                    attached: attached.to_vec(),
+                };
+            }
+        }
+        return steps;
     }
     let mut steps = submit_plan(agent, text, bracketed);
     let enter = steps.pop();
@@ -334,6 +387,7 @@ pub(super) fn submit_message(
             steps.push(Step {
                 delay: SETTLE,
                 bytes: b" ".to_vec(),
+                ..Step::default()
             });
         }
         let delay = match steps.is_empty() {
@@ -343,6 +397,7 @@ pub(super) fn submit_message(
         steps.push(Step {
             delay,
             bytes: tty7_core::core::paste::bracket(path.as_bytes()),
+            draft: Draft::file(path),
         });
     }
     steps.extend(enter.map(|enter| Step {
@@ -453,12 +508,16 @@ pub(super) fn opencode_mention_plan(
         return None;
     }
     let mut steps: Vec<Step> = Vec::new();
-    let step = |steps: &mut Vec<Step>, delay: Duration, bytes: Vec<u8>| {
+    let step = |steps: &mut Vec<Step>, delay: Duration, bytes: Vec<u8>, draft: Draft| {
         let delay = match steps.is_empty() {
             true => Duration::ZERO,
             false => delay,
         };
-        steps.push(Step { delay, bytes });
+        steps.push(Step {
+            delay,
+            bytes,
+            draft,
+        });
     };
     for (i, piece) in pieces.iter().enumerate() {
         match piece {
@@ -467,6 +526,7 @@ pub(super) fn opencode_mention_plan(
                     true => text.trim_end(),
                     false => text,
                 };
+                let draft = Draft::text(text);
                 // A pick ends in a space of its own.
                 let text = match i > 0 {
                     true => text.strip_prefix(' ').unwrap_or(text),
@@ -477,18 +537,28 @@ pub(super) fn opencode_mention_plan(
                         &mut steps,
                         SETTLE,
                         tty7_core::core::paste::bracket(text.as_bytes()),
+                        draft,
                     );
+                } else if let Some(last) = steps.last_mut() {
+                    // The space the last mention was closed with.
+                    last.draft.text.push_str(&draft.text);
                 }
             }
             Piece::Mention(path) => {
                 let query: String = path.chars().filter(|c| !c.is_whitespace()).collect();
-                step(&mut steps, SETTLE, b"@".to_vec());
+                step(&mut steps, SETTLE, b"@".to_vec(), Draft::text("@"));
                 step(
                     &mut steps,
                     SETTLE,
                     tty7_core::core::paste::bracket(query.as_bytes()),
+                    Draft::text(path),
                 );
-                step(&mut steps, OPENCODE_LIST_WAIT, b"\r".to_vec());
+                step(
+                    &mut steps,
+                    OPENCODE_LIST_WAIT,
+                    b"\r".to_vec(),
+                    Draft::default(),
+                );
                 // What follows closes a list that found nothing when it
                 // has a space in it; otherwise a space of its own does.
                 let spaced = match pieces.get(i + 1) {
@@ -500,20 +570,26 @@ pub(super) fn opencode_mention_plan(
                     _ => false,
                 };
                 if !spaced {
-                    step(&mut steps, SETTLE, b" ".to_vec());
+                    step(&mut steps, SETTLE, b" ".to_vec(), Draft::default());
                 }
             }
         }
     }
     for path in attached {
-        step(&mut steps, SETTLE, b" ".to_vec());
+        step(&mut steps, SETTLE, b" ".to_vec(), Draft::default());
         step(
             &mut steps,
             SETTLE,
             tty7_core::core::paste::bracket(path.as_bytes()),
+            Draft::file(path),
         );
     }
-    step(&mut steps, SETTLE_AFTER_PASTE_SLOW, b"\r".to_vec());
+    step(
+        &mut steps,
+        SETTLE_AFTER_PASTE_SLOW,
+        b"\r".to_vec(),
+        Draft::default(),
+    );
     Some(steps)
 }
 
@@ -1108,6 +1184,7 @@ fn interrupt_keys(agent: Option<CLIAgent>) -> Vec<Step> {
     let key = |delay, bytes: &[u8]| Step {
         delay,
         bytes: bytes.to_vec(),
+        ..Step::default()
     };
     match agent {
         Some(CLIAgent::Grok) => vec![key(Duration::ZERO, b"\x03")],
@@ -1152,11 +1229,12 @@ fn clear_input(agent: CLIAgent, lines: usize) -> Option<Vec<Step>> {
                     _ => KEY_GAP,
                 },
                 bytes: vec![key],
+                ..Step::default()
             })
             .collect(),
         _ => vec![Step {
-            delay: Duration::ZERO,
             bytes: keys,
+            ..Step::default()
         }],
     })
 }
@@ -2054,8 +2132,71 @@ impl gpui::Global for ComposerMemory {}
 struct Remembered {
     draft: String,
     attached: Vec<String>,
+    owed: Option<Owed>,
     open: bool,
 }
+
+/// The writes of one message, or of one key or pick of the toolbar's.
+struct Submission {
+    steps: VecDeque<Step>,
+    /// The message as it left the box, `None` for what was never in it.
+    message: Option<Draft>,
+    /// What the message was going on from, if it was not a new one.
+    owed: Option<Owed>,
+    /// Whether any of the message has been written.
+    begun: bool,
+}
+
+/// What the agent's input lacks of a message it holds the beginning of, the
+/// pane having stopped taking input partway through it. All but the Enter is
+/// back in the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    /// Text, which goes on right where the agent's ends.
+    Text,
+    /// Files, and no more text. What is in the box is set off by a space.
+    Files,
+    /// Enter alone. What is in the box is a message of its own.
+    Enter,
+}
+
+impl Submission {
+    fn new(steps: Vec<Step>, message: Option<Draft>) -> Self {
+        Self {
+            steps: steps.into(),
+            message,
+            owed: None,
+            begun: false,
+        }
+    }
+
+    /// What there is to put back in the box when no more of this can be
+    /// written, and what the agent's input is then owed.
+    fn unsent(self) -> (Draft, Option<Owed>) {
+        if !self.begun {
+            return (self.message.unwrap_or_default(), self.owed);
+        }
+        let mut rest = Draft::default();
+        for step in self.steps {
+            rest.text.push_str(&step.draft.text);
+            rest.attached.extend(step.draft.attached);
+        }
+        let owed = match (rest.text.is_empty(), rest.attached.is_empty()) {
+            (false, _) => Owed::Text,
+            (true, false) => Owed::Files,
+            (true, true) => Owed::Enter,
+        };
+        (rest, Some(owed))
+    }
+
+    /// A pick from the toolbar's lists the agent has seen nothing of.
+    fn is_unsent_pick(&self) -> bool {
+        self.message.is_none() && !self.begun && self.steps.iter().any(|s| !s.draft.is_blank())
+    }
+}
+
+/// Marks the composer's notices, so that a new one takes the last one's place.
+struct ComposerNotice;
 
 enum Files {
     Unwalked,
@@ -2096,7 +2237,7 @@ pub(super) struct Composer {
     refocus: bool,
     /// Files to send with the message, spelled the way the pane's host reads
     /// them — uploaded already, for a remote pane.
-    attached: Vec<String>,
+    pub(super) attached: Vec<String>,
     /// Text typed at the grid while the box covers the input, and whether the
     /// box should take the keyboard with it. Taken in at the next draw, the
     /// first place with a window to edit and focus in.
@@ -2105,8 +2246,10 @@ pub(super) struct Composer {
     /// Writes waiting their turn. Submissions queue rather than interleave, so
     /// a second message sent inside the first one's settle time cannot land
     /// its text between the first one's text and its Enter.
-    queue: VecDeque<Step>,
+    queue: VecDeque<Submission>,
     pumping: bool,
+    /// The rest of a message cut off partway, for the next Enter to send.
+    owed: Option<Owed>,
     /// Whose name the placeholder carries.
     named: Option<CLIAgent>,
     /// The row of the `/` or `@` menu the keyboard is on.
@@ -2123,7 +2266,7 @@ pub(super) struct Composer {
     effort: Option<(&'static str, u64)>,
     /// The model alias last picked from the toolbar, and the turns finished
     /// then, the same way.
-    model: Option<(&'static str, u64)>,
+    pub(super) model: Option<(&'static str, u64)>,
     picker: Option<Picker>,
     /// The agent session the picks above were made in. A pick says nothing
     /// about the next session, which starts from its own settings.
@@ -2141,7 +2284,7 @@ pub(super) struct Composer {
 
 /// The toolbar's pop-up lists, each over its own button.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Picker {
+pub(super) enum Picker {
     Model,
     Effort,
 }
@@ -2211,11 +2354,13 @@ impl TerminalView {
         let entry = Remembered {
             draft: c.input.read(cx).value().to_string(),
             attached: c.attached.clone(),
+            owed: c.owed,
             open: c.open,
         };
         let key = self.composer_key();
         let memory = cx.default_global::<ComposerMemory>();
-        match entry.draft.is_empty() && entry.attached.is_empty() && !entry.open {
+        let nothing = entry.draft.is_empty() && entry.attached.is_empty() && entry.owed.is_none();
+        match nothing && !entry.open {
             true => memory.0.remove(&key),
             false => memory.0.insert(key, entry),
         };
@@ -2251,6 +2396,7 @@ impl TerminalView {
             grab: false,
             queue: VecDeque::new(),
             pumping: false,
+            owed: remembered.owed,
             named: None,
             highlighted: 0,
             dismissed: None,
@@ -2369,7 +2515,8 @@ impl TerminalView {
             Presence::Covering(_) => {
                 let Some(agent) = self.agent() else { return };
                 if let Some(c) = self.composer.as_mut() {
-                    c.queue.extend(interrupt_keys(Some(agent)));
+                    c.queue
+                        .push_back(Submission::new(interrupt_keys(Some(agent)), None));
                 }
                 self.pump_composer(agent, cx);
             }
@@ -2388,10 +2535,17 @@ impl TerminalView {
         };
         let empty = c.input.read(cx).value().is_empty() && c.attached.is_empty();
         if empty {
-            self.send_to_pty(b"\x03", cx);
+            // It empties the agent's input as well.
+            if self.send_to_pty(b"\x03", cx)
+                && let Some(c) = self.composer.as_mut()
+                && c.owed.take().is_some()
+            {
+                self.remember_composer(cx);
+            }
             return;
         }
         c.attached.clear();
+        c.owed = c.owed.filter(|owed| *owed == Owed::Enter);
         c.input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.remember_composer(cx);
@@ -2500,7 +2654,7 @@ impl TerminalView {
 
     /// Pick from a toolbar list the way the agent takes it: its `/model` or
     /// `/effort` command, sent like any message.
-    fn pick(
+    pub(super) fn pick(
         &mut self,
         picker: Picker,
         value: &'static str,
@@ -2510,6 +2664,18 @@ impl TerminalView {
         let Some(agent) = self.agent() else {
             return;
         };
+        // Typed after the part of a message the agent's input holds, the
+        // command would be more of it.
+        let owed = self.composer.as_ref().is_some_and(|c| c.owed.is_some());
+        if owed || self.input_refusal(cx).is_some() {
+            if let Some(c) = self.composer.as_mut() {
+                c.picker = None;
+            }
+            self.composer_notice(window, cx);
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
         let bracketed = self
             .terminal
             .term
@@ -2531,7 +2697,10 @@ impl TerminalView {
             }
         };
         c.picker = None;
-        c.queue.extend(submit_plan(agent, &command, bracketed));
+        c.queue.push_back(Submission::new(
+            submit_plan(agent, &command, bracketed),
+            None,
+        ));
         self.pump_composer(agent, cx);
         self.focus_composer(window, cx);
         cx.notify();
@@ -2586,6 +2755,10 @@ impl TerminalView {
         let Some(c) = self.composer.as_mut() else {
             return;
         };
+        // The input a message was left in went with the agent it was the input
+        // of. A session first heard of now is no new one.
+        let gone = agent.is_none() || c.session.is_some() && c.session != session;
+        let forget = gone && c.owed.take().is_some();
         if c.session != session {
             c.session = session;
             c.model = None;
@@ -2663,6 +2836,10 @@ impl TerminalView {
             if take_focus {
                 self.focus_composer(window, cx);
             }
+        }
+
+        if forget {
+            self.remember_composer(cx);
         }
 
         if let Some(wait) = recheck {
@@ -2876,10 +3053,37 @@ impl TerminalView {
     }
 
     fn composer_can_send(&self, cx: &gpui::App) -> bool {
-        self.composer
-            .as_ref()
-            .is_some_and(|c| !c.attached.is_empty() || !c.input.read(cx).value().trim().is_empty())
-            && !self.agent_is_asking()
+        self.composer.as_ref().is_some_and(|c| {
+            c.owed.is_some()
+                || !c.attached.is_empty()
+                || !c.input.read(cx).value().trim().is_empty()
+        }) && !self.agent_is_asking()
+    }
+
+    /// That the agent's input holds the beginning of a message, in words for
+    /// the user. They promise that the rest can follow, which it cannot into a
+    /// pane whose process has exited.
+    pub(super) fn sent_in_part(&self) -> Option<String> {
+        self.composer.as_ref()?.owed?;
+        if self.terminal.child_exited() {
+            return None;
+        }
+        let agent = self.agent()?;
+        Some(t_fmt(
+            L10nKey::ComposerSentInPart,
+            &[("agent", agent.display_name())],
+        ))
+    }
+
+    /// Say what keeps the box from sending: a pane that takes no input, the
+    /// beginning of a message left in the agent's own, or both.
+    fn composer_notice(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = match (self.sent_in_part(), self.input_refusal(cx)) {
+            (Some(part), Some(why)) => Notification::warning(part).title(why),
+            (Some(said), None) | (None, Some(said)) => Notification::warning(said),
+            (None, None) => return,
+        };
+        window.push_notification(notice.id::<ComposerNotice>(), cx);
     }
 
     pub(super) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2887,6 +3091,12 @@ impl TerminalView {
             return;
         };
         if !self.composer_can_send(cx) {
+            return;
+        }
+        // Asked before the box is emptied: what is written to a pane that
+        // takes no input goes nowhere, without a word.
+        if self.input_refusal(cx).is_some() {
+            self.composer_notice(window, cx);
             return;
         }
         let shell = self.shell_program();
@@ -2904,30 +3114,40 @@ impl TerminalView {
             .lock()
             .mode()
             .contains(TermMode::BRACKETED_PASTE);
+        let owed = c.owed.take();
         let (held, shell_mode) = match c.presence {
             Presence::Covering(_) => {
                 let term = self.terminal.term.lock();
                 let rows = screen_rows(&term);
                 (
-                    held_lines(agent, &rows, term.columns()),
-                    in_shell_mode(agent, &rows, term.columns()),
+                    // With something owed, that is a message not sent yet.
+                    match owed {
+                        None => held_lines(agent, &rows, term.columns()),
+                        Some(_) => 0,
+                    },
+                    // The rest of a `!` message belongs in it.
+                    matches!(owed, None | Some(Owed::Enter))
+                        && in_shell_mode(agent, &rows, term.columns()),
                 )
             }
             _ => (0, false),
         };
-        let typed = c.input.read(cx).value().to_string();
+        let typed = Draft {
+            text: c.input.read(cx).value().to_string(),
+            attached: std::mem::take(&mut c.attached),
+        };
         // Already in its shell mode, the `!` would take the agent out of it.
         let message = match shell_mode {
-            true => typed.strip_prefix('!').unwrap_or(&typed),
-            false => &typed,
+            true => typed.text.strip_prefix('!').unwrap_or(&typed.text),
+            false => &typed.text,
         };
         let picked = mentions_from.as_deref().and_then(|cwd| {
             let exists = |p: &str| Path::new(p).is_relative() && cwd.join(p).exists();
-            opencode_mention_plan(&mention_pieces(message, exists), &c.attached, bracketed)
+            opencode_mention_plan(&mention_pieces(message, exists), &typed.attached, bracketed)
         });
         let mut steps = match picked {
             Some(steps) => steps,
-            None => submit_message(agent, message, &c.attached, shell.as_deref(), bracketed),
+            None => submit_message(agent, message, &typed.attached, shell.as_deref(), bracketed),
         };
         let mut before = Vec::new();
         // Text left in the agent's own input under the box would run into the
@@ -2937,13 +3157,20 @@ impl TerminalView {
         }
         // The shell mode a `!` message left on would take this one for a
         // command: leave it first.
-        if shell_mode && !typed.starts_with('!') {
+        if shell_mode && !typed.text.starts_with('!') {
             before.push(Step {
                 delay: match before.is_empty() {
                     true => Duration::ZERO,
                     false => SETTLE,
                 },
                 bytes: b"\x1b".to_vec(),
+                ..Step::default()
+            });
+        }
+        if owed == Some(Owed::Files) && !typed.is_blank() {
+            before.push(Step {
+                bytes: b" ".to_vec(),
+                ..Step::default()
             });
         }
         if !before.is_empty()
@@ -2952,9 +3179,27 @@ impl TerminalView {
             first.delay = first.delay.max(SETTLE);
             steps.splice(0..0, before);
         }
-        c.attached.clear();
+        if owed == Some(Owed::Enter) {
+            // The message left waiting for it goes out first, by itself.
+            let enter = Step {
+                bytes: b"\r".to_vec(),
+                ..Step::default()
+            };
+            c.queue.push_back(Submission {
+                owed,
+                ..Submission::new(vec![enter], Some(Draft::default()))
+            });
+            if let Some(first) = steps.first_mut() {
+                first.delay = first.delay.max(SETTLE);
+            }
+        }
         c.dismissed = None;
-        c.queue.extend(steps);
+        if owed != Some(Owed::Enter) || !typed.is_blank() {
+            c.queue.push_back(Submission {
+                owed: owed.filter(|owed| *owed != Owed::Enter),
+                ..Submission::new(steps, Some(typed))
+            });
+        }
         c.input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.remember_composer(cx);
@@ -2967,6 +3212,9 @@ impl TerminalView {
     /// running: an agent that quit inside the wait has handed the pty back to
     /// the shell, and the rest of the message — its Enter above all — would
     /// run there as a command.
+    ///
+    /// A pane that takes no input any more stops the pump, and what it had
+    /// left goes back to the box.
     fn pump_composer(&mut self, agent: CLIAgent, cx: &mut Context<Self>) {
         let Some(c) = self.composer.as_mut() else {
             return;
@@ -2977,37 +3225,123 @@ impl TerminalView {
         c.pumping = true;
         cx.spawn(async move |this, cx| {
             loop {
-                // Popping the last step and standing the pump down are one
+                // Finding the queue empty and standing the pump down are one
                 // update, so a submission can never find it still "pumping"
                 // after it has stopped looking at the queue.
                 let next = this
                     .update(cx, |view, _| {
                         let c = view.composer.as_mut()?;
-                        let step = c.queue.pop_front();
-                        c.pumping = step.is_some();
-                        step
+                        let delay = c.queue.front().and_then(|s| s.steps.front());
+                        let delay = delay.map(|step| step.delay);
+                        c.pumping = delay.is_some();
+                        delay
                     })
                     .ok()
                     .flatten();
-                let Some(step) = next else { return };
-                if !step.delay.is_zero() {
-                    cx.background_executor().timer(step.delay).await;
+                let Some(delay) = next else { return };
+                if !delay.is_zero() {
+                    cx.background_executor().timer(delay).await;
                 }
-                let sent = this.update(cx, |view, cx| {
-                    if view.agent() != Some(agent) {
-                        if let Some(c) = view.composer.as_mut() {
-                            c.queue.clear();
-                        }
-                        return;
-                    }
-                    view.send_to_pty(&step.bytes, cx);
-                });
-                if sent.is_err() {
+                let Ok(unsent) = this.update(cx, |view, cx| view.write_step(agent, cx)) else {
                     return;
+                };
+                if !unsent.is_empty() {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.put_back(unsent, window, cx);
+                    });
                 }
             }
         })
         .detach();
+    }
+
+    /// Make the write at the head of the queue. From a pane that does not take
+    /// it, the queue is handed back whole, that write included.
+    fn write_step(&mut self, agent: CLIAgent, cx: &mut Context<Self>) -> VecDeque<Submission> {
+        let same = self.agent() == Some(agent);
+        let Some(c) = self.composer.as_mut() else {
+            return VecDeque::new();
+        };
+        if !same {
+            c.queue.clear();
+            return VecDeque::new();
+        }
+        let Some(step) = c.queue.front().and_then(|s| s.steps.front()).cloned() else {
+            return VecDeque::new();
+        };
+        let sent = self.send_to_pty(&step.bytes, cx);
+        let Some(c) = self.composer.as_mut() else {
+            return VecDeque::new();
+        };
+        if !sent {
+            return std::mem::take(&mut c.queue);
+        }
+        if let Some(head) = c.queue.front_mut() {
+            head.steps.pop_front();
+            head.begun |= !step.draft.is_blank();
+            if head.steps.is_empty() {
+                c.queue.pop_front();
+            }
+        }
+        VecDeque::new()
+    }
+
+    /// Put what `unsent` still had to write back in the box, ahead of anything
+    /// typed there since, and say why it is there.
+    fn put_back(
+        &mut self,
+        unsent: VecDeque<Submission>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.composer.as_mut() else {
+            return;
+        };
+        let mut texts = Vec::new();
+        let mut attached = Vec::new();
+        let mut owed = None;
+        let mut picks = false;
+        for submission in unsent {
+            picks |= submission.is_unsent_pick();
+            let (draft, left) = submission.unsent();
+            texts.push(draft.text);
+            attached.extend(draft.attached);
+            owed = owed.or(left);
+        }
+        texts.retain(|text| !text.is_empty());
+        if texts.is_empty() && attached.is_empty() && owed.is_none() && !picks {
+            // Keys of the agent's. One pressed at the grid is not kept either.
+            return;
+        }
+        if picks {
+            c.model = None;
+            c.effort = None;
+        }
+        c.owed = owed;
+        for path in std::mem::replace(&mut c.attached, attached) {
+            if !c.attached.contains(&path) {
+                c.attached.push(path);
+            }
+        }
+        if !texts.is_empty() {
+            let mut text = texts.join("\n");
+            c.input.update(cx, |state, cx| {
+                let typed = state.value().to_string();
+                if !typed.is_empty() {
+                    text.push('\n');
+                }
+                let (before, after) = typed.split_at(state.cursor().min(typed.len()));
+                text.push_str(before);
+                // Setting a value leaves the caret at its start, and inserting
+                // carries it along: it ends up where it was in what was typed.
+                // Placing it outright would take the keyboard as well.
+                state.set_value(after.to_string(), window, cx);
+                state.insert(text, window, cx);
+            });
+        }
+        self.remember_composer(cx);
+        self.composer_notice(window, cx);
+        cx.notify();
     }
 
     // -----------------------------------------------------------------------
@@ -3924,6 +4258,49 @@ mod tests {
             bytes(&steps),
             [&b"look '/tmp/a b.png' /src/x.rs"[..], b"\r"]
         );
+    }
+
+    /// Put back write by write, a message is the message it was, however the
+    /// agent is sent it.
+    #[test]
+    fn the_writes_of_a_message_add_up_to_what_the_box_held() {
+        let files = ["/tmp/a b.png".to_string(), "/tmp/c.rs".to_string()];
+        let texts = [
+            "hello",
+            "one\ntwo",
+            "!ls -l",
+            "/compact",
+            "see @src/a.rs and @src/b.rs please",
+            "@src/a.rs @src/b.rs",
+            "",
+        ];
+        let sum = |steps: Vec<Step>| {
+            let last = steps.last().unwrap();
+            assert_eq!((&last.bytes[..], last.draft.is_blank()), (&b"\r"[..], true));
+            let mut whole = Submission::new(steps, None);
+            whole.begun = true;
+            whole.unsent().0
+        };
+        for text in texts {
+            for attached in [&files[..], &[]] {
+                let held = Draft {
+                    text: text.to_string(),
+                    attached: attached.to_vec(),
+                };
+                for agent in CLIAgent::ALL {
+                    for bracketed in [true, false] {
+                        let steps = submit_message(agent, text, attached, None, bracketed);
+                        assert_eq!(sum(steps), held, "{agent:?} {bracketed}");
+                    }
+                }
+                let pieces = mention_pieces(text, |p| ["src/a.rs", "src/b.rs"].contains(&p));
+                let picked = opencode_mention_plan(&pieces, attached, true);
+                assert_eq!(picked.is_some(), text.contains('@'));
+                if let Some(steps) = picked {
+                    assert_eq!(sum(steps), held, "OpenCode's list");
+                }
+            }
+        }
     }
 
     #[test]

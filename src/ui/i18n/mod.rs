@@ -1641,6 +1641,7 @@ l10n_keys! {
     ComposerCmdProject,
     ComposerCmdUser,
     ComposerAgentAsking,
+    ComposerSentInPart,
     ComposerModeDefault,
     ComposerModeAcceptEdits,
     ComposerModePlan,

@@ -2015,6 +2015,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ComposerAgentAsking => {
             "{agent} が質問しています。ターミナルで答えてから送信してください。"
         }
+        L10nKey::ComposerSentInPart => {
+            "メッセージは一部しか {agent} に届いておらず、まだ送信されていません。ここで再び入力できるようになったら、入力欄で Enter を押して残りを送信してください。"
+        }
         L10nKey::CmdFindNext => "次を検索",
         L10nKey::CmdFindPrevious => "前を検索",
         L10nKey::CmdCopy => "コピー",
