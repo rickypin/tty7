@@ -1384,6 +1384,10 @@ fn worktree_rm(
             wt.path.display()
         );
     }
+    if !occupying.is_empty() {
+        // Nor does a change the index hides, which only this look sees.
+        worktree::check_removal(&*host, &wt, force).map_err(anyhow::Error::msg)?;
+    }
     for pane in &occupying {
         backend.kill_pane(*pane)?;
     }

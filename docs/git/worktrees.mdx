@@ -119,8 +119,8 @@ Some work a snapshot cannot hold, and a worktree with any of it is kept. tty7
 says where it is, for you to move, push or delete first:
 
 - a git repository of its own inside the worktree, another worktree included;
-- a submodule with uncommitted changes, with a stash, or with commits that no
-  remote branch has;
+- a submodule with uncommitted changes, with a stash, or with commits on a
+  branch of its own that no remote branch has;
 - files in the directory of a submodule that is not checked out.
 
 A repository deeper inside an ignored directory is not looked for, and goes with

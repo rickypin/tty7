@@ -165,9 +165,14 @@ pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
         .any(|c| host.canonicalize(c).is_ok_and(|c| c.starts_with(&path)))
 }
 
-pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Removed, String> {
-    let path = wt.path.to_str().ok_or("worktree path is not valid UTF-8")?;
-    // `wt` is what the user was asked about, and the answer can take hours.
+/// Why [`remove`] would refuse, if it would: for a caller with something to
+/// undo first. Unlike [`find`] this sees a change the index was told to hide,
+/// and takes the mark off, so it is for a checkout about to be deleted.
+pub fn check_removal(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<(), String> {
+    last_look(host, wt, force).map(drop)
+}
+
+fn last_look(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Survey, String> {
     let now = survey::survey(host, &wt.path, true)
         .map_err(|e| format!("could not look the worktree over, so nothing was removed: {e}"))?;
     if !now.blocked.is_empty() {
@@ -180,6 +185,13 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
     if now.dirty && !force {
         return Err(format!("{} has uncommitted changes", wt.path.display()));
     }
+    Ok(now)
+}
+
+pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Removed, String> {
+    let path = wt.path.to_str().ok_or("worktree path is not valid UTF-8")?;
+    // `wt` is what the user was asked about, and the answer can take hours.
+    let now = last_look(host, wt, force)?;
     // Uncommitted work is only thrown away once it is safe somewhere else.
     let snapshot = match snapshot(host, wt, &now) {
         Ok(r) => Some(r),
@@ -1256,6 +1268,23 @@ mod tests {
         assert!(!wt.path.join("docs").exists());
         let m = managed(&*h, &wt.path).unwrap();
         assert!(!m.dirty);
+
+        // One it left out is there after all, and git is set to expect that.
+        let expect = "sparse.expectFilesOutsideOfPatterns";
+        sh(&repo, &["git", "config", expect, "true"]);
+        std::fs::create_dir(wt.path.join("docs")).unwrap();
+        std::fs::write(wt.path.join("docs/a.md"), "mine").unwrap();
+        assert_eq!(status(&wt.path), "", "git does not see the change");
+        let changed = managed(&*h, &wt.path).unwrap();
+        assert!(changed.dirty);
+        remove(&*h, &changed, true).unwrap();
+        assert!(!wt.path.exists());
+        let saved = "refs/tty7/trash/sparse-wt:docs/a.md";
+        assert_eq!(git(&*h, &repo, &["show", saved]).unwrap(), "mine");
+
+        let wt = create(&*h, &repo, &req("sparse-wt-2")).unwrap();
+        sh(&wt.path, &["git", "sparse-checkout", "set", "src"]);
+        let m = managed(&*h, &wt.path).unwrap();
         remove(&*h, &m, false).unwrap();
         assert!(!wt.path.exists());
         let _ = std::fs::remove_dir_all(&repo);

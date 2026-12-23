@@ -25,13 +25,17 @@ use crate::host::Host;
 ///   makes a check of its own by this setting, and has no option for it.
 /// - `core.fsmonitor` has a program say which files changed.
 /// - `core.quotePath` changes how paths are printed.
-pub(super) const PINNED: [&str; 6] = [
+/// - `sparse.expectFilesOutsideOfPatterns` hides what changed in the files a
+///   sparse checkout leaves out, when they are there after all.
+pub(super) const PINNED: [&str; 8] = [
     "-c",
     "status.showUntrackedFiles=all",
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.quotePath=false",
+    "-c",
+    "sparse.expectFilesOutsideOfPatterns=false",
 ];
 
 /// Lists print this many names and count the rest.
