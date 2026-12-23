@@ -23,6 +23,7 @@ use gpui_component::WindowExt as _;
 use crate::core::cli_agent::{CLIAgent, launch_program, program_on_path};
 use crate::core::config::{Config, ProfileUsage, unix_now};
 use crate::core::session::WorkspaceStore;
+use crate::core::shell_quote::types_as_written;
 use crate::ui::app::{SpawnAs, SpawnWhere, Tty7App, join_shell_args};
 use crate::ui::i18n::{L10nKey, t_fmt};
 use crate::ui::pane::PaneSlot;
@@ -215,6 +216,10 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let command = agent.launch_command(&cx.global::<Config>().agent_launch);
+        if !types_as_written(&command) {
+            window.push_notification(crate::ui::i18n::t(L10nKey::AppControlCharacterNotTyped), cx);
+            return;
+        }
         let slot = match at {
             SpawnWhere::NewTab => {
                 let cwd = self.tabs.get(self.active).and_then(|t| {

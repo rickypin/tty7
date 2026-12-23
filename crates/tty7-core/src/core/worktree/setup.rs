@@ -130,12 +130,14 @@ pub fn launch_line(
 }
 
 /// `agent`'s launch line (`overrides` is `Config::agent_launch`), opening on
-/// `task` when the agent takes a first message.
+/// `task` when the agent takes a first message. The line breaks of a task are
+/// line feeds on it, whatever they were: see
+/// [`types_as_written`](crate::core::shell_quote::types_as_written).
 pub fn agent_line(agent: CLIAgent, task: &str, overrides: &HashMap<String, String>) -> String {
     let mut line = agent.launch_command(overrides);
-    let task = task.trim();
+    let task = task.trim().replace("\r\n", "\n").replace('\r', "\n");
     if let Some(args) = (!task.is_empty())
-        .then(|| agent.prompt_args(task))
+        .then(|| agent.prompt_args(&task))
         .flatten()
     {
         for arg in args {
@@ -194,6 +196,10 @@ mod tests {
             r"claude 'it'\''s done'"
         );
         assert_eq!(agent_line(CLIAgent::Gemini, "go", &none), "gemini -i go");
+        assert_eq!(
+            agent_line(CLIAgent::Claude, "a\r\nb\rc\nd\r\n", &none),
+            "claude 'a\nb\nc\nd'"
+        );
         assert_eq!(agent_line(CLIAgent::Claude, "  ", &none), "claude");
         assert_eq!(agent_line(CLIAgent::Aider, "go", &none), "aider");
         let flags = HashMap::from([(
