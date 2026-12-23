@@ -791,6 +791,14 @@ const EXIT_CODE_PROBE_WINDOW: Duration = Duration::from_millis(500);
 
 const EXIT_CODE_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How long a shell this image did not start is given to act on a hangup
+/// before it is killed: what `portable-pty` gives one it started.
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+const HANGUP_GRACE_POLL: Duration = Duration::from_millis(10);
+
 struct Observer {
     id: u64,
     tx: Sender<DaemonMsg>,
@@ -1769,7 +1777,25 @@ struct AdoptedKiller {
 
 #[cfg(unix)]
 impl portable_pty::ChildKiller for AdoptedChild {
+    /// A hangup, then [`HANGUP_GRACE`] to act on it, and only then a kill, as
+    /// `portable-pty` closes a child it started. bash and zsh write their
+    /// history in that time, and nothing else does it for them.
+    ///
+    /// The killer [`clone_killer`](Self::clone_killer) hands out has no child
+    /// to ask whether it is gone yet, so it kills at once.
     fn kill(&mut self) -> std::io::Result<()> {
+        // Reaped, the pid is no longer this child's to signal.
+        if matches!(self.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+        unsafe { libc::kill(self.pid, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(HANGUP_GRACE_POLL);
+            if matches!(self.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+        }
         AdoptedKiller { pid: self.pid }.kill()
     }
 
@@ -11605,6 +11631,50 @@ mod tests {
              input write was waiting on its pty: the daemon's own answer to the \
              device attributes query queued behind that write, and the reader never \
              came back for more output",
+        );
+    }
+
+    /// A shell running `script`, as the image after a handoff has it: a child
+    /// of this process, known by its pid alone. Returned once the script has
+    /// said it is ready.
+    #[cfg(unix)]
+    fn adopted_shell(script: &str) -> AdoptedChild {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a shell");
+        let mut ready = [0u8; 1];
+        child
+            .stdout
+            .take()
+            .expect("the shell's output")
+            .read_exact(&mut ready)
+            .expect("the shell says it is ready");
+        AdoptedChild::new(child.id())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_adopted_shell_is_given_time_to_act_on_its_hangup() {
+        use portable_pty::{Child as _, ChildKiller as _};
+
+        let mut shell = adopted_shell("trap 'exit 7' HUP; echo; while :; do sleep 0.01; done");
+        shell.kill().expect("close the shell");
+        assert_eq!(shell.wait().expect("its status").exit_code(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_adopted_shell_deaf_to_its_hangup_is_killed() {
+        use portable_pty::{Child as _, ChildKiller as _};
+
+        let mut shell = adopted_shell("trap '' HUP; echo; exec sleep 600");
+        shell.kill().expect("close the shell");
+        assert_eq!(
+            shell.wait().expect("its status").exit_code(),
+            128 + libc::SIGKILL as u32
         );
     }
 }

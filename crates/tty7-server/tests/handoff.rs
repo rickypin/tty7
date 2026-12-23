@@ -35,6 +35,8 @@ impl Daemon {
             .arg("--daemon")
             .arg("--config-dir")
             .arg(dir.path())
+            .env("HOME", dir.path())
+            .env_remove("HISTFILE")
             .env("TTY7_DATA_DIR", dir.path())
             .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
             .stdin(Stdio::null())
@@ -255,4 +257,73 @@ fn a_handoff_to_something_that_will_not_exec_leaves_the_daemon_serving() {
     );
 
     session.kill().expect("kill the pane");
+}
+
+/// Whether a bash that ran a command, and was then closed from outside, left
+/// it in its history file. bash writes that file as it exits, so this is
+/// whether it was given the time to.
+///
+/// `cross` hands the daemon over to a new image in between.
+fn a_closed_bash_leaves_its_history(cross: bool) -> bool {
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let bash = ShellSpec {
+        program: "/bin/bash".into(),
+        args: Vec::new(),
+        args_are_tty7_defaults: false,
+    };
+    let mut session = panes
+        .spawn(None, size(), Some(bash), None, None)
+        .expect("spawn a bash pane");
+    let pane_id = session.pane_id();
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    // Wait for a prompt, not for output: bash keeps no history while it runs
+    // what comes before one, and a hangup it takes there saves nothing.
+    session
+        .input(b"echo tty7_typed\rPS1='tty7_prompt_$((40 + 2)) '\r")
+        .expect("the shell takes input");
+    collect_until(&mut session, b"tty7_prompt_42");
+    drop(session);
+
+    if cross {
+        let before = daemon.instance();
+        panes
+            .hand_off(&Daemon::binary())
+            .expect("the daemon hands over");
+        daemon.await_ready();
+        assert_ne!(daemon.instance(), before, "a new image is answering");
+    }
+
+    panes.kill(pane_id).expect("close the pane");
+    let history = daemon.dir.path().join(".bash_history");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if std::fs::read_to_string(&history).is_ok_and(|h| h.contains("echo tty7_typed")) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Closing a pane hangs its shell up and gives it a moment to act on that
+/// before killing it, which is when bash and zsh write their history. A pane
+/// that came through a handoff gets that moment too: the new image did not
+/// start its shell, and used to kill it with no wait at all, so the shells
+/// open the longest lost everything typed in them.
+#[test]
+fn a_shell_closed_after_a_handoff_still_writes_its_history() {
+    // The moment is a fixed one, which a machine too busy to run the shell in
+    // it can use up; a shell that is not given any loses every time.
+    let kept = |cross| (0..3).any(|_| a_closed_bash_leaves_its_history(cross));
+    assert!(
+        kept(false),
+        "PRECONDITION: a bash closed in the daemon that started it writes its history"
+    );
+    assert!(
+        kept(true),
+        "closed after a handoff, the shell was killed before it could write its history"
+    );
 }

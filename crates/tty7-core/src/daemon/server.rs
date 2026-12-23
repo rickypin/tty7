@@ -108,10 +108,30 @@ impl Registry {
         self.map().remove(&id)
     }
 
+    /// Closes every pane, for a daemon that is stopping.
+    ///
+    /// Side by side: a shell slow to act on its hangup is given a moment
+    /// before it is killed, and whoever asked for the stop waits a few seconds
+    /// for all of it before killing the daemon. One after another, those
+    /// moments add up with the number of panes.
     fn drain_and_kill(&self) {
         let panes: Vec<Arc<DaemonPane>> = self.map().drain().map(|(_, p)| p).collect();
+        let mut closing = Vec::new();
         for pane in panes {
-            each_pane(&pane, "kill", |pane| pane.kill());
+            let closed = pane.clone();
+            let started = std::thread::Builder::new()
+                .name("tty7-daemon-pane-close".to_string())
+                .spawn(move || each_pane(&closed, "kill", |pane| pane.kill()));
+            match started {
+                Ok(thread) => closing.push(thread),
+                Err(e) => {
+                    log::warn!("pane {}: no thread to close it on: {e}", pane.id);
+                    each_pane(&pane, "kill", |pane| pane.kill());
+                }
+            }
+        }
+        for thread in closing {
+            let _ = thread.join();
         }
     }
 
@@ -2173,6 +2193,12 @@ mod tests {
     /// directory the scrollback tests pin.
     #[cfg(unix)]
     fn cat_pane(id: u64) -> Arc<DaemonPane> {
+        script_pane(id, "exec cat")
+    }
+
+    /// [`cat_pane`], running `script` instead.
+    #[cfg(unix)]
+    fn script_pane(id: u64, script: &str) -> Arc<DaemonPane> {
         let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::core::config::set_config_dir(dir);
@@ -2187,7 +2213,7 @@ mod tests {
             },
             Some(crate::daemon::protocol::ShellSpec {
                 program: "sh".into(),
-                args: vec!["-c".into(), "exec cat".into()],
+                args: vec!["-c".into(), script.into()],
                 args_are_tty7_defaults: false,
             }),
             None,
@@ -2252,6 +2278,45 @@ mod tests {
             .join()
             .expect("the connection's thread came back without a panic");
         reply
+    }
+
+    /// A stop waits out the moment a shell gets to act on its hangup once,
+    /// not once a pane. These shells ignore the hangup, so each takes all of
+    /// it: 200 ms, so four seconds one after another, when what asks for the
+    /// stop kills a daemon that is still there after six.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_gives_every_shell_its_moment_at_once() {
+        let reg = Registry::new();
+        let panes: Vec<_> = (0..20)
+            .map(|n| script_pane(90_801 + n, "trap '' HUP; echo deaf; exec cat"))
+            .collect();
+        for pane in &panes {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while pane.scrollback_mark() == 0 {
+                assert!(std::time::Instant::now() < deadline, "the shell started");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let pids: Vec<u32> = panes
+            .iter()
+            .filter_map(|pane| pane.shell_pid_for_test())
+            .collect();
+        assert_eq!(pids.len(), panes.len());
+        for pane in panes {
+            reg.insert(pane);
+        }
+
+        let started = std::time::Instant::now();
+        reg.drain_and_kill();
+        let took = started.elapsed();
+
+        assert!(reg.all().is_empty());
+        assert!(pids.iter().all(|pid| !process_running(*pid)));
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "closing the panes took {took:?}"
+        );
     }
 
     /// A pane slow to answer, here one whose state is held, holds up what
