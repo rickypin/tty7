@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
     HookChildRoute, HookEventName, HookLaunch, HookPayload, HookSessionPlan, plan_hook_session,
@@ -41,9 +41,10 @@ use crate::core::machine::{
     AgentSessionLimitError, AgentSessionLimitScope, Machine, MachineStore, Workspace,
 };
 use crate::core::session::WorkspaceId;
+use crate::core::tool_operation::ToolOperation;
 use crate::daemon::control::{
     AgentSessionDecisionAck, AgentSessionLogReply, AgentSessionReport, AgentSessionReportAck,
-    feature,
+    RequestedOperation, feature,
 };
 use crate::host::Host;
 
@@ -102,14 +103,13 @@ impl DecisionSlot {
         self.ready.notify_all();
     }
 
-    fn wait(&self, timeout: Duration) -> Option<AgentSessionDecision> {
-        let deadline = std::time::Instant::now() + timeout;
+    fn wait(&self, deadline: Instant) -> Option<AgentSessionDecision> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if state.done {
                 return state.decision;
             }
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return None;
             };
             if remaining.is_zero() {
@@ -128,6 +128,8 @@ struct PendingDecision {
     session_id: AgentSessionId,
     request_id: String,
     kind: WaitingKind,
+    /// What Allow would approve. `None` when the report did not say.
+    operation: Option<ToolOperation>,
     source_pane: u64,
     source_pid: u32,
     created_at_ms: u64,
@@ -141,7 +143,9 @@ struct PendingDecision {
 pub struct PendingDecisionWait {
     session_id: AgentSessionId,
     request_id: String,
-    timeout: Duration,
+    /// When the request stops being one that can be answered, however late the
+    /// hook's thread comes to wait for it.
+    deadline: Instant,
     slot: Arc<DecisionSlot>,
 }
 
@@ -152,10 +156,6 @@ impl PendingDecisionWait {
 
     pub fn request_id(&self) -> &str {
         &self.request_id
-    }
-
-    pub fn timeout(&self) -> Duration {
-        self.timeout
     }
 }
 
@@ -287,6 +287,14 @@ struct Inner {
     next_subscriber: u64,
     pending_decisions: HashMap<String, PendingDecision>,
     input_history: HashMap<AgentSessionId, VecDeque<InputReceipt>>,
+}
+
+fn tell(sinks: &[ActivitySink], updates: &[(AgentSessionId, u64)]) {
+    for (id, revision) in updates {
+        for sink in sinks {
+            sink(*id, *revision);
+        }
+    }
 }
 
 pub struct AgentSessionActivitySubscription {
@@ -608,15 +616,28 @@ impl AgentSessionRegistry {
         if updates.is_empty() {
             return;
         }
-        let sinks: Vec<ActivitySink> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.activity.values().cloned().collect()
-        };
-        for (id, revision) in updates {
-            for sink in &sinks {
-                sink(*id, *revision);
-            }
+        tell(&self.activity_sinks(), updates);
+    }
+
+    /// The same without waiting for whoever is told: a sink writes to a client,
+    /// and one that reads nothing holds it up for seconds. It may arrive after
+    /// a later revision, which the clients then leave alone.
+    fn notify_activity_aside(&self, updates: Vec<(AgentSessionId, u64)>) {
+        if updates.is_empty() {
+            return;
         }
+        let sinks = self.activity_sinks();
+        if let Err(e) = std::thread::Builder::new()
+            .name("agent-activity".into())
+            .spawn(move || tell(&sinks, &updates))
+        {
+            log::warn!("could not announce agent session activity: {e}");
+        }
+    }
+
+    fn activity_sinks(&self) -> Vec<ActivitySink> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.activity.values().cloned().collect()
     }
 
     pub fn sweep_expired(&self) -> Vec<AgentSessionId> {
@@ -1918,6 +1939,18 @@ impl AgentSessionRegistry {
         let max = MAX_AGENT_SESSION_LOG_ENTRIES;
         let limit = limit.map(|n| (n as usize).clamp(1, max)).unwrap_or(max);
         let truncated = retained.len() > limit;
+        let operation = summary
+            .waiting
+            .as_ref()
+            .and_then(|waiting| waiting.request_id.as_ref())
+            .and_then(|request_id| inner.pending_decisions.get(request_id))
+            .filter(|pending| pending.session_id == id)
+            .and_then(|pending| {
+                Some(RequestedOperation {
+                    request_id: pending.request_id.clone(),
+                    operation: pending.operation.clone()?,
+                })
+            });
         let entries = if truncated {
             retained[retained.len() - limit..].to_vec()
         } else {
@@ -1929,6 +1962,7 @@ impl AgentSessionRegistry {
             entries,
             truncated,
             task: inner.tasks.get(&id).map(|task| task.text.clone()),
+            operation,
         })
     }
 
@@ -2271,6 +2305,7 @@ impl AgentSessionRegistry {
         session_id: AgentSessionId,
         request_id: &str,
         kind: WaitingKind,
+        operation: Option<ToolOperation>,
         source_pane: u64,
         source_pid: u32,
         wait_ms: u64,
@@ -2293,13 +2328,14 @@ impl AgentSessionRegistry {
                 .min(self.decision_limits.max_wait_ms)
                 .max(1)
         };
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.expire_pending_locked(&mut inner, now);
         if inner.pending_decisions.contains_key(request_id) {
             log::debug!("duplicate agent decision request_id rejected");
             return None;
         }
-        let summary = self.store.agent_session(session_id)?;
+        let mut summary = self.store.agent_session(session_id)?;
         if !matches!(
             summary.phase,
             SessionPhase::Starting | SessionPhase::Running
@@ -2323,11 +2359,25 @@ impl AgentSessionRegistry {
             );
             return None;
         }
+        // Whoever read the page since the session began to wait has not been
+        // told what it waits for: a new revision has them read it again.
+        let mut notifications = Vec::new();
+        if operation.is_some() {
+            summary.revision = summary.revision.saturating_add(1);
+            match self
+                .store
+                .agent_session_upsert(summary.workspace, summary.clone(), None)
+            {
+                Ok(_) => notifications.push((session_id, summary.revision)),
+                Err(e) => log::debug!("could not announce a decision for {session_id}: {e}"),
+            }
+        }
         let slot = Arc::new(DecisionSlot::default());
         let pending = PendingDecision {
             session_id,
             request_id: request_id.to_string(),
             kind,
+            operation,
             source_pane,
             source_pid,
             created_at_ms: now,
@@ -2337,10 +2387,14 @@ impl AgentSessionRegistry {
         inner
             .pending_decisions
             .insert(request_id.to_string(), pending);
+        drop(inner);
+        // The caller is the thread the hook waits on, and from here on there
+        // can be an answer for it.
+        self.notify_activity_aside(notifications);
         Some(PendingDecisionWait {
             session_id,
             request_id: request_id.to_string(),
-            timeout: Duration::from_millis(effective_timeout),
+            deadline,
             slot,
         })
     }
@@ -2369,7 +2423,8 @@ impl AgentSessionRegistry {
         if !self.ensure_decision_capability(session_id) {
             return None;
         }
-        self.begin_decision_wait(session_id, request_id, kind, pane_id, pid, 0)
+        let operation = payload.operation.clone();
+        self.begin_decision_wait(session_id, request_id, kind, operation, pane_id, pid, 0)
     }
 
     /// A pane-routed hook (Claude/Codex main session) may still have an
@@ -2443,9 +2498,13 @@ impl AgentSessionRegistry {
 
     /// Apply one allow/deny reply. The pending entry is single-use; an expired,
     /// already resolved, or cross-session request is rejected without changing
-    /// the summary. The waiting state is cleared only after the reply was
-    /// persisted, and the activity notification lets every UI refresh from the
-    /// authoritative summary rather than an optimistic local update.
+    /// the summary. So is an Allow when not all of what it would approve could
+    /// be shown; the request stays open, for a Deny or for the agent's own
+    /// prompt. This is where that holds for every client, those from before
+    /// there was anything to show included. The waiting state is cleared only
+    /// after the reply was persisted, and the activity notification lets every
+    /// UI refresh from the authoritative summary rather than an optimistic
+    /// local update.
     pub fn decide(
         &self,
         id: AgentSessionId,
@@ -2482,6 +2541,17 @@ impl AgentSessionRegistry {
                 }
                 return Err(AgentSessionError::NotFound(
                     "decision request is no longer pending".to_string(),
+                ));
+            }
+            if decision == AgentSessionDecision::Allow
+                && !inner
+                    .pending_decisions
+                    .get(request_id)
+                    .and_then(|pending| pending.operation.as_ref())
+                    .is_some_and(|operation| operation.complete)
+            {
+                return Err(AgentSessionError::invalid(
+                    "what the agent asks to do cannot be shown in full; answer it in the agent",
                 ));
             }
             let pending = inner
@@ -2526,7 +2596,7 @@ impl AgentSessionRegistry {
     /// on timeout the request is removed before returning so a later decide
     /// cannot race the hook's fail-open fallback.
     pub fn await_decision(&self, wait: PendingDecisionWait) -> Option<AgentSessionDecision> {
-        let decision = wait.slot.wait(wait.timeout);
+        let decision = wait.slot.wait(wait.deadline);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner
             .pending_decisions
@@ -5331,6 +5401,14 @@ mod tests {
         ack.id
     }
 
+    fn ls() -> ToolOperation {
+        ToolOperation {
+            tool: "Bash".into(),
+            text: "ls".into(),
+            complete: true,
+        }
+    }
+
     fn decision_limits(
         max_per_session: usize,
         max_per_daemon: usize,
@@ -5370,7 +5448,15 @@ mod tests {
                 None,
             );
             let wait = registry
-                .begin_decision_wait(id, request_id, WaitingKind::Permission, 1, 42, 0)
+                .begin_decision_wait(
+                    id,
+                    request_id,
+                    WaitingKind::Permission,
+                    Some(ls()),
+                    1,
+                    42,
+                    0,
+                )
                 .expect("pending decision");
             let waiter_registry = Arc::clone(&registry);
             let handle = std::thread::spawn(move || waiter_registry.await_decision(wait));
@@ -5390,6 +5476,228 @@ mod tests {
                 Err(AgentSessionError::NotFound(_))
             ));
         }
+    }
+
+    /// Nobody may allow what they were not shown: a report from a hook that
+    /// does not say what it asks, or could not say all of it, can be denied and
+    /// can still be answered where the agent runs.
+    #[test]
+    fn allow_needs_the_whole_operation_and_deny_does_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let part = ToolOperation {
+            complete: false,
+            ..ls()
+        };
+        for (request_id, operation) in [("unsaid", None), ("cut", Some(part))] {
+            let id = start_decision_session(
+                &registry,
+                ws.id,
+                "claude",
+                request_id,
+                request_id,
+                WaitingKind::Permission,
+                None,
+            );
+            let wait = registry
+                .begin_decision_wait(
+                    id,
+                    request_id,
+                    WaitingKind::Permission,
+                    operation.clone(),
+                    1,
+                    1,
+                    0,
+                )
+                .unwrap();
+            let shown = registry.log(id, None).unwrap().operation;
+            assert_eq!(shown.map(|shown| shown.operation), operation);
+            assert!(matches!(
+                registry.decide(id, request_id, AgentSessionDecision::Allow),
+                Err(AgentSessionError::InvalidInput(_))
+            ));
+            assert!(store.agent_session(id).unwrap().waiting.is_some());
+            registry
+                .decide(id, request_id, AgentSessionDecision::Deny)
+                .unwrap();
+            assert_eq!(
+                registry.await_decision(wait),
+                Some(AgentSessionDecision::Deny)
+            );
+        }
+    }
+
+    /// The hook is gone after its minute, so no other client may take up the
+    /// time in which it could be told the answer.
+    #[test]
+    fn a_client_that_reads_nothing_does_not_hold_up_the_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "main",
+            "ask-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let asked = store.agent_session(id).unwrap().revision + 1;
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let (told, heard) = std::sync::mpsc::channel();
+        let stuck = Mutex::new(stuck);
+        let _watch = registry.subscribe_activity(move |id, revision| {
+            // The request, and not the answer to it, which is announced too.
+            if revision == asked {
+                let stuck = stuck.lock().unwrap();
+                let _ = stuck.recv_timeout(Duration::from_secs(10));
+                told.send((id, revision)).unwrap();
+            }
+        });
+
+        let wait = registry
+            .begin_decision_wait(id, "ask-1", WaitingKind::Permission, Some(ls()), 1, 1, 0)
+            .unwrap();
+        registry
+            .decide(id, "ask-1", AgentSessionDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            registry.await_decision(wait),
+            Some(AgentSessionDecision::Allow)
+        );
+        assert!(heard.try_recv().is_err(), "the hook waited for the client");
+        release.send(()).unwrap();
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (id, asked)
+        );
+    }
+
+    #[test]
+    fn the_time_to_answer_runs_from_the_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "main",
+            "ask-1",
+            WaitingKind::Permission,
+            None,
+        );
+        let limit = Duration::from_millis(registry.decision_limits().timeout_ms);
+        let before = Instant::now();
+        let mut wait = registry
+            .begin_decision_wait(id, "ask-1", WaitingKind::Permission, Some(ls()), 1, 1, 0)
+            .unwrap();
+        assert!((before + limit..=Instant::now() + limit).contains(&wait.deadline));
+        // As if the hook's thread had come to wait only after that.
+        wait.deadline = before;
+        assert_eq!(registry.await_decision(wait), None);
+        assert!(before.elapsed() < limit, "the time was counted anew");
+    }
+
+    /// The operation holds what a file or a command would, so it is there for
+    /// as long as the request is, for whoever reads the page, and goes into
+    /// nothing that is kept or sent around.
+    #[test]
+    fn an_operation_is_on_the_page_while_it_is_asked_and_nowhere_else() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "decisions");
+        let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, || 100);
+        let id = start_decision_session(
+            &registry,
+            ws.id,
+            "claude",
+            "main",
+            "toolu_1",
+            WaitingKind::Permission,
+            Some(ParentRef::Pane { pane: 7 }),
+        );
+        let payload = |request_id: &str| {
+            crate::core::agent_hook_route::parse_hook_payload(
+                serde_json::json!({
+                    "event": "permission-request",
+                    "agent": "claude",
+                    "session_id": "main",
+                    "tool_name": "Write",
+                    "tool_summary": "notes.txt",
+                    "request_id": request_id,
+                    "decision_via_hook": true,
+                    "operation": {
+                        "tool": "Write", "text": "notes.txt\n\nthe secret", "complete": true,
+                    },
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let revisions = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&revisions);
+        let _watch = registry.subscribe_activity(move |id, revision| {
+            seen.lock().unwrap().push((id, revision));
+        });
+
+        let host = LocalHost::shared();
+        let wait = registry
+            .apply_pane_hook_decision(7, &payload("ask-1"), 1, &*host)
+            .unwrap()
+            .expect("a pending decision");
+        let reply = registry.log(id, None).unwrap();
+        let operation = reply.operation.expect("what is asked");
+        assert_eq!(operation.request_id, "ask-1");
+        assert_eq!(operation.operation.text, "notes.txt\n\nthe secret");
+        // The report, and then the decision that can be taken: whoever read the
+        // page in between has a reason to read it again.
+        let told = || revisions.lock().unwrap().clone();
+        let patience = Instant::now() + Duration::from_secs(10);
+        while told().last() != Some(&(id, reply.revision)) && Instant::now() < patience {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let told = told();
+        assert_eq!(told.last(), Some(&(id, reply.revision)));
+        assert!(told.len() >= 2, "{told:?}");
+        assert!(told.windows(2).all(|two| two[0].1 < two[1].1), "{told:?}");
+
+        let kept = serde_json::to_string(&reply.entries).unwrap()
+            + &serde_json::to_string(&store.machine()).unwrap();
+        assert!(kept.contains("notes.txt"));
+        assert!(!kept.contains("the secret"), "{kept}");
+
+        // The next request takes the place of the first, and an answer ends it.
+        let next = registry
+            .apply_pane_hook_decision(7, &payload("ask-2"), 1, &*host)
+            .unwrap()
+            .expect("a pending decision");
+        assert_eq!(registry.await_decision(wait), None);
+        let operation = registry.log(id, None).unwrap().operation.unwrap();
+        assert_eq!(operation.request_id, "ask-2");
+        registry
+            .decide(id, "ask-2", AgentSessionDecision::Allow)
+            .unwrap();
+        assert_eq!(registry.log(id, None).unwrap().operation, None);
+        assert_eq!(
+            registry.await_decision(next),
+            Some(AgentSessionDecision::Allow)
+        );
+
+        // Nobody answered in time: the agent asks in its own window now.
+        let late = registry
+            .apply_pane_hook_decision(7, &payload("ask-3"), 1, &*host)
+            .unwrap()
+            .expect("a pending decision");
+        registry.expire_pending_decisions_at(u64::MAX);
+        assert_eq!(registry.await_decision(late), None);
+        assert_eq!(registry.log(id, None).unwrap().operation, None);
     }
 
     #[test]
@@ -5421,17 +5729,33 @@ mod tests {
         for bad in ["", "has space", "line\nbreak", &"x".repeat(129)] {
             assert!(
                 registry
-                    .begin_decision_wait(id, bad, WaitingKind::Permission, 1, 2, 0)
+                    .begin_decision_wait(id, bad, WaitingKind::Permission, None, 1, 2, 0)
                     .is_none(),
                 "bad id {bad:?} must fail open"
             );
         }
         let first = registry
-            .begin_decision_wait(id, "valid-id-1", WaitingKind::Permission, 1, 2, 0)
+            .begin_decision_wait(
+                id,
+                "valid-id-1",
+                WaitingKind::Permission,
+                Some(ls()),
+                1,
+                2,
+                0,
+            )
             .unwrap();
         assert!(
             registry
-                .begin_decision_wait(id, "valid-id-1", WaitingKind::Permission, 1, 2, 0)
+                .begin_decision_wait(
+                    id,
+                    "valid-id-1",
+                    WaitingKind::Permission,
+                    Some(ls()),
+                    1,
+                    2,
+                    0
+                )
                 .is_none(),
             "duplicate request_id must fail open"
         );
@@ -5448,7 +5772,15 @@ mod tests {
             None,
         );
         let second = registry
-            .begin_decision_wait(other_id, "valid-id-2", WaitingKind::Question, 1, 2, 0)
+            .begin_decision_wait(
+                other_id,
+                "valid-id-2",
+                WaitingKind::Question,
+                Some(ls()),
+                1,
+                2,
+                0,
+            )
             .unwrap();
         assert!(matches!(
             registry.decide(id, "valid-id-2", AgentSessionDecision::Allow),
@@ -5490,7 +5822,15 @@ mod tests {
             None,
         );
         let wait = short
-            .begin_decision_wait(timed_id, "timeout-id", WaitingKind::Question, 1, 2, 0)
+            .begin_decision_wait(
+                timed_id,
+                "timeout-id",
+                WaitingKind::Question,
+                Some(ls()),
+                1,
+                2,
+                0,
+            )
             .unwrap();
         assert_eq!(short.await_decision(wait), None);
         assert_eq!(short.pending_decision_count(), 0);
@@ -5530,14 +5870,38 @@ mod tests {
             ids.push((id, *request_id, i));
         }
         let wait1 = registry
-            .begin_decision_wait(ids[0].0, "limit-1", WaitingKind::Permission, 1, 1, 0)
+            .begin_decision_wait(
+                ids[0].0,
+                "limit-1",
+                WaitingKind::Permission,
+                Some(ls()),
+                1,
+                1,
+                0,
+            )
             .unwrap();
         let wait2 = registry
-            .begin_decision_wait(ids[1].0, "limit-2", WaitingKind::Permission, 1, 1, 0)
+            .begin_decision_wait(
+                ids[1].0,
+                "limit-2",
+                WaitingKind::Permission,
+                Some(ls()),
+                1,
+                1,
+                0,
+            )
             .unwrap();
         assert!(
             registry
-                .begin_decision_wait(ids[2].0, "limit-3", WaitingKind::Permission, 1, 1, 0)
+                .begin_decision_wait(
+                    ids[2].0,
+                    "limit-3",
+                    WaitingKind::Permission,
+                    Some(ls()),
+                    1,
+                    1,
+                    0
+                )
                 .is_none(),
             "daemon-wide cap fails open"
         );
@@ -5564,7 +5928,15 @@ mod tests {
         );
         assert!(
             zero_registry
-                .begin_decision_wait(zero_id, "zero-1", WaitingKind::Permission, 1, 1, 0)
+                .begin_decision_wait(
+                    zero_id,
+                    "zero-1",
+                    WaitingKind::Permission,
+                    Some(ls()),
+                    1,
+                    1,
+                    0
+                )
                 .is_none()
         );
 
@@ -5603,8 +5975,15 @@ mod tests {
         // succeeds once one slot is gone.
         let _ = registry.decide(ids[1].0, "limit-2", AgentSessionDecision::Deny);
         let _ = registry.await_decision(wait2);
-        let retry =
-            registry.begin_decision_wait(ids[2].0, "limit-3", WaitingKind::Permission, 1, 1, 0);
+        let retry = registry.begin_decision_wait(
+            ids[2].0,
+            "limit-3",
+            WaitingKind::Permission,
+            Some(ls()),
+            1,
+            1,
+            0,
+        );
         assert!(retry.is_some());
     }
 
@@ -5624,7 +6003,7 @@ mod tests {
             None,
         );
         let wait = registry
-            .begin_decision_wait(id, "life-1", WaitingKind::Permission, 1, 1, 0)
+            .begin_decision_wait(id, "life-1", WaitingKind::Permission, Some(ls()), 1, 1, 0)
             .unwrap();
         // A different waiting episode starts; the old pending is cancelled.
         event(
@@ -5643,7 +6022,7 @@ mod tests {
             Err(AgentSessionError::NotFound(_))
         ));
         let wait2 = registry
-            .begin_decision_wait(id, "life-2", WaitingKind::Question, 1, 1, 0)
+            .begin_decision_wait(id, "life-2", WaitingKind::Question, Some(ls()), 1, 1, 0)
             .unwrap();
         end(&registry, id, SessionOutcome::Succeeded, None);
         assert_eq!(registry.await_decision(wait2), None);
@@ -5664,7 +6043,7 @@ mod tests {
             None,
         );
         let wait3 = registry
-            .begin_decision_wait(active, "ws-1", WaitingKind::Permission, 1, 1, 0)
+            .begin_decision_wait(active, "ws-1", WaitingKind::Permission, Some(ls()), 1, 1, 0)
             .unwrap();
         registry.forget_workspace(ws.id);
         assert_eq!(registry.await_decision(wait3), None);
@@ -5681,7 +6060,15 @@ mod tests {
             None,
         );
         let wait4 = registry
-            .begin_decision_wait(active2, "handoff-1", WaitingKind::Permission, 1, 1, 0)
+            .begin_decision_wait(
+                active2,
+                "handoff-1",
+                WaitingKind::Permission,
+                Some(ls()),
+                1,
+                1,
+                0,
+            )
             .unwrap();
         registry.cancel_all_pending_decisions();
         assert_eq!(registry.await_decision(wait4), None);
@@ -5717,6 +6104,7 @@ mod tests {
                 "tool_use_id": "toolu_1",
                 "request_id": "hook-req-1",
                 "decision_via_hook": true,
+                "operation": { "tool": "Bash", "text": "cargo test", "complete": true },
             })
             .to_string()
             .as_bytes(),

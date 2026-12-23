@@ -250,7 +250,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::Close => "Close",
         L10nKey::QuitStopServerTitle => "Quit and stop tty7 server?",
         L10nKey::QuitStopServerBody => {
-            "This quits tty7 and stops tty7 server; anything running in your shells is terminated. Your tabs and layout reopen with fresh shells next launch. (Closing the window only retires tty7 to the tray — the shells keep running.)"
+            "This quits tty7 and stops tty7 server on this computer; anything running in its shells is terminated. Your tabs and layout reopen with fresh shells next launch. (Closing the window instead leaves the shells running.)"
         }
         L10nKey::QuitAndStop => "Quit and Stop",
         L10nKey::CloseSshConnectionTitle => "Close this SSH connection?",
@@ -2009,7 +2009,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "The closed tab's worktree at {path} has uncommitted changes. They are saved to refs/tty7/trash/{name} before anything is deleted."
         }
-        L10nKey::AppWorktreeRemoveDetailClean => "The closed tab's worktree at {path} is clean.",
+        L10nKey::AppWorktreeRemoveDetailClean => {
+            "The closed tab's worktree at {path} has no uncommitted changes."
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "Files git ignores are deleted with it and are not saved: {files}."
+        }
+        L10nKey::AppWorktreeKept => {
+            "Kept worktree \"{branch}\": removing it would lose work that cannot be saved — {paths}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "Remove worktree \"{branch}\"?",
         L10nKey::AppWorktreeDiscardAndRemove => "Discard Changes & Remove",
         L10nKey::AppWorktreeRemove => "Remove Worktree",
@@ -2496,6 +2504,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionDecisionTimedOut => "Sending the decision timed out.",
         L10nKey::AgentSessionDecisionGone => "This request is no longer waiting for a decision.",
         L10nKey::AgentSessionDecisionResolved => "The request was resolved.",
+        L10nKey::AgentSessionDecisionLoading => "Loading what the agent asks for…",
+        L10nKey::AgentSessionDecisionIncomplete => {
+            "Not all of the request can be shown here. Read and answer it in the agent."
+        }
         L10nKey::AgentSessionDecisionUnsupportedCapability => {
             "This agent does not support decisions through hooks."
         }

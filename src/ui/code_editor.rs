@@ -272,7 +272,7 @@ pub(crate) enum AfterUnsaved {
     CloseFiles(TabId, Vec<BufferId>),
     ClosePane(gpui::EntityId),
     CloseWindow,
-    Quit,
+    Quit(crate::ui::windows::ServerAtQuit),
 }
 
 /// Saves that something is waiting on: once every buffer in `ids` has landed
@@ -2036,6 +2036,7 @@ impl Tty7App {
                 ),
                 cx,
             );
+            self.editor_saves_failed(id);
             return;
         }
         if let Some(f) = self.buffer_mut(id) {
@@ -2656,26 +2657,32 @@ impl Tty7App {
         }
         cx.spawn_in(window, async move |app, cx| {
             let choice = answer.await;
-            let _ = app.update_in(cx, |app, window, cx| {
-                app.editor.unsaved_prompt_open = false;
-                match choice {
-                    Ok(0) => {
-                        app.editor.waiters.push(SaveWaiter {
-                            ids: ids.clone(),
-                            then,
-                        });
-                        for id in ids {
-                            app.editor_save_file(id, false, false, window, cx);
+            // In the window that asked. `app.update_in` is the one that drew
+            // the app last, which can be the settings window, or, just after
+            // that closed, none: the answer would be lost and the question
+            // never asked again.
+            let _ = cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.editor.unsaved_prompt_open = false;
+                    match choice {
+                        Ok(0) => {
+                            app.editor.waiters.push(SaveWaiter {
+                                ids: ids.clone(),
+                                then,
+                            });
+                            for id in ids {
+                                app.editor_save_file(id, false, false, window, cx);
+                            }
                         }
-                    }
-                    Ok(2) => {
-                        for id in ids {
-                            app.editor_drop_buffer(id, cx);
+                        Ok(2) => {
+                            for id in ids {
+                                app.editor_drop_buffer(id, cx);
+                            }
+                            app.editor_continue(then, window, cx);
                         }
-                        app.editor_continue(then, window, cx);
+                        _ => cx.notify(),
                     }
-                    _ => cx.notify(),
-                }
+                })
             });
         })
         .detach();
@@ -2721,7 +2728,11 @@ impl Tty7App {
             }
             AfterUnsaved::ClosePane(pane) => self.close_pane_after_unsaved(pane, window, cx),
             AfterUnsaved::CloseWindow => self.close_window_after_unsaved(window, cx),
-            AfterUnsaved::Quit => self.quit_after_unsaved(window, cx),
+            // Not with `window`: a save lands in whichever window drew the app
+            // last, and the settings window draws it too.
+            AfterUnsaved::Quit(server) => {
+                crate::ui::windows::quit_through(cx, self.workspace, server)
+            }
         }
     }
 
@@ -4337,6 +4348,34 @@ mod close_gpui_tests {
             tabs
         });
         assert_eq!(layout(&app, &mut vcx), [(tabs[0], 1), (tabs[2], 1)]);
+    }
+
+    /// A quit that waits for a new file to be saved is over when the place
+    /// picked for it is taken by another open file. Left waiting, it would go
+    /// ahead at some later save.
+    #[gpui::test]
+    fn a_save_onto_another_open_file_ends_the_close_that_waited_for_it(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        open_rs(&app, &mut vcx, "/close/a.rs");
+        open_rs(&app, &mut vcx, "/close/b.rs");
+        settle(&mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let ids = app.tab_code().unwrap().files.clone();
+            let [saved, other] = ids[..] else {
+                panic!("two files are open: {ids:?}")
+            };
+            let tab = app.tabs[0].tree_id.get();
+            for ids in [vec![saved], vec![other]] {
+                app.editor.waiters.push(SaveWaiter {
+                    ids,
+                    then: AfterUnsaved::CloseTab(tab),
+                });
+            }
+            app.editor_save_to(saved, "/close/b.rs".into(), false, window, cx);
+            let waiting: Vec<_> = app.editor.waiters.iter().map(|w| w.ids.clone()).collect();
+            assert_eq!(waiting, [vec![other]]);
+        });
     }
 
     /// A tab switched to keeps its focus in its terminal, even with an empty

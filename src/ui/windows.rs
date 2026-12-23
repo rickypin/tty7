@@ -200,6 +200,104 @@ impl WindowRegistry {
     }
 }
 
+/// What a quit does about the server behind the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerAtQuit {
+    /// Stop it, once the user has agreed to end what runs in the shells.
+    Stop,
+    /// Leave it as it is. Only files with unsaved edits are asked about.
+    Leave,
+}
+
+/// Quit, after asking in a workspace window.
+///
+/// Deferred: a chord is dispatched inside its window's own update, and until
+/// that is over the window cannot be asked in.
+pub(crate) fn quit(cx: &mut App, server: ServerAtQuit) {
+    cx.defer(move |cx| quit_in_any(cx, server));
+}
+
+/// Take a quit on in `workspace`'s window, or in another if that one is gone.
+pub(crate) fn quit_through(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) {
+    cx.defer(move |cx| {
+        if !ask_in(cx, workspace, server) {
+            quit_in_any(cx, server);
+        }
+    });
+}
+
+/// With no window on screen there is no file to lose, but one is opened to ask
+/// about the server in. Retiring to the tray leaves every shell running, so
+/// there can be a whole session behind an app without windows. "Anything still
+/// running in your shells is terminated" is the one thing standing between a
+/// quit and all of it, and a confirmation needs a window to appear in. Stopping
+/// the server without one would take the shells with no way to say no.
+fn quit_in_any(cx: &mut App, server: ServerAtQuit) {
+    if ask_to_quit(cx, server) {
+        return;
+    }
+    if server == ServerAtQuit::Leave {
+        return leave(cx);
+    }
+    reopen(cx);
+    if ask_to_quit(cx, server) {
+        return;
+    }
+    // The window would not open, so nothing can be confirmed in it. Quit still
+    // has to work: a tray whose only exit is inert strands the app.
+    log::warn!("no window to confirm the quit in; leaving the server running");
+    leave(cx);
+}
+
+/// Start the quit in a workspace window, the last used one first, and say
+/// whether there was one. Its answers carry the quit out, so the caller has
+/// nothing more to do. Not for calling from inside a window's update.
+fn ask_to_quit(cx: &mut App, server: ServerAtQuit) -> bool {
+    while let Some(workspace) = WindowRegistry::most_recent(cx) {
+        if ask_in(cx, workspace, server) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A window that cannot be asked in is dropped from the registry: kept, it
+/// would be asked first by every later quit, and none would get past it.
+fn ask_in(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) -> bool {
+    let window = WindowRegistry::window_for(cx, workspace);
+    let app = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade());
+    if let (Some(window), Some(app)) = (window, app)
+        && window
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.ask_to_quit(server, window, cx))
+            })
+            .is_ok()
+    {
+        return true;
+    }
+    log::warn!("the window of workspace {workspace} is gone; not asking about the quit there");
+    WindowRegistry::unregister(cx, workspace);
+    false
+}
+
+/// End the app now. Everything there was to ask has been asked.
+pub(crate) fn leave(cx: &mut App) {
+    #[cfg(test)]
+    {
+        cx.default_global::<LeftForTest>().0 = true;
+    }
+    cx.quit();
+}
+
+/// Whether the app went as far as quitting: gpui's test platform does nothing
+/// when told to, and does not say that it was.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct LeftForTest(pub(crate) bool);
+
+#[cfg(test)]
+impl Global for LeftForTest {}
+
 pub fn open(cx: &mut App, workspace: Option<WorkspaceId>) {
     note_opened_on_purpose(cx, workspace);
     open_at(cx, workspace, None);
@@ -725,7 +823,9 @@ fn stop_workspace_keeping(cx: &mut App, workspace: WorkspaceId, ids: Vec<u64>) {
     if let Some(app) = WindowRegistry::app_for(cx, workspace)
         && let Some(app) = app.upgrade()
     {
-        app.read(cx).teardown_workspace_forwards(cx);
+        let app = app.read(cx);
+        app.teardown_workspace_forwards(cx);
+        app.end_panes_on_arrival(cx);
     }
     close_window_for(cx, workspace);
     WorkspaceStore::close_window(cx, workspace);

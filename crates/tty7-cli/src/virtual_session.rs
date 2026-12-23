@@ -520,6 +520,7 @@ fn log_local(id: AgentSessionId, limit: Option<u32>, ctx: &Context) -> Result<Ou
     }
     let reply = AgentSessionLogReply {
         task: None,
+        operation: None,
         id,
         revision: 0,
         entries,
@@ -1446,6 +1447,7 @@ mod tests {
 
         let log_reply = AgentSessionLogReply {
             task: None,
+            operation: None,
             id: late,
             revision: 3,
             entries: vec![AgentSessionLogEntry {

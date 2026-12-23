@@ -1929,6 +1929,53 @@ mod tests {
         ));
     }
 
+    /// Panes and workspaces of this machine mean nothing on another one, so a
+    /// session reported there gets neither from this shell. Told of no
+    /// workspace, it is not reported at all, and the command runs all the same.
+    #[test]
+    fn a_trace_for_another_machine_takes_nothing_from_this_shell() {
+        let machine = two_workspace_machine();
+        let ws = machine.workspaces[0].id.to_string();
+        let ctx = Context {
+            pane: Some("1".into()),
+            ws: Some(ws.clone()),
+            ..Context::default()
+        };
+        // The one that cannot be run is reported from another place.
+        let mut programs = vec![("/definitely/not/a/real/tty7-trace-program", 127)];
+        if cfg!(unix) {
+            programs.push(("/bin/sh", 0));
+        }
+        for (program, code) in programs {
+            for named in [true, false] {
+                let mut backend = MockBackend::with_machine(machine.clone());
+                ack_queue(&mut backend, AgentSessionId::new(), 2);
+                let mut line = vec!["tty7", "-m", "devbox", "--quiet", "trace"];
+                if named {
+                    line.extend(["--workspace", &ws]);
+                }
+                line.extend(["--agent", "generic", "--", program, "-c", "exit 0"]);
+                let out = execute(Cli::try_parse_from(line).unwrap(), &ctx, &mut backend).unwrap();
+                assert!(
+                    matches!(out, Outcome::Exit(seen, _) if seen == code),
+                    "{out:?}"
+                );
+                let starts: Vec<_> = backend
+                    .control_calls
+                    .iter()
+                    .filter_map(|call| match call {
+                        ControlRequest::AgentSessionReport {
+                            report: AgentSessionReport::Start { identity, .. },
+                        } => Some(&identity.parent),
+                        _ => None,
+                    })
+                    .collect();
+                let expected: &[&Option<ParentRef>] = if named { &[&None] } else { &[] };
+                assert_eq!(starts, expected, "{program}, --workspace: {named}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn trace_spawn_failure_without_a_daemon_stays_fail_open() {

@@ -1232,6 +1232,8 @@ pub struct Tty7App {
     /// the tab or pane captured when the question was raised, not on whatever
     /// the app happens to be pointing at by the time it is answered.
     close_prompt_open: bool,
+    /// Whether quitting and stopping the server is being asked about here.
+    quit_prompt_open: bool,
     window_bounds: Bounds<Pixels>,
     pub(crate) workspace: WorkspaceId,
     pub(crate) workspace_rename: Option<WorkspaceRename>,
@@ -1580,8 +1582,13 @@ impl Tty7App {
             Ok(1) => {
                 let _ = this.update_in(cx, |this, _window, cx| this.restart_daemon_confirmed(cx));
             }
+            // The server is left as it is, and nothing is lost by that, but
+            // another window can hold files with unsaved edits. Armed again
+            // for the case that they keep the app from quitting.
             Ok(_) => {
-                let _ = cx.update(|cx| cx.quit());
+                use crate::ui::windows::{ServerAtQuit, quit};
+                crate::daemon::spawn::note_daemon_mismatch(mismatch);
+                let _ = cx.update(|cx| quit(cx, ServerAtQuit::Leave));
             }
             // Dismissed without an answer: the window went away before the
             // question was settled. Arm it again so the next window asks, rather
@@ -1921,6 +1928,7 @@ impl Tty7App {
             settings_window: None,
             ssh_prompt: crate::ui::ssh_prompt::SshPromptState::new(cx),
             close_prompt_open: false,
+            quit_prompt_open: false,
             window_bounds: window_bounds_to_remember(window),
             workspace,
             workspace_rename: None,
@@ -2140,6 +2148,16 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         self.close_window(window, cx);
+    }
+
+    /// Have the panes this window is still reattaching to ended when they land:
+    /// its workspace is being stopped.
+    pub(crate) fn end_panes_on_arrival(&self, cx: &gpui::App) {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.pane.leaves())
+            .filter_map(|slot| still_coming(&slot, cx))
+            .for_each(|pane| pane.end.set());
     }
 
     pub(crate) fn teardown_workspace_forwards(&self, cx: &gpui::App) {
@@ -2461,8 +2479,15 @@ impl Tty7App {
         };
         let availability = self.agent_session_decision_availability(cx);
         let stale = self.agent_sessions_stale(cx);
-        let view = crate::ui::agent_session::decision_view(&summary, availability, stale, None);
-        if !view.available || view.request_id.as_deref() != Some(request_id.as_str()) {
+        let view = crate::ui::agent_session::decision_view(
+            &summary,
+            availability,
+            stale,
+            self.agent_session_logs.status(),
+            self.agent_session_logs.cached_log(id),
+            None,
+        );
+        if !view.can(decision) || view.request_id.as_deref() != Some(request_id.as_str()) {
             return false;
         }
         let Some(token) = self
@@ -3164,34 +3189,47 @@ impl Tty7App {
     }
 
     fn quit_stop_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_to_quit(crate::ui::windows::ServerAtQuit::Stop, window, cx);
+    }
+
+    /// Ask what a quit has to ask, one question at a time and each in the
+    /// window it is about, and quit once the last one is answered.
+    pub(crate) fn ask_to_quit(
+        &mut self,
+        server: crate::ui::windows::ServerAtQuit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::windows::ServerAtQuit;
+
+        let unsaved = self.editor_unsaved();
+        let elsewhere = self.other_window_to_quit_through(server, cx);
+        if server == ServerAtQuit::Leave && unsaved.is_empty() && elsewhere.is_none() {
+            crate::ui::windows::leave(cx);
+            return;
+        }
         cx.activate(true);
         window.activate_window();
+        // A question is up here already, one of these or something else's. A
+        // prompt raised over it would answer it with nothing, so it goes
+        // first; the window coming forward is what this quit does.
+        if crate::ui::prompt::is_open_in(window, cx) {
+            return;
+        }
         // Unsaved editor buffers are asked about first, in the window that
         // holds them. Quitting ends every window, so another window's
         // buffers count as much as this one's: hand the quit over to it, and
         // it asks about its own before carrying the quit on.
-        let unsaved = self.editor_unsaved();
         if self.editor_guard_unsaved(
             unsaved,
-            crate::ui::code_editor::AfterUnsaved::Quit,
+            crate::ui::code_editor::AfterUnsaved::Quit(server),
             window,
             cx,
         ) {
             return;
         }
-        let me = cx.entity_id();
-        let elsewhere = crate::ui::windows::WindowRegistry::open_windows(cx)
-            .into_iter()
-            .filter_map(|(ws, app)| Some((ws, app.upgrade()?)))
-            .find(|(_, app)| app.entity_id() != me && !app.read(cx).editor_unsaved().is_empty());
-        if let Some((ws, app)) = elsewhere
-            && let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, ws)
-        {
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    app.update(cx, |app, cx| app.quit_stop_sessions(window, cx));
-                });
-            });
+        if let Some(elsewhere) = elsewhere {
+            crate::ui::windows::quit_through(cx, elsewhere, server);
             return;
         }
         let answer = window.prompt(
@@ -3204,20 +3242,55 @@ impl Tty7App {
             ),
             cx,
         );
-        cx.spawn(async move |_this, cx| {
-            if !matches!(answer.await, Ok(0)) {
+        self.quit_prompt_open = true;
+        let window = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let agreed = matches!(answer.await, Ok(0));
+            let asking_again = window
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |app, cx| {
+                        app.quit_prompt_open = false;
+                        // The other windows went on working while this one
+                        // asked, and may have files to lose by now.
+                        let again = agreed
+                            && (!app.editor_unsaved().is_empty()
+                                || app.other_window_to_quit_through(server, cx).is_some());
+                        if again {
+                            app.ask_to_quit(server, window, cx);
+                        }
+                        again
+                    })
+                })
+                .is_ok_and(|again| again.unwrap_or(false));
+            if !agreed || asking_again {
                 return;
             }
             cx.background_spawn(async { crate::daemon::spawn::stop() })
                 .await;
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(crate::ui::windows::leave);
         })
         .detach();
     }
 
-    /// The quit a question about unsaved files was holding up.
-    pub(crate) fn quit_after_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quit_stop_sessions(window, cx);
+    /// Another window that has a say in the quit: one with unsaved files, or
+    /// one where stopping the server is being asked about already.
+    fn other_window_to_quit_through(
+        &self,
+        server: crate::ui::windows::ServerAtQuit,
+        cx: &mut Context<Self>,
+    ) -> Option<WorkspaceId> {
+        let stopping = server == crate::ui::windows::ServerAtQuit::Stop;
+        let me = cx.entity_id();
+        crate::ui::windows::WindowRegistry::open_windows(cx)
+            .into_iter()
+            .filter_map(|(ws, app)| Some((ws, app.upgrade()?)))
+            .find(|(_, app)| {
+                app.entity_id() != me && {
+                    let app = app.read(cx);
+                    (stopping && app.quit_prompt_open) || !app.editor_unsaved().is_empty()
+                }
+            })
+            .map(|(ws, _)| ws)
     }
 
     pub(crate) fn restart_window_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4973,16 +5046,19 @@ impl Tty7App {
                     let pending = pending.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(delay).await;
-                        let _ = this.update_in(cx, |app, window, cx| {
-                            let still_there = app.tabs.iter().any(|tab| {
-                                tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
-                            });
-                            // Try Again got there first, or the tab is gone.
-                            if !still_there || !pending.read(cx).is_failed() {
-                                return;
-                            }
-                            pending.update(cx, |p, cx| p.retrying(cx));
-                            start_pane_spawn(pending.clone(), window, cx);
+                        // Not `this.update_in`, see `start_pane_spawn`.
+                        let _ = cx.update(|window, cx| {
+                            this.update(cx, |app, cx| {
+                                let still_there = app.tabs.iter().any(|tab| {
+                                    tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
+                                });
+                                // Try Again got there first, or the tab is gone.
+                                if !still_there || !pending.read(cx).is_failed() {
+                                    return;
+                                }
+                                pending.update(cx, |p, cx| p.retrying(cx));
+                                start_pane_spawn(pending.clone(), window, cx);
+                            })
                         });
                     })
                     .detach();
@@ -4995,12 +5071,8 @@ impl Tty7App {
             .iter()
             .any(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id));
         if !still_there {
-            log::info!(
-                "pane {} arrived after its slot closed; killing it",
-                parts.pane_id
-            );
-            let route = crate::terminal::PaneRoute::for_workspace(parts.workspace.as_ref());
-            kill_pane_off_thread(route, parts.pane_id, cx);
+            let wanted = !pending.read(cx).end_on_arrival.is_set();
+            release_unplaced_pane(parts, wanted, cx.background_executor());
             return;
         }
         let was_focused = pending.read(cx).focus_handle.contains_focused(window, cx);
@@ -5439,8 +5511,8 @@ impl Tty7App {
                 .leaves()
                 .into_iter()
                 .find(|l| l.contains_focused(window, cx))
-                .and_then(|l| l.terminal().cloned())
         });
+        let ending = focused.as_ref().and_then(|l| pane_to_end(l, cx));
         let outcome = match self.tabs.get_mut(self.active) {
             Some(tab) => tab.pane.close_focused(window, cx),
             None => return,
@@ -5460,9 +5532,13 @@ impl Tty7App {
                 }
             }
             CloseOutcome::Collapsed => {
-                if let Some(leaf) = &focused {
-                    kill_pane_off_thread(leaf.read(cx).pane_route(), leaf.read(cx).pane_id, cx);
+                if let Some((pane, route, _)) = ending {
+                    kill_pane_off_thread(route, pane, cx.background_executor());
                 }
+                focused
+                    .and_then(|l| still_coming(&l, cx))
+                    .iter()
+                    .for_each(|pane| pane.end.set());
                 self.focus_active(window, cx);
                 self.save_session(cx);
                 cx.notify();
@@ -5559,7 +5635,11 @@ impl Tty7App {
             CloseOutcome::RemoveSelf => self.close_tab_inner(index, true, window, cx),
             CloseOutcome::NotFound => {}
             CloseOutcome::Collapsed => {
-                kill_pane_off_thread(view.read(cx).pane_route(), view.read(cx).pane_id, cx);
+                kill_pane_off_thread(
+                    view.read(cx).pane_route(),
+                    view.read(cx).pane_id,
+                    cx.background_executor(),
+                );
                 if index == self.active {
                     self.maximized = None;
                     self.focus_active(window, cx);
@@ -6490,12 +6570,15 @@ impl Tty7App {
         let snapshot = tab_to_session(&self.tabs[index], cx);
         let leaves: Vec<(u64, crate::terminal::PaneRoute, bool)> = self.tabs[index]
             .pane
-            .terminals()
+            .leaves()
             .iter()
-            .map(|leaf| {
-                let view = leaf.read(cx);
-                (view.pane_id, view.pane_route(), view.ssh_spec().is_some())
-            })
+            .filter_map(|slot| pane_to_end(slot, cx))
+            .collect();
+        let coming: Vec<_> = self.tabs[index]
+            .pane
+            .leaves()
+            .iter()
+            .filter_map(|slot| still_coming(slot, cx))
             .collect();
         // Where the machine keeps closed tabs, the tab is closed into its list
         // and the machine stops the panes: a kill from here would drop the
@@ -6514,16 +6597,18 @@ impl Tty7App {
                 route: crate::terminal::PaneRoute::for_workspace(
                     self.window_workspace(cx).as_ref(),
                 ),
+                coming,
             };
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
         } else {
             self.remember_closed_here(snapshot.clone());
+            coming.iter().for_each(|pane| pane.end.set());
         }
         for (pane, route) in match remembered {
             true => here,
             false => held.into_iter().chain(here).collect(),
         } {
-            kill_pane_off_thread(route, pane, cx);
+            kill_pane_off_thread(route, pane, cx.background_executor());
         }
         self.tabs.remove(index);
         // Only losing the renaming tab itself ends the rename — closing an
@@ -6553,8 +6638,9 @@ impl Tty7App {
             // the window was told to re-pull just now. Close it the way a
             // machine without the list would: kept here, ended from here.
             self.remember_closed_here(snapshot);
+            unsent.coming.iter().for_each(|pane| pane.end.set());
             for pane in unsent.panes {
-                kill_pane_off_thread(unsent.route.clone(), pane, cx);
+                kill_pane_off_thread(unsent.route.clone(), pane, cx.background_executor());
             }
         }
         cx.notify();
@@ -6596,20 +6682,20 @@ impl Tty7App {
             },
             move |_this, found, cx| {
                 let Some(wt) = found else { return };
-                let path = wt.path.display().to_string();
-                let name = wt
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let detail = if wt.dirty {
-                    t_fmt(
-                        L10nKey::AppWorktreeRemoveDetailDirty,
-                        &[("path", &path), ("name", &name)],
-                    )
-                } else {
-                    t_fmt(L10nKey::AppWorktreeRemoveDetailClean, &[("path", &path)])
-                };
+                // Nothing to offer: `remove` would refuse.
+                if let Some(kept) = crate::ui::worktree_prompt::kept_notice(&wt) {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            window.push_notification(
+                                gpui_component::notification::Notification::warning(kept),
+                                cx,
+                            )
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                let detail = crate::ui::worktree_prompt::removal_detail(&wt);
                 let title = t_fmt(L10nKey::AppWorktreeRemoveTitle, &[("branch", &wt.branch)]);
                 let level = if wt.dirty {
                     PromptLevel::Warning
@@ -11819,11 +11905,15 @@ pub(crate) fn new_terminal(
         .map(|w| crate::ui::remote_connect::target_label(cx, &w.target))
         .unwrap_or_else(|| t(L10nKey::AppLocalServerName).to_string());
     let pending = cx.new(|cx| crate::ui::pending_pane::PendingPane::new(machine, spawn, cx));
-    cx.subscribe_in(
+    // Not `subscribe_in`, see `start_pane_spawn`.
+    let (this, own_window) = (cx.weak_entity(), window.window_handle());
+    App::subscribe(
+        cx,
         &pending,
-        window,
-        |_app, pending, _: &crate::ui::pending_pane::RetryRequested, window, cx| {
-            start_pane_spawn(pending.clone(), window, cx);
+        move |pending, _: &crate::ui::pending_pane::RetryRequested, cx| {
+            let _ = own_window.update(cx, |_, window, cx| {
+                this.update(cx, |_, cx| start_pane_spawn(pending, window, cx))
+            });
         },
     )
     .detach();
@@ -11840,6 +11930,7 @@ fn start_pane_spawn(
 ) {
     let spawn = pending.read(cx).spawn.clone();
     let slot_id = pending.entity_id();
+    let end_on_arrival = pending.read(cx).end_on_arrival.clone();
     let font_size = spawn.font_size;
     cx.spawn_in(window, async move |this, cx| {
         let parts = cx
@@ -11855,11 +11946,79 @@ fn start_pane_spawn(
                 .map_err(|e| format!("{e:#}"))
             })
             .await;
-        let _ = this.update_in(cx, |app, window, cx| {
-            app.land_pane(slot_id, &pending, parts, font_size, window, cx);
+        let mut parts = Some(parts);
+        // Not `this.update_in`: that is the window which drew the app last,
+        // and the settings window draws it too.
+        let _ = cx.update(|window, cx| {
+            this.update(cx, |app, cx| {
+                if let Some(parts) = parts.take() {
+                    app.land_pane(slot_id, &pending, parts, font_size, window, cx);
+                }
+            })
         });
+        // Still here: the window it was for closed in the meantime.
+        if let Some(Ok(parts)) = parts {
+            release_unplaced_pane(parts, !end_on_arrival.is_set(), cx.background_executor());
+        }
     })
     .detach();
+}
+
+/// What becomes of a pane that came up after its slot went away.
+///
+/// A shell started for that slot is known to nothing but this client, so it is
+/// ended. One that was already running and only reattached is not the slot's to
+/// end: a window lets go of its slots by showing another workspace, by drawing
+/// its layout again or by closing, and in all of those the pane goes on.
+/// Dropping the parts is what detaches from it. Where the user closed the pane
+/// itself it is not `wanted`: the close ended it (see [`pane_to_end`]), and it
+/// is ended again here in case that did not get through.
+fn release_unplaced_pane(
+    parts: crate::terminal::view::ShellParts,
+    wanted: bool,
+    executor: &gpui::BackgroundExecutor,
+) {
+    let pane = parts.pane_id;
+    if parts.restored && wanted {
+        log::info!("pane {pane} reattached after its slot went away; detaching");
+        return;
+    }
+    log::info!("pane {pane} arrived after its slot closed; killing it");
+    let route = crate::terminal::PaneRoute::for_workspace(parts.workspace.as_ref());
+    kill_pane_off_thread(route, pane, executor);
+}
+
+/// The pane that closing `slot` has to end: its id, the route to it, and
+/// whether it is a native SSH pane.
+///
+/// A slot still reattaching stands for a pane that is running, and closing the
+/// slot is the only thing that will end it. One whose pane is still being
+/// started has no id to name yet; that pane is ended when it arrives.
+fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneRoute, bool)> {
+    match slot {
+        PaneSlot::Ready(view) => {
+            let view = view.read(cx);
+            Some((view.pane_id, view.pane_route(), view.ssh_spec().is_some()))
+        }
+        PaneSlot::Connecting(pending) => {
+            let spawn = &pending.read(cx).spawn;
+            let route = crate::terminal::PaneRoute::for_workspace(spawn.workspace.as_ref());
+            Some((spawn.restore_pane?, route, false))
+        }
+    }
+}
+
+fn still_coming(slot: &PaneSlot, cx: &App) -> Option<crate::ui::tree_sync::Coming> {
+    match slot {
+        PaneSlot::Ready(_) => None,
+        PaneSlot::Connecting(pending) => {
+            let pending = pending.read(cx);
+            Some(crate::ui::tree_sync::Coming {
+                pane: pending.spawn.restore_pane,
+                end: pending.end_on_arrival.clone(),
+            })
+        }
+    }
 }
 
 fn build_terminal_view(
@@ -11932,8 +12091,12 @@ fn split_machine_held(
     (strip(held), strip(here))
 }
 
-fn kill_pane_off_thread(route: crate::terminal::PaneRoute, pane_id: u64, cx: &mut App) {
-    cx.background_executor()
+fn kill_pane_off_thread(
+    route: crate::terminal::PaneRoute,
+    pane_id: u64,
+    executor: &gpui::BackgroundExecutor,
+) {
+    executor
         .spawn(async move { crate::terminal::RemoteTerminal::kill_pane_on(&route, pane_id) })
         .detach();
 }
@@ -13932,6 +14095,895 @@ mod ssh_rebuild_gpui_tests {
             "the pure-SSH tab is permanently invisible, not held — holding it \
              would freeze ordering and active-tab sync for the whole window"
         );
+    }
+}
+
+/// Panes a remote window was still reattaching when their slots went away.
+/// The daemon is played by a thread on this process's own scratch endpoint,
+/// so what is asserted is what a machine would be left running.
+#[cfg(test)]
+mod unplaced_pane_gpui_tests {
+    use super::test_window::harness;
+    use super::{Tab, Tty7App, new_terminal};
+    use crate::core::session::{
+        RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+    };
+    use crate::daemon::protocol::{ClientMsg, DaemonMsg, WinSize, read_frame, write_frame};
+    use crate::daemon::router::{ROUTE_KIND, RouteAck};
+    use crate::daemon::transport;
+    use crate::ui::pane::{Pane, PaneSlot};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    /// The pane the machine was already running.
+    const RUNNING: u64 = 4242;
+    /// The first id the machine gives a pane it is asked to start.
+    const STARTED: u64 = 9000;
+
+    #[derive(Debug, Default)]
+    struct Machine {
+        running: BTreeSet<u64>,
+        attached: Vec<u64>,
+        detached: Vec<u64>,
+        started: u64,
+        /// How many more connections do not get through to the machine.
+        unreachable: u32,
+        /// How many more kills do not.
+        unheard_kills: u32,
+        killed: Vec<u64>,
+        /// Connections it has not seen the end of.
+        open: u32,
+    }
+
+    struct FakeDaemon {
+        machine: Arc<Mutex<Machine>>,
+        /// The endpoint is the process's, so one test at a time serves it.
+        _seat: MutexGuard<'static, ()>,
+    }
+
+    impl FakeDaemon {
+        fn running(panes: &[u64]) -> Self {
+            static SEAT: Mutex<()> = Mutex::new(());
+            let seat = SEAT.lock().unwrap_or_else(|e| e.into_inner());
+            crate::core::config::pin_test_config_dir();
+            // gpui's test executor runs background work on the test's own
+            // thread, which a window would register as the UI thread; the
+            // first one registered stays, so let it be one that is gone.
+            let _ = std::thread::spawn(tty7_core::host::register_ui_thread).join();
+            transport::remove_stale_endpoint();
+            let listener = transport::bind().expect("the scratch endpoint");
+            let machine = Arc::new(Mutex::new(Machine {
+                running: panes.iter().copied().collect(),
+                ..Machine::default()
+            }));
+            let served = machine.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let machine = served.clone();
+                    machine.lock().unwrap().open += 1;
+                    std::thread::spawn(move || {
+                        let _ = serve(stream, &machine);
+                        machine.lock().unwrap().open -= 1;
+                    });
+                }
+            });
+            Self {
+                machine,
+                _seat: seat,
+            }
+        }
+
+        fn wait_for(&self, cx: &VisualTestContext, what: &str, done: impl Fn(&Machine) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.background_executor.run_until_parked();
+                let seen = {
+                    let machine = self.machine.lock().unwrap();
+                    if done(&machine) {
+                        return;
+                    }
+                    format!("{machine:?}")
+                };
+                assert!(Instant::now() < deadline, "{what}: {seen}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl FakeDaemon {
+        /// Everything sent to the machine so far has reached it, and nobody is
+        /// attached any more. Each kill has a connection of its own, which the
+        /// machine can come to last.
+        fn wait_until_quiet(&self, cx: &VisualTestContext) {
+            const NOBODY: u64 = 1;
+            cx.background_executor.run_until_parked();
+            // Connections are taken in turn, so this one is behind the rest.
+            crate::terminal::RemoteTerminal::kill_pane_on(
+                &crate::terminal::PaneRoute::Local,
+                NOBODY,
+            );
+            self.wait_for(cx, "nothing left to do", |m| {
+                m.killed.contains(&NOBODY) && m.open == 0
+            });
+        }
+    }
+
+    impl Drop for FakeDaemon {
+        fn drop(&mut self) {
+            transport::remove_stale_endpoint();
+        }
+    }
+
+    fn serve(mut stream: transport::Stream, machine: &Mutex<Machine>) -> std::io::Result<()> {
+        transport::authenticate(&mut stream)?;
+        let mut pane = None;
+        loop {
+            let (kind, payload) = read_frame(&mut stream)?;
+            if kind == ROUTE_KIND {
+                let mut machine = machine.lock().unwrap();
+                let ok = machine.unreachable == 0;
+                machine.unreachable = machine.unreachable.saturating_sub(1);
+                drop(machine);
+                let ack = serde_json::to_vec(&RouteAck {
+                    ok,
+                    link: None,
+                    action: None,
+                    error: (!ok).then(|| "no route".into()),
+                })?;
+                write_frame(&mut stream, ROUTE_KIND, &ack)?;
+                continue;
+            }
+            let mut machine = machine.lock().unwrap();
+            match ClientMsg::from_frame(kind, payload)? {
+                ClientMsg::Attach { pane_id, .. } if machine.running.contains(&pane_id) => {
+                    machine.attached.push(pane_id);
+                    pane = Some(pane_id);
+                    DaemonMsg::Size(WinSize {
+                        rows: 24,
+                        cols: 80,
+                        cell_w: 8,
+                        cell_h: 17,
+                    })
+                    .encode(&mut stream)?;
+                }
+                ClientMsg::Attach { pane_id, .. } => {
+                    DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut stream)?;
+                }
+                ClientMsg::Spawn { .. } => {
+                    let pane_id = STARTED + machine.started;
+                    machine.started += 1;
+                    machine.running.insert(pane_id);
+                    pane = Some(pane_id);
+                    DaemonMsg::Spawned { pane_id }.encode(&mut stream)?;
+                }
+                ClientMsg::Kill { .. } if machine.unheard_kills > 0 => machine.unheard_kills -= 1,
+                ClientMsg::Kill { pane_id } => {
+                    machine.running.remove(&pane_id);
+                    machine.killed.push(pane_id);
+                }
+                ClientMsg::Detach => machine.detached.extend(pane),
+                _ => {}
+            }
+        }
+    }
+
+    /// A window on a remote workspace with one tab per entry in `restores`,
+    /// each with the attach (or, for `None`, the spawn) queued and not run.
+    fn connecting_window(
+        cx: &mut TestAppContext,
+        restores: &[Option<u64>],
+    ) -> (Entity<Tty7App>, VisualTestContext) {
+        let (app, mut vcx) = harness(cx);
+        let remote = WindowView::on_remote(RemoteRef::new(
+            RemoteTarget::LocalStdio {
+                program: "tty7-server".into(),
+                args: Vec::new(),
+            },
+            WorkspaceId::new(),
+        ));
+        let remote_id = remote.id;
+        app.update_in(&mut vcx, |app, window, cx| {
+            crate::ui::windows::WindowRegistry::init(cx);
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![remote],
+                    active: None,
+                },
+            );
+            app.workspace = remote_id;
+            for restore in restores {
+                let slot = connecting_slot(app, *restore, window, cx);
+                app.tabs.push(Tab::new(Pane::leaf(slot)));
+            }
+            app.active = 0;
+            cx.notify();
+        });
+        (app, vcx)
+    }
+
+    fn connecting_slot(
+        app: &Tty7App,
+        restore: Option<u64>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Tty7App>,
+    ) -> PaneSlot {
+        let slot = new_terminal(
+            app.window_workspace(cx),
+            Some(app.workspace),
+            app.font_size,
+            None,
+            restore,
+            None,
+            window,
+            cx,
+        )
+        .expect("a slot");
+        assert!(
+            matches!(slot, PaneSlot::Connecting(_)),
+            "a remote window's panes come up in the background"
+        );
+        slot
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn leaving_a_workspace_that_is_still_reattaching_keeps_its_panes_running(
+        cx: &mut TestAppContext,
+    ) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.switch_workspace(None, window, cx)
+        });
+
+        daemon.wait_for(&vcx, "the late attach lets go", |m| {
+            m.detached == [RUNNING] || !m.running.contains(&RUNNING)
+        });
+        daemon.wait_until_quiet(&vcx);
+        let machine = daemon.machine.lock().unwrap();
+        assert_eq!(machine.attached, [RUNNING], "the attach did land");
+        assert!(
+            machine.running.contains(&RUNNING),
+            "this is the regression: switching away while a pane was reattaching ended it"
+        );
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn a_shell_started_for_a_slot_that_went_away_is_ended(cx: &mut TestAppContext) {
+        // One tab asked for a new shell; the other's pane was gone, so its
+        // attach was refused and a new shell started in its place. No layout
+        // records either one.
+        let daemon = FakeDaemon::running(&[]);
+        let (app, mut vcx) = connecting_window(cx, &[None, Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.switch_workspace(None, window, cx)
+        });
+
+        daemon.wait_for(&vcx, "both new shells are ended", |m| {
+            m.started == 2 && m.running.is_empty()
+        });
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn closing_a_tab_that_is_still_reattaching_ends_its_pane(cx: &mut TestAppContext) {
+        close_a_tab(cx, 0);
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn closing_a_split_that_is_still_reattaching_ends_its_pane(cx: &mut TestAppContext) {
+        close_a_split(cx, 0);
+    }
+
+    /// The link that keeps a slot waiting is the one its close goes over. The
+    /// kill can be lost on it and the attach already on its way still land.
+    #[gpui::test(iterations = 8)]
+    fn a_pane_whose_close_was_not_heard_is_ended_when_it_lands(cx: &mut TestAppContext) {
+        close_a_tab(cx, 1);
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn a_split_whose_close_was_not_heard_is_ended_when_it_lands(cx: &mut TestAppContext) {
+        close_a_split(cx, 1);
+    }
+
+    /// With no reattach on its way, the close is all that ends the pane.
+    #[gpui::test(iterations = 4)]
+    fn closing_a_tab_whose_reattach_failed_ends_its_pane(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        daemon.machine.lock().unwrap().unreachable = 1;
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        let PaneSlot::Connecting(pending) =
+            app.read_with(&vcx, |app, _| app.tabs[0].pane.leaves()[0].clone())
+        else {
+            unreachable!()
+        };
+        daemon.wait_for(&vcx, "the machine is not reached", |_| {
+            pending.read_with(&vcx, |pending, _| pending.is_failed())
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_tab_inner(0, true, window, cx)
+        });
+        daemon.wait_for(&vcx, "the pane is ended", |m| m.running.is_empty());
+        assert!(daemon.machine.lock().unwrap().attached.is_empty());
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn a_close_that_was_not_heard_outlives_the_window(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        daemon.machine.lock().unwrap().unheard_kills = 1;
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_tab_inner(0, true, window, cx);
+            window.remove_window();
+        });
+        drop(app);
+        daemon.wait_for(&vcx, "the pane is ended", |m| m.running.is_empty());
+    }
+
+    /// The only window goes on with a fresh workspace once its own is stopped.
+    #[gpui::test(iterations = 8)]
+    fn stopping_a_workspace_ends_what_it_was_still_reattaching(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let (handle, this) = (window.window_handle(), cx.weak_entity());
+            crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, this);
+        });
+        let workspace = app.read_with(&vcx, |app, _| app.workspace);
+        vcx.cx
+            .update(|cx| crate::ui::windows::stop_workspace(cx, workspace));
+        daemon.wait_for(&vcx, "the pane is ended", |m| {
+            m.attached == [RUNNING] && m.running.is_empty()
+        });
+        app.read_with(&vcx, |app, _| assert_ne!(app.workspace, workspace));
+    }
+
+    fn close_a_tab(cx: &mut TestAppContext, unheard_kills: u32) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        daemon.machine.lock().unwrap().unheard_kills = unheard_kills;
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING), None]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_tab_inner(0, true, window, cx)
+        });
+
+        daemon.wait_for(&vcx, "only the tab still open has a shell", |m| {
+            m.started >= 1 && m.running.len() == 1 && !m.running.contains(&RUNNING)
+        });
+        app.update_in(&mut vcx, |app, _, _| assert_eq!(app.tabs.len(), 1));
+    }
+
+    fn close_a_split(cx: &mut TestAppContext, unheard_kills: u32) {
+        const SIBLING: u64 = 4243;
+        let daemon = FakeDaemon::running(&[RUNNING, SIBLING]);
+        daemon.machine.lock().unwrap().unheard_kills = unheard_kills;
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING)]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let sibling = connecting_slot(app, Some(SIBLING), window, cx);
+            let first = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
+            let closing = first.leaves()[0].clone();
+            app.tabs[0].pane =
+                Pane::split_node(gpui::Axis::Horizontal, 0.5, first, Pane::leaf(sibling));
+            app.focus_leaf(&closing, window, cx);
+            app.close_pane(window, cx);
+        });
+
+        // The attach still comes. Behind the kill it is refused, and a new shell
+        // starts in the pane's place, which is ended a moment later.
+        daemon.wait_for(&vcx, "only the pane beside it runs", |m| {
+            (m.attached.contains(&RUNNING) || m.started == 1)
+                && m.attached.contains(&SIBLING)
+                && m.running.iter().eq([&SIBLING])
+        });
+    }
+
+    /// The settings window draws this app too, and gpui sends an entity's
+    /// `update_in` to the window that drew it last: one that is closing, here.
+    #[gpui::test(iterations = 8)]
+    fn a_pane_lands_in_its_own_window_whatever_settings_does(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[]);
+        let (app, mut vcx) = connecting_window(cx, &[]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_settings_window_then(window, cx, None)
+        });
+        vcx.run_until_parked();
+        let (settings, workspace) = app
+            .read_with(&vcx, |app, _| app.settings_window)
+            .expect("the settings window is open");
+        vcx.update(|_, cx| cx.refresh_windows());
+        workspace
+            .update(&mut vcx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let slot = connecting_slot(app, None, window, cx);
+                    app.tabs.push(Tab::new(Pane::leaf(slot)));
+                })
+            })
+            .unwrap();
+        settings
+            .update(&mut vcx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        daemon.wait_for(&vcx, "the pane comes up", |m| m.started == 1);
+        app.read_with(&vcx, |app, _| {
+            assert!(
+                matches!(app.tabs[0].pane.leaves()[0], PaneSlot::Ready(_)),
+                "and takes its slot"
+            )
+        });
+        assert_eq!(daemon.machine.lock().unwrap().running.len(), 1);
+    }
+
+    /// A slot that could not reach its machine asks again on its own, and when
+    /// told to. That too was left to the window that drew the app last.
+    #[gpui::test(iterations = 4)]
+    fn a_retry_comes_up_in_its_own_window_whatever_settings_does(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING, RUNNING + 1]);
+        let (app, mut vcx) = connecting_window(cx, &[]);
+        for (tab, by_hand) in [false, true].into_iter().enumerate() {
+            daemon.machine.lock().unwrap().unreachable = 1;
+            let pane = RUNNING + tab as u64;
+            let slot = app.update_in(&mut vcx, |app, window, cx| {
+                let slot = connecting_slot(app, Some(pane), window, cx);
+                app.tabs.push(Tab::new(Pane::leaf(slot.clone())));
+                slot
+            });
+            let PaneSlot::Connecting(pending) = slot else {
+                unreachable!()
+            };
+            daemon.wait_for(&vcx, "the machine is not reached", |_| {
+                pending.read_with(&vcx, |pending, _| pending.is_failed())
+            });
+
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.open_settings_window_then(window, cx, None)
+            });
+            vcx.run_until_parked();
+            let (settings, _) = app
+                .read_with(&vcx, |app, _| app.settings_window)
+                .expect("the settings window is open");
+            settings
+                .update(&mut vcx, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    window.remove_window();
+                })
+                .unwrap();
+            if by_hand {
+                pending.update(&mut vcx, |pending, cx| {
+                    pending.retrying(cx);
+                    cx.emit(crate::ui::pending_pane::RetryRequested);
+                });
+            } else {
+                vcx.background_executor
+                    .advance_clock(Duration::from_secs(2));
+            }
+            daemon.wait_for(&vcx, "the pane is reattached", |m| {
+                m.attached.contains(&pane)
+            });
+            app.read_with(&vcx, |app, _| {
+                assert!(
+                    matches!(app.tabs[tab].pane.leaves()[0], PaneSlot::Ready(_)),
+                    "and takes its slot"
+                )
+            });
+        }
+    }
+
+    #[gpui::test(iterations = 8)]
+    fn a_window_closed_while_its_panes_come_up_ends_only_the_new_ones(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING]);
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING), None]);
+        app.update_in(&mut vcx, |_, window, _| window.remove_window());
+        drop(app);
+
+        daemon.wait_for(&vcx, "the new shell is ended", |m| {
+            m.started == 1 && m.detached.contains(&RUNNING) && !m.running.contains(&STARTED)
+        });
+        daemon.wait_until_quiet(&vcx);
+        let machine = daemon.machine.lock().unwrap();
+        assert!(
+            machine.running.contains(&RUNNING),
+            "a closed window leaves the panes it was reattaching to the machine"
+        );
+    }
+}
+
+/// Quitting from each of the places a quit can be asked for.
+#[cfg(test)]
+pub(crate) mod quit_gpui_tests {
+    use super::Tty7App;
+    use crate::core::actions::Quit;
+    use crate::core::config::Config;
+    use crate::core::session::Session;
+    use crate::ui::i18n::{L10nKey, t};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use crate::ui::windows::{LeftForTest, ServerAtQuit, WindowRegistry};
+    use gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use std::time::{Duration, Instant};
+
+    /// The app, with its own prompt cards when `cards` and gpui's test prompts
+    /// otherwise: those can be answered by name, but only the cards take the
+    /// keyboard away from the window under them, as a prompt does.
+    pub(crate) fn launch(cx: &mut TestAppContext, cards: bool) {
+        crate::core::config::pin_test_config_dir();
+        crate::ui::i18n::set_locale("en");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Config::default());
+            WindowRegistry::init(cx);
+            crate::ui::keymap::init(cx);
+            if cards {
+                crate::ui::prompt::install(cx);
+            }
+        });
+    }
+
+    pub(crate) struct Win {
+        pub(crate) app: Entity<Tty7App>,
+        pub(crate) vcx: VisualTestContext,
+        _pane: crate::daemon::transport::Stream,
+    }
+
+    /// A workspace window with one quiet tab, registered as the app does.
+    pub(crate) fn open_window(cx: &mut TestAppContext) -> Win {
+        let mut stream = None;
+        let window = cx.add_window(|window, cx| {
+            let app = cx.new(|cx| {
+                let mut app = Tty7App::with_session(None, Some(Session::default()), window, cx);
+                let (view, quiet) = crate::terminal::view::quiet_test_pane(1, window, cx);
+                stream = Some(quiet);
+                app.tabs
+                    .push(super::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                app.active = 0;
+                app
+            });
+            gpui_component::Root::new(app, window, cx)
+        });
+        let app = window
+            .update(cx, |root, window, cx| {
+                window.activate_window();
+                let app = root.view().clone().downcast::<Tty7App>().ok().unwrap();
+                app.update(cx, |app, cx| app.focus_active(window, cx));
+                app
+            })
+            .unwrap();
+        cx.update(|cx| {
+            let workspace = app.read(cx).workspace;
+            WindowRegistry::register(cx, workspace, window.into(), app.downgrade());
+        });
+        cx.run_until_parked();
+        Win {
+            app,
+            vcx: VisualTestContext::from_window(window.into(), cx),
+            _pane: stream.unwrap(),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Asked {
+        Nothing,
+        ToStopTheServer,
+        SomethingElse,
+    }
+
+    impl Win {
+        /// What the prompt over this window asks.
+        pub(crate) fn asked(&mut self) -> Asked {
+            self.vcx.run_until_parked();
+            let app = self.app.clone();
+            self.vcx.update(
+                |window, cx| match crate::ui::prompt::is_open_in(window, cx) {
+                    false => Asked::Nothing,
+                    true if app.read(cx).quit_prompt_open => Asked::ToStopTheServer,
+                    true => Asked::SomethingElse,
+                },
+            )
+        }
+
+        /// Type a line nobody has saved: into `file`, or into a new one.
+        fn edit(&mut self, file: Option<&std::path::Path>) {
+            let app = self.app.clone();
+            self.vcx.update(|window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| match file {
+                    Some(path) => app.open_linked_file(path, None, None, false, window, cx),
+                    None => app.editor_new_file(window, cx),
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self
+                .app
+                .read_with(&self.vcx, |app, _| app.editor_unsaved().is_empty())
+            {
+                assert!(Instant::now() < deadline, "the editor never took the text");
+                self.vcx.run_until_parked();
+                let _ = self.vcx.update(|window, cx| window.draw(cx));
+                self.vcx.simulate_input("draft");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn quit(&mut self) {
+            self.vcx.dispatch_action(Quit);
+            self.vcx.run_until_parked();
+        }
+
+        /// Its settings, in the window of their own the app opens them in.
+        fn open_settings(&mut self) -> VisualTestContext {
+            let app = self.app.clone();
+            self.vcx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.open_settings_window_then(window, cx, None)
+                })
+            });
+            self.vcx.run_until_parked();
+            let (handle, _) = self
+                .app
+                .read_with(&self.vcx, |app, _| app.settings_window)
+                .expect("the settings window is open");
+            let mut vcx = VisualTestContext::from_window(handle, &self.vcx);
+            vcx.update(|window, _| window.activate_window());
+            vcx.run_until_parked();
+            vcx
+        }
+    }
+
+    pub(crate) fn left(cx: &mut TestAppContext) -> bool {
+        cx.run_until_parked();
+        cx.update(|cx| cx.try_global::<LeftForTest>().is_some_and(|left| left.0))
+    }
+
+    /// The settings window handles no quit itself, and used to end the app
+    /// with every window's files unsaved.
+    #[gpui::test]
+    fn a_quit_in_the_settings_window_is_asked_about_in_the_workspace(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let mut settings = win.open_settings();
+
+        for _ in 0..2 {
+            settings.dispatch_action(Quit);
+            assert!(!left(cx), "nothing was asked about the unsaved file");
+            assert_eq!(win.asked(), Asked::SomethingElse);
+            win.vcx.simulate_keystrokes("escape");
+            assert_eq!(win.asked(), Asked::Nothing, "and Cancel keeps the app");
+        }
+        assert!(!left(cx));
+    }
+
+    /// A prompt is drawn over the window, so a quit from the keyboard does not
+    /// reach the window's own handler while one is up.
+    #[gpui::test]
+    fn a_quit_while_a_question_is_up_leaves_it_to_its_answer(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let mut answer = win.vcx.update(|window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                "Delete it?",
+                None,
+                &crate::ui::confirm_answers("Delete", "Cancel"),
+                cx,
+            )
+        });
+        win.vcx.run_until_parked();
+
+        win.quit();
+        win.quit();
+        assert!(!left(cx));
+        assert_eq!(answer.try_recv(), Ok(None), "still waiting for its answer");
+        win.vcx.simulate_keystrokes("enter");
+        assert_eq!(answer.try_recv(), Ok(Some(0)), "and gets the one given");
+        assert_eq!(
+            win.asked(),
+            Asked::Nothing,
+            "the quit put nothing behind it"
+        );
+
+        win.quit();
+        assert!(!left(cx));
+        assert_eq!(win.asked(), Asked::SomethingElse, "now about the file");
+    }
+
+    #[gpui::test]
+    fn quitting_again_while_the_quit_is_asked_about_asks_once(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.quit();
+        assert_eq!(win.asked(), Asked::ToStopTheServer);
+        win.quit();
+        assert!(!left(cx), "the second one went past the question");
+        assert_eq!(win.asked(), Asked::ToStopTheServer);
+        win.vcx.simulate_keystrokes("escape");
+        assert_eq!(win.asked(), Asked::Nothing);
+        assert!(!left(cx));
+
+        win.quit();
+        assert_eq!(win.asked(), Asked::ToStopTheServer, "it can be asked anew");
+        win.vcx.simulate_keystrokes("enter");
+        assert!(left(cx), "and agreed to");
+    }
+
+    /// Unsaved files first, then the server, with the settings window open:
+    /// it draws the app too, and must get neither the answer nor the question.
+    #[gpui::test]
+    fn saving_carries_the_quit_on_to_the_server(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut win = open_window(cx);
+        win.edit(Some(&path));
+        let mut settings = win.open_settings();
+
+        settings.dispatch_action(Quit);
+        assert_eq!(win.asked(), Asked::SomethingElse);
+        win.quit();
+        assert_eq!(
+            win.asked(),
+            Asked::SomethingElse,
+            "still the first question"
+        );
+        settings.update(|_, cx| cx.refresh_windows());
+        win.vcx.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while win.asked() != Asked::ToStopTheServer {
+            assert!(Instant::now() < deadline, "the quit stopped at the save");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
+        assert!(!settings.update(|window, cx| crate::ui::prompt::is_open_in(window, cx)));
+        win.quit();
+        assert!(!left(cx));
+        win.vcx.simulate_keystrokes("enter");
+        assert!(left(cx));
+    }
+
+    #[gpui::test]
+    fn discarding_carries_the_quit_on_to_the_server(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let settings = win.open_settings();
+        win.quit();
+        win.vcx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+        win.vcx.run_until_parked();
+        let (asked, _) = settings.pending_prompt().expect("a second question");
+        assert_eq!(asked, t(L10nKey::QuitStopServerTitle));
+        assert!(win.app.read_with(&win.vcx, |app, _| app.quit_prompt_open));
+        win.vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+        assert!(!left(cx));
+    }
+
+    /// gpui's `update_in` goes to the window that drew the app last. With the
+    /// settings window that was, and it closed, the answer went nowhere: the
+    /// question counted as up for good, and no quit got past it.
+    #[gpui::test]
+    fn an_answer_is_not_lost_with_the_settings_window(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        win.edit(None);
+        let mut settings = win.open_settings();
+        win.quit();
+        assert_eq!(win.asked(), Asked::SomethingElse);
+        win.vcx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx)
+        });
+        settings.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.remove_window();
+        });
+        assert_eq!(win.asked(), Asked::Nothing);
+        win.quit();
+        assert_eq!(win.asked(), Asked::SomethingElse, "asked again");
+    }
+
+    #[gpui::test]
+    fn one_question_is_asked_however_many_windows_are_open(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut first = open_window(cx);
+        let mut second = open_window(cx);
+        first.quit();
+        assert_eq!(first.asked(), Asked::ToStopTheServer);
+        second.quit();
+        assert_eq!(second.asked(), Asked::Nothing, "it is up in the other one");
+
+        // The other window is still there to work in meanwhile.
+        second.edit(None);
+        first.vcx.simulate_keystrokes("enter");
+        assert!(!left(cx), "the file written meanwhile was not asked about");
+        assert_eq!(first.asked(), Asked::Nothing);
+        assert_eq!(second.asked(), Asked::SomethingElse);
+    }
+
+    /// A window can be gone with its app still held and its entry still in the
+    /// registry. Asking there would be a quit that does nothing, every time.
+    #[gpui::test]
+    fn a_window_that_is_gone_does_not_hold_the_quit_up(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut kept = open_window(cx);
+        let mut gone = open_window(cx);
+        gone.edit(None);
+        let handle = gone.vcx.update(|window, _| {
+            window.remove_window();
+            window.window_handle()
+        });
+        kept.quit();
+        assert_eq!(kept.asked(), Asked::ToStopTheServer);
+        assert!(!left(cx));
+
+        cx.update(|cx| {
+            let workspace = gone.app.read(cx).workspace;
+            WindowRegistry::register(cx, workspace, handle, gone.app.downgrade());
+        });
+        kept.vcx.update(|window, _| window.remove_window());
+        assert!(!left(cx));
+        cx.update(|cx| crate::ui::windows::quit(cx, ServerAtQuit::Leave));
+        assert!(
+            left(cx),
+            "with no window left there is nothing to ask about"
+        );
+    }
+
+    /// Quit by `quit` once the only window is gone, its entry still there: the
+    /// server is not to stop unasked, so a window comes up to ask in.
+    pub(crate) fn quit_without_a_window(cx: &mut TestAppContext, quit: impl FnOnce(&mut App)) {
+        launch(cx, true);
+        let mut gone = open_window(cx);
+        gone.vcx.update(|window, _| window.remove_window());
+        cx.update(|cx| {
+            // A workspace to come back to: a fresh one would open a shell.
+            let kept = crate::core::session::WindowView::default();
+            crate::core::session::WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    active: Some(kept.id),
+                    views: vec![kept],
+                },
+            );
+            quit(cx)
+        });
+        assert!(!left(cx), "nobody was asked about the server");
+        let asked = cx.update(|cx| {
+            let workspace = WindowRegistry::most_recent(cx).expect("a window was opened");
+            let app = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade());
+            app.expect("and has its app").read(cx).quit_prompt_open
+        });
+        assert!(asked, "and asks about the server there");
+    }
+
+    /// The menu bar's Quit on a Mac, with the app retired to the tray.
+    #[gpui::test]
+    fn a_quit_without_a_window_opens_one_to_ask_in(cx: &mut TestAppContext) {
+        quit_without_a_window(cx, |cx| crate::ui::windows::quit(cx, ServerAtQuit::Stop));
+    }
+
+    /// The version-mismatch prompt's Quit, which keeps the server.
+    #[gpui::test]
+    fn a_quit_that_leaves_the_server_asks_only_about_files(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut first = open_window(cx);
+        let mut second = open_window(cx);
+        second.edit(None);
+        first
+            .vcx
+            .update(|_, cx| crate::ui::windows::quit(cx, ServerAtQuit::Leave));
+        assert!(!left(cx));
+        assert_eq!(first.asked(), Asked::Nothing);
+        assert_eq!(second.asked(), Asked::SomethingElse);
+        second.vcx.simulate_keystrokes("escape");
+
+        second.vcx.update(|window, _| window.remove_window());
+        cx.update(|cx| {
+            let workspace = second.app.read(cx).workspace;
+            WindowRegistry::unregister(cx, workspace);
+            crate::ui::windows::quit(cx, ServerAtQuit::Leave);
+        });
+        assert!(left(cx), "and with none to lose it asks nothing");
+        assert_eq!(first.asked(), Asked::Nothing);
     }
 }
 
@@ -16570,9 +17622,10 @@ mod agent_session_fetch_tests {
     };
     use tty7_core::core::cli_agent::AgentStatus;
     use tty7_core::core::machine::{Machine, Workspace};
+    use tty7_core::core::tool_operation::ToolOperation;
     use tty7_core::daemon::control::{
         AgentSessionInputAck, AgentSessionInputState, AgentSessionInputStatusReply,
-        AgentSessionLogReply, ControlClient, ControlHello,
+        AgentSessionLogReply, ControlClient, ControlHello, RequestedOperation,
     };
     use tty7_core::host::{Host, HostId};
 
@@ -16872,6 +17925,35 @@ mod agent_session_fetch_tests {
         }
     }
 
+    /// The page has read what `session` waits for a decision on.
+    fn read_operation(
+        app: &gpui::Entity<super::Tty7App>,
+        vcx: &mut gpui::VisualTestContext,
+        session: &AgentSessionSummary,
+        complete: bool,
+    ) {
+        use crate::ui::agent_session_data::AGENT_SESSION_LOG_DEBOUNCE;
+        let waiting = session.waiting.as_ref().expect("a session that waits");
+        let mut reply = log_reply(session, session.revision, Vec::new());
+        reply.operation = Some(RequestedOperation {
+            request_id: waiting.request_id.clone().expect("a request id"),
+            operation: ToolOperation {
+                tool: "Bash".into(),
+                text: "cargo test".into(),
+                complete,
+            },
+        });
+        app.update(vcx, |app, _| {
+            let now = Instant::now();
+            let supported = AgentSessionLogAvailability::Supported;
+            let logs = &mut app.agent_session_logs;
+            logs.select(session.id, session.revision, now, supported);
+            let due = now + AGENT_SESSION_LOG_DEBOUNCE;
+            let request = logs.poll_due(due).expect("a fetch is due");
+            assert!(logs.complete(request.token, Ok(reply), due));
+        });
+    }
+
     fn log_reply(
         session: &AgentSessionSummary,
         revision: u64,
@@ -16879,6 +17961,7 @@ mod agent_session_fetch_tests {
     ) -> AgentSessionLogReply {
         AgentSessionLogReply {
             task: None,
+            operation: None,
             id: session.id,
             revision,
             entries,
@@ -17360,9 +18443,26 @@ mod agent_session_fetch_tests {
                 cx,
             ));
         });
+        // So is an Allow of something the page has not shown, or not all of.
+        vcx.update(|_, cx| install_mirror(cx, ws, &session));
+        let mut cut = session.clone();
+        cut.revision -= 1;
+        for shown in [None, Some(&cut)] {
+            if let Some(cut) = shown {
+                read_operation(&app, &mut vcx, cut, false);
+            }
+            app.update(&mut vcx, |app, cx| {
+                assert!(!app.decide_agent_session(
+                    session.id,
+                    "req-app-1".into(),
+                    AgentSessionDecision::Allow,
+                    cx,
+                ));
+            });
+        }
         assert!(state.lock().unwrap().decision_calls.is_empty());
 
-        vcx.update(|_, cx| install_mirror(cx, ws, &session));
+        read_operation(&app, &mut vcx, &session, true);
         app.update(&mut vcx, |app, cx| {
             assert!(app.decide_agent_session(
                 session.id,
@@ -17477,6 +18577,7 @@ mod agent_session_fetch_tests {
         third.status = AgentStatus::Waiting;
         third.waiting.as_mut().unwrap().kind = WaitingKind::Permission;
         vcx.update(|_, cx| install_mirror(cx, ws, &third));
+        read_operation(&app, &mut vcx, &third, true);
         state.lock().unwrap().decision_error = Some((io::ErrorKind::TimedOut, "timed out".into()));
         app.update(&mut vcx, |app, cx| {
             assert!(app.decide_agent_session(

@@ -225,7 +225,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::Close => "关闭",
         L10nKey::QuitStopServerTitle => "退出并停止 tty7 server？",
         L10nKey::QuitStopServerBody => {
-            "这会退出 tty7 并停止 tty7 server，shell 里正在跑的东西都会被终止。标签页和布局会保留，下次启动时以全新的 shell 打开。（只关窗口的话应用收进托盘，shell 继续跑。）"
+            "这会退出 tty7 并停止本机的 tty7 server，本机 shell 里正在跑的东西都会被终止。标签页和布局会保留，下次启动时以全新的 shell 打开。（只关窗口的话，shell 继续跑。）"
         }
         L10nKey::QuitAndStop => "退出并停止",
         L10nKey::CloseSshConnectionTitle => "关闭这个 SSH 连接？",
@@ -1868,7 +1868,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash/{name}。"
         }
-        L10nKey::AppWorktreeRemoveDetailClean => "位于 {path} 的已关闭标签页的 worktree 是干净的。",
+        L10nKey::AppWorktreeRemoveDetailClean => {
+            "位于 {path} 的已关闭标签页的 worktree 没有未提交的变更。"
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "被 git 忽略的文件会一并删除，不会保存：{files}。"
+        }
+        L10nKey::AppWorktreeKept => "已保留 worktree“{branch}”：删除会丢失无法保存的内容 — {paths}",
         L10nKey::AppWorktreeRemoveTitle => "删除 worktree“{branch}”？",
         L10nKey::AppWorktreeDiscardAndRemove => "放弃变更并删除",
         L10nKey::AppWorktreeRemove => "删除 worktree",
@@ -2318,6 +2324,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionTimedOut => "发送决定超时。",
         L10nKey::AgentSessionDecisionGone => "此请求已不再等待决定。",
         L10nKey::AgentSessionDecisionResolved => "请求已解决。",
+        L10nKey::AgentSessionDecisionLoading => "正在加载代理请求的内容…",
+        L10nKey::AgentSessionDecisionIncomplete => "这里显示不全，请回到代理里查看并回答。",
         L10nKey::AgentSessionDecisionUnsupportedCapability => "此代理不支持通过钩子作出决定。",
         L10nKey::AgentSessionDecisionUnsupportedServer => "此服务器不支持决定回复。",
         L10nKey::AgentSessionDecisionOffline => "节点离线；重新连接前无法作出决定。",

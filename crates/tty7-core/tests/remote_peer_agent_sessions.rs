@@ -127,6 +127,7 @@ fn peer_boundary_syncs_summaries_and_gates_one_hop_logs_by_feature() {
                                 log_revision += 1;
                                 ControlReply::Ok(ReplyOk::AgentSessionLog(AgentSessionLogReply {
                                     task: None,
+                                    operation: None,
                                     id: *id,
                                     revision: log_revision,
                                     entries: vec![AgentSessionLogEntry {

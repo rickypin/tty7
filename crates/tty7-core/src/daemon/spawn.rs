@@ -22,10 +22,13 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long to wait for a refusal before assuming a handoff went through.
 ///
 /// The daemon either execs — in which case this socket dies and the read fails
-/// at once — or writes back why it did not. Neither takes long; the timeout is
-/// only here so a daemon that hangs mid-handoff does not hang the window with
-/// it.
-const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+/// at once — or writes back why it did not. Neither takes long as a rule, but
+/// the daemon first waits for the panes that are being closed, for two seconds
+/// at most, and gives its mobile gateway three to stop. Giving up before it is
+/// done takes the old image, still answering, for a handoff that did not
+/// happen; so the timeout is well past that, and only here so a daemon that
+/// hangs mid-handoff does not hang the window with it.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after the endpoint disappears the daemon process itself gets to
 /// finish exiting. Under a graceful shutdown this is milliseconds; the margin
 /// covers the Windows descendant reap that runs before `exit`.

@@ -21,7 +21,7 @@
 
 <br />
 
-<a href="assets/tour.mp4"><img src="assets/tour.webp" alt="tty7 一分钟演示：多仓库 agent、一个 agent 通过 CLI 驱动另一个、提示符编辑器、diff、拖动 pane、退出应用后会话仍在运行" width="900" /></a>
+<a href="assets/tour.mp4"><img src="assets/tour.webp" alt="tty7 一分钟演示：多仓库 agent、一个 agent 通过 CLI 驱动另一个、提示符编辑器、diff、拖动 pane、关闭窗口后会话仍在运行" width="900" /></a>
 
 <sub>▶ <a href="assets/tour.mp4">观看高清版</a></sub>
 
@@ -32,7 +32,7 @@
 shell 和窗格由后台常驻的 server 持有，而不是窗口。下面这些特性几乎都源自这一设计。
 
 - **性能**：吞吐是 Alacritty、Ghostty、Kitty 的两倍左右（[基准测试](#基准测试)）
-- **会话常驻**：退出应用，shell 照常运行；重启机器后，布局、屏幕内容和已支持的 agent 对话都会回来。不需要 tmux
+- **会话常驻**：关闭窗口，shell 照常运行；退出应用或重启机器后，布局、屏幕内容和已支持的 agent 对话都会回来。不需要 tmux
 - **Agent 感知**：Claude Code、Codex 等 agent 的状态、通知和 git 上下文，多个仓库一屏看完
 - **可被 agent 驱动**：一个 agent 能给另一个开 pane、派活、等它跑完、读走结果，GUI 开不开都行
 - **编辑器级输入**：建议、补全、高亮、历史搜索，不用装任何插件

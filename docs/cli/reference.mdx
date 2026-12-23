@@ -24,7 +24,9 @@ Set inside every tty7 pane, inherited by anything launched from one.
 | `TTY7_CONFIG_DIR` | The server's config dir — how the CLI finds the right server. You never pass a socket path. |
 
 Outside a tty7 shell, address-taking verbs fail with
-`not inside a tty7 shell — pass an explicit %pane/@tab/workspace`.
+`not inside a tty7 shell — pass an explicit %pane/@tab/workspace`. With `-m` they
+ask for one too: pane ids start from one on every machine, so this shell's pane
+and workspace are not taken for ones over there.
 
 ## Exit codes
 
@@ -72,6 +74,9 @@ its code. The command must come after `--`.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — see
   `pane ls --all`.
+- Closing its pane, from a window or with `pane close`, hangs the command up
+  and ends `run`. The code is 1, unless the command took the hangup and exited
+  with one of its own.
 - Output stdout is not taking, say piped into a pager nobody is paging, slows
   the command down; it does not end the run. (The server lets go of any other
   client that takes nothing for 30 seconds.)
@@ -280,7 +285,7 @@ Reads and manually reports virtual agent sessions.
 | `agent-session end ID` | Report `End` with `--outcome succeeded\|failed\|cancelled\|unknown` (default `unknown`) and optional `--message`. |
 | `agent-session ls [--workspace ID]` | List summaries from the machine tree. JSON: `{"agent_sessions":[...]}`. |
 | `agent-session show ID` | Show one summary. JSON: `{"agent_session":...}`. |
-| `agent-session log ID [--limit N] [--local]` | Fetch the in-memory event ring, or with `--local` read the optional bounded local history file without involving the daemon. The first line is the session's task when the daemon knows it. JSON: `{"id","revision","entries":[...],"truncated","task"}`, without `task` when it is not known. |
+| `agent-session log ID [--limit N] [--local]` | Fetch the in-memory event ring, or with `--local` read the optional bounded local history file without involving the daemon. The first line is the session's task when the daemon knows it. JSON: `{"id","revision","entries":[...],"truncated","task","operation"}`, without `task` when it is not known, and with `operation` (`{"request_id","tool","text","complete"}`, all that is asked for) only while a request can be answered from tty7. |
 | `agent-session resume ID` | Open a new real pane and tab in the session's workspace/cwd using the agent's resume command. Only enabled for ended/lost local sessions with `resumable` set and an `external_id`; never touches the headless session. |
 | `agent-session fork ID` | Like `resume`, but uses the agent's fork command so the new real pane starts an independent session; old summaries and external ids are unchanged. Agents without a fork command are rejected with a reason. |
 | `agent-session dismiss ID` | Remove an ended/lost session. JSON: `{"id","dismissed":true}`. |
@@ -469,7 +474,9 @@ the first time, but anyone who can run this command can already run the script
 by hand. The line that starts the agent is typed into the new tab's shell, so
 `--task` can have several lines but no tab or other control character; `new`
 refuses one before it creates anything. `rm` refuses while a pane is still
-working inside the checkout; pass `--close-panes` to close them first.
+working inside the checkout; pass `--close-panes` to close them first. It
+refuses over uncommitted changes unless `--force`, and over
+[work a snapshot cannot hold](/git/worktrees#removing-one) even then.
 
 ## `pane` — panes
 

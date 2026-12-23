@@ -230,7 +230,7 @@ fn outermost(mut paths: Vec<String>) -> Vec<String> {
     kept
 }
 
-fn join_rel(host: &dyn Host, root: &Path, rel: &str) -> PathBuf {
+pub(super) fn join_rel(host: &dyn Host, root: &Path, rel: &str) -> PathBuf {
     rel.split('/')
         .fold(root.to_path_buf(), |p, c| host.join(&p, c))
 }

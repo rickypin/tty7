@@ -257,7 +257,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::Close => "Закрыть",
         L10nKey::QuitStopServerTitle => "Выйти и остановить сервер tty7?",
         L10nKey::QuitStopServerBody => {
-            "tty7 закроется, сервер tty7 остановится, все процессы в оболочках завершатся. При следующем запуске вкладки и расположение восстановятся с новыми оболочками. Закрытие окна лишь сворачивает tty7 в трей, оболочки продолжают работать."
+            "tty7 закроется, сервер tty7 на этом компьютере остановится, все процессы в его оболочках завершатся. При следующем запуске вкладки и расположение восстановятся с новыми оболочками. Если просто закрыть окно, оболочки продолжат работать."
         }
         L10nKey::QuitAndStop => "Выйти и остановить",
         L10nKey::CloseSshConnectionTitle => "Закрыть это SSH-соединение?",
@@ -2235,7 +2235,15 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в refs/tty7/trash/{name}."
         }
-        L10nKey::AppWorktreeRemoveDetailClean => "Worktree закрытой вкладки по пути {path} чистый.",
+        L10nKey::AppWorktreeRemoveDetailClean => {
+            "В worktree закрытой вкладки по пути {path} нет незакоммиченных изменений."
+        }
+        L10nKey::AppWorktreeRemoveDetailIgnored => {
+            "Файлы, которые git игнорирует, удалятся вместе с ним и не сохранятся: {files}."
+        }
+        L10nKey::AppWorktreeKept => {
+            "Worktree «{branch}» оставлен: при удалении пропала бы работа, которую нельзя сохранить — {paths}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "Удалить worktree «{branch}»?",
         L10nKey::AppWorktreeDiscardAndRemove => "Отменить изменения и удалить",
         L10nKey::AppWorktreeRemove => "Удалить worktree",
@@ -2592,6 +2600,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AgentSessionDecisionTimedOut => "Время отправки решения истекло.",
         L10nKey::AgentSessionDecisionGone => "Этот запрос больше не ожидает решения.",
         L10nKey::AgentSessionDecisionResolved => "Запрос решён.",
+        L10nKey::AgentSessionDecisionLoading => "Загрузка содержимого запроса агента…",
+        L10nKey::AgentSessionDecisionIncomplete => {
+            "Здесь запрос показан не полностью. Прочитайте его и ответьте в самом агенте."
+        }
         L10nKey::AgentSessionDecisionUnsupportedCapability => {
             "Этот агент не поддерживает решения через hook."
         }
