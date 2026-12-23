@@ -1940,6 +1940,10 @@ impl Tty7App {
         else {
             return;
         };
+        if dir.to_string_lossy().contains(char::is_control) {
+            window.push_notification(t(L10nKey::AppControlCharacterNotTyped), cx);
+            return;
+        }
         let program = leaf.read(cx).shell_spec().map(|spec| spec.program);
         leaf.read(cx)
             .run_command_line(&format!("cd {}", shell_quote_for(dir, program.as_deref())));
@@ -3847,7 +3851,7 @@ mod tests {
 #[cfg(test)]
 mod render_idle_gpui_tests {
     use super::*;
-    use crate::daemon::protocol::DaemonMsg;
+    use crate::daemon::protocol::{ClientMsg, DaemonMsg};
     use crate::ui::app::{render_probe, test_window};
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use tty7_core::core::config::RightPanelTab;
@@ -4019,6 +4023,32 @@ mod render_idle_gpui_tests {
             .advance_clock(std::time::Duration::from_secs(9));
         vcx.background_executor.run_until_parked();
         render_probe::draws()
+    }
+
+    /// Anyone can name a directory in a repository or an archive, and the `cd`
+    /// is typed at a prompt, where quotes hold no control character back.
+    #[gpui::test]
+    fn cd_here_does_not_type_a_name_with_a_control_character(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let root = scratch("cd-here");
+        let (app, mut vcx, mut pane) = files_panel_on(cx, &root);
+        app.update_in(&mut vcx, |app, window, cx| {
+            for name in ["a\u{3}b", "a\tb", "a\nb"] {
+                app.file_tree_cd(&root.join(name), window, cx);
+            }
+            assert_eq!(window.notifications(cx).len(), 3, "each says why");
+            app.file_tree_cd(Path::new("/plain"), window, cx);
+        });
+        pane.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let typed = loop {
+            match ClientMsg::read(&mut pane).expect("the pane is told to cd") {
+                ClientMsg::Input(bytes) => break bytes,
+                _ => continue,
+            }
+        };
+        assert_eq!(String::from_utf8_lossy(&typed), "cd /plain\r");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[gpui::test]

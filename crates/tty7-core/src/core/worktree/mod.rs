@@ -408,11 +408,16 @@ pub fn create(host: &dyn Host, cwd: &Path, req: &WorktreeRequest) -> Result<NewW
         .and_then(Path::parent)
         .expect(".tty7/worktrees sits two levels under the main checkout")
         .to_path_buf();
+    let path = host.join(&dir, &req.name);
+    // The first line of a worktree's tab is typed and opens with a `cd` here
+    // (`setup::launch_line`).
+    if path.to_string_lossy().contains(char::is_control) {
+        return Err(format!("the path {path:?} has a control character"));
+    }
     host.create_dir(&dir, true)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     exclude(host, &main_root);
 
-    let path = host.join(&dir, &req.name);
     if host.exists(&path) {
         return Err(format!("{} already exists", path.display()));
     }
@@ -575,6 +580,34 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn create_refuses_a_path_that_cannot_be_typed() {
+        let h = h();
+        let repo = temp_repo("ctl");
+        let mut r = req("fine");
+        r.name = "a\tb".into();
+        assert!(
+            create(&*h, &repo, &r)
+                .unwrap_err()
+                .contains("control character")
+        );
+        assert!(!repo.join(".tty7").exists(), "nothing was made first");
+        assert!(!branch_exists(&*h, &repo, "fine"));
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // Windows has no such directory names.
+        #[cfg(unix)]
+        {
+            let repo = temp_repo("ctl\u{3}repo");
+            assert!(
+                create(&*h, &repo, &req("fine"))
+                    .unwrap_err()
+                    .contains("control character")
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
     }
 
     #[test]
