@@ -3084,7 +3084,15 @@ impl DaemonPane {
                 );
             }
         };
-        match route_hook(&facts, &ownership) {
+        let route = route_hook(&facts, &ownership);
+        // Not about the pane, so it counts in one that is broken or on its way
+        // out as well: nobody will say it again.
+        if !matches!(route, HookRoute::Ignore(_))
+            && let Some(registry) = sessions
+        {
+            registry.end_finished_subagents(self.id, &payload);
+        }
+        match route {
             HookRoute::Ignore(_) => Ok(None),
             HookRoute::Child(child) => {
                 // Codex's server goes on when the pane's process is gone, and so

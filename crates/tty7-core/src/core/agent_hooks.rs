@@ -2,7 +2,7 @@ use std::io;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::core::agent_hook_route::HookLaunch;
+use crate::core::agent_hook_route::{HookBackground, HookLaunch, hook_subagent_id};
 use crate::core::agent_session::{normalize_activity_summary, normalize_reply};
 use crate::core::cli_agent::{AGENT_EVENT_SENTINEL, CLIAgent};
 use crate::host::Host;
@@ -547,8 +547,32 @@ fn claude_launch(payload: &serde_json::Value) -> Option<HookLaunch> {
         name: text("description"),
         task: text("prompt"),
         running: payload_str(result, &["status"]) == Some("async_launched"),
+        finished: payload_str(result, &["status"]) == Some("completed"),
     }
     .normalized()
+}
+
+/// What Claude still has running in the background when its turn ends, by id:
+/// some of its subagents (`web-fetch`) never report an end of their own. What
+/// cannot be a subagent or have one is left out. `None` when Claude does not
+/// say, or not in a way that can be passed on whole.
+fn claude_background(payload: &serde_json::Value) -> Option<HookBackground> {
+    // Claude writes the list right before it runs the hook, and the hook may
+    // go on to wait for the transcript.
+    let at_ms = crate::daemon::agent_sessions::system_now_ms();
+    let ids = payload
+        .get("background_tasks")?
+        .as_array()?
+        .iter()
+        .filter(|task| {
+            !matches!(
+                payload_str(task, &["type"]),
+                Some("shell" | "monitor" | "MCP task")
+            )
+        })
+        .map(|task| hook_subagent_id(payload_str(task, &["id"])?))
+        .collect::<Option<_>>()?;
+    Some(HookBackground { ids, at_ms })
 }
 
 /// The name Codex gave a subagent, for the subagent's own start. The start says
@@ -575,6 +599,7 @@ fn codex_launch(payload: &serde_json::Value) -> Option<HookLaunch> {
         name: Some(name.to_string()),
         task: None,
         running: true,
+        finished: false,
     }
     .normalized()
 }
@@ -731,6 +756,13 @@ fn add_hook_child_fields(
         {
             body["launched"] = launched;
         }
+        if (agent, event) == ("claude", "stop")
+            && !subagent
+            && let Some(background) = claude_background(payload)
+            && let Ok(background) = serde_json::to_value(background)
+        {
+            body["background"] = background;
+        }
     }
     // Pi's `before_agent_start` carries the user's prompt. It is clipped and
     // sanitized here, before it can reach the socket or the tty fallback.
@@ -884,9 +916,16 @@ fn tty_body<'a>(event: &str, body: &'a str) -> Option<std::borrow::Cow<'a, str>>
         return Some(body.into());
     };
     let private: &[&str] = if fields.contains_key("agent_id") {
-        &["launched", "reply", "call", "summary", "tool_summary"]
+        &[
+            "launched",
+            "background",
+            "reply",
+            "call",
+            "summary",
+            "tool_summary",
+        ]
     } else {
-        &["launched", "reply", "call"]
+        &["launched", "background", "reply", "call"]
     };
     let mut cut = false;
     for key in private {
@@ -4555,6 +4594,7 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
                 name: Some("first_step".into()),
                 task: None,
                 running: true,
+                finished: false,
             }]
         );
         // Codex does not say whether a call failed, so neither does its report.
@@ -4698,6 +4738,7 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             name: Some("Check the parser".into()),
             task: Some("Read parser.rs.\n\nReport what is wrong.".into()),
             running: true,
+            finished: false,
         };
         assert_eq!(background.launched, Some(expected.clone()));
         assert_eq!(background.call, None, "the pane shows its own calls");
@@ -4717,9 +4758,17 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             foreground.launched,
             Some(HookLaunch {
                 running: false,
+                finished: true,
                 ..expected.clone()
             })
         );
+        // Neither at work here nor over, as far as this result goes.
+        let elsewhere = claude_report(
+            "tool-complete",
+            &launch(serde_json::json!({ "status": "teammate_spawned", "agentId": "a1" })),
+        );
+        let elsewhere = elsewhere.launched.unwrap();
+        assert!(!elsewhere.running && !elsewhere.finished);
 
         // A subagent that launches one says who it is itself as well.
         let mut nested = launch(serde_json::json!({
@@ -4747,6 +4796,71 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
                 "{payload}"
             );
         }
+    }
+
+    #[test]
+    fn the_end_of_a_claude_turn_says_what_still_runs_in_the_background() {
+        let stop = |more: serde_json::Value| {
+            let mut payload = serde_json::json!({ "session_id": "main" });
+            for (key, value) in more.as_object().unwrap() {
+                payload[key] = value.clone();
+            }
+            payload
+        };
+        let task = |id: &str, kind: &str| {
+            serde_json::json!({
+                "id": id, "type": kind, "status": "running",
+                "description": "SECRET", "command": "SECRET",
+            })
+        };
+        let tasks = serde_json::json!([
+            task("b1", "shell"),
+            task("a1", "subagent"),
+            task("m1", "monitor"),
+            task("c1", "MCP task"),
+            // Has subagents of its own, which it is not listed with.
+            task("w1", "workflow"),
+        ]);
+        let all = stop(serde_json::json!({ "background_tasks": tasks }));
+        let before = crate::daemon::agent_sessions::system_now_ms();
+        let background = claude_report("stop", &all).background.unwrap();
+        assert_eq!(background.ids, ["a1", "w1"]);
+        let after = crate::daemon::agent_sessions::system_now_ms();
+        assert!((before..=after).contains(&background.at_ms));
+        let body = build_hook_body("claude", "stop", &all.to_string());
+        assert!(!body.contains("SECRET"), "{body}");
+        let tty = tty_body("stop", &body).unwrap();
+        assert!(!tty.contains("background"), "{tty}");
+
+        for (tasks, expected) in [
+            (serde_json::json!([]), Some(0)),
+            (serde_json::json!([task("b1", "shell")]), Some(0)),
+            // One that cannot be named: the rest is not all there is.
+            (
+                serde_json::json!([task("a1", "subagent"), { "type": "subagent" }]),
+                None,
+            ),
+            (serde_json::json!(null), None),
+        ] {
+            let payload = stop(serde_json::json!({ "background_tasks": tasks }));
+            assert_eq!(
+                claude_report("stop", &payload)
+                    .background
+                    .map(|background| background.ids.len()),
+                expected,
+                "{payload}"
+            );
+        }
+        // An older Claude does not say.
+        let silent = stop(serde_json::json!({}));
+        assert_eq!(claude_report("stop", &silent).background, None);
+        // A subagent's own end has the list of the session it belongs to, with
+        // the subagent still on it.
+        let subagent = stop(serde_json::json!({
+            "agent_id": "a1", "background_tasks": [task("a1", "subagent")],
+        }));
+        assert_eq!(claude_report("subagent-stop", &subagent).background, None);
+        assert_eq!(claude_report("stop", &subagent).background, None);
     }
 
     #[test]
