@@ -448,10 +448,14 @@ managed from the GUI's connection manager.
 |---|---|
 | `server status` | same as `tty7 status` |
 | `server logs` | tail the server log; prints the path, and says so when logging was never enabled (`TTY7_LOG=info` before the server starts) |
-| `server start` | bring up a server on this machine |
+| `server start` | bring up a server on this machine; one already there is left running. If a process holds the server's lock and nothing answers within about 10 seconds, exits 1 and says what is known of that process |
 | `server stop` | stop it — **every pane on the machine dies** |
-| `server restart` | restart in place: sessions keep running, except a pane whose pty is not on this machine (a native-SSH pane); refused, with nothing closed, while any other pane is broken (the error names it; close it with `pane close`, then retry); refused while sessions run on a server that cannot restart in place. The report names the panes kept and lost |
+| `server restart` | restart in place: sessions keep running, except a pane whose pty is not on this machine (a native-SSH pane); refused, with nothing closed, while any other pane is broken (the error names it; close it with `pane close`, then retry); refused while sessions run on a server that cannot restart in place; a server that does not answer within about 10 seconds is left running, exit 1. The report names the panes kept and lost |
 | `server restart --hard` | stop, then start — **every pane on the machine dies** |
+
+Only `stop` and `restart --hard` end a server that does not answer. It may still
+be coming up with every session in it, so leave that choice to the user. A pid
+in the message is not always a tty7 server's: read what the message says of it.
 
 Do not run `start`, `stop` or `restart` on your own initiative. They change or
 destroy what the user's GUI is attached to.
