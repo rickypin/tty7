@@ -2005,6 +2005,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpReplaceTitle => "覆盖已有的文件？",
         L10nKey::SftpReplaceBody => "{names} 在这个文件夹里已经存在，上传会覆盖它们。",
         L10nKey::Replace => "覆盖",
+        L10nKey::SftpNothingListed => "当时没有显示任何文件夹的内容，因此没有上传或新建任何内容。",
+        L10nKey::SftpTargetGone => "面板已不再显示 {place}，因此没有在那里做任何改动。",
         L10nKey::SftpErrorInvalidOctalMode => "无效的八进制模式",
         L10nKey::SettingsDaemonStaleDescInPlace => {
             "tty7 已更新。server 可原地替换，shell 不受影响；只有内置 SSH 的窗格会断开。"

@@ -56,6 +56,13 @@ Uploads are written under a temporary name and renamed into place at the end, so
 a half-finished file never looks like a finished one. A name that is already
 taken asks before replacing.
 
+An upload goes to the folder it was started in. If the panel has moved to
+another folder or another pane by the time you have picked the files, or
+answered the question about replacing, nothing is uploaded and a notification
+says so. The same holds for a name typed into **New Folder**, **New File** or
+**Rename**. While no folder is listed, because the first listing is still on
+its way or failed, the panel takes no uploads and creates nothing.
+
 **Transfer History** in the overflow menu shows every transfer with its
 progress, and lets you cancel one in flight. The panel header summarises what is
 happening — *"2 transferring · 64%"*.

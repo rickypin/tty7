@@ -2377,6 +2377,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpReplaceTitle => "Заменить существующие файлы?",
         L10nKey::SftpReplaceBody => "{names} уже есть в этой папке. Загрузка перезапишет их.",
         L10nKey::Replace => "Заменить",
+        L10nKey::SftpNothingListed => {
+            "Список файлов папки не был показан, поэтому ничего не загружено и не создано."
+        }
+        L10nKey::SftpTargetGone => {
+            "Боковая панель больше не показывает {place}, поэтому там ничего не изменено."
+        }
         L10nKey::SftpErrorInvalidOctalMode => "неверные права в восьмеричной записи",
         L10nKey::PaneRestoredScreenBanner => {
             "экран восстановлен, оболочка новая: ничего из того, что выше, уже не работает"
