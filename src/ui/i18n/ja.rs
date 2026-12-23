@@ -265,7 +265,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::Close => "閉じる",
         L10nKey::QuitStopServerTitle => "tty7 を終了して tty7 server を停止しますか？",
         L10nKey::QuitStopServerBody => {
-            "tty7 を終了して tty7 server を停止します。シェルで実行中のものはすべて終了します。タブとレイアウトは次回起動時に新しいシェルで開きます。（ウィンドウを閉じるだけならトレイに退避し、シェルは動き続けます）"
+            "tty7 を終了して、このコンピュータの tty7 server を停止します。そのシェルで実行中のものはすべて終了します。タブとレイアウトは次回起動時に新しいシェルで開きます。（ウィンドウを閉じるだけなら、シェルは動き続けます）"
         }
         L10nKey::QuitAndStop => "終了して停止",
         L10nKey::CloseSshConnectionTitle => "この SSH 接続を閉じますか？",
@@ -1526,6 +1526,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ScmStashAll => "すべてスタッシュ",
         L10nKey::ScmNothingToCommit => "コミットするものがありません",
         L10nKey::ScmNetworkBusy => "このリポジトリでは別のネットワーク操作が実行中です",
+        L10nKey::ScmBranchMoved => {
+            "中止しました。リポジトリは現在 {branch} にいます。そのブランチでよければ、もう一度実行してください。"
+        }
         L10nKey::ScmCommitNeedsMessage => "先にコミットメッセージを入力してください",
         L10nKey::ScmDetailFilesFailed => "ファイル一覧を読み込めませんでした",
         L10nKey::ScmTimeNow => "今",

@@ -1148,6 +1148,7 @@ l10n_keys! {
     ScmStashAll,
     ScmNothingToCommit,
     ScmNetworkBusy,
+    ScmBranchMoved,
     ScmCommitNeedsMessage,
     ScmDetailFilesFailed,
     ScmTimeNow,

@@ -87,9 +87,10 @@ pub(crate) struct ScmPanelState {
     /// before it, and the message it carried. Held until HEAD moves, so a
     /// commit a hook rejects leaves the message in the box.
     pub(crate) committing: Option<(RepoKey, HeadState, String)>,
-    /// Whether the next commit rewrites HEAD. Armed from the commit dropdown
-    /// rather than a checkbox row — 260px does not have a row to spare.
-    pub(crate) amend: bool,
+    /// The repository whose next commit rewrites HEAD. Armed from the commit
+    /// dropdown rather than a checkbox row — 260px does not have a row to
+    /// spare — and for that one only: the next commit may be another's.
+    pub(crate) amend: Option<RepoKey>,
     /// Groups the user folded shut, and the ones whose fold state they have
     /// set at all. Both are needed: a group nobody has touched follows the
     /// default for its size (a thousand untracked files start folded), and
@@ -157,6 +158,10 @@ impl ScmPanelState {
     pub(crate) fn forget_root(&mut self, host: HostId, root: &std::path::Path) {
         self.roots
             .retain(|(h, _), (_, held)| !(*h == host && held.as_deref() == Some(root)));
+    }
+
+    pub(crate) fn amends(&self, repo: &RepoKey) -> bool {
+        self.amend.as_ref() == Some(repo)
     }
 
     pub(crate) fn draft(&self, repo: &RepoKey) -> &str {

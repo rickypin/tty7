@@ -28,7 +28,11 @@ pub fn init(cx: &mut App) {
         cx.set_global(BaseBindings(base));
     }
     rebuild_keymap(cx);
-    cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+    // Reached from every place no workspace window answers for: the settings
+    // window, a prompt (it is drawn over the window, not in it), or no window.
+    cx.on_action(|_: &Quit, cx: &mut App| {
+        crate::ui::windows::quit(cx, crate::ui::windows::ServerAtQuit::Stop)
+    });
     // On the app rather than on a window, for the same reason `Quit` is: this
     // is the one action in the table whose whole point is the state where no
     // window is there to dispatch it. `show_tray_icon` is on by default, so
