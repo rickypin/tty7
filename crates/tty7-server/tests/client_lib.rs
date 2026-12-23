@@ -384,10 +384,9 @@ enum Ended {
     StillOpen,
 }
 
+/// How `session` ends. Its reads are bounded by the caller, before the pane is
+/// closed: macOS takes no timeout for a socket whose peer has hung up.
 fn how_it_ends(session: &mut tty7_core::client::PaneSession) -> Ended {
-    session
-        .set_recv_timeout(Some(CLOSE_WITHIN))
-        .expect("bound the stream reads");
     loop {
         match session.recv() {
             Ok(DaemonMsg::Exited { .. }) => return Ended::Exited,
@@ -432,6 +431,11 @@ fn a_pane_closed_by_one_client_ends_the_streams_of_the_others() {
         .spawn(None, size(), Some(interactive_shell()), None, None)
         .expect("spawn a pane as a window does");
     let mut on_window = watch(window.pane_id());
+    for session in [&run, &on_run, &window, &on_window] {
+        session
+            .set_recv_timeout(Some(CLOSE_WITHIN))
+            .expect("bound the stream reads");
+    }
 
     panes.kill(run.pane_id()).expect("close the first pane");
     panes.kill(window.pane_id()).expect("close the second pane");
