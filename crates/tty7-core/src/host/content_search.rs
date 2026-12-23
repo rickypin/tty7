@@ -16,11 +16,14 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
 
 use super::{ContentHit, ContentLimits, ContentQuery, ContentRange, ContentResults};
+use crate::core::gitignore::GitignoreChain;
+use crate::core::regular_file;
 
 /// How much of a file is inspected for a NUL byte before deciding it is
 /// binary — the same sniff git and ripgrep use.
@@ -136,39 +139,53 @@ fn distinct_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn walker(root: &Path, show_hidden: bool) -> ignore::Walk {
+    // The tree's own rules rather than the walker's: the walker opens whatever
+    // is called `.gitignore`, a pipe or a device included.
+    let rules = Mutex::new(GitignoreChain::default());
+    let top = root.to_path_buf();
     let mut b = ignore::WalkBuilder::new(root);
     b.standard_filters(false)
-        .hidden(!show_hidden)
-        .git_ignore(!show_hidden)
-        // A plain folder's `.gitignore` counts too, as it does in the tree.
-        .require_git(false)
         .parents(false)
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b))
-        // `.git` is never the project's content, even with hidden files on:
-        // the name search marks it ignored on the same grounds.
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(move |e| {
+            // `.git` is never the project's content, even with hidden files
+            // on: the name search marks it ignored on the same grounds.
+            if e.file_name() == ".git" {
+                return false;
+            }
+            if show_hidden {
+                return true;
+            }
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            let mut rules = rules.lock().unwrap_or_else(|e| e.into_inner());
+            match rules.verdict(e.path(), is_dir, &top) {
+                Some(ignored) => !ignored,
+                None => !is_hidden(e),
+            }
+        });
     b.build()
+}
+
+fn is_hidden(e: &ignore::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if e.metadata()
+            .is_ok_and(|md| md.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        {
+            return true;
+        }
+    }
+    e.file_name().as_encoded_bytes().starts_with(b".")
 }
 
 /// The file as text, or `None` for a file to step past: unreadable, over the
 /// size cap, or binary. Bytes that are not UTF-8 are replaced rather than
 /// losing the whole file to one Latin-1 comment.
 fn read_text(path: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > max_bytes {
-        return None;
-    }
-    // Read through the cap rather than trusting the size just seen: a log
-    // that grows between the two would otherwise be read whole.
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > max_bytes {
-        return None;
-    }
+    let bytes = regular_file::read(path, max_bytes).ok()?;
     if is_binary(&bytes) {
         return None;
     }

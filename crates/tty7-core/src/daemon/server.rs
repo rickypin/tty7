@@ -5,7 +5,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::daemon::pane::DaemonPane;
-use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind};
+use crate::daemon::protocol::{
+    ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind, write_frame,
+};
 use crate::daemon::ssh::SshConnection;
 use crate::daemon::transport::{self, Stream};
 
@@ -139,6 +141,39 @@ impl Registry {
     /// broken pane says what it last was ([`DaemonPane::info`]).
     fn list(&self) -> Vec<crate::daemon::protocol::PaneInfo> {
         self.all().iter().map(|pane| pane.info()).collect()
+    }
+
+    /// The directory a client means by `asked`. For a name that is not UTF-8
+    /// a client only has the text it was sent ([`DaemonMsg::Cwd`]), which
+    /// names nothing on disk, so the name itself is looked for among the
+    /// panes, one of which the client had the text from. Two directories that
+    /// share a text cannot be told apart, and neither is taken for the one
+    /// meant: the pane then starts where one with a missing directory does.
+    fn directory_meant(&self, asked: std::path::PathBuf) -> std::path::PathBuf {
+        let is_copy = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+        if !asked.to_str().is_some_and(is_copy) || asked.is_dir() {
+            return asked;
+        }
+        let mut meant: Vec<_> = self
+            .all()
+            .iter()
+            .filter_map(|pane| pane.local_cwd())
+            .filter(|cwd| cwd.to_str().is_none() && asked.as_os_str() == &*cwd.to_string_lossy())
+            .filter(|cwd| cwd.is_dir())
+            .collect();
+        meant.sort_unstable();
+        meant.dedup();
+        match meant.len() {
+            1 => meant.remove(0),
+            found => {
+                log::info!(
+                    "{} is the text of a name that is not UTF-8; {found} directories of open \
+                     panes read like it, so none is taken for it",
+                    asked.display()
+                );
+                asked
+            }
+        }
     }
 }
 
@@ -917,7 +952,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
 
     // Held until this returns: see `Crossing`.
     let Crossing {
-        carried,
+        staged,
         pinned: _pinned,
     } = match ready_crossing(registry) {
         Ok(crossing) => crossing,
@@ -941,7 +976,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
 
     let failed = crate::daemon::handoff::take_over(
         exe,
-        carried,
+        staged,
         registry.alloc_id(),
         crate::daemon::singleton::held_fd(),
     );
@@ -951,14 +986,14 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     failed
 }
 
-/// What a handoff carries across: each pane's state, and the panes
-/// themselves, held until the exec. The blob names a pane's terminal and its
-/// shell by number; a pane closed in between would otherwise give both up,
-/// and the numbers could be handed to another terminal or process before
-/// the new image takes them for the pane's.
+/// What a handoff carries across: the panes' state, written down, and the
+/// panes themselves, held until the exec. The blob names a pane's terminal
+/// and its shell by number; a pane closed in between would otherwise give
+/// both up, and the numbers could be handed to another terminal or process
+/// before the new image takes them for the pane's.
 #[cfg(unix)]
 struct Crossing {
-    carried: Vec<crate::daemon::pane::Carried>,
+    staged: crate::daemon::handoff::Staged,
     pinned: Vec<Arc<DaemonPane>>,
 }
 
@@ -970,21 +1005,23 @@ struct Crossing {
 /// native-SSH pane listed ahead of a broken one was hung up, and the handoff
 /// then panicked on the broken one, leaving the daemon on its old build.
 ///
+/// What crosses is written down before any pane is closed, too, for the same
+/// reason: that can fail, on a full disk for one, and a failure after it left
+/// the native-SSH panes hung up for a handoff that never happened.
+///
 /// The panes asked are those open when this starts: one opened after it is
 /// neither carried nor closed, and the exec ends it.
 #[cfg(unix)]
 fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
-    let mut crossing = Crossing {
-        carried: Vec::new(),
-        pinned: Vec::new(),
-    };
+    let mut crossing = Vec::new();
+    let mut pinned = Vec::new();
     let mut closing = Vec::new();
     let mut broken = Vec::new();
     for pane in registry.all() {
         match pane.carry() {
             Ok(Some(carried)) => {
-                crossing.carried.push(carried);
-                crossing.pinned.push(pane);
+                crossing.push(carried);
+                pinned.push(pane);
             }
             Ok(None) => closing.push(pane.id),
             Err(why) => broken.push((pane.id, why)),
@@ -1002,6 +1039,8 @@ fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
             ids.join(" ")
         ));
     }
+    let staged = crate::daemon::handoff::stage(&crossing)
+        .map_err(|e| format!("could not stage the handoff: {e}"))?;
     for id in closing {
         // A native-SSH pane's session is cipher state in this process's
         // memory; the socket would cross and nothing able to speak on it
@@ -1010,7 +1049,7 @@ fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
         log::info!("pane {id} cannot cross a handoff; closing it");
         kill_pane(registry, id);
     }
-    Ok(crossing)
+    Ok(Crossing { staged, pinned })
 }
 
 #[cfg(not(unix))]
@@ -1257,6 +1296,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             allow_remote_clipboard_write,
             may_stall,
         } => {
+            let cwd = cwd.map(|asked| registry.directory_meant(asked));
             let id = registry.alloc_id();
             let predecessor = restore.as_ref().map(|r| r.pane_id);
             let replaced = predecessor.filter(|dead| takes_the_place_of(&registry, *dead));
@@ -2065,7 +2105,16 @@ pub(crate) fn spawn_writer(
                     msg
                 };
                 let drained = crate::daemon::pane::gated_len(&msg);
-                let written = msg.encode(&mut write_stream);
+                let (kind, payload) = match msg.to_frame() {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        // Nothing of it went out, so the next one can.
+                        log::warn!("pane {pane_id}: left out a message to a client: {e}");
+                        gate.sub(drained);
+                        continue;
+                    }
+                };
+                let written = write_frame(&mut write_stream, kind, &payload);
                 gate.sub(drained);
                 if let Err(e) = written {
                     // Part of a frame may have gone out, so nothing more can
@@ -2173,12 +2222,18 @@ mod tests {
     /// directory the scrollback tests pin.
     #[cfg(unix)]
     fn cat_pane(id: u64) -> Arc<DaemonPane> {
+        cat_pane_in(id, std::path::PathBuf::from("/"))
+    }
+
+    /// [`cat_pane`] whose shell runs in `cwd`.
+    #[cfg(unix)]
+    fn cat_pane_in(id: u64, cwd: std::path::PathBuf) -> Arc<DaemonPane> {
         let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::core::config::set_config_dir(dir);
         DaemonPane::spawn(
             id,
-            Some(std::path::PathBuf::from("/")),
+            Some(cwd),
             crate::daemon::protocol::WinSize {
                 cols: 80,
                 rows: 24,
@@ -2305,6 +2360,159 @@ mod tests {
             .collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![busy_id, other_id]);
+        reg.drain_and_kill();
+    }
+
+    /// A directory whose name is not UTF-8, as an old archive leaves behind.
+    /// Linux only: APFS refuses such a name.
+    #[cfg(target_os = "linux")]
+    fn directory_named(parent: &std::path::Path, name: &[u8]) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = parent.join(std::ffi::OsStr::from_bytes(name));
+        std::fs::create_dir(&dir).expect("a directory whose name is not UTF-8");
+        assert!(dir.to_str().is_none());
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_text(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.to_string_lossy().into_owned().into()
+    }
+
+    /// A pane in a directory whose name is not UTF-8 is listed with the
+    /// others, and a client on it sees the replay through and what the pane
+    /// prints after it, each time it attaches. Before, the list failed for
+    /// every pane, and the pane's client lost its connection at the replay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pane_in_a_directory_that_is_not_utf8_is_served_like_any_other() {
+        let (odd_id, plain_id) = (90_801, 90_802);
+        let parent = tempfile::tempdir().unwrap();
+        let odd = directory_named(parent.path(), b"d\xff");
+        let reg = Arc::new(Registry::new());
+        reg.insert(cat_pane_in(odd_id, odd.clone()));
+        reg.insert(cat_pane(plain_id));
+
+        let mut listed: Vec<_> = match ask(&reg, ClientMsg::List) {
+            Some(DaemonMsg::PaneList(panes)) => {
+                panes.into_iter().map(|p| (p.pane_id, p.cwd)).collect()
+            }
+            other => panic!("expected the pane list, got {other:?}"),
+        };
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            [
+                (odd_id, Some(as_text(&odd))),
+                (plain_id, Some(std::path::PathBuf::from("/")))
+            ]
+        );
+
+        for typed in ["first", "again"] {
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let served = {
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_conn(server, reg);
+                })
+            };
+            ClientMsg::Attach {
+                pane_id: odd_id,
+                size: crate::daemon::protocol::WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                allow_remote_clipboard_write: false,
+            }
+            .encode(&mut client)
+            .unwrap();
+            let mut next = |what: &str| {
+                DaemonMsg::read(&mut client)
+                    .unwrap_or_else(|e| panic!("{typed}: the connection ended before {what}: {e}"))
+            };
+            loop {
+                if let DaemonMsg::Cwd(cwd) = next("the replay named the directory") {
+                    assert_eq!(cwd, as_text(&odd));
+                    break;
+                }
+            }
+            reg.get(odd_id)
+                .unwrap()
+                .queue_input(format!("{typed}\n").as_bytes())
+                .unwrap();
+            let mut printed = String::new();
+            while !printed.contains(typed) {
+                if let DaemonMsg::Output(bytes) = next("the pane's output") {
+                    printed.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            drop(client);
+            served.join().unwrap();
+        }
+        reg.drain_and_kill();
+    }
+
+    /// A client knows a pane's directory by the text it was sent, which for a
+    /// name that is not UTF-8 names nothing on disk. A pane it opens there
+    /// starts in the directory itself while a pane is in it, and not in one
+    /// that merely reads the same: with a pane in each of two such
+    /// directories, it starts where a missing directory would have put it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pane_opened_by_a_directorys_text_starts_in_the_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let odd = directory_named(parent.path(), b"d\xff");
+        let twin = directory_named(parent.path(), b"d\xfe");
+        assert_eq!(as_text(&odd), as_text(&twin));
+        let reg = Arc::new(Registry::new());
+        reg.next_id
+            .store(90_811, std::sync::atomic::Ordering::Relaxed);
+        reg.insert(cat_pane_in(90_810, odd.clone()));
+
+        let open = |cwd: std::path::PathBuf| {
+            let spawn = ClientMsg::Spawn {
+                cwd: Some(cwd),
+                size: crate::daemon::protocol::WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                shell: Some(crate::daemon::protocol::ShellSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exec cat".into()],
+                    args_are_tty7_defaults: false,
+                }),
+                owner: Some("workspace".into()),
+                workspace: None,
+                restore: None,
+                allow_remote_clipboard_write: false,
+                may_stall: false,
+            };
+            let Some(DaemonMsg::Spawned { pane_id }) = ask(&reg, spawn) else {
+                panic!("the pane did not open");
+            };
+            let pane = reg.get(pane_id).expect("an owned pane outlives its client");
+            let shell = pane.shell_pid_for_test().expect("a shell pid");
+            std::fs::read_link(format!("/proc/{shell}/cwd")).expect("the shell's directory")
+        };
+        let odd = std::fs::canonicalize(&odd).unwrap();
+        let twin = std::fs::canonicalize(&twin).unwrap();
+        assert_eq!(open(as_text(&odd)), odd);
+        assert_eq!(
+            open(twin.clone()),
+            twin,
+            "a client that has the name itself needs no pane there"
+        );
+
+        // A pane is in each of them now.
+        let landed = open(as_text(&odd));
+        assert!(landed != odd && landed != twin, "guessed {landed:?}");
         reg.drain_and_kill();
     }
 
@@ -2777,13 +2985,8 @@ mod tests {
         kill_pane(&reg, bare_broken_id);
         let crossing =
             ready_crossing(&reg).expect("with the broken panes closed, the handoff goes ahead");
-        let carried: Vec<(u64, i32)> = crossing
-            .carried
-            .iter()
-            .map(|c| (c.id, c.master_fd))
-            .collect();
         assert_eq!(
-            carried,
+            crossing.staged.panes,
             [(poisoned_id, poisoned_fd)],
             "a poisoned terminal lock still crosses, with its own terminal"
         );
@@ -2797,6 +3000,50 @@ mod tests {
         }
         assert!(reg.get(poisoned_id).is_some());
         drop(terminals);
+    }
+
+    /// A handoff whose state cannot be written down is refused with every pane
+    /// still open. Before, it was written down only once the panes that cannot
+    /// cross had been hung up, so a native-SSH session was lost to a handoff
+    /// that never happened.
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_that_cannot_be_staged_closes_nothing() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (unwritable_id, closable_id) = (90_721, 90_722);
+        let reg = Registry::new();
+        let unwritable = cat_pane(unwritable_id);
+        let closable = cat_pane(closable_id);
+        // What a handoff closes, as it does a native-SSH pane.
+        let terminal = closable.uncarriable_for_test();
+        unwritable
+            .apply_reported_agent_event(crate::core::cli_agent::AgentEvent {
+                cwd: Some(std::ffi::OsStr::from_bytes(b"/d\xff").into()),
+                ..crate::core::cli_agent::parse_agent_event_body(
+                    br#"{"v":1,"agent":"codex","event":"prompt-submit","session_id":"s"}"#,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        reg.insert(unwritable.clone());
+        reg.insert(closable.clone());
+
+        let why = ready_crossing(&reg)
+            .err()
+            .expect("what cannot be written down refuses the handoff");
+        assert!(why.contains("could not stage the handoff"), "{why}");
+        for id in [unwritable_id, closable_id] {
+            assert!(
+                reg.get(id).is_some(),
+                "pane {id} closed by a refused handoff"
+            );
+        }
+        assert!(closable.alive());
+
+        kill_pane(&reg, unwritable_id);
+        ready_crossing(&reg).expect("without that pane the handoff goes ahead");
+        assert!(reg.get(closable_id).is_none(), "closed by the handoff");
+        drop(terminal);
     }
 
     /// An agent hook's report while a pane is broken. A shared Codex server's
@@ -3478,6 +3725,37 @@ mod tests {
             );
             writer.join().unwrap();
             drop(tx);
+        }
+
+        /// A message that cannot be encoded has put nothing on the stream, so
+        /// it is left out and the stream goes on. Before, it ended the
+        /// client's connection, and each one after it at the replay.
+        #[test]
+        fn a_message_that_cannot_be_encoded_does_not_end_the_stream() {
+            use std::os::unix::ffi::OsStrExt as _;
+            let (tx, rx) = mpsc::channel::<DaemonMsg>();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let gate = Arc::new(crate::daemon::pane::OutputGate::new());
+            let writer = spawn_writer(0, rx, server, gate);
+            let unencodable =
+                DaemonMsg::AgentStatus(Some(crate::core::cli_agent::AgentSessionState {
+                    cwd: Some(std::ffi::OsStr::from_bytes(b"/d\xff").into()),
+                    ..Default::default()
+                }));
+            assert!(unencodable.encode(&mut Vec::new()).is_err());
+            tx.send(DaemonMsg::Output(b"before".to_vec())).unwrap();
+            tx.send(unencodable).unwrap();
+            tx.send(DaemonMsg::Output(b"after".to_vec())).unwrap();
+            drop(tx);
+            assert_eq!(
+                DaemonMsg::read(&mut client).unwrap(),
+                DaemonMsg::Output(b"before".to_vec())
+            );
+            assert_eq!(
+                DaemonMsg::read(&mut client).unwrap(),
+                DaemonMsg::Output(b"after".to_vec())
+            );
+            writer.join().unwrap();
         }
 
         #[test]

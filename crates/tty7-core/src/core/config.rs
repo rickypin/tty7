@@ -1488,12 +1488,39 @@ fn quarantine_path(path: &std::path::Path) -> PathBuf {
         .unwrap_or(base)
 }
 
+/// Replaces the file at `path` in one step. A new file gets the mode the umask
+/// gives it; one that was there keeps its own.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, false)
 }
 
+/// [`write_atomic`] for what only the user may read: 0600, whatever the file
+/// had before.
 pub fn write_atomic_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, true)
+}
+
+/// Counts the temp files of [`write_atomic_mode`], so that no two of its writes
+/// share one.
+static TEMP_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The temp file a write to `path` goes through, the `n`th of this process.
+/// Named after `path`, but not after all of a long name: the file system takes
+/// 255 bytes at most, and a file with a name that long has to be saved too. A
+/// hash stands in for the rest, since a pid tells processes apart on one
+/// machine only, and a directory can be shared by several.
+fn temp_file_for(path: &std::path::Path, n: u64) -> PathBuf {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let name = match name.len() {
+        ..=200 => name.to_string(),
+        _ => format!(
+            "{}{:016x}",
+            &name[..name.floor_char_boundary(184)],
+            crate::host::fnv1a64(name.as_bytes())
+        ),
+    };
+    dir.join(format!(".{name}.tmp.{}.{n}", std::process::id()))
 }
 
 fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
@@ -1503,17 +1530,22 @@ fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std
     // stop syncing. Write next to (and rename over) the file it points at.
     let resolved = resolve_symlinks(path);
     let path = resolved.as_path();
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        std::process::id()
-    ));
-    {
+    let n = TEMP_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = temp_file_for(path, n);
+    // One that is there already was left by a process that had this pid and
+    // died. It is not written into: it has the mode it was left with.
+    let _ = std::fs::remove_file(&tmp);
+    // The rename swaps in a new file, so whatever mode the old one had is lost
+    // unless the new one is given it.
+    #[cfg(unix)]
+    let replaced = std::fs::metadata(path)
+        .ok()
+        .filter(|md| md.is_file() && !private);
+    let written = (|| {
         let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).truncate(true);
+        open.write(true).create_new(true);
         #[cfg(unix)]
-        if private {
+        if private || replaced.is_some() {
             use std::os::unix::fs::OpenOptionsExt as _;
             open.mode(0o600);
         }
@@ -1522,15 +1554,37 @@ fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std
         let mut f = open.open(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
-        let _ = f.sync_all();
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
+        #[cfg(unix)]
+        if let Some(md) = &replaced {
+            take_access(&f, md);
         }
+        let _ = f.sync_all();
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    written
+}
+
+/// Gives `f`, created 0600, the mode of the file it is about to replace.
+///
+/// Best effort: on a filesystem that refuses, `f` stays closed to others, and
+/// that is no reason to lose the save.
+#[cfg(unix)]
+fn take_access(f: &std::fs::File, replaced: &std::fs::Metadata) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    // SAFETY: `geteuid` takes nothing, touches no memory and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    // Root saving a user's file: 0600 on a file that now belongs to root would
+    // lock its owner out.
+    if replaced.uid() != euid {
+        let _ = std::os::unix::fs::fchown(f, Some(replaced.uid()), Some(replaced.gid()));
+    }
+    // Without the set-id bits, which writing to a file takes away as well.
+    let mode = replaced.mode() & 0o777;
+    let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
 }
 
 /// Follows `path` through any chain of symlinks to the file it finally names,
@@ -2465,6 +2519,111 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftover.is_empty(), "temp file should be renamed away");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_mode_of_the_file_it_replaces() {
+        let dir = TestDir::new("atomic-mode");
+        let target = dir.path().join("settings.json");
+        let link = dir.path().join("link.json");
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // One nobody else may read, one that is a script, and one its owner
+        // cannot write in place.
+        for kept in [0o600, 0o755, 0o444] {
+            for path in [&target, &link] {
+                set_mode(&target, kept);
+                write_atomic(path, b"new").unwrap();
+                assert_eq!(std::fs::read(&target).unwrap(), b"new");
+                assert_eq!(mode(&target), kept, "{kept:o} became {:o}", mode(&target));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_takes_nothing_from_a_temp_file_somebody_left() {
+        let dir = TestDir::new("atomic-left");
+        let target = dir.path().join("servers.json");
+        for (left, private) in [(0o644, true), (0o444, false)] {
+            let next = TEMP_FILES.load(std::sync::atomic::Ordering::Relaxed);
+            // Other tests of this process may write meanwhile.
+            for n in next..next + 100 {
+                let tmp = temp_file_for(&target, n);
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(&tmp, b"left").unwrap();
+                set_mode(&tmp, left);
+            }
+            write_atomic_mode(&target, b"new", private).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert_eq!(mode(&target), 0o600, "left with {left:o}");
+        }
+    }
+
+    #[test]
+    fn write_atomic_takes_a_name_as_long_as_there_can_be() {
+        let dir = TestDir::new("atomic-long");
+        let mut temp_files = std::collections::HashSet::new();
+        let long = "a".repeat(254);
+        for name in [
+            format!("{long}a"),
+            format!("{long}b"),
+            "é".repeat(127),
+            format!("a{}", "é".repeat(127)),
+        ] {
+            let target = dir.path().join(name);
+            write_atomic(&target, b"new").unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert!(temp_files.insert(temp_file_for(&target, 0)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_leaves_nothing_behind_when_it_fails() {
+        let dir = TestDir::new("atomic-fails");
+        // A directory with something in it cannot be renamed over.
+        let target = dir.path().join("taken");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("file"), b"").unwrap();
+        assert!(write_atomic(&target, b"new").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_leaves_the_mode_of_a_new_file_to_the_umask() {
+        let dir = TestDir::new("atomic-new");
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        let target = dir.path().join("data.json");
+        write_atomic(&target, b"first").unwrap();
+        assert_eq!(mode(&target), mode(&plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_private_is_private_whatever_was_there() {
+        let dir = TestDir::new("atomic-private");
+        let target = dir.path().join("servers.json");
+        write_atomic_private(&target, b"first").unwrap();
+        assert_eq!(mode(&target), 0o600);
+        set_mode(&target, 0o644);
+        write_atomic_private(&target, b"second").unwrap();
+        assert_eq!(mode(&target), 0o600);
     }
 
     #[test]
