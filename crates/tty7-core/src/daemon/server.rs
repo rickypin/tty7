@@ -987,6 +987,14 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
+    // A pane somebody is closing right now is in neither image's hands: this
+    // one stops at the exec, and the new one is not told of it. Waited for
+    // while this is not a handoff yet, since the wait can take seconds: a
+    // SIGTERM that comes meanwhile is acted on at once. And before the panes
+    // are asked (`ready_crossing`), so that one opened during the wait is
+    // carried like the others.
+    registry.await_leaving();
+
     // Before anything is closed: a stop running beside this would leave the
     // new image adopting panes it had already hung up. Held until this
     // returns, which is only when the exec did not happen. From here a
@@ -1071,15 +1079,11 @@ struct Crossing {
 /// native-SSH pane listed ahead of a broken one was hung up, and the handoff
 /// then panicked on the broken one, leaving the daemon on its old build.
 ///
-/// A pane somebody is closing right now is in neither image's hands: this one
-/// stops at the exec, and the new one is not told of it. So those are waited
-/// for, and before the panes are asked: the wait can take seconds, and the
-/// panes asked are those open at that moment. One opened later is neither
+/// The panes asked are those open at that moment. One opened later is neither
 /// carried nor closed, and the exec ends it; one whose close begins later is
 /// carried, and the exec cuts its close short.
 #[cfg(unix)]
 fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
-    registry.await_leaving();
     let mut crossing = Crossing {
         carried: Vec::new(),
         pinned: Vec::new(),
@@ -2685,36 +2689,44 @@ mod tests {
         assert_eq!(heard(&on_pane.observer), Heard::Eof);
     }
 
-    /// A handoff waits for the panes being closed before it looks at the ones
-    /// it takes along. A pane opened during the wait would otherwise be in
-    /// neither image, and end with the exec.
+    /// A handoff waits for a pane that is being closed before it is one, so a
+    /// SIGTERM that comes meanwhile need not wait for it too; and it looks at
+    /// the panes after the wait, so one opened meanwhile is not left out.
     #[cfg(unix)]
     #[test]
-    fn a_pane_opened_while_a_handoff_waits_for_a_close_is_carried() {
+    fn a_handoff_waits_for_a_close_before_it_begins_and_looks_at_the_panes_after() {
         let reg = Arc::new(Registry::new());
-        let (closing_id, opened_id) = (90_891, 90_892);
+        let (closing_id, open_id, opened_id) = (90_891, 90_892, 90_893);
         reg.insert(cat_pane(closing_id));
         let closing = reg.remove(closing_id).expect("the pane");
-        let readying = std::thread::spawn({
+        // Broken, both of them: a handoff that gets as far as looking at the
+        // panes is refused, and says which ones it saw.
+        let broken = |id| {
+            let pane = cat_pane(id);
+            pane.break_for_test();
+            pane
+        };
+        reg.insert(broken(open_id));
+        let handing_over = std::thread::spawn({
             let reg = reg.clone();
-            move || {
-                let crossing = ready_crossing(&reg).expect("the handoff goes ahead");
-                crossing
-                    .carried
-                    .iter()
-                    .map(|pane| pane.id)
-                    .collect::<Vec<_>>()
-            }
+            move || hand_over(&reg, std::path::Path::new("/bin/sh")).to_string()
         });
         // Time enough to get to the wait. Too little only makes this pass
         // without having tried anything.
         std::thread::sleep(std::time::Duration::from_millis(200));
-        reg.insert(cat_pane(opened_id));
+        let under_way = crate::daemon::ending::begin_handoff().err();
+        let refused_early = handing_over.is_finished();
+        reg.insert(broken(opened_id));
         closing.close();
         drop(closing);
 
-        let carried = readying.join().expect("the handoff");
-        assert_eq!(carried, [opened_id]);
+        let why = handing_over.join().expect("the handoff");
+        assert_eq!(under_way, None, "the wait is part of the handoff");
+        assert!(!refused_early, "the handoff did not wait: {why}");
+        assert!(
+            why.contains(&format!("tty7 pane close %{open_id} %{opened_id}")),
+            "{why}"
+        );
         reg.drain_and_kill();
     }
 
