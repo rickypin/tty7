@@ -114,6 +114,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// As in git, for which a pattern is bytes.
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_rules() {
+        let root = scratch("bytes");
+        std::fs::write(root.join(".gitignore"), b"caf\xe9\n*.log\n").unwrap();
+
+        let mut chain = GitignoreChain::default();
+        assert!(chain.is_ignored(&root.join("a.log"), false, &root));
+        assert!(!chain.is_ignored(&root.join("cafe"), false, &root));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn directory_only_patterns_need_is_dir() {
         let root = scratch("dironly");
