@@ -6,6 +6,7 @@ use gpui_component::{ActiveTheme as _, WindowExt as _};
 
 use crate::core::cli_agent::CLIAgent;
 use crate::core::config::Config;
+use crate::core::shell_quote::types_as_written;
 use crate::core::worktree::{
     Blockers, ManagedWorktree, NewWorktree, WorktreeDefaults, WorktreeRequest, setup,
 };
@@ -32,12 +33,6 @@ pub(crate) struct WorktreePrompt {
     setup_hint: Option<&'static str>,
     busy: bool,
     _subs: Vec<Subscription>,
-}
-
-/// What the new worktree's first pane was asked to start.
-struct Start {
-    agent: Option<CLIAgent>,
-    task: String,
 }
 
 /// A created worktree, and the setup script its checkout carries.
@@ -178,10 +173,20 @@ impl Tty7App {
                 base
             },
         };
-        let start = Start {
-            agent: p.agent.map(|i| p.agents[i]),
-            task: p.task.read(cx).value().to_string(),
-        };
+        // The agent's part of the line the first pane is given. Composed here,
+        // once: what is typed later has to be what was checked, also when the
+        // agent's launch command is changed in the settings meanwhile.
+        let agent = p.agent.map(|i| {
+            setup::agent_line(
+                p.agents[i],
+                &p.task.read(cx).value(),
+                &cx.global::<Config>().agent_launch,
+            )
+        });
+        if !agent.as_deref().is_none_or(types_as_written) {
+            window.push_notification(t(L10nKey::AppControlCharacterNotTyped), cx);
+            return;
+        }
         let p = self.worktree_prompt.as_mut().expect("checked above");
         p.busy = true;
         let cwd = p.cwd.clone();
@@ -205,7 +210,7 @@ impl Tty7App {
             move |this, result, window, cx| match result {
                 Ok(created) => {
                     this.worktree_prompt = None;
-                    this.start_worktree(host_id, created, start, window, cx);
+                    this.start_worktree(host_id, created, agent, window, cx);
                 }
                 Err(e) => {
                     if let Some(p) = this.worktree_prompt.as_mut() {
@@ -230,7 +235,7 @@ impl Tty7App {
         &mut self,
         host: HostId,
         created: Created,
-        start: Start,
+        agent: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -248,9 +253,6 @@ impl Tty7App {
                 cx,
             );
         }
-        let agent = start
-            .agent
-            .map(|a| setup::agent_line(a, &start.task, &cx.global::<Config>().agent_launch));
         let Some((script, env)) = setup else {
             let line = setup::launch_line(&wt.path, None, agent);
             self.open_worktree_tab(wt, line, window, cx);
@@ -551,5 +553,46 @@ mod tests {
             assert!(kept.contains("vendor/own (a git"), "{kept}");
             assert!(!kept.contains('{'), "{kept}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gpui_tests {
+    use super::*;
+    use crate::ui::app::test_window;
+
+    /// The agent's line is typed, so a task the line editor would act on is
+    /// turned down while the dialog is still open, before there is a worktree.
+    #[gpui::test]
+    fn a_task_that_cannot_be_typed_keeps_the_dialog_open(cx: &mut gpui::TestAppContext) {
+        let (app, mut vcx) = test_window::harness(cx);
+        let dir = tempfile::tempdir().unwrap();
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_worktree_prompt(
+                tty7_core::host::local::LocalHost::new(),
+                dir.path().to_path_buf(),
+                WorktreeDefaults {
+                    name: "quiet-otter".into(),
+                    base: "HEAD".into(),
+                    dir: dir.path().join(".tty7/worktrees"),
+                    has_setup: false,
+                    setup_hint: None,
+                },
+                window,
+                cx,
+            );
+            let p = app.worktree_prompt.as_mut().unwrap();
+            p.agents = vec![CLIAgent::Claude];
+            p.agent = Some(0);
+            let task = p.task.clone();
+            task.update(cx, |state, cx| state.set_value("a\tb", window, cx));
+            app.submit_worktree_prompt(window, cx);
+            assert!(!app.worktree_prompt.as_ref().unwrap().busy);
+            assert_eq!(window.notifications(cx).len(), 1, "and says why");
+
+            task.update(cx, |state, cx| state.set_value("a b", window, cx));
+            app.submit_worktree_prompt(window, cx);
+            assert!(app.worktree_prompt.as_ref().unwrap().busy);
+        });
     }
 }

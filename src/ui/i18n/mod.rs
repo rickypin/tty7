@@ -1724,6 +1724,7 @@ l10n_keys! {
     AppWorktreeSetupSkip,
     AppWorktreeNotCarried,
     AppWorktreeRemovedBranchKept,
+    AppControlCharacterNotTyped,
     AppPaneNoCodingAgent,
     AppForkNoCommand,
     AppForkLocalOnly,

@@ -3093,13 +3093,18 @@ impl Tty7App {
                 continue;
             }
             // Only files on the window's own machine: an SFTP buffer's host
-            // is a connection that will not exist next launch.
+            // is a connection that will not exist next launch. And only names
+            // that are UTF-8: the record is one JSON document, and one that
+            // is not would leave every tab's files unwritten.
             let group = |ids: &[BufferId], front: usize| -> (Vec<PathBuf>, usize) {
                 let mut files = Vec::new();
                 let mut active = 0;
                 for (pos, id) in ids.iter().enumerate() {
                     let Some(f) = self.buffer(*id) else { continue };
-                    if f.untitled.is_some() || f.host.id() != spawn_host {
+                    if f.untitled.is_some()
+                        || f.host.id() != spawn_host
+                        || f.path.to_str().is_none()
+                    {
                         continue;
                     }
                     if pos == front {

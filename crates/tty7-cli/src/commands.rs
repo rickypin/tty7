@@ -1217,15 +1217,28 @@ fn worktree_new(args: WorktreeNew, ctx: &Context, backend: &mut dyn Backend) -> 
         name,
         base: args.from.unwrap_or(defaults.base),
     };
+    let overrides = tty7_core::core::config::Config::load().agent_launch;
+    let agent_line =
+        agent.map(|a| setup::agent_line(a, args.task.as_deref().unwrap_or(""), &overrides));
+    // Typed at the new tab's prompt, so the rule is `exec`'s, except that the
+    // task may have several lines: it is quoted, and a line break inside quotes
+    // continues the line.
+    if !agent_line
+        .as_deref()
+        .is_none_or(tty7_core::core::shell_quote::types_as_written)
+    {
+        bail!(
+            "the agent's command is typed at the shell's prompt, and this one holds a control \
+             character (a tab, an escape) the line editor would act on — put the text in a file \
+             and point the task at it"
+        );
+    }
     let wt = worktree::create(&*host, &repo, &req).map_err(anyhow::Error::msg)?;
 
     let setup = (!args.no_setup && cfg!(unix))
         .then(|| setup::find(&*host, &wt.path))
         .flatten()
         .zip(setup::env(&*host, &wt.main_root, &wt.path));
-    let overrides = tty7_core::core::config::Config::load().agent_launch;
-    let agent_line =
-        agent.map(|a| setup::agent_line(a, args.task.as_deref().unwrap_or(""), &overrides));
     let line = setup::launch_line(
         &wt.path,
         setup

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use crate::core::regular_file;
 use crate::host::Host;
 
 pub const FILE: &str = ".worktreeinclude";
@@ -277,6 +278,7 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
+    regular_file::refuse_special(src, &meta)?;
     std::fs::copy(src, dst).map(|_| ())
 }
 
@@ -338,5 +340,21 @@ mod tests {
             "a".into(),
         ]);
         assert_eq!(got, vec!["a", "ab", "c/d"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_instead_of_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("pipe"), dir.path().join("copy"));
+        let made = std::process::Command::new("mkfifo").arg(&src).status();
+        assert!(made.unwrap().success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(copy_tree(&src, &dst)));
+        let copied = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the copy waited for somebody to write to the pipe");
+        assert_eq!(copied.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 }

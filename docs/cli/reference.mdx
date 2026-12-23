@@ -466,10 +466,12 @@ tty7 worktree new --agent claude --task "fix the flaky login test"
 `new` prints the path first, so `cd "$(tty7 worktree new | head -1)"` works.
 Setup runs unless `--no-setup`: the GUI asks before running a repo's script for
 the first time, but anyone who can run this command can already run the script
-by hand. `rm` refuses while a pane is still working inside the checkout; pass
-`--close-panes` to close them first. It refuses over uncommitted changes unless
-`--force`, and over [work a snapshot cannot hold](/git/worktrees#removing-one)
-even then.
+by hand. The line that starts the agent is typed into the new tab's shell, so
+`--task` can have several lines but no tab or other control character; `new`
+refuses one before it creates anything. `rm` refuses while a pane is still
+working inside the checkout; pass `--close-panes` to close them first. It
+refuses over uncommitted changes unless `--force`, and over
+[work a snapshot cannot hold](/git/worktrees#removing-one) even then.
 
 ## `pane` — panes
 

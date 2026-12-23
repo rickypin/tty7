@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -156,7 +157,8 @@ pub fn ssh_option_takes_value(flag: char) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneInfo {
     pub pane_id: u64,
-    #[serde(default)]
+    /// Reaches a client as text, like [`DaemonMsg::Cwd`].
+    #[serde(default, serialize_with = "path_text")]
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub title: String,
@@ -1050,6 +1052,11 @@ pub enum DaemonMsg {
     /// A completed OSC 5522 clipboard write. The daemon strips the control
     /// sequence from replay; the GUI decides whether it may touch the clipboard.
     ClipboardWrite(Vec<u8>),
+    /// The directory the pane is in. The frame has room for its text and
+    /// nothing else, so a client is told the lossy copy of a name that is not
+    /// UTF-8, which names nothing on the pane's machine. Sent back as the
+    /// `cwd` of a [`ClientMsg::Spawn`], it is taken for the directory it is a
+    /// copy of (`Registry::directory_meant` in `daemon::server`).
     Cwd(PathBuf),
     Prompt {
         active: bool,
@@ -1171,14 +1178,19 @@ mod kind {
     pub const AGENT_DECISION: u8 = 64;
 }
 
-pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
-    let len = payload.len();
+fn fits_a_frame(len: usize) -> io::Result<()> {
     if len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame payload exceeds MAX_FRAME",
         ));
     }
+    Ok(())
+}
+
+pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let len = payload.len();
+    fits_a_frame(len)?;
     // One write, not three. The pane socket is a loopback `TcpStream` with
     // `TCP_NODELAY` set, so three `write_all`s put the length, the kind and the
     // payload on the wire as three separate segments, and the reader on the far
@@ -1262,10 +1274,86 @@ fn from_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
     serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// A frame whose payload is bytes already, borrowed rather than copied.
+fn raw_frame(kind: u8, payload: &[u8]) -> io::Result<(u8, Cow<'_, [u8]>)> {
+    fits_a_frame(payload.len())?;
+    Ok((kind, Cow::Borrowed(payload)))
+}
+
+/// `items` as a JSON array, without the ones that cannot be encoded: one of
+/// those would otherwise cost the reader every other.
+fn list_json<T: Serialize>(items: &[T]) -> Vec<u8> {
+    let mut out = vec![b'['];
+    for item in items {
+        match serde_json::to_vec(item) {
+            Ok(json) => {
+                if out.len() > 1 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&json);
+            }
+            Err(e) => log::warn!("left an entry that cannot be encoded out of a list: {e}"),
+        }
+    }
+    out.push(b']');
+    out
+}
+
+/// A path's text, for a field that has always been one: the path itself, or
+/// its lossy copy if it is not UTF-8. serde refuses to write such a path, and
+/// everything it is written with goes unwritten too. Where the path itself is
+/// wanted back, [`path_bytes`] goes beside the text.
+pub(crate) fn path_text<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    path.as_deref().map(Path::to_string_lossy).serialize(s)
+}
+
+/// What a path's text does not say: the path's own bytes, if it is not UTF-8.
+/// They travel in a field of their own, which a peer that predates it ignores.
+///
+/// Unix only. A Windows path that is not Unicode has no bytes another program
+/// could read it from, and travels as its text alone.
+pub(crate) fn path_bytes(path: Option<&Path>) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = path.filter(|path| path.to_str().is_none())?;
+        Some(path.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The path that crossed as `text` and [`path_bytes`].
+pub(crate) fn path_from(text: Option<PathBuf>, bytes: Option<Vec<u8>>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        bytes
+            .map(|bytes| std::ffi::OsString::from_vec(bytes).into())
+            .or(text)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        text
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OwnedSpawn {
-    #[serde(default)]
+    #[serde(default, serialize_with = "path_text")]
     cwd: Option<PathBuf>,
+    /// `cwd` itself, when its text is only a copy of it ([`path_bytes`]). A
+    /// daemon that does not know the field reads the copy, which names no
+    /// directory, and starts the shell where a missing one would have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd_bytes: Option<Vec<u8>>,
     size: WinSize,
     #[serde(default)]
     shell: Option<ShellSpec>,
@@ -1304,6 +1392,9 @@ pub struct RestoreFrom {
 
 impl ClientMsg {
     pub fn encode<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        fn text_of(cwd: &Option<PathBuf>) -> Option<Cow<'_, str>> {
+            cwd.as_deref().map(Path::to_string_lossy)
+        }
         match self {
             ClientMsg::Spawn {
                 cwd,
@@ -1314,7 +1405,9 @@ impl ClientMsg {
                 restore: None,
                 allow_remote_clipboard_write: false,
                 may_stall: false,
-            } => write_frame(w, kind::SPAWN, &to_json(&(cwd, size))?),
+            } if path_bytes(cwd.as_deref()).is_none() => {
+                write_frame(w, kind::SPAWN, &to_json(&(text_of(cwd), size))?)
+            }
             ClientMsg::Spawn {
                 cwd,
                 size,
@@ -1324,7 +1417,11 @@ impl ClientMsg {
                 restore: None,
                 allow_remote_clipboard_write: false,
                 may_stall: false,
-            } => write_frame(w, kind::SPAWN_SHELL, &to_json(&(cwd, size, shell))?),
+            } if path_bytes(cwd.as_deref()).is_none() => write_frame(
+                w,
+                kind::SPAWN_SHELL,
+                &to_json(&(text_of(cwd), size, shell))?,
+            ),
             ClientMsg::Spawn {
                 cwd,
                 size,
@@ -1339,6 +1436,7 @@ impl ClientMsg {
                 kind::SPAWN_OWNED,
                 &to_json(&OwnedSpawn {
                     cwd: cwd.clone(),
+                    cwd_bytes: path_bytes(cwd.as_deref()),
                     size: *size,
                     shell: shell.clone(),
                     owner: owner.clone(),
@@ -1379,9 +1477,11 @@ impl ClientMsg {
             ClientMsg::EnsureLoopbackForward(req) => {
                 write_frame(w, kind::ENSURE_LOOPBACK_FORWARD, &to_json(req)?)
             }
-            ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
-                write_frame(w, kind::SPAWN_NATIVE_SSH, &to_json(&(cwd, size, spec))?)
-            }
+            ClientMsg::SpawnNativeSsh { cwd, size, spec } => write_frame(
+                w,
+                kind::SPAWN_NATIVE_SSH,
+                &to_json(&(text_of(cwd), size, spec))?,
+            ),
             ClientMsg::AuthResponse {
                 request_id,
                 response,
@@ -1464,6 +1564,7 @@ impl ClientMsg {
             kind::SPAWN_OWNED => {
                 let OwnedSpawn {
                     cwd,
+                    cwd_bytes,
                     size,
                     shell,
                     owner,
@@ -1473,7 +1574,7 @@ impl ClientMsg {
                     may_stall,
                 } = from_json(&payload)?;
                 ClientMsg::Spawn {
-                    cwd,
+                    cwd: path_from(cwd, cwd_bytes),
                     size,
                     shell,
                     owner,
@@ -1595,62 +1696,59 @@ impl ClientMsg {
 
 impl DaemonMsg {
     pub fn encode<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        match self {
-            DaemonMsg::Spawned { pane_id } => write_frame(w, kind::SPAWNED, &to_json(pane_id)?),
-            DaemonMsg::Size(size) => write_frame(w, kind::SIZE, &to_json(size)?),
-            DaemonMsg::Snapshot(bytes) => write_frame(w, kind::SNAPSHOT, bytes),
-            DaemonMsg::Output(bytes) => write_frame(w, kind::OUTPUT, bytes),
-            DaemonMsg::Image(frame) => write_frame(w, kind::IMAGE, frame),
-            DaemonMsg::DeleteImage(sel) => write_frame(w, kind::DELETE_IMAGE, sel),
-            DaemonMsg::ClipboardWrite(frame) => write_frame(w, kind::CLIPBOARD_WRITE, frame),
-            DaemonMsg::Lease(by) => write_frame(w, kind::LEASE_HOLDER, &to_json(by)?),
-            DaemonMsg::Cwd(path) => write_frame(w, kind::CWD, &to_json(path)?),
+        let (kind, payload) = self.to_frame()?;
+        write_frame(w, kind, &payload)
+    }
+
+    /// The frame [`Self::encode`] writes. A stream that carries more than one
+    /// message builds it apart from the write: an error here has put nothing
+    /// on the stream, so the message can be left out and the next one sent,
+    /// where a failed write may have left part of a frame there.
+    pub fn to_frame(&self) -> io::Result<(u8, Cow<'_, [u8]>)> {
+        let (kind, payload) = match self {
+            DaemonMsg::Spawned { pane_id } => (kind::SPAWNED, to_json(pane_id)),
+            DaemonMsg::Size(size) => (kind::SIZE, to_json(size)),
+            DaemonMsg::Snapshot(bytes) => return raw_frame(kind::SNAPSHOT, bytes),
+            DaemonMsg::Output(bytes) => return raw_frame(kind::OUTPUT, bytes),
+            DaemonMsg::Image(frame) => return raw_frame(kind::IMAGE, frame),
+            DaemonMsg::DeleteImage(sel) => return raw_frame(kind::DELETE_IMAGE, sel),
+            DaemonMsg::ClipboardWrite(frame) => return raw_frame(kind::CLIPBOARD_WRITE, frame),
+            DaemonMsg::Lease(by) => (kind::LEASE_HOLDER, to_json(by)),
+            DaemonMsg::Cwd(path) => (kind::CWD, to_json(&path.to_string_lossy())),
             DaemonMsg::Prompt {
                 active,
                 at_prompt,
                 last_exit,
-            } => write_frame(w, kind::PROMPT, &to_json(&(active, at_prompt, last_exit))?),
-            DaemonMsg::Exited { code } => write_frame(w, kind::EXITED, &to_json(code)?),
-            DaemonMsg::PaneList(list) => write_frame(w, kind::PANE_LIST, &to_json(list)?),
-            DaemonMsg::InputAck { pane_id } => write_frame(w, kind::INPUT_ACK, &to_json(pane_id)?),
-            DaemonMsg::AgentDecision { decision } => {
-                write_frame(w, kind::AGENT_DECISION, &to_json(decision)?)
-            }
-            DaemonMsg::RemoteContext(remote) => {
-                write_frame(w, kind::REMOTE_CONTEXT, &to_json(remote)?)
-            }
-            DaemonMsg::Agent(agent) => write_frame(w, kind::AGENT, &to_json(agent)?),
-            DaemonMsg::AgentStatus(state) => write_frame(w, kind::AGENT_STATUS, &to_json(state)?),
-            DaemonMsg::LoopbackForward(forward) => {
-                write_frame(w, kind::LOOPBACK_FORWARD, &to_json(forward)?)
-            }
+            } => (kind::PROMPT, to_json(&(active, at_prompt, last_exit))),
+            DaemonMsg::Exited { code } => (kind::EXITED, to_json(code)),
+            DaemonMsg::PaneList(list) => (kind::PANE_LIST, Ok(list_json(list))),
+            DaemonMsg::InputAck { pane_id } => (kind::INPUT_ACK, to_json(pane_id)),
+            DaemonMsg::AgentDecision { decision } => (kind::AGENT_DECISION, to_json(decision)),
+            DaemonMsg::RemoteContext(remote) => (kind::REMOTE_CONTEXT, to_json(remote)),
+            DaemonMsg::Agent(agent) => (kind::AGENT, to_json(agent)),
+            DaemonMsg::AgentStatus(state) => (kind::AGENT_STATUS, to_json(state)),
+            DaemonMsg::LoopbackForward(forward) => (kind::LOOPBACK_FORWARD, to_json(forward)),
             DaemonMsg::AuthPrompt { request_id, prompt } => {
-                write_frame(w, kind::AUTH_PROMPT, &to_json(&(request_id, prompt))?)
+                (kind::AUTH_PROMPT, to_json(&(request_id, prompt)))
             }
-            DaemonMsg::SshStatus { phase } => write_frame(w, kind::SSH_STATUS, &to_json(phase)?),
-            DaemonMsg::KnownHostsList(list) => {
-                write_frame(w, kind::KNOWN_HOSTS_LIST, &to_json(list)?)
-            }
-            DaemonMsg::SshTestResult(report) => {
-                write_frame(w, kind::SSH_TEST_RESULT, &to_json(report)?)
-            }
-            DaemonMsg::SftpEntries(entries) => {
-                write_frame(w, kind::SFTP_ENTRIES, &to_json(entries)?)
-            }
-            DaemonMsg::SftpOpResult(result) => {
-                write_frame(w, kind::SFTP_OP_RESULT, &to_json(result)?)
-            }
+            DaemonMsg::SshStatus { phase } => (kind::SSH_STATUS, to_json(phase)),
+            DaemonMsg::KnownHostsList(list) => (kind::KNOWN_HOSTS_LIST, to_json(list)),
+            DaemonMsg::SshTestResult(report) => (kind::SSH_TEST_RESULT, to_json(report)),
+            DaemonMsg::SftpEntries(entries) => (kind::SFTP_ENTRIES, to_json(entries)),
+            DaemonMsg::SftpOpResult(result) => (kind::SFTP_OP_RESULT, to_json(result)),
             DaemonMsg::SftpTransferStarted { job_id } => {
-                write_frame(w, kind::SFTP_TRANSFER_STARTED, &to_json(job_id)?)
+                (kind::SFTP_TRANSFER_STARTED, to_json(job_id))
             }
-            DaemonMsg::SftpTransferProgress(jobs) => {
-                write_frame(w, kind::SFTP_TRANSFER_PROGRESS, &to_json(jobs)?)
-            }
-            DaemonMsg::ForwardList(list) => write_frame(w, kind::FORWARD_LIST, &to_json(list)?),
-            DaemonMsg::Procs(procs) => write_frame(w, kind::PROCS, &to_json(procs)?),
-            DaemonMsg::Version(version) => write_frame(w, kind::VERSION_REPLY, &to_json(version)?),
-            DaemonMsg::Error(msg) => write_frame(w, kind::ERROR, &to_json(msg)?),
-        }
+            DaemonMsg::SftpTransferProgress(jobs) => (kind::SFTP_TRANSFER_PROGRESS, to_json(jobs)),
+            DaemonMsg::ForwardList(list) => (kind::FORWARD_LIST, to_json(list)),
+            DaemonMsg::Procs(procs) => (kind::PROCS, to_json(procs)),
+            DaemonMsg::Version(version) => (kind::VERSION_REPLY, to_json(version)),
+            DaemonMsg::Error(msg) => (kind::ERROR, to_json(msg)),
+        };
+        let payload = payload
+            .and_then(|json| fits_a_frame(json.len()).map(|()| json))
+            .map_err(|e| io::Error::new(e.kind(), format!("a message of kind {kind}: {e}")))?;
+        Ok((kind, Cow::Owned(payload)))
     }
 
     pub fn from_frame(k: u8, payload: Vec<u8>) -> io::Result<Self> {
@@ -2349,6 +2447,103 @@ mod tests {
             !String::from_utf8_lossy(&payload).contains("may_stall"),
             "an owned spawn that does not stall must not grow a field"
         );
+    }
+
+    #[cfg(unix)]
+    fn not_utf8(bytes: &[u8]) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::OsStr::from_bytes(bytes).into()
+    }
+
+    /// A directory reaches a client as text, whatever its name: a name that
+    /// is not UTF-8 as its lossy copy, and any other one byte for byte as it
+    /// always was.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_is_not_utf8_reaches_a_client_as_text() {
+        let cwd = |path: PathBuf| {
+            let mut buf = Vec::new();
+            DaemonMsg::Cwd(path).encode(&mut buf).unwrap();
+            read_frame(&mut std::io::Cursor::new(&buf)).unwrap()
+        };
+        assert_eq!(
+            cwd("/home/u/资料".into()),
+            (kind::CWD, "\"/home/u/资料\"".as_bytes().to_vec())
+        );
+        assert_eq!(
+            cwd(not_utf8(b"/home/u/d\xff")),
+            (kind::CWD, "\"/home/u/d\u{fffd}\"".as_bytes().to_vec())
+        );
+
+        let pane = |pane_id, cwd| PaneInfo {
+            pane_id,
+            cwd: Some(cwd),
+            title: "sh".into(),
+            osc_title: None,
+            alive: true,
+            owner: None,
+        };
+        let mut buf = Vec::new();
+        DaemonMsg::PaneList(vec![
+            pane(1, not_utf8(b"/home/u/d\xff")),
+            pane(2, "/work".into()),
+        ])
+        .encode(&mut buf)
+        .unwrap();
+        let (k, payload) = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
+        assert_eq!(k, kind::PANE_LIST);
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            "[{\"pane_id\":1,\"cwd\":\"/home/u/d\u{fffd}\",\"title\":\"sh\",\"alive\":true},\
+             {\"pane_id\":2,\"cwd\":\"/work\",\"title\":\"sh\",\"alive\":true}]"
+        );
+    }
+
+    /// An entry that cannot be encoded costs a list that entry and no other.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_leaves_out_only_the_entry_that_cannot_be_encoded() {
+        let good = |path: &str| PathBuf::from(path);
+        let bad = || not_utf8(b"/\xff");
+        for (list, json) in [
+            (vec![], "[]"),
+            (vec![bad()], "[]"),
+            (vec![good("/a"), good("/b")], r#"["/a","/b"]"#),
+            (vec![bad(), good("/a"), bad(), good("/b")], r#"["/a","/b"]"#),
+        ] {
+            assert_eq!(String::from_utf8(list_json(&list)).unwrap(), json);
+        }
+    }
+
+    /// A client that has a directory's name itself asks for that directory:
+    /// the name crosses as it is, beside the text an older daemon reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawn_carries_a_directory_that_is_not_utf8() {
+        let spawn = |shell| ClientMsg::Spawn {
+            cwd: Some(not_utf8(b"/home/u/d\xff")),
+            size: SIZE,
+            shell,
+            owner: None,
+            workspace: None,
+            restore: None,
+            allow_remote_clipboard_write: false,
+            may_stall: false,
+        };
+        let shell = ShellSpec {
+            program: "fish".into(),
+            args: Vec::new(),
+            args_are_tty7_defaults: false,
+        };
+        for msg in [spawn(None), spawn(Some(shell))] {
+            let mut buf = Vec::new();
+            msg.encode(&mut buf).unwrap();
+            let (k, payload) = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
+            assert_eq!(k, kind::SPAWN_OWNED, "the kind with room for the name");
+            let sent: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(sent["cwd"], "/home/u/d\u{fffd}");
+            assert_eq!(ClientMsg::from_frame(k, payload).unwrap(), msg);
+        }
     }
 
     #[test]
