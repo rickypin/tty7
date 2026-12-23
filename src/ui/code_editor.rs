@@ -4250,20 +4250,15 @@ mod close_gpui_tests {
         assert_eq!(layout(&app, &mut vcx), [(tabs[1], 1)], "gone by itself");
     }
 
-    /// Another client splits the tab while the question about its file is up.
-    /// The tab stays then, and the pane that was to close is asked about if it
-    /// has to be.
+    /// Another client splits the tab while the question about its file is up,
+    /// or the one about the pane that can follow it. The tab stays then, and
+    /// only the pane that was to close goes.
     #[gpui::test]
     fn the_answer_about_a_file_leaves_a_pane_opened_since(cx: &mut TestAppContext) {
         use crate::core::config::{Config, ConfirmClose};
 
-        for mode in [ConfirmClose::Never, ConfirmClose::Always] {
-            let (app, mut vcx, _streams, tabs) = asked_about_the_first_tabs_file(cx);
-            let (asked, _stream) = app.update_in(&mut vcx, |app, window, cx| {
-                let mut cfg = cx.global::<Config>().clone();
-                cfg.confirm_close = mode;
-                cx.set_global(cfg);
-
+        let split = |app: &Entity<Tty7App>, vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |app, window, cx| {
                 let (new, stream) = crate::terminal::view::quiet_test_pane(3, window, cx);
                 let asked = app.tabs[0].pane.first_leaf().unwrap().entity_id();
                 assert!(app.tabs[0].pane.split_leaf(
@@ -4273,11 +4268,30 @@ mod close_gpui_tests {
                     crate::ui::pane::PaneSlot::Ready(new)
                 ));
                 (asked, stream)
+            })
+        };
+        for (mode, split_late) in [
+            (ConfirmClose::Never, false),
+            (ConfirmClose::Always, false),
+            (ConfirmClose::Always, true),
+        ] {
+            let (app, mut vcx, _streams, tabs) = asked_about_the_first_tabs_file(cx);
+            vcx.update(|_, cx| {
+                let mut cfg = cx.global::<Config>().clone();
+                cfg.confirm_close = mode;
+                cx.set_global(cfg);
             });
+            let early = (!split_late).then(|| split(&app, &mut vcx));
             discard(&mut vcx);
-            if mode == ConfirmClose::Always {
-                let (title, _) = vcx.pending_prompt().expect("a second question");
-                assert_eq!(title, t(L10nKey::ClosePaneBusyTitle));
+            let second = vcx.pending_prompt().map(|(title, _)| title);
+            let expected = match (mode, split_late) {
+                (ConfirmClose::Never, _) => None,
+                (_, false) => Some(t(L10nKey::ClosePaneBusyTitle)),
+                (_, true) => Some(t(L10nKey::CloseTabBusyTitle)),
+            };
+            assert_eq!(second.as_deref(), expected);
+            let (asked, _stream) = early.unwrap_or_else(|| split(&app, &mut vcx));
+            if second.is_some() {
                 vcx.simulate_prompt_answer(t(L10nKey::Close));
                 vcx.run_until_parked();
             }
@@ -4287,6 +4301,27 @@ mod close_gpui_tests {
                 assert_ne!(app.tabs[0].pane.first_leaf().unwrap().entity_id(), asked);
             });
         }
+    }
+
+    /// The question comes again for a file edited while the first was up.
+    #[gpui::test]
+    fn a_file_edited_since_is_asked_about_too(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams, tabs) = asked_about_the_first_tabs_file(cx);
+        elsewhere(
+            &app,
+            &mut vcx,
+            LayoutDelta::ActiveTabChanged { tab: tabs[0] },
+        );
+        let id = open_rs(&app, &mut vcx, "/close/b.rs");
+        app.update(&mut vcx, |app, _| app.buffer_mut(id).unwrap().dirty = true);
+
+        discard(&mut vcx);
+        let (title, _) = vcx.pending_prompt().expect("a second question");
+        assert!(title.contains("b.rs"), "{title}");
+        assert_eq!(layout(&app, &mut vcx).len(), 2);
+
+        discard(&mut vcx);
+        assert_eq!(layout(&app, &mut vcx), [(tabs[1], 1)]);
     }
 
     /// Either of two tabs with the same unsaved file could go, but not both.

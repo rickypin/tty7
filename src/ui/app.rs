@@ -5426,20 +5426,8 @@ impl Tty7App {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Closing the last pane closes the tab, and with it the files only
-        // this tab's editor shows.
-        if let Some(tab) = self.tabs.get(self.active)
-            && let [only] = tab.pane.leaves().as_slice()
-        {
-            let unsaved = self.editor_unsaved_in_tab(self.active);
-            if self.editor_guard_unsaved(
-                unsaved,
-                crate::ui::code_editor::AfterUnsaved::ClosePane(only.entity_id()),
-                window,
-                cx,
-            ) {
-                return;
-            }
+        if self.guard_last_pane(self.active, window, cx) {
+            return;
         }
         if let Some((pane, reason)) = self.focused_pane_close_reason(window, cx) {
             self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx);
@@ -5482,8 +5470,26 @@ impl Tty7App {
         }
     }
 
+    /// Closing the last pane of tab `index` closes the tab, and with it the
+    /// files only this tab's editor shows. Answers whether that had to be
+    /// asked about.
+    fn guard_last_pane(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let leaves = self.tabs.get(index).map(|tab| tab.pane.leaves());
+        let Some([only]) = leaves.as_deref() else {
+            return false;
+        };
+        let then = crate::ui::code_editor::AfterUnsaved::ClosePane(only.entity_id());
+        self.editor_guard_unsaved(self.editor_unsaved_in_tab(index), then, window, cx)
+    }
+
     /// The pane close a question about unsaved files was holding up. `pane`
-    /// was the only one of its tab when that was asked.
+    /// was the only one of its tab when that was asked, but the tab can be
+    /// split since, or be split while a second question is up.
     pub(crate) fn close_pane_after_unsaved(
         &mut self,
         pane: gpui::EntityId,
@@ -5493,15 +5499,19 @@ impl Tty7App {
         let Some(index) = self.tab_with_pane(pane) else {
             return;
         };
-        if self.tabs[index].pane.leaves().len() == 1 {
-            self.close_tab(index, window, cx);
-        } else if let Some(view) = self.pane_view(pane) {
-            match self.leaf_close_reason(&view, cx) {
-                Some(reason) => {
-                    self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx)
-                }
-                None => self.close_view(view, window, cx),
+        let Some(view) = self.pane_view(pane) else {
+            // Still connecting, so there is nothing to ask about but the tab.
+            if self.tabs[index].pane.leaves().len() == 1 {
+                self.close_tab(index, window, cx);
             }
+            return;
+        };
+        if self.guard_last_pane(index, window, cx) {
+            return;
+        }
+        match self.leaf_close_reason(&view, cx) {
+            Some(reason) => self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx),
+            None => self.close_view(view, window, cx),
         }
     }
 
