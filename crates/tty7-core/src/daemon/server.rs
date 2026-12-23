@@ -1040,11 +1040,6 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     // The new image cannot reap a child it did not start; it starts its own.
     crate::daemon::mobile::stop_for_handoff();
 
-    // A pane somebody is closing right now is in neither image's hands: this
-    // one stops at the exec, and the new one is not told of it. (One whose
-    // close begins after this look still is cut short.)
-    registry.await_leaving();
-
     let failed = crate::daemon::handoff::take_over(
         exe,
         carried,
@@ -1076,10 +1071,15 @@ struct Crossing {
 /// native-SSH pane listed ahead of a broken one was hung up, and the handoff
 /// then panicked on the broken one, leaving the daemon on its old build.
 ///
-/// The panes asked are those open when this starts: one opened after it is
-/// neither carried nor closed, and the exec ends it.
+/// A pane somebody is closing right now is in neither image's hands: this one
+/// stops at the exec, and the new one is not told of it. So those are waited
+/// for, and before the panes are asked: the wait can take seconds, and the
+/// panes asked are those open at that moment. One opened later is neither
+/// carried nor closed, and the exec ends it; one whose close begins later is
+/// carried, and the exec cuts its close short.
 #[cfg(unix)]
 fn ready_crossing(registry: &Registry) -> Result<Crossing, String> {
+    registry.await_leaving();
     let mut crossing = Crossing {
         carried: Vec::new(),
         pinned: Vec::new(),
@@ -2134,7 +2134,12 @@ fn run_stream(
     let _ = writer.join();
 
     if killed {
-        kill_pane(&registry, id);
+        // Whoever else has stopped the pane meanwhile has seen to its stored
+        // screen. A tab put to sleep keeps that to wake with, and `tty7 run`,
+        // told that the pane exited, still ends with a kill.
+        if !pane.was_stopped() {
+            kill_pane(&registry, id);
+        }
     } else if reclaimable {
         registry.remove(id);
     }
@@ -2678,6 +2683,102 @@ mod tests {
         assert!(reg.get(id).is_none());
         assert_eq!(heard(&on_pane.controller), Heard::Eof);
         assert_eq!(heard(&on_pane.observer), Heard::Eof);
+    }
+
+    /// A handoff waits for the panes being closed before it looks at the ones
+    /// it takes along. A pane opened during the wait would otherwise be in
+    /// neither image, and end with the exec.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_opened_while_a_handoff_waits_for_a_close_is_carried() {
+        let reg = Arc::new(Registry::new());
+        let (closing_id, opened_id) = (90_891, 90_892);
+        reg.insert(cat_pane(closing_id));
+        let closing = reg.remove(closing_id).expect("the pane");
+        let readying = std::thread::spawn({
+            let reg = reg.clone();
+            move || {
+                let crossing = ready_crossing(&reg).expect("the handoff goes ahead");
+                crossing
+                    .carried
+                    .iter()
+                    .map(|pane| pane.id)
+                    .collect::<Vec<_>>()
+            }
+        });
+        // Time enough to get to the wait. Too little only makes this pass
+        // without having tried anything.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        reg.insert(cat_pane(opened_id));
+        closing.close();
+        drop(closing);
+
+        let carried = readying.join().expect("the handoff");
+        assert_eq!(carried, [opened_id]);
+        reg.drain_and_kill();
+    }
+
+    /// `tty7 run` ends its pane once it hears that the program exited, and it
+    /// hears that too when the pane's tab is put to sleep. That does not take
+    /// away the screen the tab is to wake with.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_pane_is_put_to_sleep_leaves_the_stored_screen() {
+        let reg = Arc::new(Registry::new());
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let served = std::thread::spawn({
+            let reg = reg.clone();
+            move || {
+                let _ = handle_conn(server, reg);
+            }
+        });
+        ClientMsg::Spawn {
+            cwd: None,
+            size: crate::daemon::protocol::WinSize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 17,
+            },
+            shell: Some(crate::daemon::protocol::ShellSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo on_screen; exec cat".into()],
+                args_are_tty7_defaults: false,
+            }),
+            owner: None,
+            workspace: None,
+            restore: None,
+            allow_remote_clipboard_write: false,
+            may_stall: true,
+        }
+        .encode(&mut client)
+        .unwrap();
+        let until = |client: &mut std::os::unix::net::UnixStream,
+                     found: &dyn Fn(&DaemonMsg) -> bool| {
+            loop {
+                let msg = DaemonMsg::read(client).expect("the stream goes on");
+                if found(&msg) {
+                    return msg;
+                }
+            }
+        };
+        until(
+            &mut client,
+            &|msg| matches!(msg, DaemonMsg::Output(bytes) if !bytes.is_empty()),
+        );
+        let id = reg.all()[0].id;
+
+        hibernate_pane(&reg, id);
+        until(&mut client, &|msg| matches!(msg, DaemonMsg::Exited { .. }));
+        ClientMsg::Kill { pane_id: id }.encode(&mut client).unwrap();
+        served.join().expect("the connection's thread");
+
+        let stored = crate::daemon::scrollback::load(id).is_some();
+        crate::daemon::scrollback::forget(id);
+        assert!(stored, "the run's kill took the sleeping tab's screen");
     }
 
     /// A pane slow to answer, here one whose state is held, holds up what

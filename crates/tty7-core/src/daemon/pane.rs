@@ -3582,6 +3582,12 @@ impl DaemonPane {
         (segments, st.osc_title.clone(), st.ring.appended)
     }
 
+    /// Whether somebody has stopped the pane, as opposed to its shell having
+    /// ended by itself.
+    pub fn was_stopped(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     /// Stops the pane, and tells the clients on it nothing: for a daemon that
     /// is stopping. Their connections end with it, and what they do then is
     /// ask the next daemon for the pane.
