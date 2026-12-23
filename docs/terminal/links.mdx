@@ -11,8 +11,36 @@ pointer underline; click to open one.
 Anything that looks like a URL is detected, including one the shell wrapped
 across two lines — tty7 stitches it back together before opening it.
 
+A web or mail address (`http`, `https`, `ftp`, `mailto`) opens right away. A
+link for any other app, such as `vscode:` or `ssh:`, asks first and shows the
+whole target; <kbd>Return</kbd> and <kbd>Esc</kbd> both cancel. A target too
+long to be shown whole is not opened.
+
 Turn detection off with **Settings → Terminal → Links → Detect URLs**
 (`link_url: false`).
+
+### Links that show another text
+
+A program can print a link whose text is not its target (an OSC 8 hyperlink):
+`#1234` for an issue, or the names in `ls --hyperlink`. Those have a faint
+dotted underline, and pointing at one shows where it goes in a corner of the
+pane. A character that could not be seen is spelled out, as in `<U+202E>`, and
+a long target is cut and says so. In a full-screen application, hold
+<kbd>⌘</kbd> to see it.
+
+### `file:` URLs
+
+A `file:` URL means a file on the machine the pane is on:
+
+- In a pane on another machine it opens from there, in tty7's own editor, like
+  a [file path](#files).
+- In a pane running `ssh` typed into a local shell it is not opened, and a
+  notification says why. The same goes for a WSL pane, unless the URL has a
+  Windows drive in it, which means the Windows side.
+- On this machine, one written out in the output opens in the default app, so
+  a report's `file:///…/index.html` goes to the browser. Behind another text it
+  opens the way a file path does. One that names another machine asks first,
+  like a link for another app.
 
 ## Files
 

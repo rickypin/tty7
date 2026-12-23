@@ -694,6 +694,17 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "{path}: панель ещё не сообщила свою папку, поэтому относительный путь не к чему привязать"
         }
         L10nKey::LinkFileMissing => "{path}: по этому пути ничего нет",
+        L10nKey::LinkFileFarEnd => {
+            "{target}: файл находится на другом компьютере, и открыть его из этой панели нельзя"
+        }
+        L10nKey::LinkOpenAsk => "Открыть эту ссылку в другом приложении?",
+        L10nKey::LinkTooLongToShow => {
+            "Ссылка не открыта: символов в её адресе — {count}, показать его целиком нельзя"
+        }
+        L10nKey::LinkTargetCut => "{target} (показано не всё, всего символов: {count})",
+        L10nKey::LinkTargetCutWithHost => {
+            "{target} (показано не всё, всего символов: {count}; хост: {host})"
+        }
         L10nKey::LinkDirOutsideTree => {
             "{path}: на другом компьютере, вне всех папок, открытых в панели «Файлы»"
         }
