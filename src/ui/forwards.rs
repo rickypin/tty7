@@ -677,7 +677,7 @@ impl Tty7App {
                     forward,
                     on,
                     profile: Some(profile),
-                } => self.remember_forward_enabled(*profile, forward, *on, cx),
+                } => self.remember_forward_enabled(*profile, forward, *on, window, cx),
                 _ => {}
             }
             return;

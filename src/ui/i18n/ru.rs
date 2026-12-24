@@ -88,7 +88,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopySshCommand => "Копировать команду ssh",
         L10nKey::SettingsStoredInTty7 => "Сохранён в настройках tty7",
-        L10nKey::SettingsClickAgainToRemove => "Нажмите ещё раз, чтобы удалить",
         L10nKey::SettingsRemoveHost => "Удалить хост",
         L10nKey::SettingsEditHost => "Изменить",
         L10nKey::SettingsLive => "Подключён",
@@ -426,14 +425,21 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "Другие профили ({count}) тоже используют {endpoint}. Для этих подключений также потребуется снова ввести пароль."
         }
         L10nKey::SettingsForgotPasswordFor => "Сохранённый пароль для {endpoint} забыт",
+        L10nKey::SettingsRemoveHostTitle => "Удалить «{name}»?",
         L10nKey::SettingsDeleteProfileBody => {
-            "Сохранённый пароль тоже удалится, если этот адрес не используется другим подключением."
+            "Пароль для {endpoint} будет удалён из системной связки ключей."
+        }
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "Парольные фразы этих ключей будут удалены из системной связки ключей: {keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "Сохранённые удалённые рабочие области ({count}) с адресом {endpoint} тоже удалятся. Сеансы на удалённом компьютере продолжат работать и снова появятся в списке после подключения с новым профилем."
         }
         L10nKey::SettingsCouldntForgetPassword => {
             "Не удалось забыть пароль для {endpoint}: {error}"
+        }
+        L10nKey::SettingsCouldntForgetPassphrase => {
+            "Не удалось забыть парольную фразу для {key}: {error}"
         }
         L10nKey::SettingsSecurity => "Безопасность",
         L10nKey::SettingsSecurityIntro => {
@@ -1453,8 +1459,15 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsEditorLsp => "Языковые серверы",
         L10nKey::SettingsEditorLspDesc => {
-            "Запускать языковой сервер для диагностики ошибок, автодополнения и перехода к определению. Только для файлов на этом компьютере."
+            "Запускать языковой сервер для диагностики ошибок, автодополнения и перехода к определению. Сервер может выполнять код проекта, поэтому tty7 сначала спрашивает, один раз для каждого проекта. Только для файлов на этом компьютере."
         }
+        L10nKey::SettingsLspProjects => "Проекты языковых серверов",
+        L10nKey::SettingsLspProjectsDesc => {
+            "Проекты, в которых вы разрешили или запретили языковой сервер. Если их забыть, серверы остановятся и tty7 спросит снова."
+        }
+        L10nKey::SettingsLspProjectsForget => "Забыть все",
+        L10nKey::SettingsLspProjectsForgotten => "Все проекты языковых серверов забыты",
+        L10nKey::SettingsLspProjectsNotForgotten => "Не удалось забыть проекты",
         L10nKey::SettingsEditorSoftWrap => "Переносить длинные строки",
         L10nKey::SettingsEditorSoftWrapDesc => {
             "Открывать файлы с переносом строк. Кнопка «Перенос» в строке состояния меняет его для одного файла."
@@ -1468,6 +1481,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchEditorLspKeywords => {
             "языковой сервер диагностика ошибки предупреждения дополнение определение lsp language server diagnostics errors warnings completion rust-analyzer definition"
+        }
+        L10nKey::SettingsSearchLspProjectsKeywords => {
+            "lsp языковой сервер разрешить запретить доверие проекты забыть language server allow trust projects forget"
         }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => {
             "перенос длинные строки редактор wrap soft wrap long lines editor"
@@ -1534,6 +1550,13 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspServerMissing => "{name} не установлен",
         L10nKey::LspServerStarting => "{name} запускается…",
         L10nKey::LspServerDown => "{name} остановлен",
+        L10nKey::LspAsk => {
+            "Запустить {name} в этом проекте? Он может выполнять код проекта, например сценарии сборки и плагины."
+        }
+        L10nKey::LspAllow => "Разрешить",
+        L10nKey::LspDeny => "Не разрешать",
+        L10nKey::LspNotAllowed => "{name}: здесь не разрешён",
+        L10nKey::LspAnswerNotSaved => "Не удалось сохранить ответ",
         L10nKey::LspProblemsTooltip => "Ошибок: {errors}, предупреждений: {warnings}",
         L10nKey::SearchTabLocations => "Места",
         L10nKey::SearchPlaceholderLocations => "Фильтр найденных мест…",
@@ -2281,6 +2304,15 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::ConfigUnreadableReload => {
             "Не удалось прочитать config.json. tty7 сохранил действующие настройки и оставил файл без изменений. После исправления прав или содержимого tty7 перечитает файл. Сохранение настройки до исправления перезапишет его."
+        }
+        L10nKey::ServersBrokenStartup => {
+            "Не удалось загрузить {path}: {error}. Сохранённые в нём SSH-хосты недоступны, пока файл не исправлен. tty7 не меняет его и перечитает после исправления."
+        }
+        L10nKey::ServersBrokenReload => {
+            "Не удалось загрузить {path}: {error}. tty7 сохранил загруженные SSH-хосты и не меняет файл. После исправления tty7 перечитает его. До этого хосты изменить нельзя."
+        }
+        L10nKey::ServersBrokenNoChange => {
+            "Сохранённые SSH-хосты нельзя изменить, пока {path} повреждён: {error}. Исправьте файл, и tty7 перечитает его."
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в ссылке под refs/tty7/trash."

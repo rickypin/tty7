@@ -84,7 +84,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsCopySshCommand => "Copy ssh command",
         L10nKey::SettingsStoredInTty7 => "Stored in tty7 settings",
-        L10nKey::SettingsClickAgainToRemove => "Click again to remove",
         L10nKey::SettingsRemoveHost => "Remove host",
         L10nKey::SettingsEditHost => "Edit",
         L10nKey::SettingsLive => "Connected",
@@ -415,14 +414,21 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{count} other host profiles use {endpoint} as well, so those connections will have to enter the password again too."
         }
         L10nKey::SettingsForgotPasswordFor => "Forgot saved password for {endpoint}",
+        L10nKey::SettingsRemoveHostTitle => "Remove \"{name}\"?",
         L10nKey::SettingsDeleteProfileBody => {
-            "The password saved for it goes too, unless another connection still uses the same address."
+            "The password saved for {endpoint} is deleted from the system keychain."
+        }
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "The passphrases saved for these keys are deleted from the system keychain: {keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "{count} saved remote workspace entries point at {endpoint} and go with it. The sessions on the remote machine keep running — connect with a new profile and they reappear in the workspace list."
         }
         L10nKey::SettingsCouldntForgetPassword => {
             "Could not forget the saved password for {endpoint}: {error}"
+        }
+        L10nKey::SettingsCouldntForgetPassphrase => {
+            "Could not forget the saved passphrase for {key}: {error}"
         }
         L10nKey::SettingsSecurity => "Security",
         L10nKey::SettingsSecurityIntro => "Any host can override these under its Advanced.",
@@ -1340,8 +1346,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsEditorLsp => "Language servers",
         L10nKey::SettingsEditorLspDesc => {
-            "Start a language server for files it knows, for errors, completion and go to definition. Only files on this machine."
+            "Start a language server for files it knows, for errors, completion and go to definition. tty7 asks first, once for each project, as a server can run the project's code. Only files on this machine."
         }
+        L10nKey::SettingsLspProjects => "Language server projects",
+        L10nKey::SettingsLspProjectsDesc => {
+            "The projects you have allowed or refused a language server in. Forgetting them stops the servers, and tty7 asks again."
+        }
+        L10nKey::SettingsLspProjectsForget => "Forget All",
+        L10nKey::SettingsLspProjectsForgotten => "Forgot every language server project",
+        L10nKey::SettingsLspProjectsNotForgotten => "Could not forget the projects",
         L10nKey::SettingsEditorSoftWrap => "Wrap long lines",
         L10nKey::SettingsEditorSoftWrapDesc => {
             "Open files with soft wrap on. The status bar's Wrap button changes it for one file."
@@ -1355,6 +1368,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchEditorLspKeywords => {
             "lsp language server diagnostics errors warnings completion rust-analyzer definition"
+        }
+        L10nKey::SettingsSearchLspProjectsKeywords => {
+            "lsp language server allow deny trust permission ask projects forget"
         }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "wrap soft wrap long lines editor",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
@@ -1417,6 +1433,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspServerMissing => "{name} not installed",
         L10nKey::LspServerStarting => "{name} starting…",
         L10nKey::LspServerDown => "{name} stopped",
+        L10nKey::LspAsk => {
+            "Run {name} in this project? It can run code from the project, such as build scripts and plugins."
+        }
+        L10nKey::LspAllow => "Allow",
+        L10nKey::LspDeny => "Don't Allow",
+        L10nKey::LspNotAllowed => "{name} not allowed here",
+        L10nKey::LspAnswerNotSaved => "Could not save the answer",
         L10nKey::LspProblemsTooltip => "{errors} errors, {warnings} warnings",
         L10nKey::SearchTabLocations => "Locations",
         L10nKey::SearchPlaceholderLocations => "Filter the places found…",
@@ -2054,6 +2077,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::ConfigUnreadableReload => {
             "config.json could not be read. tty7 kept the settings it is running on and left the file exactly as it is. Fix its permissions or contents and tty7 reloads; saving a setting first overwrites it."
+        }
+        L10nKey::ServersBrokenStartup => {
+            "{path} could not be loaded: {error}. The SSH hosts saved in it are missing until it is fixed. tty7 leaves the file as it is and reloads it then."
+        }
+        L10nKey::ServersBrokenReload => {
+            "{path} could not be loaded: {error}. tty7 kept the SSH hosts it had and leaves the file as it is. Fix it and tty7 reloads; until then hosts cannot be changed."
+        }
+        L10nKey::ServersBrokenNoChange => {
+            "Saved SSH hosts cannot be changed while {path} is broken: {error}. Fix the file and tty7 reloads it."
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "The closed tab's worktree at {path} has uncommitted changes. They are saved in a ref under refs/tty7/trash before anything is deleted."

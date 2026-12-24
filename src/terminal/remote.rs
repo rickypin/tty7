@@ -2448,11 +2448,27 @@ impl RemoteTerminal {
         Ok((term, pane_id))
     }
 
+    /// The next question a login in this pane is waiting on, for the user to
+    /// answer.
+    ///
+    /// Only the daemon of this computer has any: every login this app starts
+    /// is dialled there, a jump and a pane of a remote window included. What
+    /// another machine's daemon asks is about a login of that machine's own.
+    /// It would come up looking like one of ours, so it is not handed out, and
+    /// is cancelled so that nothing over there waits for it.
     pub fn take_auth_prompt(&self) -> Option<(u64, AuthPromptKind)> {
-        self.auth_prompts
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
+        loop {
+            let (request_id, kind) = self.auth_prompts.lock().ok()?.pop_front()?;
+            if self.route.is_local() {
+                return Some((request_id, kind));
+            }
+            // Text to show, which nobody waits for.
+            if matches!(kind, AuthPromptKind::Banner { .. }) {
+                continue;
+            }
+            log::warn!("cancelled a login question from another machine's daemon");
+            self.respond_auth(request_id, AuthResponse::Cancelled);
+        }
     }
 
     pub fn has_pending_auth(&self) -> bool {

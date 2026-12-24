@@ -1895,6 +1895,11 @@ pub(crate) mod test_questions {
     }
 
     impl AskingPane {
+        /// The pane has a new link, and this is the daemon's end of it.
+        pub(super) fn put_daemon(&mut self, daemon: Stream) {
+            self.daemon = daemon;
+        }
+
         pub(crate) fn tell(&mut self, msg: DaemonMsg) {
             msg.encode(&mut self.daemon).expect("the pane is attached");
         }
@@ -2524,5 +2529,132 @@ mod pane_sheet_tests {
         pane.ask(2, password("b"), &app, &mut vcx);
         vcx.simulate_input("beta");
         assert_eq!(typed(&app, &mut vcx), "beta");
+    }
+}
+
+/// What the daemon of another machine asks over the pane it runs there.
+#[cfg(test)]
+mod another_machines_pane_tests {
+    use super::test_questions::*;
+    use super::*;
+    use crate::daemon::protocol::{DaemonMsg, KiPrompt};
+    use crate::daemon::router::RouteHeader;
+    use crate::terminal::PaneRoute;
+    use crate::ui::app::test_window::harness;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// `pane`, reached on another machine from now on.
+    fn moved_to_a_machine(pane: &mut AskingPane, vcx: &mut VisualTestContext) {
+        let spec = r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#;
+        let route = PaneRoute::Remote {
+            header: Box::new(RouteHeader::ssh(serde_json::from_str(spec).unwrap()).for_pane()),
+            resize_echo: false,
+            size_lease: false,
+        };
+        let (link, daemon) = crate::terminal::view::test_stream_pair();
+        pane.view.update(vcx, |view, cx| {
+            let size = crate::terminal::TermSize::new(80, 24);
+            view.adopt_relink(link, Vec::new(), &route, size, 8, 17, cx)
+                .expect("the machine has the pane");
+        });
+        pane.put_daemon(daemon);
+    }
+
+    fn every_question() -> [AuthPromptKind; 5] {
+        let key = || "/home/me/.ssh/id_ed25519".to_string();
+        [
+            password("build-box"),
+            AuthPromptKind::KeyPassphrase {
+                key_path: key(),
+                comment: String::new(),
+                rejected: true,
+            },
+            AuthPromptKind::KeyboardInteractive {
+                name: "Password for me@bank".into(),
+                instructions: String::new(),
+                prompts: vec![KiPrompt {
+                    text: "Password".into(),
+                    echo: false,
+                }],
+                stored_rejected: true,
+            },
+            AuthPromptKind::HostKeyUnknown {
+                host: "bank".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint_sha256: "SHA256:new".into(),
+                previously_known_as: None,
+            },
+            AuthPromptKind::HostKeyChanged {
+                host: "bank".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint_sha256: "SHA256:new".into(),
+                old_fingerprint_sha256: "SHA256:old".into(),
+            },
+        ]
+    }
+
+    /// The sheet is the one this computer's own logins ask in. Nothing another
+    /// machine says brings it up, so nothing is typed into it for that machine
+    /// and nothing in the keychain here is saved or forgotten for it. The
+    /// login over there hears at once that nobody answered.
+    #[gpui::test]
+    fn another_machine_does_not_get_to_ask(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut theirs = ssh_tab(1, &app, &mut vcx);
+        moved_to_a_machine(&mut theirs, &mut vcx);
+
+        for (id, question) in (1..).zip(every_question()) {
+            theirs.ask(id, question.clone(), &app, &mut vcx);
+            assert_eq!(sheet_on_screen(&app, &mut vcx), None, "{question:?}");
+            app.read_with(&vcx, |app, _| assert!(app.ssh_prompt.waiting.is_empty()));
+            assert_eq!(
+                theirs.answer(),
+                Some((id, AuthResponse::Cancelled)),
+                "{question:?}"
+            );
+        }
+
+        let text = "Your session has expired".to_string();
+        theirs.ask(0, AuthPromptKind::Banner { text }, &app, &mut vcx);
+        assert!(banners(&app, &mut vcx).is_empty());
+        assert!(theirs.no_answer(), "a banner is not a question");
+
+        // Two at once: neither is left for the next look at the pane.
+        for request_id in [6, 7] {
+            let prompt = password("build-box");
+            theirs.tell(DaemonMsg::AuthPrompt { request_id, prompt });
+        }
+        let phase = SshPhase::Connected;
+        theirs.tell(DaemonMsg::SshStatus { phase });
+        theirs.wait_until(&mut vcx, "all of it arrives", |v| v.ssh_phase().is_some());
+        let taken = theirs
+            .view
+            .read_with(&vcx, |v, _| v.terminal.take_auth_prompt());
+        assert_eq!(taken, None);
+        for id in [6, 7] {
+            assert_eq!(theirs.answer(), Some((id, AuthResponse::Cancelled)));
+        }
+    }
+
+    /// The same number on both, as each daemon counts for itself.
+    #[gpui::test]
+    fn a_pane_of_this_computer_still_asks_beside_it(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut ours = ssh_tab(1, &app, &mut vcx);
+        let mut theirs = ssh_tab(2, &app, &mut vcx);
+        moved_to_a_machine(&mut theirs, &mut vcx);
+
+        ours.ask(1, password("a"), &app, &mut vcx);
+        theirs.ask(1, password("a"), &app, &mut vcx);
+        assert_eq!(theirs.answer(), Some((1, AuthResponse::Cancelled)));
+        vcx.simulate_input("alpha");
+        submit(&mut vcx);
+        assert_eq!(
+            ours.answer(),
+            Some((1, AuthResponse::Secret("alpha".into())))
+        );
+        assert!(theirs.no_answer());
     }
 }
