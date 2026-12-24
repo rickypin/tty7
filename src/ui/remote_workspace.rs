@@ -1812,6 +1812,9 @@ impl RemoteLinks {
 
     pub(crate) fn disconnect(cx: &mut gpui::App, host: HostId) {
         let shown = workspaces_on(cx, host);
+        // What waits from here on is about this server, which the pump need not
+        // have seen: the link may have come up a moment ago.
+        forget_panes_of_another_server(cx, host);
         let links = cx.default_global::<RemoteLinks>();
         // With none of its workspaces in a window nothing would connect to it
         // unasked, and opening one later is asking for it.

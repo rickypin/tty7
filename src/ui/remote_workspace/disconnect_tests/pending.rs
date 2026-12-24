@@ -136,12 +136,16 @@ fn times(rig: &Rig, what: &str, since: usize) -> usize {
     asked.iter().filter(|asked| *asked == what).count()
 }
 
-/// The server there is another process by the time it is connected again.
+/// The server there is another process by the time it is connected again. This
+/// client can tell only if it knows which one it was connected to before.
 fn restart_the_server(rig: &Rig, cx: &mut TestAppContext) {
     cx.update(|cx| {
         let links = cx.default_global::<RemoteLinks>();
         for seen in [&mut links.last_servers, &mut links.instances] {
-            seen.insert(rig.host, "the one before".into());
+            let seen = seen.get_mut(&rig.host).filter(|seen| !seen.is_empty());
+            if let Some(seen) = seen {
+                *seen = "the one before".into();
+            }
         }
     });
 }
@@ -682,6 +686,10 @@ fn a_restarted_server_is_asked_to_end_no_pane_of_the_one_before(cx: &mut TestApp
     open_slot(&rig.machine, &mut rig.win, Some(LATE));
     for (from_the_switcher, then) in [(false, &[1, 2, LATE][..]), (true, &[1, 2])] {
         assert_shows(&rig, &[1, 2, LATE], cx);
+        if from_the_switcher {
+            // As if it had come up since the last round of the supervisor.
+            cx.update(|cx| cx.default_global::<RemoteLinks>().last_servers.clear());
+        }
         rig.disconnect(cx);
         rig.assert_disconnected(cx);
         close_the_tab(&mut rig, 2);
