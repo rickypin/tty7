@@ -7446,10 +7446,14 @@ impl TerminalView {
     }
 
     fn loopback_plan(&self, cx: &gpui::App) -> LoopbackPlan {
+        let remote_kind = match self.is_ssh_of_its_machine() {
+            true => Some(crate::daemon::protocol::RemoteKind::NativeSsh),
+            false => self.terminal.remote_context().map(|r| r.kind),
+        };
         loopback_plan(
             cx.global::<Config>().ssh_loopback_forward,
             self.workspace.as_ref(),
-            self.terminal.remote_context().map(|r| r.kind),
+            remote_kind,
             self.pane_id,
         )
     }
@@ -13445,10 +13449,10 @@ mod gpui_tests {
     }
 
     /// The screen of an attached pane comes first, and what it is connected to
-    /// after it. A file dropped or an image pasted in between goes nowhere it
-    /// may not belong.
+    /// after it. A file dropped, an image pasted or a port opened in between goes
+    /// nowhere it may not belong.
     #[gpui::test]
-    fn a_pane_not_known_to_be_a_shell_takes_no_files_until_its_machine_says(
+    fn a_pane_not_known_to_be_a_shell_reaches_nothing_until_its_machine_says(
         cx: &mut TestAppContext,
     ) {
         let (window, mut daemon) = harness(cx);
@@ -13459,27 +13463,26 @@ mod gpui_tests {
         };
         prompt.encode(&mut daemon).unwrap();
         wait(&window, cx, |view| view.terminal.at_prompt());
-        let goes_nowhere = |view: &TerminalView| {
+        let goes_nowhere = |view: &TerminalView, cx: &gpui::App| {
+            let nowhere = view.paste_spec().is_none();
             let place = view.file_url_place("file:///etc/hosts");
-            assert_eq!(
-                matches!(place, super::FileUrlPlace::FarEnd),
-                view.paste_spec().is_none()
-            );
-            view.paste_spec().is_none()
+            assert_eq!(matches!(place, super::FileUrlPlace::FarEnd), nowhere);
+            assert_eq!(view.port_route(cx) == super::PortRoute::Blocked, nowhere);
+            nowhere
         };
         window
             .update(cx, |view, _, cx| {
                 bind_to_a_disconnected_remote_workspace(view, cx);
-                assert!(!goes_nowhere(view), "it is known to be a shell");
+                assert!(!goes_nowhere(view, cx), "it is known to be a shell");
                 view.taken_for_ssh = true;
-                assert!(goes_nowhere(view));
+                assert!(goes_nowhere(view, cx));
             })
             .unwrap();
 
         DaemonMsg::Cwd("/srv".into()).encode(&mut daemon).unwrap();
         wait(&window, cx, |view| !view.is_ssh_of_its_machine());
         window
-            .update(cx, |view, _, _| assert!(!goes_nowhere(view)))
+            .update(cx, |view, _, cx| assert!(!goes_nowhere(view, cx)))
             .unwrap();
     }
 
