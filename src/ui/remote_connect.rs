@@ -930,6 +930,9 @@ pub struct PendingAuth {
     /// The route already carried a stored password into this attempt, so a
     /// password prompt arriving anyway means the server turned it down.
     pub auto_supplied_password: bool,
+    /// There has been a window to ask this in. When that is gone the question
+    /// is over; one asked in the background waits for its first.
+    pub had_window: bool,
     reply: std::sync::mpsc::SyncSender<AuthResponse>,
     /// Alive for exactly as long as someone is waiting on `reply`. The asker
     /// holds the only strong count and drops it the moment it stops waiting —
@@ -972,6 +975,7 @@ impl PendingAuth {
             prompt,
             endpoint: None,
             auto_supplied_password: false,
+            had_window: false,
             reply,
             asker: Arc::downgrade(&asker),
         };
@@ -1069,9 +1073,15 @@ fn ask_routed(
             prompt: prompt.clone(),
             endpoint,
             auto_supplied_password,
+            had_window: false,
             reply: tx,
             asker: Arc::downgrade(&asker),
         });
+    }
+    // Text to show, not a question. The login goes on without an answer, so
+    // waiting for one here would hold it up for the whole timeout.
+    if let AuthPromptKind::Banner { .. } = prompt {
+        return AuthResponse::Cancelled;
     }
     rx.recv_timeout(timeout).unwrap_or(AuthResponse::Cancelled)
 }

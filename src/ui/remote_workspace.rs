@@ -411,6 +411,15 @@ impl AuthSheetQueue {
         self.waiting.retain(|w| *w != who);
     }
 
+    /// Forgets the machines with nothing left to ask. A sheet can go without
+    /// a word, with its window, and its turn would never end.
+    pub fn retain(&mut self, asking: impl Fn(HostId) -> bool) {
+        self.waiting.retain(|w| asking(*w));
+        if self.holder.is_some_and(|holder| !asking(holder)) {
+            self.holder = self.waiting.pop_front();
+        }
+    }
+
     pub fn holder(&self) -> Option<HostId> {
         self.holder
     }
@@ -674,8 +683,11 @@ impl Tty7App {
             // window pointed at this machine *and* takes away the Update
             // Server button, which is the one thing that could have fixed it.
             remote_connect::clear_install_progress(host_id);
+            // A login that asked for nothing can be over before the first look
+            // at its banner, which has this window to be shown in until then.
+            cx.update(pump_auth_sheets);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_connect(result, window, cx)
+                this.connect_came_back(host_id, result, window, cx)
             });
         })
         .detach();
@@ -706,6 +718,20 @@ impl Tty7App {
             }
         })
         .detach();
+    }
+
+    /// The window may be connecting to another machine by the time an attempt
+    /// ends, and the result says nothing about that one.
+    fn connect_came_back(
+        &mut self,
+        host: HostId,
+        result: Result<remote_connect::Connected, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connecting_to(host) {
+            self.finish_connect(result, window, cx);
+        }
     }
 
     fn finish_connect(
@@ -926,6 +952,24 @@ impl Tty7App {
     /// This window is connecting to `host` from the switcher.
     pub(crate) fn connecting_to(&self, host: HostId) -> bool {
         matches!(&self.connect, Some(ConnectFlow::Connecting { choice }) if choice.target.host_id() == host)
+    }
+
+    /// The user has asked this window for something on `host` that is under
+    /// way: to connect to it, or to restart or replace its server.
+    fn busy_with(&self, host: HostId) -> bool {
+        self.connecting_to(host) || self.restarting_servers.contains(&host)
+    }
+
+    /// `host`'s questions can be put in this window: see [`window_to_ask`].
+    pub(crate) fn answers_for(&self, host: HostId, window: &Window, cx: &mut gpui::App) -> bool {
+        use crate::ui::windows::WindowRegistry;
+        if self.busy_with(host) || !cx.has_global::<WindowRegistry>() {
+            return true;
+        }
+        let here = window.window_handle();
+        workspaces_on(cx, host)
+            .into_iter()
+            .any(|(workspace, _)| WindowRegistry::window_for(cx, workspace) == Some(here))
     }
 
     pub(crate) fn prompt_remote_daemon_mismatch(window: &mut Window, cx: &mut Context<Self>) {
@@ -1234,11 +1278,12 @@ impl Tty7App {
     }
 
     fn watch_for_restart_consent(
-        &self,
+        &mut self,
         host: HostId,
         running: Arc<std::sync::atomic::AtomicBool>,
         cx: &mut Context<Self>,
     ) {
+        self.restarting_servers.push(host);
         cx.spawn(async move |this, cx| {
             let mut painted: Option<crate::daemon::install::InstallPhase> = None;
             while running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1252,6 +1297,13 @@ impl Tty7App {
                     .timer(Duration::from_millis(100))
                     .await;
             }
+            cx.update(pump_auth_sheets);
+            let _ = this.update(cx, |this, _| {
+                let servers = &mut this.restarting_servers;
+                if let Some(ix) = servers.iter().position(|h| *h == host) {
+                    servers.remove(ix);
+                }
+            });
         })
         .detach();
     }
@@ -2856,29 +2908,66 @@ pub(crate) fn pump_auth_sheets(cx: &mut gpui::App) {
     // host's gate is free again for a prompt that is still wanted.
     retract_abandoned_sheets(cx);
 
-    for pending in inbox {
-        // Nobody is waiting for this answer any more. Raising it would put up
-        // a sheet whose password goes nowhere; parking it would bring that
-        // sheet up later, behind whichever one is on screen now (#820).
-        if pending.is_abandoned() {
+    let mut asking = Vec::new();
+    for mut pending in inbox {
+        if let crate::daemon::protocol::AuthPromptKind::Banner { text } = pending.prompt {
+            // Nobody waits for a banner to be read, so it needs no turn.
+            show_banner(cx, pending.host, text);
+        } else if pending.is_abandoned() {
+            // Nobody is waiting for this answer any more. Raising it would put
+            // up a sheet whose password goes nowhere; parking it would bring
+            // that sheet up later, behind whichever one is on screen now
+            // (#820).
             log::debug!("dropping a routed auth prompt its attempt gave up on");
-            continue;
+        } else {
+            let has_window = window_to_ask(cx, pending.host).is_some();
+            if pending.had_window && !has_window {
+                pending.answer(crate::daemon::protocol::AuthResponse::Cancelled);
+                continue;
+            }
+            pending.had_window = has_window;
+            asking.push(pending);
         }
+    }
+
+    let mut up = machines_with_a_sheet_up(cx);
+    cx.default_global::<RemoteLinks>()
+        .auth
+        .retain(|host| up.contains(&host) || asking.iter().any(|pending| pending.host == host));
+
+    for pending in asking {
         let host = pending.host;
         if !cx.default_global::<RemoteLinks>().auth.request(host) {
             park(pending);
             continue;
         }
-        match raise_auth_sheet(cx, pending) {
-            SheetOutcome::Raised => {}
-            outcome => {
-                cx.default_global::<RemoteLinks>().auth.release(host);
-                if let SheetOutcome::GiveBack(pending) = outcome {
-                    park(pending);
-                }
-            }
+        let outcome = raise_auth_sheet(cx, pending);
+        if let SheetOutcome::Raised = outcome {
+            up.push(host);
+        } else if !up.contains(&host) {
+            cx.default_global::<RemoteLinks>().auth.release(host);
+        }
+        if let SheetOutcome::GiveBack(pending) = outcome {
+            park(pending);
         }
     }
+}
+
+fn show_banner(cx: &mut gpui::App, host: HostId, text: String) {
+    match window_to_ask(cx, host) {
+        Some((_, app, _)) => app.update(cx, |app, cx| app.push_ssh_banner(text, cx)),
+        None => log::debug!("no window to show a login banner in"),
+    }
+}
+
+fn machines_with_a_sheet_up(cx: &mut gpui::App) -> Vec<HostId> {
+    if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
+        return Vec::new();
+    }
+    crate::ui::windows::WindowRegistry::open_windows(cx)
+        .into_iter()
+        .filter_map(|(_, app)| app.upgrade()?.read(cx).machine_with_the_sheet())
+        .collect()
 }
 
 /// A routed sheet stays up until someone answers it, and nothing on screen
@@ -2910,17 +2999,37 @@ pub(crate) enum SheetOutcome {
     Lost,
 }
 
+/// The window that is asked whatever connecting to `host` has to ask, and
+/// whether the user is waiting there for just that: the one busy with the
+/// machine from the switcher, or else one a workspace on it is open in.
+fn window_to_ask(
+    cx: &mut gpui::App,
+    host: HostId,
+) -> Option<(gpui::AnyWindowHandle, gpui::Entity<Tty7App>, bool)> {
+    use crate::ui::windows::WindowRegistry;
+    if !cx.has_global::<WindowRegistry>() {
+        return None;
+    }
+    let busy = WindowRegistry::open_windows(cx)
+        .into_iter()
+        .find(|(_, app)| {
+            app.upgrade()
+                .is_some_and(|app| app.read(cx).busy_with(host))
+        })
+        .map(|(workspace, _)| workspace);
+    let workspace = busy.or_else(|| {
+        workspaces_on(cx, host)
+            .into_iter()
+            .map(|(workspace, _)| workspace)
+            .find(|workspace| WindowRegistry::window_for(cx, *workspace).is_some())
+    })?;
+    let handle = WindowRegistry::window_for(cx, workspace)?;
+    let app = WindowRegistry::app_for(cx, workspace)?.upgrade()?;
+    Some((handle, app, busy.is_some()))
+}
+
 fn raise_auth_sheet(cx: &mut gpui::App, pending: remote_connect::PendingAuth) -> SheetOutcome {
-    let host = pending.host;
-    let Some((workspace, _)) = workspaces_on(cx, host).into_iter().next() else {
-        return SheetOutcome::GiveBack(pending);
-    };
-    let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace) else {
-        return SheetOutcome::GiveBack(pending);
-    };
-    let Some(app) =
-        crate::ui::windows::WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade())
-    else {
+    let Some((handle, app, _)) = window_to_ask(cx, pending.host) else {
         return SheetOutcome::GiveBack(pending);
     };
     handle
@@ -2930,9 +3039,8 @@ fn raise_auth_sheet(cx: &mut gpui::App, pending: remote_connect::PendingAuth) ->
         .unwrap_or(SheetOutcome::Lost)
 }
 
-/// Puts each install waiting to be confirmed to someone: in the window
-/// connecting to its machine from the switcher, or else one its machine's
-/// workspace is open in. One that has a prompt or a sheet up already, or no
+/// Puts each install waiting to be confirmed to someone, in the window
+/// [`window_to_ask`] finds. One that has a prompt or a sheet up already, or no
 /// window at all, leaves the request where it was until the attempt behind
 /// it stops waiting.
 ///
@@ -2959,44 +3067,18 @@ fn raise_install_consent(
     cx: &mut gpui::App,
     pending: remote_connect::PendingInstall,
 ) -> Option<remote_connect::PendingInstall> {
-    if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
-        return Some(pending);
-    }
-    let host = pending.host;
-    let connecting = crate::ui::windows::WindowRegistry::open_windows(cx)
-        .into_iter()
-        .find(|(_, app)| {
-            app.upgrade()
-                .is_some_and(|app| app.read(cx).connecting_to(host))
-        })
-        .map(|(workspace, _)| workspace);
-    let Some(workspace) = connecting.or_else(|| {
-        workspaces_on(cx, host)
-            .into_iter()
-            .map(|(workspace, _)| workspace)
-            .find(|workspace| {
-                crate::ui::windows::WindowRegistry::window_for(cx, *workspace).is_some()
-            })
-    }) else {
-        return Some(pending);
-    };
-    let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace) else {
-        return Some(pending);
-    };
-    let Some(app) =
-        crate::ui::windows::WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade())
-    else {
+    let Some((handle, app, asked)) = window_to_ask(cx, pending.host) else {
         return Some(pending);
     };
     let mut pending = Some(pending);
     let _ = handle.update(cx, |_, window, cx| {
         // Not over a question already up: another prompt would be put away
         // unanswered, and a sheet asking for a password would be covered.
-        if crate::ui::prompt::is_open_in(window, cx) || app.read(cx).ssh_sheet_is_up() {
+        if crate::ui::prompt::is_open_in(window, cx) || app.read(cx).ssh_sheet_is_drawn(window, cx)
+        {
             return;
         }
         if let Some(pending) = pending.take() {
-            let asked = connecting.is_some();
             app.update(cx, |app, cx| {
                 app.prompt_install_consent(pending, asked, window, cx)
             });
@@ -3005,8 +3087,26 @@ fn raise_install_consent(
     pending
 }
 
+/// A sheet of `host`'s is gone. The machine's turn is over with it, unless it
+/// is asking in another window as well.
 pub(crate) fn release_auth_sheet(host: HostId, cx: &mut gpui::App) {
-    cx.default_global::<RemoteLinks>().auth.release(host);
+    // Later, because this looks at every window, and the one it is called from
+    // is busy.
+    cx.defer(move |cx| {
+        if !machines_with_a_sheet_up(cx).contains(&host) {
+            cx.default_global::<RemoteLinks>().auth.release(host);
+        }
+    });
+}
+
+/// The window that was asked has no more to do with the machine. Another one
+/// that has is asked instead; with none, the attempt is told at once.
+pub(crate) fn hand_on_question(pending: remote_connect::PendingAuth, cx: &mut gpui::App) {
+    // Later, for the same reason as above.
+    cx.defer(move |cx| match window_to_ask(cx, pending.host) {
+        Some(_) => park(pending),
+        None => pending.answer(crate::daemon::protocol::AuthResponse::Cancelled),
+    });
 }
 
 static PARKED: Mutex<Vec<remote_connect::PendingAuth>> = Mutex::new(Vec::new());
@@ -5246,6 +5346,28 @@ mod tests {
         assert_eq!(asker.wait(Duration::from_secs(5)), InstallDecision::Decline);
     }
 
+    /// tty7-91d.38. A pane in another tab that has asked for a password has no
+    /// sheet on screen for the install prompt to cover.
+    #[gpui::test]
+    fn an_install_is_asked_despite_a_question_in_another_tab(cx: &mut gpui::TestAppContext) {
+        use crate::ui::ssh_prompt::test_questions::{password, ssh_tab};
+        consent_app(cx, true);
+        let (host, workspace) = workspace_on(cx, "asking-box");
+        let (window, app) = consent_window(cx, Some(workspace));
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        let _front = ssh_tab(1, &app, &mut vcx);
+        let mut back = ssh_tab(2, &app, &mut vcx);
+        back.ask(1, password("elsewhere"), &app, &mut vcx);
+
+        let request = remote_connect::install_request_for_test("wsl:asking-box");
+        let (pending, _asker) = remote_connect::PendingInstall::for_test(request, host);
+        post_install(pending);
+        pump_installs(cx);
+        assert!(prompt_up(cx, window), "asked at once");
+        let _turn = remote_connect::claim_mailbox();
+        drop(remote_connect::take_pending_installs());
+    }
+
     /// Answers the install prompt on screen once its attempt has stopped
     /// waiting, with the machine waiting for Retry as the attempt's "not
     /// confirmed" leaves it. The supervisor is marked running, so that trying
@@ -5561,5 +5683,471 @@ mod tests {
             }
         }
         assert!(saw_dismiss, "dismiss recovers after reconnect and sync");
+    }
+
+    /// Which window a machine's own questions come up in, and how long they
+    /// keep the one sheet there is.
+    mod machine_questions {
+        use super::*;
+        use crate::daemon::protocol::{AuthPromptKind, AuthResponse};
+        use crate::ui::ssh_prompt::test_questions::{banners, password, submit, typed};
+        use gpui::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+        use std::thread::JoinHandle;
+
+        /// An attempt on `name` asks, on a thread of its own as they all do.
+        fn attempt_asks(name: &str, prompt: AuthPromptKind) -> JoinHandle<AuthResponse> {
+            let route = crate::daemon::router::RouteTarget::Wsl {
+                distro: name.to_string(),
+            };
+            remote_connect::note_origin(&route, &resolvable_machine(name).1);
+            std::thread::spawn(move || {
+                use crate::daemon::router::RouteAuthResponder as _;
+                remote_connect::GuiRouteAuth.respond(&route, &prompt)
+            })
+        }
+
+        fn answer(attempt: JoinHandle<AuthResponse>, why: &str) -> AuthResponse {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !attempt.is_finished() {
+                assert!(Instant::now() < deadline, "{why}: still waiting");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            attempt.join().unwrap()
+        }
+
+        fn connect(app: &Entity<Tty7App>, name: &str, cx: &mut TestAppContext) {
+            let choice = remote_connect::HostChoice {
+                target: resolvable_machine(name).1,
+                label: name.into(),
+                detail: String::new(),
+            };
+            app.update(cx, |app, cx| {
+                app.connect = Some(ConnectFlow::Connecting { choice });
+                cx.notify();
+            });
+        }
+
+        fn sheet_drawn(
+            window: AnyWindowHandle,
+            app: &Entity<Tty7App>,
+            cx: &mut TestAppContext,
+        ) -> bool {
+            window
+                .update(cx, |_, window, cx| {
+                    app.read(cx).ssh_sheet_is_drawn(window, cx)
+                })
+                .unwrap()
+        }
+
+        /// The pump, until the sheet is up in `window`.
+        fn pump_until_drawn(
+            window: AnyWindowHandle,
+            app: &Entity<Tty7App>,
+            cx: &mut TestAppContext,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.update(pump_auth_sheets);
+                cx.run_until_parked();
+                if sheet_drawn(window, app, cx) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no sheet came up");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The pump, until a question of `name`'s waits for its turn.
+        fn pump_until_parked(name: &str, cx: &mut TestAppContext) {
+            let host = resolvable_machine(name).0;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.update(pump_auth_sheets);
+                cx.run_until_parked();
+                if PARKED.lock().unwrap().iter().any(|p| p.host == host) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{name}'s question never came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn open_switcher(app: &Entity<Tty7App>, window: AnyWindowHandle, cx: &mut TestAppContext) {
+            let app = app.clone();
+            window
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| app.open_switcher(window, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// tty7-kut.32. No workspace of the machine is open anywhere before the
+        /// first connect to it, and that is the window that has to ask.
+        #[gpui::test]
+        fn a_first_connect_asks_in_the_window_that_connects(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (other, other_app) = consent_window(cx, None);
+            let (window, app) = consent_window(cx, None);
+            open_switcher(&app, window, cx);
+            connect(&app, "first-box", cx);
+
+            let attempt = attempt_asks("first-box", password("first-box"));
+            pump_until_drawn(window, &app, cx);
+            assert!(!sheet_drawn(other, &other_app, cx));
+
+            let mut vcx = VisualTestContext::from_window(window, cx);
+            vcx.simulate_input("alpha");
+            submit(&mut vcx);
+            assert_eq!(
+                answer(attempt, "the password was typed"),
+                AuthResponse::Secret("alpha".into())
+            );
+
+            vcx.simulate_keystrokes("escape");
+            app.read_with(&vcx, |app, _| {
+                assert!(
+                    app.switcher.is_none(),
+                    "the switcher has the keyboard again"
+                )
+            });
+        }
+
+        #[gpui::test]
+        fn closing_a_first_connects_sheet_ends_the_wait_at_once(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            open_switcher(&app, window, cx);
+            connect(&app, "unknown-box", cx);
+
+            let attempt = attempt_asks("unknown-box", password("unknown-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(
+                answer(attempt, "the sheet was closed"),
+                AuthResponse::Cancelled
+            );
+
+            let attempt = attempt_asks(
+                "unknown-box",
+                AuthPromptKind::HostKeyUnknown {
+                    host: "unknown-box".into(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".into(),
+                    fingerprint_sha256: "SHA256:zzz".into(),
+                    previously_known_as: None,
+                },
+            );
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(
+                answer(attempt, "the key was not trusted"),
+                AuthResponse::HostKeyDecision {
+                    accept: false,
+                    remember: false
+                }
+            );
+            app.read_with(cx, |app, _| assert!(app.switcher.is_some()));
+        }
+
+        /// The same window an install is confirmed in: the one connecting,
+        /// ahead of one with a workspace on the machine.
+        #[gpui::test]
+        fn a_password_is_asked_where_an_install_would_be(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (_, workspace) = workspace_on(cx, "shared-box");
+            let (on_the_machine, on_the_machine_app) = consent_window(cx, Some(workspace));
+            let (connecting, connecting_app) = consent_window(cx, None);
+            connect(&connecting_app, "shared-box", cx);
+
+            let attempt = attempt_asks("shared-box", password("shared-box"));
+            pump_until_drawn(connecting, &connecting_app, cx);
+            assert!(!sheet_drawn(on_the_machine, &on_the_machine_app, cx));
+            VisualTestContext::from_window(connecting, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+
+            connecting_app.update(cx, |app, _| app.connect = None);
+            let attempt = attempt_asks("shared-box", password("shared-box"));
+            pump_until_drawn(on_the_machine, &on_the_machine_app, cx);
+            VisualTestContext::from_window(on_the_machine, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+        }
+
+        /// tty7's server on a machine can be updated from the switcher with no
+        /// workspace of the machine open.
+        #[gpui::test]
+        fn a_password_is_asked_in_the_window_updating_the_server(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            let host = resolvable_machine("old-box").0;
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            app.update(cx, |app, cx| {
+                app.watch_for_restart_consent(host, running.clone(), cx)
+            });
+
+            let attempt = attempt_asks("old-box", password("old-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| assert!(!app.busy_with(host)));
+        }
+
+        #[gpui::test]
+        fn a_connect_moved_on_from_does_not_end_the_next_one(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            connect(&app, "second-box", cx);
+            let came_back = |name: &str, cx: &mut TestAppContext| {
+                let host = resolvable_machine(name).0;
+                window
+                    .update(cx, |_, window, cx| {
+                        app.update(cx, |app, cx| {
+                            app.connect_came_back(host, Err("declined".into()), window, cx);
+                            matches!(app.connect, Some(ConnectFlow::Failed { .. }))
+                        })
+                    })
+                    .unwrap()
+            };
+            assert!(!came_back("first-box", cx));
+            assert!(came_back("second-box", cx));
+        }
+
+        fn banner() -> AuthPromptKind {
+            AuthPromptKind::Banner {
+                text: "Authorized use only".into(),
+            }
+        }
+
+        fn close(window: AnyWindowHandle, cx: &mut TestAppContext) {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// tty7-kut.43. The daemon goes on with the login by itself; the
+        /// attempt used to stand still until its two minutes were up, or until
+        /// a window took the banner off it.
+        #[gpui::test]
+        fn a_login_banner_does_not_hold_up_the_connection(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let attempt = attempt_asks("banner-box", banner());
+            answer(attempt, "a banner is not a question");
+        }
+
+        /// tty7-kut.43. A banner took the one sheet there is and never let go
+        /// of it, and every other machine's password waited for it.
+        #[gpui::test]
+        fn a_login_banner_leaves_the_sheet_to_other_machines(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (_, workspace) = workspace_on(cx, "banner-box");
+            let (_, with_banner) = consent_window(cx, Some(workspace));
+            let (window, app) = consent_window(cx, None);
+            connect(&app, "password-box", cx);
+
+            let shown = attempt_asks("banner-box", banner());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while banners(&with_banner, cx).is_empty() {
+                assert!(Instant::now() < deadline, "the banner is shown");
+                cx.update(pump_auth_sheets);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            answer(shown, "a banner is not a question");
+            // The machine is dialled again, and greets again.
+            answer(attempt_asks("banner-box", banner()), "nor is the next");
+            cx.update(pump_auth_sheets);
+            assert_eq!(banners(&with_banner, cx), ["Authorized use only"]);
+
+            let attempt = attempt_asks("password-box", password("password-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+        }
+
+        /// tty7-kut.43. The window goes, and its machine's question with it.
+        #[gpui::test]
+        fn closing_a_window_leaves_the_sheet_to_other_machines(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (closing, closing_app) = consent_window(cx, None);
+            connect(&closing_app, "closing-box", cx);
+            let attempt = attempt_asks("closing-box", password("closing-box"));
+            pump_until_drawn(closing, &closing_app, cx);
+            drop(closing_app);
+            close(closing, cx);
+            assert_eq!(
+                answer(attempt, "its window is gone"),
+                AuthResponse::Cancelled
+            );
+
+            let (window, app) = consent_window(cx, None);
+            connect(&app, "password-box", cx);
+            let attempt = attempt_asks("password-box", password("password-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+        }
+
+        #[gpui::test]
+        fn a_machines_question_ends_when_its_window_moves_on(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            connect(&app, "left-box", cx);
+            let attempt = attempt_asks("left-box", password("left-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_input("alp");
+
+            connect(&app, "next-box", cx);
+            cx.run_until_parked();
+            assert!(!sheet_drawn(window, &app, cx));
+            assert_eq!(
+                answer(attempt, "nobody is connecting to it"),
+                AuthResponse::Cancelled
+            );
+
+            // The rest of what was being typed is not for the next machine.
+            let attempt = attempt_asks("next-box", password("next-box"));
+            pump_until_drawn(window, &app, cx);
+            let mut vcx = VisualTestContext::from_window(window, cx);
+            vcx.simulate_input("ha");
+            assert_eq!(typed(&app, &mut vcx), "");
+            vcx.simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+        }
+
+        /// The machine is still wanted in another window, so the question is
+        /// asked there instead of being cancelled for both.
+        #[gpui::test]
+        fn a_machines_question_goes_to_the_window_left_for_it(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (_, workspace) = workspace_on(cx, "shared-box");
+            let (staying, staying_app) = consent_window(cx, Some(workspace));
+            for how in ["moves on", "closes"] {
+                let (window, app) = consent_window(cx, None);
+                connect(&app, "shared-box", cx);
+                let attempt = attempt_asks("shared-box", password("shared-box"));
+                pump_until_drawn(window, &app, cx);
+                assert!(!sheet_drawn(staying, &staying_app, cx), "{how}");
+
+                match how {
+                    "moves on" => app.update(cx, |app, cx| {
+                        app.connect = None;
+                        cx.notify();
+                    }),
+                    _ => {
+                        drop(app);
+                        close(window, cx);
+                    }
+                }
+                cx.run_until_parked();
+                pump_until_drawn(staying, &staying_app, cx);
+                let mut vcx = VisualTestContext::from_window(staying, cx);
+                vcx.simulate_input("alpha");
+                submit(&mut vcx);
+                assert_eq!(
+                    answer(attempt, how),
+                    AuthResponse::Secret("alpha".into()),
+                    "{how}"
+                );
+            }
+        }
+
+        /// A question that is waiting for its turn has nothing on screen to go
+        /// with its window, and goes all the same.
+        #[gpui::test]
+        fn a_question_in_line_ends_with_the_only_window_for_it(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (first, first_app) = consent_window(cx, None);
+            connect(&first_app, "busy-box", cx);
+            let busy = attempt_asks("busy-box", password("busy-box"));
+            pump_until_drawn(first, &first_app, cx);
+            for how in ["moves on", "closes"] {
+                let (window, app) = consent_window(cx, None);
+                connect(&app, "patient-box", cx);
+                let patient = attempt_asks("patient-box", password("patient-box"));
+                pump_until_parked("patient-box", cx);
+
+                match how {
+                    "moves on" => app.update(cx, |app, _| app.connect = None),
+                    _ => {
+                        drop(app);
+                        close(window, cx);
+                    }
+                }
+                cx.update(pump_auth_sheets);
+                assert_eq!(answer(patient, how), AuthResponse::Cancelled, "{how}");
+            }
+            assert!(sheet_drawn(first, &first_app, cx));
+            VisualTestContext::from_window(first, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(busy, "closed"), AuthResponse::Cancelled);
+        }
+
+        /// A machine can be asking in two windows at once. Its turn lasts until
+        /// both have been answered.
+        #[gpui::test]
+        fn a_machines_turn_lasts_as_long_as_any_of_its_sheets(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (_, workspace) = workspace_on(cx, "busy-box");
+            let (first, first_app) = consent_window(cx, Some(workspace));
+            let reconnect = attempt_asks("busy-box", password("busy-box"));
+            pump_until_drawn(first, &first_app, cx);
+            let (second, second_app) = consent_window(cx, None);
+            connect(&second_app, "busy-box", cx);
+            let connecting = attempt_asks("busy-box", password("busy-box"));
+            pump_until_drawn(second, &second_app, cx);
+
+            let (window, app) = consent_window(cx, None);
+            connect(&app, "patient-box", cx);
+            let patient = attempt_asks("patient-box", password("patient-box"));
+            pump_until_parked("patient-box", cx);
+
+            VisualTestContext::from_window(first, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(reconnect, "closed"), AuthResponse::Cancelled);
+            cx.update(pump_auth_sheets);
+            cx.run_until_parked();
+            assert!(sheet_drawn(second, &second_app, cx));
+            assert!(!sheet_drawn(window, &app, cx), "the other one is still up");
+
+            VisualTestContext::from_window(second, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(connecting, "closed"), AuthResponse::Cancelled);
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(patient, "closed"), AuthResponse::Cancelled);
+        }
+
+        /// One machine at a time, also while the one with the sheet has
+        /// another question behind it.
+        #[gpui::test]
+        fn a_second_question_does_not_give_the_machines_turn_away(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (first, first_app) = consent_window(cx, None);
+            let (second, second_app) = consent_window(cx, None);
+            connect(&first_app, "busy-box", cx);
+            connect(&second_app, "patient-box", cx);
+            let once = attempt_asks("busy-box", password("busy-box"));
+            pump_until_drawn(first, &first_app, cx);
+            let asked = [once, attempt_asks("busy-box", password("busy-box"))];
+            let patient = attempt_asks("patient-box", password("patient-box"));
+
+            pump_until_parked("busy-box", cx);
+            pump_until_parked("patient-box", cx);
+            cx.update(pump_auth_sheets);
+            cx.run_until_parked();
+            assert!(!sheet_drawn(second, &second_app, cx));
+
+            VisualTestContext::from_window(first, cx).simulate_keystrokes("escape");
+            pump_until_drawn(second, &second_app, cx);
+            assert!(!sheet_drawn(first, &first_app, cx));
+            VisualTestContext::from_window(second, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(patient, "closed"), AuthResponse::Cancelled);
+            pump_until_drawn(first, &first_app, cx);
+            VisualTestContext::from_window(first, cx).simulate_keystrokes("escape");
+            for attempt in asked {
+                assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+            }
+        }
     }
 }
