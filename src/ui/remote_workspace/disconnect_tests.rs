@@ -7,6 +7,8 @@ use super::*;
 use crate::ui::app::quit_gpui_tests::{Win, launch, open_window};
 use crate::ui::fake_machine::FakeMachine;
 
+mod pending;
+
 /// On screen, and in a tab behind it.
 const PANES: [u64; 2] = [1, 2];
 

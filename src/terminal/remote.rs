@@ -726,9 +726,13 @@ impl RemoteTerminal {
             shell,
             None,
             None,
+            &|| true,
         )
     }
 
+    /// `wanted` as for [`Self::attach_on`]: the `Spawn` starts a shell nobody
+    /// is there to end.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_on(
         route: &PaneRoute,
         size: TermSize,
@@ -738,12 +742,15 @@ impl RemoteTerminal {
         shell: Option<ShellSpec>,
         owner: Option<String>,
         restore: Option<RestoreFrom>,
+        wanted: &dyn Fn() -> bool,
     ) -> anyhow::Result<(Self, u64)> {
         let retry_cwd = cwd.clone();
         let retry_shell = shell.clone();
         let retry_owner = owner.clone();
         let retry_restore = restore.clone();
-        match Self::spawn_once(route, size, cell_w, cell_h, cwd, shell, owner, restore) {
+        match Self::spawn_once(
+            route, size, cell_w, cell_h, cwd, shell, owner, restore, wanted,
+        ) {
             Ok(term) => Ok(term),
             Err(first_err) if route.is_local() && daemon_not_listening(&first_err) => {
                 log::warn!(
@@ -754,7 +761,7 @@ impl RemoteTerminal {
                         "daemon not running ({first_err}); starting one failed: {start_err}"
                     ));
                 }
-                Self::spawn_once(route, size, cell_w, cell_h, retry_cwd, retry_shell, retry_owner, retry_restore)
+                Self::spawn_once(route, size, cell_w, cell_h, retry_cwd, retry_shell, retry_owner, retry_restore, wanted)
                     .map_err(|second_err| {
                         anyhow::anyhow!(
                             "daemon not running ({first_err}); started one but Spawn still failed: {second_err}"
@@ -772,7 +779,7 @@ impl RemoteTerminal {
                         "daemon disconnected before Spawn reply ({first_err}); recovery failed: {restart_err}"
                     ));
                 }
-                Self::spawn_once(route, size, cell_w, cell_h, retry_cwd, retry_shell, retry_owner, retry_restore).map_err(|second_err| {
+                Self::spawn_once(route, size, cell_w, cell_h, retry_cwd, retry_shell, retry_owner, retry_restore, wanted).map_err(|second_err| {
                     anyhow::anyhow!(
                         "daemon disconnected before Spawn reply ({first_err}); recovery attempted but Spawn still failed: {second_err}"
                     )
@@ -792,8 +799,9 @@ impl RemoteTerminal {
         shell: Option<ShellSpec>,
         owner: Option<String>,
         restore: Option<RestoreFrom>,
+        wanted: &dyn Fn() -> bool,
     ) -> anyhow::Result<(Self, u64)> {
-        let mut stream = connect_routed(route)?;
+        let mut stream = connect_wanted(route, wanted)?;
         let win = win_size(size, cell_w, cell_h);
 
         let workspace = spawn_workspace(owner.as_deref(), route);
@@ -878,17 +886,21 @@ impl RemoteTerminal {
     }
 
     pub fn attach(size: TermSize, cell_w: u16, cell_h: u16, pane_id: u64) -> anyhow::Result<Self> {
-        Self::attach_on(&PaneRoute::Local, size, cell_w, cell_h, pane_id)
+        Self::attach_on(&PaneRoute::Local, size, cell_w, cell_h, pane_id, &|| true)
     }
 
+    /// `wanted` is asked before anything is dialled and once the way there is
+    /// open, which can take long: the `Attach` takes the pane from whoever has
+    /// it by then.
     pub fn attach_on(
         route: &PaneRoute,
         size: TermSize,
         cell_w: u16,
         cell_h: u16,
         pane_id: u64,
+        wanted: &dyn Fn() -> bool,
     ) -> anyhow::Result<Self> {
-        let mut stream = connect_routed(route)?;
+        let mut stream = connect_wanted(route, wanted)?;
         let win = win_size(size, cell_w, cell_h);
 
         ClientMsg::Attach {
@@ -941,18 +953,16 @@ impl RemoteTerminal {
     /// a "no such pane" refusal to the reader thread, which could only die
     /// with it — indistinguishable from the link dropping again.
     ///
-    /// `wanted` is asked once the way there is open, which can take long: the
-    /// `Attach` takes the pane from whoever has it by then.
+    /// `wanted` as for [`Self::attach_on`].
     pub fn open_relink(
         route: &PaneRoute,
         pane_id: u64,
         size: TermSize,
         cell_w: u16,
         cell_h: u16,
-        wanted: impl FnOnce() -> bool,
+        wanted: impl Fn() -> bool,
     ) -> anyhow::Result<(Stream, Vec<u8>)> {
-        let mut stream = connect_routed(route)?;
-        anyhow::ensure!(wanted(), "nobody wants the pane back any more");
+        let mut stream = connect_wanted(route, &wanted)?;
         ClientMsg::Attach {
             pane_id,
             size: win_size(size, cell_w, cell_h),
@@ -3982,6 +3992,14 @@ fn connect_routed(route: &PaneRoute) -> anyhow::Result<Stream> {
         header.describe(),
         ack.link.as_deref().unwrap_or("?")
     );
+    Ok(stream)
+}
+
+/// [`connect_routed`] for somebody who may have changed their mind meanwhile.
+fn connect_wanted(route: &PaneRoute, wanted: &dyn Fn() -> bool) -> anyhow::Result<Stream> {
+    anyhow::ensure!(wanted(), "nobody wants the pane any more");
+    let stream = connect_routed(route)?;
+    anyhow::ensure!(wanted(), "nobody wants the pane any more");
     Ok(stream)
 }
 

@@ -1771,14 +1771,16 @@ fn apply_fallback_chain(
 impl TerminalView {
     /// Attaches to pane `id` on `workspace`'s machine, or fails: unlike
     /// [`Self::spawn_shell_terminal_in`], nothing new is started in its
-    /// place.
+    /// place. `wanted` as for [`RemoteTerminal::attach_on`].
     pub fn attach_shell_terminal_in(
         workspace: Option<crate::terminal::PaneWorkspace>,
         id: u64,
         owner: Option<crate::core::session::WorkspaceId>,
+        wanted: &dyn Fn() -> bool,
     ) -> anyhow::Result<ShellParts> {
         let route = crate::terminal::PaneRoute::for_workspace(workspace.as_ref());
-        let terminal = RemoteTerminal::attach_on(&route, TermSize::new(80, 24), 8, 17, id)?;
+        let size = TermSize::new(80, 24);
+        let terminal = RemoteTerminal::attach_on(&route, size, 8, 17, id, wanted)?;
         Ok(ShellParts {
             terminal,
             pane_id: id,
@@ -1796,10 +1798,12 @@ impl TerminalView {
         restore_pane: Option<u64>,
         shell: Option<ShellSpec>,
         owner: Option<crate::core::session::WorkspaceId>,
+        wanted: &dyn Fn() -> bool,
     ) -> anyhow::Result<ShellParts> {
         let route = crate::terminal::PaneRoute::for_workspace(workspace.as_ref());
+        let size = TermSize::new(80, 24);
         let attached = match restore_pane {
-            Some(id) => match RemoteTerminal::attach_on(&route, TermSize::new(80, 24), 8, 17, id) {
+            Some(id) => match RemoteTerminal::attach_on(&route, size, 8, 17, id, wanted) {
                 Ok(terminal) => Some((terminal, id, None)),
                 Err(e) if crate::terminal::attach_unanswered(&e) => {
                     // Not "gone": nobody answered, which a daemon still coming
@@ -1849,13 +1853,14 @@ impl TerminalView {
                 });
                 let (terminal, id) = RemoteTerminal::spawn_on(
                     &route,
-                    TermSize::new(80, 24),
+                    size,
                     8,
                     17,
                     working_directory,
                     shell.clone(),
                     owner.map(|id| id.to_string()),
                     restore,
+                    wanted,
                 )?;
                 (terminal, id, shell)
             }

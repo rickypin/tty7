@@ -12,6 +12,7 @@ use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_f
 use crate::daemon::protocol::ShellSpec;
 use crate::terminal::PaneWorkspace;
 use crate::ui::i18n::{L10nKey, t_fmt};
+use crate::ui::remote_workspace::{RemoteLinks, RemoteStatus, pane_workspace_for};
 
 #[derive(Clone)]
 pub struct PendingSpawn {
@@ -41,6 +42,9 @@ pub enum PendingState {
     NotRunning {
         ssh: bool,
     },
+    /// The user has disconnected from the machine. Nothing is asked of it until
+    /// they connect again, and then the link supervisor starts the pane over.
+    Disconnected,
 }
 
 pub struct RetryRequested;
@@ -72,6 +76,12 @@ pub struct PendingPane {
     /// Retries made without anyone pressing Try Again. See
     /// [`PendingPane::next_auto_retry`].
     auto_retries: u32,
+    /// How many attempts have set out. One a disconnect overtook can come back
+    /// after the next one has.
+    attempts: u32,
+    /// The pane to attach to is a shell started for this very slot, and what it
+    /// was opened to run is still to be typed: see [`Self::keep_for_later`].
+    pub unused: bool,
 }
 
 /// How many times a pane standing in for one that may still be running asks
@@ -99,7 +109,20 @@ impl PendingPane {
             spawn,
             end_on_arrival: EndOnArrival::default(),
             auto_retries: 0,
+            attempts: 0,
+            unused: false,
         }
+    }
+
+    /// An attempt sets out, and gets the number it goes by when it is back.
+    pub fn set_out(&mut self) -> u32 {
+        self.attempts += 1;
+        self.attempts
+    }
+
+    /// The number of the attempt that set out last.
+    pub fn last_attempt(&self) -> u32 {
+        self.attempts
     }
 
     /// How long to wait before asking again on its own, or `None` once it has
@@ -143,7 +166,80 @@ impl PendingPane {
 
     pub fn retrying(&mut self, cx: &mut Context<Self>) {
         self.state = PendingState::Connecting;
+        // The way there, and what the server at the end of it can do, may have
+        // changed since the slot was made.
+        if let Some(on) = &mut self.spawn.workspace
+            && let Some(now) = pane_workspace_for(cx, on.workspace)
+        {
+            *on = now;
+        }
         cx.notify();
+    }
+
+    pub fn start_over(&mut self, cx: &mut Context<Self>) {
+        self.retrying(cx);
+        cx.emit(RetryRequested);
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self.state, PendingState::Disconnected)
+    }
+
+    /// The user has disconnected from the machine, which ends the attempt that
+    /// was out or due. A pane it does not run is no concern of the link's.
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, PendingState::NotRunning { .. }) {
+            self.state = PendingState::Disconnected;
+            self.auto_retries = 0;
+            cx.notify();
+        }
+    }
+
+    /// Attempt number `attempt` started the shell `pane`, and the user had
+    /// disconnected by the time it was back. The slot attaches to that shell
+    /// once they connect again, rather than start another beside it. False if
+    /// another attempt has set out since.
+    pub fn keep_for_later(&mut self, attempt: u32, pane: u64) -> bool {
+        if self.attempts != attempt {
+            return false;
+        }
+        self.spawn.restore_pane = Some(pane);
+        self.unused = true;
+        true
+    }
+
+    /// Undoes [`Self::keep_for_later`]: the slot starts a shell again.
+    pub fn forget_kept_shell(&mut self) {
+        if std::mem::take(&mut self.unused) {
+            self.spawn.restore_pane = None;
+        }
+    }
+
+    /// What a slot whose machine is not connected says and offers: the same as
+    /// the strip over the window, which speaks for the panes that were up. None
+    /// while there is nothing to do but wait. A server to be replaced is left to
+    /// the strip, which asks before it does that.
+    pub(crate) fn offline(&self, cx: &gpui::App) -> Option<(String, Option<&'static str>)> {
+        if !self.is_disconnected() {
+            return None;
+        }
+        let status = RemoteLinks::status_of(cx, self.spawn.workspace.as_ref()?.workspace)?;
+        if status == RemoteStatus::Connecting {
+            return None;
+        }
+        let said = status.strip_message(&self.machine)?;
+        let offers = match status {
+            RemoteStatus::ServerMismatch(_) => None,
+            status => status.action_label(),
+        };
+        Some((said, offers))
+    }
+
+    /// The button of [`Self::offline`], which is the strip's as well.
+    pub(crate) fn connect(&self, cx: &mut gpui::App) {
+        if let Some(on) = &self.spawn.workspace {
+            RemoteLinks::retry_now(cx, on.workspace);
+        }
     }
 }
 
@@ -158,8 +254,24 @@ impl Render for PendingPane {
         let theme = cx.theme();
         let (muted, dim) = (theme.muted_foreground, theme.muted_foreground.opacity(0.75));
 
+        let offline = self.offline(cx);
+
         let body = match &self.state {
-            PendingState::Connecting => v_flex()
+            PendingState::Disconnected if let Some((said, offers)) = offline => v_flex()
+                .items_center()
+                .gap(px(10.))
+                .max_w(px(420.))
+                .text_center()
+                .child(div().text_sm().text_color(theme.foreground).child(said))
+                .children(offers.map(|label| {
+                    Button::new("pending-pane-connect")
+                        .label(label)
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, _window, cx| this.connect(cx)))
+                }))
+                .into_any_element(),
+            PendingState::Connecting | PendingState::Disconnected => v_flex()
                 .items_center()
                 .gap(px(10.))
                 .child(
@@ -201,10 +313,7 @@ impl Render for PendingPane {
                         .label(crate::ui::i18n::t(crate::ui::i18n::L10nKey::TryAgain))
                         .ghost()
                         .small()
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.retrying(cx);
-                            cx.emit(RetryRequested);
-                        })),
+                        .on_click(cx.listener(|this, _, _window, cx| this.start_over(cx))),
                 )
                 .into_any_element(),
             PendingState::NotRunning { ssh } => {

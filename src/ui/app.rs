@@ -5106,6 +5106,28 @@ impl Tty7App {
         window.focus(&handle, cx);
     }
 
+    /// An attempt is back after the user disconnected from its machine. Its slot
+    /// waits for them to connect again, or has another attempt out by now, and
+    /// what it brought is let go of. If the user has closed the pane since, that
+    /// is what ends it, unless they have opened it again
+    /// ([`crate::ui::remote_workspace::RemoteLinks::end_panes`]).
+    fn discard_pane(
+        &self,
+        slot_id: gpui::EntityId,
+        pending: &Entity<crate::ui::pending_pane::PendingPane>,
+        attempt: u32,
+        parts: anyhow::Result<crate::terminal::view::ShellParts>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(parts) = parts else { return };
+        let kept = !parts.restored
+            && self.owns_leaf(slot_id.as_u64())
+            && pending.update(cx, |p, _| p.keep_for_later(attempt, parts.pane_id));
+        if !kept {
+            release_unplaced_pane(parts, true, cx);
+        }
+    }
+
     fn land_pane(
         &mut self,
         slot_id: gpui::EntityId,
@@ -5123,9 +5145,9 @@ impl Tty7App {
                 return;
             }
             Err(e) => {
-                let retry = pending.update(cx, |p, cx| {
+                let (failed, retry) = pending.update(cx, |p, cx| {
                     p.fail(format!("{e:#}"), cx);
-                    p.next_auto_retry()
+                    (p.last_attempt(), p.next_auto_retry())
                 });
                 if let Some(delay) = retry {
                     let pending = pending.clone();
@@ -5137,8 +5159,11 @@ impl Tty7App {
                                 let still_there = app.tabs.iter().any(|tab| {
                                     tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
                                 });
-                                // Try Again got there first, or the tab is gone.
-                                if !still_there || !pending.read(cx).is_failed() {
+                                // Try Again got there first, or a connect after
+                                // a disconnect, or the tab is gone.
+                                let slot = pending.read(cx);
+                                let overtaken = slot.last_attempt() != failed;
+                                if !still_there || overtaken || !slot.is_failed() {
                                     return;
                                 }
                                 pending.update(cx, |p, cx| p.retrying(cx));
@@ -5157,11 +5182,11 @@ impl Tty7App {
             .any(|tab| tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id));
         if !still_there {
             let wanted = !pending.read(cx).end_on_arrival.is_set();
-            release_unplaced_pane(parts, wanted, cx.background_executor());
+            release_unplaced_pane(parts, wanted, cx);
             return;
         }
         let was_focused = pending.read(cx).focus_handle.contains_focused(window, cx);
-        let restored = parts.restored;
+        let restored = parts.restored && !pending.read(cx).unused;
         let view = build_terminal_view(parts, font_size, window, cx);
         let resume = (!restored)
             .then(|| {
@@ -5646,7 +5671,7 @@ impl Tty7App {
             }
             CloseOutcome::Collapsed => {
                 if let Some((pane, route, _)) = ending {
-                    kill_pane_off_thread(route, pane, cx.background_executor());
+                    self.end_pane(route, pane, cx);
                 }
                 focused
                     .and_then(|l| still_coming(&l, cx))
@@ -5749,11 +5774,8 @@ impl Tty7App {
             CloseOutcome::RemoveSelf => self.close_tab_inner(index, true, window, cx),
             CloseOutcome::NotFound => {}
             CloseOutcome::Collapsed => {
-                kill_pane_off_thread(
-                    view.read(cx).pane_route(),
-                    view.read(cx).pane_id,
-                    cx.background_executor(),
-                );
+                let (route, pane) = (view.read(cx).pane_route(), view.read(cx).pane_id);
+                self.end_pane(route, pane, cx);
                 if index == self.active {
                     self.maximized = None;
                     self.focus_active(window, cx);
@@ -6719,6 +6741,7 @@ impl Tty7App {
         if remembered {
             let retiring = crate::ui::tree_sync::Retiring {
                 tab: closing,
+                on: (WorkspaceStore::host_of(cx, self.workspace), self.workspace),
                 panes: held.iter().map(|(id, _)| *id).collect(),
                 route: crate::terminal::PaneRoute::for_workspace(
                     self.window_workspace(cx).as_ref(),
@@ -6734,7 +6757,7 @@ impl Tty7App {
             true => here,
             false => held.into_iter().chain(here).collect(),
         } {
-            kill_pane_off_thread(route, pane, cx.background_executor());
+            self.end_pane(route, pane, cx);
         }
         self.tabs.remove(index);
         // Only losing the renaming tab itself ends the rename — closing an
@@ -6766,11 +6789,18 @@ impl Tty7App {
             self.remember_closed_here(snapshot);
             unsent.coming.iter().for_each(|pane| pane.end.set());
             for pane in unsent.panes {
-                kill_pane_off_thread(unsent.route.clone(), pane, cx.background_executor());
+                self.end_pane(unsent.route.clone(), pane, cx);
             }
         }
         cx.notify();
         self.offer_worktree_cleanup(worktree_cwd, cx);
+    }
+
+    /// Ends `pane`, which `route` leads to: one of the window's machine, or an
+    /// SSH pane this computer connected.
+    fn end_pane(&self, route: crate::terminal::PaneRoute, pane: u64, cx: &mut App) {
+        let on = (WorkspaceStore::host_of(cx, self.workspace), self.workspace);
+        crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
     }
 
     /// Keep a closed tab in this window's own list, for a machine that keeps
@@ -11979,6 +12009,7 @@ fn session_to_pane(
                         workspace.cloned(),
                         id,
                         Some(owner),
+                        &|| true,
                     ) {
                         Ok(parts) => {
                             return Some(Pane::leaf(PaneSlot::Ready(build_terminal_view(
@@ -12112,6 +12143,7 @@ pub(crate) fn new_terminal(
             restore_pane,
             shell,
             owner,
+            &|| true,
         )?;
         return Ok(PaneSlot::Ready(build_terminal_view(
             parts, font_size, window, cx,
@@ -12194,24 +12226,43 @@ fn connecting_slot(
     PaneSlot::Connecting(pending)
 }
 
+/// Every pane of another machine sets out from here, whatever it is asked for:
+/// a new tab, a tab woken or reopened, a layout put up, a retry. None does while
+/// the user has disconnected from the machine, and one that was out by then
+/// comes to nothing (see [`Tty7App::discard_pane`]).
 fn start_pane_spawn(
     pending: Entity<crate::ui::pending_pane::PendingPane>,
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) {
     let spawn = pending.read(cx).spawn.clone();
+    let engagement = match &spawn.workspace {
+        Some(on) => crate::ui::remote_workspace::RemoteLinks::engaged_with(cx, on.target.host_id()),
+        None => Some(Default::default()),
+    };
+    let Some(engagement) = engagement else {
+        pending.update(cx, |p, cx| p.disconnect(cx));
+        return;
+    };
+    let attempt = pending.update(cx, |p, _| p.set_out());
     let slot_id = pending.entity_id();
     let end_on_arrival = pending.read(cx).end_on_arrival.clone();
     let font_size = spawn.font_size;
+    let for_attempt = engagement.clone();
     cx.spawn_in(window, async move |this, cx| {
         let parts = cx
             .background_executor()
             .spawn(async move {
+                let wanted = || !for_attempt.is_over();
                 if spawn.attach_only {
                     use anyhow::Context as _;
                     let pane = spawn.restore_pane.context("no pane to attach to")?;
-                    let mut parts =
-                        TerminalView::attach_shell_terminal_in(spawn.workspace, pane, spawn.owner)?;
+                    let mut parts = TerminalView::attach_shell_terminal_in(
+                        spawn.workspace,
+                        pane,
+                        spawn.owner,
+                        &wanted,
+                    )?;
                     parts.taken_for_ssh = true;
                     return Ok(parts);
                 }
@@ -12221,6 +12272,7 @@ fn start_pane_spawn(
                     spawn.restore_pane,
                     spawn.shell.clone(),
                     spawn.owner,
+                    &wanted,
                 )
             })
             .await;
@@ -12229,14 +12281,20 @@ fn start_pane_spawn(
         // and the settings window draws it too.
         let _ = cx.update(|window, cx| {
             this.update(cx, |app, cx| {
-                if let Some(parts) = parts.take() {
+                let Some(parts) = parts.take() else { return };
+                if engagement.is_over() {
+                    app.discard_pane(slot_id, &pending, attempt, parts, cx);
+                } else {
                     app.land_pane(slot_id, &pending, parts, font_size, window, cx);
                 }
             })
         });
         // Still here: the window it was for closed in the meantime.
         if let Some(Ok(parts)) = parts {
-            release_unplaced_pane(parts, !end_on_arrival.is_set(), cx.background_executor());
+            // As in `discard_pane` once the user has disconnected.
+            let wanted = engagement.is_over() || !end_on_arrival.is_set();
+            let cx: &mut gpui::AsyncApp = cx;
+            cx.update(|cx| release_unplaced_pane(parts, wanted, cx));
         }
     })
     .detach();
@@ -12251,11 +12309,7 @@ fn start_pane_spawn(
 /// Dropping the parts is what detaches from it. Where the user closed the pane
 /// itself it is not `wanted`: the close ended it (see [`pane_to_end`]), and it
 /// is ended again here in case that did not get through.
-fn release_unplaced_pane(
-    parts: crate::terminal::view::ShellParts,
-    wanted: bool,
-    executor: &gpui::BackgroundExecutor,
-) {
+fn release_unplaced_pane(parts: crate::terminal::view::ShellParts, wanted: bool, cx: &mut App) {
     let pane = parts.pane_id;
     if parts.restored && wanted {
         log::info!("pane {pane} reattached after its slot went away; detaching");
@@ -12263,7 +12317,13 @@ fn release_unplaced_pane(
     }
     log::info!("pane {pane} arrived after its slot closed; killing it");
     let route = crate::terminal::PaneRoute::for_workspace(parts.workspace.as_ref());
-    kill_pane_off_thread(route, pane, executor);
+    let Some(ws) = &parts.workspace else {
+        let kill = async move { crate::terminal::RemoteTerminal::kill_pane_on(&route, pane) };
+        cx.background_executor().spawn(kill).detach();
+        return;
+    };
+    let on = (ws.target.host_id(), ws.workspace);
+    crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
 }
 
 /// The pane that closing `slot` has to end: its id, the route to it, and
@@ -12367,16 +12427,6 @@ fn split_machine_held(
         v.into_iter().map(|(id, route, _)| (id, route)).collect()
     };
     (strip(held), strip(here))
-}
-
-fn kill_pane_off_thread(
-    route: crate::terminal::PaneRoute,
-    pane_id: u64,
-    executor: &gpui::BackgroundExecutor,
-) {
-    executor
-        .spawn(async move { crate::terminal::RemoteTerminal::kill_pane_on(&route, pane_id) })
-        .detach();
 }
 
 /// Routes the file links clicked in a pane to whatever the app opens files

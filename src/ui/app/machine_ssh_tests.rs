@@ -311,6 +311,7 @@ fn describe(slot: &PaneSlot, cx: &gpui::App) -> String {
                 PendingState::Failed(_) => format!("{pane}: failed"),
                 PendingState::NotRunning { ssh: true } => format!("{pane}: ssh not running"),
                 PendingState::NotRunning { ssh: false } => format!("{pane}: not running"),
+                PendingState::Disconnected => format!("{pane}: disconnected"),
             }
         }
     }
