@@ -107,7 +107,10 @@ pub(crate) fn not_filed(
     };
     Ok(failed_with_pane(
         pane,
-        error.context(format!("{left} — `{} pane ls --all` lists it", ctx.tty7())),
+        error.context(format!(
+            "{left} — `{} pane ls --all` lists it if it is",
+            ctx.tty7()
+        )),
     ))
 }
 
@@ -6254,17 +6257,21 @@ mod left_behind_tests {
         assert!(err.contains("$TTY7_WS") && err.contains(&gone), "{err}");
         assert!(backend.runs.is_empty());
 
-        // As --ws, it may be a name.
-        let by_name = Context {
-            ws: Some("api".into()),
-            ..Context::default()
-        };
-        run(&kept, &by_name, &mut backend).unwrap();
-        assert_eq!(backend.runs.len(), 1);
+        // As --ws, it may be a name or the start of an id.
+        let api = backend.machine.workspaces[0].id;
+        for ws in ["api".to_string(), api.to_string()[..8].to_string()] {
+            let short = Context {
+                ws: Some(ws),
+                ..Context::default()
+            };
+            run(&kept, &short, &mut backend).unwrap();
+            assert_eq!(backend.runs.last().unwrap().workspace, Some(api));
+        }
+        assert_eq!(backend.runs.len(), 2);
 
         // Nothing is filed without --keep, so nothing needs the workspace.
         run(&["tty7", "run", "--", "job"], &inside, &mut backend).unwrap();
-        assert_eq!(backend.runs.len(), 2);
+        assert_eq!(backend.runs.len(), 3);
     }
 
     /// All that was asked for is there; only no window shows it.
