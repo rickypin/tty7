@@ -732,11 +732,14 @@ impl Tty7App {
             }
         }
         let mut panes = self.tabs.iter().flat_map(|tab| tab.pane.terminals());
-        if !panes.any(|leaf| leaf.read(cx).pane_id == request.pane_id) {
+        let asked = |view: &crate::terminal::view::TerminalView| {
+            view.pane_id == request.pane_id && view.forward_route().owner_key() == request.owner
+        };
+        if !panes.any(|leaf| asked(leaf.read(cx))) {
             return;
         }
         let what = match &request.wanted {
-            Wanted::Rule { .. } if form_waits && self.shows_forwards_of(request.pane_id) => return,
+            Wanted::Rule { .. } if form_waits && self.shows_forward_form(cx) => return,
             Wanted::Rule { .. } => L10nKey::ForwardSetUpFailed,
             Wanted::Gone(_) => L10nKey::ForwardRemoveFailed,
             Wanted::Enabled { .. } => L10nKey::ForwardSwitchFailed,
@@ -765,17 +768,31 @@ impl Tty7App {
         }
     }
 
-    /// The forwards of the pane on show, for its ports to be matched with.
+    /// The forwards of the pane on show, for its ports to be matched with. None
+    /// for an SSH pane of the workspace's machine: the workspace's forwards
+    /// lead to the machine, and the pane's ports are on another host.
     pub(crate) fn forward_rows(&self, pane_id: u64, cx: &gpui::App) -> Vec<ForwardRow> {
+        let pane = self.pane_of_panel(pane_id, cx);
+        if pane.is_some_and(|leaf| leaf.read(cx).is_ssh_of_its_machine()) {
+            return Vec::new();
+        }
         let owner = self.forward_route(pane_id, cx).owner_key();
         let panel = &self.loopback_panel;
         panel.requests.rows(owner, pane_id, &panel.managed)
     }
 
-    fn shows_forwards_of(&self, pane_id: u64) -> bool {
+    /// Whether the form is open for this pane, and not for another daemon's of
+    /// the same number.
+    pub(crate) fn forward_form_is_for(&self, pane_id: u64, cx: &gpui::App) -> bool {
+        self.loopback_panel.form_pane_id == Some(pane_id)
+            && self.loopback_panel.form_owner == Some(self.forward_route(pane_id, cx).owner_key())
+    }
+
+    fn shows_forward_form(&self, cx: &gpui::App) -> bool {
+        let shown = self.right_panel.procs_pane;
         self.right_panel_visible
             && self.right_panel_tab == crate::core::config::RightPanelTab::Info
-            && self.right_panel.procs_pane == Some(pane_id)
+            && shown.is_some_and(|pane_id| self.forward_form_is_for(pane_id, cx))
     }
 
     /// Takes what the session listed for the panel, and says whether it did:
@@ -1911,7 +1928,7 @@ mod forward_request_tests {
 
     /// Fills the long form in with a forward of `port` to 10.0.0.5:80.
     fn fill(app: &mut Tty7App, port: &str, window: &mut gpui::Window, cx: &mut Context<Tty7App>) {
-        app.loopback_panel.form_pane_id = Some(1);
+        app.open_forward_form(1, cx);
         app.loopback_panel.mf_advanced = true;
         let typed = [
             (&app.loopback_panel.mf_bind_port, port),
@@ -2260,6 +2277,108 @@ mod forward_request_tests {
         until("it is given up", &app, &mut vcx, nothing_is_out);
         assert_eq!(notices(&mut vcx), 0);
         assert!(app.read_with(&vcx, |app, _| app.loopback_panel.requests.list.is_empty()));
+    }
+
+    /// Puts a pane of another machine in front that has the number of the one
+    /// in the first tab, with lists of its forwards still to come.
+    fn show_the_machines_pane_1(
+        session: &FarSession,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> crate::daemon::transport::Stream {
+        session.set(|s| s.stops_before = Some("list"));
+        let stream = app.update_in(vcx, |app, window, cx| {
+            let spec = serde_json::from_str(
+                r#"{"host":"dev.example.com","port":22,"user":"me","auth_mode":"auto"}"#,
+            );
+            let (view, stream) = crate::terminal::view::quiet_test_pane(1, window, cx);
+            let workspace = crate::terminal::PaneWorkspace {
+                workspace: crate::core::session::WorkspaceId::new(),
+                target: crate::core::session::RemoteTarget::direct("me", "dev.example.com", 22),
+                spec: Ok(spec.unwrap()),
+                label: None,
+                resize_echo: false,
+                size_lease: false,
+            };
+            view.update(cx, |view, _| view.set_workspace(Some(workspace)));
+            let pane = crate::ui::pane::Pane::leaf(crate::ui::pane::PaneSlot::Ready(view));
+            app.tabs.push(crate::ui::app::Tab::new(pane));
+            app.active = 1;
+            cx.notify();
+            stream
+        });
+        vcx.run_until_parked();
+        stream
+    }
+
+    /// Each daemon numbers its panes on its own. What was asked for one is
+    /// settled for that one, whatever has come to the front since.
+    #[gpui::test]
+    fn an_answer_is_not_for_another_daemons_pane_of_the_same_number(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_managed_forward_form(1, window, cx);
+            app.set_managed_forward_enabled(1, 1, false, cx);
+        });
+        session.wait_until_asked("off 1", &mut vcx);
+
+        let _stream = show_the_machines_pane_1(&session, &app, &mut vcx);
+        let nothing_of_it = |app: &Tty7App, cx: &gpui::App| {
+            app.loopback_panel.managed.is_empty()
+                && app.forward_rows(1, cx).is_empty()
+                && !app.forward_form_is_for(1, cx)
+        };
+        assert!(app.read_with(&vcx, nothing_of_it));
+        session.set(|s| s.held = false);
+        until("it is off", &app, &mut vcx, nothing_is_out);
+        assert!(app.read_with(&vcx, nothing_of_it));
+
+        app.update(&mut vcx, |app, cx| {
+            app.active = 0;
+            cx.notify();
+        });
+        session.set(|s| s.stops_before = None);
+        until("its own list is back", &app, &mut vcx, |app| {
+            drawn(app) == [(8080, false, None)]
+        });
+        assert!(app.read_with(&vcx, |app, cx| app.forward_form_is_for(1, cx)));
+    }
+
+    /// The form is out of sight: what is in front is a pane of another daemon
+    /// that only has the number.
+    #[gpui::test]
+    fn a_failure_is_told_when_its_form_is_out_of_sight(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            fill(app, "9000", window, cx);
+            app.add_managed_forward(1, cx);
+        });
+        session.wait_until_asked("add 9000", &mut vcx);
+        let _stream = show_the_machines_pane_1(&session, &app, &mut vcx);
+        until("it is given up", &app, &mut vcx, nothing_is_out);
+        assert_eq!(notices(&mut vcx), 1);
+    }
+
+    /// The pane has been closed, and the one that is left only has its number.
+    #[gpui::test]
+    fn another_daemons_pane_does_not_hear_of_it_either(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update(&mut vcx, |app, cx| app.remove_managed_forward(1, 1, cx));
+        session.wait_until_asked("remove 1", &mut vcx);
+        let _stream = show_the_machines_pane_1(&session, &app, &mut vcx);
+        app.update(&mut vcx, |app, cx| {
+            app.tabs.remove(0);
+            app.active = 0;
+            cx.notify();
+        });
+        until("it is given up", &app, &mut vcx, nothing_is_out);
+        assert_eq!(notices(&mut vcx), 0);
     }
 
     #[gpui::test]

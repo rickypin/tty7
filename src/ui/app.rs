@@ -989,6 +989,7 @@ pub(crate) struct GroupRename {
 
 pub(crate) struct LoopbackForwardPanelState {
     pub(crate) form_pane_id: Option<u64>,
+    pub(crate) form_owner: Option<ForwardOwnerKey>,
     pub(crate) managed: Vec<crate::daemon::protocol::ManagedForward>,
     pub(crate) mf_kind: crate::daemon::protocol::SshForwardKind,
     pub(crate) mf_bind_host: Entity<InputState>,
@@ -1870,6 +1871,7 @@ impl Tty7App {
             shells_host: HostId::LOCAL,
             loopback_panel: LoopbackForwardPanelState {
                 form_pane_id: None,
+                form_owner: None,
                 managed: Vec::new(),
                 mf_kind: crate::daemon::protocol::SshForwardKind::Local,
                 mf_bind_host,
@@ -4274,7 +4276,11 @@ impl Tty7App {
     /// in front, so that is looked in first: a window on another machine can
     /// hold a pane of this computer's daemon and one of the machine's under the
     /// same number.
-    fn pane_of_panel(&self, pane_id: u64, cx: &gpui::App) -> Option<Entity<TerminalView>> {
+    pub(crate) fn pane_of_panel(
+        &self,
+        pane_id: u64,
+        cx: &gpui::App,
+    ) -> Option<Entity<TerminalView>> {
         let front = self.tabs.get(self.active);
         front
             .into_iter()
@@ -4385,7 +4391,7 @@ impl Tty7App {
         }
         self.loopback_panel.mf_request = None;
         self.loopback_panel.mf_kind = forward.kind;
-        self.loopback_panel.form_pane_id = Some(forward.pane_id);
+        self.open_forward_form(forward.pane_id, cx);
         self.loopback_panel.mf_error = None;
         // A rule that already exists is shown whole: the short form cannot
         // spell a bind host or a remote forward, so editing one through it
@@ -4540,9 +4546,14 @@ impl Tty7App {
             return;
         }
         self.set_right_panel_tab(crate::core::config::RightPanelTab::Info, cx);
-        if self.loopback_panel.form_pane_id != Some(ctx.pane_id) {
+        if !self.forward_form_is_for(ctx.pane_id, cx) {
             self.toggle_managed_forward_form(ctx.pane_id, window, cx);
         }
+    }
+
+    pub(crate) fn open_forward_form(&mut self, pane_id: u64, cx: &gpui::App) {
+        self.loopback_panel.form_pane_id = Some(pane_id);
+        self.loopback_panel.form_owner = Some(self.forward_route(pane_id, cx).owner_key());
     }
 
     pub(crate) fn toggle_managed_forward_form(
@@ -4551,11 +4562,11 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loopback_panel.form_pane_id == Some(pane_id) {
+        if self.forward_form_is_for(pane_id, cx) {
             self.close_managed_forward_form(window, cx);
             return;
         }
-        self.loopback_panel.form_pane_id = Some(pane_id);
+        self.open_forward_form(pane_id, cx);
         self.loopback_panel.mf_advanced = false;
         self.loopback_panel.mf_kind = crate::daemon::protocol::SshForwardKind::Local;
         self.cancel_managed_forward_edit(window, cx);

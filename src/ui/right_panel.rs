@@ -1520,7 +1520,7 @@ impl Tty7App {
             .map(|p| (p.ports.clone(), p.probe.clone()))
             .unwrap_or_default();
         let forwards = self.forward_rows(pane_id, cx);
-        let form_open = self.loopback_panel.form_pane_id == Some(pane_id);
+        let form_open = self.forward_form_is_for(pane_id, cx);
         // A pane that cannot hold a forward and is serving nothing has no
         // section: the heading alone would be an empty promise.
         //
@@ -1843,9 +1843,13 @@ impl Tty7App {
                 view.ssh_phase(),
                 Some(crate::daemon::protocol::SshPhase::Connected)
             );
+        // The workspace's connection ends at its machine, short of the host
+        // that an SSH pane of the machine's is on.
+        let has_forwards =
+            (connected_ssh || view.workspace().is_some()) && !view.is_ssh_of_its_machine();
         Some(PaneForwardCtx {
             pane_id: view.pane_id,
-            route: (connected_ssh || view.workspace().is_some()).then(|| view.forward_route()),
+            route: has_forwards.then(|| view.forward_route()),
             port_route: view.port_route(cx),
             host: (!view.host_id().is_local())
                 .then(|| view.host(cx))
@@ -2021,6 +2025,14 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let Some(pane_id) = pane_id else { return };
+        // The number alone does not say which pane it is: this computer and a
+        // machine each count their own.
+        let whose = |route: &Option<crate::ui::app::ForwardRoute>| {
+            let own = crate::ui::app::ForwardOwnerKey::Pane(pane_id);
+            route.as_ref().map_or(own, |route| route.owner_key())
+        };
+        let same = self.right_panel.procs_pane == Some(pane_id)
+            && whose(&self.right_panel.procs_forwards) == whose(&forwards);
         self.right_panel.procs_forwards = forwards.clone();
         self.right_panel.procs_host = host.clone();
         // Per host, not per pane — see `link_host`. A pane of this machine's
@@ -2031,7 +2043,7 @@ impl Tty7App {
             self.right_panel.link_host = link_host;
             self.right_panel.link_rtt = None;
         }
-        if self.right_panel.procs_pane != Some(pane_id) {
+        if !same {
             self.right_panel.procs_pane = Some(pane_id);
             self.right_panel.procs = None;
             self.loopback_panel.managed.clear();

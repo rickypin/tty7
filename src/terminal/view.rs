@@ -13348,8 +13348,10 @@ mod gpui_tests {
     fn no_path_of_an_ssh_pane_of_the_workspace_machine_is_taken_for_the_machines(
         cx: &mut TestAppContext,
     ) {
-        use super::FileUrlPlace;
+        use super::{FileUrlPlace, LinkAt, TabDirs};
         use crate::daemon::protocol::{RemoteContext, RemoteKind};
+
+        const PRINTED: &[u8] = b"see /etc/hosts";
 
         fn wait(
             window: &gpui::WindowHandle<TerminalView>,
@@ -13364,8 +13366,13 @@ mod gpui_tests {
         }
 
         let (window, mut daemon) = harness(cx);
+        DaemonMsg::Output(PRINTED.to_vec())
+            .encode(&mut daemon)
+            .unwrap();
         DaemonMsg::Cwd("/srv".into()).encode(&mut daemon).unwrap();
-        wait(&window, cx, |view| view.cwd().is_some());
+        wait(&window, cx, |view| {
+            view.cwd().is_some() && !view.cell_is_blank(PRINTED.len() - 1, 0)
+        });
         window
             .update(cx, |view, _, cx| {
                 bind_to_a_disconnected_remote_workspace(view, cx);
@@ -13375,6 +13382,11 @@ mod gpui_tests {
                 assert!(view.paste_spec().is_some());
                 let place = view.file_url_place("file:///etc/hosts");
                 assert!(matches!(place, FileUrlPlace::PaneHost(_)));
+                let link = view.resolve_link_now(4, 0, false, cx);
+                assert!(
+                    matches!(link, LinkAt::Unresolved { .. }),
+                    "the machine says"
+                );
             })
             .unwrap();
 
@@ -13400,6 +13412,14 @@ mod gpui_tests {
                 assert!(!view.upload_for_remote(vec!["/tmp/a".into()], cx));
                 let place = view.file_url_place("file:///etc/hosts");
                 assert!(matches!(place, FileUrlPlace::FarEnd));
+                let link = view.resolve_link_now(4, 0, false, cx);
+                assert!(matches!(link, LinkAt::None), "nobody here can say");
+                let nowhere = TabDirs {
+                    cwd: None,
+                    share_cwd: None,
+                };
+                assert_eq!(view.tab_dirs(), nowhere, "nor what a Tab is to offer");
+                assert!(!view.spawn_remote_path_completion("ls /et", 6, true, cx));
 
                 assert!(!view.ssh_ended_on_its_machine());
                 view.relink_abandoned = true;

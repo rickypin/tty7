@@ -789,8 +789,31 @@ fn no_files_are_offered_for_one(cx: &mut TestAppContext) {
         app.active = 1;
         assert_eq!(app.remote_files_host(window, cx), None);
         assert!(!app.panel_search_ssh_pane(window, cx), "nor pointed to");
-        let ctx = app.pane_forward_ctx(window, cx).unwrap();
-        assert_eq!(ctx.port_route, crate::terminal::view::PortRoute::Blocked);
+    });
+}
+
+/// The workspace's forwards lead to its machine. Next to the ports of such a
+/// pane they would pass for ways to its host.
+#[gpui::test]
+fn no_forwards_are_offered_for_one(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], |store, ws| {
+        for pane in [PaneSeed::bare(SHELL), ssh(DB, spec("db.example.com"))] {
+            store.tab_create(ws, None, pane, None, None).unwrap();
+        }
+    });
+    far.until("both are up", |app, cx| {
+        let views = |tab: usize| app.tabs[tab].pane.terminals();
+        views(0).len() == 1 && views(1).iter().any(|v| v.read(cx).is_ssh_of_its_machine())
+    });
+    far.app.update_in(&mut far.vcx, |app, window, cx| {
+        for (tab, pane, theirs) in [(0, SHELL, false), (1, DB, true)] {
+            app.active = tab;
+            app.loopback_panel.managed = vec![forward_of(pane, &ForwardRule::default())];
+            let ctx = app.pane_forward_ctx(window, cx).unwrap();
+            assert_eq!(ctx.pane_id, pane);
+            assert_eq!(ctx.route.is_none(), theirs);
+            assert_eq!(app.forward_rows(pane, cx).is_empty(), theirs);
+        }
     });
 }
 
