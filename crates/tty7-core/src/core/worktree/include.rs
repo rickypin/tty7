@@ -17,11 +17,15 @@
 //! A remote host has no copy of its own to ask for, so there the bytes go
 //! through `Host::read_file` / `write_file` under a budget — enough for the
 //! config files this is for, not for a dependency tree.
+//!
+//! No rule brings the worktrees under `.tty7/worktrees` along, and no directory
+//! is copied into itself.
 
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use super::{MANAGED, nearest};
 use crate::core::regular_file;
 use crate::host::Host;
 
@@ -60,7 +64,9 @@ pub fn carry(host: &dyn Host, main_root: &Path, worktree: &Path) -> Carried {
         if host.stat(&dst).is_ok() {
             continue;
         }
-        let result = if host.id().is_local() {
+        let result = if is_inside(host, &dst, &src) {
+            Err("the new worktree is inside it".into())
+        } else if host.id().is_local() {
             copy_local(&src, &dst)
         } else {
             copy_remote(host, &src, &dst, &mut budget)
@@ -136,7 +142,8 @@ impl Rules {
     }
 }
 
-/// The ignored paths in `main_root` the rules select, outermost only.
+/// The ignored paths in `main_root` the rules select, outermost only, and
+/// without tty7's own worktrees.
 fn picks(host: &dyn Host, main_root: &Path, rules: &Rules) -> Vec<String> {
     let Ok(out) = host.git(
         main_root,
@@ -172,6 +179,57 @@ fn picks(host: &dyn Host, main_root: &Path, rules: &Rules) -> Vec<String> {
     // ignored, though the directory itself is not. Git has the last word.
     let found = confirm_ignored(host, main_root, found);
     outermost(found)
+        .into_iter()
+        .flat_map(|rel| beside_managed(host, main_root, rel))
+        .collect()
+}
+
+/// Whether `rel` is `dir` or in it. In any letter case, because where the file
+/// system does not tell cases apart git goes by whichever is on disk.
+fn within(rel: &str, dir: &str) -> bool {
+    rel.get(..dir.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(dir))
+        && matches!(rel.as_bytes().get(dir.len()), None | Some(b'/'))
+}
+
+/// What of `rel` is not tty7's worktrees: nothing, all of it, or, of a directory
+/// they are in, what else it holds. A repo that ignores all of `.tty7/` has its
+/// setup script there too, and a rule for it is how a worktree gets one.
+fn beside_managed(host: &dyn Host, root: &Path, rel: String) -> Vec<String> {
+    if within(&rel, MANAGED) {
+        return Vec::new();
+    }
+    let dir = join_rel(host, root, &rel);
+    // A link is carried as one, and has nothing in it.
+    if !within(MANAGED, &rel) || !is_real_dir(host, &dir) {
+        return vec![rel];
+    }
+    let Ok(entries) = host.read_dir(&dir, None) else {
+        // For `carry` to say that it was left out.
+        return vec![rel];
+    };
+    entries
+        .iter()
+        .flat_map(|e| beside_managed(host, root, format!("{rel}/{}", e.name)))
+        .collect()
+}
+
+fn is_real_dir(host: &dyn Host, path: &Path) -> bool {
+    host.stat(path).is_ok_and(|m| m.is_dir && !m.is_symlink)
+}
+
+/// Whether `dst`, which need not be there yet, is inside the directory `src`,
+/// by where the two are on disk: `.tty7/worktrees` can be a link to a directory
+/// a rule asks for. Copied into itself, a directory never ends.
+fn is_inside(host: &dyn Host, dst: &Path, src: &Path) -> bool {
+    if !is_real_dir(host, src) {
+        return false;
+    }
+    let real = host.canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    match nearest(host, dst) {
+        Ok(Some((dst, _))) => dst.starts_with(real),
+        _ => dst.starts_with(src),
+    }
 }
 
 fn walk(
@@ -182,6 +240,10 @@ fn walk(
     found: &mut Vec<String>,
     walked: &mut usize,
 ) {
+    // Whole checkouts, which would use up `walked`.
+    if within(dir, MANAGED) {
+        return;
+    }
     let Ok(entries) = host.read_dir(&join_rel(host, root, dir), None) else {
         return;
     };
@@ -340,6 +402,45 @@ mod tests {
             "a".into(),
         ]);
         assert_eq!(got, vec!["a", "ab", "c/d"]);
+    }
+
+    #[test]
+    fn the_directory_of_the_worktrees_is_told_by_name_in_any_case() {
+        for rel in [
+            ".tty7/worktrees",
+            ".tty7/worktrees/a/.env",
+            ".TTY7/Worktrees/a",
+        ] {
+            assert!(within(rel, MANAGED), "{rel}");
+        }
+        for rel in [
+            ".tty7",
+            ".tty7/setup",
+            ".tty7/worktrees-old",
+            "a/.tty7/worktrees",
+            ".tty7/worktree\u{fffd}",
+        ] {
+            assert!(!within(rel, MANAGED), "{rel}");
+        }
+        assert!(within(MANAGED, ".tty7"));
+        assert!(!within(MANAGED, ".tty"));
+    }
+
+    /// A walk may look at so many entries, and a file comes after the
+    /// directories beside it.
+    #[test]
+    fn a_walk_does_not_spend_itself_on_the_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(".tty7/worktrees/old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("setup"), "").unwrap();
+        std::fs::write(dir.path().join(".tty7/setup"), "").unwrap();
+        let host = crate::host::local::LocalHost::new();
+        let (mut found, mut walked) = (Vec::new(), 0);
+        let rules = Rules::parse("/.tty7/**/setup\n");
+        walk(&*host, dir.path(), ".tty7", &rules, &mut found, &mut walked);
+        assert_eq!(found, [".tty7/setup"]);
+        assert_eq!(walked, 2);
     }
 
     #[cfg(unix)]

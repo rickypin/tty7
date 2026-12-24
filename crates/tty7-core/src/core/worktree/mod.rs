@@ -31,6 +31,9 @@ use crate::host::Host;
 use survey::Survey;
 pub use survey::{Blocker, Blockers, Ignored};
 
+/// Where the worktrees are, from the main checkout and as git spells it.
+const MANAGED: &str = ".tty7/worktrees";
+
 /// Where removed worktrees leave their last state.
 const TRASH_REFS: &str = "refs/tty7/trash";
 
@@ -72,7 +75,7 @@ pub struct WorktreeDefaults {
 }
 
 fn managed_root(host: &dyn Host, main_root: &Path) -> PathBuf {
-    host.join(&host.join(main_root, ".tty7"), "worktrees")
+    include::join_rel(host, main_root, MANAGED)
 }
 
 fn git(host: &dyn Host, dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -1566,6 +1569,105 @@ mod tests {
             assert_ne!(is, was, "written in place");
             let _ = std::fs::remove_dir_all(&repo);
         }
+    }
+
+    /// A name that keeps it short if a worktree is ever copied into itself
+    /// again: that goes on until the path is too long.
+    fn deep(name: &str) -> String {
+        format!("{name}-{}", "x".repeat(60))
+    }
+
+    #[test]
+    fn no_rule_brings_the_other_worktrees_or_the_new_one_along() {
+        for h in hosts() {
+            let repo = temp_repo("incl-self");
+            let old = create(&*h, &repo, &req("old")).unwrap().path;
+            std::fs::write(old.join("b.local"), "old").unwrap();
+            for file in [".env", ".tty7/setup", ".tty7/cache/c.local"] {
+                let file = repo.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "own").unwrap();
+            }
+            let env = &[".env"][..];
+            let all = &[".env", ".tty7/cache", ".tty7/setup"][..];
+            for (nth, (ignored, rules, want)) in [
+                (".env\n", "*\n", env),
+                (".env\n", "**\n", env),
+                (".env\n", ".*\n", env),
+                (".env\n", ".env\n.tty7/\n", env),
+                (".env\n", ".env\n/.tty7/worktrees/\n", env),
+                // Nothing under `.tty7/` is for the repo to keep here.
+                (".env\n.tty7/\n", "*\n", all),
+                (".env\n.tty7/\n", ".env\n.tty7/\n", all),
+                (".env\n.tty7/\n", "/.tty7/setup\n", &[".tty7/setup"]),
+                (
+                    ".env\n.tty7/\n",
+                    "/.tty7/**/*.local\n",
+                    &[".tty7/cache/c.local"],
+                ),
+                (
+                    ".env\n.tty7/\n",
+                    "/.tty7/worktrees/old/b.local\n.env\n",
+                    env,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                std::fs::write(repo.join(".gitignore"), ignored).unwrap();
+                std::fs::write(repo.join(".worktreeinclude"), rules).unwrap();
+                let wt = create(&*h, &repo, &req(&deep(&nth.to_string()))).unwrap();
+                let mut copied = wt.carried.copied.clone();
+                copied.sort();
+                assert_eq!(copied, want, "{ignored:?} {rules:?}");
+                assert_eq!(wt.carried.skipped, [], "{ignored:?} {rules:?}");
+                for file in want {
+                    assert!(wt.path.join(file).exists(), "{file}");
+                }
+                assert!(!wt.path.join(".tty7/worktrees").exists(), "{rules:?}");
+            }
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    /// The directory the worktrees are in can be a link to one with a name a
+    /// rule asks for.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_with_the_new_worktree_in_it_is_not_copied() {
+        for h in hosts() {
+            let repo = temp_repo("incl-link");
+            std::fs::write(repo.join(".gitignore"), ".env\n/store/\n").unwrap();
+            std::fs::write(repo.join(".worktreeinclude"), "*\n").unwrap();
+            std::fs::write(repo.join(".env"), "own").unwrap();
+            std::fs::create_dir_all(repo.join("store/wts")).unwrap();
+            std::fs::create_dir(repo.join(".tty7")).unwrap();
+            std::os::unix::fs::symlink("../store/wts", repo.join(".tty7/worktrees")).unwrap();
+            let wt = create(&*h, &repo, &req(&deep("link"))).unwrap();
+            assert!(wt.path.join("a.txt").exists());
+            assert_eq!(wt.carried.copied, [".env"]);
+            let why = "the new worktree is inside it";
+            assert_eq!(wt.carried.skipped, [("store".into(), why.into())]);
+            assert!(!wt.path.join("store").exists());
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    /// Nothing is copied into anything where `.tty7` itself is a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_where_the_worktrees_are_is_carried_as_the_link() {
+        let repo = temp_repo("incl-tty7-link");
+        std::fs::write(repo.join(".gitignore"), "/.tty7\n/store/\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".tty7\n").unwrap();
+        std::fs::create_dir_all(repo.join("store/setup")).unwrap();
+        let store = repo.join("store");
+        std::os::unix::fs::symlink(&store, repo.join(".tty7")).unwrap();
+        let wt = create(&*h(), &repo, &req(&deep("link"))).unwrap();
+        assert_eq!(wt.carried.copied, [".tty7"]);
+        assert_eq!(wt.carried.skipped, []);
+        assert_eq!(std::fs::read_link(wt.path.join(".tty7")).unwrap(), store);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

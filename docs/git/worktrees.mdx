@@ -46,7 +46,8 @@ in gitignore syntax:
 config/local/*.json
 ```
 
-A path is copied only if it matches **and** git ignores it.
+A path is copied only if it matches **and** git ignores it. The worktrees under
+`.tty7/worktrees` are left out, by a rule as wide as `*` too.
 
 Copies are copy-on-write where the filesystem supports it (APFS on macOS,
 btrfs and XFS on Linux): a copied directory costs no disk until one side
