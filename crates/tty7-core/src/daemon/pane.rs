@@ -3740,7 +3740,7 @@ impl DaemonPane {
         }
         // The streams of those told stay open, as after any exit. They hang up
         // themselves, and say so on the stream first; on one already closed,
-        // that write is a SIGPIPE, which ends the CLI with nothing reported.
+        // that write is a SIGPIPE, which ends an older CLI with nothing said.
         let code = st.exit_code;
         notify(&mut st, DaemonMsg::Exited { code });
     }

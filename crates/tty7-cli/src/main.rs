@@ -1,3 +1,7 @@
+// First, for its `eprintln!` to be everybody's.
+#[macro_use]
+mod stdio;
+
 mod address;
 mod backend;
 mod cli;
@@ -9,7 +13,6 @@ mod output;
 mod resolve;
 mod screen;
 mod server;
-mod stdio;
 #[cfg(test)]
 mod testbed;
 mod trace;
@@ -19,8 +22,6 @@ use clap::Parser;
 
 fn main() -> std::process::ExitCode {
     tty7_core::core::build_info::set_commit(env!("TTY7_COMMIT"));
-    // Before the first byte goes out, and before clap can print a usage error.
-    stdio::end_pipelines_quietly();
     let cli = cli::Cli::parse();
     let json = cli.json;
     let quiet = cli.quiet;

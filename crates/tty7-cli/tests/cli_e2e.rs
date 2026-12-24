@@ -136,6 +136,11 @@ fn main() {
             "restart_in_place_names_every_pane_it_kept",
             restart_in_place_names_every_pane_it_kept,
         ),
+        #[cfg(unix)]
+        (
+            "a_wait_outlives_a_restart_in_place",
+            a_wait_outlives_a_restart_in_place,
+        ),
         (
             "agent_session_commands_round_trip",
             agent_session_commands_round_trip,
@@ -1511,6 +1516,52 @@ fn restart_in_place_names_every_pane_it_kept(daemon: &Daemon) {
         running.contains(&first) && running.contains(&second),
         "the receipt says kept, the daemon lists {running:?}"
     );
+}
+
+/// `tty7 server` asked to do `what` with this test's own server. A server it
+/// starts is this test binary, as in `restart_in_place_names_every_pane_it_kept`.
+#[cfg(unix)]
+fn tell_the_server(daemon: &Daemon, what: &str) {
+    let own = std::env::current_exe().expect("own test binary path");
+    let mut cmd = daemon.cli(&["server", what]);
+    cmd.env("TTY7_SERVER_EXE", &own);
+    let out = output_in_time(cmd);
+    assert!(out.status.success(), "tty7 server {what}: {out:?}");
+}
+
+/// The server a wait asks is replaced under it, and the pane is the same one.
+#[cfg(unix)]
+fn a_wait_outlives_a_restart_in_place(daemon: &Daemon) {
+    let pane = bare_pane(daemon, "/bin/cat");
+    let address = format!("%{pane}");
+    let wait = [
+        "wait",
+        &address,
+        "--until",
+        "exit",
+        "--json",
+        "--interval",
+        "50",
+    ];
+    let mut waiting = start(daemon, &wait);
+    // Nothing outside says how far a wait has got. It has had its first looks
+    // by then; a wait that had not would go on too, and this would prove less.
+    std::thread::sleep(Duration::from_secs(1));
+    tell_the_server(daemon, "restart");
+    // Long enough for it to find the new server, and to fail if it cannot.
+    std::thread::sleep(Duration::from_secs(1));
+    let early = waiting.try_wait().expect("ask after the wait");
+    if early.is_some() {
+        panic!("the wait ended: {:?}", waiting.wait_with_output());
+    }
+    PaneClient::at(daemon.pane_endpoint())
+        .kill(pane)
+        .expect("the new server has the pane");
+    let out = ended(waiting, "wait");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a report");
+    assert_eq!(json["status"], "exit", "{json}");
+    assert_eq!(json["matched"], true, "{json}");
 }
 
 /// A pane running `program` with no shell in front of it — so no prompt marks

@@ -119,7 +119,9 @@ free` first). The words after `--` become one shell line, so `&&`, pipes and
 redirections work if you quote them: `tty7 exec %3 -- 'make && ./run'`. Always
 give `--timeout` when nobody is watching: a line the shell never runs — an
 unclosed quote waiting on `dquote>` — has no end to wait for. On timeout it
-exits 124 and leaves the command running.
+exits 124 and leaves the command running. An `error` in its `--json` means that
+the server was lost meanwhile: the command may still be running, so look at the
+pane before you run it again.
 
 ### Non-blocking: a pane you talk to over time
 
@@ -250,7 +252,9 @@ tty7 pane close "$PANE"
 
 Exit codes are built for this: `0` means a state you asked for was reached,
 `124` means the timeout ran out (the `timeout(1)` convention, so "not yet" is
-distinguishable from "broken"), `1` means the pane died first.
+distinguishable from "broken"), `1` means the pane died first — or, when the
+`--json` says `"status": "unknown"`, that nothing is known of it and it may
+still be running. A server restart by itself does not end a wait.
 
 One trap in `--changed`: a command that finishes inside a single poll (500ms by
 default) is never *seen* running, so the wait keeps going until it times out.

@@ -206,8 +206,8 @@ while [ -s /tmp/agent-pending ]; do
     elif [ $rc -eq 124 ]; then
       echo "$task $PANE $WT $WS" >> /tmp/agent-still   # not yet — come back
     else
-      echo "$task: pane $PANE is gone" >&2             # 1: died; nothing to requeue
-    fi
+      echo "$task: no answer from $PANE" >&2           # 1: wait said why: the pane died,
+    fi                                                 # or the server is lost (look first)
   done < /tmp/agent-pending
   mv /tmp/agent-still /tmp/agent-pending
 done

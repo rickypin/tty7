@@ -1,14 +1,16 @@
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::time::Duration;
 use tty7_core::core::agent_hooks::{HookAgent, HooksState};
+use tty7_core::core::cli_agent::AgentStatus;
 use tty7_core::core::machine::{Axis, Machine, PaneSeed, Workspace};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::core::tab_view::tab_views_of;
 use tty7_core::daemon::control::{
-    CONTROL_VERSION, ControlEvent, ControlRequest, ReplyOk, WireError, feature,
+    CONTROL_VERSION, ControlEvent, ControlRequest, PaneAgentState, ReplyOk, WireError, feature,
 };
-use tty7_core::daemon::protocol::PROTOCOL_VERSION;
+use tty7_core::daemon::protocol::{PROTOCOL_VERSION, PaneProcs};
 
 use crate::address::{self, Context, WorkspaceAddress};
 use crate::backend::{Backend, RunSpec};
@@ -956,11 +958,11 @@ fn exec(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             run.dropped
         );
     }
-    let (code, known, timed_out) = match run.end {
+    let (code, known, timed_out) = match &run.end {
         ExecEnd::Finished {
             exit: Some(code),
             ran: true,
-        } => (code, true, false),
+        } => (*code, true, false),
         ExecEnd::Finished {
             exit: None,
             ran: true,
@@ -998,27 +1000,36 @@ fn exec(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             eprintln!("tty7: pane %{pane} exited before its shell came back to a prompt");
             (1, false, false)
         }
+        ExecEnd::StreamLost(error) => {
+            eprintln!(
+                "tty7: {error}\nlook at the pane before running the line again: \
+                 `{tty7} capture %{pane} --plain` shows it, and `{tty7} wait %{pane} --until \
+                 free` waits for the command",
+                tty7 = ctx.tty7()
+            );
+            (1, false, false)
+        }
         ExecEnd::NoIntegration | ExecEnd::Busy => unreachable!("refused above"),
     };
+    let mut json = json!({
+        "pane": pane,
+        "command": line,
+        "exit": code,
+        "exit_code_known": known,
+        "timed_out": timed_out,
+        "pane_exited": matches!(run.end, ExecEnd::PaneExited(_)),
+        "output": text,
+        "bytes": run.output.len(),
+        "elapsed_ms": elapsed_ms,
+    });
+    // The name `run` gives it. Only here, so that it being there at all says
+    // that nobody knows whether the command is over.
+    if let ExecEnd::StreamLost(error) = &run.end {
+        json["error"] = json!(error);
+    }
     // `-q` keeps the exit code and drops the output, which is what the global
     // flag already does to any report.
-    Ok(Outcome::Exit(
-        code,
-        Report {
-            human: text.clone(),
-            json: json!({
-                "pane": pane,
-                "command": line,
-                "exit": code,
-                "exit_code_known": known,
-                "timed_out": timed_out,
-                "pane_exited": matches!(run.end, ExecEnd::PaneExited(_)),
-                "output": text,
-                "bytes": run.output.len(),
-                "elapsed_ms": elapsed_ms,
-            }),
-        },
-    ))
+    Ok(Outcome::Exit(code, Report { human: text, json }))
 }
 
 fn capture(args: CaptureArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
@@ -1855,21 +1866,22 @@ fn event_line(event: &ControlEvent) -> String {
 /// --plain`), survives a server restart mid-wait, and needs no cursor
 /// management. At the default 500ms interval an agent wait costs one aggregate
 /// control request per tick — the same request `tty7 agents` makes once.
+///
+/// Surviving a restart takes a new connection ([`Watch::rejoin`]), and a look
+/// at whether the pane behind the id is still the same one: a server that was
+/// started afresh gives its ids out anew.
 fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
-    use std::time::{Duration, Instant};
-    use tty7_core::core::cli_agent::AgentStatus;
+    wait_giving(REJOIN_WITHIN, args, ctx, backend)
+}
 
-    /// How many polls may pass before liveness is re-checked. The agent
-    /// snapshot carries no liveness of its own and the daemon keeps a dead
-    /// pane in its registry until it is closed, so an agent that died
-    /// mid-turn would otherwise report `working` until the timeout. Every
-    /// few polls is cheap; the fast path — the first poll already answers —
-    /// still costs exactly one request.
-    const LIVENESS_EVERY: u32 = 4;
-
-    /// Where the pane stood the moment we looked. `None` is "no agent state
-    /// at all", which is itself a position: an agent appearing is a change.
-    type Cursor = Option<(AgentStatus, u64)>;
+/// [`wait`], giving a lost server `rejoin_within` to come back.
+fn wait_giving(
+    rejoin_within: Duration,
+    args: WaitArgs,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    use std::time::Instant;
 
     /// How many polls in a row must fail to determine freeness before the wait
     /// calls it structural and stops.
@@ -1898,85 +1910,39 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             .until
             .iter()
             .all(|s| matches!(s, WaitState::Free | WaitState::Exit));
-    let mut baseline: Option<Cursor> = None;
-    // Sticky: has the pane been seen running something since the wait began?
-    // This is `--changed`'s edge for `free` — see the flag's own comment.
-    let mut seen_busy = false;
-    // Why freeness could not be read, and for how many polls running. Cleared
-    // the moment a verdict does arrive: a wait that timed out on a pane it
-    // could read perfectly well by then must not blame the handshake it
-    // watched go by.
-    let mut unknown: Option<String> = None;
-    let mut unknown_polls: u32 = 0;
-    let mut polls: u32 = 0;
+    // A server that is not there to begin with is told of at once.
+    let mut watch = Watch::new(pane, &args, backend.hello()?.instance);
+    // Since when the server has not answered.
+    let mut lost: Option<Instant> = None;
     loop {
-        let states = match backend.control(ControlRequest::AgentStates)? {
-            ReplyOk::AgentStates(states) => states,
-            other => bail!("the server answered AgentStates with {other:?}"),
-        };
-        let entry = states.into_iter().find(|s| s.pane_id == pane);
-        let mut current = match &entry {
-            Some(e) => match e.state.status {
-                AgentStatus::Idle => WaitState::Idle,
-                AgentStatus::Working => WaitState::Working,
-                AgentStatus::Waiting => WaitState::Waiting,
-                AgentStatus::Done => WaitState::Done,
-            },
-            // No agent state for the pane: a live one is agentless — a plain
-            // shell, or an agent whose hooks never got installed — and a dead
-            // or vanished one has exited. Reporting `idle` here (as this once
-            // did) made `--until idle` answer "finished" about a pane that was
-            // midway through a build. The machine tree is only fetched on this
-            // branch — while an agent is reporting, its state alone answers.
-            None if pane_is_live(backend, pane)? => WaitState::NoAgent,
-            None => WaitState::Exit,
-        };
-
-        // Status is a level, not an edge (see `--changed` in cli.rs): the
-        // position we arrived at is last turn's answer until the agent moves.
-        let cursor: Cursor = entry.as_ref().map(|e| (e.state.status, e.state.activity));
-        let baseline = *baseline.get_or_insert(cursor);
-        let mut changed = cursor != baseline;
-
-        // `free` is a fact about the pane, not the agent ladder, so it is asked
-        // separately, only when requested, and only once the ladder has failed
-        // to answer. A state the caller listed is their answer: overwriting a
-        // real `waiting` with a process-tree fact would strand a pane whose
-        // depth-0 process *is* the agent (see `pane_freeness`), where the tree
-        // reads free for the whole turn.
-        if watch_free && current != WaitState::Exit && !args.until.contains(&current) {
-            match pane_freeness(backend, pane)? {
-                Freeness::Free => {
-                    current = WaitState::Free;
-                    changed = seen_busy;
-                    (unknown, unknown_polls) = (None, 0);
-                }
-                Freeness::Busy => {
-                    seen_busy = true;
-                    (unknown, unknown_polls) = (None, 0);
-                }
-                // Not `seen_busy`: "we could not look" is not "something was
-                // running", and letting it set that flag was what suppressed
-                // the one hint that would have pointed at the gap (#840).
-                Freeness::Unknown(why) => {
-                    unknown_polls += 1;
-                    unknown = Some(why);
-                }
+        let look = match watch.look(backend) {
+            Ok(look) => look,
+            Err(e) if !connection_lost(&e) => return Err(e),
+            Err(e) => {
+                let since = match lost {
+                    Some(since) => {
+                        // Found again, and lost again before it answered.
+                        std::thread::sleep(REJOIN_EVERY);
+                        since
+                    }
+                    None => *lost.insert(Instant::now()),
+                };
+                let gives_up = since + rejoin_within;
+                let until = deadline.map_or(gives_up, |d| d.min(gives_up));
+                let Err(error) = watch.rejoin(backend, e, until) else {
+                    continue;
+                };
+                let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+                return Ok(unanswered_wait(pane, &error, timed_out));
             }
-        }
-
-        let mut matched = args.until.contains(&current) && (changed || !args.changed);
-        polls += 1;
-        // A reporting agent can outlive its pane; re-check on a throttle so a
-        // crashed worker ends the wait instead of spinning on a stale status.
-        if !matched
-            && entry.is_some()
-            && polls.is_multiple_of(LIVENESS_EVERY)
-            && !pane_is_live(backend, pane)?
-        {
-            current = WaitState::Exit;
-            matched = args.until.contains(&current);
-        }
+        };
+        lost = None;
+        let Look {
+            entry,
+            current,
+            changed,
+            matched,
+        } = look;
 
         // Exit ends every wait, requested or not: whatever the caller was
         // waiting for can no longer happen, and reporting beats spinning
@@ -2031,8 +1997,8 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
         // could. Say so now: polling harder cannot turn "we cannot see the far
         // side" into a verdict, and a wait with no `--timeout` would otherwise
         // sit on this question until the caller killed it.
-        if free_is_the_only_hope && unknown_polls >= UNKNOWN_POLLS {
-            let why = unknown.as_deref().unwrap_or("no reason recorded");
+        if free_is_the_only_hope && watch.unknown_polls >= UNKNOWN_POLLS {
+            let why = watch.unknown.as_deref().unwrap_or("no reason recorded");
             let human = format!("pane %{pane}: cannot determine whether it is free — {why}");
             eprintln!("tty7: pane %{pane}: cannot determine whether it is free");
             let session = entry.as_ref().map(|e| &e.state);
@@ -2083,7 +2049,7 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             // Freeness was asked for and never came back with a verdict. This
             // is the whole answer to "why did nothing happen for --timeout
             // seconds", so it goes first among the `free` hints.
-            if let Some(why) = &unknown {
+            if let Some(why) = &watch.unknown {
                 human.push_str(&format!(
                     "\ncould not determine whether this pane is free — {why}"
                 ));
@@ -2092,7 +2058,7 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             // that starts and finishes inside one interval never is. That
             // looks exactly like "the command never ran", so say both, rather
             // than let a finished command read as a timeout.
-            if current == WaitState::Free && !seen_busy {
+            if current == WaitState::Free && !watch.seen_busy {
                 human.push_str(
                     "\nnothing was ever seen running here — either the command never started, \
                      or it finished inside one --interval. Poll faster (--interval 100) or drop \
@@ -2121,7 +2087,7 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
                             // Present only when `free` was asked for and never
                             // resolved. A script that reads it knows the
                             // timeout says nothing about the pane.
-                            "free_unknown": unknown,
+                            "free_unknown": watch.unknown,
                             "activity": session.map(|s| s.activity),
                             "message": session.and_then(|s| s.message.clone()),
                             "session_id": session.and_then(|s| s.session_id.clone()),
@@ -2138,6 +2104,318 @@ fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
         };
         std::thread::sleep(nap);
     }
+}
+
+/// How long a wait gives a server it has lost to answer again. A restart takes
+/// seconds. A machine link is dialled again by the window that holds it, first
+/// after a second and then at twice the distance each time, and this is time
+/// enough for the first five of those.
+const REJOIN_WITHIN: Duration = Duration::from_secs(60);
+const REJOIN_EVERY: Duration = Duration::from_millis(250);
+/// How long one attempt may take. A server that takes the connection and then
+/// says nothing would otherwise be waited for without end.
+const REJOIN_ANSWER: Duration = Duration::from_secs(5);
+
+/// What one look at the pane found.
+struct Look {
+    entry: Option<PaneAgentState>,
+    current: WaitState,
+    changed: bool,
+    matched: bool,
+}
+
+/// Where the pane stood the moment we looked. `None` is "no agent state
+/// at all", which is itself a position: an agent appearing is a change.
+type Cursor = Option<(AgentStatus, u64)>;
+
+/// The process a pane was started with: its pid, and the stamp that tells it
+/// from a later process of that pid.
+type Root = (u32, Option<u64>);
+
+/// What a wait keeps from one look at its pane to the next.
+struct Watch<'a> {
+    pane: u64,
+    args: &'a WaitArgs,
+    /// Which run of the server answers, as its hello names it.
+    instance: String,
+    baseline: Option<Cursor>,
+    /// Sticky: has the pane been seen running something since the wait began?
+    /// This is `--changed`'s edge for `free` — see the flag's own comment.
+    seen_busy: bool,
+    /// Why freeness could not be read, and for how many polls running. Cleared
+    /// the moment a verdict does arrive: a wait that timed out on a pane it
+    /// could read perfectly well by then must not blame the handshake it
+    /// watched go by.
+    unknown: Option<String>,
+    unknown_polls: u32,
+    polls: u32,
+    /// The pane's own process, which is what the pane is recognized by when
+    /// the server is another run of itself. An id alone does not do: after a
+    /// restart that kept nothing it may be a new pane's.
+    root: Option<Root>,
+    root_asked: bool,
+    /// The pane waited for is over, whatever the id stands for now.
+    over: bool,
+}
+
+impl<'a> Watch<'a> {
+    fn new(pane: u64, args: &'a WaitArgs, instance: String) -> Watch<'a> {
+        Watch {
+            pane,
+            args,
+            instance,
+            baseline: None,
+            seen_busy: false,
+            unknown: None,
+            unknown_polls: 0,
+            polls: 0,
+            root: None,
+            root_asked: false,
+            over: false,
+        }
+    }
+
+    fn look(&mut self, backend: &mut dyn Backend) -> Result<Look> {
+        /// How many polls may pass before liveness is re-checked. The agent
+        /// snapshot carries no liveness of its own and the daemon keeps a dead
+        /// pane in its registry until it is closed, so an agent that died
+        /// mid-turn would otherwise report `working` until the timeout. Every
+        /// few polls is cheap; the fast path — the first poll already answers —
+        /// still costs exactly one request.
+        const LIVENESS_EVERY: u32 = 4;
+
+        let (pane, args) = (self.pane, self.args);
+        if self.over {
+            return Ok(Look {
+                entry: None,
+                current: WaitState::Exit,
+                changed: true,
+                matched: args.until.contains(&WaitState::Exit),
+            });
+        }
+        // Not on the first look, which is most often the last. Nothing waited
+        // for hangs on the answer, so a failure to get it is no failure yet.
+        if self.polls > 0 && !self.root_asked {
+            self.root = pane_procs(backend, pane).ok().as_ref().and_then(root_of);
+            self.root_asked = true;
+        }
+        let states = match backend.control(ControlRequest::AgentStates)? {
+            ReplyOk::AgentStates(states) => states,
+            other => bail!("the server answered AgentStates with {other:?}"),
+        };
+        let entry = states.into_iter().find(|s| s.pane_id == pane);
+        let mut current = match &entry {
+            Some(e) => match e.state.status {
+                AgentStatus::Idle => WaitState::Idle,
+                AgentStatus::Working => WaitState::Working,
+                AgentStatus::Waiting => WaitState::Waiting,
+                AgentStatus::Done => WaitState::Done,
+            },
+            // No agent state for the pane: a live one is agentless — a plain
+            // shell, or an agent whose hooks never got installed — and a dead
+            // or vanished one has exited. Reporting `idle` here (as this once
+            // did) made `--until idle` answer "finished" about a pane that was
+            // midway through a build. The machine tree is only fetched on this
+            // branch — while an agent is reporting, its state alone answers.
+            None if pane_is_live(backend, pane)? => WaitState::NoAgent,
+            None => WaitState::Exit,
+        };
+
+        // Status is a level, not an edge (see `--changed` in cli.rs): the
+        // position we arrived at is last turn's answer until the agent moves.
+        let cursor: Cursor = entry.as_ref().map(|e| (e.state.status, e.state.activity));
+        let baseline = *self.baseline.get_or_insert(cursor);
+        let mut changed = cursor != baseline;
+
+        // `free` is a fact about the pane, not the agent ladder, so it is asked
+        // separately, only when requested, and only once the ladder has failed
+        // to answer. A state the caller listed is their answer: overwriting a
+        // real `waiting` with a process-tree fact would strand a pane whose
+        // depth-0 process *is* the agent (see `pane_freeness`), where the tree
+        // reads free for the whole turn.
+        if args.until.contains(&WaitState::Free)
+            && current != WaitState::Exit
+            && !args.until.contains(&current)
+        {
+            let answer = pane_procs(backend, pane)?;
+            self.root = self.root.or(root_of(&answer));
+            self.root_asked = true;
+            match pane_freeness(&answer) {
+                Freeness::Free => {
+                    current = WaitState::Free;
+                    changed = self.seen_busy;
+                    (self.unknown, self.unknown_polls) = (None, 0);
+                }
+                Freeness::Busy => {
+                    self.seen_busy = true;
+                    (self.unknown, self.unknown_polls) = (None, 0);
+                }
+                // Not `seen_busy`: "we could not look" is not "something was
+                // running", and letting it set that flag was what suppressed
+                // the one hint that would have pointed at the gap (#840).
+                Freeness::Unknown(why) => {
+                    self.unknown_polls += 1;
+                    self.unknown = Some(why);
+                }
+            }
+        }
+
+        let mut matched = args.until.contains(&current) && (changed || !args.changed);
+        self.polls += 1;
+        // A reporting agent can outlive its pane; re-check on a throttle so a
+        // crashed worker ends the wait instead of spinning on a stale status.
+        if !matched
+            && entry.is_some()
+            && self.polls.is_multiple_of(LIVENESS_EVERY)
+            && !pane_is_live(backend, pane)?
+        {
+            current = WaitState::Exit;
+            matched = args.until.contains(&current);
+        }
+        Ok(Look {
+            entry,
+            current,
+            changed,
+            matched,
+        })
+    }
+
+    /// Finds the server again after a look that lost it for the reason `why`,
+    /// for as long as `until`. `Ok` means that looking can go on, and at the
+    /// pane that was being looked at.
+    fn rejoin(
+        &mut self,
+        backend: &mut dyn Backend,
+        mut why: anyhow::Error,
+        until: std::time::Instant,
+    ) -> Result<()> {
+        let pane = self.pane;
+        self.root_asked = self.root.is_some();
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(why.context(format!(
+                    "lost the server while waiting for pane %{pane} (it may still be running), \
+                     and did not reach it again"
+                )));
+            }
+            match backend.reconnect(left.min(REJOIN_ANSWER)) {
+                Ok(hello) => match self.recognize(backend, hello.instance) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if !connection_lost(&e) => return Err(e),
+                    Err(e) => why = e,
+                },
+                // A server of another version, which will not change its mind.
+                Err(e) if io_error(&e).is_some_and(|e| e.kind() == ErrorKind::Unsupported) => {
+                    return Err(e.context(format!(
+                        "the server was replaced while waiting for pane %{pane} (it may still \
+                         be running), and the new one cannot be asked"
+                    )));
+                }
+                Err(e) => why = e,
+            }
+            std::thread::sleep(REJOIN_EVERY.min(left));
+        }
+    }
+
+    /// Settles whether the pane of our id, on the server just found, is the
+    /// one we were waiting for. A server that restarts in place keeps its
+    /// panes, and the wait goes on; one that was started afresh does not.
+    fn recognize(&mut self, backend: &mut dyn Backend, instance: String) -> Result<()> {
+        // The same run of the server: only the connection to it had broken.
+        if instance == self.instance && !instance.is_empty() {
+            return Ok(());
+        }
+        let same = if pane_is_live(backend, self.pane)? {
+            same_process(self.root, root_of(&pane_procs(backend, self.pane)?))
+        } else {
+            Some(false)
+        };
+        let Some(same) = same else {
+            bail!(
+                "the server was restarted while waiting for pane %{0}, and there is no telling \
+                 whether what is %{0} now is the same pane",
+                self.pane
+            );
+        };
+        self.over = !same;
+        self.instance = instance;
+        Ok(())
+    }
+}
+
+fn root_of(answer: &PaneProcs) -> Option<Root> {
+    let root = answer.procs.iter().find(|p| p.depth == 0)?;
+    Some((root.pid, root.started))
+}
+
+/// `None` when that cannot be said.
+fn same_process(before: Option<Root>, now: Option<Root>) -> Option<bool> {
+    let ((pid, started), (pid_now, started_now)) = (before?, now?);
+    if pid != pid_now {
+        return Some(false);
+    }
+    Some(started? == started_now?)
+}
+
+fn io_error(e: &anyhow::Error) -> Option<&std::io::Error> {
+    e.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// Whether `e` came of not reaching the server, and not of what it answered.
+fn connection_lost(e: &anyhow::Error) -> bool {
+    io_error(e).is_some_and(|e| {
+        !WireError::refused(e)
+            && matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+            )
+    })
+}
+
+/// The pane's processes, asked for over the standing connection. What a wait
+/// puts together out of several answers is then one server's word throughout,
+/// and none of them can keep it past its own time limit.
+fn pane_procs(backend: &mut dyn Backend, pane: u64) -> Result<PaneProcs> {
+    match backend.control(ControlRequest::PaneProcs { pane_id: pane })? {
+        ReplyOk::PaneProcs(procs) => Ok(procs),
+        other => bail!("the server answered PaneProcs with {other:?}"),
+    }
+}
+
+/// A wait that ends without knowing how its pane stands. Still the shape of
+/// any other end of a wait, with `error` on top.
+fn unanswered_wait(pane: u64, error: &anyhow::Error, timed_out: bool) -> Outcome {
+    let error = format!("{error:#}");
+    let mut json = json!({
+        "pane": pane,
+        "status": WaitState::Unknown.name(),
+        "matched": false,
+        "stale": null,
+        "activity": null,
+        "message": null,
+        "session_id": null,
+        "error": error,
+    });
+    if timed_out {
+        eprintln!("tty7: pane %{pane}: timed out — {error}");
+        json["timed_out"] = json!(true);
+        json["free_unknown"] = Value::Null;
+    } else {
+        eprintln!("tty7: {error}");
+    }
+    Outcome::Exit(
+        if timed_out { 124 } else { 1 },
+        Report {
+            human: String::new(),
+            json,
+        },
+    )
 }
 
 /// Whether the pane is back to its bare shell — nothing running in front of it.
@@ -2182,13 +2460,12 @@ enum Freeness {
 /// nested `bash`, an `ssh` on a platform where the daemon cannot name it as
 /// remote. It does not work the other way round — the absence of a mark proves
 /// nothing, and the tree keeps the verdict there.
-fn pane_freeness(backend: &mut dyn Backend, pane: u64) -> Result<Freeness> {
-    let answer = backend.procs(pane)?;
+fn pane_freeness(answer: &PaneProcs) -> Freeness {
     let bare_tree = !answer.procs.is_empty() && answer.procs.iter().all(|p| p.depth == 0);
     let Some(ctx) = &answer.context else {
         // A daemon from before the field existed. It can only be answering for
         // a pty of its own, so the tree is all there was and all there is.
-        return Ok(match (bare_tree, answer.procs.is_empty()) {
+        return match (bare_tree, answer.procs.is_empty()) {
             (true, _) => Freeness::Free,
             (false, false) => Freeness::Busy,
             (false, true) => Freeness::Unknown(
@@ -2196,7 +2473,7 @@ fn pane_freeness(backend: &mut dyn Backend, pane: u64) -> Result<Freeness> {
                  process tree came back empty"
                     .into(),
             ),
-        });
+        };
     };
 
     let remote = ctx.remote.as_ref();
@@ -2207,7 +2484,7 @@ fn pane_freeness(backend: &mut dyn Backend, pane: u64) -> Result<Freeness> {
             // the session is elsewhere without knowing where.
             None => "not backed by a pty on this machine".to_string(),
         };
-        return Ok(match ctx.at_prompt {
+        return match ctx.at_prompt {
             // Only the far shell can be at a prompt while the near end is busy
             // holding the connection open.
             Some(true) => Freeness::Free,
@@ -2223,21 +2500,21 @@ fn pane_freeness(backend: &mut dyn Backend, pane: u64) -> Result<Freeness> {
                  running remote command. Install tty7's shell integration on the remote host, \
                  or wait on something observable from here (`--until exit`, or an agent status)"
             )),
-        });
+        };
     }
 
     // A local pane. The tree leads; a prompt mark only ever adds to it.
     if bare_tree || ctx.at_prompt == Some(true) {
-        return Ok(Freeness::Free);
+        return Freeness::Free;
     }
     if !answer.procs.is_empty() || ctx.at_prompt == Some(false) {
-        return Ok(Freeness::Busy);
+        return Freeness::Busy;
     }
-    Ok(Freeness::Unknown(
+    Freeness::Unknown(
         "the pane's process tree came back empty and its shell has sent no prompt marks, so \
          there is nothing here to read freeness off — check `tty7 procs` on this pane"
             .into(),
-    ))
+    )
 }
 
 /// Whether the daemon still has a live pane behind this id. Absent from the
@@ -4379,6 +4656,95 @@ mod tests {
         assert_eq!(backend.control_calls, vec![ControlRequest::AgentStates]);
     }
 
+    /// A wait whose server goes away at its first question, and which gives it
+    /// `within` to come back.
+    fn wait_for_a_lost_server(within: Duration, backend: &mut MockBackend) -> (i32, Report) {
+        let lost = || std::io::Error::from(ErrorKind::ConnectionReset).into();
+        backend.control_errors.extend((0..100).map(|_| lost()));
+        let cli = Cli::try_parse_from(["tty7", "wait", "%3"]).unwrap();
+        let Some(Command::Wait(args)) = cli.command else {
+            unreachable!()
+        };
+        let out = wait_giving(within, args, &Context::default(), backend);
+        let Outcome::Exit(code, report) = out.unwrap() else {
+            panic!("a wait that got no answer has not succeeded");
+        };
+        assert_eq!(report.json["status"], "unknown");
+        assert_eq!(report.json["matched"], false);
+        assert!(report.json.get("timed_out").is_none(), "{}", report.json);
+        (code, report)
+    }
+
+    #[test]
+    fn a_wait_gives_a_lost_server_a_limited_time() {
+        let mut backend = mock();
+        let gone = || anyhow::anyhow!("no server is listening");
+        backend.reconnect_errors.extend((0..100).map(|_| gone()));
+        let (code, report) = wait_for_a_lost_server(REJOIN_EVERY * 2, &mut backend);
+        assert_eq!(code, 1);
+        assert!(backend.reconnects >= 2, "{}", backend.reconnects);
+        let error = report.json["error"].as_str().unwrap();
+        assert!(error.contains("pane %3 (it may still be running)"));
+        assert!(error.contains("no server is listening"), "{error}");
+    }
+
+    /// One that can be connected to and answers nothing has not come back, and
+    /// is not asked as fast as it hangs up.
+    #[test]
+    fn a_wait_does_not_take_a_connection_for_an_answer() {
+        let mut backend = mock();
+        let (code, _) = wait_for_a_lost_server(REJOIN_EVERY * 2, &mut backend);
+        assert_eq!(code, 1);
+        assert!(backend.reconnects <= 3, "{}", backend.reconnects);
+    }
+
+    /// A server lost for the second time gets as long as it got the first time.
+    #[test]
+    fn a_wait_starts_the_time_anew_with_every_loss() {
+        thread_local!(static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        const WITHIN: Duration = Duration::from_secs(1);
+        let mut backend = mock();
+        backend.failing = |_| {
+            ASKED.set(ASKED.get() + 1);
+            let lost = matches!(ASKED.get(), 1 | 3);
+            lost.then(|| std::io::Error::from(ErrorKind::ConnectionReset).into())
+        };
+        for status in [AgentStatus::Working, AgentStatus::Done] {
+            let states = ReplyOk::AgentStates(vec![agent_state(3, status)]);
+            backend.replies.push_back(states);
+        }
+        let interval = [
+            "tty7",
+            "wait",
+            "%3",
+            "--until",
+            "done",
+            "--interval",
+            "1100",
+        ];
+        let Some(Command::Wait(args)) = cli(&interval).command else {
+            unreachable!()
+        };
+        let out = wait_giving(WITHIN, args, &Context::default(), &mut backend);
+        let Outcome::Report(report) = out.unwrap() else {
+            panic!("the server was there again");
+        };
+        assert_eq!(report.json["status"], "done");
+        assert_eq!(backend.reconnects, 2);
+    }
+
+    #[test]
+    fn a_wait_ends_at_once_when_the_new_server_is_of_another_version() {
+        let mut backend = mock();
+        let other = std::io::Error::new(ErrorKind::Unsupported, "speaks control v99");
+        backend.reconnect_errors.push_back(other.into());
+        let (code, report) = wait_for_a_lost_server(REJOIN_WITHIN, &mut backend);
+        assert_eq!(code, 1);
+        assert_eq!(backend.reconnects, 1);
+        let error = report.json["error"].as_str().unwrap();
+        assert!(error.contains("speaks control v99"), "{error}");
+    }
+
     /// `--changed` is the fix for a level-triggered status: right after a
     /// `send`, the agent still reports last turn's state. The flag refuses the
     /// position the wait arrived at and wakes only once the pane moves.
@@ -5788,6 +6154,7 @@ mod tests {
             (ExecEnd::TimedOut { started: true }, 124, true, false),
             (ExecEnd::TimedOut { started: false }, 124, true, false),
             (ExecEnd::PaneExited(Some(0)), 1, false, true),
+            (ExecEnd::StreamLost("cut off".into()), 1, false, false),
             (
                 ExecEnd::Finished {
                     exit: None,
@@ -5819,6 +6186,8 @@ mod tests {
             assert_eq!(report.json["exit_code_known"], false, "{end:?}");
             assert_eq!(report.json["timed_out"], timed_out, "{end:?}");
             assert_eq!(report.json["pane_exited"], pane_exited, "{end:?}");
+            let lost = matches!(end, ExecEnd::StreamLost(_)).then_some("cut off");
+            assert_eq!(report.json["error"].as_str(), lost, "{end:?}");
             assert_eq!(
                 report.human, "partial\r\n",
                 "what did arrive is still the answer: {end:?}"

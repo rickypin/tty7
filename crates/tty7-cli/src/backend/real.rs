@@ -131,10 +131,11 @@ fn let_go(session: PaneSession) {
     let _ = session.detach();
 }
 
-/// What `run` ends with when its stream is lost before the command ended:
-/// a link that dropped, a server that restarted, another client that took
-/// the pane. The pane is left as an interrupted `run` leaves it: the
-/// command may still be running there, and the error names the pane.
+/// What `run` and `exec` end with when their stream is lost before the
+/// command ended: a link that dropped, a server that restarted, another client
+/// that took the pane of a `run`. The pane is left as an interrupted `run`
+/// leaves it: the command may still be running there, and the error names the
+/// pane.
 fn stream_lost(e: std::io::Error, pane: u64) -> anyhow::Error {
     anyhow!(e).context(format!(
         "streaming the command's output (pane %{pane} may still be running)"
@@ -149,6 +150,27 @@ impl Backend for RealBackend {
 
     fn hello(&mut self) -> Result<ControlHelloOk> {
         Ok(self.control_client()?.hello().clone())
+    }
+
+    fn reconnect(&mut self, within: Duration) -> Result<ControlHelloOk> {
+        let machine = self.machine.clone();
+        (self.route, self.control, self.panes) = (None, None, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // On a thread, because neither the connection nor its handshake has a
+        // time limit. One that hangs is left behind, and ends with the process.
+        std::thread::spawn(move || {
+            let mut anew = RealBackend::new(machine);
+            let hello = anew.hello();
+            let _ = tx.send(hello.map(|hello| (hello, anew.route, anew.control)));
+        });
+        let (hello, route, control) = rx.recv_timeout(within).map_err(|_| {
+            anyhow!(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the tty7 server did not answer within {within:.1?}"),
+            ))
+        })??;
+        (self.route, self.control) = (route, control);
+        Ok(hello)
     }
 
     fn spawn_shell(&mut self, workspace: WorkspaceId, cwd: Option<String>) -> Result<u64> {
@@ -348,11 +370,13 @@ impl Backend for RealBackend {
                 Err(e) => return Err(stream_lost(e, session.pane_id())),
             }
         };
-        if keep {
-            session.detach()?;
+        // The command is over and its code is known, whether or not the server
+        // still hears this.
+        let _ = if keep {
+            session.detach()
         } else {
-            session.kill()?;
-        }
+            session.kill()
+        };
         Ok(code)
     }
 
@@ -370,6 +394,14 @@ impl Backend for RealBackend {
         let mut prompt: Option<(bool, bool)> = None;
         let until = std::time::Instant::now() + EXEC_REPLAY_MAX;
         let _ = session.set_recv_timeout(Some(REPLAY_FIRST_WAIT));
+        // A pane that is over always says so before its stream ends. An end
+        // without that, or with a complaint, is the stream's own.
+        let cut_off = |e: std::io::Error| {
+            anyhow!(e).context(format!(
+                "reading the state of pane %{pane} — nothing was typed into it"
+            ))
+        };
+        let lost = |e| ExecEnd::StreamLost(format!("{:#}", stream_lost(e, pane)));
         let finish = |session: PaneSession, end, size| -> Result<ExecRun> {
             let _ = session.detach();
             Ok(ExecRun {
@@ -392,12 +424,10 @@ impl Backend for RealBackend {
                 // reading of it. A pane still printing is not at a prompt,
                 // and its report has already said so.
                 Ok(DaemonMsg::Output(_)) => break,
+                Ok(DaemonMsg::Error(why)) => return Err(cut_off(std::io::Error::other(why))),
                 Ok(_) => {}
                 Err(e) if timed_out(&e) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return finish(session, ExecEnd::PaneExited(None), size);
-                }
-                Err(e) => return Err(anyhow!(e).context("reading the pane replay")),
+                Err(e) => return Err(cut_off(e)),
             }
             if std::time::Instant::now() >= until {
                 break;
@@ -410,7 +440,14 @@ impl Backend for RealBackend {
             _ => return finish(session, ExecEnd::NoIntegration, size),
         }
 
-        self.send_input(pane, line)?;
+        if let Err(e) = self.pane_client()?.send_input(pane, &line) {
+            // Hung up on after the line went out and before the answer: it may
+            // have been typed all the same.
+            if hung_up(&e) {
+                return finish(session, lost(e), size);
+            }
+            return Err(anyhow!(e).context(format!("sending input to pane %{pane}")));
+        }
         let mut transcript = Transcript::new();
         // When a prompt came back with no command started before it: the
         // line is only taken as refused once that has held for
@@ -473,12 +510,10 @@ impl Backend for RealBackend {
                     None => {}
                 },
                 Ok(DaemonMsg::Exited { code }) => break ExecEnd::PaneExited(code),
+                Ok(DaemonMsg::Error(why)) => break lost(std::io::Error::other(why)),
                 Ok(_) => {}
                 Err(e) if timed_out(&e) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    break ExecEnd::PaneExited(None);
-                }
-                Err(e) => return Err(anyhow!(e).context("following the command's output")),
+                Err(e) => break lost(e),
             }
         };
         let _ = session.detach();
@@ -553,6 +588,16 @@ fn what_was_asked_for(segments: Vec<CaptureSegment>, scrollback: bool) -> Vec<Ca
         }
     }
     segments
+}
+
+/// The other end closed the connection on us, rather than answer.
+fn hung_up(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    )
 }
 
 fn timed_out(e: &std::io::Error) -> bool {

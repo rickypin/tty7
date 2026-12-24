@@ -102,6 +102,8 @@ the child, so `tty7 run -- cargo test --keep` passes `--keep` to cargo.
 - Closing its pane, from a window or with `pane close`, hangs the command up
   and ends `run`. The code is 1, unless the command took the hangup and exited
   with one of its own.
+- If the server is restarted or the machine link drops, `run` exits 1 and its
+  JSON is `{"error","pane"}`: the command may still be running in that pane.
 
 JSON: `{"pane","exit","exit_code_known","kept"}`, printed **after** the streamed
 output. The combined stream is not valid JSON; read the last line.
@@ -135,6 +137,13 @@ carries the exit code). Refused, with nothing typed:
 If the pane is closed, or its shell exits, while the command runs, `exec` exits 1
 with `"pane_exited": true`.
 
+If the server is restarted or the machine link drops while the command runs,
+`exec` exits 1 with `"pane_exited": false` and an `error` in the JSON, which is
+there in this case only. **The command may still be running**: look at the pane
+(`capture`, `wait --until free`) before you run it again. If the connection was
+lost before anything was typed, the error says "nothing was typed" and there is
+no JSON.
+
 A line the shell never starts — an unclosed quote waiting on a continuation
 prompt — never finishes; the timeout message says that is the likely cause.
 A line the shell rejects outright (a syntax error) exits 1 with
@@ -142,7 +151,8 @@ A line the shell rejects outright (a syntax error) exits 1 with
 8 MiB is dropped from the front, with a note on stderr.
 
 JSON: `{"pane","command","exit","exit_code_known","timed_out","pane_exited","output","bytes","elapsed_ms"}`
-— `output` is the printed form, `bytes` the raw length.
+— `output` is the printed form, `bytes` the raw length — plus `error` when the
+server was lost.
 
 ### `tty7 new [PATH] [--open]`
 Creates a workspace plus its first tab and shell, at `PATH` if given. Prints
@@ -324,7 +334,17 @@ JSON: `{"pane","status","matched","stale","activity","message","session_id"}`.
 the answer may belong to a previous turn — which is what `--changed` refuses.
 
 Exit 0 = a requested state was reached; 124 = timed out; 1 = the pane exited
-without reaching it (the JSON still comes, with `"matched": false`).
+without reaching it (the JSON still comes, with `"matched": false` and
+`"status": "exit"`). Exit 1 with `"status": "unknown"` is not that: nothing is
+known of the pane, which may still be running, and `error` or `free_unknown`
+says why.
+
+A server restart or a dropped machine link does not end a wait. It connects
+again and goes on, for up to a minute and within `--timeout`. A restart in place
+keeps the pane, unless it is a native-SSH one; any other restart ends it, and
+the wait answers `exit` even when a new pane has the id by then. If the server
+stays away, or there is no telling whether the pane is the same one: exit 1,
+`"status": "unknown"`, `error`.
 
 Notes that decide whether a loop works:
 
