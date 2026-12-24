@@ -47,7 +47,7 @@ use crate::daemon::shell_integration::remote;
 use auth::AuthLimits;
 use forward::{OpenPane, RemoteForwardTable};
 use handler::ClientHandler;
-use session::{CommandChannel, drive_channel};
+use session::{CommandChannel, PaneCommands, drive_channel};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -226,7 +226,7 @@ impl SshManager {
         size: WinSize,
         broker: Arc<PromptBroker>,
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+        cmd_rx: PaneCommands,
         conn_slot: SharedConnection,
     ) {
         let pane = self.forwards.open_pane(pane_id);
@@ -309,7 +309,7 @@ impl SshManager {
         size: WinSize,
         broker: &Arc<PromptBroker>,
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+        cmd_rx: PaneCommands,
         conn_slot: &SharedConnection,
     ) -> Result<(), (String, tokio::sync::mpsc::Sender<Vec<u8>>)> {
         let started = self

@@ -73,40 +73,79 @@ pub struct Input {
 
 #[derive(Default)]
 struct InputRoom {
-    taken: Mutex<usize>,
-    freed: Condvar,
+    state: Mutex<RoomState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RoomState {
+    taken: usize,
+    /// The session is over, and takes nothing more.
+    closed: bool,
 }
 
 impl InputRoom {
-    fn taken(&self) -> MutexGuard<'_, usize> {
-        self.taken
+    fn state(&self) -> MutexGuard<'_, RoomState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Waits until there is room for `bytes`, of which there must not be more
-    /// than [`INPUT_ROOM`].
-    fn wait_for(self: &Arc<Self>, bytes: &[u8]) -> Input {
-        let mut taken = self.taken();
-        while *taken + bytes.len() > INPUT_ROOM {
-            taken = self
-                .freed
-                .wait(taken)
+    /// than [`INPUT_ROOM`]. None once there will not be any.
+    fn wait_for(self: &Arc<Self>, bytes: &[u8]) -> Option<Input> {
+        let mut state = self.state();
+        while !state.closed && state.taken + bytes.len() > INPUT_ROOM {
+            state = self
+                .changed
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *taken += bytes.len();
-        Input {
+        if state.closed {
+            return None;
+        }
+        state.taken += bytes.len();
+        Some(Input {
             bytes: bytes.to_vec(),
             room: Arc::clone(self),
-        }
+        })
+    }
+
+    fn close(&self) {
+        self.state().closed = true;
+        self.changed.notify_all();
     }
 }
 
 impl Drop for Input {
     fn drop(&mut self) {
-        *self.room.taken() -= self.bytes.len();
-        self.room.freed.notify_one();
+        self.room.state().taken -= self.bytes.len();
+        self.room.changed.notify_one();
     }
+}
+
+/// What a pane asks of its session. No more input is taken once this is gone,
+/// and whoever waits for room is told: that must not hang on the input that is
+/// still around, which can be anywhere by then.
+pub struct PaneCommands {
+    asked: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    room: Arc<InputRoom>,
+}
+
+impl PaneCommands {
+    async fn next(&mut self) -> Option<ChannelCmd> {
+        self.asked.recv().await
+    }
+}
+
+impl Drop for PaneCommands {
+    fn drop(&mut self) {
+        self.room.close();
+    }
+}
+
+fn no_session() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "ssh channel closed")
 }
 
 pub struct SshSessionHandle {
@@ -125,7 +164,7 @@ impl SshSessionHandle {
     fn send_data(&self, input: Input) -> io::Result<()> {
         self.cmd_tx
             .send(ChannelCmd::Data(input))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ssh channel closed"))
+            .map_err(|_| no_session())
     }
 }
 
@@ -160,11 +199,12 @@ pub struct SshWriter {
 }
 
 impl Write for SshWriter {
-    /// Blocks while there is no room, at most until the session ends: what was
-    /// waiting is dropped then, and this fails.
+    /// Blocks while there is no room, at most until the session ends, and
+    /// fails then.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = buf.len().min(INPUT_ROOM);
-        self.handle.send_data(self.room.wait_for(&buf[..n]))?;
+        let input = self.room.wait_for(&buf[..n]).ok_or_else(no_session)?;
+        self.handle.send_data(input)?;
         Ok(n)
     }
 
@@ -178,13 +218,14 @@ pub struct BridgeEnds {
     pub writer: SshWriter,
     pub handle: Arc<SshSessionHandle>,
     pub data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    pub cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    pub cmd_rx: PaneCommands,
 }
 
 pub fn make_bridge() -> BridgeEnds {
     let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(DATA_CHANNEL_DEPTH);
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ChannelCmd>();
+    let (cmd_tx, asked) = tokio::sync::mpsc::unbounded_channel::<ChannelCmd>();
     let handle = Arc::new(SshSessionHandle { cmd_tx });
+    let room = Arc::<InputRoom>::default();
     BridgeEnds {
         reader: SshReader {
             rx: data_rx,
@@ -193,11 +234,11 @@ pub fn make_bridge() -> BridgeEnds {
         },
         writer: SshWriter {
             handle: handle.clone(),
-            room: Arc::default(),
+            room: Arc::clone(&room),
         },
         handle,
         data_tx,
-        cmd_rx,
+        cmd_rx: PaneCommands { asked, room },
     }
 }
 
@@ -220,7 +261,7 @@ pub async fn drive_channel(
     channel: Channel<Msg>,
     login: Vec<u8>,
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    mut cmd_rx: PaneCommands,
     _conn: Arc<SshConnection>,
     pane_closed: impl Future<Output = ()>,
 ) {
@@ -241,7 +282,8 @@ pub async fn drive_channel(
         }
         true
     };
-    // Out here to outlive the write, see the end.
+    // Out here to outlive the write: there would be room again otherwise when
+    // the write is cut short, and the next one would be told that it went in.
     let mut writing = None::<Input>;
     // Never cut short but by the end of the session: how much of a write that
     // is given up has gone out, russh does not say.
@@ -268,7 +310,7 @@ pub async fn drive_channel(
     };
     let commands = async {
         loop {
-            match cmd_rx.recv().await {
+            match cmd_rx.next().await {
                 Some(ChannelCmd::Data(input)) => drop(typed.send(input)),
                 Some(ChannelCmd::Resize(size)) => drop(resized.send_replace(Some(size))),
                 Some(ChannelCmd::Close) | None => break,
@@ -295,10 +337,7 @@ pub async fn drive_channel(
 
     // The pane first: what follows waits in line on a connection that may be
     // stuck, and neither whoever types nor whoever reads is to wait with it.
-    // Input is refused before there is room again, or a write that waits for
-    // room would be told that it went in.
     drop(cmd_rx);
-    drop((writing, waiting));
     drop(data_tx);
     // Then the connection, which may be stuck handing over output that nobody
     // takes, and would not get to what follows.
@@ -804,7 +843,7 @@ mod tests {
             mut cmd_rx,
             ..
         } = make_bridge();
-        let mut taken = || match cmd_rx.try_recv() {
+        let mut taken = || match cmd_rx.asked.try_recv() {
             Ok(ChannelCmd::Data(input)) => Some(input),
             _ => None,
         };
@@ -832,6 +871,8 @@ mod tests {
         let written = writes.recv_timeout(long).expect("there is room now");
         assert_eq!(written.unwrap(), INPUT_ROOM, "as much as there is room for");
 
+        // The session ends with input still on its way somewhere.
+        let _on_its_way = taken().expect("what takes up all the room");
         assert!(writes.recv_timeout(short).is_err(), "there is no room left");
         drop(cmd_rx);
         let refused = writes.recv_timeout(long).expect("the session is over");
