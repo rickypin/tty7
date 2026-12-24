@@ -93,8 +93,10 @@ Worktrees land inside the repository, under:
 <repo>/.tty7/worktrees/<name>
 ```
 
-The directory is listed in `.git/info/exclude`, so it never shows up in
-`git status`, and `.tty7/setup` next to it stays committable.
+tty7 adds a line for the directory to `.git/info/exclude`, so that it does not
+show up in `git status` and `.tty7/setup` next to it stays committable. If it
+cannot read that file, it leaves it as it is, and the directory can show up as
+untracked.
 
 ## Removing one
 

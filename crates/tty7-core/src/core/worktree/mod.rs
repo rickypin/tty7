@@ -576,34 +576,57 @@ fn refresh(host: &dyn Host, repo_root: &Path, base: &str) {
 /// Keep `.tty7/worktrees/` out of `git status` without a file in the tree,
 /// so the repo's `.tty7/setup` stays committable. Repos set up before this
 /// carry a `.tty7/.gitignore` of `*`, which hid the setup script too.
-fn exclude(host: &dyn Host, main_root: &Path) {
+///
+/// The other rules in that file are the user's. If it cannot be read it stays as
+/// it is, and all that costs is a directory `git status` calls untracked.
+fn exclude(host: &dyn Host, main_root: &Path) -> Result<(), String> {
+    let common = git(
+        host,
+        main_root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let info = host.join(&git_path(host, &common), "info");
+    let file = host.join(&info, "exclude");
+    let failed = |e| format!("{}: {e}", file.display());
+    if let Some(rules) = excluding(host.read_file(&file, 1 << 20)).map_err(failed)? {
+        // A link is written through, and that empties the file before it fills
+        // it. What the link leads to is replaced in one go.
+        let real = host.canonicalize(&file).unwrap_or_else(|_| file.clone());
+        let _ = host.create_dir(&info, true);
+        host.write_file(&real, &rules).map_err(failed)?;
+    }
+    // Only now, or a failure above would leave nothing that hides them.
     let legacy = host.join(&host.join(main_root, ".tty7"), ".gitignore");
     if host.read_file(&legacy, 64).is_ok_and(|b| b == b"*\n") {
         let _ = host.remove(&legacy, false);
     }
-    let Ok(common) = git(
-        host,
-        main_root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) else {
-        return;
+    Ok(())
+}
+
+/// What to write to the exclude file after `read`ing it: what it holds, and the
+/// line for the worktrees after that. `None` if it has the line. In bytes, since
+/// git does not ask for UTF-8.
+///
+/// Only a file that is not there counts as empty. Any other that cannot be read
+/// may hold rules.
+fn excluding(read: std::io::Result<Vec<u8>>) -> std::io::Result<Option<Vec<u8>>> {
+    const LINE: &[u8] = b"/.tty7/worktrees/";
+    let mut rules = match read {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read?,
     };
-    let info = host.join(&git_path(host, &common), "info");
-    let file = host.join(&info, "exclude");
-    const LINE: &str = "/.tty7/worktrees/";
-    let current = host.read_file(&file, 1 << 20).unwrap_or_default();
-    let current = String::from_utf8_lossy(&current);
-    if current.lines().any(|l| l.trim() == LINE) {
-        return;
+    if rules
+        .split(|b| *b == b'\n')
+        .any(|l| l.trim_ascii_end() == LINE)
+    {
+        return Ok(None);
     }
-    let mut next = current.into_owned();
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
+    if rules.last().is_some_and(|b| *b != b'\n') {
+        rules.push(b'\n');
     }
-    next.push_str(LINE);
-    next.push('\n');
-    let _ = host.create_dir(&info, true);
-    let _ = host.write_file(&file, next.as_bytes());
+    rules.extend_from_slice(LINE);
+    rules.push(b'\n');
+    Ok(Some(rules))
 }
 
 pub fn create(host: &dyn Host, cwd: &Path, req: &WorktreeRequest) -> Result<NewWorktree, String> {
@@ -625,7 +648,9 @@ pub fn create(host: &dyn Host, cwd: &Path, req: &WorktreeRequest) -> Result<NewW
     }
     host.create_dir(&dir, true)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    exclude(host, &main_root);
+    if let Err(e) = exclude(host, &main_root) {
+        log::warn!("could not have git ignore {}: {e}", dir.display());
+    }
 
     if host.exists(&path) {
         return Err(format!("{} already exists", path.display()));
@@ -744,6 +769,21 @@ mod tests {
 
     fn h() -> crate::host::SharedHost {
         crate::host::local::LocalHost::new()
+    }
+
+    /// This machine, and on Unix the same one as a remote host as well.
+    fn hosts() -> Vec<crate::host::SharedHost> {
+        #[allow(unused_mut)]
+        let mut hosts = vec![h()];
+        #[cfg(unix)]
+        {
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || crate::host::server::serve(server, h()));
+            let hello = crate::daemon::control::ControlHello::host_rpc("tok", "test");
+            let remote = crate::host::remote::RemoteHost::over_unix(client, "itself", &hello);
+            hosts.push(remote.unwrap().into_shared());
+        }
+        hosts
     }
 
     fn req(name: &str) -> WorktreeRequest {
@@ -1394,6 +1434,138 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    const EXCLUDED: &[u8] = b"/.tty7/worktrees/\n";
+
+    #[test]
+    fn the_exclude_file_keeps_every_byte_and_gets_one_line_more() {
+        for h in hosts() {
+            let repo = temp_repo("excl");
+            let file = repo.join(".git/info/exclude");
+            for (nth, (had, between)) in [
+                (&b"*.o\n"[..], ""),
+                (b"*.o\r\n", ""),
+                (b"no line end", "\n"),
+                (b"caf\xe9\n\xff\xfe*.log\n", ""),
+                (b"", ""),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                std::fs::write(&file, had).unwrap();
+                create(&*h, &repo, &req(&format!("excl-{nth}"))).unwrap();
+                let now = std::fs::read(&file).unwrap();
+                let want = [had, between.as_bytes(), EXCLUDED].concat();
+                assert_eq!(now, want, "{}", had.escape_ascii());
+            }
+
+            for has_it in [
+                &b"/.tty7/worktrees/ \r\n*.o"[..],
+                b"\xff\n/.tty7/worktrees/",
+            ] {
+                std::fs::write(&file, has_it).unwrap();
+                exclude(&*h, &repo).unwrap();
+                assert_eq!(std::fs::read(&file).unwrap(), has_it);
+            }
+
+            std::fs::remove_dir_all(repo.join(".git/info")).unwrap();
+            exclude(&*h, &repo).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), EXCLUDED);
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    /// Rules nobody could read are still rules, and no reason to do without
+    /// the worktree.
+    #[test]
+    fn an_exclude_file_that_cannot_be_read_stays_as_it_is() {
+        for h in hosts() {
+            let repo = temp_repo("excl-unread");
+            let file = repo.join(".git/info/exclude");
+            // What hid the worktrees before stays too, as long as nothing else
+            // does.
+            let legacy = repo.join(".tty7/.gitignore");
+            std::fs::create_dir(repo.join(".tty7")).unwrap();
+            std::fs::write(&legacy, "*\n").unwrap();
+
+            let big = b"*.o\n".repeat((1 << 18) + 1);
+            std::fs::write(&file, &big).unwrap();
+            let wt = create(&*h, &repo, &req("excl-big")).unwrap();
+            assert!(wt.path.join("a.txt").exists());
+            assert!(std::fs::read(&file).unwrap() == big, "it was written to");
+            assert!(legacy.exists());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |mode| {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap()
+                };
+                std::fs::write(&file, "*.o\n").unwrap();
+                // It can be written, and that is what must not be done.
+                mode(0o200);
+                // Root reads it all the same.
+                if std::fs::read(&file).is_err() {
+                    let wt = create(&*h, &repo, &req("excl-closed")).unwrap();
+                    assert!(wt.path.join("a.txt").exists());
+                    mode(0o600);
+                    assert_eq!(std::fs::read(&file).unwrap(), b"*.o\n");
+                    assert!(legacy.exists());
+                }
+                mode(0o600);
+            }
+
+            std::fs::write(&file, "*.o\n").unwrap();
+            create(&*h, &repo, &req("excl-again")).unwrap();
+            assert!(!legacy.exists());
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    #[test]
+    fn only_an_exclude_file_that_is_not_there_has_no_rules() {
+        use std::io::ErrorKind::*;
+        assert_eq!(excluding(Err(NotFound.into())).unwrap().unwrap(), EXCLUDED);
+        for kind in [
+            TimedOut,
+            ConnectionReset,
+            NotConnected,
+            PermissionDenied,
+            FileTooLarge,
+            InvalidInput,
+            Other,
+        ] {
+            assert_eq!(excluding(Err(kind.into())).unwrap_err().kind(), kind);
+        }
+    }
+
+    /// A write through a link empties the file first, and whatever stops it
+    /// there leaves the user without rules.
+    #[cfg(unix)]
+    #[test]
+    fn an_exclude_file_that_is_a_link_stays_one_and_is_not_emptied() {
+        use std::os::unix::fs::MetadataExt;
+        for h in hosts() {
+            let repo = temp_repo("excl-link");
+            let file = repo.join(".git/info/exclude");
+            let real = repo.join(".git/rules");
+            std::fs::write(&real, "*.o\n").unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink("../rules", &file).unwrap();
+            let was = std::fs::metadata(&real).unwrap().ino();
+            create(&*h, &repo, &req("excl-link-wt")).unwrap();
+            assert_eq!(
+                std::fs::read_link(&file).unwrap(),
+                Path::new("../rules"),
+                "still a link"
+            );
+            let want = [b"*.o\n", EXCLUDED].concat();
+            assert_eq!(std::fs::read(&real).unwrap(), want);
+            let is = std::fs::metadata(&real).unwrap().ino();
+            assert_ne!(is, was, "written in place");
+            let _ = std::fs::remove_dir_all(&repo);
+        }
     }
 
     #[test]
