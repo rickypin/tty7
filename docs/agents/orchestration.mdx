@@ -134,9 +134,11 @@ tty7 send "$PANE" --key down --key enter      # answer it
 tty7 send "$PANE" --key C-c                   # or stop it altogether
 ```
 
-`waiting` is about the agent in the pane. A worker whose *subagent* needs you
-stays `working`; the request is on the subagent's own row, which
-`tty7 agent-session ls --json` prints.
+It can also be a *subagent* of the worker that needs you. For Claude Code the
+pane turns to `waiting` some seconds after such a request, and back once it has
+its answer: to `working`, or to the `done` of a turn that was over before, while
+the subagent goes on in the background. Whose request it is,
+`tty7 agent-session ls --json` says.
 
 Keys are delivered as separate events 200 ms apart, so a raw-mode TUI reads a
 sequence as a sequence rather than as a paste. The

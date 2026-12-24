@@ -44,6 +44,8 @@ struct Registry {
     /// Virtual-session registry attached by the daemon startup once the
     /// machine tree exists; hook child routing writes through it.
     sessions: OnceLock<Arc<crate::daemon::agent_sessions::AgentSessionRegistry>>,
+    /// Has the panes hear of what becomes of their subagents.
+    subagents_followed: OnceLock<crate::daemon::agent_sessions::AgentSessionActivitySubscription>,
 }
 
 impl Registry {
@@ -56,13 +58,26 @@ impl Registry {
             looks: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             sessions: OnceLock::new(),
+            subagents_followed: OnceLock::new(),
         }
     }
 
     fn set_agent_sessions(
-        &self,
+        self: &Arc<Self>,
         sessions: Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,
     ) {
+        let registry = Arc::downgrade(self);
+        let followed = sessions.subscribe_activity(move |_, _| {
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            if let Some(sessions) = registry.agent_sessions() {
+                for pane in registry.working() {
+                    pane.end_subagent_wait(&sessions);
+                }
+            }
+        });
+        let _ = self.subagents_followed.set(followed);
         let _ = self.sessions.set(sessions);
     }
 

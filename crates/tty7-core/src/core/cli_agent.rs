@@ -1138,7 +1138,9 @@ pub struct AgentSessionState {
     /// the user interrupted ([`Self::assume_interrupted`]) or one that went
     /// quiet for too long ([`Self::assume_stale`]). Cleared by the next real
     /// event, and a tool finishing after it proves the guess wrong and puts
-    /// the turn back on [`AgentStatus::Working`].
+    /// the turn back on [`AgentStatus::Working`]. Also a pane that waits for a
+    /// subagent while the turn of its own agent is over. A client announces
+    /// none of these.
     #[serde(default)]
     pub inferred: bool,
     /// The agent's settings as its hooks last described them. Only Claude

@@ -2828,6 +2828,8 @@ impl Tty7App {
         parent_pane.is_some_and(|pane| self.pane_agent_waiting(pane, cx))
     }
 
+    /// Not where the turn of its agent is over: a pane that then waits, for a
+    /// subagent, leaves it to the row of that one to tell of it.
     fn pane_agent_waiting(&self, pane_id: u64, cx: &App) -> bool {
         use crate::core::cli_agent::AgentStatus;
         self.tabs.iter().any(|tab| {
@@ -2835,9 +2837,9 @@ impl Tty7App {
                 slot.terminal().is_some_and(|view| {
                     let view = view.read(cx);
                     view.pane_id == pane_id
-                        && view
-                            .agent_session()
-                            .is_some_and(|session| session.status == AgentStatus::Waiting)
+                        && view.agent_session().is_some_and(|session| {
+                            session.status == AgentStatus::Waiting && !session.inferred
+                        })
                 })
             })
         })
@@ -19052,6 +19054,52 @@ mod agent_session_attention_tests {
                 .len()),
             0
         );
+
+        // A parent whose turn is over tells of nothing, so the next request is
+        // the child's to tell of, whatever the pane shows.
+        DaemonMsg::AgentStatus(Some(AgentSessionState {
+            status: AgentStatus::Waiting,
+            inferred: true,
+            rich: true,
+            ..Default::default()
+        }))
+        .encode(&mut streams[0])
+        .unwrap();
+        streams[0].flush().unwrap();
+        let over = |vcx: &gpui::VisualTestContext| {
+            app.read_with(vcx, |app, cx| {
+                let view = app.tabs[0].pane.terminals()[0].read(cx);
+                view.agent_session().is_some_and(|session| session.inferred)
+            })
+        };
+        for _ in 0..400 {
+            vcx.background_executor.run_until_parked();
+            if over(&vcx) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(over(&vcx));
+        let next = waiting(
+            ws,
+            3,
+            WaitingKind::Permission,
+            "again",
+            Some("req-2"),
+            20,
+            2,
+        );
+        let next = AgentSessionSummary {
+            parent: child.parent.clone(),
+            ..next
+        };
+        app.update(&mut vcx, |app, cx| {
+            app.on_agent_session_summary_changed(&next, cx);
+        });
+        let sent = app.read_with(&vcx, |app, _| {
+            app.sent_agent_session_waiting_notices().len()
+        });
+        assert_eq!(sent, 1);
     }
 
     #[gpui::test]

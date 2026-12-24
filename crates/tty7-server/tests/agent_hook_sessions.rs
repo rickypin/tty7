@@ -1004,10 +1004,12 @@ fn requests_of_parallel_calls_are_kept_apart() {
 }
 
 /// What Claude Code 2.1.358 reports when it makes two calls at once and both
-/// ask: the status is that of the dialogs, also when it repeats some seconds
-/// later, without saying for whom, that a subagent asks.
+/// ask: the status is that of the dialogs. One of a subagent's counts from when
+/// Claude repeats it, some seconds later, and until it has its answer.
 #[test]
-fn a_pane_waits_for_its_own_requests_and_no_longer() {
+fn a_pane_waits_for_as_long_as_a_dialog_is_open() {
+    use tty7_core::core::agent_session::AgentSessionDecision;
+
     let daemon = Daemon::start();
     let client = daemon.control();
     let ws = create_workspace(&client, "work");
@@ -1059,22 +1061,60 @@ fn a_pane_waits_for_its_own_requests_and_no_longer() {
         ("subagent-start", own(sub)),
         ("tool-start", sub_call.clone()),
     ]);
+    let working = state();
     let answer = claude.ask(&own(&format!("{sub}{runs}")));
     let row = || by_external(&sessions(&machine(&client)), "main-session", Some("a1")).clone();
-    wait_until(
-        || row().status == AgentStatus::Waiting,
-        "the subagent's request",
-    );
+    let asks = || {
+        wait_until(
+            || row().status == AgentStatus::Waiting,
+            "the subagent's request",
+        )
+    };
+    asks();
+    assert_eq!(state(), working);
     let repeats =
         r#","message":"Claude needs your permission","notification_type":"permission_prompt""#;
+    let in_tree = || {
+        let panes = machine(&client).panes;
+        let of_pane = panes.into_iter().find(|record| record.id == pane);
+        of_pane.and_then(|record| record.agent?.status)
+    };
     claude.report(&[("notification", own(repeats))]);
-    assert_eq!(state().status, AgentStatus::Working);
+    assert_eq!(state().status, AgentStatus::Waiting);
+    assert_eq!(in_tree(), Some(AgentStatus::Waiting));
     assert_eq!(row().status, AgentStatus::Waiting);
     claude.report(&[("tool-complete", sub_call)]);
     assert_eq!(row().status, AgentStatus::Working);
-    assert_eq!(state().status, AgentStatus::Working);
+    assert_eq!(state(), working);
+    assert_eq!(in_tree(), Some(AgentStatus::Working));
     wait_file(&answer, "the hook whose request is over");
     assert_eq!(std::fs::read_to_string(&answer).unwrap(), "");
+
+    // It asks again, when the turn is over, and is answered on its page.
+    claude.report(&[(
+        "stop",
+        own(r#","background_tasks":[{"id":"a1","type":"subagent","status":"running"}]"#),
+    )]);
+    let done = state();
+    assert_eq!((done.status, done.turns), (AgentStatus::Done, 2));
+    claude.ask(&own(&format!("{sub}{runs}")));
+    asks();
+    claude.report(&[("notification", own(repeats))]);
+    assert_eq!(state().status, AgentStatus::Waiting);
+    let decider = ControlClient::connect_at(
+        &daemon.control_sock,
+        &ControlHello::host_rpc("decider", "test").with_agent_session_decisions(),
+    )
+    .expect("decision-enabled handshake");
+    let row = row();
+    let decision = ControlRequest::AgentSessionDecision {
+        id: row.id,
+        request_id: row.waiting.unwrap().request_id.unwrap(),
+        decision: AgentSessionDecision::Deny,
+    };
+    let decide = || decider.request(decision.clone()).is_ok();
+    wait_until(decide, "the request to take its answer");
+    assert_eq!(state(), done);
 }
 
 /// What Claude Code 2.1.355 reports about its own `web-fetch` subagents: their

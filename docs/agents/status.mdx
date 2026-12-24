@@ -78,9 +78,12 @@ after the other. The dot then stays amber until the last of them is settled. It
 does not say when you approve something in its own window, so after that the dot
 changes once the command has run.
 
-The dot is about the agent in the pane. When a subagent of Claude Code needs you,
-that shows on [the subagent's own row](/agents/virtual-agent-sessions), on the
-tab and in the tray, and the pane goes on as working, for `tty7 wait` too.
+When a subagent of Claude Code needs you, that shows at once on
+[the subagent's own row](/agents/virtual-agent-sessions), on the tab and in the
+tray. The dot follows some seconds later, when Claude says again that it needs
+you, also if the turn is over and the subagent runs in the background. Once no
+subagent asks any more, the dot is back to what the agent in the pane is at. If
+that is a turn that was done before, you are not told of it again.
 
 The same three states are what `tty7 agents` reports as `working` / `waiting` /
 `done`, and what [`tty7 wait`](/agents/orchestration) blocks on. A fourth state,

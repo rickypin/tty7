@@ -26,6 +26,7 @@ mod asks;
 mod cwd_check;
 mod input;
 mod rest;
+mod subagent_wait;
 
 use asks::{AgentAsks, Request};
 use cwd_check::CwdCheck;
@@ -33,6 +34,7 @@ use input::PaneInput;
 #[cfg(unix)]
 pub(crate) use rest::ReaderHold;
 use rest::{Intake, ReaderRest};
+use subagent_wait::SubagentWait;
 
 #[cfg(windows)]
 fn default_prog() -> CommandBuilder {
@@ -941,6 +943,7 @@ struct PaneState {
     /// Not carried over a daemon handoff: from there on any call that ends
     /// ends the wait, until the agent asks again.
     asks: AgentAsks,
+    subagent_wait: Option<SubagentWait>,
     alive: bool,
     exit_code: Option<i32>,
     /// When a reattach last made the program on this pane repaint; see
@@ -2114,6 +2117,7 @@ impl DaemonPane {
                 agent_argv: None,
                 agent_clock: AgentClock::default(),
                 asks: AgentAsks::default(),
+                subagent_wait: None,
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
@@ -2414,6 +2418,7 @@ impl DaemonPane {
                 agent_argv: carried.agent_argv,
                 agent_clock: AgentClock::default(),
                 asks: AgentAsks::default(),
+                subagent_wait: None,
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
@@ -2484,6 +2489,7 @@ impl DaemonPane {
             agent_argv: None,
             agent_clock: AgentClock::default(),
             asks: AgentAsks::default(),
+            subagent_wait: None,
             alive: true,
             exit_code: None,
             last_redraw_nudge: None,
@@ -3086,14 +3092,11 @@ impl DaemonPane {
         &self,
         sessions: Option<&crate::daemon::agent_sessions::AgentSessionRegistry>,
     ) {
-        let session = {
-            let st = self.state.lock().unwrap();
-            let session = st.agent_session.as_ref();
-            session.and_then(|session| session.session_id.clone())
-        };
-        let subagent_asks = session.is_some_and(|session| {
-            sessions.is_some_and(|sessions| sessions.a_subagent_asks(&session))
-        });
+        // Not every change to a row is told of.
+        if let Some(sessions) = sessions {
+            self.end_subagent_wait(sessions);
+        }
+        let subagent_asks = sessions.is_some_and(|sessions| self.a_subagent_asks(sessions));
         let mut st = self.state.lock().unwrap();
         let now = std::time::Instant::now();
         if subagent_asks {
@@ -3299,12 +3302,21 @@ impl DaemonPane {
         {
             registry.end_finished_subagents(self.id, &payload);
         }
-        // Claude has said this already, and for whom.
+        // Claude has said this already, and for whom. What it asked for itself
+        // the pane knows.
         let repeated = payload.repeats_a_request()
-            && sessions.is_some_and(|registry| registry.asks_already(&payload));
+            && sessions.is_some_and(|registry| match (&route, &payload.session_id) {
+                (HookRoute::Pane, Some(session)) => registry.a_subagent_asks(session),
+                _ => registry.asks_already(&payload),
+            });
         match route {
             HookRoute::Ignore(_) => Ok(None),
-            HookRoute::Child(_) | HookRoute::Pane if repeated => Ok(None),
+            HookRoute::Child(_) | HookRoute::Pane if repeated => {
+                if let Some(registry) = sessions {
+                    self.wait_for_subagent(&payload, registry);
+                }
+                Ok(None)
+            }
             HookRoute::Child(child) => {
                 // Codex's server goes on when the pane's process is gone, and so
                 // does a subagent that has a row there.
@@ -4945,9 +4957,12 @@ fn settle_interrupt(st: &mut PaneState, armed_at: u64) {
     if st.agent_clock.generation != armed_at || !st.alive {
         return;
     }
+    subagent_wait::lift(st);
     let Some(sess) = st.agent_session.as_mut().filter(|s| s.mid_turn()) else {
+        subagent_wait::lay(st);
         return;
     };
+    st.subagent_wait = None;
     let before = sess.status;
     sess.assume_interrupted();
     sess.note_transition(Some(before), unix_ms());
@@ -4998,7 +5013,9 @@ fn apply_agent_signals(
     if events.is_empty() && notification.is_none() {
         return;
     }
-    let before = st.agent_session.clone();
+    let shown = st.agent_session.clone();
+    subagent_wait::lift(st);
+    let before = st.agent_session.as_ref().map(|s| s.status);
     let now_ms = unix_ms();
 
     for event in &events {
@@ -5044,6 +5061,10 @@ fn apply_agent_signals(
         if st.agent.is_none() && event.agent.is_some() {
             st.agent = event.agent;
             notify(st, DaemonMsg::Agent(st.agent));
+        }
+        // A subagent that asked can have gone with the turn, and not say so.
+        if interrupted {
+            st.subagent_wait = None;
         }
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
         st.agent_clock.last_event = Some(std::time::Instant::now());
@@ -5093,10 +5114,11 @@ fn apply_agent_signals(
 
     // The notification-only path, and a session this batch created.
     if let Some(sess) = st.agent_session.as_mut() {
-        sess.note_transition(before.as_ref().map(|b| b.status), now_ms);
+        sess.note_transition(before, now_ms);
     }
 
-    if st.agent_session != before {
+    subagent_wait::lay(st);
+    if st.agent_session != shown {
         notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
     }
 }
@@ -5306,9 +5328,12 @@ fn apply_agent(
     }
     // The session belongs to whoever was in the foreground. Switching from
     // Claude to omp (or back to the shell) must not keep the previous id.
+    if st.agent.is_some() || st.agent_session.is_some() {
+        st.asks = AgentAsks::default();
+        st.subagent_wait = None;
+    }
     if st.agent_session.is_some() {
         st.agent_session = None;
-        st.asks = AgentAsks::default();
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
         st.agent_clock.last_event = None;
         notify(st, DaemonMsg::AgentStatus(None));
@@ -8232,6 +8257,7 @@ mod tests {
             agent_argv: None,
             agent_clock: AgentClock::default(),
             asks: AgentAsks::default(),
+            subagent_wait: None,
             alive,
             exit_code: None,
             last_redraw_nudge: None,

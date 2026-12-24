@@ -6,14 +6,16 @@ use super::tests::sessions_of_pane_one;
 use super::*;
 use crate::core::agent_hooks::claude_hook_report;
 use crate::core::agent_session::{
-    AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, AgentSessionSummary, ParentRef,
-    ReportedBy, SessionPhase, WaitingKind,
+    AgentSessionDecision, AgentSessionEventKind, AgentSessionId, AgentSessionIdentity,
+    AgentSessionSummary, ParentRef, ReportedBy, SessionOutcome, SessionPhase, WaitingKind,
 };
 use crate::core::cli_agent::{
     AgentPromptKind, AgentSessionState, AgentStatus, parse_agent_event_body,
 };
 use crate::core::machine::MachineStore;
-use crate::daemon::agent_sessions::{AgentSessionRegistry, PendingDecisionWait};
+use crate::daemon::agent_sessions::{
+    AgentSessionActivitySubscription, AgentSessionRegistry, PendingDecisionWait,
+};
 use crate::daemon::control::AgentSessionReport;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -59,6 +61,8 @@ struct Claude {
     shell: u32,
     sessions: Arc<AgentSessionRegistry>,
     store: Arc<MachineStore>,
+    /// Tells the pane of its rows, as the daemon does.
+    follows: Option<AgentSessionActivitySubscription>,
     _dir: tempfile::TempDir,
 }
 
@@ -93,13 +97,43 @@ impl Claude {
         )
         .expect("spawn pane");
         let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
+        let told = (Arc::downgrade(&pane), Arc::downgrade(&sessions));
+        let follows = sessions.subscribe_activity(move |_, _| {
+            if let (Some(pane), Some(sessions)) = (told.0.upgrade(), told.1.upgrade()) {
+                pane.end_subagent_wait(&sessions);
+            }
+        });
         Self {
             pane,
             shell,
             sessions,
             store,
+            follows: Some(follows),
             _dir: dir,
         }
+    }
+
+    /// One whose subagent has asked, and has it repeated. Gives the hooks that
+    /// are left.
+    fn with_subagent_asking(hooks: &[Value]) -> (Self, &[Value]) {
+        let claude = Self::new();
+        let rest = claude.replay(hooks, |hook| is(hook, "Notification"));
+        claude.assert_waits_for_subagent();
+        (claude, rest)
+    }
+
+    #[track_caller]
+    fn assert_waits_for_subagent(&self) {
+        let session = self.session();
+        assert_eq!(session.status, AgentStatus::Waiting);
+        let message = session.message.as_deref();
+        assert_eq!(message, Some("Claude needs your permission"));
+        assert_eq!(session.prompt, None, "it is the subagent that asks");
+    }
+
+    /// The agent of the pane reports something of its own.
+    fn says(&self, event: &str) {
+        self.runs(&json!({ "hook_event_name": event, "session_id": "main" }));
     }
 
     /// Claude runs its hooks for this. Gives what holds the hook, if anything
@@ -192,21 +226,128 @@ fn a_repeated_request_is_still_told_from_the_calls_that_end() {
     assert_eq!(claude.asks().as_deref(), Some("/repo/two.txt"));
 }
 
+/// The pane is where the subagent's dialog is.
 #[test]
-fn a_subagents_request_is_not_one_of_the_pane() {
+fn a_pane_waits_while_its_subagent_asks() {
+    for case in ["subagent", "subagent-refused"] {
+        let claude = Claude::new();
+        let hooks = in_foreground(case);
+        let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
+        let (working, row) = (claude.session(), claude.row(Some("a1")));
+        assert_eq!(working.status, AgentStatus::Working);
+        assert_eq!(row.status, AgentStatus::Waiting);
+        let (client, hears) = mpsc::channel();
+        claude.pane.attach(client);
+        let told = || {
+            let states = hears.try_iter().filter_map(|told| match told {
+                DaemonMsg::AgentStatus(state) => state,
+                _ => None,
+            });
+            states.last()
+        };
+        let rest = claude.replay(rest, |hook| is(hook, "Notification"));
+        claude.assert_waits_for_subagent();
+        assert!(!claude.session().inferred, "a client tells the user");
+        assert_eq!(told(), Some(claude.session()));
+        assert_eq!(claude.row(Some("a1")), row);
+
+        claude.replay(rest, of_subagent);
+        assert_eq!(claude.row(Some("a1")).status, AgentStatus::Working);
+        assert_eq!(claude.session(), working, "{case}");
+        assert_eq!(told(), Some(working));
+    }
+}
+
+/// It says nothing of whom it is for, and may one day.
+#[test]
+fn a_notification_that_names_the_subagent_has_the_pane_wait_too() {
     let claude = Claude::new();
     let hooks = in_foreground("subagent");
-    let rest = claude.replay(&hooks, |hook| is(hook, "Notification"));
-    assert_eq!(claude.status(), AgentStatus::Working);
+    let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
     let row = claude.row(Some("a1"));
-    assert_eq!(row.status, AgentStatus::Waiting);
-    assert!(
-        row.waiting
-            .is_some_and(|waiting| waiting.request_id.is_some())
-    );
-    claude.replay(rest, |hook| is(hook, "PostToolUse"));
+    let mut names = rest[0].clone();
+    assert!(is(&names, "Notification"));
+    names["agent_id"] = "a1".into();
+    claude.runs(&names);
+    claude.assert_waits_for_subagent();
+    assert_eq!(claude.row(Some("a1")), row);
+}
+
+/// A turn is over when all that is left of it runs in the background.
+#[test]
+fn a_finished_turn_is_the_same_one_after_a_subagent_asked() {
+    let hooks = recorded("subagent");
+    let of_it = |event| {
+        let mut reports = hooks.iter().filter(|hook| of_subagent(hook));
+        reports.find(|hook| is(hook, event)).unwrap()
+    };
+    let answers: [&dyn Fn(&Claude, AgentSessionSummary); 4] = [
+        &|claude, _| {
+            claude.runs(of_it("PostToolUse"));
+        },
+        &|claude, _| {
+            claude.runs(of_it("SubagentStop"));
+        },
+        &|claude, row| {
+            let request = row.waiting.unwrap().request_id.unwrap();
+            let deny = AgentSessionDecision::Deny;
+            claude.sessions.decide(row.id, &request, deny).unwrap();
+        },
+        &|claude, row| end_row(claude, row.id),
+    ];
+    for answer in answers {
+        let claude = Claude::new();
+        let rest = claude.replay(&hooks, |hook| is(hook, "Stop"));
+        let done = claude.session();
+        assert_eq!((done.status, done.turns), (AgentStatus::Done, 1));
+        claude.replay(rest, |hook| is(hook, "Notification"));
+        claude.assert_waits_for_subagent();
+        let asking = claude.session();
+        assert_eq!((asking.turns, asking.inferred), (1, true), "no news");
+        assert!(asking.since_ms >= done.since_ms);
+        answer(&claude, claude.row(Some("a1")));
+        assert_eq!(claude.session(), done);
+    }
+}
+
+fn end_row(claude: &Claude, id: AgentSessionId) {
+    let end = AgentSessionReport::End {
+        id,
+        outcome: SessionOutcome::Unknown,
+        message: None,
+        reported_by: Some(ReportedBy::Explicit),
+    };
+    let host = crate::host::local::LocalHost::shared();
+    claude.sessions.report(end, &*host).unwrap();
+}
+
+/// What the next subagent reports, where the first one reported `hook`.
+fn of_another(hook: &Value) -> Value {
+    let mut hook = hook.clone();
+    hook["agent_id"] = "a2".into();
+    if hook["tool_use_id"].is_string() {
+        hook["tool_use_id"] = "toolu_a2".into();
+    }
+    hook
+}
+
+#[test]
+fn a_pane_waits_for_the_last_of_its_subagents() {
+    let hooks = in_foreground("subagent");
+    let (claude, rest) = Claude::with_subagent_asking(&hooks);
+    let since = claude.session().since_ms;
+    let asks = |hook: &&Value| {
+        of_subagent(hook) && (is(hook, "PreToolUse") || is(hook, "PermissionRequest"))
+    };
+    for hook in hooks.iter().filter(asks) {
+        claude.runs(&of_another(hook));
+    }
+    claude.runs(hooks.iter().find(|hook| is(hook, "Notification")).unwrap());
+    assert_eq!(claude.session().since_ms, since, "it is one wait");
+    claude.replay(rest, |hook| is(hook, "SubagentStop"));
+    claude.assert_waits_for_subagent();
+    claude.runs(&of_another(&rest[0]));
     assert_eq!(claude.status(), AgentStatus::Working);
-    assert_eq!(claude.row(Some("a1")).status, AgentStatus::Working);
 }
 
 /// The user approves a command, and it fails.
@@ -254,16 +395,168 @@ fn without_the_calls_any_that_ends_is_the_answer() {
 
 /// A Claude that asks for itself says so first hand, whoever else does.
 #[test]
-fn the_pane_asks_for_itself_next_to_its_subagent() {
+fn a_request_of_the_panes_own_comes_before_one_of_its_subagent() {
+    let hooks = in_foreground("subagent");
+    let asks = |claude: &Claude| {
+        claude.runs(&call("PreToolUse", "toolu_own", "make install"));
+        claude.runs(&call("PermissionRequest", "toolu_own", "make install"));
+    };
+    let own = |claude: &Claude| {
+        assert_eq!(claude.status(), AgentStatus::Waiting);
+        assert_eq!(claude.session().message, None);
+        assert_eq!(claude.asks().as_deref(), Some("make install"));
+    };
+    // Which of the two is repeated does not show.
+    for before in [true, false] {
+        let begin = || {
+            let claude = Claude::new();
+            let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
+            if before {
+                asks(&claude);
+            }
+            let rest = claude.replay(rest, |hook| is(hook, "Notification"));
+            if !before {
+                claude.assert_waits_for_subagent();
+                asks(&claude);
+            }
+            own(&claude);
+            (claude, rest)
+        };
+        let (claude, rest) = begin();
+        claude.replay(rest, |hook| is(hook, "PostToolBatch"));
+        own(&claude);
+        claude.runs(&call("PostToolUse", "toolu_own", "make install"));
+        assert_eq!(claude.status(), AgentStatus::Working);
+
+        let (claude, rest) = begin();
+        claude.runs(&call("PostToolUse", "toolu_own", "make install"));
+        claude.assert_waits_for_subagent();
+        claude.replay(rest, |hook| is(hook, "PostToolUse"));
+        assert_eq!(claude.status(), AgentStatus::Working);
+    }
+}
+
+/// It goes on beside a subagent in the background, whose dialog stays up.
+#[test]
+fn what_the_agent_does_meanwhile_shows_when_the_subagent_has_its_answer() {
+    let hooks = in_foreground("subagent");
+    let claude = Claude::new();
+    let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
+    let mut st = claude.pane.state.lock().unwrap();
+    st.agent_session.as_mut().unwrap().since_ms = Some(5);
+    drop(st);
+    let rest = claude.replay(rest, |hook| is(hook, "Notification"));
+    let waits = claude.session();
+    assert_ne!(waits.since_ms, Some(5), "it waits since now");
+    claude.runs(&call("PostToolUse", "toolu_own", "date"));
+    claude.runs(&rest[0]);
+    let goes_on = claude.session();
+    assert_eq!(goes_on.status, AgentStatus::Working);
+    assert_eq!(goes_on.since_ms, Some(5));
+
+    let (claude, rest) = Claude::with_subagent_asking(&hooks);
+    let asking = claude.session();
+    let started = claude.runs(&call("PreToolUse", "toolu_own", "date"));
+    assert!(started.is_none());
+    assert_eq!(claude.session(), asking);
+    claude.runs(&call("PostToolUse", "toolu_own", "date"));
+    claude.assert_waits_for_subagent();
+    let session = claude.session();
+    assert_eq!(session.activity, asking.activity + 1);
+    assert_eq!(session.since_ms, asking.since_ms);
+
+    claude.says("Stop");
+    claude.assert_waits_for_subagent();
+    assert_eq!(claude.session().turns, 1);
+    claude.runs(&rest[0]);
+    let done = claude.session();
+    assert_eq!((done.status, done.turns), (AgentStatus::Done, 1));
+    assert!(!done.inferred, "nobody has been told of this one");
+    assert!(done.since_ms >= asking.since_ms, "it ended after that");
+
+    // Another subagent that ran there is over, and Claude takes that up.
+    let hooks = recorded("subagent");
+    let (claude, rest) = Claude::with_subagent_asking(&hooks);
+    claude.says("UserPromptSubmit");
+    claude.assert_waits_for_subagent();
+    assert!(!claude.session().inferred);
+    claude.runs(&rest[0]);
+    let next = claude.session();
+    assert_eq!((next.status, next.turns), (AgentStatus::Working, 1));
+}
+
+/// There may be no word of a subagent that goes with it.
+#[test]
+fn the_end_of_all_ends_the_wait_for_a_subagent() {
+    let hooks = in_foreground("subagent");
+    for (event, session, status) in [
+        ("Interrupt", "main", AgentStatus::Done),
+        ("SessionEnd", "main", AgentStatus::Idle),
+        ("SessionStart", "next", AgentStatus::Idle),
+    ] {
+        let says = |claude: &Claude, event: &str| {
+            claude.runs(&json!({ "hook_event_name": event, "session_id": session }));
+            claude.session()
+        };
+        let (claude, rest) = Claude::with_subagent_asking(&hooks);
+        let over = says(&claude, event);
+        assert_eq!(over.status, status, "{event}");
+        claude.runs(&rest[0]);
+        assert_eq!(claude.session(), over, "{event}");
+
+        let (claude, _) = Claude::with_subagent_asking(&hooks);
+        says(&claude, event);
+        let next = says(&claude, "UserPromptSubmit");
+        assert_eq!(next.status, AgentStatus::Working, "{event}");
+    }
+
+    let (claude, _) = Claude::with_subagent_asking(&hooks);
+    let mut st = claude.pane.state.lock().unwrap();
+    apply_agent(&mut st, None);
+    assert_eq!(st.agent_session, None);
+    drop(st);
+    claude.says("UserPromptSubmit");
+    assert_eq!(claude.status(), AgentStatus::Working);
+}
+
+/// The key that interrupts a turn also refuses what a subagent asks.
+#[test]
+fn a_key_that_answers_a_subagent_interrupts_no_turn() {
+    let presses = |claude: &Claude| claude.pane.state.lock().unwrap().agent_clock.generation;
+    let settles = |claude: &Claude, armed_at: u64| {
+        settle_interrupt(&mut claude.pane.state.lock().unwrap(), armed_at);
+        claude.session()
+    };
+    let hooks = in_foreground("subagent-refused");
+    let (claude, rest) = Claude::with_subagent_asking(&hooks);
+    let armed_at = presses(&claude);
+    claude.runs(&rest[0]);
+    assert_eq!(settles(&claude, armed_at).status, AgentStatus::Working);
+
+    // Nothing came of it that Claude reported.
+    let (claude, rest) = Claude::with_subagent_asking(&hooks);
+    let over = settles(&claude, presses(&claude));
+    assert_eq!((over.status, over.inferred), (AgentStatus::Done, true));
+    claude.says("PostToolBatch");
+    assert_eq!(claude.session(), over);
+    claude.runs(&rest[0]);
+    assert_eq!(claude.session(), over);
+
+    // Nor is there a turn to interrupt.
+    let hooks = recorded("subagent-refused");
+    let (claude, _) = Claude::with_subagent_asking(&hooks);
+    let asking = claude.session();
+    assert_eq!(settles(&claude, presses(&claude)), asking);
+}
+
+/// The same Claude can have been told to go on with another session.
+#[test]
+fn a_pane_does_not_wait_for_the_subagent_of_another_session() {
     let claude = Claude::new();
     let hooks = in_foreground("subagent");
     let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
-    claude.runs(&call("PreToolUse", "toolu_own", "make install"));
-    claude.runs(&call("PermissionRequest", "toolu_own", "make install"));
-    claude.replay(rest, |hook| is(hook, "PostToolBatch"));
-    assert_eq!(claude.status(), AgentStatus::Waiting);
-    assert_eq!(claude.asks().as_deref(), Some("make install"));
-    claude.runs(&call("PostToolUse", "toolu_own", "make install"));
+    claude.runs(&json!({ "hook_event_name": "UserPromptSubmit", "session_id": "next" }));
+    claude.replay(rest, |hook| is(hook, "Notification"));
     assert_eq!(claude.status(), AgentStatus::Working);
 }
 
@@ -271,17 +564,18 @@ fn the_pane_asks_for_itself_next_to_its_subagent() {
 /// waits.
 #[test]
 fn a_notification_alone_is_a_wait() {
-    let claude = Claude::new();
-    let hooks = in_foreground("subagent");
-    for hook in hooks.iter().filter(|hook| !is(hook, "PermissionRequest")) {
-        claude.runs(hook);
-        if is(hook, "Notification") {
-            assert_eq!(claude.status(), AgentStatus::Waiting);
-            break;
+    let mut hooks = in_foreground("subagent");
+    hooks.retain(|hook| !is(hook, "PermissionRequest"));
+    for its_row_waits in [false, true] {
+        let claude = Claude::new();
+        if its_row_waits {
+            row_waits(&claude, row_of_the_pane(&claude));
         }
+        claude.replay(&hooks, |hook| is(hook, "Notification"));
+        assert_eq!(claude.status(), AgentStatus::Waiting);
+        claude.runs(&call("PostToolUse", "toolu_own", "date"));
+        assert_eq!(claude.status(), AgentStatus::Working);
     }
-    claude.runs(&call("PostToolUse", "toolu_own", "date"));
-    assert_eq!(claude.status(), AgentStatus::Working);
 }
 
 #[test]
@@ -310,20 +604,15 @@ fn a_refused_request_ends_the_turn_without_a_notice() {
 fn a_refused_subagent_works_on() {
     let claude = Claude::new();
     let hooks = in_foreground("subagent-refused");
-    let rest = claude.replay(&hooks, |hook| is(hook, "Notification"));
-    assert_eq!(claude.row(Some("a1")).status, AgentStatus::Waiting);
-    let rest = claude.replay(rest, |hook| is(hook, "PostToolBatch"));
+    let ends = |hook: &Value| is(hook, "PostToolBatch") && of_subagent(hook);
+    let rest = claude.replay(&hooks, ends);
     let row = claude.row(Some("a1"));
     assert_eq!((row.status, row.waiting), (AgentStatus::Working, None));
-    assert_eq!(claude.status(), AgentStatus::Working);
 
     // The last hooks of a subagent can come after the one that ends it.
     claude.replay(rest, |hook| is(hook, "SubagentStop"));
     let ended = claude.row(Some("a1"));
-    let batch = hooks
-        .iter()
-        .find(|hook| is(hook, "PostToolBatch") && of_subagent(hook));
-    claude.runs(batch.unwrap());
+    claude.runs(hooks.iter().find(|hook| ends(hook)).unwrap());
     assert_eq!(claude.row(Some("a1")), ended);
     assert_eq!(ended.phase, SessionPhase::Ended);
 }
@@ -513,24 +802,32 @@ fn the_end_of_all_calls_ends_a_wait_and_nothing_else() {
     assert_eq!(claude.status(), AgentStatus::Working);
 }
 
-/// The request has no other end: a hook from before `Interrupt`, or a Claude
-/// that lets the user say what to do instead.
+/// Refused with a word on what to do instead, the request has no other end,
+/// and the turn goes on.
 #[test]
 fn a_wait_of_the_pane_is_over_with_all_calls() {
     let claude = Claude::new();
-    let hooks = recorded("refused");
-    claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
+    row_of_the_pane(&claude);
+    let hooks = recorded("refused-with-words");
+    let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
+    assert_eq!(claude.status(), AgentStatus::Waiting);
+    assert_eq!(claude.row(None).status, AgentStatus::Waiting);
     let long_ago = Instant::now().checked_sub(AGENT_STALE_AFTER * 2).unwrap();
     claude.pane.state.lock().unwrap().agent_clock.last_event = Some(long_ago);
-    claude.runs(&json!({ "hook_event_name": "PostToolBatch", "session_id": "main" }));
+    claude.runs(&rest[0]);
     assert_eq!(claude.status(), AgentStatus::Working);
     assert_eq!(claude.asks(), None);
+    let row = claude.row(None);
+    assert_eq!((row.status, row.waiting), (AgentStatus::Working, None));
     claude.pane.expire_stale_agent(Some(&claude.sessions));
     assert_eq!(
         claude.status(),
         AgentStatus::Working,
         "it was heard of just now"
     );
+    claude.replay(rest, |hook| is(hook, "Stop"));
+    let done = claude.session();
+    assert_eq!((done.status, done.inferred), (AgentStatus::Done, false));
 
     // A daemon that took over from the one that heard of the request.
     let claude = Claude::new();
@@ -551,8 +848,10 @@ fn a_turn_is_not_given_up_while_its_subagent_asks() {
         claude.pane.expire_stale_agent(Some(&claude.sessions));
         claude.status()
     };
-    let rest = claude.replay(&hooks, |hook| is(hook, "Notification"));
+    let rest = claude.replay(&hooks, |hook| is(hook, "PermissionRequest"));
     assert_eq!(grows_old(), AgentStatus::Working);
+    let rest = claude.replay(rest, |hook| is(hook, "Notification"));
+    assert_eq!(grows_old(), AgentStatus::Waiting);
     let rest = claude.replay(rest, |hook| is(hook, "PostToolUse"));
     assert_eq!(grows_old(), AgentStatus::Idle);
 
@@ -560,6 +859,24 @@ fn a_turn_is_not_given_up_while_its_subagent_asks() {
     row_waits(&claude, add_row(&claude, "codex", Some("c1")));
     claude.replay(rest, |hook| is(hook, "UserPromptSubmit"));
     assert_eq!(grows_old(), AgentStatus::Idle);
+
+    // Without a word that this one asks no more. The turn has had no time to be
+    // silent since.
+    let (mut claude, _) = Claude::with_subagent_asking(&hooks);
+    claude.follows = None;
+    end_row(&claude, claude.row(Some("a1")).id);
+    claude.assert_waits_for_subagent();
+    let long_ago = Instant::now().checked_sub(AGENT_STALE_AFTER * 2).unwrap();
+    claude.pane.state.lock().unwrap().agent_clock.last_event = Some(long_ago);
+    claude.pane.expire_stale_agent(Some(&claude.sessions));
+    assert_eq!(claude.status(), AgentStatus::Working);
+
+    // A pane that has ended stays as it was then.
+    let (claude, _) = Claude::with_subagent_asking(&hooks);
+    let asking = claude.session();
+    claude.pane.state.lock().unwrap().alive = false;
+    end_row(&claude, claude.row(Some("a1")).id);
+    assert_eq!(claude.session(), asking);
 }
 
 #[test]

@@ -45,6 +45,13 @@
 {"case":"refused","at_ms":2819,"hook":{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41+1 using python3"},"session_id":"main"}}
 {"case":"refused","at_ms":3935,"hook":{"hook_event_name":"Interrupt","source":"user","reason":"permission_denied","via":"terminal","session_id":"main"}}
 {"case":"refused","at_ms":21685,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
+{"case":"refused-with-words","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
+{"case":"refused-with-words","at_ms":109,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"refused-with-words","at_ms":2609,"hook":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Run python3 one-liner printing 41+1"},"session_id":"main"}}
+{"case":"refused-with-words","at_ms":2638,"hook":{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Run python3 one-liner printing 41+1"},"session_id":"main"}}
+{"case":"refused-with-words","at_ms":7935,"hook":{"hook_event_name":"PostToolBatch","session_id":"main","tool_calls":[{"tool_name":"Bash","tool_use_id":"toolu_1"}]}}
+{"case":"refused-with-words","at_ms":8900,"hook":{"hook_event_name":"Stop","session_id":"main","background_tasks":[]}}
+{"case":"refused-with-words","at_ms":27932,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
 {"case":"question","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
 {"case":"question","at_ms":126,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
 {"case":"question","at_ms":2482,"hook":{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"toolu_1","tool_input":{"questions":[{"question":"Do you prefer tea or coffee?","header":"Drink","options":[{"label":"Tea","description":"You prefer tea."},{"label":"Coffee","description":"You prefer coffee."}],"multiSelect":false}]},"session_id":"main"}}
