@@ -1,10 +1,11 @@
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, Sig};
 
 use crate::daemon::install::ProvedServer;
 use crate::daemon::protocol::WinSize;
@@ -14,6 +15,11 @@ use super::ConnectionKey;
 use super::forward::RemoteForwardTable;
 
 const DATA_CHANNEL_DEPTH: usize = 16;
+
+/// How much input may wait for the channel to take it, before the shell is up
+/// too. A write for which there is no room blocks, as one to a pty does, so
+/// that the pane notices a host that takes nothing, and keeps the rest itself.
+pub(super) const INPUT_ROOM: usize = 64 << 10;
 
 /// How long a connection the server refused a session on is passed over when
 /// the cache hands one out. Nothing tells us when one of its sessions closes,
@@ -53,9 +59,93 @@ const FORWARD_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 pub type SharedConnection = Arc<Mutex<Weak<SshConnection>>>;
 
 pub enum ChannelCmd {
-    Data(Vec<u8>),
+    Data(Input),
     Resize(WinSize),
     Close,
+}
+
+/// Input on its way to the channel. It takes up room until it is dropped,
+/// which is once the channel has taken it, or never will.
+pub struct Input {
+    bytes: Vec<u8>,
+    room: Arc<InputRoom>,
+}
+
+#[derive(Default)]
+struct InputRoom {
+    state: Mutex<RoomState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RoomState {
+    taken: usize,
+    /// The session is over, and takes nothing more.
+    closed: bool,
+}
+
+impl InputRoom {
+    fn state(&self) -> MutexGuard<'_, RoomState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits until there is room for `bytes`, of which there must not be more
+    /// than [`INPUT_ROOM`]. None once there will not be any.
+    fn wait_for(self: &Arc<Self>, bytes: &[u8]) -> Option<Input> {
+        let mut state = self.state();
+        while !state.closed && state.taken + bytes.len() > INPUT_ROOM {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if state.closed {
+            return None;
+        }
+        state.taken += bytes.len();
+        Some(Input {
+            bytes: bytes.to_vec(),
+            room: Arc::clone(self),
+        })
+    }
+
+    fn close(&self) {
+        self.state().closed = true;
+        self.changed.notify_all();
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.room.state().taken -= self.bytes.len();
+        self.room.changed.notify_one();
+    }
+}
+
+/// What a pane asks of its session. No more input is taken once this is gone,
+/// and whoever waits for room is told: that must not hang on the input that is
+/// still around, which can be anywhere by then.
+pub struct PaneCommands {
+    asked: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    room: Arc<InputRoom>,
+}
+
+impl PaneCommands {
+    async fn next(&mut self) -> Option<ChannelCmd> {
+        self.asked.recv().await
+    }
+}
+
+impl Drop for PaneCommands {
+    fn drop(&mut self) {
+        self.room.close();
+    }
+}
+
+fn no_session() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "ssh channel closed")
 }
 
 pub struct SshSessionHandle {
@@ -71,10 +161,10 @@ impl SshSessionHandle {
         let _ = self.cmd_tx.send(ChannelCmd::Close);
     }
 
-    fn send_data(&self, bytes: Vec<u8>) -> io::Result<()> {
+    fn send_data(&self, input: Input) -> io::Result<()> {
         self.cmd_tx
-            .send(ChannelCmd::Data(bytes))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ssh channel closed"))
+            .send(ChannelCmd::Data(input))
+            .map_err(|_| no_session())
     }
 }
 
@@ -105,12 +195,17 @@ impl Read for SshReader {
 
 pub struct SshWriter {
     handle: Arc<SshSessionHandle>,
+    room: Arc<InputRoom>,
 }
 
 impl Write for SshWriter {
+    /// Blocks while there is no room, at most until the session ends, and
+    /// fails then.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.handle.send_data(buf.to_vec())?;
-        Ok(buf.len())
+        let n = buf.len().min(INPUT_ROOM);
+        let input = self.room.wait_for(&buf[..n]).ok_or_else(no_session)?;
+        self.handle.send_data(input)?;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -123,13 +218,14 @@ pub struct BridgeEnds {
     pub writer: SshWriter,
     pub handle: Arc<SshSessionHandle>,
     pub data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    pub cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    pub cmd_rx: PaneCommands,
 }
 
 pub fn make_bridge() -> BridgeEnds {
     let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(DATA_CHANNEL_DEPTH);
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ChannelCmd>();
+    let (cmd_tx, asked) = tokio::sync::mpsc::unbounded_channel::<ChannelCmd>();
     let handle = Arc::new(SshSessionHandle { cmd_tx });
+    let room = Arc::<InputRoom>::default();
     BridgeEnds {
         reader: SshReader {
             rx: data_rx,
@@ -138,10 +234,11 @@ pub fn make_bridge() -> BridgeEnds {
         },
         writer: SshWriter {
             handle: handle.clone(),
+            room: Arc::clone(&room),
         },
         handle,
         data_tx,
-        cmd_rx,
+        cmd_rx: PaneCommands { asked, room },
     }
 }
 
@@ -152,49 +249,112 @@ fn pixels(size: WinSize) -> (u32, u32) {
     )
 }
 
+/// Runs a shell's channel, `login` typed into it first, until the shell or the
+/// pane ends.
+///
+/// Nothing in here waits for anything else in here. A host whose program has
+/// stopped reading takes no input for as long as it likes, and russh hands a
+/// connection's output to its channels one packet at a time: while one of them
+/// does not take its own, every other channel stands still, and so does the
+/// word that the host takes input again.
 pub async fn drive_channel(
-    mut channel: Channel<Msg>,
+    channel: Channel<Msg>,
+    login: Vec<u8>,
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    mut cmd_rx: PaneCommands,
     _conn: Arc<SshConnection>,
+    pane_closed: impl Future<Output = ()>,
 ) {
-    loop {
-        tokio::select! {
-            msg = channel.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => {
-                    if data_tx.send(data.to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-                Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    if data_tx.send(data.to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => {}
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                Some(_) => {}
-            },
-            cmd = cmd_rx.recv() => match cmd {
-                Some(ChannelCmd::Data(bytes)) => {
-                    let _ = channel.data(&bytes[..]).await;
-                }
-                Some(ChannelCmd::Resize(size)) => {
-                    let (pw, ph) = pixels(size);
-                    let _ = channel
-                        .window_change(u32::from(size.cols), u32::from(size.rows), pw, ph)
-                        .await;
-                }
+    let (mut from_shell, to_shell) = channel.split();
+    let (typed, mut waiting) = tokio::sync::mpsc::unbounded_channel::<Input>();
+    let (resized, mut size) = tokio::sync::watch::channel(None::<WinSize>);
+
+    let output = async {
+        while let Some(msg) = from_shell.wait().await {
+            let data = match msg {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => data,
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => continue,
+            };
+            if data_tx.send(data.to_vec()).await.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    // Out here to outlive the write: there would be room again otherwise when
+    // the write is cut short, and the next one would be told that it went in.
+    let mut writing = None::<Input>;
+    // Never cut short but by the end of the session: how much of a write that
+    // is given up has gone out, russh does not say.
+    let input = async {
+        let _ = to_shell.data(&login[..]).await;
+        while let Some(next) = waiting.recv().await {
+            let next = writing.insert(next);
+            let _ = to_shell.data(&next.bytes[..]).await;
+            writing = None;
+        }
+    };
+    // Between two packets of a write, if one is under way: a new size takes up
+    // none of the room for input, as it goes past what is typed on a pty.
+    let resizes = async {
+        while size.changed().await.is_ok() {
+            let latest = *size.borrow_and_update();
+            if let Some(size) = latest {
+                let (pw, ph) = pixels(size);
+                let _ = to_shell
+                    .window_change(u32::from(size.cols), u32::from(size.rows), pw, ph)
+                    .await;
+            }
+        }
+    };
+    let commands = async {
+        loop {
+            match cmd_rx.next().await {
+                Some(ChannelCmd::Data(input)) => drop(typed.send(input)),
+                Some(ChannelCmd::Resize(size)) => drop(resized.send_replace(Some(size))),
                 Some(ChannelCmd::Close) | None => break,
             }
         }
+    };
+    // In no fixed order: tokio lets a task do only so much in one turn, and
+    // whatever always came first could use that up every time.
+    let session = async {
+        tokio::select! {
+            ended = output => ended,
+            () = input => false,
+            () = resizes => false,
+            () = commands => false,
+        }
+    };
+    // But the pane's end goes before all of it, or a pane that is closed by
+    // now would still have its login script typed.
+    let shell_ended = tokio::select! {
+        biased;
+        () = pane_closed => false,
+        ended = session => ended,
+    };
+
+    // The pane first: what follows waits in line on a connection that may be
+    // stuck, and neither whoever types nor whoever reads is to wait with it.
+    drop(cmd_rx);
+    drop(data_tx);
+    // Then the connection, which may be stuck handing over output that nobody
+    // takes, and would not get to what follows.
+    drop(from_shell);
+    // What closing a terminal does to a shell. A channel close does it too,
+    // but OpenSSH first waits for the program to read the input it has been
+    // sent, and russh keeps the close back while it holds input there was no
+    // room for: either can take forever.
+    if !shell_ended {
+        let _ = to_shell.signal(Sig::HUP).await;
     }
     // Every way out closes, not only the pane's own Close. A pane whose
     // reader is gone leaves a shell still running on the far side, and only
     // a CHANNEL_CLOSE from here gives sshd that session back. After a close
     // the server sent first, both of these put nothing on the wire.
-    let _ = channel.eof().await;
-    let _ = channel.close().await;
+    let _ = to_shell.eof().await;
+    let _ = to_shell.close().await;
 }
 
 /// A session channel for one command, closed whichever way its holder leaves.
@@ -674,6 +834,51 @@ mod tests {
         assert!(bridge.data_tx.try_send(vec![0xff]).is_ok());
     }
 
+    /// A pane is typed into before its shell is up, and may be typed into a
+    /// byte at a time: as long as it fits, none of it waits.
+    #[test]
+    fn a_write_waits_for_room_and_no_longer_than_the_session() {
+        let BridgeEnds {
+            mut writer,
+            mut cmd_rx,
+            ..
+        } = make_bridge();
+        let mut taken = || match cmd_rx.asked.try_recv() {
+            Ok(ChannelCmd::Data(input)) => Some(input),
+            _ => None,
+        };
+        let (told, writes) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..INPUT_ROOM {
+                writer.write_all(b"x").expect("there is room");
+            }
+            told.send(Ok(0)).unwrap();
+            for len in [INPUT_ROOM + 1, 1] {
+                told.send(writer.write(&vec![b'y'; len])).unwrap();
+            }
+        });
+        let long = Duration::from_secs(10);
+        let short = Duration::from_millis(100);
+        writes.recv_timeout(long).expect("all of it fits").unwrap();
+
+        let first = taken().expect("the first byte");
+        assert_eq!(first.bytes, b"x");
+        drop(first);
+        assert!(writes.recv_timeout(short).is_err(), "not enough room yet");
+        for _ in 1..INPUT_ROOM {
+            drop(taken().expect("another byte"));
+        }
+        let written = writes.recv_timeout(long).expect("there is room now");
+        assert_eq!(written.unwrap(), INPUT_ROOM, "as much as there is room for");
+
+        // The session ends with input still on its way somewhere.
+        let _on_its_way = taken().expect("what takes up all the room");
+        assert!(writes.recv_timeout(short).is_err(), "there is no room left");
+        drop(cmd_rx);
+        let refused = writes.recv_timeout(long).expect("the session is over");
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
     /// The pane's reader is gone before the shell's first byte, and the
     /// shell keeps running: the one exit from `drive_channel` that used to
     /// drop the channel with the far side none the wiser.
@@ -696,7 +901,8 @@ mod tests {
         } = make_bridge();
         drop(reader);
 
-        drive_channel(channel, data_tx, cmd_rx, sshd.conn.clone()).await;
+        let (login, open) = (Vec::new(), std::future::pending());
+        drive_channel(channel, login, data_tx, cmd_rx, sshd.conn.clone(), open).await;
         sshd.wait_for_closed(1).await;
         assert_eq!(sshd.opened(), 1);
     }
