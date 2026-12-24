@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod attributes;
 pub mod conformance;
 pub mod content_search;
 pub mod local;

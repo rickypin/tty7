@@ -135,6 +135,18 @@ pub fn probe(host: &dyn Host, cwd: &Path) -> Option<RepoSnapshot> {
     }
 }
 
+/// Where `cwd`'s repository lives, for a caller with no use for its branch or
+/// for what changed in it: finding those out runs `git`, over the whole working
+/// tree for the second.
+pub fn probe_home(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+    match host.repo_head(cwd) {
+        Some(head) => {
+            head.map(|head| crate::core::path_spelling::spelling_on_buf(host.id(), &head.home))
+        }
+        None => locate(host, cwd).ok().map(|(_, home)| home),
+    }
+}
+
 /// A path `git` just printed, in the spelling the rest of tty7 keys by.
 ///
 /// Git for Windows is MSYS2 and answers `rev-parse` with `C:/Users/…` whatever

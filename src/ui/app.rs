@@ -4484,7 +4484,7 @@ impl Tty7App {
             Ok(list) => {
                 self.loopback_panel.managed = list;
                 if let Some(forward) = forward {
-                    self.remember_forward_enabled(pane_id, &forward, enabled, cx);
+                    self.remember_forward_enabled(pane_id, &forward, enabled, window, cx);
                 }
             }
             Err(e) => {
@@ -4508,6 +4508,7 @@ impl Tty7App {
         pane_id: u64,
         forward: &crate::daemon::protocol::ManagedForward,
         enabled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let profile_id = self
@@ -4531,6 +4532,9 @@ impl Tty7App {
         let Some(idx) = saved else {
             return;
         };
+        if !self.can_change_hosts(window, cx) {
+            return;
+        }
         self.update_config(cx, |cfg| {
             if let Some(rule) = cfg
                 .ssh_profiles
@@ -8441,7 +8445,7 @@ impl Tty7App {
         self.open_settings_window_then(window, cx, None);
     }
 
-    fn open_settings_window_then(
+    pub(crate) fn open_settings_window_then(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -14277,6 +14281,61 @@ mod ssh_rebuild_gpui_tests {
             "the pure-SSH tab is permanently invisible, not held — holding it \
              would freeze ordering and active-tab sync for the whole window"
         );
+    }
+}
+
+/// Switching a forward of a saved host on or off is kept with the host, which
+/// is not possible while the file the hosts are in is broken.
+#[cfg(test)]
+mod broken_servers_file_forward_tests {
+    use super::*;
+    use crate::core::ssh_profile::{ForwardRule, SshProfile};
+    use crate::daemon::protocol::{ForwardStatus, ManagedForward};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn a_forward_is_not_said_to_be_remembered_while_it_cannot_be(cx: &mut TestAppContext) {
+        let (app, mut vcx) = super::test_window::harness(cx);
+        let mut rule = ForwardRule::default();
+        rule.bind.port = 8080;
+        rule.target.host = "10.0.0.5".into();
+        rule.target.port = 80;
+        let live = crate::ui::ssh_connect::map_forward(&rule);
+        let forward = ManagedForward {
+            id: 1,
+            pane_id: 1,
+            kind: live.kind,
+            bind_host: live.bind_host,
+            bind_port: live.bind_port,
+            target_host: live.target_host,
+            target_port: live.target_port,
+            description: None,
+            status: ForwardStatus::Listening,
+            enabled: true,
+        };
+        let mut web = SshProfile::new("web");
+        web.forwards = vec![rule];
+        let id = web.id;
+        let _stream = app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = vec![web];
+            let (view, stream) =
+                crate::terminal::view::quiet_test_ssh_pane_of(1, Some(id), window, cx);
+            app.tabs.push(Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+            stream
+        });
+        for (error, enabled, toasts) in [(Some("at line 3".to_string()), true, 1), (None, false, 0)]
+        {
+            app.update_in(&mut vcx, |app, window, cx| {
+                use gpui_component::WindowExt as _;
+                cx.global_mut::<Config>().servers_error = error;
+                app.remember_forward_enabled(1, &forward, false, window, cx);
+                let saved = &cx.global::<Config>().ssh_profiles[0].forwards[0];
+                assert_eq!(saved.enabled, enabled);
+                assert_eq!(window.notifications(cx).len(), toasts);
+                window.clear_notifications(cx);
+            });
+        }
     }
 }
 

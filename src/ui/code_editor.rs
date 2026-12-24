@@ -3457,6 +3457,7 @@ impl Tty7App {
             .and_then(|f| f.conflict.map(|c| (f.id(), c)))
             .map(|(id, c)| self.render_editor_conflict_banner(id, c, cx));
         let bar = self.render_editor_bar(cx);
+        let lsp_question = self.render_lsp_question(cx);
 
         let header = chrome
             .renders_own_header()
@@ -3467,6 +3468,7 @@ impl Tty7App {
             .h_full()
             .children(header)
             .when_some(conflict_banner, |this, b| this.child(b))
+            .children(lsp_question)
             .children(bar)
             .child(self.render_editor_groups(breadcrumbs, body, window, cx))
             .children(self.render_editor_problems(window, cx));

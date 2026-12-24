@@ -250,13 +250,23 @@ impl Tty7App {
                     .into_any_element()
             })
         } else if total == 0 && adding.is_none() {
+            // Broken from the start, the file has not given any host yet, which
+            // does not mean that there are none.
+            let broken = crate::ui::servers_error::text(L10nKey::ServersBrokenStartup, cx);
             Some(
                 div()
-                    .h(px(40.))
+                    .when(broken.is_some(), |d| {
+                        d.debug_selector(|| "ssh-hosts-broken".into())
+                    })
+                    .min_h(px(40.))
                     .flex()
                     .items_center()
-                    .text_color(tk.muted)
-                    .child(t(L10nKey::SettingsNoHostsYet))
+                    .text_color(if broken.is_some() {
+                        tk.danger
+                    } else {
+                        tk.muted
+                    })
+                    .child(broken.unwrap_or_else(|| t(L10nKey::SettingsNoHostsYet).to_string()))
                     .into_any_element(),
             )
         } else if rest > 0 || show_all {
