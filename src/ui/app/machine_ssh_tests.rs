@@ -912,7 +912,8 @@ fn a_disconnect_lets_go_of_them_and_of_none_connected_from_here(cx: &mut TestApp
 }
 
 /// The machine ends the SSH panes of a workspace that is stopped or deleted along
-/// with its shells. One connected from here is not the machine's to end.
+/// with its shells, and the question counts them as those. One connected from
+/// here is named instead, as in `ssh_leave`.
 fn ending_the_workspace(
     cx: &mut TestAppContext,
     verb: &str,
@@ -926,7 +927,10 @@ fn ending_the_workspace(
     });
     far.vcx.run_until_parked();
     let (_, said) = far.vcx.cx.pending_prompt().expect("it asks first");
-    assert!(said.contains('3'), "the machine's three: {said}");
+    assert!(said.contains("3 running shells"), "{said}");
+    assert!(said.contains("also ends 1 SSH session"), "{said}");
+    assert!(said.contains("mine.example.com"), "{said}");
+    assert!(!said.contains("web.example.com"), "{said}");
     far.vcx.cx.simulate_prompt_answer(verb);
     let killed = |far: &Far| {
         let mut killed = far.daemon.killed();
@@ -934,12 +938,11 @@ fn ending_the_workspace(
         killed
     };
     let deadline = Instant::now() + Duration::from_secs(5);
-    while killed(&far) != [SHELL, WEB, DB] {
+    while killed(&far) != [SHELL, WEB, DB, ours] {
         assert!(Instant::now() < deadline, "{:?}", far.daemon.killed());
         far.vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(far.daemon.runs(ours));
     assert_eq!(far.daemon.dialled(), ["mine.example.com"]);
 }
 

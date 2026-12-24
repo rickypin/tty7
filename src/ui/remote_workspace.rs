@@ -795,9 +795,7 @@ impl Tty7App {
                 // asked of a machine that was not connected yet) can now run:
                 // the link just told us the home directory to root it at.
                 if let Some(pending) = self.take_create_waiting_on(&choice.target) {
-                    self.close_switcher(window, cx);
-                    self.create_remote_workspace(pending.target, home, window, cx);
-                    self.name_fresh_workspace(pending.name, window, cx);
+                    self.enter_new_remote_workspace(pending.target, home, pending.name, window, cx);
                 }
             }
             Err(error) => {
@@ -885,12 +883,31 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host = RemoteRef::new(target, row.id);
-        let id = WorkspaceStore::claim_remote(cx, host);
-        self.enter_remote_workspace(id, window, cx);
+        // Before the claim, which puts the workspace down as one that is open.
+        self.once_ssh_has_ended(window, cx, move |this, window, cx| {
+            let host = RemoteRef::new(target, row.id);
+            let id = WorkspaceStore::claim_remote(cx, host);
+            this.enter_remote_workspace(id, window, cx);
+        });
     }
 
-    pub(crate) fn create_remote_workspace(
+    /// What the switcher's form asks for on a machine that is connected.
+    pub(crate) fn enter_new_remote_workspace(
+        &mut self,
+        target: RemoteTarget,
+        home: PathBuf,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.once_ssh_has_ended(window, cx, move |this, window, cx| {
+            this.close_switcher(window, cx);
+            this.create_remote_workspace(target, home, window, cx);
+            this.name_fresh_workspace(name, window, cx);
+        });
+    }
+
+    fn create_remote_workspace(
         &mut self,
         target: RemoteTarget,
         home: PathBuf,
@@ -915,7 +932,7 @@ impl Tty7App {
         self.connect = None;
         RemoteLinks::ensure_running(cx);
         let previous = self.spawn_host(cx);
-        self.switch_workspace(Some(id), window, cx);
+        self.switch_workspace_now(Some(id), window, cx);
         self.rebind_host(previous, cx);
         cx.notify();
     }

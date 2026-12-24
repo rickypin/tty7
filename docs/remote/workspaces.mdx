@@ -107,9 +107,9 @@ workspaces any more, opening one of them connects again too.
 
 The strip is not about an SSH tab opened in that window. This computer makes
 that connection itself, so the tab carries on while the machine is disconnected
-and while someone else has the workspace. **Take Back** puts up the machine's
-own tabs again, and the SSH tab is not one of them. The same goes for a
-reconnect that finds the server there restarted.
+and while someone else has the workspace. When the machine's own tabs are put up
+again, after **Take Back** or a reconnect that finds the server there restarted,
+the SSH tab stays among them.
 
 A reconnect that has to install the server first (its folder on that machine
 was emptied, say) asks in a window with a workspace on that machine open, once
@@ -125,13 +125,36 @@ and that attempt installs without asking again.
 A workspace another client has claimed says so by name rather than fighting
 over it.
 
+## SSH tabs in a remote workspace's window
+
+An [SSH tab](/remote/ssh) you open in a remote workspace's window still runs
+from this computer. The machine that keeps the workspace knows nothing of it, so
+the tab is there only while that window shows that workspace. In one of this
+computer's own workspaces an SSH tab is part of the workspace, and stays up like
+any other.
+
+tty7 therefore asks before the window switches to another workspace or closes,
+before the workspace is stopped or deleted, and before the app quits. The
+question names the machines and how many sessions would be lost. **End and
+Continue** ends them, with whatever runs in them and their port forwards;
+**Cancel** changes nothing. Where something has to be confirmed anyway, such as
+unsaved files, stopping running shells or quitting, that question names the
+sessions instead of a second one following it. If the server on this computer
+does not confirm that a session ended, tty7 says which one before it goes on.
+
+It asks whatever `confirm_close` and `ssh_warn_on_close` are set to: those are
+about closing a tab. The sessions of a saved host with
+[`warn_on_close`](/reference/configuration#ssh) set to `false` are ended without
+asking.
+
 ## SSH tabs the machine has of its own
 
 The workspace may hold SSH tabs and panes that tty7 on that machine opened. A
 window here uses them through the machine: its server holds the connection, and
 this computer never connects to the host in its place, not even to a host that is
-saved here too. They go with the machine: **Disconnect** lets go of them, and
-stopping or deleting the workspace ends them.
+saved here too. They are the machine's, like its shells: leaving the window or
+pressing **Disconnect** lets go of them and they run on, and stopping or deleting
+the workspace ends them.
 
 One that is not connected any more cannot be connected again from here. Its pane
 stays where it is in the layout and says so, and no shell is started in its

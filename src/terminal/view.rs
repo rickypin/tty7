@@ -2901,6 +2901,14 @@ impl TerminalView {
         }
     }
 
+    /// Its session was ended from here, and the server says that it is gone:
+    /// for the link to say so as well can take a moment longer.
+    pub(crate) fn session_ended(&mut self, cx: &mut Context<Self>) {
+        if !self.terminal.exited {
+            self.handle_event(AlacEvent::Exit, cx);
+        }
+    }
+
     fn report_focus_change(&self, focused: bool) {
         let mode = *self.terminal.term.lock().mode();
         if let Some(bytes) = focus_report_bytes(mode, focused) {
