@@ -1073,6 +1073,11 @@ fn ask_routed(
             asker: Arc::downgrade(&asker),
         });
     }
+    // Text to show, not a question. The login goes on without an answer, so
+    // waiting for one here would hold it up for the whole timeout.
+    if let AuthPromptKind::Banner { .. } = prompt {
+        return AuthResponse::Cancelled;
+    }
     rx.recv_timeout(timeout).unwrap_or(AuthResponse::Cancelled)
 }
 

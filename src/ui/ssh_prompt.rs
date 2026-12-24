@@ -408,7 +408,7 @@ impl Tty7App {
         }
         for (request_id, kind) in asked {
             if let AuthPromptKind::Banner { text } = kind {
-                self.ssh_prompt.banners.push(text);
+                self.push_ssh_banner(text, cx);
                 continue;
             }
             let Some(model) = PromptModel::from_prompt(kind, endpoint.clone(), auto_supplied)
@@ -473,6 +473,11 @@ impl Tty7App {
             } else if front.as_ref() != Some(&pane) {
                 self.ssh_prompt.set_aside();
             }
+        } else if let Some(host) = self.machine_with_the_sheet()
+            && !self.answers_for(host, window, cx)
+        {
+            self.note_cut_short(had_keyboard, cx);
+            self.hand_on_machines_question(cx);
         }
 
         // A prompt is drawn over the sheet, and has the keyboard.
@@ -520,12 +525,27 @@ impl Tty7App {
         }
     }
 
-    /// Cancels every question this window has up or waiting.
-    pub(crate) fn cancel_ssh_questions(&mut self, cx: &App) {
+    /// The machine whose own question, not a pane's, has this window's sheet.
+    pub(crate) fn machine_with_the_sheet(&self) -> Option<tty7_core::host::HostId> {
+        self.ssh_prompt.routed.as_ref().map(|pending| pending.host)
+    }
+
+    fn hand_on_machines_question(&mut self, cx: &mut App) {
+        if let Some(host) = self.ssh_prompt.routed_host.take() {
+            crate::ui::remote_workspace::release_auth_sheet(host, cx);
+        }
+        if let Some(pending) = self.ssh_prompt.routed.take() {
+            crate::ui::remote_workspace::hand_on_question(pending, cx);
+        }
+        self.ssh_prompt.clear();
+    }
+
+    /// The window is going, and the questions it has up or waiting with it.
+    pub(crate) fn cancel_ssh_questions(&mut self, cx: &mut App) {
         if let Some(pane) = &self.ssh_prompt.pane {
             cancel_question(pane, self.ssh_prompt.request_id, cx);
         }
-        self.ssh_prompt.clear();
+        self.hand_on_machines_question(cx);
         for question in self.ssh_prompt.waiting.drain(..) {
             cancel_question(&question.pane, question.request_id, cx);
         }
@@ -548,11 +568,10 @@ impl Tty7App {
             pending.auto_supplied_password,
         ) else {
             if let AuthPromptKind::Banner { text } = &pending.prompt {
-                self.ssh_prompt.banners.push(text.clone());
+                self.push_ssh_banner(text.clone(), cx);
             }
             pending.answer(AuthResponse::Cancelled);
-            cx.notify();
-            return SheetOutcome::Raised;
+            return SheetOutcome::Lost;
         };
         let (inputs, subs) = build_inputs(&model, window, cx);
         self.ssh_prompt.model = Some(model);
@@ -740,6 +759,15 @@ impl Tty7App {
     pub(crate) fn toggle_ssh_remember(&mut self, cx: &mut Context<Self>) {
         self.ssh_prompt.remember = !self.ssh_prompt.remember;
         cx.notify();
+    }
+
+    /// Shows a login banner, unless it is up already: the same one comes with
+    /// every reconnect.
+    pub(crate) fn push_ssh_banner(&mut self, text: String, cx: &mut Context<Self>) {
+        if !self.ssh_prompt.banners.contains(&text) {
+            self.ssh_prompt.banners.push(text);
+            cx.notify();
+        }
     }
 
     pub(crate) fn push_ssh_connect_error(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -1954,6 +1982,10 @@ pub(crate) mod test_questions {
             secondary: false,
             shift: false,
         });
+    }
+
+    pub(crate) fn banners(app: &Entity<Tty7App>, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        app.read_with(cx, |app, _| app.ssh_prompt.banners.clone())
     }
 
     pub(crate) fn typed(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> String {
