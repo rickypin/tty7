@@ -67,11 +67,7 @@ pub(crate) struct PanelSearchState {
 impl PanelSearchState {
     /// The search over `input` — the Files tab's field, which it shares
     /// with the name search there.
-    pub(crate) fn new(
-        input: Entity<InputState>,
-        window: &mut Window,
-        cx: &mut Context<Tty7App>,
-    ) -> Self {
+    pub(crate) fn new(input: Entity<InputState>, cx: &mut Context<Tty7App>) -> Self {
         let sub = own_window::subscribe(&input, cx, |app, _input, ev: &InputEvent, _window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 app.panel_search_refresh(cx)
