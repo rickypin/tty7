@@ -663,7 +663,8 @@ fn a_reopen_answered_after_the_window_moved_on_goes_back_to_its_workspace(cx: &m
         let now = store.workspace(ws).unwrap();
         now.closed.is_empty() && now.tabs.last().unwrap().root == closed.root
     });
-    assert_eq!(far.tree()[1..], [closed.clone()], "whole, under its name");
+    assert_eq!(far.tree().last(), Some(&closed), "whole, under its name");
+    assert_eq!(far.tree().len(), 2);
     assert_eq!(far.recorded(WEB).as_deref(), Some("web.example.com"));
     let shell = far.store.pane(SHELL).unwrap();
     assert_eq!(shell.cwd.as_deref(), Some("/srv"));
