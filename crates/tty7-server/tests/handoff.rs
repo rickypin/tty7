@@ -316,6 +316,10 @@ fn a_handoff_loses_no_line_of_a_pane_that_goes_on_writing() {
             let last = *numbers("tty7_last_").last().expect("the shell's count");
             assert_eq!(lines.len() as u64, last, "{when}, pane {id}");
             count_on(&mut session, last, round + 1);
+            // The shell has it: what is still queued in the daemon goes with a
+            // handoff.
+            let next = format!("tty7_line_{}\r", last + 1);
+            collect_until(&mut session, next.as_bytes());
         }
     };
 

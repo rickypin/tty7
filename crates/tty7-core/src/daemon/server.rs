@@ -1142,9 +1142,7 @@ struct Crossing {
 
 /// What stands still from the moment the panes are written down until the
 /// exec, or until this is dropped because there was none. Then all of it goes
-/// on as if nothing had happened: the panes' output first of all, before a
-/// pane closed meanwhile is let go of, which waits for its reader, and for the
-/// filesystem that its history goes back to.
+/// on as if nothing had happened.
 #[cfg(unix)]
 struct Standstill {
     /// The panes' readers, by pane. What a reader took off a terminal after
@@ -1158,6 +1156,23 @@ struct Standstill {
     /// numbers could be handed to another terminal or process before the new
     /// image takes them for the pane's.
     panes: Vec<Arc<DaemonPane>>,
+}
+
+#[cfg(unix)]
+impl Drop for Standstill {
+    fn drop(&mut self) {
+        // The panes' output goes on before anything else.
+        self.readers.clear();
+        self.calls = None;
+        // A pane closed meanwhile is let go of by who holds it last. That waits
+        // for its reader, and for the filesystem its history goes back to, which
+        // may not answer: nothing for whoever is to hear that there is no
+        // handoff.
+        let panes = std::mem::take(&mut self.panes);
+        let _ = std::thread::Builder::new()
+            .name("tty7-daemon-let-go".to_string())
+            .spawn(move || drop(panes));
+    }
 }
 
 /// How long a handoff waits for the panes' readers to be done with the read
@@ -1199,8 +1214,7 @@ const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(50
 /// close has begun since is carried, and the exec cuts its close short.
 #[cfg(unix)]
 fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Crossing, String> {
-    // Whichever way this returns, what it has stopped goes on in the order
-    // `Standstill` has.
+    // Whichever way this returns, what it has stopped goes on: see `Standstill`.
     let mut still = Standstill {
         readers: Vec::new(),
         calls: None,
@@ -4004,12 +4018,22 @@ mod tests {
         assert!(began.elapsed() < limit, "{:?}", began.elapsed());
         assert_eq!(crossing.staged.panes.len(), 6);
 
-        for id in 90_780..90_786 {
-            reg.remove(id).expect("the pane");
-        }
-        let began = Instant::now();
+        let closed = take_out(&reg, 90_780..90_786);
         drop(crossing);
-        assert!(began.elapsed() < limit, "{:?}", began.elapsed());
+        assert!(holds_within(limit, || closed.iter().all(is_let_go)));
+    }
+
+    /// Closes those panes as far as the registry goes, with somebody still
+    /// holding them.
+    #[cfg(unix)]
+    fn take_out(reg: &Registry, ids: std::ops::Range<u64>) -> Vec<std::sync::Weak<DaemonPane>> {
+        ids.map(|id| Arc::downgrade(&reg.remove(id).expect("the pane")))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn is_let_go(pane: &std::sync::Weak<DaemonPane>) -> bool {
+        pane.strong_count() == 0
     }
 
     /// Nor is one that somebody else closed while the handoff was under way,
@@ -4049,15 +4073,17 @@ mod tests {
             let _out = refuse(&refusing);
             reg.insert(refusing);
             let panes = reg.all();
-            for id in ids.clone() {
-                reg.remove(id).expect("the pane");
-            }
+            let closed = take_out(&reg, ids.clone());
 
             // Two seconds each is what they would take with the reader stopped.
             let limit = std::time::Duration::from_secs(6);
             let began = Instant::now();
             let refused = ready_crossing(&reg, panes).err().expect("refused");
             assert!(began.elapsed() < limit, "{why}: {:?}", began.elapsed());
+            assert!(
+                holds_within(limit, || closed.iter().all(is_let_go)),
+                "{why}"
+            );
             assert!(refused.contains(why), "{refused}");
             kill_pane(&reg, ids.end);
         }
@@ -4076,11 +4102,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("history");
         std::fs::write(&origin, "old\n").unwrap();
-        let history = crate::daemon::history::path_for(id).expect("a place for it");
-        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
-        std::fs::write(&history, "old\nnew\n").unwrap();
-        std::fs::write(history.with_extension("seed"), "4").unwrap();
-        std::fs::write(history.with_extension("origin"), origin.to_str().unwrap()).unwrap();
+        history_to_give_back(id, &origin);
 
         let (over, is_over) = mpsc::channel();
         std::thread::spawn(move || {
@@ -4090,8 +4112,99 @@ mod tests {
         is_over
             .recv_timeout(std::time::Duration::from_secs(20))
             .expect("the handoff waits for itself");
-        assert_eq!(std::fs::read_to_string(&origin).unwrap(), "old\nnew\n");
+        assert!(holds_within(std::time::Duration::from_secs(20), || {
+            std::fs::read_to_string(&origin).unwrap() == "old\nnew\n"
+        }));
         drop(terminal);
+    }
+
+    /// Leaves a history for pane `id` that has "new" to go to `origin`.
+    #[cfg(unix)]
+    fn history_to_give_back(id: u64, origin: &std::path::Path) -> std::path::PathBuf {
+        let history = crate::daemon::history::path_for(id).expect("a place for it");
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, "old\nnew\n").unwrap();
+        std::fs::write(history.with_extension("seed"), "4").unwrap();
+        std::fs::write(history.with_extension("origin"), origin.to_str().unwrap()).unwrap();
+        history
+    }
+
+    /// A native-SSH pane has no history. A file by its number is one that a
+    /// daemon that was killed left behind, and closing the pane for a handoff
+    /// must not wait to give that back until the handoff is over.
+    #[cfg(unix)]
+    #[test]
+    fn a_native_ssh_pane_gives_no_history_back() {
+        pin_test_dir();
+        let id = 90_793;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let spec = serde_json::json!({
+            "host": "127.0.0.1", "port": port, "user": "nobody", "auth_mode": "agent",
+        });
+        let spec = serde_json::from_value(spec).unwrap();
+        let size = crate::daemon::protocol::WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        };
+        let pane = DaemonPane::spawn_native_ssh(id, size, spec, None, || {}).unwrap();
+        let reg = Arc::new(Registry::new());
+        reg.insert(pane);
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("history");
+        std::fs::write(&origin, "old\n").unwrap();
+        let history = history_to_give_back(id, &origin);
+
+        let (over, is_over) = mpsc::channel();
+        std::thread::spawn({
+            let reg = reg.clone();
+            move || {
+                drop(ready_crossing(&reg, reg.all()).expect("the handoff goes ahead"));
+                over.send(()).unwrap();
+            }
+        });
+        is_over
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the handoff waits for itself");
+        assert!(reg.get(id).is_none(), "closed by the handoff");
+        assert_eq!(std::fs::read_to_string(&origin).unwrap(), "old\n");
+        assert!(history.exists(), "it is not this pane's to give back");
+        std::fs::remove_file(history).unwrap();
+    }
+
+    /// Whoever asked for a handoff hears that there is none, also when a pane
+    /// closed meanwhile has its history to give back to a file that nobody
+    /// answers for: a pipe that has no reader stands in for one.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_handoff_does_not_wait_for_a_history_to_be_given_back() {
+        let (closed_id, broken_id) = (90_794, 90_795);
+        let reg = Registry::new();
+        reg.insert(cat_pane(closed_id));
+        let broken = cat_pane(broken_id);
+        broken.break_for_test();
+        reg.insert(broken);
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("history");
+        let name = std::ffi::CString::new(origin.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        history_to_give_back(closed_id, &origin);
+        let panes = reg.all();
+        reg.remove(closed_id).expect("the pane");
+
+        let (over, is_over) = mpsc::channel();
+        std::thread::spawn(move || {
+            let refused = ready_crossing(&reg, panes).err();
+            kill_pane(&reg, broken_id);
+            over.send(refused).unwrap();
+        });
+        let refused = is_over
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the refusal waits for the history");
+        assert!(refused.expect("refused").contains("is broken"));
+        assert_eq!(std::fs::read_to_string(&origin).unwrap(), "new\n");
     }
 
     /// The gateway a handoff stopped is started again when there was none.

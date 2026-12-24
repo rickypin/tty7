@@ -3957,8 +3957,11 @@ impl Drop for DaemonPane {
         // shutting down — so whatever it typed goes back to the history file it
         // was seeded from. A handoff does not come through here: nothing is
         // dropped across an `exec`, which is exactly right, because the pane on
-        // the other side is the same pane and still owns its file.
-        crate::daemon::history::retire(self.id);
+        // the other side is the same pane and still owns its file. A native-SSH
+        // pane has none: one by its number is of an earlier pane, for the sweep.
+        if self.pty().is_some() {
+            crate::daemon::history::retire(self.id);
+        }
     }
 }
 
