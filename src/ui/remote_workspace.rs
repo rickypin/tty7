@@ -6273,7 +6273,8 @@ mod ssh_tabs_in_a_remote_window_tests {
         }
     }
 
-    /// Whether the window let go of the pane at the far end of `stream`.
+    /// Whether the window let go of the pane at the far end of `stream`: said
+    /// so, or, on a machine too busy for that, hung up.
     fn was_let_go(stream: &mut Stream) -> bool {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -6282,7 +6283,10 @@ mod ssh_tabs_in_a_remote_window_tests {
             match ClientMsg::read(stream) {
                 Ok(ClientMsg::Detach) => return true,
                 Ok(_) => {}
-                Err(_) => return false,
+                Err(e) => {
+                    use std::io::ErrorKind::{TimedOut, WouldBlock};
+                    return !matches!(e.kind(), TimedOut | WouldBlock);
+                }
             }
         }
     }

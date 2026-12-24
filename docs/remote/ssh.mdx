@@ -100,10 +100,11 @@ counts as the name it logs in as. To remove a stored password, clear
 **Password** in the host's form and save.
 
 **Remove host** asks first, and the question says what is deleted along with
-the host: the password saved for its login, the passphrases saved for its keys,
-and how many remote workspace entries connect through it. Hosts that use it as
-their jump host are named too. Of more than two keys or hosts it names two and
-counts the rest.
+the host: the password saved for its login, the passphrases saved for the keys
+its form names, and how many remote workspace entries connect through it. Hosts
+that use it as their jump host are named too. Of more than two keys or hosts it
+names two and counts the rest. For a host whose form names no key, the
+passphrases of the default ones in `~/.ssh` stay.
 
 If another saved host has the same login, or one of the same keys, that password
 or passphrase stays and is not in the question. A login or key that others use
