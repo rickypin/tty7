@@ -11591,6 +11591,8 @@ dependencies = [
  "clap",
  "libc",
  "serde_json",
+ "signal-hook",
+ "signal-hook-registry",
  "tempfile",
  "tty7-core",
  "unicode-width",

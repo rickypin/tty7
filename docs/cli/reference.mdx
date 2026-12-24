@@ -46,7 +46,7 @@ all, and no command can tell that from an address left out on purpose.
 | `2` | Usage error — unknown verb, missing argument, bad type |
 | `124` | `tty7 wait` or `tty7 exec` timed out (the `timeout(1)` convention) |
 | `141` | Unix only: the reader hung up — piping into `head -1`, say — and SIGPIPE ended it, exactly as it ends `cat`. Not a failure. Windows reports 0 for the same thing, having no signal to imitate. |
-| *other* | Only from `tty7 run`, `tty7 exec` and `tty7 trace`, which pass the child's exit code through (trace also maps a signal to `128+signal`) |
+| *other* | Only from `tty7 run`, `tty7 exec` and `tty7 trace`, which pass the child's exit code through (trace also maps a signal to `128+signal`, and ends of that signal itself if it got it as well) |
 
 If `run` or `exec` cannot learn the child's code it prints a note to stderr and exits 1
 with `"exit_code_known": false` in the JSON — that is how you tell a real 1 from
@@ -308,6 +308,13 @@ lines, bad JSON, and non-JSON output are ignored for parsing and still passed
 through. `--json` writes optional diagnostics as one JSON object on stderr;
 `--quiet` suppresses optional diagnostics; neither changes stdout or the child
 exit code. On Unix a signalled child exits `128+signal` and ends `cancelled`.
+
+On Unix, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT are for the child: `trace` sees to
+it that the child gets them, waits for it to end, ends the session, and exits as
+the child did. If the child does not stop, signal again after a second or more:
+`trace` then leaves a second later at most, says that the child is still running,
+and the session ends as `unknown`. On Windows, Ctrl-C ends `trace` at once and
+the session is not ended.
 
 A Pi, Oh My Pi or Prime Agent with the tty7 extension also gets an input
 channel, by which the session's page in the app sends it messages. The child
