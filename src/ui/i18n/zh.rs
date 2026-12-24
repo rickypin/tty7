@@ -1190,6 +1190,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropIntoItself => "文件夹不能复制到它自己里面。",
         L10nKey::FileDropNotHere => "不在这台机器上。",
         L10nKey::FileDropNameTaken => "同一次拖放里已经有另一项用了这个名字。",
+        L10nKey::FileDropNotLooked => "无法确认同一目录下是否已有同名项目，因此没有复制。{why}",
+        L10nKey::FileDropTaken => {
+            "同一目录下现在已有同名项目，没有替换它。重新拖放一次，会先询问是否替换。"
+        }
         L10nKey::FileDropTooDeep => "文件夹嵌套超过 {n} 层。",
         L10nKey::FileDropTooLarge => "超过 {limit} MB，请改用 SFTP 传输。",
         L10nKey::FileDropNoWorkingName => "旁边找不到可用的临时名称，无法先复制再替换。",

@@ -1,13 +1,15 @@
 //! A machine that stops answering, for tests of what is said and done then.
 //!
 //! It is this one, except that a change to its files can be left without an
-//! answer: made or not made, which is what nobody on this side can tell.
+//! answer: made or not made, which is what nobody on this side can tell. So can
+//! a look at one of them.
 
 #![cfg(test)]
 
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tty7_core::daemon::control::Unanswered;
@@ -25,13 +27,19 @@ pub(crate) enum Silent {
     Refused,
 }
 
+type Meanwhile = Box<dyn FnOnce() + Send>;
+
 pub(crate) struct MuteHost {
     id: HostId,
     machine: SharedHost,
     /// What becomes of a change of a kind, counted from 0, if not the usual.
     silent: Mutex<HashMap<(&'static str, usize), Silent>>,
+    /// What somebody else does over there just before a change of a kind.
+    meanwhile: Mutex<HashMap<(&'static str, usize), Meanwhile>>,
     /// The changes it was asked for, in that order.
     asked: Mutex<Vec<&'static str>>,
+    /// How many looks it was asked for. They go by `"stat"` in the two maps.
+    looks: AtomicUsize,
 }
 
 impl MuteHost {
@@ -40,12 +48,33 @@ impl MuteHost {
             id,
             machine: LocalHost::shared(),
             silent: Mutex::default(),
+            meanwhile: Mutex::default(),
             asked: Mutex::default(),
+            looks: AtomicUsize::new(0),
         })
     }
 
     pub(crate) fn stay_silent(&self, change: &'static str, nth: usize, silent: Silent) {
         self.silent.lock().unwrap().insert((change, nth), silent);
+    }
+
+    pub(crate) fn meanwhile(
+        &self,
+        change: &'static str,
+        nth: usize,
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        let done = Box::new(done);
+        self.meanwhile.lock().unwrap().insert((change, nth), done);
+    }
+
+    /// Lets the others go first, and tells what becomes of the change.
+    fn fate(&self, change: &'static str, nth: usize) -> Option<Silent> {
+        let done = self.meanwhile.lock().unwrap().remove(&(change, nth));
+        if let Some(done) = done {
+            done();
+        }
+        self.silent.lock().unwrap().get(&(change, nth)).copied()
     }
 
     pub(crate) fn asked(&self) -> Vec<&'static str> {
@@ -58,8 +87,7 @@ impl MuteHost {
             asked.push(what);
             asked.iter().filter(|asked| **asked == what).count() - 1
         };
-        let silent = self.silent.lock().unwrap().get(&(what, nth)).copied();
-        match silent {
+        match self.fate(what, nth) {
             None => return make(),
             Some(Silent::Refused) => return Err(io::ErrorKind::PermissionDenied.into()),
             Some(Silent::Made) => drop(make()?),
@@ -88,7 +116,12 @@ impl Host for MuteHost {
     }
 
     fn stat(&self, p: &Path) -> io::Result<Meta> {
-        self.machine.stat(p)
+        match self.fate("stat", self.looks.fetch_add(1, Ordering::SeqCst)) {
+            None => self.machine.stat(p),
+            Some(Silent::Refused) => Err(io::ErrorKind::PermissionDenied.into()),
+            // Not `Unanswered`: a look changes nothing.
+            Some(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "no answer")),
+        }
     }
 
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {

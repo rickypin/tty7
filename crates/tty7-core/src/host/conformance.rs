@@ -358,15 +358,15 @@ pub fn exists_matches_stat(h: &dyn Host, sb: &dyn Sandbox) {
     let sandbox = sb.path();
     let f = h.join(sandbox, "there.txt");
     write(h, &f, "x");
-    assert_eq!(h.exists(&f), h.stat(&f).is_ok());
-    assert!(h.exists(&f));
+    assert_eq!(h.exists(&f).unwrap(), h.stat(&f).is_ok());
+    assert!(h.exists(&f).unwrap());
 
     let missing = h.join(sandbox, "not-there");
-    assert_eq!(h.exists(&missing), h.stat(&missing).is_ok());
-    assert!(!h.exists(&missing));
+    assert_eq!(h.exists(&missing).unwrap(), h.stat(&missing).is_ok());
+    assert!(!h.exists(&missing).unwrap());
 
     let nested = h.join(&f, "child");
-    assert_eq!(h.exists(&nested), h.stat(&nested).is_ok());
+    assert_eq!(h.exists(&nested).unwrap(), h.stat(&nested).is_ok());
 }
 
 pub fn canonicalize_resolves_dotdot(h: &dyn Host, sb: &dyn Sandbox) {
@@ -502,7 +502,10 @@ pub fn write_file_to_missing_parent_errors(h: &dyn Host, sb: &dyn Sandbox) {
     let f = h.join(&parent, "doc.txt");
     let err = h.write_file(&f, b"x").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
-    assert!(!h.exists(&parent), "the parent must not have been created");
+    assert!(
+        !h.exists(&parent).unwrap(),
+        "the parent must not have been created"
+    );
 }
 
 pub fn create_file_new_rejects_existing(h: &dyn Host, sb: &dyn Sandbox) {
@@ -551,7 +554,7 @@ pub fn rename_moves_and_rejects_existing_target(h: &dyn Host, sb: &dyn Sandbox) 
     let b = h.join(sandbox, "b.txt");
     write(h, &a, "a");
     h.rename(&a, &b).unwrap();
-    assert!(!h.exists(&a));
+    assert!(!h.exists(&a).unwrap());
     assert_eq!(h.read_file(&b, 64).unwrap(), b"a");
 
     let c = h.join(sandbox, "c.txt");
@@ -559,7 +562,7 @@ pub fn rename_moves_and_rejects_existing_target(h: &dyn Host, sb: &dyn Sandbox) 
     let err = h.rename(&c, &b).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
     assert_eq!(h.read_file(&b, 64).unwrap(), b"a", "target untouched");
-    assert!(h.exists(&c), "source untouched");
+    assert!(h.exists(&c).unwrap(), "source untouched");
 }
 
 pub fn rename_across_dirs_works(h: &dyn Host, sb: &dyn Sandbox) {
@@ -573,7 +576,7 @@ pub fn rename_across_dirs_works(h: &dyn Host, sb: &dyn Sandbox) {
     write(h, &src, "moved");
 
     h.rename(&src, &dst).unwrap();
-    assert!(!h.exists(&src));
+    assert!(!h.exists(&src).unwrap());
     assert_eq!(h.read_file(&dst, 64).unwrap(), b"moved");
 
     let sub = h.join(&from_dir, "sub");
@@ -588,7 +591,7 @@ pub fn remove_file_then_missing(h: &dyn Host, sb: &dyn Sandbox) {
     let f = h.join(sandbox, "doomed.txt");
     write(h, &f, "x");
     h.remove(&f, false).unwrap();
-    assert!(!h.exists(&f));
+    assert!(!h.exists(&f).unwrap());
     let err = h.remove(&f, false).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
 }
@@ -600,12 +603,12 @@ pub fn remove_dir_non_recursive_needs_empty(h: &dyn Host, sb: &dyn Sandbox) {
     write(h, &h.join(&d, "child.txt"), "x");
     let err = h.remove(&d, false).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::DirectoryNotEmpty, "{err}");
-    assert!(h.exists(&d));
+    assert!(h.exists(&d).unwrap());
 
     let empty = h.join(sandbox, "empty");
     mkdir(h, &empty);
     h.remove(&empty, false).unwrap();
-    assert!(!h.exists(&empty));
+    assert!(!h.exists(&empty).unwrap());
 }
 
 pub fn remove_dir_recursive_clears_tree(h: &dyn Host, sb: &dyn Sandbox) {
@@ -617,7 +620,7 @@ pub fn remove_dir_recursive_clears_tree(h: &dyn Host, sb: &dyn Sandbox) {
     write(h, &h.join(&root, "top.txt"), "x");
 
     h.remove(&root, true).unwrap();
-    assert!(!h.exists(&root));
+    assert!(!h.exists(&root).unwrap());
 }
 
 pub fn repo_root_finds_nearest_git(h: &dyn Host, sb: &dyn Sandbox) {

@@ -267,13 +267,14 @@ impl Host for LocalHost {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         guard_off_ui();
-        if fs::symlink_metadata(to).is_ok() {
-            return Err(io::Error::new(
+        match fs::symlink_metadata(to) {
+            Ok(_) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} already exists", to.display()),
-            ));
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+            Err(e) => Err(e),
         }
-        fs::rename(from, to)
     }
 
     fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {

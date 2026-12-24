@@ -103,7 +103,7 @@ fn the_default_mode_serves_when_nothing_is_listening() {
     let host = stdio_child(&["--control-sock", &missing.to_string_lossy()])
         .expect("the probe should fall through to serving");
     let sandbox = tempfile::TempDir::new().unwrap();
-    assert!(host.exists(sandbox.path()));
+    assert!(host.exists(sandbox.path()).unwrap());
 }
 
 #[cfg(unix)]

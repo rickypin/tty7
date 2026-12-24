@@ -1389,6 +1389,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropNameTaken => {
             "Среди перетаскиваемых объектов уже есть объект с таким именем."
         }
+        L10nKey::FileDropNotLooked => {
+            "Не удалось узнать, есть ли уже объект с таким именем, поэтому копирование не выполнено. {why}"
+        }
+        L10nKey::FileDropTaken => {
+            "Объект с таким именем теперь есть, и он не тронут. Перетащите свой ещё раз, и появится вопрос о замене."
+        }
         L10nKey::FileDropTooDeep => "Вложенность больше {n} папок.",
         L10nKey::FileDropTooLarge => "Больше {limit} МБ. Передайте через SFTP.",
         L10nKey::FileDropNoWorkingName => "Рядом нет свободного имени для временной копии.",

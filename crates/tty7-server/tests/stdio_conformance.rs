@@ -115,6 +115,6 @@ fn the_server_really_is_another_process() {
 #[test]
 fn dropping_the_host_reaps_the_server() {
     let (host, sandbox) = stdio_host();
-    assert!(host.exists(sandbox.path()));
+    assert!(host.exists(sandbox.path()).unwrap());
     drop(host);
 }

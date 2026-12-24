@@ -1858,14 +1858,14 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.file_tree_copy_into(sources, dir, false, window, cx);
+        self.file_tree_copy_into(sources, dir, None, window, cx);
     }
 
     fn file_tree_copy_into(
         &mut self,
         sources: Vec<PathBuf>,
         dir: PathBuf,
-        overwrite: bool,
+        agreed: Option<Vec<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1882,7 +1882,7 @@ impl Tty7App {
             host,
             window,
             cx,
-            move |h| file_copy::copy_into_dir(h, &sources, &target, overwrite),
+            move |h| file_copy::copy_into_dir(h, &sources, &target, agreed.as_deref()),
             move |app, report: file_copy::DropReport, window, cx| {
                 if report.may_have_written() {
                     app.file_tree.invalidate_dir(id, &dir);
@@ -1942,7 +1942,7 @@ impl Tty7App {
         cx.spawn_in(window, async move |app, cx| {
             let Ok(0) = answer.await else { return };
             let _ = app.update_in(cx, |app, window, cx| {
-                app.file_tree_copy_into(sources, dir, true, window, cx);
+                app.file_tree_copy_into(sources, dir, Some(conflicts), window, cx);
             });
         })
         .detach();
@@ -5071,10 +5071,12 @@ mod unanswered_gpui_tests {
                 std::fs::write(root.join(name), "").unwrap();
             }
             let sources = names.iter().map(|name| from.join(name)).collect();
+            let agreed = names.iter().map(|name| name.to_string()).collect();
             panel.app.update_in(&mut panel.vcx, |app, window, cx| {
-                app.file_tree_copy_into(sources, root, true, window, cx);
+                app.file_tree_copy_into(sources, root, Some(agreed), window, cx);
             });
             let (title, body) = panel.told();
+            let body = file_copy::without_id(&body);
             assert_eq!(title, said);
             for name in left {
                 let name = format!("\".tty7-{name}\"");
@@ -5083,5 +5085,78 @@ mod unanswered_gpui_tests {
             assert_eq!(body.matches(".tty7-").count(), left.len(), "{body}");
             assert!(panel.shown().contains(&"since".into()), "listed again");
         }
+    }
+
+    fn drop_in(panel: &mut Panel, sources: Vec<PathBuf>) {
+        let root = panel.root.clone();
+        panel.app.update_in(&mut panel.vcx, |app, window, cx| {
+            app.file_tree_drop_paths(sources, root, window, cx);
+        });
+    }
+
+    fn agree_when_asked(panel: &mut Panel) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !panel.vcx.has_pending_prompt() {
+            assert!(Instant::now() < deadline, "it never asked");
+            std::thread::sleep(Duration::from_millis(10));
+            panel.vcx.run_until_parked();
+        }
+        panel
+            .vcx
+            .simulate_prompt_answer(t(L10nKey::FileDropReplace));
+    }
+
+    #[gpui::test]
+    fn a_drop_that_could_not_look_first_is_not_made(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = scratch("mute-look-source");
+        std::fs::write(from.join("note.txt"), "new").unwrap();
+        let mut panel = Panel::new(cx, "stat", Silent::NotMade);
+        let there = panel.root.join("note.txt");
+        std::fs::write(&there, "old").unwrap();
+
+        drop_in(&mut panel, vec![from.join("note.txt")]);
+        let (title, body) = panel.told();
+        assert_eq!(title, "Could not copy note.txt");
+        assert!(body.contains("so it was not copied"), "{body}");
+        assert!(body.ends_with(t(L10nKey::IoTimedOut)), "{body}");
+        assert!(!panel.vcx.has_pending_prompt());
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "old");
+
+        // Now that it answers, there is something to ask.
+        drop_in(&mut panel, vec![from.join("note.txt")]);
+        agree_when_asked(&mut panel);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while std::fs::read_to_string(&there).ok().as_deref() != Some("new") {
+            assert!(Instant::now() < deadline, "it was never replaced");
+            std::thread::sleep(Duration::from_millis(10));
+            panel.vcx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn agreeing_to_replace_one_is_not_about_another(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = scratch("mute-other-source");
+        for name in ["note.txt", "other.txt"] {
+            std::fs::write(from.join(name), "new").unwrap();
+        }
+        let mut panel = Panel::new(cx, "create", Silent::Refused);
+        std::fs::write(panel.root.join("note.txt"), "old").unwrap();
+        let other = panel.root.join("other.txt");
+        let theirs = other.clone();
+        // The first two are what it asks by.
+        let come = move || std::fs::write(theirs, "theirs").unwrap();
+        panel.machine.meanwhile("stat", 2, come);
+
+        let sources = vec![from.join("note.txt"), from.join("other.txt")];
+        drop_in(&mut panel, sources);
+        agree_when_asked(&mut panel);
+        let (title, body) = panel.told();
+        assert_eq!(title, "Could not copy other.txt");
+        assert_eq!(body, t(L10nKey::FileDropTaken));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
+        let note = std::fs::read_to_string(panel.root.join("note.txt"));
+        assert_eq!(note.unwrap(), "new");
     }
 }

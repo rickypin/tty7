@@ -3061,13 +3061,16 @@ fn owned_file_install(
     content: &str,
     marker: &str,
 ) -> anyhow::Result<()> {
-    if let Ok(existing) = target.read(path)
-        && !existing.contains(marker)
-    {
-        return Err(anyhow::anyhow!(
-            "{} exists but wasn't written by tty7; not touching it",
-            path.display()
-        ));
+    match target.read(path) {
+        Ok(existing) if !existing.contains(marker) => {
+            return Err(anyhow::anyhow!(
+                "{} exists but wasn't written by tty7; not touching it",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::anyhow!("read {}: {e}", path.display())),
     }
     target.write(path, content.as_bytes())
 }
@@ -7108,6 +7111,19 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         owned_file_uninstall(&t, &path, marker).expect("uninstall is idempotent");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It is there, and nothing says whose it is.
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tty7.json");
+        std::fs::write(&path, b"\xff").unwrap();
+        let host = FakeRemote::shared();
+        let target = HookTarget::remote(&*host, dir.path().to_path_buf());
+        let e = owned_file_install(&target, &path, "ours", "ours").unwrap_err();
+        assert!(e.to_string().starts_with("read "), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xff");
     }
 
     #[test]

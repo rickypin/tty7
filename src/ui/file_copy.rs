@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::core::regular_file;
-use crate::ui::host_ops::Host;
+use crate::ui::host_ops::{Host, explain_io};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use tty7_core::daemon::control::Unanswered;
 
@@ -47,8 +47,8 @@ const WORKING_NAME_TRIES: usize = 16;
 #[derive(Default)]
 pub(crate) struct DropReport {
     pub copied: Vec<String>,
-    /// Names that already exist in the destination. Non-empty only when the
-    /// caller asked without `overwrite`, and then nothing at all was written —
+    /// Names that already exist in the destination. Non-empty only when nobody
+    /// has been asked about any yet, and then nothing at all was written —
     /// the answer to "replace?" governs every name in the drop, so a half-done
     /// copy would have to be undone to honour a "no".
     pub conflicts: Vec<String>,
@@ -109,15 +109,28 @@ fn stopped(e: io::Error, more: bool) -> io::Error {
     }
 }
 
+/// For a copy that was not made because of `e`: with no answer to whether its
+/// name is taken, there may be something to ask about.
+fn not_looked(e: &io::Error) -> io::Error {
+    io::Error::other(t_fmt(
+        L10nKey::FileDropNotLooked,
+        &[("why", &explain_io(e))],
+    ))
+}
+
 /// Copy `sources` into `dir` on `host`.
 ///
 /// Two passes: name and vet every source first, then write. That is what lets
 /// the panel ask about name collisions before anything has been overwritten.
+///
+/// `agreed` is what came of that: the names that are to be replaced, or `None`
+/// when nobody has been asked. Nothing else that is there is replaced, whether
+/// it has come since or could not be found out about the first time.
 pub(crate) fn copy_into_dir(
     host: &dyn Host,
     sources: &[PathBuf],
     dir: &Path,
-    overwrite: bool,
+    agreed: Option<&[String]>,
 ) -> DropReport {
     let mut report = DropReport::default();
     let mut planned: Vec<(PathBuf, PathBuf, String)> = Vec::new();
@@ -163,13 +176,20 @@ pub(crate) fn copy_into_dir(
         // asks the same question a second time — and because the panel reports
         // conflicts *or* errors and never both, it also swallows every error
         // that pass produced, including a replacement that failed.
-        if !overwrite && host.exists(&dest) {
-            report.conflicts.push(name.clone());
+        if agreed.is_none() {
+            match host.exists(&dest) {
+                Ok(true) => report.conflicts.push(name.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    report.errors.push((name, not_looked(&e)));
+                    continue;
+                }
+            }
         }
         planned.push((src.clone(), dest, name));
     }
 
-    if !overwrite && !report.conflicts.is_empty() {
+    if !report.conflicts.is_empty() {
         return report;
     }
 
@@ -184,15 +204,28 @@ pub(crate) fn copy_into_dir(
         // destination holding neither the old thing nor a whole new one. The
         // copy lands beside it instead, and only takes its place once it is
         // whole.
+        let agreed = agreed.is_some_and(|names| names.contains(&name));
+        let left = &mut report.left;
         let done = match host.exists(&dest) {
-            true => copy_over(host, &src, dir, &dest, &name, &mut report.left),
-            false => copy_tree(host, &src, &dest, 0).map_err(|e| match Unanswered::is(&e) {
+            Ok(true) if agreed => copy_over(host, &src, dir, &dest, &name, true, left),
+            Ok(true) => Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+            // A file can be on its way to another machine for minutes. What has
+            // come to be there by then is not replaced by a rename, but is by
+            // the file itself.
+            Ok(false) if !host.id().is_local() && matches!(file_len(&src), Ok(Some(_))) => {
+                copy_over(host, &src, dir, &dest, &name, false, left)
+            }
+            Ok(false) => copy_tree(host, &src, &dest, 0).map_err(|e| match Unanswered::is(&e) {
                 true => Failure::NotKnown(t(L10nKey::ChangeUnknownBody).to_string()),
                 false => Failure::NotDone(e),
             }),
+            Err(e) => Err(not_looked(&e).into()),
         };
         match done {
             Ok(()) => report.copied.push(name),
+            Err(Failure::NotDone(e)) if e.kind() == io::ErrorKind::AlreadyExists && !agreed => {
+                report.fail(&name, t(L10nKey::FileDropTaken).to_string());
+            }
             Err(Failure::NotDone(e)) => report.errors.push((name, e)),
             Err(Failure::NotKnown(what)) => report.unknown.push((name, what)),
         }
@@ -200,16 +233,17 @@ pub(crate) fn copy_into_dir(
     report
 }
 
-/// Copy `src` onto a `dest` that is already there, without `dest` ever being
-/// the thing that is missing.
+/// Copy `src` to `dest` by way of a name beside it: onto the `old` that is
+/// already there, without `dest` ever being the thing that is missing, or where
+/// there is nothing, without replacing what comes to be there meanwhile.
 ///
-/// Three steps, and what was there survives all of them: the copy lands on a
-/// working name beside it, the old thing is moved aside rather than removed,
-/// and a rename — one metadata operation, not a tree walk — puts the new copy
-/// in its place. A failure anywhere puts the old thing back, and in the one
-/// case where even that fails it is still on disk under the name it was moved
-/// to — which the panel is told, so it is a name somebody can find rather than
-/// one they have to go looking for.
+/// Three steps, the second only for an `old`, and what was there survives all
+/// of them: the copy lands on a working name beside it, the old thing is moved
+/// aside rather than removed, and a rename — one metadata operation, not a tree
+/// walk — puts the new copy in its place. A failure anywhere puts the old thing
+/// back, and in the one case where even that fails it is still on disk under the
+/// name it was moved to — which the panel is told, so it is a name somebody can
+/// find rather than one they have to go looking for.
 ///
 /// A rename that gets no answer may still happen, after anything that is done
 /// about it here. So nothing is, and the panel is told the names.
@@ -221,9 +255,14 @@ fn copy_over(
     dir: &Path,
     dest: &Path,
     name: &str,
+    old: bool,
     left: &mut Vec<String>,
 ) -> Result<(), Failure> {
-    let (staged, staged_name) = free_name_beside(host, dir, "partial", name)?;
+    // A name of its own each time. What was sent to one can still be written
+    // there after the copy was given up, and would then be in the next one.
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let tag = format!("partial-{}", &id[..8]);
+    let (staged, staged_name) = free_name_beside(host, dir, &tag, name)?;
     let maybe_left = |name: &str| t_fmt(L10nKey::FileDropMaybeLeft, &[("name", name)]);
     // `late` if it can still be written after it was cleared away.
     let clear_staged = |left: &mut Vec<String>, late: bool| {
@@ -243,6 +282,16 @@ fn copy_over(
         );
         clear_staged(left, late);
         return Err(stopped(e, true).into());
+    }
+    if !old {
+        return host.rename(&staged, dest).map_err(|e| {
+            if Unanswered::is(&e) {
+                left.push(maybe_left(&staged_name));
+                return Failure::NotKnown(t(L10nKey::ChangeUnknownBody).to_string());
+            }
+            clear_staged(left, false);
+            e.into()
+        });
     }
     let (aside, aside_name) = match free_name_beside(host, dir, "replaced", name) {
         Ok(aside) => aside,
@@ -319,19 +368,32 @@ fn free_name_beside(
     tag: &str,
     name: &str,
 ) -> io::Result<(PathBuf, String)> {
+    // Few file systems take a name of more than 255 bytes, and it can have that
+    // many by itself.
+    let name = &name[..name.floor_char_boundary(200)];
     for n in 0..WORKING_NAME_TRIES {
         let candidate = match n {
             0 => format!(".tty7-{tag}-{name}"),
             n => format!(".tty7-{tag}-{n}-{name}"),
         };
         let path = host.join(dir, &candidate);
-        if !host.exists(&path) {
+        if !host.exists(&path)? {
             return Ok((path, candidate));
         }
     }
     Err(io::Error::other(
         t(L10nKey::FileDropNoWorkingName).to_string(),
     ))
+}
+
+/// The length of a file to copy, and `None` for a folder.
+fn file_len(src: &Path) -> io::Result<Option<u64>> {
+    let meta = std::fs::metadata(src)?;
+    if meta.is_dir() {
+        return Ok(None);
+    }
+    regular_file::refuse_special(src, &meta)?;
+    Ok(Some(meta.len()))
 }
 
 fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Result<()> {
@@ -341,12 +403,11 @@ fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Resu
             &[("n", &MAX_DEPTH.to_string())],
         )));
     }
-    let meta = std::fs::metadata(src)?;
-    if !meta.is_dir() {
-        regular_file::refuse_special(src, &meta)?;
-        return copy_file(host, src, dest, meta.len());
+    if let Some(len) = file_len(src)? {
+        return copy_file(host, src, dest, len);
     }
-    let made = host.create_dir(dest, true);
+    // One that is there already is somebody else's, and not to be added to.
+    let made = host.create_dir(dest, depth > 0);
     let left = std::fs::read_dir(src).map(Iterator::peekable);
     if let Err(e) = made {
         // One that cannot be read has something in it, for all that is known.
@@ -520,7 +581,7 @@ mod tests {
         let dest_dir = root.join("into");
         std::fs::create_dir_all(&dest_dir).unwrap();
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, false);
+        let report = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, None);
 
         assert_eq!(report.copied, vec!["note.txt".to_string()]);
         assert!(report.errors.is_empty());
@@ -546,7 +607,7 @@ mod tests {
                 &*LocalHost::shared(),
                 &[src],
                 &dest_dir,
-                false,
+                None,
             ))
         });
         let report = rx
@@ -570,7 +631,7 @@ mod tests {
             &*LocalHost::shared(),
             &[root.join("from/pkg")],
             &dest_dir,
-            false,
+            None,
         );
 
         assert_eq!(report.copied, vec!["pkg".to_string()]);
@@ -592,7 +653,7 @@ mod tests {
             let dest_dir = root.join("into");
             std::fs::create_dir_all(&dest_dir).unwrap();
 
-            copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, false);
+            copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, None);
 
             let mode = std::fs::metadata(dest_dir.join("run.sh"))
                 .unwrap()
@@ -616,7 +677,7 @@ mod tests {
             &*LocalHost::shared(),
             &[src.clone(), other],
             &dest_dir,
-            false,
+            None,
         );
 
         assert_eq!(report.conflicts, vec!["note.txt".to_string()]);
@@ -642,7 +703,7 @@ mod tests {
             &*LocalHost::shared(),
             &[root.join("from/pkg")],
             &dest_dir,
-            true,
+            Some(&["pkg".to_string()]),
         );
 
         assert_eq!(report.copied, vec!["pkg".to_string()]);
@@ -663,7 +724,7 @@ mod tests {
         let dest_dir = root.join("into");
         std::fs::create_dir_all(&dest_dir).unwrap();
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[first, second], &dest_dir, false);
+        let report = copy_into_dir(&*LocalHost::shared(), &[first, second], &dest_dir, None);
 
         assert_eq!(report.copied, vec!["notes.md".to_string()]);
         assert_eq!(
@@ -687,10 +748,15 @@ mod tests {
         let dest_dir = root.join("into");
         write(&dest_dir.join("note.txt"), "old");
 
-        let asked = copy_into_dir(&*LocalHost::shared(), &[src.clone()], &dest_dir, false);
+        let asked = copy_into_dir(&*LocalHost::shared(), &[src.clone()], &dest_dir, None);
         assert_eq!(asked.conflicts, vec!["note.txt".to_string()]);
 
-        let answered = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, true);
+        let answered = copy_into_dir(
+            &*LocalHost::shared(),
+            &[src],
+            &dest_dir,
+            Some(&asked.conflicts),
+        );
 
         assert_eq!(answered.copied, vec!["note.txt".to_string()]);
         assert!(
@@ -709,7 +775,12 @@ mod tests {
         let dest_dir = root.join("into");
         write(&dest_dir.join("note.txt"), "old");
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, true);
+        let report = copy_into_dir(
+            &*LocalHost::shared(),
+            &[src],
+            &dest_dir,
+            Some(&["note.txt".to_string()]),
+        );
 
         assert_eq!(report.copied, vec!["note.txt".to_string()]);
         assert_eq!(
@@ -736,7 +807,12 @@ mod tests {
         let dest_dir = root.join("into");
         write(&dest_dir.join("pkg/keep.txt"), "keep");
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, true);
+        let report = copy_into_dir(
+            &*LocalHost::shared(),
+            &[src],
+            &dest_dir,
+            Some(&["pkg".to_string()]),
+        );
 
         assert_eq!(report.errors.len(), 1);
         assert!(report.copied.is_empty());
@@ -758,7 +834,7 @@ mod tests {
         let src = root.join("here/note.txt");
         write(&src, "hello");
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[src], &root.join("here"), false);
+        let report = copy_into_dir(&*LocalHost::shared(), &[src], &root.join("here"), None);
 
         assert!(report.copied.is_empty());
         assert!(report.errors.is_empty(), "a miss is not an error");
@@ -771,7 +847,7 @@ mod tests {
         let pkg = root.join("pkg");
         std::fs::create_dir_all(&pkg).unwrap();
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[pkg.clone()], &pkg, false);
+        let report = copy_into_dir(&*LocalHost::shared(), &[pkg.clone()], &pkg, None);
 
         assert!(report.copied.is_empty());
         assert!(
@@ -789,7 +865,7 @@ mod tests {
             &*LocalHost::shared(),
             &[root.join("pkg")],
             &root.join("pkg/deep"),
-            false,
+            None,
         );
 
         assert_eq!(report.errors.len(), 1);
@@ -806,7 +882,7 @@ mod tests {
             &*LocalHost::shared(),
             &[PathBuf::from("/srv/on-the-far-end/note.txt")],
             &dest_dir,
-            false,
+            None,
         );
 
         assert_eq!(report.errors.len(), 1);
@@ -824,7 +900,7 @@ mod tests {
         let dest_dir = root.join("into");
         std::fs::create_dir_all(&dest_dir).unwrap();
 
-        let report = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, false);
+        let report = copy_into_dir(&*LocalHost::shared(), &[src], &dest_dir, None);
 
         assert_eq!(report.errors.len(), 1, "the walk has to stop and say so");
         assert!(report.copied.is_empty());
@@ -874,6 +950,20 @@ mod tests {
     }
 }
 
+/// `text` with the temporary names in it as they would be without what tells
+/// one copy's from another's.
+#[cfg(test)]
+pub(crate) fn without_id(text: &str) -> String {
+    let mut parts = text.split(".tty7-partial-");
+    let mut plain = parts.next().unwrap().to_string();
+    for part in parts {
+        let (id, name) = part.split_once('-').unwrap();
+        assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()));
+        plain += &format!(".tty7-partial-{name}");
+    }
+    plain
+}
+
 /// What a drop says of a change the machine did not answer.
 #[cfg(test)]
 mod unanswered_tests {
@@ -905,10 +995,31 @@ mod unanswered_tests {
         }
 
         fn copy(&self, name: &str) -> DropReport {
-            let source = self.from.path().join(name);
-            let report = copy_into_dir(&*self.machine, &[source], self.into.path(), true);
+            let report = self.copy_all(&[name], Some(&[name.to_string()]));
             assert!(report.may_have_written());
             report
+        }
+
+        fn copy_all(&self, names: &[&str], agreed: Option<&[String]>) -> DropReport {
+            let mut report = self.copy_as_told(names, agreed);
+            for left in &mut report.left {
+                *left = without_id(left);
+            }
+            for (_, what) in &mut report.unknown {
+                *what = without_id(what);
+            }
+            report
+        }
+
+        fn copy_as_told(&self, names: &[&str], agreed: Option<&[String]>) -> DropReport {
+            let sources: Vec<_> = names.iter().map(|n| self.from.path().join(n)).collect();
+            copy_into_dir(&*self.machine, &sources, self.into.path(), agreed)
+        }
+
+        /// Another one to drop, `other.txt`, that is there as well.
+        fn another(&self) {
+            std::fs::write(self.from.path().join("other.txt"), "new").unwrap();
+            std::fs::write(self.into.path().join("other.txt"), "old").unwrap();
         }
 
         /// What is in the folder, each as `name=contents`.
@@ -918,7 +1029,7 @@ mod unanswered_tests {
                 .map(|entry| entry.unwrap())
                 .map(|entry| {
                     let held = std::fs::read_to_string(entry.path()).unwrap();
-                    format!("{}={held}", entry.file_name().display())
+                    without_id(&format!("{}={held}", entry.file_name().display()))
                 })
                 .collect();
             there.sort();
@@ -930,11 +1041,55 @@ mod unanswered_tests {
     fn a_file_that_got_no_answer_is_not_said_to_have_failed() {
         for silent in [Silent::Made, Silent::NotMade] {
             let drop = Drop::new(false);
-            drop.machine.stay_silent("write", 0, silent);
+            drop.machine.stay_silent("rename", 0, silent);
             let report = drop.copy("note.txt");
             assert!(report.copied.is_empty() && report.errors.is_empty());
             let body = t(L10nKey::ChangeUnknownBody).to_string();
             assert_eq!(report.unknown, [("note.txt".to_string(), body)]);
+            assert_eq!(report.left, [maybe_left(".tty7-partial-note.txt")]);
+        }
+    }
+
+    /// It is not given its name after that, so it is known not to be there.
+    #[test]
+    fn a_file_that_was_not_sent_whole_was_not_copied() {
+        for silent in [Silent::Made, Silent::NotMade] {
+            let drop = Drop::new(false);
+            drop.machine.stay_silent("write", 0, silent);
+            let report = drop.copy("note.txt");
+            assert!(report.copied.is_empty() && report.unknown.is_empty());
+            let [(name, e)] = &report.errors[..] else {
+                panic!("one file, one error")
+            };
+            assert_eq!(
+                (name.as_str(), e.kind()),
+                ("note.txt", io::ErrorKind::TimedOut)
+            );
+            assert_eq!(report.left, [maybe_left(".tty7-partial-note.txt")]);
+            assert_eq!(drop.there(), Vec::<String>::new());
+        }
+    }
+
+    /// A write that was given up can still be made, and the file was changed and
+    /// dropped again by then.
+    #[test]
+    fn what_was_sent_before_does_not_end_up_in_the_next_copy() {
+        for old in [false, true] {
+            let drop = Drop::new(old);
+            let agreed = ["note.txt".to_string()];
+            drop.machine.stay_silent("write", 0, Silent::NotMade);
+            let before = drop.copy_as_told(&["note.txt"], Some(&agreed));
+            let named = before.left[0].split('"').nth(1).unwrap();
+            assert!(named.starts_with(".tty7-partial-"), "{named}");
+
+            std::fs::write(drop.from.path().join("note.txt"), "newer").unwrap();
+            let late = drop.into.path().join(named);
+            let come = move || std::fs::write(late, "new").unwrap();
+            drop.machine.meanwhile("rename", 0, come);
+            let report = drop.copy("note.txt");
+            assert_eq!(report.copied, ["note.txt"]);
+            let there = [".tty7-partial-note.txt=new", "note.txt=newer"];
+            assert_eq!(drop.there(), there);
         }
     }
 
@@ -1146,6 +1301,134 @@ mod unanswered_tests {
             assert_eq!(report.errors[0].1.to_string(), what);
             assert_eq!(report.left, [what]);
             assert_eq!(drop.there(), [there]);
+        }
+    }
+
+    fn not_looked_at(name: &str) -> (String, String) {
+        let why = t(L10nKey::IoTimedOut);
+        (
+            name.to_string(),
+            t_fmt(L10nKey::FileDropNotLooked, &[("why", why)]),
+        )
+    }
+
+    fn taken(name: &str) -> (String, String) {
+        (name.to_string(), t(L10nKey::FileDropTaken).to_string())
+    }
+
+    fn errors(report: &DropReport) -> Vec<(String, String)> {
+        let said = |(name, e): &(String, io::Error)| (name.clone(), e.to_string());
+        report.errors.iter().map(said).collect()
+    }
+
+    #[test]
+    fn nothing_is_written_where_there_may_be_something() {
+        // Looked at before anybody is asked, and again before it is written.
+        for (old, look) in [(true, 0), (false, 0), (false, 1)] {
+            let drop = Drop::new(old);
+            let there = drop.there();
+            drop.machine.stay_silent("stat", look, Silent::NotMade);
+            let report = drop.copy_all(&["note.txt"], None);
+            assert!(report.copied.is_empty() && report.conflicts.is_empty());
+            assert_eq!(errors(&report), [not_looked_at("note.txt")]);
+            assert!(drop.machine.asked().is_empty(), "{old} {look}");
+            assert_eq!(drop.there(), there);
+        }
+    }
+
+    #[test]
+    fn one_that_was_not_looked_at_does_not_keep_the_others_back() {
+        let drop = Drop::new(true);
+        std::fs::write(drop.from.path().join("other.txt"), "new").unwrap();
+        drop.machine.stay_silent("stat", 0, Silent::NotMade);
+        let report = drop.copy_all(&["note.txt", "other.txt"], None);
+        assert_eq!(errors(&report), [not_looked_at("note.txt")]);
+        assert_eq!(report.copied, ["other.txt"]);
+        assert_eq!(drop.there(), ["note.txt=old", "other.txt=new"]);
+    }
+
+    /// The answer was about the other one.
+    #[test]
+    fn only_what_was_asked_about_is_replaced() {
+        let drop = Drop::new(true);
+        drop.another();
+        drop.machine.stay_silent("stat", 1, Silent::NotMade);
+        let names = ["note.txt", "other.txt"];
+        let asked = drop.copy_all(&names, None);
+        assert_eq!(asked.conflicts, ["note.txt"]);
+        assert!(drop.machine.asked().is_empty());
+        let report = drop.copy_all(&names, Some(&asked.conflicts));
+        assert_eq!(report.copied, ["note.txt"]);
+        assert_eq!(errors(&report), [taken("other.txt")]);
+        assert_eq!(drop.there(), ["note.txt=new", "other.txt=old"]);
+    }
+
+    #[test]
+    fn a_replacement_that_cannot_look_first_changes_nothing() {
+        let drop = Drop::new(true);
+        drop.machine.stay_silent("stat", 0, Silent::NotMade);
+        let report = drop.copy("note.txt");
+        assert_eq!(errors(&report), [not_looked_at("note.txt")]);
+        assert!(drop.machine.asked().is_empty());
+        assert_eq!(drop.there(), ["note.txt=old"]);
+    }
+
+    /// A working name can be that of somebody's own file.
+    #[test]
+    fn a_working_name_that_may_be_taken_is_not_used() {
+        for (nth, asked) in [(1, &[][..]), (2, &["write", "remove"])] {
+            let drop = Drop::new(true);
+            let theirs = ".tty7-replaced-note.txt";
+            std::fs::write(drop.into.path().join(theirs), "theirs").unwrap();
+            drop.machine.stay_silent("stat", nth, Silent::NotMade);
+            let report = drop.copy("note.txt");
+            assert_eq!(report.errors[0].1.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(drop.machine.asked(), asked, "{nth}");
+            let theirs = format!("{theirs}=theirs");
+            assert_eq!(drop.there(), [theirs, "note.txt=old".to_string()]);
+        }
+    }
+
+    #[test]
+    fn what_came_to_be_there_meanwhile_is_not_replaced() {
+        for (step, nth) in [("stat", 1), ("write", 0), ("rename", 0)] {
+            let drop = Drop::new(false);
+            let dest = drop.into.path().join("note.txt");
+            let come = move || std::fs::write(dest, "theirs").unwrap();
+            drop.machine.meanwhile(step, nth, come);
+            let report = drop.copy_all(&["note.txt"], None);
+            assert!(report.copied.is_empty() && report.unknown.is_empty());
+            assert_eq!(errors(&report), [taken("note.txt")], "{step}");
+            assert!(report.left.is_empty());
+            assert_eq!(drop.there(), ["note.txt=theirs"], "{step}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_came_to_be_there_meanwhile_is_not_added_to() {
+        let drop = Drop::new(false);
+        folder(&drop, &["a"]);
+        let dest = drop.into.path().join("folder");
+        let theirs = dest.clone();
+        let come = move || std::fs::create_dir(theirs).unwrap();
+        drop.machine.meanwhile("create_dir", 0, come);
+        let report = drop.copy_all(&["folder"], None);
+        assert_eq!(errors(&report), [taken("folder")]);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    /// With what a working name puts before it, it would be longer than a name
+    /// can be.
+    #[test]
+    fn a_file_with_a_long_name_is_copied() {
+        let name = format!("{}.txt", "长".repeat(80));
+        let drop = Drop::new(false);
+        std::fs::write(drop.from.path().join(&name), "new").unwrap();
+        // Once where there is nothing, and once over that.
+        for _ in 0..2 {
+            let report = drop.copy(&name);
+            assert_eq!(report.copied, [name.as_str()], "{:?}", report.errors);
+            assert_eq!(drop.there(), [format!("{name}=new")]);
         }
     }
 }

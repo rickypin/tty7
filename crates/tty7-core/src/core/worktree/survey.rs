@@ -15,7 +15,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::include::join_rel;
-use super::{git, list};
+use super::{exists, git, list};
 use crate::core::git::diff::unquote_path;
 use crate::core::git::unasked::asked_if;
 use crate::host::Host;
@@ -146,8 +146,11 @@ pub(super) fn survey(
         } else if let Ok(rel) = other.path.strip_prefix(root) {
             let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
             let rel = rel.join("/");
-            if meant(host, root, &rel).iter().any(|path| host.exists(path)) {
-                look.blocked.entry(rel).or_insert("a worktree");
+            for path in meant(host, root, &rel) {
+                if exists(host, &path)? {
+                    look.blocked.entry(rel).or_insert("a worktree");
+                    break;
+                }
             }
         }
     }
@@ -242,8 +245,11 @@ impl Look<'_> {
         // Git passes over a `.git` in a directory it ignores or has files of
         // its own in, so those are looked at one by one.
         for d in ignored_dirs.into_iter().chain(index.dirs) {
-            if meant(host, dir, &d).iter().any(|dir| self.has_git(dir)) {
-                nested.push(d);
+            for dir in meant(host, dir, &d) {
+                if self.has_git(&dir)? {
+                    nested.push(d);
+                    break;
+                }
             }
         }
         for d in nested {
@@ -292,19 +298,19 @@ impl Look<'_> {
         Ok(changed)
     }
 
-    fn has_git(&mut self, dir: &Path) -> bool {
+    fn has_git(&mut self, dir: &Path) -> Result<bool, String> {
         if !self.host.id().is_local() {
             if self.probes == 0 {
-                return false;
+                return Ok(false);
             }
             self.probes -= 1;
         }
-        self.host.exists(&self.host.join(dir, ".git"))
+        Ok(exists(self.host, &self.host.join(dir, ".git"))?
             // Behind a link to somewhere else it is not deleted.
             && !self
                 .host
                 .canonicalize(dir)
-                .is_ok_and(|real| !real.starts_with(self.root))
+                .is_ok_and(|real| !real.starts_with(self.root)))
     }
 }
 

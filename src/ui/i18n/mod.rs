@@ -987,6 +987,8 @@ l10n_keys! {
     FileDropIntoItself,
     FileDropNotHere,
     FileDropNameTaken,
+    FileDropNotLooked,
+    FileDropTaken,
     FileDropTooDeep,
     FileDropTooLarge,
     FileDropNoWorkingName,
