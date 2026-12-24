@@ -52,7 +52,8 @@ never seen still appears; it just arrives without a timestamp or an exit code.
 Start the command with a space and tty7 does not write it to that file. The pane
 you ran it in remembers it for a while, for <kbd>↑</kbd> and <kbd>⌃ R</kbd>.
 Other panes do not get it, and it is gone at the latest when you close the pane
-or quit tty7.
+or quit tty7. Commands that an earlier version of tty7 did write there stay in
+the file.
 
 Your shell keeps its own history and has its own rule for this. fish skips such
 a command by itself, bash does with `HISTCONTROL=ignorespace` or `ignoreboth`,

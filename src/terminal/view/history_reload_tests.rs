@@ -343,9 +343,18 @@ fn a_command_that_is_not_written_down_keeps_its_place_in_a_load(cx: &mut TestApp
     let (window, _daemon) = pane(cx);
     window
         .update(cx, |view, _, _| {
-            view.install_loaded_history(dated(&[("ls", 10), (" secret", 20), ("make", 30)]));
+            view.install_loaded_history(dated(&[
+                (" first", 5),
+                ("ls", 10),
+                (" secret", 20),
+                ("make", 30),
+                (" last", 50),
+            ]));
             view.install_loaded_history(dated(&[("ls", 10), ("make", 30), ("git push", 40)]));
-            assert_eq!(view.history, ["ls", " secret", "make", "git push"]);
+            assert_eq!(
+                view.history,
+                [" first", "ls", " secret", "make", "git push", " last"]
+            );
         })
         .unwrap();
 }

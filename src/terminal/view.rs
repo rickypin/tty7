@@ -4889,13 +4889,15 @@ impl TerminalView {
         let mut meta = std::mem::replace(&mut self.history_meta, loaded.meta);
         if !previous.is_empty() {
             let known: std::collections::HashSet<String> = self.history.iter().cloned().collect();
+            let mut kept: Vec<(Option<u64>, String)> = Vec::new();
+            let mut again = std::collections::HashSet::new();
             for line in previous {
                 let ran = meta.get(&line).and_then(|m| m.ts);
                 if known.contains(&line) {
                     if ran <= self.history_meta.get(&line).and_then(|m| m.ts) {
                         continue;
                     }
-                    self.history.retain(|h| *h != line);
+                    again.insert(line.clone());
                 }
                 if let Some(n) = counts.remove(&line) {
                     let loaded = self.history_counts.entry(line.clone()).or_insert(0);
@@ -4910,16 +4912,20 @@ impl TerminalView {
                 if let Some(m) = meta.remove(&line) {
                     self.history_meta.insert(line.clone(), m);
                 }
-                let at = match ran {
-                    None => self.history.len(),
-                    Some(_) => self
-                        .history
-                        .iter()
-                        .rposition(|h| self.history_meta.get(h).and_then(|m| m.ts) <= ran)
-                        .map_or(0, |before| before + 1),
-                };
-                self.history.insert(at, line);
+                kept.push((ran, line));
             }
+            // Both lists are in the order things ran, so one pass puts them
+            // together. What has no time goes last, with whatever is after it.
+            let loaded = std::mem::take(&mut self.history);
+            let mut kept = kept.into_iter().peekable();
+            for line in loaded.into_iter().filter(|line| !again.contains(line)) {
+                let ran = self.history_meta.get(&line).and_then(|m| m.ts);
+                while let Some((_, earlier)) = kept.next_if(|(at, _)| at.is_some() && *at < ran) {
+                    self.history.push(earlier);
+                }
+                self.history.push(line);
+            }
+            self.history.extend(kept.map(|(_, line)| line));
         }
         self.history_nav = None;
         self.history_ready = true;
