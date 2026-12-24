@@ -1343,10 +1343,14 @@ impl Tty7App {
         let Some(pane_id) = self.sftp_panel.open_pane_id else {
             return;
         };
-        let ids = self.sftp_panel.jobs.iter().map(|j| j.job_id);
-        let dismissed = &mut self.sftp_panel.dismissed_jobs;
-        dismissed.entry(pane_id).or_default().extend(ids);
-        self.sftp_panel.show_history = false;
+        let panel = &mut self.sftp_panel;
+        // The history is a tray too, also without a transfer in it.
+        if !panel.jobs.is_empty() {
+            let ids = panel.jobs.iter().map(|job| job.job_id);
+            let dismissed = panel.dismissed_jobs.entry(pane_id).or_default();
+            dismissed.extend(ids);
+        }
+        panel.show_history = false;
         cx.notify();
     }
 

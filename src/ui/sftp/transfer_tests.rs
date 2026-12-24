@@ -81,7 +81,9 @@ impl Far {
     fn stop(&mut self) {
         for job_id in self.told_to_stop.drain(..) {
             let job = self.jobs.iter_mut().find(|j| j.job_id == job_id).unwrap();
-            job.state = SftpJobState::Cancelled;
+            if job.state == SftpJobState::Running {
+                job.state = SftpJobState::Cancelled;
+            }
         }
     }
 
@@ -292,6 +294,11 @@ impl Transfers {
         assert!(!self.tray_is_up());
     }
 
+    fn panes_with_dismissed(&mut self) -> usize {
+        self.app
+            .read_with(&self.vcx, |app, _| app.sftp_panel.dismissed_jobs.len())
+    }
+
     /// Whether the line of this transfer in the tray says so.
     fn says_a_cancel_failed(&mut self, job_id: u64) -> bool {
         let line = match job_id {
@@ -340,12 +347,21 @@ fn nor_if_the_pane_has_its_number_from_before_too(cx: &mut TestAppContext) {
     s.far().restart();
     s.ssh_pane(0, 1);
     s.wait();
-    let kept = s
-        .app
-        .read_with(&s.vcx, |app, _| app.sftp_panel.dismissed_jobs.len());
-    assert_eq!(kept, 0);
+    assert_eq!(s.panes_with_dismissed(), 0);
     assert_eq!(s.upload("new.txt"), before, "the same number");
     assert!(s.tray_is_up());
+}
+
+/// The history opens the tray also if there is nothing to show in it.
+#[gpui::test]
+fn an_empty_tray_that_is_put_away_leaves_nothing_behind(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    s.app
+        .update_in(&mut s.vcx, |app, _, cx| app.sftp_toggle_history(cx));
+    s.settle();
+    assert!(s.tray_is_up());
+    s.put_the_tray_away();
+    assert_eq!(s.panes_with_dismissed(), 0);
 }
 
 #[gpui::test]
@@ -481,10 +497,15 @@ fn a_cancel_of_a_transfer_that_is_gone_leaves_the_others(cx: &mut TestAppContext
     let mut s = Transfers::new(cx);
     let gone = s.upload("one.txt");
     let other = s.upload("two.txt");
+    s.far().no_cancel = Some(NoCancel::Refuses);
+    s.cancel(gone);
+    assert!(s.says_a_cancel_failed(gone));
+    s.far().no_cancel = None;
     s.far().jobs.retain(|job| job.job_id == other);
     s.cancel(gone);
     let running = SftpJobState::Running;
     assert_eq!(s.jobs(), [(gone, running), (other, running)], "as it was");
+    assert!(!s.says_a_cancel_failed(gone), "this one did not fail");
     s.wait();
     assert_eq!(s.jobs(), [(other, running)]);
 }
