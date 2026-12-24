@@ -9,11 +9,10 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, WeakEntity, Window, div, px};
 use gpui_component::input::InputState;
 use gpui_component::menu::PopupMenu;
-use gpui_component::{
-    ActiveTheme as _, Icon, IconName, RopeExt as _, Sizable as _, WindowExt as _, h_flex,
-};
+use gpui_component::{ActiveTheme as _, Icon, IconName, RopeExt as _, Sizable as _, h_flex};
 use lsp_types::Position;
 
+use super::apply::Baseline;
 use super::convert::{self, Encoding};
 use super::{Freshen, LspStatus, LspStore};
 use crate::ui::app::Tty7App;
@@ -293,13 +292,16 @@ impl Tty7App {
         ) else {
             return;
         };
-        // Every open buffer as the server sees it now; the answer is applied
-        // only if none of those it touches has changed by then.
-        let baseline = LspStore::snapshot(cx);
         let old_name = text
             .word_range(offset)
             .map(|r| text.slice(r).to_string())
             .unwrap_or_default();
+        // Every open buffer as the server sees it now, and the time: the answer
+        // is applied only if nothing it touches has changed by then.
+        let baseline = Baseline {
+            old_name: Some(old_name.clone()),
+            ..LspStore::snapshot(cx)
+        };
         let request = doc
             .client
             .request::<lsp_types::request::Rename>(lsp_types::RenameParams {
@@ -310,22 +312,25 @@ impl Tty7App {
                 new_name,
                 work_done_progress_params: Default::default(),
             });
-        let encoding = doc.encoding;
+        let (encoding, root) = (doc.encoding, doc.root.clone());
         cx.spawn_in(window, async move |_, cx| {
-            let result = request.await;
-            let _ = cx.update(|window, cx| match result {
+            let failed = t_fmt(L10nKey::LspRenameFailed, &[("name", &old_name)]);
+            let note = match request.await {
                 Ok(Some(edit)) => {
-                    super::apply_workspace_edit(edit, encoding, Some(baseline), cx);
+                    // Not through the window: if that is closed by now, there is
+                    // another to say so in.
+                    let applying = gpui::AsyncApp::update(cx, |cx| {
+                        super::apply_workspace_edit(edit, encoding, baseline, cx)
+                    });
+                    applying.await.notice(failed, &root)
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    let context = t_fmt(L10nKey::LspRenameFailed, &[("name", &old_name)]);
-                    window.push_notification(
-                        crate::ui::host_ops::failure(context, &format!("{e:#}")),
-                        cx,
-                    );
-                }
-            });
+                Ok(None) => None,
+                Err(e) => Some(crate::ui::host_ops::failure(failed, &format!("{e:#}"))),
+            };
+            if let Some(note) = note {
+                let window = cx.window_handle();
+                gpui::AsyncApp::update(cx, |cx| super::apply::tell(Some(window), note, cx));
+            }
         })
         .detach();
     }

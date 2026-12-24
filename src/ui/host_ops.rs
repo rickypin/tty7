@@ -185,7 +185,9 @@ mod blocking {
     }
 }
 
-async fn off_thread<T, F>(f: F) -> Option<T>
+/// Runs `f`, which may take its time over a disk, on a thread kept for that.
+/// `None` if it did not come back.
+pub(crate) async fn off_thread<T, F>(f: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,

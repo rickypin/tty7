@@ -254,7 +254,7 @@ fn looks_like_gb2312_text(bytes: &[u8]) -> bool {
 /// default. A file with mixed endings is normalised to its majority, so an
 /// unchanged save of such a file makes it consistent — the one case where
 /// bytes change without an edit, and arguably the right one.
-fn detect_line_ending(text: &str) -> LineEnding {
+pub(crate) fn detect_line_ending(text: &str) -> LineEnding {
     let bytes = text.as_bytes();
     let mut crlf = 0usize;
     let mut lf = 0usize;

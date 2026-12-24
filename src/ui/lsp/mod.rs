@@ -20,6 +20,7 @@
 //! host, behind the same `Host` boundary the editor already reads files
 //! through.
 
+mod apply;
 pub(crate) mod client;
 pub(crate) mod convert;
 mod editor;
@@ -34,21 +35,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Entity, EntityId, Global,
-    Subscription, WeakEntity,
+    AnyWindowHandle, App, AsyncApp, BorrowAppContext as _, Entity, EntityId, Global, Subscription,
+    Task, WeakEntity,
 };
 use gpui_component::Rope;
 use gpui_component::input::InputState;
 use lsp_types::{ServerCapabilities, TextDocumentSyncKind, Uri};
 use serde_json::{Value, json};
+use tty7_core::host::local::LocalHost;
 
+use self::apply::{Baseline, Outcome, Planned, Refusal, Target};
 use self::client::{LspClient, ServerEvent};
 use self::convert::Encoding;
 use self::rpc::ResponseError;
 use self::servers::ServerSpec;
+use crate::ui::host_ops::off_thread;
+use crate::ui::i18n::{L10nKey, t};
 
 pub(crate) use self::editor::LspBuffer;
 
@@ -100,6 +105,9 @@ struct Server {
     encoding: Encoding,
     crashes: Vec<Instant>,
     idle_seq: u64,
+    /// When the menu was filled that the last command came from: the server
+    /// may have worked out then what that command asks to have edited.
+    command_asked: Option<SystemTime>,
     _tasks: Vec<gpui::Task<()>>,
 }
 
@@ -811,6 +819,7 @@ impl LspStore {
                 encoding: Encoding::Utf16,
                 crashes,
                 idle_seq: 0,
+                command_asked: None,
                 _tasks: vec![init_task, events_task],
             },
         );
@@ -931,27 +940,47 @@ impl LspStore {
                         "name": folder_name(&key.root),
                     }])),
                     "workspace/applyEdit" => {
-                        let encoding = server.encoding;
                         match serde_json::from_value::<lsp_types::ApplyWorkspaceEditParams>(params)
                         {
                             Ok(params) => {
-                                // Measured against what this server last
-                                // heard: a buffer typed in since would take
-                                // the edit at the wrong places.
-                                let per_file = workspace_edit_files(params.edit);
-                                match self.stale_target(&per_file, None, cx) {
-                                    Some(path) => Ok(json!({
-                                        "applied": false,
-                                        "failureReason": format!(
-                                            "{} changed since the server last saw it",
-                                            path.display()
-                                        ),
-                                    })),
-                                    None => {
-                                        spawn_apply(per_file, encoding, cx);
-                                        Ok(json!({ "applied": true }))
+                                let baseline = Baseline {
+                                    texts: None,
+                                    asked: server.command_asked.unwrap_or_else(SystemTime::now),
+                                    old_name: None,
+                                };
+                                let applying = apply_workspace_edit(
+                                    params.edit,
+                                    server.encoding,
+                                    baseline,
+                                    cx,
+                                );
+                                let window = self
+                                    .docs
+                                    .values()
+                                    .filter(|d| &d.server == key)
+                                    .find_map(|d| d.window);
+                                let root = key.root.clone();
+                                // Answered once it is done, so that the server
+                                // is told what came of it.
+                                cx.spawn(async move |cx| {
+                                    let outcome = applying.await;
+                                    let failure = outcome.failure(&root);
+                                    client.respond(
+                                        id,
+                                        Ok(match failure {
+                                            None => json!({ "applied": true }),
+                                            Some(why) => {
+                                                json!({ "applied": false, "failureReason": why })
+                                            }
+                                        }),
+                                    );
+                                    let title = t(L10nKey::LspEditRefused).into();
+                                    if let Some(note) = outcome.notice(title, &root) {
+                                        cx.update(|cx| apply::tell(window, note, cx));
                                     }
-                                }
+                                })
+                                .detach();
+                                return;
                             }
                             Err(e) => {
                                 Ok(json!({ "applied": false, "failureReason": e.to_string() }))
@@ -1288,31 +1317,149 @@ fn initialize_params(root: &Path, spec: &ServerSpec) -> Value {
 /// never inside the update that asked for it — a buffer's own window may be
 /// the one being updated.
 ///
-/// `baseline` is what every open document held when the request that
-/// produced the edit went out ([`LspStore::snapshot`]). If any buffer the
-/// edit touches holds something else now — typed in, opened or closed since
-/// — nothing at all is applied: half a rename is worse than none. Without a
-/// baseline, the text the server last heard is the measure. Returns whether
-/// the edit was applied.
+/// If any file the edit touches is not as it was at `baseline` — typed in,
+/// opened, closed or written since — or cannot be written, nothing at all is
+/// applied: half a rename is worse than none. What that leaves is a write that
+/// fails after others have gone through, and the outcome says which had.
 pub(crate) fn apply_workspace_edit(
     edit: lsp_types::WorkspaceEdit,
     encoding: Encoding,
-    baseline: Option<HashMap<PathBuf, Rope>>,
+    baseline: Baseline,
     cx: &mut App,
-) -> bool {
-    let per_file = workspace_edit_files(edit);
-    let stale = cx
-        .try_global::<LspStore>()
-        .and_then(|store| store.stale_target(&per_file, baseline.as_ref(), cx));
-    if let Some(path) = stale {
-        log::info!(
-            "lsp: not applying an edit: {} changed since it was asked for",
-            path.display()
-        );
-        return false;
+) -> Task<Outcome> {
+    cx.spawn(async move |cx| {
+        let outcome = apply_files(edit, encoding, baseline, cx)
+            .await
+            .unwrap_or_else(Outcome::Refused);
+        if !matches!(outcome, Outcome::Applied) {
+            log::warn!("lsp: an edit was not applied: {outcome:?}");
+        }
+        outcome
+    })
+}
+
+async fn apply_files(
+    edit: lsp_types::WorkspaceEdit,
+    encoding: Encoding,
+    baseline: Baseline,
+    cx: &mut AsyncApp,
+) -> Result<Outcome, Refusal> {
+    let files = workspace_edit_files(edit)?;
+    let docs = cx.update(|cx| {
+        cx.try_global::<LspStore>()
+            .map(|store| store.docs.keys().cloned().collect())
+            .unwrap_or_default()
+    });
+    let targets = on_disk(move || apply::targets(files, &docs)).await??;
+    let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+
+    let texts = cx.update(|cx| {
+        let texts = LspStore::texts_of(&paths, cx);
+        match stale_target(&targets, &texts, &baseline, cx) {
+            Some(path) => Err(Refusal::Changed(path)),
+            None => Ok(texts),
+        }
+    })?;
+    let (open, closed): (Vec<Target>, Vec<Target>) = targets
+        .into_iter()
+        .partition(|t| texts.contains_key(&t.path));
+
+    let Baseline {
+        asked, old_name, ..
+    } = baseline;
+    let planned = on_disk(move || {
+        closed
+            .into_iter()
+            .map(|target| apply::plan(target, encoding, asked, old_name.as_deref()))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await??;
+
+    // The buffers first: they are only edited if all of them can be, and that
+    // can be undone.
+    cx.update(|cx| edit_buffers(&open, &paths, &texts, encoding, cx))?;
+    let changed = open.into_iter().map(|t| t.path).collect();
+    on_disk(move || write_planned(planned, changed)).await
+}
+
+/// Runs what looks at or writes closed files, off the UI thread.
+async fn on_disk<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Refusal> {
+    off_thread(f).await.ok_or_else(|| {
+        let e = std::io::Error::other("the file operation did not finish");
+        Refusal::Io(PathBuf::new(), e)
+    })
+}
+
+/// Makes the edits to open files, in their buffers, or none of them if one of
+/// `paths`, all the files of the edit, does not hold what it does in `texts`
+/// any more: the closed ones were looked at in the meantime.
+fn edit_buffers(
+    open: &[Target],
+    paths: &[PathBuf],
+    texts: &HashMap<PathBuf, Rope>,
+    encoding: Encoding,
+    cx: &mut App,
+) -> Result<(), Refusal> {
+    if let Some(path) = first_stale(paths, &LspStore::texts_of(paths, cx), texts) {
+        return Err(Refusal::Changed(path));
     }
-    spawn_apply(per_file, encoding, cx);
-    true
+    let mut ready = Vec::with_capacity(open.len());
+    for target in open {
+        let doc = cx
+            .try_global::<LspStore>()
+            .and_then(|store| store.docs.get(&target.path));
+        let input = doc.and_then(|doc| doc.owner.upgrade());
+        let windows = cx.windows();
+        let window = doc
+            .and_then(|doc| doc.window)
+            .into_iter()
+            .chain(cx.active_window())
+            .find(|w| windows.contains(w))
+            .or_else(|| windows.first().copied());
+        let (Some(input), Some(window)) = (input, window) else {
+            return Err(Refusal::Changed(target.path.clone()));
+        };
+        ready.push((input, window, &target.edits));
+    }
+    for (input, window, edits) in ready {
+        let _ = window.update(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                let text = state.text().clone();
+                let edits = convert::edits_to_editor(&text, edits, encoding);
+                state.apply_lsp_edits(&edits, window, cx);
+            });
+        });
+    }
+    Ok(())
+}
+
+/// Writes closed files the way the editor saves one, until a write fails.
+/// `changed` are the files that have been edited already.
+fn write_planned(planned: Vec<Planned>, mut changed: Vec<PathBuf>) -> Outcome {
+    let mut left = planned.into_iter().filter(|p| p.new != p.old);
+    while let Some(Planned { path, old, new }) = left.next() {
+        // Read once more right before it is replaced: the others took a while.
+        let written = match std::fs::read_to_string(&path) {
+            Ok(now) if now == old => LocalHost::shared()
+                .write_file(&path, new.as_bytes())
+                .map_err(|e| Refusal::Io(path.clone(), e)),
+            Ok(_) => Err(Refusal::Changed(path.clone())),
+            Err(e) => Err(Refusal::Io(path.clone(), e)),
+        };
+        match written {
+            Ok(_) => changed.push(path),
+            Err(why) if changed.is_empty() => return Outcome::Refused(why),
+            Err(why) => {
+                let unchanged = std::iter::once(path).chain(left.map(|p| p.path)).collect();
+                return Outcome::Partly {
+                    changed,
+                    unchanged,
+                    why,
+                };
+            }
+        }
+    }
+    Outcome::Applied
 }
 
 /// Whether every text in `now` is the one in `baseline`, for the files an
@@ -1334,133 +1481,121 @@ pub(crate) fn first_stale(
 }
 
 impl LspStore {
-    /// What every open document's buffer holds right now — the baseline a
-    /// request that answers with edits is checked against.
-    pub(crate) fn snapshot(cx: &App) -> HashMap<PathBuf, Rope> {
+    /// How things are right now, for the answer to a request that goes out
+    /// next to be measured against.
+    pub(crate) fn snapshot(cx: &App) -> Baseline {
+        let paths: Vec<PathBuf> = cx
+            .try_global::<LspStore>()
+            .map(|store| store.docs.keys().cloned().collect())
+            .unwrap_or_default();
+        Baseline {
+            texts: Some(Self::texts_of(&paths, cx)),
+            asked: SystemTime::now(),
+            old_name: None,
+        }
+    }
+
+    /// What those of `paths` that are open hold in their buffers.
+    fn texts_of(paths: &[PathBuf], cx: &App) -> HashMap<PathBuf, Rope> {
         let Some(store) = cx.try_global::<LspStore>() else {
             return HashMap::new();
         };
-        store
-            .docs
+        let text = |path| {
+            Some(
+                store
+                    .docs
+                    .get(path)?
+                    .owner
+                    .upgrade()?
+                    .read(cx)
+                    .text()
+                    .clone(),
+            )
+        };
+        paths
             .iter()
-            .filter_map(|(path, doc)| {
-                Some((path.clone(), doc.owner.upgrade()?.read(cx).text().clone()))
-            })
+            .filter_map(|path| Some((path.clone(), text(path)?)))
             .collect()
     }
 
-    fn stale_target(
-        &self,
-        per_file: &[(Uri, Vec<lsp_types::TextEdit>)],
-        baseline: Option<&HashMap<PathBuf, Rope>>,
-        cx: &App,
-    ) -> Option<PathBuf> {
-        let targets: Vec<PathBuf> = per_file
-            .iter()
-            .filter_map(|(u, _)| uri_to_path(u))
-            .collect();
-        let open = |path: &PathBuf| {
-            let doc = self.docs.get(path)?;
-            Some((doc, doc.owner.upgrade()?))
-        };
-        let now: HashMap<PathBuf, Rope> = targets
-            .iter()
-            .filter_map(|p| Some((p.clone(), open(p)?.1.read(cx).text().clone())))
-            .collect();
-        let server_heard: HashMap<PathBuf, Rope>;
-        let baseline = match baseline {
-            Some(baseline) => baseline,
-            None => {
-                server_heard = targets
-                    .iter()
-                    .filter_map(|p| {
-                        let (doc, _) = open(p)?;
-                        Some((p.clone(), doc.sent.clone().filter(|_| !doc.dirty)?))
-                    })
-                    .collect();
-                &server_heard
-            }
-        };
-        first_stale(&targets, &now, baseline)
+    /// The server behind `client` is about to be sent a command from a menu
+    /// filled at `asked`. What it changes comes back as `workspace/applyEdit`.
+    pub(crate) fn command_goes_out(client: &Arc<LspClient>, asked: SystemTime, cx: &mut App) {
+        let server = try_store_mut(cx).and_then(|store| {
+            store
+                .servers
+                .values_mut()
+                .find(|s| s.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)))
+        });
+        if let Some(server) = server {
+            server.command_asked = Some(asked);
+        }
     }
 }
 
-fn spawn_apply(per_file: Vec<(Uri, Vec<lsp_types::TextEdit>)>, encoding: Encoding, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        for (uri, edits) in per_file {
-            let Some(path) = uri_to_path(&uri) else {
-                continue;
-            };
-            let target = cx.update(|cx| {
-                let store = cx.try_global::<LspStore>()?;
-                let doc = store.docs.get(&path)?;
-                let input = doc.owner.upgrade()?;
-                let window = doc
-                    .window
-                    .or_else(|| cx.active_window())
-                    .or_else(|| cx.windows().first().copied())?;
-                Some((input, window))
-            });
-            match target {
-                Some((input, window)) => {
-                    let _ = window.update(cx, |_, window, cx| {
-                        input.update(cx, |state, cx| {
-                            let text = state.text().clone();
-                            let edits = convert::edits_to_editor(&text, &edits, encoding);
-                            state.apply_lsp_edits(&edits, window, cx);
-                        });
-                    });
-                }
-                None => {
-                    let written = cx
-                        .background_spawn(async move {
-                            let text = std::fs::read_to_string(&path)?;
-                            let new = convert::apply_edits(&text, &edits, encoding);
-                            crate::core::config::write_atomic(&path, new.as_bytes())?;
-                            anyhow::Ok(())
-                        })
-                        .await;
-                    if let Err(e) = written {
-                        log::warn!("lsp: could not apply an edit to {}: {e:#}", uri.as_str());
-                    }
-                }
-            }
-        }
-    })
-    .detach();
+/// The first open file among `targets` whose buffer does not hold what
+/// `baseline` says, `now` being what they hold.
+///
+/// Without texts to compare with, what the server last heard has to be what the
+/// buffer holds, and the version it gave, if any, the one it was told then: an
+/// edit it sent before the last change got to it is for an older text. A closed
+/// file's version says nothing, and gopls puts 0 there.
+fn stale_target(
+    targets: &[Target],
+    now: &HashMap<PathBuf, Rope>,
+    baseline: &Baseline,
+    cx: &App,
+) -> Option<PathBuf> {
+    let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+    if let Some(texts) = &baseline.texts {
+        return first_stale(&paths, now, texts);
+    }
+    let store = cx.try_global::<LspStore>()?;
+    let heard = targets
+        .iter()
+        .filter(|t| now.contains_key(&t.path))
+        .filter_map(|t| {
+            let doc = store.docs.get(&t.path)?;
+            let current = !doc.dirty && t.version.is_none_or(|v| v == doc.version);
+            Some((t.path.clone(), doc.sent.clone().filter(|_| current)?))
+        })
+        .collect();
+    first_stale(&paths, now, &heard)
 }
 
-/// A workspace edit's text edits, file by file. Creating, renaming and
-/// deleting files are not supported (tty7 does not advertise them).
+/// A workspace edit's text edits, file by file, with the version of the
+/// document they are for if the server gave one. An edit that also creates,
+/// renames or deletes files is refused whole (tty7 does not advertise those).
 pub(crate) fn workspace_edit_files(
     edit: lsp_types::WorkspaceEdit,
-) -> Vec<(Uri, Vec<lsp_types::TextEdit>)> {
-    use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf};
-    let mut out: Vec<(Uri, Vec<lsp_types::TextEdit>)> = Vec::new();
-    let mut push =
-        |uri: Uri, edits: Vec<lsp_types::TextEdit>| match out.iter_mut().find(|(u, _)| *u == uri) {
-            Some((_, existing)) => existing.extend(edits),
-            None => out.push((uri, edits)),
-        };
-    let text_edits = |edits: Vec<OneOf<lsp_types::TextEdit, lsp_types::AnnotatedTextEdit>>| {
-        edits
-            .into_iter()
-            .map(|e| match e {
-                OneOf::Left(e) => e,
-                OneOf::Right(a) => a.text_edit,
-            })
-            .collect::<Vec<_>>()
+) -> Result<Vec<(Uri, Option<i32>, Vec<lsp_types::TextEdit>)>, Refusal> {
+    use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf, TextDocumentEdit};
+    let mut out: Vec<(Uri, Option<i32>, Vec<lsp_types::TextEdit>)> = Vec::new();
+    let mut push = |uri: Uri, version: Option<i32>, edits: Vec<lsp_types::TextEdit>| match out
+        .iter_mut()
+        .find(|(u, ..)| *u == uri)
+    {
+        Some((_, _, existing)) => existing.extend(edits),
+        None => out.push((uri, version, edits)),
+    };
+    let mut push_document = |e: TextDocumentEdit| {
+        let edits = e.edits.into_iter().map(|e| match e {
+            OneOf::Left(e) => e,
+            OneOf::Right(a) => a.text_edit,
+        });
+        push(
+            e.text_document.uri,
+            e.text_document.version,
+            edits.collect(),
+        );
     };
     match edit.document_changes {
-        Some(DocumentChanges::Edits(edits)) => {
-            for e in edits {
-                push(e.text_document.uri, text_edits(e.edits));
-            }
-        }
+        Some(DocumentChanges::Edits(edits)) => edits.into_iter().for_each(push_document),
         Some(DocumentChanges::Operations(ops)) => {
             for op in ops {
-                if let DocumentChangeOperation::Edit(e) = op {
-                    push(e.text_document.uri, text_edits(e.edits));
+                match op {
+                    DocumentChangeOperation::Edit(e) => push_document(e),
+                    DocumentChangeOperation::Op(_) => return Err(Refusal::FileOperation),
                 }
             }
         }
@@ -1468,11 +1603,11 @@ pub(crate) fn workspace_edit_files(
             let mut changes: Vec<_> = edit.changes.unwrap_or_default().into_iter().collect();
             changes.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
             for (uri, edits) in changes {
-                push(uri, edits);
+                push(uri, None, edits);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

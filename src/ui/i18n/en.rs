@@ -1392,6 +1392,19 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspRenameSymbolAction => "Rename Symbol…",
         L10nKey::LspRenamePlaceholder => "New name for {name}",
         L10nKey::LspRenameFailed => "Could not rename {name}",
+        L10nKey::LspEditRefused => "The language server's change was not made",
+        L10nKey::LspEditPartial => "Only part of the change was made",
+        L10nKey::LspEditNothingChanged => "Nothing was changed.",
+        L10nKey::LspEditChangedFiles => "Changed: {files}",
+        L10nKey::LspEditUnchangedFiles => "Not changed: {files}",
+        L10nKey::LspEditFileChanged => "{path} has changed since this was asked for.",
+        L10nKey::LspEditMismatch => {
+            "{path} is not what the language server took it for. Open it and try again."
+        }
+        L10nKey::LspEditFileOperation => {
+            "It would also create, rename or delete files, which tty7 does not do for a language server."
+        }
+        L10nKey::LspEditNotAFile => "{uri} is not a file on this machine.",
         L10nKey::LspServerMissing => "{name} not installed",
         L10nKey::LspServerStarting => "{name} starting…",
         L10nKey::LspServerDown => "{name} stopped",

@@ -40,8 +40,9 @@ fn a_workspace_edit_is_grouped_by_file_from_either_shape() {
     let files = workspace_edit_files(WorkspaceEdit {
         changes: Some(changes),
         ..Default::default()
-    });
-    let names: Vec<&str> = files.iter().map(|(u, _)| u.as_str()).collect();
+    })
+    .unwrap();
+    let names: Vec<&str> = files.iter().map(|(u, ..)| u.as_str()).collect();
     assert_eq!(names, ["file:///a.rs", "file:///b.rs"]);
 
     let doc_edit = |path: &str, edits: Vec<OneOf<TextEdit, AnnotatedTextEdit>>| TextDocumentEdit {
@@ -51,30 +52,37 @@ fn a_workspace_edit_is_grouped_by_file_from_either_shape() {
         },
         edits,
     };
-    let files = workspace_edit_files(WorkspaceEdit {
-        document_changes: Some(DocumentChanges::Operations(vec![
-            DocumentChangeOperation::Edit(doc_edit("/a.rs", vec![OneOf::Left(edit(0, "x"))])),
-            DocumentChangeOperation::Op(ResourceOp::Create(lsp_types::CreateFile {
-                uri: uri("/new.rs"),
-                options: None,
-                annotation_id: None,
-            })),
-            DocumentChangeOperation::Edit(doc_edit(
-                "/a.rs",
-                vec![OneOf::Right(AnnotatedTextEdit {
-                    text_edit: edit(2, "y"),
-                    annotation_id: "rename".into(),
-                })],
-            )),
-        ])),
-        ..Default::default()
-    });
-    assert_eq!(
-        files.len(),
+    let operations = |ops| {
+        workspace_edit_files(WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Operations(ops)),
+            ..Default::default()
+        })
+    };
+    let mut ops = vec![
+        DocumentChangeOperation::Edit(doc_edit("/a.rs", vec![OneOf::Left(edit(0, "x"))])),
+        DocumentChangeOperation::Edit(doc_edit(
+            "/a.rs",
+            vec![OneOf::Right(AnnotatedTextEdit {
+                text_edit: edit(2, "y"),
+                annotation_id: "rename".into(),
+            })],
+        )),
+    ];
+    let files = operations(ops.clone()).unwrap();
+    assert_eq!(files.len(), 1, "edits to one file are merged");
+    ops.insert(
         1,
-        "edits to one file are merged; resource ops skipped"
+        DocumentChangeOperation::Op(ResourceOp::Create(lsp_types::CreateFile {
+            uri: uri("/new.rs"),
+            options: None,
+            annotation_id: None,
+        })),
     );
-    let texts: Vec<&str> = files[0].1.iter().map(|e| e.new_text.as_str()).collect();
+    assert!(
+        matches!(operations(ops), Err(Refusal::FileOperation)),
+        "the edits that go with a new file are not made without it"
+    );
+    let texts: Vec<&str> = files[0].2.iter().map(|e| e.new_text.as_str()).collect();
     assert_eq!(texts, ["x", "y"]);
 }
 
@@ -89,8 +97,8 @@ fn a_rename_across_a_file_applies_every_occurrence() {
     };
     let edits = vec![at(1, 12, 15), at(0, 3, 6), at(1, 28, 31)];
     assert_eq!(
-        convert::apply_edits(text, &edits, Encoding::Utf16),
-        "fn renamed() {}\nfn main() { renamed(); /* 🎉 */ renamed(); }\n"
+        apply::edited(text, &edits, Encoding::Utf16, Some("foo")).as_deref(),
+        Some("fn renamed() {}\nfn main() { renamed(); /* 🎉 */ renamed(); }\n")
     );
 }
 
@@ -268,7 +276,7 @@ fn lsp_smoke_a_real_server_publishes_diagnostics_and_shuts_down() {
 mod harness {
     use std::io::Read as _;
 
-    use gpui::{Entity, TestAppContext, WindowHandle};
+    use gpui::{AppContext as _, Entity, TestAppContext, WindowHandle};
     use gpui_component::input::InputState;
 
     use super::super::*;
@@ -277,7 +285,7 @@ mod harness {
     pub(super) struct FakeServer {
         frames: FrameReader,
         from_client: std::io::PipeReader,
-        _to_client: std::io::PipeWriter,
+        to_client: std::io::PipeWriter,
     }
 
     impl FakeServer {
@@ -291,6 +299,15 @@ mod harness {
                 assert!(n > 0, "the client closed its end");
                 self.frames.push(&chunk[..n]);
             }
+        }
+
+        /// Answers the request `asked`, one of [`Self::next`].
+        pub(super) fn answer(&mut self, asked: &Value, result: Value) {
+            use std::io::Write as _;
+            let answer = crate::ui::lsp::rpc::response(asked["id"].clone(), Ok(result));
+            self.to_client
+                .write_all(&crate::ui::lsp::rpc::encode(&answer))
+                .unwrap();
         }
     }
 
@@ -325,15 +342,37 @@ mod harness {
             })
             .unwrap();
         let path = test_path("/tmp/tty7-lsp-test/src/lib.rs");
+        let server = serve(&owner, window.into(), &path, cx);
+        Setup {
+            window,
+            owner,
+            other,
+            path,
+            server,
+        }
+    }
+
+    pub(super) fn key() -> ServerKey {
+        ServerKey {
+            name: "rust-analyzer",
+            root: test_path("/tmp/tty7-lsp-test"),
+        }
+    }
+
+    /// Opens `owner`'s text as the document at `path` with a new server.
+    pub(super) fn serve(
+        owner: &Entity<InputState>,
+        window: AnyWindowHandle,
+        path: &Path,
+        cx: &mut TestAppContext,
+    ) -> FakeServer {
+        let path = path.to_path_buf();
         let (client_reads, server_writes) = std::io::pipe().unwrap();
         let (server_reads, client_writes) = std::io::pipe().unwrap();
         let (client, _events) =
             LspClient::from_streams("fake", client_reads, client_writes).unwrap();
         client.open_gate();
-        let key = ServerKey {
-            name: "rust-analyzer",
-            root: test_path("/tmp/tty7-lsp-test"),
-        };
+        let key = key();
         cx.update(|cx| {
             LspStore::ensure(cx);
             let text = owner.read(cx).text().clone();
@@ -350,6 +389,7 @@ mod harness {
                     encoding: Encoding::Utf16,
                     crashes: Vec::new(),
                     idle_seq: 0,
+                    command_asked: None,
                     _tasks: Vec::new(),
                 },
             );
@@ -364,7 +404,7 @@ mod harness {
                     owner_id: owner.entity_id(),
                     app_id: owner.entity_id(),
                     app: WeakEntity::new_invalid(),
-                    window: Some(window.into()),
+                    window: Some(window),
                     sent: Some(text),
                     dirty: false,
                     change_seq: 0,
@@ -374,16 +414,10 @@ mod harness {
                 },
             );
         });
-        Setup {
-            window,
-            owner,
-            other,
-            path,
-            server: FakeServer {
-                frames: FrameReader::default(),
-                from_client: server_reads,
-                _to_client: server_writes,
-            },
+        FakeServer {
+            frames: FrameReader::default(),
+            from_client: server_reads,
+            to_client: server_writes,
         }
     }
 }
@@ -456,7 +490,8 @@ fn an_edit_is_stale_when_a_file_it_touches_changed_opened_or_closed() {
 /// since moved on from, is dropped whole; answered against the text it
 /// still holds, it is applied.
 #[gpui::test]
-fn a_workspace_edit_for_a_changed_buffer_is_not_applied(cx: &mut gpui::TestAppContext) {
+async fn a_workspace_edit_for_a_changed_buffer_is_not_applied(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
     let s = harness::setup(cx);
     let rename = |cx: &mut gpui::App, baseline| {
         let mut changes = HashMap::new();
@@ -471,7 +506,7 @@ fn a_workspace_edit_for_a_changed_buffer_is_not_applied(cx: &mut gpui::TestAppCo
             changes: Some(changes),
             ..Default::default()
         };
-        apply_workspace_edit(edit, Encoding::Utf16, Some(baseline), cx)
+        apply_workspace_edit(edit, Encoding::Utf16, baseline, cx)
     };
 
     let baseline = cx.update(|cx| LspStore::snapshot(cx));
@@ -481,16 +516,16 @@ fn a_workspace_edit_for_a_changed_buffer_is_not_applied(cx: &mut gpui::TestAppCo
             state.set_value("fn foo() { typed }\n", window, cx)
         })
         .unwrap();
-    assert!(!cx.update(|cx| rename(cx, baseline)));
-    cx.run_until_parked();
+    let outcome = cx.update(|cx| rename(cx, baseline)).await;
+    assert!(matches!(outcome, Outcome::Refused(Refusal::Changed(p)) if p == s.path));
     assert_eq!(
         cx.update(|cx| s.owner.read(cx).text().to_string()),
         "fn foo() { typed }\n"
     );
 
     let baseline = cx.update(|cx| LspStore::snapshot(cx));
-    assert!(cx.update(|cx| rename(cx, baseline)));
-    cx.run_until_parked();
+    let outcome = cx.update(|cx| rename(cx, baseline)).await;
+    assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
     assert_eq!(
         cx.update(|cx| s.owner.read(cx).text().to_string()),
         "fn bar() { typed }\n"
@@ -541,4 +576,562 @@ fn turning_lsp_back_on_offers_every_window_again(cx: &mut gpui::TestAppContext) 
     set(cx, true);
     assert_eq!(asked.get(), 2);
     assert_eq!(cx.update(|cx| cx.global::<LspStore>().windows.len()), 1);
+}
+
+/// Edits that reach files with no buffer open. The attribute, which the
+/// declaration of this file has already, is for the host boundary check: it
+/// skips test modules by it.
+#[cfg(test)]
+mod closed_files {
+    use std::time::Duration;
+
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui_component::{Root, WindowExt as _};
+
+    use super::*;
+
+    /// A project with a server and one open file. Its window shows no
+    /// notifications; `notices` does.
+    struct Project {
+        s: harness::Setup,
+        dir: tempfile::TempDir,
+        notices: AnyWindowHandle,
+    }
+
+    impl Project {
+        fn new(cx: &mut TestAppContext) -> Self {
+            cx.executor().allow_parking();
+            let s = harness::setup(cx);
+            let notices = cx.add_window(|window, cx| {
+                let empty = cx.new(|_| gpui::Empty);
+                Root::new(empty, window, cx)
+            });
+            Self {
+                s,
+                dir: tempfile::tempdir().unwrap(),
+                notices: notices.into(),
+            }
+        }
+
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn open_text(&self, cx: &mut TestAppContext) -> String {
+            cx.update(|cx| self.s.owner.read(cx).text().to_string())
+        }
+
+        fn noticed(&self, cx: &mut TestAppContext) -> usize {
+            cx.update_window(self.notices, |_, window, cx| window.notifications(cx).len())
+                .unwrap()
+        }
+    }
+
+    /// Lets the files written so far count as older than a request made now.
+    fn age() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    /// `foo` at the fourth column of each file's first line becomes `bar`.
+    fn renaming(paths: &[&Path]) -> WorkspaceEdit {
+        let edit = TextEdit {
+            range: Range::new(Position::new(0, 3), Position::new(0, 6)),
+            new_text: "bar".into(),
+        };
+        let edits = |path: &&Path| TextDocumentEdit {
+            text_document: OptionalVersionedTextDocumentIdentifier {
+                uri: path_to_uri(path).unwrap(),
+                version: None,
+            },
+            edits: vec![OneOf::Left(edit.clone())],
+        };
+        WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Edits(paths.iter().map(edits).collect())),
+            ..Default::default()
+        }
+    }
+
+    fn rename(paths: &[&Path], baseline: Baseline, cx: &mut TestAppContext) -> Task<Outcome> {
+        let baseline = Baseline {
+            old_name: Some("foo".into()),
+            ..baseline
+        };
+        cx.update(|cx| apply_workspace_edit(renaming(paths), Encoding::Utf16, baseline, cx))
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[gpui::test]
+    async fn open_and_closed_files_are_edited_together(cx: &mut TestAppContext) {
+        let p = Project::new(cx);
+        let a = p.file("a.rs", "\u{feff}fn foo() {}\r\n");
+        let b = p.file("b.rs", "fn foo() {}\n");
+        age();
+        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let outcome = rename(&[&a, &p.s.path, &b], baseline, cx).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(read(&a), "\u{feff}fn bar() {}\r\n");
+        assert_eq!(read(&b), "fn bar() {}\n");
+        assert_eq!(p.open_text(cx), "fn bar() {}\n");
+    }
+
+    /// A script stays executable, and the other names of a file see the change.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn a_closed_file_is_written_as_the_editor_saves_one(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let p = Project::new(cx);
+        let script = p.file("script", "fn foo() {}\n");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = p.file("shared.rs", "fn foo() {}\n");
+        let other_name = p.dir.path().join("other.rs");
+        std::fs::hard_link(&shared, &other_name).unwrap();
+        let real = p.file("real.rs", "fn foo() {}\n");
+        let link = p.dir.path().join("link.rs");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        age();
+
+        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        // The server knows one file by two names.
+        let outcome = rename(&[&script, &shared, &link, &real], baseline, cx).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(
+            (read(&script).as_str(), mode & 0o777),
+            ("fn bar() {}\n", 0o755)
+        );
+        assert_eq!(read(&other_name), "fn bar() {}\n");
+        assert_eq!(read(&real), "fn bar() {}\n");
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+    }
+
+    /// One closed file is not as the server took it, or cannot be written, and
+    /// neither the buffer nor the other closed files are touched.
+    #[gpui::test]
+    async fn one_file_that_does_not_fit_stops_the_whole_edit(cx: &mut TestAppContext) {
+        let p = Project::new(cx);
+        let good = p.file("good.rs", "fn foo() {}\n");
+        let bad = p.file("bad.rs", "fn foo() {}\n");
+        let files = [good.as_path(), &p.s.path, &bad];
+        let real_bad = bad.canonicalize().unwrap();
+        let untouched = |cx: &mut TestAppContext| {
+            assert_eq!(read(&good), "fn foo() {}\n");
+            assert_eq!(p.open_text(cx), "fn foo() {}\n");
+        };
+
+        // Written after the request went out, with the old name still in place.
+        age();
+        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        p.file("bad.rs", "fn foo() { agent }\n");
+        let outcome = rename(&files, baseline, cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Changed(f)) if *f == real_bad),
+            "{outcome:?}"
+        );
+        assert_eq!(read(&bad), "fn foo() { agent }\n");
+        untouched(cx);
+
+        // Written before, and the server had not noticed.
+        p.file("bad.rs", "// agent\nfn foo() {}\n");
+        age();
+        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let outcome = rename(&files, baseline, cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Mismatch(f)) if *f == real_bad),
+            "{outcome:?}"
+        );
+        assert_eq!(read(&bad), "// agent\nfn foo() {}\n");
+        untouched(cx);
+
+        // Neither: it is protected.
+        p.file("bad.rs", "fn foo() {}\n");
+        let mut permissions = std::fs::metadata(&bad).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&bad, permissions).unwrap();
+        age();
+        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let outcome = rename(&files, baseline, cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Io(f, _)) if *f == real_bad),
+            "{outcome:?}"
+        );
+        assert_eq!(read(&bad), "fn foo() {}\n");
+        untouched(cx);
+
+        // Not text tty7 can put back as it was.
+        let latin = p.dir.path().join("latin.rs");
+        std::fs::write(&latin, b"fn foo() {} // caf\xe9\n").unwrap();
+        age();
+        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let outcome = rename(&[&good, &latin], baseline, cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::NotUtf8(_))),
+            "{outcome:?}"
+        );
+        untouched(cx);
+    }
+
+    /// The buffers are looked at once more after the closed files were read.
+    #[gpui::test]
+    fn buffers_are_not_edited_if_one_changed_while_files_were_read(cx: &mut TestAppContext) {
+        let p = Project::new(cx);
+        let paths = [p.s.path.clone()];
+        cx.update(|cx| {
+            let texts = LspStore::texts_of(&paths, cx);
+            let files = workspace_edit_files(renaming(&[&p.s.path])).unwrap();
+            let open = apply::targets(files, &paths.iter().cloned().collect()).unwrap();
+            let edit =
+                |texts: &_, cx: &mut App| edit_buffers(&open, &paths, texts, Encoding::Utf16, cx);
+            let typed = HashMap::from([(paths[0].clone(), Rope::from("fn foo() {"))]);
+            assert!(matches!(edit(&typed, cx), Err(Refusal::Changed(_))));
+            assert_eq!(p.s.owner.read(cx).text().to_string(), "fn foo() {}\n");
+            edit(&texts, cx).unwrap();
+            assert_eq!(p.s.owner.read(cx).text().to_string(), "fn bar() {}\n");
+        });
+    }
+
+    #[test]
+    fn a_write_that_fails_midway_says_which_files_were_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let planned = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "old").unwrap();
+            Planned {
+                path,
+                old: "old".into(),
+                new: "new".into(),
+            }
+        };
+        let as_it_was = || Planned {
+            new: "old".into(),
+            ..planned("same")
+        };
+        let all = || vec![planned("a"), planned("b"), as_it_was(), planned("c")];
+        let path = |name: &str| dir.path().join(name);
+        let open = vec![path("open")];
+
+        assert!(matches!(write_planned(all(), Vec::new()), Outcome::Applied));
+        assert_eq!(read(&path("c")), "new");
+
+        let files = all();
+        std::fs::write(path("b"), "agent").unwrap();
+        let outcome = write_planned(files, open.clone());
+        let Outcome::Partly {
+            changed,
+            unchanged,
+            why: Refusal::Changed(why),
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(changed, [path("open"), path("a")]);
+        assert_eq!(unchanged, [path("b"), path("c")]);
+        assert_eq!(why, path("b"));
+        assert_eq!(read(&path("a")), "new");
+        assert_eq!(read(&path("b")), "agent");
+        assert_eq!(read(&path("c")), "old");
+
+        let files = all();
+        std::fs::remove_file(path("a")).unwrap();
+        let outcome = write_planned(files, Vec::new());
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Io(f, _)) if *f == path("a")),
+            "nothing had been changed: {outcome:?}"
+        );
+        assert!(!path("a").exists());
+        assert_eq!(read(&path("b")), "old");
+    }
+
+    /// Runs what is pending, on this thread and the ones for files, until
+    /// `done` has something.
+    fn wait<T>(
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&mut TestAppContext) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            if let Some(value) = done(cx) {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "it never came");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The server asks for `edit` itself; what it is answered.
+    fn applied(p: &mut Project, edit: WorkspaceEdit, cx: &mut TestAppContext) -> Value {
+        let request = ServerEvent::Request {
+            id: json!(7),
+            method: "workspace/applyEdit".into(),
+            params: json!({ "edit": edit }),
+        };
+        cx.update(|cx| {
+            LspStore::update(cx, |store, cx| {
+                store.handle_event(&harness::key(), 1, request, cx)
+            })
+        });
+        let answered = std::thread::scope(|scope| {
+            let server = &mut p.s.server;
+            let answer = scope.spawn(move || {
+                loop {
+                    let message = server.next();
+                    if message["id"] == 7 {
+                        return message;
+                    }
+                }
+            });
+            wait(cx, |_| answer.is_finished().then_some(()));
+            answer.join().unwrap()
+        });
+        cx.run_until_parked();
+        answered["result"].clone()
+    }
+
+    #[gpui::test]
+    fn a_server_is_told_whether_its_edit_was_made(cx: &mut TestAppContext) {
+        crate::ui::i18n::set_locale("en");
+        let mut p = Project::new(cx);
+        let open = p.s.path.clone();
+        let a = p.file("a.rs", "fn foo() {}\n");
+        let b = p.file("b.rs", "fn foo() {}\n");
+        age();
+        let answer = applied(&mut p, renaming(&[&open, &a]), cx);
+        assert_eq!(answer, json!({ "applied": true }));
+        assert_eq!(read(&a), "fn bar() {}\n");
+        assert_eq!(p.noticed(cx), 0);
+
+        let c = p.file("c.rs", "fn\n");
+        age();
+        let answer = applied(&mut p, renaming(&[&b, &c]), cx);
+        assert_eq!(answer["applied"], false);
+        let why = answer["failureReason"].as_str().unwrap();
+        assert!(why.contains("c.rs is not what"), "{why}");
+        assert_eq!(read(&b), "fn foo() {}\n");
+        assert_eq!(p.noticed(cx), 1, "and so is the user");
+    }
+
+    /// The text the server had when it worked out the edit is not the one it
+    /// has been sent since.
+    #[gpui::test]
+    fn an_edit_for_an_older_version_of_an_open_file_is_not_made(cx: &mut TestAppContext) {
+        let mut p = Project::new(cx);
+        let open = p.s.path.clone();
+        let text = Rope::from("fn foo() {}\n// typed\n");
+        p.s.window
+            .update(cx, |state, window, cx| {
+                state.set_value(text.to_string(), window, cx)
+            })
+            .unwrap();
+        cx.update(|cx| LspStore::update(cx, |store, _| store.flush_text(&open, &text)));
+
+        let version = |version| {
+            let mut edit = renaming(&[&open]);
+            let Some(DocumentChanges::Edits(edits)) = &mut edit.document_changes else {
+                unreachable!()
+            };
+            edits[0].text_document.version = Some(version);
+            edit
+        };
+        assert_eq!(applied(&mut p, version(0), cx)["applied"], false);
+        assert_eq!(p.open_text(cx), text.to_string());
+        assert_eq!(applied(&mut p, version(1), cx)["applied"], true);
+        assert_eq!(p.open_text(cx), "fn bar() {}\n// typed\n");
+    }
+
+    /// typescript-language-server makes the file it moves code to, empty, and
+    /// then asks for the code to be put there.
+    #[gpui::test]
+    fn an_edit_can_fill_a_file_the_server_just_made(cx: &mut TestAppContext) {
+        let mut p = Project::new(cx);
+        let made = p.file("made.ts", "");
+        let mut edit = renaming(&[&made]);
+        let Some(DocumentChanges::Edits(edits)) = &mut edit.document_changes else {
+            unreachable!()
+        };
+        edits[0].edits = vec![OneOf::Left(TextEdit {
+            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+            new_text: "export {};\n".into(),
+        })];
+        assert_eq!(applied(&mut p, edit, cx), json!({ "applied": true }));
+        assert_eq!(read(&made), "export {};\n");
+    }
+
+    /// Fills the menu of code actions with `action`, picks it after
+    /// `meanwhile`, and says when it is done with.
+    fn pick(
+        p: &mut Project,
+        action: Value,
+        meanwhile: impl FnOnce(),
+        cx: &mut TestAppContext,
+    ) -> Rc<std::cell::Cell<bool>> {
+        cx.update(|cx| {
+            let store = cx.global_mut::<LspStore>();
+            let server = store.servers.get_mut(&harness::key()).unwrap();
+            server.caps = Rc::new(ServerCapabilities {
+                code_action_provider: Some(lsp_types::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            });
+            providers::install(&p.s.owner, &p.s.path, WeakEntity::new_invalid(), cx);
+        });
+        let owner = p.s.owner.clone();
+        let provider = cx.update(|cx| owner.read(cx).lsp.code_action_providers[0].clone());
+        let menu = cx
+            .update_window(p.s.window.into(), |_, window, cx| {
+                provider.code_actions(owner.clone(), 0..0, window, cx)
+            })
+            .unwrap();
+        let asked = p.s.server.next();
+        assert_eq!(asked["method"], "textDocument/codeAction");
+        p.s.server.answer(&asked, json!([action]));
+        let slot = Rc::new(std::cell::RefCell::new(None));
+        let filled = slot.clone();
+        cx.spawn(async move |_| *filled.borrow_mut() = Some(menu.await.unwrap()))
+            .detach();
+        let action = wait(cx, |_| slot.borrow_mut().take()).remove(0);
+
+        meanwhile();
+        let picked = cx
+            .update_window(p.s.window.into(), |_, window, cx| {
+                // As the menu does it: inside the buffer's own update.
+                owner.update(cx, |_, cx| {
+                    provider.perform_code_action(cx.entity(), action, true, window, cx)
+                })
+            })
+            .unwrap();
+        let done = Rc::new(std::cell::Cell::new(false));
+        let flag = done.clone();
+        cx.spawn(async move |_| {
+            let _ = picked.await;
+            flag.set(true);
+        })
+        .detach();
+        done
+    }
+
+    /// An action is measured against the moment its menu was filled, however
+    /// long that stays open.
+    #[gpui::test]
+    fn an_action_from_an_old_menu_leaves_a_file_changed_since(cx: &mut TestAppContext) {
+        let mut p = Project::new(cx);
+        let closed = p.file("closed.rs", "fn foo() {}\n");
+        let agent = || std::fs::write(&closed, "fn foo() { agent }\n").unwrap();
+        let fix = json!({ "title": "Fix", "edit": renaming(&[&closed]) });
+
+        age();
+        let done = pick(&mut p, fix.clone(), agent, cx);
+        wait(cx, |_| done.get().then_some(()));
+        assert_eq!(read(&closed), "fn foo() { agent }\n");
+        assert_eq!(p.noticed(cx), 1);
+
+        age();
+        let done = pick(&mut p, fix, || {}, cx);
+        wait(cx, |_| done.get().then_some(()));
+        assert_eq!(read(&closed), "fn bar() { agent }\n");
+        assert_eq!(p.noticed(cx), 1);
+    }
+
+    /// So is the edit a server asks for to carry out an action that is a
+    /// command.
+    #[gpui::test]
+    fn a_command_from_an_old_menu_leaves_a_file_changed_since(cx: &mut TestAppContext) {
+        let mut p = Project::new(cx);
+        let closed = p.file("closed.rs", "fn foo() {}\n");
+        let agent = || std::fs::write(&closed, "fn foo() { agent }\n").unwrap();
+        let fix = json!({ "title": "Fix", "command": { "title": "Fix", "command": "fix" } });
+
+        for (meanwhile, applies) in [(&agent as &dyn Fn(), false), (&|| {}, true)] {
+            age();
+            let done = pick(&mut p, fix.clone(), meanwhile, cx);
+            cx.run_until_parked();
+            let asked = p.s.server.next();
+            assert_eq!(asked["method"], "workspace/executeCommand");
+            // Long after the file was written.
+            age();
+            let answer = applied(&mut p, renaming(&[&closed]), cx);
+            assert_eq!(answer["applied"], applies);
+            p.s.server.answer(&asked, Value::Null);
+            wait(cx, |_| done.get().then_some(()));
+            assert_eq!(p.noticed(cx), 1);
+        }
+        assert_eq!(read(&closed), "fn bar() { agent }\n");
+    }
+
+    /// F2 in the real editor: the name that was under the cursor is what has to
+    /// be found in the closed file.
+    #[gpui::test]
+    fn a_rename_from_the_editor_checks_for_the_old_name(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
+        // The server is the test's own.
+        vcx.update(|_, cx| {
+            cx.global_mut::<crate::core::config::Config>().editor_lsp = false;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (open, closed) = (root.join("open.rs"), root.join("closed.rs"));
+        std::fs::write(&open, "fn foo() {}\n").unwrap();
+        std::fs::write(&closed, "fn fob() {}\n").unwrap();
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_file_in_editor(&open, window, cx)
+        });
+        let file = wait(&mut vcx, |cx| {
+            app.read_with(cx, |app, _| app.editor_local_files().pop())
+        });
+        let window = vcx.update(|window, _| window.window_handle());
+        let mut server = harness::serve(&file.input, window, &open, &mut vcx);
+
+        let mut rename = |vcx: &mut VisualTestContext| {
+            age();
+            app.update_in(vcx, |app, window, cx| {
+                app.lsp_rename(file.id, 4, "bar".into(), window, cx)
+            });
+            let asked = server.next();
+            assert_eq!(asked["method"], "textDocument/rename");
+            server.answer(&asked, json!(renaming(&[&open, &closed])));
+        };
+        rename(&mut vcx);
+        wait(&mut vcx, |cx| {
+            let shown = cx.update_window(window, |_, window, cx| window.notifications(cx).len());
+            (shown.unwrap() == 1).then_some(())
+        });
+        assert_eq!(read(&closed), "fn fob() {}\n");
+        let text = |cx: &mut TestAppContext| cx.update(|cx| file.input.read(cx).text().to_string());
+        assert_eq!(text(&mut vcx), "fn foo() {}\n");
+
+        std::fs::write(&closed, "fn foo() {}\n").unwrap();
+        rename(&mut vcx);
+        wait(&mut vcx, |_| {
+            (read(&closed) == "fn bar() {}\n").then_some(())
+        });
+        assert_eq!(text(&mut vcx), "fn bar() {}\n");
+
+        // With its window closed before the answer, another one says so.
+        std::fs::write(&closed, "fn fob() {}\n").unwrap();
+        let other = vcx.cx.add_window(|window, cx| {
+            let empty = cx.new(|_| gpui::Empty);
+            Root::new(empty, window, cx)
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.lsp_rename(file.id, 4, "baz".into(), window, cx);
+            window.remove_window();
+        });
+        let asked = loop {
+            let asked = server.next();
+            if asked["method"] == "textDocument/rename" {
+                break asked;
+            }
+        };
+        server.answer(&asked, json!(renaming(&[&closed])));
+        wait(&mut vcx, |cx| {
+            let shown =
+                cx.update_window(other.into(), |_, window, cx| window.notifications(cx).len());
+            (shown.unwrap() == 1).then_some(())
+        });
+        assert_eq!(read(&closed), "fn fob() {}\n");
+    }
 }
