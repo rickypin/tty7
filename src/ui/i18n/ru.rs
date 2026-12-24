@@ -801,7 +801,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsRestoreLastLayout => "Восстанавливать расположение",
         L10nKey::SettingsRestoreLastLayoutDesc => {
-            "Открывать вкладки, панели и папки прошлого сеанса."
+            "Открывать вкладки, панели и папки прошлого сеанса. Если выключено, tty7 начинает с новой рабочей области, а запущенные сеансы работают дальше: их список — в «Сменить рабочую область»."
         }
         L10nKey::SettingsShowTrayIcon => "Значок в трее",
         L10nKey::SettingsShowTrayIconDesc => {
