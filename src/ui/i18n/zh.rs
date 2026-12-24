@@ -1980,6 +1980,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AppWorktreeRemovedSnapshot => "它最后的状态在 {ref}",
         L10nKey::AppControlCharacterNotTyped => "未输入到 shell：文本中含有控制字符，例如制表符",
+        L10nKey::AppControlCharactersLeftOut => "粘贴时去掉了 {n} 个控制字符",
         L10nKey::AppPaneNoCodingAgent => "此窗格未运行编码 agent",
         L10nKey::AppForkNoCommand => "tty7 没有用于 {name} 的 fork 命令",
         L10nKey::AppForkLocalOnly => "无法在 SSH 或 WSL 会话里 fork {name} 会话",

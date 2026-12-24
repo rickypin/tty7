@@ -2139,6 +2139,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppControlCharacterNotTyped => {
             "Not typed into the shell: the text has a control character in it, such as a tab"
         }
+        L10nKey::AppControlCharactersLeftOut => "Control characters left out of the paste: {n}",
         L10nKey::AppPaneNoCodingAgent => "This pane isn't running a coding agent",
         L10nKey::AppForkNoCommand => "tty7 has no fork command for {name}",
         L10nKey::AppForkLocalOnly => {

@@ -60,6 +60,7 @@ use self::servers::ServerSpec;
 use crate::core::lsp_projects::{self, Answer};
 use crate::ui::host_ops::off_thread;
 use crate::ui::i18n::{L10nKey, t};
+use crate::ui::links;
 use crate::ui::path_display::local_home;
 
 pub(crate) use self::editor::LspBuffer;
@@ -1143,7 +1144,11 @@ impl LspStore {
         input.update(cx, |state, cx| {
             let text = state.text().clone();
             if !stale && sent.as_ref() == Some(&text) {
-                let mapped = convert::diagnostics_to_editor(&text, &diagnostics, encoding);
+                let mut mapped = convert::diagnostics_to_editor(&text, &diagnostics, encoding);
+                // The popover on an underline draws the message as Markdown.
+                for d in &mut mapped {
+                    d.message = links::web_links_only_cached(&d.message).to_string();
+                }
                 if let Some(set) = state.diagnostics_mut() {
                     set.replace_all(&text, mapped);
                 }

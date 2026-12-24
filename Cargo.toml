@@ -91,6 +91,13 @@ percent-encoding = "2"
 # The code editor's language-server client (`ui::lsp`). The same version
 # gpui-component's LSP hooks take their types from.
 lsp-types = { version = "0.97.0", features = ["proposed"] }
+# What a link in Markdown opens (`ui::links`), read with the parsers that
+# gpui-component's text view draws it with, the HTML in it included: others
+# could read a link where the view reads none, and the other way round. Already
+# in the tree via gpui-component, so these pin no new code.
+markdown = "1"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
 
 # The code editor's file loading and saving (`ui::editor_text`). `encoding_rs`
 # decodes legacy-encoded text (GB18030, Windows-1252) and writes it back in the

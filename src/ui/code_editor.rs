@@ -2491,7 +2491,12 @@ impl Tty7App {
 
     /// Types `@path` into the running agent's prompt, with the selected
     /// lines after it when there are any.
-    fn editor_attach_to_agent(&mut self, id: BufferId, cx: &mut Context<Self>) {
+    fn editor_attach_to_agent(
+        &mut self,
+        id: BufferId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(f) = self.buffer(id).filter(|f| f.untitled.is_none()) else {
             return;
         };
@@ -2502,7 +2507,7 @@ impl Tty7App {
             None => String::new(),
         };
         let path = f.path.clone();
-        self.attach_path_to_agent(&path, &suffix, cx);
+        self.attach_path_to_agent(&path, &suffix, window, cx);
     }
 
     /// Right-click in the text. Edits dispatch to the editor itself, so each
@@ -2529,8 +2534,9 @@ impl Tty7App {
                 .item(
                     PopupMenuItem::new(t(L10nKey::FileTreeContextAttachAgent)).on_click({
                         let app = app.clone();
-                        move |_, _window, cx| {
-                            let _ = app.update(cx, |this, cx| this.editor_attach_to_agent(id, cx));
+                        move |_, window, cx| {
+                            let _ = app
+                                .update(cx, |this, cx| this.editor_attach_to_agent(id, window, cx));
                         }
                     }),
                 )
@@ -3534,6 +3540,7 @@ impl Tty7App {
             None => self.render_editor_empty(cx).into_any_element(),
             Some(f) if f.preview => {
                 let markdown = f.input.read(cx).text().to_string();
+                let markdown = crate::ui::links::web_links_only_cached(&markdown);
                 let scroll = f.preview_scroll.clone();
                 // The bar's wrapper takes its height from `flex_1`, so it needs
                 // a column with a definite height to grow inside — hand it one

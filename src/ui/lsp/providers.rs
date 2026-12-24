@@ -30,6 +30,7 @@ use super::rpc::ResponseError;
 use super::{DocContext, Freshen, LspStore};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t};
+use crate::ui::links;
 
 /// The most completion items handed to the menu. A server asked at the top
 /// of a file can offer thousands; the menu filters as you type, and the
@@ -236,6 +237,7 @@ pub(crate) fn completion_to_editor(
     item.additional_text_edits = item
         .additional_text_edits
         .map(|edits| additional_edits_to_editor(edits, text, encoding));
+    item.documentation = item.documentation.map(documentation_to_editor);
     item
 }
 
@@ -265,7 +267,10 @@ pub(crate) fn merge_resolved(
     text: &Rope,
     encoding: Encoding,
 ) -> lsp_types::CompletionItem {
-    item.documentation = resolved.documentation.or(item.documentation);
+    item.documentation = resolved
+        .documentation
+        .map(documentation_to_editor)
+        .or(item.documentation);
     item.detail = resolved.detail.or(item.detail);
     item.command = resolved.command.or(item.command);
     item.additional_text_edits = Some(
@@ -314,7 +319,7 @@ impl HoverProvider for LspProvider {
             hover.range = hover
                 .range
                 .map(|r| convert::range_to_editor(&text, r, encoding));
-            hover.contents = fence_language_strings(hover.contents);
+            hover.contents = hover_to_editor(hover.contents);
             Ok(Some(hover))
         })
     }
@@ -333,21 +338,31 @@ fn hover_is_empty(contents: &lsp_types::HoverContents) -> bool {
     }
 }
 
-/// The popover renders Markdown and shows a bare `{ language, value }` pair as
-/// plain text; as a fenced block it gets its code styling.
-fn fence_language_strings(contents: lsp_types::HoverContents) -> lsp_types::HoverContents {
+/// A hover's text as the popover can draw it. All of it is Markdown there: the
+/// parts of an array are read as one text, so they are put together here, and a
+/// `{ language, value }` pair gets its code styling as a fenced block.
+fn hover_to_editor(contents: lsp_types::HoverContents) -> lsp_types::HoverContents {
     use lsp_types::{HoverContents, MarkedString};
-    let fence = |m: MarkedString| match m {
-        MarkedString::LanguageString(l) => {
-            MarkedString::String(format!("```{}\n{}\n```", l.language, l.value))
-        }
-        other => other,
+    let markdown = |m: MarkedString| match m {
+        MarkedString::String(s) => s,
+        MarkedString::LanguageString(l) => format!("```{}\n{}\n```", l.language, l.value),
     };
-    match contents {
-        HoverContents::Scalar(m) => HoverContents::Scalar(fence(m)),
-        HoverContents::Array(a) => HoverContents::Array(a.into_iter().map(fence).collect()),
-        markup => markup,
-    }
+    let text = match contents {
+        HoverContents::Scalar(m) => markdown(m),
+        HoverContents::Array(a) => a.into_iter().map(markdown).collect::<Vec<_>>().join("\n\n"),
+        HoverContents::Markup(m) => m.value,
+    };
+    HoverContents::Scalar(MarkedString::String(links::web_links_only(&text)))
+}
+
+/// A completion's documentation, which the menu draws as Markdown whatever the
+/// server says it is, and only the first line of where there is little room.
+fn documentation_to_editor(doc: lsp_types::Documentation) -> lsp_types::Documentation {
+    let text = match doc {
+        lsp_types::Documentation::String(s) => s,
+        lsp_types::Documentation::MarkupContent(m) => m.value,
+    };
+    lsp_types::Documentation::String(links::web_links_only_cut(&text))
 }
 
 impl DefinitionProvider for LspProvider {
@@ -656,11 +671,67 @@ mod tests {
             },
         ));
         let lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(s)) =
-            fence_language_strings(contents)
+            hover_to_editor(contents)
         else {
             panic!("expected a markdown string");
         };
         assert_eq!(s, "```rust\nfn main()\n```");
         assert!(hover_is_empty(&lsp_types::HoverContents::Array(vec![])));
+    }
+
+    #[test]
+    fn a_link_in_a_hover_leads_to_the_web_or_nowhere() {
+        use lsp_types::{HoverContents, MarkedString, MarkupContent, MarkupKind};
+        let shown = |contents| match hover_to_editor(contents) {
+            HoverContents::Scalar(MarkedString::String(s)) => s,
+            other => panic!("expected a markdown string, got {other:?}"),
+        };
+        let text = |s: &str| MarkedString::String(s.into());
+        assert_eq!(
+            shown(HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: "[a](https://example.com) [b](ssh:x)".into(),
+            })),
+            "[a](https://example.com) [b](#) `ssh:x`"
+        );
+        // One text in the popover: the second part ends the first one's code.
+        assert_eq!(
+            shown(HoverContents::Array(vec![
+                text("```"),
+                text("```\n[b](ssh:x)\n```"),
+            ])),
+            "```\n\n```\n[b](#) `ssh:x`\n```"
+        );
+    }
+
+    #[test]
+    fn a_link_in_a_completions_documentation_leads_to_the_web_or_nowhere() {
+        use lsp_types::Documentation;
+        let documented = |doc: &str| CompletionItem {
+            documentation: Some(Documentation::String(doc.into())),
+            ..Default::default()
+        };
+        let shown = |item: CompletionItem| match item.documentation {
+            Some(Documentation::String(s)) => s,
+            other => panic!("expected a string, got {other:?}"),
+        };
+        let text = Rope::from("");
+        let enc = Encoding::Utf16;
+        let to_editor = |doc| shown(completion_to_editor(documented(doc), &text, enc));
+        assert_eq!(to_editor("Opens [b](ssh:x)."), "Opens [b](#) `ssh:x`.");
+        assert_eq!(
+            shown(merge_resolved(
+                CompletionItem::default(),
+                documented("[b](ssh:x)"),
+                &text,
+                enc
+            )),
+            "[b](#) `ssh:x`"
+        );
+        // Code as a whole, and a link to the menu that has room for one line.
+        assert_eq!(
+            to_editor("`a [b](ssh:x)\nc`"),
+            "```\n`a [b](ssh:x)\nc`\n```"
+        );
     }
 }

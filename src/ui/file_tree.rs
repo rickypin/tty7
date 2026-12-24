@@ -1940,8 +1940,7 @@ impl Tty7App {
         else {
             return;
         };
-        if dir.to_string_lossy().contains(char::is_control) {
-            window.push_notification(t(L10nKey::AppControlCharacterNotTyped), cx);
+        if refuses_name(dir, window, cx) {
             return;
         }
         let program = leaf.read(cx).shell_spec().map(|spec| spec.program);
@@ -1950,8 +1949,30 @@ impl Tty7App {
         self.focus_active(window, cx);
     }
 
-    fn file_tree_attach_to_agent(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.attach_path_to_agent(path, "", cx);
+    fn file_tree_insert_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(leaf) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.pane.focused_or_first(window, cx))
+        else {
+            return;
+        };
+        if refuses_name(path, window, cx) {
+            return;
+        }
+        leaf.update(cx, |view, cx| {
+            let program = view.shell_spec().map(|spec| spec.program);
+            view.paste(shell_quote_for(path, program.as_deref()), cx);
+        });
+    }
+
+    fn file_tree_attach_to_agent(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_path_to_agent(path, "", window, cx);
     }
 
     /// Types `@path` into the running agent's prompt, relative to the tree's
@@ -1961,6 +1982,7 @@ impl Tty7App {
         &mut self,
         path: &Path,
         suffix: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(target) = self.agent_target_leaf(cx) else {
@@ -1970,6 +1992,9 @@ impl Tty7App {
         let rel = self
             .path_under_tree_root(path)
             .unwrap_or_else(|| path.to_path_buf());
+        if refuses_name(&rel, window, cx) {
+            return;
+        }
         target.update(cx, |view, cx| {
             view.paste(format!("@{}{suffix} ", rel.display()), cx);
         });
@@ -1984,6 +2009,17 @@ impl Tty7App {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
     }
+}
+
+/// Whether `path` holds a control character, and is then not to be typed or
+/// pasted (see `TerminalView::refuses_name`). The window says so: the pane it was
+/// meant for may be on another tab.
+fn refuses_name(path: &Path, window: &mut Window, cx: &mut App) -> bool {
+    let refused = path.to_string_lossy().contains(char::is_control);
+    if refused {
+        window.push_notification(t(L10nKey::AppControlCharacterNotTyped), cx);
+    }
+    refused
 }
 
 #[derive(Clone, Copy)]
@@ -2649,16 +2685,7 @@ impl Tty7App {
                     let p = p.clone();
                     move |_, window, cx| {
                         let _ = app.update(cx, |this, cx| {
-                            if let Some(leaf) = this
-                                .tabs
-                                .get(this.active)
-                                .and_then(|t| t.pane.focused_or_first(window, cx))
-                            {
-                                leaf.update(cx, |view, cx| {
-                                    let program = view.shell_spec().map(|spec| spec.program);
-                                    view.paste(shell_quote_for(&p, program.as_deref()), cx);
-                                });
-                            }
+                            this.file_tree_insert_path(&p, window, cx);
                         });
                     }
                 }),
@@ -2667,8 +2694,10 @@ impl Tty7App {
                 PopupMenuItem::new(t(L10nKey::FileTreeContextAttachAgent)).on_click({
                     let app = app.clone();
                     let p = p.clone();
-                    move |_, _window, cx| {
-                        let _ = app.update(cx, |this, cx| this.file_tree_attach_to_agent(&p, cx));
+                    move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.file_tree_attach_to_agent(&p, window, cx)
+                        });
                     }
                 }),
             )
@@ -4059,6 +4088,43 @@ mod render_idle_gpui_tests {
             }
         };
         assert_eq!(String::from_utf8_lossy(&typed), "cd /plain\r");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same for a name that is pasted: a program that has not switched
+    /// bracketed paste on takes a break in one for Enter.
+    #[gpui::test]
+    fn a_name_with_a_control_character_is_not_inserted_or_attached(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let root = scratch("insert-path");
+        let (app, mut vcx, mut pane) = files_panel_on(cx, &root);
+        DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Claude))
+            .encode(&mut pane)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.update_in(&mut vcx, |app, _, cx| app.agent_target_leaf(cx).is_none()) {
+            assert!(std::time::Instant::now() < deadline, "no agent in the pane");
+            vcx.background_executor.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.update_in(&mut vcx, |app, window, cx| {
+            for name in ["a\u{3}b", "a\tb", "a\nb"] {
+                app.file_tree_insert_path(&root.join(name), window, cx);
+                app.file_tree_attach_to_agent(&root.join(name), window, cx);
+            }
+            assert_eq!(window.notifications(cx).len(), 6, "each says why");
+            app.file_tree_insert_path(Path::new("/plain"), window, cx);
+            app.file_tree_attach_to_agent(&root.join("b.rs"), window, cx);
+        });
+        pane.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut typed = String::new();
+        while !typed.ends_with("b.rs ") {
+            if let ClientMsg::Input(bytes) = ClientMsg::read(&mut pane).expect("the good names") {
+                typed.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        assert_eq!(typed, "/plain@b.rs ");
         let _ = std::fs::remove_dir_all(&root);
     }
 
