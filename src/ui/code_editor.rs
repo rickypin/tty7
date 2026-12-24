@@ -1877,8 +1877,8 @@ impl Tty7App {
             cx,
             move |h| write_checked(h, &target, &bytes, expect),
             move |app, outcome: SaveOutcome, window, cx| {
-                let moved =
-                    !matches!(outcome, SaveOutcome::Saved(_)) && app.editor_host_moved(id, host_id);
+                let moved = !matches!(outcome, SaveOutcome::Saved(_))
+                    && app.editor_host_moved(id, host_id, cx);
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
@@ -2310,6 +2310,23 @@ impl Tty7App {
                         if app.buffer(id).is_none_or(|f| f.save_seq != seq) {
                             return;
                         }
+                        let kind = BarKind::SaveAs { id, then_close };
+                        let typed = path.display().to_string();
+                        // Asked again over the connection the file is on now.
+                        // Even an answer may have been about another server,
+                        // which got the number of the old pane. The bar is
+                        // answered already, so it leaves the one that is up
+                        // and the focus alone.
+                        if app.editor_host_moved(id, host_id, cx) {
+                            let (up, focused) = (app.editor.bar.take(), window.focused(cx));
+                            app.editor_open_bar(kind, typed, window, cx);
+                            app.editor_submit_bar(window, cx);
+                            app.editor.bar = up;
+                            if let Some(focused) = focused {
+                                window.focus(&focused, cx);
+                            }
+                            return;
+                        }
                         let exists = match exists {
                             Ok(exists) => exists,
                             // Not known, so nothing is written: there may be a
@@ -2319,27 +2336,14 @@ impl Tty7App {
                                 let Some(name) = app.buffer(id).map(OpenFile::label) else {
                                     return;
                                 };
-                                let moved = app.editor_host_moved(id, host_id);
                                 let in_front = app.code_panel_visible()
                                     && app.active_buffer().is_some_and(|f| f.id() == id);
-                                if app.editor.bar.is_some() || !(moved || in_front) {
+                                if app.editor.bar.is_some() || !in_front {
                                     // Not in place of another one, nor over
                                     // another file.
                                     app.editor_saves_failed(id);
                                 } else {
-                                    let kind = BarKind::SaveAs { id, then_close };
-                                    let typed = path.display().to_string();
-                                    let focused = window.focused(cx);
                                     app.editor_open_bar(kind, typed, window, cx);
-                                    if moved {
-                                        // Answered already, so it does not
-                                        // take the focus from anything.
-                                        app.editor_submit_bar(window, cx);
-                                        if let Some(focused) = focused {
-                                            window.focus(&focused, cx);
-                                        }
-                                        return;
-                                    }
                                 }
                                 let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &name)]);
                                 HostOps::notify_err(window, cx, &context, &e);
@@ -3095,6 +3099,9 @@ impl Tty7App {
                 if f.reload_seq != seq || f.path != path {
                     return;
                 }
+                // What was typed since was not in view when the banner was
+                // answered.
+                let discard_edits = discard_edits && f.input.read(cx).edit_version() == edits;
                 // Settled with the disk another way since. Saved or kept, this
                 // is too late. Found gone, the file may be back already, with
                 // no event left to say so, and only the disk can tell. That
@@ -3108,13 +3115,13 @@ impl Tty7App {
                 }
                 // The same file, on another connection by now: what the last
                 // one had to say, an error most likely, is not about this one.
-                // What was typed while it kept us waiting was not on the
-                // banner that asked for the file instead.
-                if f.host.id() != host_id {
-                    let discard_edits = discard_edits && f.input.read(cx).edit_version() == edits;
+                if app.editor_host_moved(id, host_id, cx) {
                     app.editor_reload_from_disk(id, discard_edits, window, cx);
                     return;
                 }
+                let Some(f) = app.buffer_mut(id) else {
+                    return;
+                };
                 let (decoded, mtime) = match result {
                     Ok(ok) => ok,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

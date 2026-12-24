@@ -593,6 +593,35 @@ fn reload_on_the_banner_still_replaces_the_edits(cx: &mut TestAppContext) {
     assert!(!file.dirty());
 }
 
+/// Those typed while the file is being read were not in view when it was
+/// asked for: they stay, and the banner asks again.
+#[gpui::test]
+fn reload_on_the_banner_leaves_what_is_typed_after_it(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.paste("mine ");
+    file.disk.write(b"two\n");
+    file.told_of_a_change();
+    file.wait(|app, _| app.active_buffer().unwrap().conflict.is_some());
+    let seen = file.conflict();
+
+    let disk = file.disk.clone();
+    let reading = disk.reading.lock().unwrap();
+    file.click_reload();
+    file.wait(|_, _| disk.reads.load(Ordering::SeqCst) == 2);
+    file.act(&SelectAll);
+    file.paste("mine, later\n");
+    drop(reading);
+    drop(disk);
+    file.settle();
+    assert_eq!(file.text(), "mine, later\n");
+    assert_eq!(file.conflict(), seen);
+
+    file.click_reload();
+    let id = file.id;
+    file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
+    assert_eq!(file.text(), "two\n");
+}
+
 /// A file replaced by deleting it and writing it anew: that it was gone can
 /// land after the reload of the new one was sent for. What it is now decides.
 #[gpui::test]

@@ -163,9 +163,13 @@ impl Tty7App {
     }
 
     /// Whether a file is reached another way by now than through `started`,
-    /// where something asked of it began. A failure from there says nothing
+    /// where something asked of it began. What comes from there says nothing
     /// about the connection the file is on now, so it is asked again.
-    pub(super) fn editor_host_moved(&self, id: BufferId, started: HostId) -> bool {
+    ///
+    /// Moves the files first: an answer can land before the next frame, and
+    /// with it from a server that has just got the number of the old pane.
+    pub(super) fn editor_host_moved(&mut self, id: BufferId, started: HostId, cx: &App) -> bool {
+        self.editor_follow_sftp_panes(cx);
         self.buffer(id).is_some_and(|f| f.host.id() != started)
     }
 
@@ -242,6 +246,9 @@ mod gpui_tests {
 
     const FILE: &str = "/srv/notes.txt";
     const MORE: &str = "/srv/more.txt";
+    /// Not a folder of this computer, whichever system it runs. A path in a
+    /// scratch folder would do for that, but on Windows not for a server.
+    const NOT_HERE: &str = "/tty7-no-such-folder";
 
     /// Servers behind one daemon. A server is known by its host name, and what
     /// a pane reaches is whatever `conns` says it is connected to.
@@ -261,7 +268,8 @@ mod gpui_tests {
         writes: Vec<(u64, String)>,
         /// The kind of operation, and the pane, that is kept waiting.
         hold: Option<(&'static str, u64)>,
-        waiting: bool,
+        /// How many of them are.
+        waiting: usize,
         streams: Vec<transport::Stream>,
     }
 
@@ -293,12 +301,12 @@ mod gpui_tests {
         fn sftp(&self, pane: u64, op: SftpOp) -> DaemonMsg {
             let mut far = self.far();
             if far.hold == Some((kind_of(&op), pane)) {
-                far.waiting = true;
+                far.waiting += 1;
                 far = self
                     .moved
                     .wait_while(far, |far| far.hold.is_some())
                     .unwrap();
-                far.waiting = false;
+                far.waiting -= 1;
             }
             let Some(server) = far.conns.get(&pane).cloned() else {
                 return DaemonMsg::Error(format!("no such pane {pane}"));
@@ -587,8 +595,13 @@ mod gpui_tests {
         }
 
         fn held(&mut self) {
+            self.all_held(1);
+        }
+
+        /// The same, for as many of them at once.
+        fn all_held(&mut self, n: usize) {
             self.wait("nothing was asked of the server", |s| {
-                s.daemon.far().waiting
+                s.daemon.far().waiting == n
             });
         }
 
@@ -925,6 +938,21 @@ mod gpui_tests {
         assert_eq!(s.on_server("db", FILE), "as db has it\n");
     }
 
+    /// What was asked through the pane can be answered before the window has
+    /// been drawn, too.
+    #[gpui::test]
+    fn an_answer_from_a_pane_id_that_came_back_is_told_by_then(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let (id, asked) = (s.id, s.host());
+        s.ssh_tab(1, "db");
+        s.update(|app, _, cx| {
+            assert!(!app.editor_host_moved(id, asked, cx));
+            let restarted = app.tabs.pop().unwrap();
+            app.tabs[0].pane = restarted.pane;
+            assert!(app.editor_host_moved(id, asked, cx));
+        });
+    }
+
     /// Each file's own pane id now leads to the other one's server.
     #[gpui::test]
     fn files_stay_on_their_servers_when_pane_ids_change_places(cx: &mut TestAppContext) {
@@ -1041,7 +1069,7 @@ mod gpui_tests {
         s.close(&ssh);
         s.hold("write", 1);
         s.answer("Save All");
-        s.held();
+        s.all_held(2);
         s.lose(&ssh);
         s.ssh_tab(2, "web");
         s.moved_to(2);
@@ -1133,24 +1161,29 @@ mod gpui_tests {
         assert!(s.dirty());
     }
 
-    /// Nor does asking again take the focus, or need the file in front.
+    /// Asking again needs neither the file in front nor the bar, and takes the
+    /// focus from nothing.
     #[gpui::test]
     fn save_as_asks_again_where_the_old_connection_could_not_tell(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
         let taken = "/srv/taken.txt";
         s.someone_writes("web", taken, "theirs\n");
-        let other = s.open_another();
+        s.open_another();
         s.hold("stat", 1);
         s.save_as(taken);
         s.held();
         s.drop_connection(1);
         s.reconnect_to(spec("web"));
         s.moved_to(11);
-        s.update(|app, window, cx| app.editor_activate(1, window, cx));
+        s.update(|app, window, cx| {
+            app.editor_activate(1, window, cx);
+            app.editor_open_bar(BarKind::GoToLine, "7".into(), window, cx);
+        });
         s.release();
         s.wait("nothing was asked", |s| s.vcx.has_pending_prompt());
+        assert_eq!(s.bar().as_deref(), Some("7"));
         assert!(s.update(|app, window, cx| {
-            let input = app.buffer(other).unwrap().input.read(cx);
+            let input = app.editor.bar.as_ref().unwrap().input.read(cx);
             input.focus_handle(cx).is_focused(window)
         }));
         assert_eq!(s.writes(), []);
@@ -1159,6 +1192,46 @@ mod gpui_tests {
         assert_eq!(s.writes(), [(11, "mine\n".to_string())]);
         assert_eq!(s.on_server("web", taken), "mine\n");
         assert_eq!(s.toasts(), 0);
+    }
+
+    /// The check comes back from `db`, which has the number of the old pane by
+    /// now. The file is `on` one of the two.
+    fn save_as_checked_on_another_server(on: &str, cx: &mut TestAppContext) -> Open {
+        let mut s = Open::new(cx);
+        s.someone_writes(on, "/srv/taken.txt", "theirs\n");
+        s.hold("stat", 1);
+        s.save_as("/srv/taken.txt");
+        s.held();
+        s.restart(&[(2, Some("web"))]);
+        s.daemon.far().conns.insert(1, "db".into());
+        s.moved_to(2);
+        s.release();
+        s
+    }
+
+    #[gpui::test]
+    fn a_path_another_server_calls_free_is_not_written_over(cx: &mut TestAppContext) {
+        let mut s = save_as_checked_on_another_server("web", cx);
+        s.wait("nothing was asked, or it was written over", |s| {
+            s.vcx.has_pending_prompt() || !s.writes().is_empty()
+        });
+        assert_eq!(s.writes(), []);
+        assert_eq!(s.on_server("web", "/srv/taken.txt"), "theirs\n");
+        s.answer("Replace");
+        s.settle();
+        assert_eq!(s.writes(), [(2, "mine\n".to_string())]);
+        assert_eq!(s.toasts(), 0);
+    }
+
+    #[gpui::test]
+    fn a_path_only_another_server_has_a_file_at_is_free(cx: &mut TestAppContext) {
+        let mut s = save_as_checked_on_another_server("db", cx);
+        s.wait("nothing came of it", |s| {
+            s.vcx.has_pending_prompt() || !s.dirty()
+        });
+        assert!(!s.vcx.has_pending_prompt(), "about a file on db");
+        assert_eq!(s.writes(), [(2, "mine\n".to_string())]);
+        assert_eq!(s.on_server("db", "/srv/taken.txt"), "theirs\n");
     }
 
     #[gpui::test]
@@ -1254,8 +1327,7 @@ mod gpui_tests {
     fn a_reload_from_the_server_does_not_reach_the_same_path_here(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
         let id = s.id;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gone").join("notes.txt");
+        let path = PathBuf::from(format!("{NOT_HERE}/notes.txt"));
         s.update(|app, _, _| app.buffer_mut(id).unwrap().path = path.clone());
         s.hold("stat", 1);
         s.update(|app, window, cx| app.editor_reload_from_disk(id, true, window, cx));
@@ -1277,9 +1349,9 @@ mod gpui_tests {
     fn a_path_checked_too_late_is_not_saved_to_on_this_computer(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
         let dir = tempfile::tempdir().unwrap();
-        let (here, late) = (dir.path().join("notes.txt"), dir.path().join("late.txt"));
+        let here = dir.path().join("notes.txt");
         s.hold("stat", 1);
-        s.save_as(late.to_str().unwrap());
+        s.save_as(&format!("{NOT_HERE}/late.txt"));
         s.held();
         s.save_here(&here);
         s.release_and_drain();
@@ -1287,8 +1359,8 @@ mod gpui_tests {
         s.save();
         s.settle();
         assert_eq!(std::fs::read_to_string(&here).unwrap(), "mine, later\n");
-        assert!(!late.exists());
         assert_eq!(s.bar(), None);
+        assert_eq!(s.toasts(), 0);
     }
 
     /// The question is about the file on the server, and by the time it is
@@ -1297,14 +1369,14 @@ mod gpui_tests {
     fn replace_answered_too_late_replaces_nothing_on_this_computer(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
         let dir = tempfile::tempdir().unwrap();
-        let (here, taken) = (dir.path().join("notes.txt"), dir.path().join("taken.txt"));
-        std::fs::write(&taken, "keep\n").unwrap();
-        s.someone_writes("web", taken.to_str().unwrap(), "theirs\n");
+        let here = dir.path().join("notes.txt");
+        let taken = format!("{NOT_HERE}/taken.txt");
+        s.someone_writes("web", &taken, "theirs\n");
         let id = s.id;
         s.update(|app, window, cx| app.editor_save_as(id, false, window, cx));
         // The native panel is up, and the bar behind it still answers.
         s.update(|app, window, cx| app.editor_save_as_here(window, cx));
-        s.save_as(taken.to_str().unwrap());
+        s.save_as(&taken);
         s.wait("nothing was asked", |s| s.vcx.has_pending_prompt());
         let to = here.clone();
         s.vcx.simulate_new_path_selection(move |_| Some(to));
@@ -1313,7 +1385,7 @@ mod gpui_tests {
         s.settle();
         let path = s.update(|app, _, _| app.buffer(id).unwrap().path.clone());
         assert_eq!(path, here);
-        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "keep\n");
+        assert_eq!(s.toasts(), 0, "nothing was tried at the other path");
         assert_eq!(s.writes(), []);
     }
 
