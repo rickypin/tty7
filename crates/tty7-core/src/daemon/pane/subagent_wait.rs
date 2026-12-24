@@ -81,6 +81,7 @@ pub(super) fn lay(st: &mut PaneState) {
 /// What the next daemon gets to know of the agent's session. It does not know of
 /// the wait. That is over there when the agent reports something, which an agent
 /// that is done may not do for long: of that one it gets the turn.
+#[cfg(unix)]
 pub(super) fn to_hand_over(st: &PaneState) -> Option<AgentSessionState> {
     let mut session = st.agent_session.clone()?;
     let turn = st
