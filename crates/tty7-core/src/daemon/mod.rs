@@ -11,6 +11,9 @@ pub(crate) mod fs_calls;
 /// There the daemon still stops and starts, and `scrollback` softens it.
 #[cfg(unix)]
 pub mod handoff;
+/// Threads a filesystem holds, which a handoff could not end.
+#[cfg(unix)]
+pub(crate) mod held;
 pub mod history;
 pub mod install;
 pub mod mobile;

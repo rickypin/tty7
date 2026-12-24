@@ -8,6 +8,9 @@
 //! goes ahead nor fails, and the daemon stays there with nobody serving its
 //! panes. So these calls are counted while they are out, and a handoff goes
 //! ahead only with none out ([`Calls::stop`]).
+//!
+//! The calls made for others, as for a file tree, are not counted. What a
+//! handoff knows of those it learns from the threads ([`crate::daemon::held`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

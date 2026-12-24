@@ -42,8 +42,9 @@
 //!   native-SSH pane is hung up like any other.
 //! - **A call the filesystem does not answer.** `execve` first waits for every
 //!   other thread to end, and one asking about a directory on a mount whose
-//!   server is gone may never do. While such a call made for a pane is out,
-//!   the handoff is refused in the same way ([`crate::daemon::fs_calls`]).
+//!   server is gone may never do. While such a call made for a pane is out
+//!   ([`crate::daemon::fs_calls`]), or a filesystem holds any other thread
+//!   ([`crate::daemon::held`]), the handoff is refused in the same way.
 //! - **What a reader is still busy with after half a second.** One pane does
 //!   not hold up the others: the handoff goes ahead without that one read.
 //! - **An image or a clipboard write that is not all there yet.** Only its

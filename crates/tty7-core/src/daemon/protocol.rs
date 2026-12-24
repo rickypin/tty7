@@ -34,6 +34,12 @@ pub const FEATURE_RESTORE_SCROLLBACK: &str = "restore-scrollback";
 /// that costs them every running command.
 pub const FEATURE_HANDOFF: &str = "handoff";
 
+/// In the error a `ClientMsg::Handoff` is refused with while a thread of the
+/// daemon waits for a filesystem that does not answer. Such a thread can keep
+/// the process from ending just as it keeps the exec from going ahead, so a
+/// client that finds this does not suggest a stop instead.
+pub const HANDOFF_WOULD_HANG: &str = "the daemon would hang waiting for it";
+
 /// The daemon's router understands `RouteAction::UpdateServer`: put a server
 /// on a remote host even when one speaking our dialect is already there —
 /// one it finds on this computer or downloads, which need not be this build's.
