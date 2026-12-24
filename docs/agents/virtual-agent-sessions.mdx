@@ -1244,7 +1244,9 @@ Out-of-order and duplicate rules:
   while the summary continues.
 
 Trace outcome mapping for `End`: child exit code `0` → `succeeded`; non-zero →
-`failed`; terminated by a signal → `cancelled`; missing exit status → `unknown`.
+`failed`; terminated by a signal → `cancelled`; missing exit status → `unknown`,
+which is also what a child gets that `trace` stopped waiting for (see the signals
+under `tty7 trace`).
 A spawn failure after successful `Start` reports `failed`.
 
 ## Lifecycle, capacity, TTL, and cleanup
@@ -1375,8 +1377,30 @@ Behavior:
   goes by the same rule when it is told that a session reads its input. A trace
   that merges into an existing row (`--external-id`) has handed its child an id
   that row does not have, so its channel does not work.
-- On Unix the CLI exits with the child's exit status (same code, or same
-  signal/`128+signal` convention as the shell); on spawn failure exits 127.
+- On Unix the CLI exits with the child's exit status: the same code, or
+  `128+signal` as the shell has it. If the signal that ended the child came for
+  `trace` too, `trace` ends of that signal itself, which is what stops a bash
+  script at Ctrl-C. On spawn failure it exits 127.
+- On Unix, SIGINT, SIGTERM, SIGHUP and SIGQUIT do not end `trace` before the
+  child, unless they were ignored when it was started, in which case they stay
+  ignored. One that a process sent is passed on to the child; one that the
+  terminal sent, for Ctrl-C, has reached the child already. `trace` then waits
+  for the child as long as it takes, reports `End`, and exits as above.
+  - A further signal, a second or more after the first, ends the wait. The child
+    gets it too, and has one more second to end. If it does not, `trace` says so
+    on stderr, before anything else (not with both `--json` and `--quiet`),
+    reports `End` with `unknown`, and leaves the child running.
+  - After that, or once the child has ended, a `trace` that got a signal takes
+    five seconds at most for its last reports, also if the server does not
+    answer. Of the stdout of a child that has ended it reports all that is there
+    already, for three of these seconds at most, and waits one second for more
+    if something else still holds it open.
+  - The exit is the same whether `trace` finishes or its time runs out.
+  - A process that signals the whole process group reaches the child twice.
+- On Windows, Ctrl-C ends `trace` at once, and `End` is not reported.
+- With an adapter, a reader of `trace`'s stdout that goes away (`| head -1`)
+  does not end `trace` before the child: the child finds out when it writes
+  again, on Unix by SIGPIPE, as it would without `trace`.
 - Stdout is **always** the child's stdout bytes. `--json` selects optional
   machine-readable tty7 diagnostics on stderr (never stdout); `--quiet`
   suppresses optional tty7 diagnostics. Neither changes child output or exit
@@ -1556,11 +1580,13 @@ tolerance rules. With `--include-hook-events`, hook-event records carry
 | `type: "user"` with text content (not tool_result), or `UserPromptSubmit` hook record | `message.content[]` text or `prompt` | `Prompt { text }` clipped 4096 bytes; do not emit duplicate Prompt when both carry the same turn. |
 | `type: "assistant"` message | `message.content[]` blocks: `text` → reply; `tool_use` → activity start using `name` and safe summary from `input` (command/file path), never raw input | Text blocks joined into `Reply { text }` ≤8192 bytes; each `tool_use` emits `Activity { phase: start, tool, summary }`. Skip `thinking` blocks. |
 | `type: "user"` message with `tool_result` blocks | `tool_use_id`, `is_error`, text/error summary | `Activity { phase: end, tool: previous tool if matched, summary }`; `is_error: true` also emits `Error` ≤512 bytes. |
-| `type: "result"` | `result`, `is_error`, `subtype` | `Reply` from non-empty `result` if not already sent for this turn; `Error` when `is_error`/error subtype; `TurnDone`. Trace sends `End` on process exit. |
+| `type: "system", subtype: "task_started"` | `tool_use_id`, `task_id` | No event. Records whose `parent_tool_use_id` is this `tool_use_id` belong to the subagent `task_id`. |
+| `type: "result"` | `result`, `is_error`, `subtype` | `Reply` from non-empty `result` if not already sent for this turn, and not the last reply sent (a run with a subagent in the background can end with one `result` for each of two turns); `Error` when `is_error`/error subtype; `TurnDone`. One with a `parent_tool_use_id` that is not `null`, an `agent_id` or `isSidechain: true` is ignored. Trace sends `End` on process exit. |
 | hook record `hook_event_name: "SubagentStart"` | `session_id`, `agent_id`, `agent_type`, `cwd` | Start/update child virtual session: parent is `Session(existing main virtual row)` if `session_id` matches one, else pane parent; identity `(parent, "claude", session_id, agent_id, None)`; title `agent_type` if present. |
 | hook record `hook_event_name: "SubagentStop"` | `session_id`, `agent_id` | End child (`outcome: unknown` unless the record carries an explicit failure marker; trace/hook does not invent one), append End. |
 | hook records `PreToolUse`/`PostToolUse`/`PermissionRequest`/`Stop`/`Notification` with `agent_id` or `isSidechain` | `hook_event_name`, `tool_name`, safe summary | Route to the child keyed by `agent_id` (or sidechain id): tool start/end → `Activity`; permission → `Waiting`; `Stop` → `TurnDone`. Main-session records without a child id keep the existing pane path. |
 | `type: "assistant"` with `isSidechain: true` | `agent_id` (if present), content blocks | Route text/tool blocks to the child with `external_sub_id = agent_id`; if no child id is present, ignore sidechain records rather than mixing them into the main row. |
+| `type: "user"` or `type: "assistant"`, or a hook record other than `SubagentStart`/`SubagentStop`, with a `parent_tool_use_id` that is not `null` and no `agent_id` | `parent_tool_use_id` | Route to the child that `task_started` named for that tool use; if none was named, ignore the record rather than mixing it into the main row. |
 | process exit | exit status | `TurnDone` if open, then `End` outcome mapping. |
 
 Known limitations: without `--include-hook-events` subagent Start/Stop and
