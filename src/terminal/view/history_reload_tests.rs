@@ -1,0 +1,279 @@
+//! A pane's history is replaced under whatever is open on it, when a load
+//! finishes or the shell moves to another machine. What was picked from the
+//! old list stays what it was, or is let go of.
+#![cfg(test)]
+
+use super::*;
+use crate::daemon::protocol::{ClientMsg, DaemonMsg, RemoteKind};
+use crate::daemon::transport::Stream;
+use crate::terminal::history::History;
+use gpui::TestAppContext;
+
+/// A pane at a prompt its editor holds.
+fn pane(cx: &mut TestAppContext) -> (gpui::WindowHandle<TerminalView>, Stream) {
+    crate::core::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    let (client_side, mut daemon) = test_stream_pair();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Config::default());
+    });
+    let window = cx.add_window(|window, cx| {
+        let terminal = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24))
+            .expect("link-backed terminal");
+        TerminalView::with_terminal(terminal, 1, window, cx)
+    });
+    DaemonMsg::Prompt {
+        active: true,
+        at_prompt: true,
+        last_exit: None,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    wait_for(cx, &window, "the editor to take the prompt", |view| {
+        view.input_active()
+    });
+    (window, daemon)
+}
+
+fn wait_for(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<TerminalView>,
+    what: &str,
+    ready: fn(&TerminalView) -> bool,
+) {
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if window.update(cx, |view, _, _| ready(view)).unwrap() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("waited in vain for {what}");
+}
+
+/// The pane's shell is on `target` from here on. Nothing the view has started
+/// is let run meanwhile, a history load above all.
+fn reach(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<TerminalView>,
+    daemon: &mut Stream,
+    target: &str,
+) {
+    DaemonMsg::RemoteContext(Some(RemoteContext {
+        kind: RemoteKind::Ssh,
+        argv: vec!["ssh".into(), target.into()],
+        target: target.into(),
+    }))
+    .encode(daemon)
+    .unwrap();
+    for _ in 0..1000 {
+        let there = window
+            .update(cx, |view, _, _| view.remote_context().is_some())
+            .unwrap();
+        if there {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the pane never heard where its shell is");
+}
+
+/// Everything the pane has written so far. A mark of the test's own closes the
+/// list, so an empty one is an answer and not a wait that ran out.
+fn written(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<TerminalView>,
+    daemon: &mut Stream,
+) -> Vec<u8> {
+    const MARK: &[u8] = b"\0end of what the pane wrote\0";
+    window
+        .update(cx, |view, _, _| view.terminal.write(MARK.to_vec()))
+        .unwrap();
+    let mut out = Vec::new();
+    while !out.ends_with(MARK) {
+        if let ClientMsg::Input(bytes) = ClientMsg::read(daemon).expect("the pane's link") {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out.truncate(out.len() - MARK.len());
+    out
+}
+
+fn press(view: &mut TerminalView, chord: &str, cx: &mut Context<TerminalView>) {
+    let ks = gpui::Keystroke::parse(chord).expect("a keystroke");
+    view.handle_editor_key(&ks, cx);
+}
+
+fn list(entries: &[&str]) -> History {
+    History {
+        entries: entries.iter().map(|e| e.to_string()).collect(),
+        counts: Default::default(),
+        cwds: Default::default(),
+        meta: Default::default(),
+    }
+}
+
+/// What the pane holds before the load: `entries`, all worth the same.
+fn seed(view: &mut TerminalView, entries: &[&str]) {
+    view.history = list(entries).entries;
+    view.rerank_history(None);
+}
+
+fn rows(view: &TerminalView) -> Vec<&str> {
+    let menu = view.reverse_search.as_ref().expect("the menu is open");
+    menu.matches()
+        .iter()
+        .map(|m| view.history[m.index].as_str())
+        .collect()
+}
+
+fn selected(view: &TerminalView) -> Option<&str> {
+    view.reverse_search
+        .as_ref()
+        .expect("the menu is open")
+        .selected_line(&view.history)
+}
+
+/// Older than anything the pane had, among it a command that matches better
+/// and one that matches as well.
+const LOADED: [&str; 5] = [
+    "rm -rf ./target",
+    "git",
+    "git push --force",
+    "git status",
+    "ls",
+];
+
+#[gpui::test]
+fn the_menu_keeps_its_command_when_a_load_finishes(cx: &mut TestAppContext) {
+    let accept: [(&str, &[u8]); 2] = [("enter", b""), ("cmd-enter", b"git status\r")];
+    for (chord, sent) in accept {
+        let (window, mut daemon) = pane(cx);
+        window
+            .update(cx, |view, _, cx| {
+                seed(view, &["git status", "git diff", "make"]);
+                press(view, "ctrl-r", cx);
+                view.commit_text("git", cx);
+                press(view, "down", cx);
+                assert_eq!(rows(view), ["git diff", "git status"]);
+                assert_eq!(selected(view), Some("git status"));
+
+                view.install_loaded_history(list(&LOADED));
+                assert_eq!(selected(view), Some("git status"));
+                let mut listed = rows(view);
+                listed.sort();
+                assert_eq!(
+                    listed,
+                    ["git", "git diff", "git push --force", "git status"],
+                    "the query goes over what came in as well"
+                );
+
+                press(view, chord, cx);
+                assert!(view.reverse_search.is_none());
+                let left = if chord == "enter" { "git status" } else { "" };
+                assert_eq!(view.cmd.text(), left);
+            })
+            .unwrap();
+        assert_eq!(written(cx, &window, &mut daemon), sent, "{chord}");
+    }
+}
+
+/// In the app Cmd+Enter is a binding, and its action does not go through the
+/// menu's own key handling.
+#[gpui::test]
+fn the_run_action_runs_the_command_picked_before_a_load(cx: &mut TestAppContext) {
+    let (window, mut daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            seed(view, &["git status", "git diff", "make"]);
+            press(view, "ctrl-r", cx);
+            press(view, "down", cx);
+            assert_eq!(selected(view), Some("git diff"));
+            view.install_loaded_history(list(&LOADED));
+            view.run_reverse_search_selection(cx);
+        })
+        .unwrap();
+    assert_eq!(written(cx, &window, &mut daemon), b"git diff\r");
+}
+
+/// The whole way: a shell gets to another machine, and Ctrl+R is there before
+/// that machine's history is.
+#[gpui::test]
+fn a_menu_opened_ahead_of_the_first_load_fills_in(cx: &mut TestAppContext) {
+    // Ahead of `pane`, which does it too: the entries are written first.
+    crate::core::config::pin_test_config_dir();
+    let far = crate::terminal::history::Scope::remote("reload-box");
+    let often = std::iter::repeat_n("deploy staging", 20);
+    for (ts, cmd) in (1..).zip(often.chain(["uptime", "deploy prod"])) {
+        crate::terminal::history::append(&far, cmd, None, ts, Some(0));
+    }
+    // By how often as well, which the pane works out from the load.
+    let listed: [(&str, &[&str]); 2] = [
+        ("", &["deploy staging", "deploy prod", "uptime"]),
+        ("dep", &["deploy staging", "deploy prod"]),
+    ];
+    for (query, listed) in listed {
+        let (window, mut daemon) = pane(cx);
+        reach(cx, &window, &mut daemon, "reload-box");
+        window
+            .update(cx, |view, _, cx| {
+                view.follow_history_scope(cx);
+                press(view, "ctrl-r", cx);
+                view.commit_text(query, cx);
+                assert_eq!(rows(view), [""; 0], "nothing is loaded yet");
+            })
+            .unwrap();
+        wait_for(cx, &window, "the load", |view| view.history_ready);
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(rows(view), listed, "{query:?}");
+                assert_eq!(selected(view), Some("deploy staging"), "{query:?}");
+            })
+            .unwrap();
+    }
+}
+
+/// Alt+. walks back through the last words one press at a time, taking back
+/// the one before.
+#[gpui::test]
+fn a_last_word_walk_goes_on_from_its_entry_after_a_load(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            seed(view, &["cat one", "cat two", "cat three"]);
+            view.commit_text("vi ", cx);
+            press(view, "alt-.", cx);
+            press(view, "alt-.", cx);
+            assert_eq!(view.cmd.text(), "vi two");
+            view.install_loaded_history(list(&["ls four", "ls five", "cat one", "cat two"]));
+            assert_eq!(
+                view.history,
+                ["ls four", "ls five", "cat one", "cat two", "cat three"]
+            );
+            press(view, "alt-.", cx);
+            assert_eq!(view.cmd.text(), "vi one");
+            press(view, "alt-.", cx);
+            assert_eq!(view.cmd.text(), "vi five");
+        })
+        .unwrap();
+}
+
+/// Another machine's list has nothing to do with the entry a walk was at, and
+/// can be shorter.
+#[gpui::test]
+fn a_last_word_walk_ends_with_its_machine(cx: &mut TestAppContext) {
+    let (window, mut daemon) = pane(cx);
+    reach(cx, &window, &mut daemon, "walk-box");
+    window
+        .update(cx, |view, _, cx| {
+            seed(view, &["cat one", "cat two", "cat three"]);
+            view.commit_text("vi ", cx);
+            press(view, "alt-.", cx);
+            view.follow_history_scope(cx);
+            assert!(view.history.is_empty(), "nothing is loaded yet");
+            press(view, "alt-.", cx);
+            assert_eq!(view.cmd.text(), "vi three");
+        })
+        .unwrap();
+}

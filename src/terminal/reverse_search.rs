@@ -83,6 +83,21 @@ impl ReverseSearch {
         self.matches = scored.into_iter().map(|(_, m)| m).collect();
     }
 
+    /// Match the query again over a history that took the old one's place.
+    /// `picked` is the command that was selected, and stays so wherever it is
+    /// now. Without it there, the menu lists nothing until the query changes:
+    /// the next Enter was meant for that command, not for another.
+    pub(super) fn reload(&mut self, picked: Option<&str>, history: &[String], frecency: &[f64]) {
+        self.update(history, frecency);
+        let Some(picked) = picked else {
+            return;
+        };
+        match self.matches.iter().position(|m| history[m.index] == picked) {
+            Some(at) => self.selected = at,
+            None => self.matches.clear(),
+        }
+    }
+
     fn step(&mut self, delta: isize) {
         let last = self.matches.len().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(delta).min(last);
@@ -275,6 +290,42 @@ mod tests {
             Action::Redraw
         ));
         assert_eq!(rs.query(), "git");
+        assert_eq!(rs.selected_line(&h), Some("git commit -m x"));
+    }
+
+    #[test]
+    fn reload_keeps_the_picked_command_and_takes_no_other_for_it() {
+        let old = history();
+        let mut rs = ReverseSearch::new(&old, &flat(&old));
+        rs.push_query("git", &old, &flat(&old));
+        rs.handle_key(&key("down"), &old, &flat(&old));
+        assert_eq!(rs.selected_line(&old), Some("git status"));
+
+        let new: Vec<String> = ["git status", "ls", "git push", "git pull"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        rs.reload(Some("git status"), &new, &flat(&new));
+        assert_eq!(rs.selected_line(&new), Some("git status"));
+        assert_eq!(rs.matches().len(), 3);
+
+        let gone = new[1..].to_vec();
+        rs.reload(Some("git status"), &gone, &flat(&gone));
+        assert!(matches!(
+            rs.handle_key(&key("cmd-enter"), &gone, &flat(&gone)),
+            Action::Accept(None)
+        ));
+        rs.push_query(" pu", &gone, &flat(&gone));
+        assert_eq!(rs.selected_line(&gone), Some("git pull"));
+    }
+
+    #[test]
+    fn reload_picks_the_best_match_when_there_was_none() {
+        let mut rs = ReverseSearch::new(&[], &[]);
+        rs.push_query("git", &[], &[]);
+        assert_eq!(rs.selected_line(&[]), None);
+        let h = history();
+        rs.reload(None, &h, &flat(&h));
         assert_eq!(rs.selected_line(&h), Some("git commit -m x"));
     }
 

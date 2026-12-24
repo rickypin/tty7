@@ -39,6 +39,7 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 mod copy_unwrap;
 mod ctrl_c_tests;
+mod history_reload_tests;
 mod line_to_shell_tests;
 
 pub(super) const GRID_PAD_X: f32 = 8.;
@@ -4790,6 +4791,7 @@ impl TerminalView {
         }
         self.history_frecency.clear();
         self.history_nav = None;
+        self.last_word_nav = None;
         self.reverse_search = None;
         let ranked_cwd = self.ranked_cwd.clone();
         self.rerank_history(ranked_cwd.as_deref());
@@ -4855,8 +4857,6 @@ impl TerminalView {
                     return;
                 }
                 view.install_loaded_history(loaded);
-                let cwd = view.ranked_cwd.clone();
-                view.rerank_history(cwd.as_deref());
                 cx.notify();
             })
             .ok();
@@ -4867,7 +4867,20 @@ impl TerminalView {
     /// Replace the list with a finished load, keeping anything run while it was
     /// in flight that it does not already hold — as the most recent entries,
     /// which is what they are.
+    ///
+    /// Every command moves, so whatever is open on one follows it by its text:
+    /// the Ctrl+R menu, whose Enter would take another command otherwise, and
+    /// an Alt+. walk. Nothing goes missing, the old list being kept.
     fn install_loaded_history(&mut self, loaded: super::history::History) {
+        let picked = self
+            .reverse_search
+            .as_ref()
+            .and_then(|rs| rs.selected_line(&self.history))
+            .map(str::to_string);
+        let walked = self
+            .last_word_nav
+            .take()
+            .map(|walk| (self.history[walk.entry].clone(), walk));
         let previous = std::mem::replace(&mut self.history, loaded.entries);
         let mut counts = std::mem::replace(&mut self.history_counts, loaded.counts);
         let mut cwds = std::mem::replace(&mut self.history_cwds, loaded.cwds);
@@ -4892,6 +4905,15 @@ impl TerminalView {
         }
         self.history_nav = None;
         self.history_ready = true;
+        let cwd = self.ranked_cwd.clone();
+        self.rerank_history(cwd.as_deref());
+        if let Some(rs) = self.reverse_search.as_mut() {
+            rs.reload(picked.as_deref(), &self.history, &self.history_frecency);
+        }
+        self.last_word_nav = walked.and_then(|(line, walk)| {
+            let entry = self.history.iter().position(|h| *h == line)?;
+            Some(LastWordWalk { entry, ..walk })
+        });
     }
 
     fn history_seed_fetch(&self, cx: &mut Context<Self>) -> HistorySeedFetch {
