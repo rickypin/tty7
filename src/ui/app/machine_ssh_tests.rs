@@ -20,6 +20,7 @@ use crate::daemon::protocol::{
 use crate::terminal::view::TerminalView;
 use crate::ui::forwards::Wanted;
 use crate::ui::host_registry::HostId;
+use crate::ui::machine_mirror::MachineMirrors;
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::pending_pane::PendingState;
 use crate::ui::remote_workspace::RemoteLinks;
@@ -771,6 +772,110 @@ fn a_tab_with_one_is_not_put_to_sleep_from_here(cx: &mut TestAppContext) {
         let can: Vec<_> = (0..3).map(|tab| app.can_hibernate_tab(tab, cx)).collect();
         assert_eq!(can, [false, false, true]);
     });
+}
+
+/// The layout says what they are. The machine can take its time to say it too:
+/// nothing is done with one in between that is only for a shell.
+#[gpui::test]
+fn one_is_known_from_the_layout_before_its_machine_says_so(cx: &mut TestAppContext) {
+    let daemon = FakeDaemon::running(&[SHELL, WEB, DB, 13]);
+    for (pane, host) in [(WEB, "web.example.com"), (DB, "db.example.com")] {
+        daemon.says(pane, connected_to(host));
+        daemon.is_silent_on(pane);
+    }
+    let mut far = Far::open_on(cx, daemon, |store, ws| {
+        split_and_ssh_tab(store, ws);
+        let shell = PaneSeed::bare(13);
+        store.tab_create(ws, None, shell, None, None).unwrap();
+    });
+    far.until("all are up", |app, _| {
+        let views = app.tabs.iter().map(|tab| tab.pane.terminals().len());
+        views.sum::<usize>() == 4
+    });
+    let theirs = [WEB, DB].map(|pane| far.view(pane));
+    let said = |cx: &gpui::App| theirs.iter().all(|v| v.read(cx).remote_context().is_some());
+    let checked = |app: &Tty7App, cx: &gpui::App| {
+        assert!(theirs.iter().all(|v| v.read(cx).is_ssh_of_its_machine()));
+        let can: Vec<_> = (0..3).map(|tab| app.can_hibernate_tab(tab, cx)).collect();
+        assert_eq!(can, [false, false, true]);
+        match tab_to_session(&app.tabs[1], cx).pane {
+            SessionPane::Leaf { ssh, .. } => assert_eq!(ssh, Some(SshPane::Theirs)),
+            split => panic!("{split:?}"),
+        }
+    };
+    far.app.read_with(&far.vcx, |app, cx| {
+        assert!(!said(cx));
+        checked(app, cx);
+    });
+    far.daemon.speaks_of(WEB);
+    far.daemon.speaks_of(DB);
+    far.until("their machine has said it", |_, cx| said(cx));
+    far.app.read_with(&far.vcx, checked);
+}
+
+/// A tab made elsewhere comes without a word on what its pane is. It is taken
+/// for one of these until its machine has said, or has gone past it.
+#[gpui::test]
+fn one_nobody_has_named_may_be_one_until_its_machine_says(cx: &mut TestAppContext) {
+    const IN_A_DIRECTORY: u64 = 21;
+    const PRINTS: u64 = 22;
+    const NEW: [u64; 3] = [DB, IN_A_DIRECTORY, PRINTS];
+    let mut far = Far::open(cx, &[SHELL, DB, IN_A_DIRECTORY, PRINTS], |store, ws| {
+        let shell = PaneSeed::bare(SHELL);
+        store.tab_create(ws, None, shell, None, None).unwrap();
+    });
+    let shell = |said| vec![said];
+    far.daemon
+        .says(IN_A_DIRECTORY, shell(DaemonMsg::Cwd("/srv".into())));
+    far.daemon
+        .says(PRINTS, shell(DaemonMsg::Output(b"$ ".to_vec())));
+    NEW.iter().for_each(|pane| far.daemon.is_silent_on(*pane));
+    far.changes(|store, ws| {
+        for pane in NEW {
+            let seed = match pane {
+                DB => ssh(DB, spec("db.example.com")),
+                _ => PaneSeed::bare(pane),
+            };
+            store.tab_create(ws, None, seed, None, None).unwrap();
+        }
+    });
+    far.until("all are up", |app, _| {
+        app.tabs.iter().all(|tab| !tab.pane.terminals().is_empty())
+    });
+    // Whatever the window tells the machine, it makes up records for what the
+    // mirror has none of.
+    let open_another = |far: &mut Far| {
+        far.app.update_in(&mut far.vcx, |app, window, cx| {
+            app.active = 0;
+            app.new_tab(window, cx);
+        });
+        far.until("the new tab is up", |app, _| {
+            app.tabs.iter().all(|tab| !tab.pane.terminals().is_empty())
+        });
+        far.settle();
+    };
+    let host = far.host;
+    let can_and_known = |app: &Tty7App, cx: &gpui::App| {
+        NEW.map(|pane| {
+            let numbers = |tab: &Tab| tab.pane.terminals()[0].read(cx).pane_id;
+            let tab = app.tabs.iter().position(|tab| numbers(tab) == pane);
+            let known = MachineMirrors::pane_is_ssh(cx, host, pane);
+            (app.can_hibernate_tab(tab.unwrap(), cx), known)
+        })
+    };
+    open_another(&mut far);
+    let seen = far.app.read_with(&far.vcx, can_and_known);
+    assert_eq!(seen, [(false, None); 3]);
+
+    NEW.iter().for_each(|pane| far.daemon.speaks_of(*pane));
+    far.until("the shells are known for what they are", |app, cx| {
+        can_and_known(app, cx).map(|(can, _)| can) == [false, true, true]
+    });
+    open_another(&mut far);
+    let shell = (true, Some(false));
+    let seen = far.app.read_with(&far.vcx, can_and_known);
+    assert_eq!(seen, [(false, None), shell, shell]);
+    assert_eq!(far.recorded(DB).as_deref(), Some("db.example.com"));
 }
 
 /// This computer's way to the machine ends there, so the files it could show for

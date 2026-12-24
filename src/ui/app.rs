@@ -2969,8 +2969,7 @@ impl Tty7App {
                 match answer {
                     Ok(ReplyOk::ReopenedTab(Some(reopened))) => {
                         use crate::ui::machine_mirror::MachineMirrors;
-                        MachineMirrors::note_reopened(cx, host, machine_ws, reopened.tab.id);
-                        MachineMirrors::note_seeded_panes(cx, host, reopened.panes.clone());
+                        MachineMirrors::note_reopened(cx, host, machine_ws, &reopened);
                         // Whose tab it is was settled when it was asked for: the
                         // window may be on another machine by now.
                         let st = crate::ui::tree_sync::session_tab_from_reopened(host, &reopened);
@@ -12150,11 +12149,10 @@ fn start_pane_spawn(
                 if spawn.attach_only {
                     use anyhow::Context as _;
                     let pane = spawn.restore_pane.context("no pane to attach to")?;
-                    return TerminalView::attach_shell_terminal_in(
-                        spawn.workspace,
-                        pane,
-                        spawn.owner,
-                    );
+                    let mut parts =
+                        TerminalView::attach_shell_terminal_in(spawn.workspace, pane, spawn.owner)?;
+                    parts.taken_for_ssh = true;
+                    return Ok(parts);
                 }
                 TerminalView::spawn_shell_terminal_in(
                     spawn.workspace.clone(),
@@ -15009,6 +15007,8 @@ pub(crate) mod unplaced_pane_gpui_tests {
         refused: Vec<u64>,
         /// What it says about a pane to whoever attaches to it.
         says: BTreeMap<u64, Vec<DaemonMsg>>,
+        /// The panes it says nothing about yet, with who is waiting for it.
+        silent_on: BTreeMap<u64, Vec<transport::Stream>>,
         /// How many more connections do not get through to the machine.
         unreachable: u32,
         /// How many more kills do not.
@@ -15182,6 +15182,22 @@ pub(crate) mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().says.insert(pane, what);
         }
 
+        /// Whoever attaches to `pane` gets its screen, and nothing else until
+        /// [`Self::speaks_of`] it.
+        pub(super) fn is_silent_on(&self, pane: u64) {
+            self.machine.lock().unwrap().silent_on.insert(pane, vec![]);
+        }
+
+        pub(super) fn speaks_of(&self, pane: u64) {
+            let mut machine = self.machine.lock().unwrap();
+            let waiting = machine.silent_on.remove(&pane).unwrap_or_default();
+            for mut stream in waiting {
+                for said in machine.says.get(&pane).into_iter().flatten() {
+                    said.encode(&mut stream).unwrap();
+                }
+            }
+        }
+
         /// The panes it was told to end, now that everything sent to it so far
         /// has reached it.
         pub(super) fn killed_by_now(&self) -> Vec<u64> {
@@ -15301,6 +15317,10 @@ pub(crate) mod unplaced_pane_gpui_tests {
                         cell_h: 17,
                     })
                     .encode(&mut stream)?;
+                    if let Some(waiting) = machine.silent_on.get_mut(&pane_id) {
+                        waiting.push(stream.try_clone()?);
+                        continue;
+                    }
                     for said in machine.says.get(&pane_id).into_iter().flatten() {
                         said.encode(&mut stream)?;
                     }
