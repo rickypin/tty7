@@ -163,7 +163,20 @@ pub(crate) struct Retiring {
 pub(crate) struct Coming {
     /// The one it was reattaching to, if it was.
     pub pane: Option<u64>,
+    /// The workspace, for a pane of this computer's daemon. Whether it still has a
+    /// pane by that id is not known: the id is what the layout says.
+    pub here: Option<WorkspaceId>,
     pub end: crate::ui::pending_pane::EndOnArrival,
+}
+
+impl Coming {
+    /// The user has closed the pane, and nobody else ends it.
+    pub fn end(&self, cx: &mut App) {
+        self.end.set();
+        if let (Some(workspace), Some(pane)) = (self.here, self.pane) {
+            crate::ui::app::end_if_still_ours(workspace, pane, cx);
+        }
+    }
 }
 
 /// Records that the user closed `tab` in this window, which is what lets the
@@ -420,7 +433,7 @@ fn end_retired(cx: &mut App, retired: Retiring) {
         coming,
     } = retired;
     log::info!("the machine never took closed tab {tab}; ending its panes from here");
-    coming.iter().for_each(|pane| pane.end.set());
+    coming.iter().for_each(|pane| pane.end(cx));
     crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, panes);
 }
 
@@ -2974,6 +2987,23 @@ fn machine_get(client: &ControlClient) -> io::Result<Machine> {
     }
 }
 
+/// The record this computer's tree has of `pane`, asked for: a change to the tree
+/// names the panes in it and need not say what they are. `None` when the tree has
+/// no such pane any more.
+pub(crate) fn look_up_pane_here(
+    pane: u64,
+    cx: &mut App,
+) -> gpui::Task<anyhow::Result<Option<PaneRecord>>> {
+    let link = tree_control_for(cx, HostId::LOCAL);
+    cx.background_executor().spawn(async move {
+        let TreeLink::Ready(client) = link else {
+            anyhow::bail!("not connected to this computer's server");
+        };
+        let panes = machine_get(&client)?.panes;
+        Ok(panes.into_iter().find(|record| record.id == pane))
+    })
+}
+
 /// This workspace's layout as `machine` has it, or the tree handed back
 /// untouched when the machine does not hold the workspace at all.
 fn layout_of(
@@ -3722,9 +3752,6 @@ impl Tty7App {
             return true;
         }
         let mut existing = HashMap::new();
-        if !self.attach_all_but_shells(&tab.root, &mut existing, window, cx) {
-            return false;
-        }
         let Some(pane) = self.build_pane_from_tree(&tab.root, &mut existing, window, cx) else {
             return false;
         };
@@ -3753,16 +3780,9 @@ impl Tty7App {
                 ssh_slots.push(slot);
                 continue;
             }
-            let id = match &slot {
-                PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
-                PaneSlot::Connecting(pending) => pending.read(cx).spawn.restore_pane,
-            };
-            if let Some(id) = id {
+            if let Some(id) = slot.pane_id(cx) {
                 existing.insert(id, slot);
             }
-        }
-        if !self.attach_all_but_shells(&tab.root, &mut existing, window, cx) {
-            return false;
         }
         let Some(pane) = self.build_pane_from_tree(&tab.root, &mut existing, window, cx) else {
             return false;
@@ -3778,41 +3798,6 @@ impl Tty7App {
             *gui.auto_group.borrow_mut() = tab.last_auto.clone();
         }
         self.maximized = None;
-        true
-    }
-
-    /// In a window of this computer, attaches to the panes under `node` it has not
-    /// got yet and that are not known to be shells. `false` when one of them is
-    /// over: a shell must not stand in for it if it was an SSH pane, and a delta
-    /// does not always say. As for a sleeping tab, the restore that follows does
-    /// what is right for each. Nothing has been started by then.
-    fn attach_all_but_shells(
-        &self,
-        node: &PaneNode,
-        existing: &mut HashMap<u64, PaneSlot>,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> bool {
-        use crate::ui::machine_mirror::MachineMirrors;
-        if self.window_workspace(cx).is_some() {
-            return true;
-        }
-        for pane in node.pane_ids() {
-            if existing.contains_key(&pane)
-                || MachineMirrors::pane_is_ssh(cx, HostId::LOCAL, pane) == Some(false)
-            {
-                continue;
-            }
-            let ssh = MachineMirrors::ssh_spec_of(cx, HostId::LOCAL, pane);
-            let owner = Some(self.workspace);
-            match crate::ui::app::attach_here(pane, owner, ssh, self.font_size, window, cx) {
-                Ok(view) => existing.insert(pane, PaneSlot::Ready(view)),
-                Err(e) => {
-                    log::info!("pane {pane} from a delta could not be attached to: {e:#}");
-                    return false;
-                }
-            };
-        }
         true
     }
 
@@ -3848,7 +3833,22 @@ impl Tty7App {
                     );
                     return Some(Pane::Leaf(slot));
                 }
-                // Here only for a shell: see `attach_all_but_shells`.
+                if workspace.is_none()
+                    && crate::ui::machine_mirror::MachineMirrors::pane_is_ssh(
+                        cx,
+                        HostId::LOCAL,
+                        *pane,
+                    ) != Some(false)
+                {
+                    let slot = crate::ui::app::own_pane_by_id(
+                        self.workspace,
+                        *pane,
+                        self.font_size,
+                        window,
+                        cx,
+                    );
+                    return Some(Pane::Leaf(slot));
+                }
                 match crate::ui::app::new_terminal(
                     workspace,
                     Some(self.workspace),
@@ -3989,6 +3989,7 @@ mod tests {
         let mut retired = vec![Retiring {
             coming: vec![Coming {
                 pane: None,
+                here: None,
                 end: coming.clone(),
             }],
             ..retiring(tab, Vec::new())
@@ -4031,6 +4032,7 @@ mod tests {
                 state.retired.push(Retiring {
                     coming: vec![Coming {
                         pane: None,
+                        here: None,
                         end: coming.clone(),
                     }],
                     ..retiring(*tab, Vec::new())
@@ -4064,6 +4066,7 @@ mod tests {
         let retired = |tab| Retiring {
             coming: vec![Coming {
                 pane: Some(5),
+                here: None,
                 end: Default::default(),
             }],
             ..retiring(tab, vec![4, 5])

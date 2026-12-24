@@ -308,7 +308,7 @@ fn describe(slot: &PaneSlot, cx: &gpui::App) -> String {
             let pane = pending.spawn.restore_pane.unwrap_or(0);
             match &pending.state {
                 PendingState::Connecting => format!("{pane}: connecting"),
-                PendingState::Failed(_) => format!("{pane}: failed"),
+                PendingState::Failed(why) => format!("{pane}: failed: {why}"),
                 PendingState::NotRunning { ssh: true } => format!("{pane}: ssh not running"),
                 PendingState::NotRunning { ssh: false } => format!("{pane}: not running"),
                 PendingState::Disconnected => format!("{pane}: disconnected"),
@@ -476,7 +476,7 @@ fn one_whose_machine_is_not_reached_is_asked_for_again(cx: &mut TestAppContext) 
             .unwrap();
     });
     far.until("the machine is not reached", |app, cx| {
-        describe(&app.tabs[0].pane.leaves()[0], cx) == "12: failed"
+        describe(&app.tabs[0].pane.leaves()[0], cx).starts_with("12: failed")
     });
     far.vcx
         .background_executor
@@ -1128,7 +1128,7 @@ fn one_connected_from_here_that_cannot_be_again_says_so(cx: &mut TestAppContext)
             said.collect::<Vec<Vec<_>>>()
         })
     };
-    let waiting = "0: failed";
+    let waiting = "0: failed: daemon refused SpawnNativeSsh: native ssh spawn failed";
     assert!(
         shows(&far).contains(&vec![waiting.into()]),
         "{:?}",

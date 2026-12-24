@@ -60,6 +60,14 @@ impl PaneSlot {
         }
     }
 
+    /// The pane's id in its daemon: for one that is not up, the pane it is to be.
+    pub fn pane_id(&self, cx: &App) -> Option<u64> {
+        match self {
+            PaneSlot::Ready(v) => Some(v.read(cx).pane_id),
+            PaneSlot::Connecting(v) => v.read(cx).spawn.restore_pane,
+        }
+    }
+
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         match self {
             PaneSlot::Ready(v) => v.read(cx).focus_handle.contains_focused(window, cx),

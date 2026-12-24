@@ -294,7 +294,9 @@ connection](/remote/sftp#editing).
 An SSH pane whose session is gone by the time its tab comes back — tty7 was
 opened again after a restart, a sleeping tab woke, a closed one was reopened —
 is connected again in the same place. If that connection cannot be started, the
-pane says so and offers **Try Again**. No local shell is opened there instead.
+pane says so and offers **Try Again**. No local shell is opened there instead,
+except for a session that was put back into a tab with `tty7 tab new --pane`:
+nothing remembers how that one was connected.
 
 ## What is not supported
 

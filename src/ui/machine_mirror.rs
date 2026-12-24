@@ -321,21 +321,13 @@ impl MachineMirrors {
     /// Whether `host`'s tree has pane `pane` down as an SSH pane, or `None` when
     /// it has no record of the pane here.
     pub fn pane_is_ssh(cx: &App, host: HostId, pane: u64) -> Option<bool> {
-        let record = Self::machine(cx, host)?
-            .panes
-            .iter()
-            .find(|p| p.id == pane)?;
-        Some(record.ssh_spec.is_some())
+        Some(Self::pane(cx, host, pane)?.ssh_spec.is_some())
     }
 
-    /// How `host`'s tree has SSH pane `pane` down as connected.
-    pub fn ssh_spec_of(
-        cx: &App,
-        host: HostId,
-        pane: u64,
-    ) -> Option<Box<crate::daemon::protocol::NativeSshSpec>> {
+    /// The record `host`'s tree has of `pane`, if it is known here.
+    pub fn pane(cx: &App, host: HostId, pane: u64) -> Option<&PaneRecord> {
         let panes = &Self::machine(cx, host)?.panes;
-        panes.iter().find(|p| p.id == pane)?.ssh_spec.clone()
+        panes.iter().find(|p| p.id == pane)
     }
 
     /// Records for the panes this window itself seeded into the machine.
