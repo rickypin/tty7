@@ -498,7 +498,7 @@ impl Tty7App {
             // the sheet goes by.
             self.remember_focused_leaf(front.entity_id());
             if had_keyboard || !typing_in_a_field(window, cx) {
-                self.focus_raised_sheet(window, cx);
+                self.focus_ssh_sheet(window, cx);
             }
         }
         match &self.ssh_prompt.pane {
@@ -581,23 +581,9 @@ impl Tty7App {
         self.ssh_prompt.routed_host = Some(pending.host);
         self.ssh_prompt.routed = Some(pending);
         self.ssh_prompt.came_from = window.focused(cx);
-        self.focus_raised_sheet(window, cx);
+        self.focus_ssh_sheet(window, cx);
         cx.notify();
         SheetOutcome::Raised
-    }
-
-    /// Put the keyboard on a sheet that has just come up. If the one before it
-    /// went away while it was being typed into, the rest of that password is
-    /// still coming, and must not go into this one's field, let alone to its
-    /// machine: it gets the card, where it does nothing.
-    fn focus_raised_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        let cut_short = self.ssh_prompt.cut_short.take();
-        if cut_short.is_some_and(|at| now.duration_since(at) < STILL_TYPING) {
-            window.focus(&self.ssh_prompt.focus_handle, cx);
-        } else {
-            self.focus_ssh_sheet(window, cx);
-        }
     }
 
     /// Call with the sheet still up, when it is about to go without the user
@@ -613,8 +599,16 @@ impl Tty7App {
     /// card itself when it has none. The unknown-host sheet has no field, and
     /// focusing only fields left it with nothing — Escape never reached the
     /// card and every keystroke went to the terminal behind it.
+    ///
+    /// It is the card as well just after a sheet went away while it was being
+    /// typed into. The rest of that password is still coming, and must not go
+    /// into this one's field, let alone to its machine; on the card it does
+    /// nothing. That holds for every sheet that comes up in the time.
     pub(crate) fn focus_ssh_sheet(&self, window: &mut Window, cx: &mut App) {
-        match self.ssh_prompt.inputs.first() {
+        let now = cx.background_executor().now();
+        let cut_short = self.ssh_prompt.cut_short;
+        let still_typing = cut_short.is_some_and(|at| now.duration_since(at) < STILL_TYPING);
+        match self.ssh_prompt.inputs.first().filter(|_| !still_typing) {
             Some(first) => first.update(cx, |s, cx| s.focus(window, cx)),
             None => window.focus(&self.ssh_prompt.focus_handle, cx),
         }
@@ -1855,6 +1849,7 @@ pub(crate) mod test_questions {
     use crate::terminal::view::quiet_test_ssh_pane;
     use crate::ui::pane::{Pane, PaneSlot};
     use gpui::VisualTestContext;
+    use std::io::ErrorKind;
     use std::time::{Duration, Instant};
 
     pub(crate) struct AskingPane {
@@ -1954,7 +1949,10 @@ pub(crate) mod test_questions {
                         response,
                     }) => return Some((request_id, response)),
                     Ok(_) => {}
-                    Err(_) => return None,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        return None;
+                    }
+                    Err(e) => panic!("the window's end of the pane is gone: {e}"),
                 }
             }
         }
@@ -2467,7 +2465,48 @@ mod pane_sheet_tests {
         assert!(rx.try_recv().is_err(), "nobody answered this one");
     }
 
-    /// The other side of the test above: a question that comes later is one
+    /// The one that came up in its place may go the same way, with nothing
+    /// typed into it. The password is still the first one's.
+    #[gpui::test]
+    fn the_rest_of_a_password_does_not_land_in_the_question_after_next(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        pane.ask(1, password("a"), &app, &mut vcx);
+        vcx.simulate_input("al");
+        pane.tell(DaemonMsg::Exited { code: None });
+        pane.wait_until(&mut vcx, "the session ends", |v| v.terminal.child_exited());
+
+        let ask = |host: &str, vcx: &mut VisualTestContext| {
+            let (pending, rx, asker) = crate::ui::remote_connect::PendingAuth::for_test(
+                tty7_core::host::HostId(7),
+                password(host),
+            );
+            app.update_in(vcx, |app, window, cx| {
+                app.raise_routed_auth(pending, window, cx);
+            });
+            vcx.run_until_parked();
+            app.read_with(vcx, |app, _| assert!(app.ssh_prompt.routed.is_some()));
+            (rx, asker)
+        };
+        let (_, gave_up) = ask("next", &mut vcx);
+        vcx.simulate_input("p");
+        drop(gave_up);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.retract_abandoned_routed_auth(window, cx)
+        });
+        let (rx, _asker) = ask("after-next", &mut vcx);
+        vcx.simulate_input("h");
+        assert_eq!(typed(&app, &mut vcx), "");
+        // As when a tab in the background closes.
+        app.update_in(&mut vcx, |app, window, cx| app.focus_active(window, cx));
+        vcx.simulate_input("a");
+        submit(&mut vcx);
+        vcx.run_until_parked();
+        assert_eq!(typed(&app, &mut vcx), "");
+        assert!(rx.try_recv().is_err(), "nobody answered this one");
+    }
+
+    /// The other side of the tests above: a question that comes later is one
     /// to type into.
     #[gpui::test]
     fn a_question_long_after_one_cut_short_has_the_keyboard(cx: &mut TestAppContext) {
