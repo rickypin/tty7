@@ -286,17 +286,22 @@ fn describe(slot: &PaneSlot, cx: &gpui::App) -> String {
 
 /// A shell beside an SSH pane on `web`, and a tab that is one on `db`.
 fn split_and_ssh_tab(store: &MachineStore, ws: WorkspaceId) {
-    let tab = store
+    split(store, ws);
+    store
+        .tab_create(ws, None, ssh(DB, spec("db.example.com")), None, None)
+        .unwrap();
+    let first = store.workspace(ws).unwrap().tabs[0].id;
+    store.workspace_set_active_tab(ws, first, None).unwrap();
+}
+
+fn split(store: &MachineStore, ws: WorkspaceId) {
+    store
         .tab_create(ws, None, PaneSeed::bare(SHELL), None, None)
         .unwrap();
     let web = ssh(WEB, spec("web.example.com"));
     store
         .pane_split(ws, SHELL, Axis::Horizontal, 0.5, web, false, None)
         .unwrap();
-    store
-        .tab_create(ws, None, ssh(DB, spec("db.example.com")), None, None)
-        .unwrap();
-    store.workspace_set_active_tab(ws, tab.id, None).unwrap();
 }
 
 /// A host saved on this computer, logged in to with the agent.
@@ -486,7 +491,13 @@ fn one_that_turns_up_in_the_layout_is_attached_to_and_nothing_else(cx: &mut Test
 /// machine still knows where it went, for its own window to connect again.
 #[gpui::test]
 fn a_closed_one_reopens_as_the_machines(cx: &mut TestAppContext) {
-    let mut far = Far::open(cx, &[SHELL, WEB, DB], split_and_ssh_tab);
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], split);
+    // One the window has only heard of in passing: what its pane is comes with
+    // the answer to the reopen.
+    far.changes(|store, ws| {
+        let db = ssh(DB, spec("db.example.com"));
+        store.tab_create(ws, None, db, None, None).unwrap();
+    });
     for (tab, pane, host) in [(1, DB, "db.example.com"), (0, WEB, "web.example.com")] {
         far.until("it is up", |app, cx| {
             let views = app.tabs[tab].pane.terminals();
@@ -497,8 +508,7 @@ fn a_closed_one_reopens_as_the_machines(cx: &mut TestAppContext) {
         });
         far.settle();
         assert_eq!(far.tree().len(), 1);
-        far.daemon.end(pane);
-        far.daemon.end(SHELL);
+        assert!(!far.daemon.runs(pane), "the machine ended it with its tab");
 
         far.app.update_in(&mut far.vcx, |app, window, cx| {
             app.reopen_closed_tab(window, cx)
@@ -513,6 +523,7 @@ fn a_closed_one_reopens_as_the_machines(cx: &mut TestAppContext) {
         assert_eq!(far.recorded(pane).as_deref(), Some(host));
         assert_eq!(far.daemon.dialled(), [""; 0]);
     }
+    assert_eq!(far.daemon.killed(), [0; 0], "nor was it ended from here");
 }
 
 /// A window keeps closed tabs itself where the machine does not.
@@ -603,6 +614,8 @@ fn a_sleeping_one_is_not_connected_by_a_wake_from_here(cx: &mut TestAppContext) 
     let before = far.tree();
     far.app.update_in(&mut far.vcx, |app, _, cx| {
         assert!(app.tabs[0].is_asleep());
+        let (desired, _, held) = tree_sync::desired_tabs(app, cx);
+        assert_eq!((desired.len(), held.len()), (2, 0), "it is spoken for");
         app.save_session(cx)
     });
     far.settle();
@@ -636,28 +649,40 @@ fn a_sleeping_one_is_not_connected_by_a_wake_from_here(cx: &mut TestAppContext) 
 /// login question reaches such an end from here: it is let go of, not answered.
 #[gpui::test]
 fn one_whose_session_ends_stays_in_the_layout(cx: &mut TestAppContext) {
-    let daemon = FakeDaemon::running(&[SHELL, WEB, DB]);
+    const LEFT: u64 = 13;
+    let daemon = FakeDaemon::running(&[SHELL, WEB, DB, LEFT]);
     daemon.says(WEB, connected_to("web.example.com"));
     daemon.says(DB, over("db.example.com", "authentication cancelled"));
-    let mut far = Far::open_on(cx, daemon, split_and_ssh_tab);
+    let mut left = connected_to("mail.example.com");
+    left.push(DaemonMsg::Exited { code: Some(0) });
+    daemon.says(LEFT, left);
+    let mut far = Far::open_on(cx, daemon, |store, ws| {
+        split_and_ssh_tab(store, ws);
+        let mail = ssh(LEFT, spec("mail.example.com"));
+        store.tab_create(ws, None, mail, None, None).unwrap();
+    });
     let before = far.tree();
-    far.until("it is over", |app, cx| {
-        app.tabs.last().is_some_and(|tab| {
-            let views = tab.pane.terminals();
-            views
-                .first()
-                .is_some_and(|v| v.read(cx).ssh_ended_on_its_machine())
-        })
+    far.until("both are over", |app, cx| {
+        let views = app.tabs[1..].iter().flat_map(|tab| tab.pane.terminals());
+        views
+            .filter(|v| v.read(cx).ssh_ended_on_its_machine())
+            .count()
+            == 2
     });
     far.vcx.run_until_parked();
     far.settle();
     assert_eq!(far.slot_state(1), ["12: ready"]);
+    assert_eq!(far.slot_state(2), ["13: ready"]);
     assert_eq!(far.tree(), before);
-    let (ended, live) = (far.view(DB), far.view(WEB));
+    let [ended, left, live] = [DB, LEFT, WEB].map(|pane| far.view(pane));
     far.app.update_in(&mut far.vcx, |app, _, cx| {
-        assert!(app.render_ssh_status_strip(&ended, cx).is_some());
+        for over in [ended, left] {
+            assert!(app.render_ssh_status_strip(&over, cx).is_some());
+        }
         assert!(app.render_ssh_status_strip(&live, cx).is_none());
-        assert_eq!(app.tab_ssh_dot(&app.tabs[1], cx), Some(0xEF4444));
+        for tab in &app.tabs[1..] {
+            assert_eq!(app.tab_ssh_dot(tab, cx), Some(0xEF4444));
+        }
     });
     far.assert_only_attached();
 }
@@ -727,6 +752,14 @@ fn one_connected_from_here_in_the_same_window_stays_this_computers(cx: &mut Test
     assert_eq!(far.daemon.dialled(), ["mine.example.com"; 2]);
     assert_eq!(far.tree(), before, "the machine is told of neither");
 
+    far.app.read_with(&far.vcx, |app, cx| {
+        let alone = app.tabs.iter().position(|tab| own_leaf(tab, cx)).unwrap();
+        assert!(
+            !app.can_hibernate_tab(alone, cx),
+            "nothing there could stop it"
+        );
+    });
+
     // The machine changes the tab under it.
     far.daemon.run(14, std::path::Path::new("/"));
     far.changes(|store, ws| {
@@ -743,7 +776,8 @@ fn one_connected_from_here_in_the_same_window_stays_this_computers(cx: &mut Test
             .unwrap();
     });
     far.until("the new pane is up", |app, _| {
-        app.tabs[0].pane.terminals().len() == 4
+        let tab = &app.tabs[0].pane;
+        tab.terminals().len() == 4 && tab.leaves().len() == 4
     });
     far.settle();
     assert_eq!(far.tree()[0].root.pane_ids(), [SHELL, WEB, 14]);

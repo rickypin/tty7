@@ -15211,6 +15211,15 @@ pub(crate) mod unplaced_pane_gpui_tests {
             Directory(self.machine.clone())
         }
 
+        pub(super) fn runs(&self, pane: u64) -> bool {
+            self.machine.lock().unwrap().running.contains(&pane)
+        }
+
+        /// The panes a window ended itself.
+        pub(super) fn killed(&self) -> Vec<u64> {
+            self.machine.lock().unwrap().killed.clone()
+        }
+
         pub(super) fn end(&self, pane: u64) {
             self.machine.lock().unwrap().running.remove(&pane);
         }

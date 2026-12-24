@@ -670,6 +670,24 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
     }
 }
 
+/// The panes in the window that are SSH panes of its machine's own, or may be:
+/// one still to be attached to is only known not to be known as a shell.
+fn ssh_panes_of_the_machine(app: &Tty7App, cx: &App) -> Vec<u64> {
+    let slots = app.tabs.iter().flat_map(|tab| tab.pane.leaves());
+    slots
+        .filter_map(|slot| match slot {
+            PaneSlot::Ready(view) => {
+                let view = view.read(cx);
+                view.is_ssh_of_its_machine().then_some(view.pane_id)
+            }
+            PaneSlot::Connecting(pending) => {
+                let spawn = &pending.read(cx).spawn;
+                spawn.restore_pane.filter(|_| spawn.attach_only)
+            }
+        })
+        .collect()
+}
+
 /// Puts back into the seeds of a machine's own panes what `panes`, its records,
 /// say they are connected to. The window does not know it (see
 /// [`crate::core::session::SshPane`]), and a seed without it, for a tab closed and
@@ -1583,11 +1601,12 @@ pub(crate) fn sync_window(app: &Tty7App, cx: &mut App) {
                     .flat_map(|t| t.pane.terminals())
                     .map(|v| v.read(cx).pane_id)
                     .collect();
-                crate::ui::machine_mirror::MachineMirrors::note_seeded_panes(
-                    cx,
-                    host,
-                    seeded_records(&desired, |pane| open.contains(&pane)),
-                );
+                let mut seeded = seeded_records(&desired, |pane| open.contains(&pane));
+                // An SSH pane of the machine's own that it has only named, not
+                // sent the record of: one made up here would call it a shell.
+                let unsaid = ssh_panes_of_the_machine(app, cx);
+                seeded.retain(|r| r.ssh_spec.is_some() || !unsaid.contains(&r.id));
+                crate::ui::machine_mirror::MachineMirrors::note_seeded_panes(cx, host, seeded);
                 pump(cx, client_ws);
             }
         }
