@@ -435,6 +435,8 @@ pub struct SftpJobProgress {
     pub bytes_done: u64,
     #[serde(default)]
     pub bytes_total: u64,
+    /// Why it failed, or what one that was cancelled may have left on the
+    /// server.
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]

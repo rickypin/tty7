@@ -57,6 +57,11 @@ do with it.
 With no connection left, **Save As…** still works: **On This Computer…**, next to
 the path, saves the file locally.
 
+A save the server stops answering ends after 20 seconds without a word from it.
+Saving writes over the file itself, so the file may then be empty or only partly
+written, and the message says so. The text stays in the editor, unsaved, to be
+saved again.
+
 ## Transferring
 
 | Direction | How |
@@ -80,6 +85,21 @@ creates nothing.
 **Transfer History** in the overflow menu shows every transfer with its
 progress, and lets you cancel one in flight. The panel header summarises what is
 happening — *"2 transferring · 64%"*.
+
+A transfer ends with an error when the connection drops, or when the server has
+sent nothing for 30 seconds. Only silence counts: a transfer that is slow but
+moving is left to finish. Cancelling does not wait for the server.
+
+When an upload fails or is cancelled, tty7 deletes the temporary file, and a file
+that already had the name stays as it was. If the server does not confirm the
+deletion, the line of the transfer says under which name the upload may still be
+there. Two cases are different, and the line says so too:
+
+- The server does not answer the last step, which puts the upload in place. It
+  may have done it all the same, so look at the file before you upload again. The
+  same goes for cancelling during that step.
+- The server cannot replace a file in one step, and the old one had to be deleted
+  first. If the rest then goes wrong, the upload is kept, and the line names it.
 
 ## Permissions
 

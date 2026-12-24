@@ -208,6 +208,7 @@ impl russh_sftp::server::Handler for SftpServer {
 pub(crate) struct FakeSshd {
     pub(crate) conn: Arc<SshConnection>,
     counts: Arc<Counts>,
+    server: server::Handle,
 }
 
 impl FakeSshd {
@@ -240,6 +241,10 @@ impl FakeSshd {
 
         let mut config = server::Config::default();
         config.inactivity_timeout = None;
+        // Room for all a channel's window lets through: past this, russh stops
+        // reading for every channel, which sshd does not when one program
+        // hangs.
+        config.channel_buffer_size = 1024;
         config
             .keys
             .push(PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])));
@@ -251,11 +256,13 @@ impl FakeSshd {
             counts: Arc::clone(&counts),
             unanswered: unanswering.then(Vec::new),
         };
+        let (started, server) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.expect("accept the test client");
             let running = server::run_stream(Arc::new(config), socket, handler)
                 .await
                 .expect("server handshake");
+            let _ = started.send(running.handle());
             let _ = running.await;
         });
 
@@ -280,7 +287,23 @@ impl FakeSshd {
             .expect("auth round trip");
         assert!(auth.success(), "the fake accepts everyone");
         let conn = SshConnection::new(handle, ConnectionKey::from_spec(&spec), remote_forwards);
-        FakeSshd { conn, counts }
+        FakeSshd {
+            conn,
+            counts,
+            server: server.await.expect("the server is running"),
+        }
+    }
+
+    /// Ends the connection from the server's side.
+    pub(crate) async fn hang_up(&self) {
+        let _ = self
+            .server
+            .disconnect(
+                russh::Disconnect::ByApplication,
+                String::new(),
+                String::new(),
+            )
+            .await;
     }
 
     /// Session channels the server accepted.

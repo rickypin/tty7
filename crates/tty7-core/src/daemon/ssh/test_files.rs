@@ -4,11 +4,12 @@
 //! server without `posix-rename@openssh.com`, a rename that fails partway) is
 //! not something a test can arrange on the disk it runs on.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use russh_sftp::protocol::{
-    Attrs, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
 
 const DIR: u32 = 0o040000;
@@ -38,6 +39,12 @@ pub(crate) enum Answer {
     Refuse(StatusCode),
     /// No answer at all, and none to anything after it.
     Silence,
+    /// Nothing until the test says so, and then everything that was asked
+    /// meanwhile.
+    Until(tokio::sync::oneshot::Receiver<()>),
+    /// Done at once, and answered only after this long, as is anything after
+    /// it.
+    Late(Duration),
 }
 
 type Script = Box<dyn FnMut(&str, &mut Tree) -> Option<Answer> + Send>;
@@ -70,6 +77,8 @@ pub(crate) struct Tree {
     /// The states a temporary upload file has been in, contents and all, as
     /// seen after each request.
     pub(crate) temps: Vec<Node>,
+    /// The open folders that have been listed, for the end of the listing.
+    listed: HashSet<String>,
 }
 
 impl Tree {
@@ -252,6 +261,7 @@ impl RemoteFiles {
             windows: false,
             requests: Vec::new(),
             temps: Vec::new(),
+            listed: HashSet::new(),
         };
         let dir = Node {
             mode: DIR | 0o755,
@@ -263,6 +273,15 @@ impl RemoteFiles {
         tree.put("/srv", dir);
         Self {
             tree: Arc::new(Mutex::new(tree)),
+            script: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Another program serving the same files, which `on_request` of this one
+    /// says nothing about.
+    pub(crate) fn another_server(&self) -> Self {
+        Self {
+            tree: Arc::clone(&self.tree),
             script: Arc::new(Mutex::new(None)),
         }
     }
@@ -360,20 +379,31 @@ impl RemoteFiles {
                 None => None,
             }
         };
-        match answer {
+        let late = match answer {
             Some(Answer::Refuse(code)) => return Err(code),
             Some(Answer::Silence) => std::future::pending().await,
-            None => {}
+            Some(Answer::Until(told)) => match told.await {
+                Ok(()) => None,
+                Err(_) => std::future::pending().await,
+            },
+            Some(Answer::Late(late)) => Some(late),
+            None => None,
+        };
+        let result = {
+            let mut tree = self.tree();
+            let result = run(&mut tree);
+            let temps: Vec<Node> = tree
+                .names
+                .iter()
+                .filter(|(name, _)| name.contains(".tty7-upload-"))
+                .map(|(_, id)| tree.nodes[id].clone())
+                .collect();
+            tree.temps.extend(temps);
+            result
+        };
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
         }
-        let mut tree = self.tree();
-        let result = run(&mut tree);
-        let temps: Vec<Node> = tree
-            .names
-            .iter()
-            .filter(|(name, _)| name.contains(".tty7-upload-"))
-            .map(|(_, id)| tree.nodes[id].clone())
-            .collect();
-        tree.temps.extend(temps);
         result
     }
 }
@@ -464,6 +494,84 @@ impl russh_sftp::server::Handler for RemoteFiles {
             }
             file.data[offset as usize..end].copy_from_slice(&data);
             Ok(ok(id))
+        })
+        .await
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        self.serve(format!("read {handle}"), |tree| {
+            let data = &tree.nodes[&handle.parse().unwrap()].data;
+            let from = data.len().min(offset as usize);
+            let to = data.len().min(from + len as usize);
+            match from == to {
+                true => Err(StatusCode::Eof),
+                false => Ok(Data {
+                    id,
+                    data: data[from..to].to_vec(),
+                }),
+            }
+        })
+        .await
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+        self.serve(format!("opendir {path}"), |tree| {
+            let path = tree.resolve(&path, true)?;
+            match tree.node(&path, false)?.is(DIR) {
+                true => Ok(Handle {
+                    id,
+                    handle: format!("dir {path}"),
+                }),
+                false => Err(StatusCode::Failure),
+            }
+        })
+        .await
+    }
+
+    /// Everything in the folder on the first call.
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+        self.serve(format!("readdir {handle}"), |tree| {
+            if !tree.listed.insert(handle.clone()) {
+                tree.listed.remove(&handle);
+                return Err(StatusCode::Eof);
+            }
+            let folder = format!("{}/", handle.strip_prefix("dir ").unwrap());
+            let entries = tree.names.iter().filter_map(|(path, node)| {
+                let name = path.strip_prefix(&folder)?;
+                let entry = || File::new(name, tree.attrs(&tree.nodes[node]));
+                (!name.contains('/')).then(entry)
+            });
+            let files = entries.collect();
+            Ok(Name { id, files })
+        })
+        .await
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        self.serve(format!("rmdir {path}"), |tree| {
+            let path = tree.resolve(&path, false)?;
+            let inside = format!("{path}/");
+            if !tree.node(&path, false)?.is(DIR)
+                || tree.names.keys().any(|name| name.starts_with(&inside))
+            {
+                return Err(StatusCode::Failure);
+            }
+            tree.names.remove(&path);
+            Ok(ok(id))
+        })
+        .await
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        self.serve(format!("realpath {path}"), |tree| {
+            let files = vec![File::dummy(tree.resolve(&path, true)?)];
+            Ok(Name { id, files })
         })
         .await
     }
