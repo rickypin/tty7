@@ -10,7 +10,9 @@ use crate::daemon::protocol::{
 use crate::daemon::ssh::sftp::{remote_basename, upload_temp_name};
 use crate::daemon::transport;
 use crate::terminal::view::quiet_test_ssh_pane;
+use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
 use crate::ui::app::{Tab, Tty7App, test_window};
+use crate::ui::i18n::{L10nKey, t};
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::sftp::remote_parent;
 use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -112,6 +114,14 @@ impl Far {
                 op: SftpOp::Realpath { .. },
                 ..
             } => DaemonMsg::SftpOpResult(SftpOpResult::Link("/srv/app".into())),
+            ClientMsg::SftpOp {
+                pane_id,
+                op: SftpOp::RemoveFile { path },
+            } => {
+                let gone = (pane_id, remote_parent(&path), remote_basename(&path));
+                self.files.retain(|file| *file != gone);
+                DaemonMsg::SftpOpResult(SftpOpResult::Done)
+            }
             ClientMsg::SftpTransferStart(spec) => DaemonMsg::SftpTransferStarted {
                 job_id: self.start(spec),
             },
@@ -550,4 +560,28 @@ fn nothing_is_said_of_a_failed_cancel_once_the_transfer_is_over(cx: &mut TestApp
         app.sftp_close_browser(cx);
         assert!(app.sftp_panel.cancel_failed.is_empty(), "nor is it kept");
     });
+}
+
+/// Settings draw the app too. What came back to the panel used to go to the
+/// window that drew it last, and nowhere once that one was shut.
+#[gpui::test]
+fn a_file_is_deleted_though_settings_are_shut_meanwhile(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    s.far().put(1, "/srv/app", "old.txt");
+    s.app
+        .update_in(&mut s.vcx, |app, _, cx| app.sftp_refresh(cx));
+    s.settle();
+    assert_eq!(s.names(), ["old.txt".to_string()].into());
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        app.sftp_delete_entry(entry("old.txt"), window, cx);
+        app.open_settings_window_then(window, cx, None);
+    });
+    s.vcx.run_until_parked();
+    let opened = s.app.read_with(&s.vcx, |app, _| app.settings_window);
+    let (settings, _) = opened.expect("the settings window is open");
+    s.vcx.simulate_prompt_answer(t(L10nKey::Delete));
+    draw_and_close(&mut VisualTestContext::from_window(settings, &s.vcx));
+    s.wait();
+    assert_eq!(s.names(), BTreeSet::new());
+    assert_eq!(s.far().files, []);
 }

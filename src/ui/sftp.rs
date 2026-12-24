@@ -22,6 +22,7 @@ use crate::daemon::ssh::sftp::{remote_basename, remote_join, remote_parent, safe
 use crate::terminal::RemoteTerminal;
 use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, Tty7App};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{
     HEADING, META, ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, TEXT, TEXT_INSET,
 };
@@ -257,11 +258,15 @@ impl SftpPanelState {
             InputState::new(window, cx)
                 .placeholder(crate::ui::i18n::t(crate::ui::i18n::L10nKey::SearchFiles))
         });
-        let sub = cx.subscribe_in(&filter_input, window, |_this, _input, ev, _w, cx| {
-            if matches!(ev, gpui_component::input::InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let sub = own_window::subscribe(
+            &filter_input,
+            cx,
+            |_this, _input, ev: &gpui_component::input::InputEvent, _w, cx| {
+                if matches!(ev, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         Self {
             open_pane_id: None,
             open_workspace: None,
@@ -777,9 +782,9 @@ impl Tty7App {
         let cwd = self.sftp_panel.cwd.clone();
         let input = crate::ui::prefill::filled_box(cwd, window, cx);
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, _window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.sftp_commit_edit_path(cx),
                 InputEvent::Blur => this.sftp_cancel_edit_path(cx),
@@ -935,7 +940,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_panel.open_pane_id != Some(pane_id) {
                     return;
                 }
@@ -998,7 +1003,7 @@ impl Tty7App {
         let route = self.sftp_route();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { route.op(op) }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_panel.open_pane_id != Some(pane_id) {
                     return;
                 }
@@ -1030,17 +1035,18 @@ impl Tty7App {
             return;
         };
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.sftp_commit_edit(window, cx),
-                // OK is disabled while the box is empty, so the form has to
-                // redraw as the name is typed.
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        );
+        let sub =
+            own_window::subscribe(
+                &input,
+                cx,
+                |this, _input, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.sftp_commit_edit(window, cx),
+                    // OK is disabled while the box is empty, so the form has to
+                    // redraw as the name is typed.
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            );
         self.sftp_panel.editing = Some(edit);
         self.sftp_panel.editing_target = Some(target);
         self.sftp_panel.editing_sub = vec![sub];
@@ -1205,7 +1211,7 @@ impl Tty7App {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = own_window::update(&this, cx, |this, window, cx| {
                     this.sftp_upload_to(target, paths, window, cx)
                 });
             }
@@ -1264,7 +1270,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_still_shows(&target, window, cx) {
                     this.sftp_upload_confirmed(target, paths, cx);
                 }
