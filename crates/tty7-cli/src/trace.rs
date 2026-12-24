@@ -677,6 +677,10 @@ pub(crate) fn trace(
                         Ok(TraceStreamMsg::Events(events)) => {
                             if let Some(reporter) = reporter.as_mut() {
                                 for event in events {
+                                    // One read can bring a hundred of them.
+                                    if child.output_is_late(false) {
+                                        break;
+                                    }
                                     reporter.handle_event(backend, event);
                                 }
                             }

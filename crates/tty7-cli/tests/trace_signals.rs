@@ -37,6 +37,8 @@ enum Silent {
     Never,
     /// For [`HOLD`], and then it goes on.
     AtTheFirstEvent,
+    /// For a tenth of a second.
+    AtEveryEvent,
     AfterTheStart,
     FromTheBeginning,
 }
@@ -203,6 +205,7 @@ fn serve(
                         held = true;
                         std::thread::sleep(HOLD);
                     }
+                    Silent::AtEveryEvent => std::thread::sleep(Duration::from_millis(100)),
                     _ => {}
                 }
                 ReplyOk::AgentSessionReport(AgentSessionReportAck {
@@ -624,6 +627,24 @@ fn what_the_child_leaves_behind_can_go_on_writing() {
     traced.signal(libc::SIGTERM);
     assert_eq!(traced.status().code(), Some(7));
     assert!(server.has_an_end());
+}
+
+/// Also when it has said a lot at once, which would take the server longer.
+#[test]
+fn what_the_child_said_at_once_does_not_take_all_of_the_time() {
+    let server = Server::new(Silent::AtEveryEvent);
+    let traced = server.start(
+        &["--adapter", "pi"],
+        &format!(
+            "{SAYS} i=0; while [ $i -lt 200 ]; do i=$((i+1)); say $i; done > said; {}",
+            waits("trap 'cat said; exit 7' TERM")
+        ),
+    );
+    traced.signal(libc::SIGTERM);
+    assert_eq!(traced.status().code(), Some(7));
+    assert!(server.has_an_end());
+    let told = server.prompts().len();
+    assert!((1..200).contains(&told), "{told}");
 }
 
 /// The time that runs out in a request does not change what `trace` says.
