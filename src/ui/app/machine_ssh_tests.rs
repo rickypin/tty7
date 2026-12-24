@@ -21,6 +21,7 @@ use crate::terminal::view::TerminalView;
 use crate::ui::host_registry::HostId;
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::pending_pane::PendingState;
+use crate::ui::remote_workspace::RemoteLinks;
 use crate::ui::tree_sync;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use std::sync::{Arc, Mutex};
@@ -813,6 +814,95 @@ fn one_connected_from_here_in_the_same_window_stays_this_computers(cx: &mut Test
 fn own_leaf(tab: &Tab, cx: &gpui::App) -> bool {
     let views = tab.pane.terminals();
     views.iter().all(|v| v.read(cx).ssh_spec().is_some())
+}
+
+/// The number of the pane of one SSH tab connected from here, beside the
+/// machine's three.
+fn connect_one_from_here(far: &mut Far) -> u64 {
+    far.until("the machine's are up", |app, cx| {
+        let views = app.tabs.iter().flat_map(|tab| tab.pane.terminals());
+        let numbers = views.map(|v| (v.read(cx).pane_id, v.read(cx).is_ssh_of_its_machine()));
+        numbers.collect::<Vec<_>>() == [(SHELL, false), (WEB, true), (DB, true)]
+    });
+    let mine = save_host(far, "mine");
+    far.app.update_in(&mut far.vcx, |app, window, cx| {
+        app.connect_ssh_profile_at(mine, SpawnWhere::NewTab, window, cx)
+    });
+    let of_ours = |app: &Tty7App, cx: &gpui::App| {
+        let tab = app.tabs.iter().find(|tab| own_leaf(tab, cx))?;
+        Some(tab.pane.terminals()[0].read(cx).pane_id)
+    };
+    far.until("the one from here is up", |app, cx| {
+        of_ours(app, cx).is_some()
+    });
+    far.settle();
+    far.app
+        .read_with(&far.vcx, |app, cx| of_ours(app, cx).unwrap())
+}
+
+/// A disconnect is from the machine, and its SSH panes are the machine's as much
+/// as its shells are. What this computer is connected to itself is not.
+#[gpui::test]
+fn a_disconnect_lets_go_of_them_and_of_none_connected_from_here(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], split_and_ssh_tab);
+    let ours = connect_one_from_here(&mut far);
+    let let_go = |far: &Far| {
+        let panes = [SHELL, WEB, DB, ours].map(|pane| far.view(pane));
+        far.app.read_with(&far.vcx, |_, cx| {
+            panes.map(|v| (v.read(cx).terminal.exited, v.read(cx).wants_relink()))
+        })
+    };
+    assert_eq!(let_go(&far), [(false, false); 4]);
+
+    let host = far.host;
+    far.vcx.cx.update(|cx| RemoteLinks::disconnect(cx, host));
+    far.vcx.run_until_parked();
+    let (gone, kept) = ((true, true), (false, false));
+    assert_eq!(let_go(&far), [gone, gone, gone, kept]);
+    assert_eq!(far.daemon.dialled(), ["mine.example.com"]);
+    assert_eq!(far.daemon.killed(), [0_u64; 0]);
+}
+
+/// The machine ends the SSH panes of a workspace that is stopped or deleted along
+/// with its shells. One connected from here is not the machine's to end.
+fn ending_the_workspace(
+    cx: &mut TestAppContext,
+    verb: &str,
+    ask: fn(&mut gpui::App, &mut gpui::Window, WorkspaceId),
+) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], split_and_ssh_tab);
+    let ours = connect_one_from_here(&mut far);
+    far.vcx.update(|window, cx| {
+        let here = far.app.read(cx).workspace;
+        ask(cx, window, here)
+    });
+    far.vcx.run_until_parked();
+    let (_, said) = far.vcx.cx.pending_prompt().expect("it asks first");
+    assert!(said.contains('3'), "the machine's three: {said}");
+    far.vcx.cx.simulate_prompt_answer(verb);
+    let killed = |far: &Far| {
+        let mut killed = far.daemon.killed();
+        killed.sort_unstable();
+        killed
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while killed(&far) != [SHELL, WEB, DB] {
+        assert!(Instant::now() < deadline, "{:?}", far.daemon.killed());
+        far.vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(far.daemon.runs(ours));
+    assert_eq!(far.daemon.dialled(), ["mine.example.com"]);
+}
+
+#[gpui::test]
+fn stopping_the_workspace_ends_them_on_the_machine(cx: &mut TestAppContext) {
+    ending_the_workspace(cx, "Stop", crate::ui::windows::confirm_and_stop);
+}
+
+#[gpui::test]
+fn deleting_the_workspace_ends_them_on_the_machine(cx: &mut TestAppContext) {
+    ending_the_workspace(cx, "Delete", crate::ui::windows::confirm_and_delete);
 }
 
 /// This computer's own layout is another matter: it made those connections, and
