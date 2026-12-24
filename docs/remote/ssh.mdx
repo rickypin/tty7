@@ -220,8 +220,14 @@ replayed after reconnecting.
 
 ## Authentication prompts
 
-Password, key passphrase, and 2FA prompts appear as sheets inside the pane, with
-a **Remember (keychain)** option where it makes sense.
+Password, key passphrase, and 2FA prompts appear as a sheet, with a **Remember
+(keychain)** option where it makes sense.
+
+The sheet is for the pane you are in. A pane in another tab, or in the other
+half of a split, waits with its question until you go to it, and the connection
+dot on its tab is amber meanwhile. Whatever you had typed is still there when you
+come back to a question. Closing the pane, or leaving its workspace, cancels the
+question and the connection it was for.
 
 ## Host keys
 

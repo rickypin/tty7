@@ -1960,6 +1960,8 @@ impl Tty7App {
             }
         })
         .detach();
+        cx.on_release(|app, cx| app.cancel_ssh_questions(cx))
+            .detach();
         cx.on_app_quit(|app, cx| {
             app.save_session(cx);
             crate::core::window_state::WindowState::from_bounds(app.window_bounds).save();
@@ -4944,6 +4946,10 @@ impl Tty7App {
             window.focus(&settings.focus_handle, cx);
             return;
         }
+        if self.ssh_sheet_is_drawn(window, cx) {
+            self.focus_ssh_sheet(window, cx);
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             window.focus(&self.home_focus, cx);
             return;
@@ -4956,6 +4962,21 @@ impl Tty7App {
             let handle = leaf.focus_handle(cx);
             window.focus(&handle, cx);
         }
+    }
+
+    /// The pane the user is looking at and works in: of the tab on screen, the
+    /// one that has the keyboard or had it last. `None` while something drawn
+    /// over the tab has taken its place.
+    pub(crate) fn pane_in_front(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+        let covered = self.main_selection != MainSelection::Tab
+            || self.switcher.is_some()
+            || self.search.is_some()
+            || self.worktree_prompt.is_some()
+            || (self.settings.is_some() && self.settings_window.is_none())
+            // An open file or diff that is not docked beside the panes.
+            || (self.document_front().is_some() && self.document_dock_px(window, cx).is_none());
+        let tab = self.tabs.get(self.active).filter(|_| !covered)?;
+        tab.detail_pane(window, cx)
     }
 
     /// Sample which pane holds focus right now and record it against the
@@ -5530,6 +5551,7 @@ impl Tty7App {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_out_of_ssh_sheet(window, cx);
         if self.guard_last_pane(self.active, window, cx) {
             return;
         }
@@ -5683,6 +5705,7 @@ impl Tty7App {
     }
 
     fn cycle_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_out_of_ssh_sheet(window, cx);
         let leaves = match self.tabs.get(self.active) {
             Some(tab) => tab.pane.leaves(),
             None => return,
@@ -5706,6 +5729,7 @@ impl Tty7App {
     }
 
     fn focus_pane_dir(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_out_of_ssh_sheet(window, cx);
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -9316,6 +9340,11 @@ impl Tty7App {
 
     pub(crate) fn tab_ssh_dot(&self, tab: &Tab, cx: &App) -> Option<u32> {
         use crate::daemon::protocol::SshPhase;
+        const WAITING: u32 = 0xF59E0B;
+        let panes = tab.pane.terminals();
+        if panes.iter().any(|pane| self.ssh_prompt.is_waiting(pane)) {
+            return Some(WAITING);
+        }
         let leaf = tab.pane.first_leaf()?;
         let v = leaf.terminal()?.read(cx);
         if let Some(phase) = v.ssh_phase() {
@@ -9323,7 +9352,7 @@ impl Tty7App {
                 0xEF4444
             } else {
                 match phase {
-                    SshPhase::Connecting | SshPhase::Authenticating => 0xF59E0B,
+                    SshPhase::Connecting | SshPhase::Authenticating => WAITING,
                     SshPhase::Connected => 0x22C55E,
                     SshPhase::Failed { .. } => 0xEF4444,
                 }
@@ -10465,6 +10494,7 @@ impl Render for Tty7App {
         // open or not — a port that appears while the panel is shut is exactly
         // the one worth forwarding unasked.
         self.sync_port_watch(window, cx);
+        self.sync_ssh_sheet(window, cx);
         if cx.has_active_drag() {
             crate::ui::reorder::clear_pending(&self.reorder);
             crate::ui::pane_drag::clear_landing(&self.pane_drag);

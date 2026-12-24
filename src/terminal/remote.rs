@@ -2444,16 +2444,6 @@ impl RemoteTerminal {
             .and_then(|mut q| q.pop_front())
     }
 
-    pub fn take_auth_banner(&self) -> Option<String> {
-        let mut q = self.auth_prompts.lock().ok()?;
-        if matches!(q.front(), Some((_, AuthPromptKind::Banner { .. }))) {
-            if let Some((_, AuthPromptKind::Banner { text })) = q.pop_front() {
-                return Some(text);
-            }
-        }
-        None
-    }
-
     pub fn has_pending_auth(&self) -> bool {
         self.auth_prompts
             .lock()

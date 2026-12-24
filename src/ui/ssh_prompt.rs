@@ -1,10 +1,12 @@
+use std::time::{Duration, Instant};
+
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Window, div, prelude::*, px, rems,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement as _,
+    Styled as _, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 
 use crate::core::keychain::{CredentialStore as _, OsCredentialStore};
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, SshPhase};
@@ -278,9 +280,25 @@ pub(crate) fn host_key_changed_decision(typed: &str) -> AuthResponse {
     }
 }
 
+/// A pane's question that is not on screen, because its pane is not the one in
+/// front. It keeps the fields it is typed into, so what was half typed for one
+/// question can only ever be sent as the answer to that one.
+struct WaitingQuestion {
+    pane: Entity<TerminalView>,
+    request_id: u64,
+    model: PromptModel,
+    inputs: Vec<Entity<InputState>>,
+    remember: bool,
+    _subs: Vec<Subscription>,
+}
+
+/// How long the rest of a password may still be on its way after the sheet it
+/// was being typed into went away by itself.
+const STILL_TYPING: Duration = Duration::from_secs(3);
+
+/// The sheet on screen, and the panes' questions behind it.
 pub(crate) struct SshPromptState {
     pane: Option<Entity<TerminalView>>,
-    pane_id: Option<u64>,
     request_id: u64,
     model: Option<PromptModel>,
     banners: Vec<String>,
@@ -289,6 +307,9 @@ pub(crate) struct SshPromptState {
     phase: Option<SshPhase>,
     routed: Option<crate::ui::remote_connect::PendingAuth>,
     routed_host: Option<tty7_core::host::HostId>,
+    waiting: Vec<WaitingQuestion>,
+    /// When a sheet last went away under someone typing in it.
+    cut_short: Option<Instant>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -297,7 +318,6 @@ impl SshPromptState {
     pub(crate) fn new(cx: &mut Context<Tty7App>) -> Self {
         Self {
             pane: None,
-            pane_id: None,
             request_id: 0,
             model: None,
             banners: Vec::new(),
@@ -306,6 +326,8 @@ impl SshPromptState {
             phase: None,
             routed: None,
             routed_host: None,
+            waiting: Vec::new(),
+            cut_short: None,
             focus_handle: cx.focus_handle(),
             _subs: Vec::new(),
         }
@@ -313,7 +335,6 @@ impl SshPromptState {
 
     fn clear(&mut self) {
         self.pane = None;
-        self.pane_id = None;
         self.request_id = 0;
         self.model = None;
         self.inputs.clear();
@@ -322,6 +343,38 @@ impl SshPromptState {
         if let Some(pending) = self.routed.take() {
             pending.answer(AuthResponse::Cancelled);
         }
+    }
+
+    /// Take a pane's sheet off the screen with everything typed into it.
+    fn set_aside(&mut self) {
+        let (Some(pane), Some(model)) = (self.pane.take(), self.model.take()) else {
+            return;
+        };
+        let question = WaitingQuestion {
+            pane,
+            request_id: self.request_id,
+            model,
+            inputs: std::mem::take(&mut self.inputs),
+            remember: self.remember,
+            _subs: std::mem::take(&mut self._subs),
+        };
+        // Ahead of anything its pane has asked since.
+        self.waiting.insert(0, question);
+        self.clear();
+    }
+
+    fn put_up(&mut self, question: WaitingQuestion) {
+        self.pane = Some(question.pane);
+        self.request_id = question.request_id;
+        self.model = Some(question.model);
+        self.inputs = question.inputs;
+        self.remember = question.remember;
+        self._subs = question._subs;
+    }
+
+    /// `pane` has asked something that is not on screen.
+    pub(crate) fn is_waiting(&self, pane: &Entity<TerminalView>) -> bool {
+        self.waiting.iter().any(|q| &q.pane == pane)
     }
 }
 
@@ -332,29 +385,8 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane_id = view.read(cx).pane_id;
-        let (endpoint, auto_supplied, phase, banners, next) = {
+        let (endpoint, auto_supplied, phase, asked) = {
             let term = &view.read(cx).terminal;
-            let mut banners = Vec::new();
-            let mut next: Option<(u64, AuthPromptKind)> = None;
-            let want_prompt = self.ssh_prompt.model.is_none();
-            loop {
-                if want_prompt {
-                    match term.take_auth_prompt() {
-                        Some((_, AuthPromptKind::Banner { text })) => banners.push(text),
-                        Some(p) => {
-                            next = Some(p);
-                            break;
-                        }
-                        None => break,
-                    }
-                } else {
-                    match term.take_auth_banner() {
-                        Some(text) => banners.push(text),
-                        None => break,
-                    }
-                }
-            }
             let endpoint = term.ssh_endpoint().map(|(host, port)| PromptEndpoint {
                 user: term.ssh_user().unwrap_or_default(),
                 host,
@@ -364,46 +396,125 @@ impl Tty7App {
                 endpoint,
                 term.auto_supplied_password(),
                 term.ssh_phase(),
-                banners,
-                next,
+                std::iter::from_fn(|| term.take_auth_prompt()).collect::<Vec<_>>(),
             )
         };
 
-        self.ssh_prompt.banners.extend(banners);
         if phase.is_some() {
             self.ssh_prompt.phase = phase;
         }
+        for (request_id, kind) in asked {
+            if let AuthPromptKind::Banner { text } = kind {
+                self.ssh_prompt.banners.push(text);
+                continue;
+            }
+            let Some(model) = PromptModel::from_prompt(kind, endpoint.clone(), auto_supplied)
+            else {
+                continue;
+            };
+            let (inputs, subs) = build_inputs(&model, window, cx);
+            self.ssh_prompt.waiting.push(WaitingQuestion {
+                pane: view.clone(),
+                request_id,
+                model,
+                inputs,
+                remember: false,
+                _subs: subs,
+            });
+        }
+        self.sync_ssh_sheet(window, cx);
+        cx.notify();
+    }
 
-        if let Some((request_id, kind)) = next {
-            if let Some(model) = PromptModel::from_prompt(kind, endpoint, auto_supplied) {
-                let inputs = build_inputs(&model, window, cx);
-                let mut subs = Vec::new();
-                for input in &inputs {
-                    subs.push(cx.subscribe_in(
-                        input,
-                        window,
-                        |this, _input, ev: &InputEvent, window, cx| match ev {
-                            InputEvent::PressEnter { .. } => this.submit_ssh_prompt(window, cx),
-                            // The changed-host sheet enables Override off the
-                            // typed text, so the flag has to be recomputed
-                            // between keystrokes rather than at whatever
-                            // repaint happened to come along.
-                            InputEvent::Change => cx.notify(),
-                            _ => {}
-                        },
-                    ));
-                }
-                self.ssh_prompt.pane = Some(view.clone());
-                self.ssh_prompt.pane_id = Some(pane_id);
-                self.ssh_prompt.request_id = request_id;
-                self.ssh_prompt.model = Some(model);
-                self.ssh_prompt.inputs = inputs;
-                self.ssh_prompt.remember = false;
-                self.ssh_prompt._subs = subs;
-                self.focus_ssh_sheet(window, cx);
+    /// Bring the sheet into line with what is on screen now. A pane's question
+    /// is shown while its pane is the one in front, kept while it is not, and
+    /// answered with a cancel once the pane or its session is gone.
+    ///
+    /// Run on every frame rather than from each way a pane can close, a tab or
+    /// a split can change and a workspace can be left: there are many, and the
+    /// one that was missed held the sheet for good.
+    pub(crate) fn sync_ssh_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ssh_prompt.model.is_none() && self.ssh_prompt.waiting.is_empty() {
+            return;
+        }
+        let had_keyboard = self.ssh_sheet_has_keyboard(window, cx);
+        self.settle_ssh_sheet(had_keyboard, window, cx);
+    }
+
+    /// `had_keyboard` is about the sheet that was up before this, which may be
+    /// gone already.
+    fn settle_ssh_sheet(
+        &mut self,
+        had_keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open: Vec<_> = self.tabs.iter().flat_map(|t| t.pane.terminals()).collect();
+        let over = |pane: &Entity<TerminalView>, cx: &App| {
+            !open.contains(pane) || pane.read(cx).terminal.child_exited()
+        };
+        self.ssh_prompt.waiting.retain(|q| {
+            let over = over(&q.pane, cx);
+            if over {
+                cancel_question(&q.pane, q.request_id, cx);
+            }
+            !over
+        });
+
+        let front = self.pane_in_front(window, cx);
+        if let Some(pane) = self.ssh_prompt.pane.clone() {
+            if over(&pane, cx) {
+                self.note_cut_short(had_keyboard, cx);
+                self.respond_active(AuthResponse::Cancelled, cx);
+                self.ssh_prompt.clear();
+            } else if front.as_ref() != Some(&pane) {
+                self.ssh_prompt.set_aside();
             }
         }
-        cx.notify();
+
+        // A prompt is drawn over the sheet, and has the keyboard.
+        if crate::ui::prompt::is_open_in(window, cx) {
+            return;
+        }
+        if self.ssh_prompt.model.is_none()
+            && let Some(front) = &front
+            && let Some(ix) = self
+                .ssh_prompt
+                .waiting
+                .iter()
+                .position(|q| &q.pane == front)
+        {
+            let question = self.ssh_prompt.waiting.remove(ix);
+            self.ssh_prompt.put_up(question);
+            // The keyboard is about to leave the pane, and the pane is what
+            // the sheet goes by.
+            self.remember_focused_leaf(front.entity_id());
+            if had_keyboard || !typing_in_a_field(window, cx) {
+                self.focus_raised_sheet(window, cx);
+            }
+        }
+        match &self.ssh_prompt.pane {
+            None if self.ssh_prompt.model.is_none() && had_keyboard => {
+                self.focus_active(window, cx)
+            }
+            // Back in the pane, by a click or by its tab coming to the front:
+            // what is typed next is the answer.
+            Some(pane) if pane.read(cx).focus_handle.is_focused(window) => {
+                self.focus_ssh_sheet(window, cx)
+            }
+            _ => {}
+        }
+    }
+
+    /// Cancels every question this window has up or waiting.
+    pub(crate) fn cancel_ssh_questions(&mut self, cx: &App) {
+        if let Some(pane) = &self.ssh_prompt.pane {
+            cancel_question(pane, self.ssh_prompt.request_id, cx);
+        }
+        self.ssh_prompt.clear();
+        for question in self.ssh_prompt.waiting.drain(..) {
+            cancel_question(&question.pane, question.request_id, cx);
+        }
     }
 
     pub(crate) fn raise_routed_auth(
@@ -413,7 +524,8 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> crate::ui::remote_workspace::SheetOutcome {
         use crate::ui::remote_workspace::SheetOutcome;
-        if self.ssh_prompt.model.is_some() {
+        self.sync_ssh_sheet(window, cx);
+        if self.ssh_prompt.model.is_some() || crate::ui::prompt::is_open_in(window, cx) {
             return SheetOutcome::GiveBack(pending);
         }
         let Some(model) = PromptModel::from_prompt(
@@ -428,50 +540,81 @@ impl Tty7App {
             cx.notify();
             return SheetOutcome::Raised;
         };
-        let inputs = build_inputs(&model, window, cx);
-        let mut subs = Vec::new();
-        for input in &inputs {
-            subs.push(cx.subscribe_in(
-                input,
-                window,
-                |this, _input, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::PressEnter { .. } => this.submit_ssh_prompt(window, cx),
-                    // Same reason as the pane-routed path above: Override's
-                    // enabled state is read off the input on every repaint.
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                },
-            ));
-        }
-        self.ssh_prompt.pane = None;
-        self.ssh_prompt.pane_id = None;
-        self.ssh_prompt.request_id = 0;
+        let (inputs, subs) = build_inputs(&model, window, cx);
         self.ssh_prompt.model = Some(model);
         self.ssh_prompt.inputs = inputs;
         self.ssh_prompt.remember = false;
         self.ssh_prompt._subs = subs;
         self.ssh_prompt.routed_host = Some(pending.host);
         self.ssh_prompt.routed = Some(pending);
-        self.focus_ssh_sheet(window, cx);
+        self.focus_raised_sheet(window, cx);
         cx.notify();
         SheetOutcome::Raised
+    }
+
+    /// Put the keyboard on a sheet that has just come up. If the one before it
+    /// went away while it was being typed into, the rest of that password is
+    /// still coming, and must not go into this one's field, let alone to its
+    /// machine: it gets the card, where it does nothing.
+    fn focus_raised_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let cut_short = self.ssh_prompt.cut_short.take();
+        if cut_short.is_some_and(|at| now.duration_since(at) < STILL_TYPING) {
+            window.focus(&self.ssh_prompt.focus_handle, cx);
+        } else {
+            self.focus_ssh_sheet(window, cx);
+        }
+    }
+
+    /// Call with the sheet still up, when it is about to go without the user
+    /// having answered it.
+    fn note_cut_short(&mut self, had_keyboard: bool, cx: &App) {
+        let mut inputs = self.ssh_prompt.inputs.iter();
+        if had_keyboard && inputs.any(|input| !input.read(cx).value().is_empty()) {
+            self.ssh_prompt.cut_short = Some(cx.background_executor().now());
+        }
     }
 
     /// Put the keyboard on the sheet just raised: its first field, or the
     /// card itself when it has none. The unknown-host sheet has no field, and
     /// focusing only fields left it with nothing — Escape never reached the
     /// card and every keystroke went to the terminal behind it.
-    fn focus_ssh_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_ssh_sheet(&self, window: &mut Window, cx: &mut App) {
         match self.ssh_prompt.inputs.first() {
             Some(first) => first.update(cx, |s, cx| s.focus(window, cx)),
             None => window.focus(&self.ssh_prompt.focus_handle, cx),
         }
     }
 
-    /// A sheet is up: it holds the keyboard, and a prompt raised over it would
-    /// cover it.
-    pub(crate) fn ssh_sheet_is_up(&self) -> bool {
+    /// A sheet is on screen, and a prompt raised now would cover it. A pane's
+    /// question whose pane is not in front is not on screen.
+    pub(crate) fn ssh_sheet_is_drawn(&self, window: &Window, cx: &App) -> bool {
         self.ssh_prompt.model.is_some()
+            && match &self.ssh_prompt.pane {
+                Some(pane) => self.pane_in_front(window, cx).as_ref() == Some(pane),
+                None => true,
+            }
+    }
+
+    fn ssh_sheet_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.ssh_prompt.model.is_some()
+            && (self.ssh_prompt.focus_handle.contains_focused(window, cx)
+                || self
+                    .ssh_prompt
+                    .inputs
+                    .iter()
+                    .any(|input| input.focus_handle(cx).is_focused(window)))
+    }
+
+    /// Hand the keyboard from a pane's sheet to its pane, for a move between
+    /// panes to start from. It goes back to the sheet if the move goes nowhere.
+    pub(crate) fn step_out_of_ssh_sheet(&self, window: &mut Window, cx: &mut App) {
+        if let Some(pane) = &self.ssh_prompt.pane
+            && self.ssh_sheet_has_keyboard(window, cx)
+        {
+            let handle = pane.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+        }
     }
 
     /// The routed sheet on screen belongs to an attempt that has stopped
@@ -495,6 +638,7 @@ impl Tty7App {
         if !self.routed_auth_abandoned() {
             return;
         }
+        self.note_cut_short(self.ssh_sheet_has_keyboard(window, cx), cx);
         self.dismiss_and_advance(window, cx);
     }
 
@@ -606,33 +750,17 @@ impl Tty7App {
     }
 
     fn dismiss_and_advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.ssh_prompt.pane.clone();
+        // Every other overlay hands focus back on the way out; this one left it
+        // on an element that was no longer there, and `submit_ssh_prompt` comes
+        // through here too — so after a successful login, with the pane
+        // connected and waiting, the next keystroke went nowhere until the user
+        // clicked.
+        let had_keyboard = self.ssh_sheet_has_keyboard(window, cx);
         if let Some(host) = self.ssh_prompt.routed_host.take() {
             crate::ui::remote_workspace::release_auth_sheet(host, cx);
         }
         self.ssh_prompt.clear();
-        if let Some(pane) = pane {
-            self.on_auth_prompt_ready(pane, window, cx);
-        }
-        if self.ssh_prompt.model.is_none() {
-            let waiting = self
-                .tabs
-                .iter()
-                .flat_map(|t| t.pane.terminals())
-                .find(|l| l.read(cx).terminal.has_pending_auth());
-            if let Some(view) = waiting {
-                self.on_auth_prompt_ready(view, window, cx);
-            }
-        }
-        if self.ssh_prompt.model.is_none() {
-            // Nothing else is asking, so the sheet stops rendering and the
-            // focus it held goes with it. Every other overlay hands focus back
-            // on the way out; this one left it on an element that was no
-            // longer there, and `submit_ssh_prompt` comes through here too —
-            // so after a successful login, with the pane connected and
-            // waiting, the next keystroke went nowhere until the user clicked.
-            self.focus_active(window, cx);
-        }
+        self.settle_ssh_sheet(had_keyboard, window, cx);
         cx.notify();
     }
 
@@ -697,15 +825,8 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.ssh_prompt.model.is_none() && self.ssh_prompt.banners.is_empty() {
-            return None;
-        }
-        let focused_pane_id = self
-            .tabs
-            .get(self.active)
-            .and_then(|t| t.pane.focused_or_first(window, cx))
-            .map(|p| p.read(cx).pane_id);
-        if self.ssh_prompt.pane_id.is_some() && focused_pane_id != self.ssh_prompt.pane_id {
+        let drawn = self.ssh_sheet_is_drawn(window, cx);
+        if !drawn && self.ssh_prompt.banners.is_empty() {
             return None;
         }
 
@@ -715,7 +836,7 @@ impl Tty7App {
             stack = stack.child(self.render_ssh_banner(ix, banner, cx));
         }
 
-        if let Some(model) = &self.ssh_prompt.model {
+        if let Some(model) = self.ssh_prompt.model.as_ref().filter(|_| drawn) {
             stack = stack.child(self.render_ssh_sheet(model, cx));
         }
 
@@ -1097,9 +1218,9 @@ fn build_inputs(
     model: &PromptModel,
     window: &mut Window,
     cx: &mut Context<Tty7App>,
-) -> Vec<Entity<InputState>> {
+) -> (Vec<Entity<InputState>>, Vec<Subscription>) {
     let count = model.input_count();
-    (0..count)
+    let inputs: Vec<_> = (0..count)
         .map(|i| {
             let masked = match model {
                 PromptModel::Password { .. } | PromptModel::KeyPassphrase { .. } => true,
@@ -1110,7 +1231,42 @@ fn build_inputs(
             };
             cx.new(|cx| InputState::new(window, cx).masked(masked))
         })
-        .collect()
+        .collect();
+    let subs = inputs
+        .iter()
+        .map(|input| {
+            cx.subscribe_in(
+                input,
+                window,
+                |this, input, ev: &InputEvent, window, cx| match ev {
+                    // Submitting sends the sheet on screen, which has to be the
+                    // one this was typed into.
+                    InputEvent::PressEnter { .. } if this.ssh_prompt.inputs.contains(input) => {
+                        this.submit_ssh_prompt(window, cx)
+                    }
+                    // The changed-host sheet enables Override off the typed
+                    // text, so the flag has to be recomputed between keystrokes
+                    // rather than at whatever repaint happened to come along.
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            )
+        })
+        .collect();
+    (inputs, subs)
+}
+
+/// Someone is typing in a file, a commit message or a tab's name, say. A pane
+/// asking beside it shows its sheet, and gets the keyboard when that is over.
+fn typing_in_a_field(window: &mut Window, cx: &mut App) -> bool {
+    window
+        .focused_input(cx)
+        .is_some_and(|field| field.focus_handle(cx).is_focused(window))
+}
+
+fn cancel_question(pane: &Entity<TerminalView>, request_id: u64, cx: &App) {
+    let terminal = &pane.read(cx).terminal;
+    terminal.respond_auth(request_id, AuthResponse::Cancelled);
 }
 
 #[cfg(test)]
@@ -1644,5 +1800,643 @@ mod focus_tests {
         window
             .update(cx, |app, _, _| assert!(app.ssh_prompt.model.is_some()))
             .unwrap();
+    }
+}
+
+/// Panes that ask, played from the daemon's end of the socket.
+#[cfg(test)]
+pub(crate) mod test_questions {
+    use super::*;
+    use crate::daemon::protocol::{ClientMsg, DaemonMsg};
+    use crate::daemon::transport::Stream;
+    use crate::terminal::view::quiet_test_ssh_pane;
+    use crate::ui::pane::{Pane, PaneSlot};
+    use gpui::VisualTestContext;
+    use std::time::{Duration, Instant};
+
+    pub(crate) struct AskingPane {
+        pub view: Entity<TerminalView>,
+        daemon: Stream,
+    }
+
+    pub(crate) fn password(host: &str) -> AuthPromptKind {
+        AuthPromptKind::Password {
+            user: "me".into(),
+            host: host.into(),
+        }
+    }
+
+    pub(crate) fn ssh_pane(
+        pane_id: u64,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> AskingPane {
+        app.update_in(vcx, |_, window, cx| {
+            let (view, daemon) = quiet_test_ssh_pane(pane_id, window, cx);
+            AskingPane { view, daemon }
+        })
+    }
+
+    /// A tab of its own for a pane that has not asked anything yet.
+    pub(crate) fn ssh_tab(
+        pane_id: u64,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> AskingPane {
+        let pane = ssh_pane(pane_id, app, vcx);
+        app.update_in(vcx, |app, window, cx| {
+            app.tabs
+                .push(crate::ui::app::Tab::new(Pane::leaf(PaneSlot::Ready(
+                    pane.view.clone(),
+                ))));
+            app.focus_active(window, cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        pane
+    }
+
+    impl AskingPane {
+        pub(crate) fn tell(&mut self, msg: DaemonMsg) {
+            msg.encode(&mut self.daemon).expect("the pane is attached");
+        }
+
+        /// The far end asks, and the window hears of it.
+        pub(crate) fn ask(
+            &mut self,
+            request_id: u64,
+            prompt: AuthPromptKind,
+            app: &Entity<Tty7App>,
+            vcx: &mut VisualTestContext,
+        ) {
+            self.tell(DaemonMsg::AuthPrompt { request_id, prompt });
+            let view = self.view.clone();
+            self.wait_until(vcx, "the question arrives", |v| {
+                v.terminal.has_pending_auth()
+            });
+            app.update_in(vcx, |app, window, cx| {
+                app.on_auth_prompt_ready(view, window, cx)
+            });
+            vcx.run_until_parked();
+        }
+
+        pub(crate) fn wait_until(
+            &self,
+            vcx: &mut VisualTestContext,
+            what: &str,
+            done: impl Fn(&TerminalView) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.view.read_with(vcx, |v, _| done(v)) {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The next answer the window sends, or `None` if none comes.
+        pub(crate) fn answer(&mut self) -> Option<(u64, AuthResponse)> {
+            self.answer_within(Duration::from_secs(5))
+        }
+
+        pub(crate) fn no_answer(&mut self) -> bool {
+            self.answer_within(Duration::from_millis(150)).is_none()
+        }
+
+        fn answer_within(&mut self, limit: Duration) -> Option<(u64, AuthResponse)> {
+            self.daemon.set_read_timeout(Some(limit)).unwrap();
+            loop {
+                match ClientMsg::read(&mut self.daemon) {
+                    Ok(ClientMsg::AuthResponse {
+                        request_id,
+                        response,
+                    }) => return Some((request_id, response)),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    /// The pane whose sheet is on screen, as opposed to merely held.
+    pub(crate) fn sheet_on_screen(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> Option<gpui::EntityId> {
+        app.update_in(vcx, |app, window, cx| {
+            let drawn = app.ssh_sheet_is_drawn(window, cx);
+            app.ssh_prompt
+                .pane
+                .as_ref()
+                .filter(|_| drawn)
+                .map(|pane| pane.entity_id())
+        })
+    }
+
+    /// Return in the field. Not as a keystroke: the test platform types the
+    /// newline as well, which no real one does.
+    pub(crate) fn submit(vcx: &mut VisualTestContext) {
+        vcx.dispatch_action(gpui_component::input::Enter {
+            secondary: false,
+            shift: false,
+        });
+    }
+
+    pub(crate) fn typed(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> String {
+        app.read_with(vcx, |app, cx| {
+            app.ssh_prompt
+                .inputs
+                .first()
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod pane_sheet_tests {
+    use super::test_questions::*;
+    use super::*;
+    use crate::core::actions::{CloseActiveTab, FocusNextPane, FocusPaneLeft, FocusPaneRight};
+    use crate::daemon::protocol::DaemonMsg;
+    use crate::ui::app::MainSelection;
+    use crate::ui::app::test_window::harness;
+    use crate::ui::pane::{Pane, PaneSlot};
+    use gpui::{TestAppContext, VisualTestContext};
+    use tty7_core::core::agent_session::AgentSessionId;
+
+    fn secret(s: &str) -> AuthResponse {
+        AuthResponse::Secret(s.into())
+    }
+
+    fn activate(index: usize, app: &Entity<Tty7App>, vcx: &mut VisualTestContext) {
+        app.update_in(vcx, |app, window, cx| app.activate(index, window, cx));
+        vcx.run_until_parked();
+    }
+
+    fn has_keyboard(pane: &AskingPane, vcx: &mut VisualTestContext) -> bool {
+        let handle = pane.view.read_with(vcx, |v, _| v.focus_handle.clone());
+        vcx.update(|window, _| handle.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn closing_the_asking_pane_cancels_its_question_and_frees_the_sheet(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut first = ssh_tab(1, &app, &mut vcx);
+        let mut second = ssh_tab(2, &app, &mut vcx);
+
+        first.ask(7, password("a"), &app, &mut vcx);
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(first.view.entity_id())
+        );
+
+        app.update_in(&mut vcx, |app, window, cx| app.close_tab(0, window, cx));
+        vcx.run_until_parked();
+        assert_eq!(first.answer(), Some((7, AuthResponse::Cancelled)));
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        assert!(has_keyboard(&second, &mut vcx));
+
+        second.ask(8, password("b"), &app, &mut vcx);
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(second.view.entity_id())
+        );
+        vcx.simulate_input("beta");
+        submit(&mut vcx);
+        assert_eq!(second.answer(), Some((8, secret("beta"))));
+    }
+
+    /// The question that was already queued behind the closed one has nobody
+    /// left to call it up but the window itself.
+    #[gpui::test]
+    fn closing_the_asking_pane_shows_the_question_behind_it(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut first = ssh_tab(1, &app, &mut vcx);
+        let mut second = ssh_tab(2, &app, &mut vcx);
+        first.ask(7, password("a"), &app, &mut vcx);
+        second.ask(8, password("b"), &app, &mut vcx);
+
+        app.update_in(&mut vcx, |app, window, cx| app.close_tab(0, window, cx));
+        vcx.run_until_parked();
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(second.view.entity_id())
+        );
+        vcx.simulate_input("beta");
+        assert_eq!(typed(&app, &mut vcx), "beta");
+        assert!(second.no_answer(), "nobody has answered it yet");
+    }
+
+    #[gpui::test]
+    fn a_background_tabs_question_waits_for_its_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let front = ssh_tab(1, &app, &mut vcx);
+        let mut back = ssh_tab(2, &app, &mut vcx);
+        assert!(has_keyboard(&front, &mut vcx));
+
+        back.ask(3, password("b"), &app, &mut vcx);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        assert!(
+            has_keyboard(&front, &mut vcx),
+            "the pane being typed in keeps the keyboard"
+        );
+        app.read_with(&vcx, |app, cx| {
+            assert_eq!(
+                app.tab_ssh_dot(&app.tabs[1], cx),
+                Some(0xF59E0B),
+                "its tab says it is waiting"
+            );
+            assert_eq!(app.tab_ssh_dot(&app.tabs[0], cx), None);
+        });
+
+        activate(1, &app, &mut vcx);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), Some(back.view.entity_id()));
+        vcx.simulate_input("beta");
+        submit(&mut vcx);
+        assert_eq!(back.answer(), Some((3, secret("beta"))));
+        assert!(has_keyboard(&back, &mut vcx));
+    }
+
+    #[gpui::test]
+    fn half_typed_text_stays_with_the_question_it_was_typed_for(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut first = ssh_tab(1, &app, &mut vcx);
+        let mut second = ssh_tab(2, &app, &mut vcx);
+        first.ask(1, password("a"), &app, &mut vcx);
+        second.ask(2, password("b"), &app, &mut vcx);
+
+        vcx.simulate_input("alp");
+        activate(1, &app, &mut vcx);
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(second.view.entity_id())
+        );
+        assert_eq!(typed(&app, &mut vcx), "");
+        assert!(first.no_answer(), "looking away is not an answer");
+        app.update(&mut vcx, |app, cx| {
+            let field = app.ssh_prompt.waiting[0].inputs[0].clone();
+            field.update(cx, |_, cx| {
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                })
+            });
+        });
+        assert!(
+            second.no_answer(),
+            "Return in one question's field does not answer another"
+        );
+
+        vcx.simulate_input("beta");
+        activate(0, &app, &mut vcx);
+        assert_eq!(typed(&app, &mut vcx), "alp");
+        vcx.simulate_input("ha");
+        submit(&mut vcx);
+        assert_eq!(first.answer(), Some((1, secret("alpha"))));
+        assert!(second.no_answer());
+
+        activate(1, &app, &mut vcx);
+        assert_eq!(typed(&app, &mut vcx), "beta");
+        submit(&mut vcx);
+        assert_eq!(second.answer(), Some((2, secret("beta"))));
+    }
+
+    fn give_keyboard(pane: &AskingPane, vcx: &mut VisualTestContext) {
+        let handle = pane.view.read_with(vcx, |v, _| v.focus_handle.clone());
+        vcx.update(|window, cx| window.focus(&handle, cx));
+        vcx.run_until_parked();
+    }
+
+    /// Two panes side by side in one tab, the right one with the keyboard.
+    fn split(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> (AskingPane, AskingPane) {
+        let left = ssh_tab(1, app, vcx);
+        let right = ssh_pane(2, app, vcx);
+        app.update_in(vcx, |app, _, cx| {
+            let first = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
+            app.tabs[0].pane = Pane::split_node(
+                gpui::Axis::Horizontal,
+                0.5,
+                first,
+                Pane::leaf(PaneSlot::Ready(right.view.clone())),
+            );
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        give_keyboard(&right, vcx);
+        (left, right)
+    }
+
+    #[gpui::test]
+    fn the_sheet_follows_the_focus_between_the_panes_of_a_split(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let (left, mut right) = split(&app, &mut vcx);
+
+        right.ask(5, password("b"), &app, &mut vcx);
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(right.view.entity_id())
+        );
+        vcx.simulate_input("be");
+        assert_eq!(typed(&app, &mut vcx), "be");
+
+        give_keyboard(&left, &mut vcx);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        assert!(has_keyboard(&left, &mut vcx));
+        assert!(right.no_answer());
+
+        give_keyboard(&right, &mut vcx);
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(right.view.entity_id())
+        );
+        vcx.simulate_input("ta");
+        submit(&mut vcx);
+        assert_eq!(right.answer(), Some((5, secret("beta"))));
+    }
+
+    /// The keys that move between panes start from the pane with the keyboard,
+    /// which its sheet has taken.
+    #[gpui::test]
+    fn the_pane_keys_work_from_a_panes_sheet(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let (left, mut right) = split(&app, &mut vcx);
+        right.ask(5, password("b"), &app, &mut vcx);
+        vcx.simulate_input("be");
+
+        vcx.dispatch_action(FocusNextPane);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        assert!(has_keyboard(&left, &mut vcx));
+
+        vcx.dispatch_action(FocusNextPane);
+        assert_eq!(typed(&app, &mut vcx), "be");
+        vcx.dispatch_action(FocusPaneRight);
+        assert_eq!(
+            sheet_on_screen(&app, &mut vcx),
+            Some(right.view.entity_id()),
+            "there is nothing to the right of it to move to"
+        );
+        vcx.simulate_input("ta");
+        assert_eq!(typed(&app, &mut vcx), "beta");
+
+        vcx.dispatch_action(FocusPaneLeft);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        assert!(has_keyboard(&left, &mut vcx));
+        assert!(right.no_answer());
+    }
+
+    /// The pane that is asking is the one to close, though its sheet has the
+    /// keyboard.
+    #[gpui::test]
+    fn the_close_key_closes_the_half_of_a_split_that_asks(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let (left, mut right) = split(&app, &mut vcx);
+        right.ask(5, password("b"), &app, &mut vcx);
+
+        vcx.dispatch_action(CloseActiveTab);
+        assert_eq!(right.answer(), Some((5, AuthResponse::Cancelled)));
+        assert!(has_keyboard(&left, &mut vcx));
+        let left_open = app.read_with(&vcx, |app, _| app.tabs[0].pane.terminals());
+        assert_eq!(left_open, std::slice::from_ref(&left.view));
+    }
+
+    /// A machine's own sheet belongs to the window, whichever tab is in front.
+    #[gpui::test]
+    fn a_machines_sheet_keeps_the_keyboard_as_the_tab_changes(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let _first = ssh_tab(1, &app, &mut vcx);
+        let second = ssh_tab(2, &app, &mut vcx);
+        let (pending, rx, _asker) = crate::ui::remote_connect::PendingAuth::for_test(
+            tty7_core::host::HostId(7),
+            password("a"),
+        );
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.raise_routed_auth(pending, window, cx);
+        });
+        vcx.run_until_parked();
+
+        vcx.simulate_input("al");
+        activate(1, &app, &mut vcx);
+        vcx.simulate_input("pha");
+        submit(&mut vcx);
+        assert_eq!(rx.try_recv().ok(), Some(secret("alpha")));
+        assert!(has_keyboard(&second, &mut vcx));
+    }
+
+    #[gpui::test]
+    fn a_question_does_not_take_the_keyboard_from_a_field(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| app.start_rename(0, window, cx));
+        vcx.run_until_parked();
+
+        pane.ask(1, password("a"), &app, &mut vcx);
+        vcx.simulate_input("prod");
+        assert_eq!(typed(&app, &mut vcx), "");
+        submit(&mut vcx);
+        assert!(pane.no_answer());
+        app.read_with(&vcx, |app, _| {
+            let name = app.tabs[0].name.as_deref();
+            assert!(name.is_some_and(|name| name.ends_with("prod")), "{name:?}")
+        });
+
+        vcx.simulate_input("alpha");
+        submit(&mut vcx);
+        assert_eq!(pane.answer(), Some((1, secret("alpha"))));
+    }
+
+    #[gpui::test]
+    fn a_pane_behind_something_else_in_its_place_is_not_in_front(cx: &mut TestAppContext) {
+        type Step = fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>);
+        let covers: [(&str, Step, Step); 3] = [
+            (
+                "a file filling the tab",
+                |app, window, cx| {
+                    app.toggle_code_panel(window, cx);
+                    app.toggle_document_fill(cx);
+                },
+                |app, window, cx| app.toggle_code_panel(window, cx),
+            ),
+            (
+                "the settings page",
+                |app, window, cx| app.open_settings_then(window, cx, |_, _, _| ()),
+                |app, window, cx| app.close_settings(window, cx),
+            ),
+            (
+                "an agent's session",
+                |app, _, cx| {
+                    app.main_selection = MainSelection::AgentSession(AgentSessionId::new());
+                    cx.notify();
+                },
+                |app, window, cx| app.activate(0, window, cx),
+            ),
+        ];
+        let (app, mut vcx) = harness(cx);
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        pane.ask(1, password("a"), &app, &mut vcx);
+        for (what, cover, uncover) in covers {
+            let on_screen = Some(pane.view.entity_id());
+            assert_eq!(sheet_on_screen(&app, &mut vcx), on_screen, "before {what}");
+            app.update_in(&mut vcx, cover);
+            vcx.run_until_parked();
+            assert_eq!(sheet_on_screen(&app, &mut vcx), None, "behind {what}");
+            app.update_in(&mut vcx, uncover);
+            vcx.run_until_parked();
+            assert_eq!(sheet_on_screen(&app, &mut vcx), on_screen, "after {what}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_panes_sheet_steps_aside_for_the_switcher(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        pane.ask(1, password("a"), &app, &mut vcx);
+        vcx.simulate_input("al");
+
+        app.update_in(&mut vcx, |app, window, cx| app.open_switcher(window, cx));
+        vcx.run_until_parked();
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        vcx.simulate_input("box");
+        assert!(pane.no_answer());
+
+        app.update_in(&mut vcx, |app, window, cx| app.close_switcher(window, cx));
+        vcx.run_until_parked();
+        vcx.simulate_input("pha");
+        submit(&mut vcx);
+        assert_eq!(pane.answer(), Some((1, secret("alpha"))));
+    }
+
+    #[gpui::test]
+    fn leaving_the_workspace_cancels_its_questions(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut shown = ssh_tab(1, &app, &mut vcx);
+        let mut waiting = ssh_tab(2, &app, &mut vcx);
+        shown.ask(1, password("a"), &app, &mut vcx);
+        waiting.ask(2, password("b"), &app, &mut vcx);
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.adopt_workspace(
+                crate::core::session::WorkspaceId::new(),
+                Default::default(),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        assert_eq!(shown.answer(), Some((1, AuthResponse::Cancelled)));
+        assert_eq!(waiting.answer(), Some((2, AuthResponse::Cancelled)));
+
+        let mut next = ssh_tab(3, &app, &mut vcx);
+        next.ask(9, password("c"), &app, &mut vcx);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), Some(next.view.entity_id()));
+    }
+
+    #[gpui::test]
+    fn closing_the_window_cancels_its_questions(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut shown = ssh_tab(1, &app, &mut vcx);
+        let mut waiting = ssh_tab(2, &app, &mut vcx);
+        shown.ask(1, password("a"), &app, &mut vcx);
+        waiting.ask(2, password("b"), &app, &mut vcx);
+
+        drop(app);
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        assert_eq!(shown.answer(), Some((1, AuthResponse::Cancelled)));
+        assert_eq!(waiting.answer(), Some((2, AuthResponse::Cancelled)));
+    }
+
+    /// A native SSH pane whose session ended stays on screen, offering to
+    /// reconnect; the question it had up went with the session.
+    #[gpui::test]
+    fn a_question_ends_with_the_session_that_asked_it(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        pane.ask(1, password("a"), &app, &mut vcx);
+        vcx.simulate_input("alp");
+
+        pane.tell(DaemonMsg::Exited { code: None });
+        pane.wait_until(&mut vcx, "the session ends", |v| v.terminal.child_exited());
+        app.update_in(&mut vcx, |_, _, cx| cx.notify());
+        vcx.run_until_parked();
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        assert!(has_keyboard(&pane, &mut vcx));
+    }
+
+    #[gpui::test]
+    fn a_question_does_not_take_the_keyboard_from_a_prompt(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        vcx.update(|_, cx| crate::ui::prompt::install(cx));
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        let mut answer = vcx.update(|window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Info,
+                "Close it?",
+                None,
+                &crate::ui::confirm_answers("Close", "Cancel"),
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        pane.ask(1, password("a"), &app, &mut vcx);
+        assert_eq!(sheet_on_screen(&app, &mut vcx), None);
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            answer.try_recv(),
+            Ok(Some(0)),
+            "the prompt still had the keyboard"
+        );
+        assert_eq!(sheet_on_screen(&app, &mut vcx), Some(pane.view.entity_id()));
+        vcx.simulate_input("alpha");
+        assert_eq!(typed(&app, &mut vcx), "alpha");
+    }
+
+    /// A sheet can go away between two keystrokes of a password. What is still
+    /// being typed is not for whoever asks next.
+    #[gpui::test]
+    fn the_rest_of_a_password_does_not_land_in_the_next_question(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut pane = ssh_tab(1, &app, &mut vcx);
+        pane.ask(1, password("a"), &app, &mut vcx);
+        vcx.simulate_input("alp");
+
+        pane.tell(DaemonMsg::Exited { code: None });
+        pane.wait_until(&mut vcx, "the session ends", |v| v.terminal.child_exited());
+        let (pending, rx, _asker) = crate::ui::remote_connect::PendingAuth::for_test(
+            tty7_core::host::HostId(7),
+            password("elsewhere"),
+        );
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.raise_routed_auth(pending, window, cx);
+        });
+        vcx.run_until_parked();
+        app.read_with(&vcx, |app, _| assert!(app.ssh_prompt.routed.is_some()));
+
+        vcx.simulate_input("ha");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(typed(&app, &mut vcx), "");
+        assert!(rx.try_recv().is_err(), "nobody answered this one");
+    }
+
+    /// The other side of the test above: a question that comes later is one
+    /// to type into.
+    #[gpui::test]
+    fn a_question_long_after_one_cut_short_has_the_keyboard(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let mut gone = ssh_tab(1, &app, &mut vcx);
+        gone.ask(1, password("a"), &app, &mut vcx);
+        vcx.simulate_input("alp");
+        gone.tell(DaemonMsg::Exited { code: None });
+        gone.wait_until(&mut vcx, "the session ends", |v| v.terminal.child_exited());
+        app.update_in(&mut vcx, |app, window, cx| app.sync_ssh_sheet(window, cx));
+        vcx.executor().advance_clock(STILL_TYPING);
+
+        let mut pane = ssh_tab(2, &app, &mut vcx);
+        activate(1, &app, &mut vcx);
+        pane.ask(2, password("b"), &app, &mut vcx);
+        vcx.simulate_input("beta");
+        assert_eq!(typed(&app, &mut vcx), "beta");
     }
 }

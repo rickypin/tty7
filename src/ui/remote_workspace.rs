@@ -2992,7 +2992,8 @@ fn raise_install_consent(
     let _ = handle.update(cx, |_, window, cx| {
         // Not over a question already up: another prompt would be put away
         // unanswered, and a sheet asking for a password would be covered.
-        if crate::ui::prompt::is_open_in(window, cx) || app.read(cx).ssh_sheet_is_up() {
+        if crate::ui::prompt::is_open_in(window, cx) || app.read(cx).ssh_sheet_is_drawn(window, cx)
+        {
             return;
         }
         if let Some(pending) = pending.take() {
@@ -5244,6 +5245,28 @@ mod tests {
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert_eq!(asker.wait(Duration::from_secs(5)), InstallDecision::Decline);
+    }
+
+    /// tty7-91d.38. A pane in another tab that has asked for a password has no
+    /// sheet on screen for the install prompt to cover.
+    #[gpui::test]
+    fn an_install_is_asked_despite_a_question_in_another_tab(cx: &mut gpui::TestAppContext) {
+        use crate::ui::ssh_prompt::test_questions::{password, ssh_tab};
+        consent_app(cx, true);
+        let (host, workspace) = workspace_on(cx, "asking-box");
+        let (window, app) = consent_window(cx, Some(workspace));
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        let _front = ssh_tab(1, &app, &mut vcx);
+        let mut back = ssh_tab(2, &app, &mut vcx);
+        back.ask(1, password("elsewhere"), &app, &mut vcx);
+
+        let request = remote_connect::install_request_for_test("wsl:asking-box");
+        let (pending, _asker) = remote_connect::PendingInstall::for_test(request, host);
+        post_install(pending);
+        pump_installs(cx);
+        assert!(prompt_up(cx, window), "asked at once");
+        let _turn = remote_connect::claim_mailbox();
+        drop(remote_connect::take_pending_installs());
     }
 
     /// Answers the install prompt on screen once its attempt has stopped
