@@ -421,6 +421,27 @@ fn runs_under(pid: u32, ancestor: u32, parent_of: impl Fn(u32) -> Option<u32>) -
     false
 }
 
+/// The command line of what started `pid`, past any shell in between: an agent
+/// runs a hook's command through `sh -c`. `None` where command lines cannot be
+/// read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn started_by(pid: u32) -> Option<Vec<String>> {
+    let mut cur = pid;
+    for _ in 0..MAX_ANCESTRY {
+        cur = parent_pid(cur).filter(|parent| *parent > 1 && *parent != cur)?;
+        let argv = crate::daemon::remote::foreground_argv(i32::try_from(cur).ok()?)?;
+        if !crate::core::cli_agent::runs_a_shell(&argv) {
+            return Some(argv);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn started_by(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn parent_pid(pid: u32) -> Option<u32> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
