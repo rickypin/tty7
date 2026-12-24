@@ -303,7 +303,7 @@ tty7 pane ls --all         # + orphans: panes the server runs that no workspace 
 tty7 agents                # every coding agent on the machine and its status
 tty7 status                # server pid, uptime, pane count, build, socket
 tty7 machine ls            # this machine plus any linked remotes
-tty7 events                # stream server events, one per line, until interrupted
+tty7 events                # stream server events, one per line; exits 1 if the server goes
 ```
 
 `tty7 agents` is worth knowing about: it reports each pane running a recognised

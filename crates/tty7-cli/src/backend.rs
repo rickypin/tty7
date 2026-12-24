@@ -95,6 +95,8 @@ pub trait Backend {
         timeout: Option<std::time::Duration>,
     ) -> Result<crate::exec::ExecRun>;
 
+    /// Hands over events for as long as the server sends them. A server that
+    /// is gone is an error: the caller has missed whatever came after.
     fn events(&mut self, on_event: &mut dyn FnMut(ControlEvent) -> Result<()>) -> Result<()>;
 }
 

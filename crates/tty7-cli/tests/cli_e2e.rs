@@ -138,6 +138,11 @@ fn main() {
         ),
         #[cfg(unix)]
         (
+            "events_end_with_a_reason_when_their_server_goes",
+            events_end_with_a_reason_when_their_server_goes,
+        ),
+        #[cfg(unix)]
+        (
             "a_wait_outlives_a_restart_in_place",
             a_wait_outlives_a_restart_in_place,
         ),
@@ -1527,6 +1532,39 @@ fn tell_the_server(daemon: &Daemon, what: &str) {
     cmd.env("TTY7_SERVER_EXE", &own);
     let out = output_in_time(cmd);
     assert!(out.status.success(), "tty7 server {what}: {out:?}");
+}
+
+/// The stream has no end of its own. One that ends all the same leaves a gap,
+/// and a watcher told nothing of it would take what it saw for everything.
+#[cfg(unix)]
+fn events_end_with_a_reason_when_their_server_goes(daemon: &Daemon) {
+    for what in ["restart", "stop"] {
+        let mut watcher = start(daemon, &["events", "--json"]);
+        let stdout = watcher.stdout.take().expect("piped stdout");
+        let (tx, lines) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let _ = tx.send(line);
+            }
+        });
+        // It watches once it has seen something.
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            assert!(Instant::now() < deadline, "no event ever arrived");
+            daemon.run_ok(&["ws", "new", "evtws"]);
+            if lines.recv_timeout(Duration::from_millis(500)).is_ok() {
+                break;
+            }
+        }
+        tell_the_server(daemon, what);
+        let out = ended(watcher, "events");
+        assert_eq!(out.status.code(), Some(1), "server {what}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("lost the server"), "{what}: {stderr}");
+    }
 }
 
 /// The server a wait asks is replaced under it, and the pane is the same one.

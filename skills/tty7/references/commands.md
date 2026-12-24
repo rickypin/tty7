@@ -367,7 +367,10 @@ Notes that decide whether a loop works:
 ### `tty7 events`
 Streams server events until interrupted, one per line — pane exits, agent
 status changes, workspace preemption, layout deltas. `--json` makes it NDJSON.
-Blocks forever; run it with a timeout or in the background.
+Blocks for as long as the server runs; run it with a timeout or in the
+background. When the server is stopped or restarted, or the machine link drops,
+it exits 1 with the reason on stderr: start it anew, and read the state you
+follow once more, since what happened in between was not printed.
 
 ### `tty7 status`
 Same as `server status`: pid, uptime, pane count, dialect versions, build,

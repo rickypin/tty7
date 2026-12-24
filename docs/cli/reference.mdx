@@ -78,6 +78,7 @@ well go on running, so these commands do not say that it exited:
 | `run` | Exits 1 and names the pane. JSON: `{"error","pane"}` |
 | `exec` | Exits 1. JSON: its usual object, with `"pane_exited": false` and an `error` that is there in this case only. The command may still be running: look at the pane before you run it again. If nothing had been typed yet, the error says so, and there is no JSON |
 | `wait` | Connects again and [goes on](#when-the-server-restarts-during-a-wait) |
+| `events` | Exits 1 with the reason on stderr. What happens from then on is not in what it printed |
 
 ## Top-level verbs
 
@@ -443,10 +444,14 @@ server that is not there when the wait begins.
 
 Streams server events until interrupted, one per line — pane exits, agent status
 changes, workspace preemption, layout deltas. `--json` makes it NDJSON. Blocks
-forever; run it with a timeout or in the background.
+for as long as the server runs; use it with a timeout or in the background.
 
-A reader that takes nothing for 30 seconds while events are waiting is let go,
-and the stream ends as it does when the server goes away.
+When the server is stopped or restarted, in place or not, or the link to its
+machine drops, `events` exits 1 with the reason on stderr. It does not connect
+again by itself, because what happened in between would be missing without a
+word: start it anew, and read the state you follow (`ls`, `agents`) once more. A
+reader that takes nothing for 30 seconds while events are waiting is let go, and
+the stream ends the same way.
 
 ### `tty7 status`
 

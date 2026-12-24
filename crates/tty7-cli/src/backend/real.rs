@@ -531,7 +531,11 @@ impl Backend for RealBackend {
         for event in client.events() {
             on_event(event)?;
         }
-        Ok(())
+        // The server never ends the stream of its own accord.
+        bail!(
+            "lost the server — it was stopped or restarted, or the link to it dropped; what \
+             has happened since is not in these events"
+        )
     }
 }
 
