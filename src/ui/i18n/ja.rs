@@ -2106,6 +2106,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeKept => {
             "ワークツリー「{branch}」を残しました。削除すると、保存できない作業が失われます: {paths}"
         }
+        L10nKey::AppWorktreeKeptInUse => {
+            "ワークツリー「{branch}」を残しました。現在ターミナルが使用中です"
+        }
+        L10nKey::AppWorktreeKeptUnsure => {
+            "ワークツリー「{branch}」を残しました。ターミナルが使用中かどうかを確認できませんでした: {error}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "ワークツリー「{branch}」を削除しますか？",
         L10nKey::AppWorktreeDiscardAndRemove => "変更を破棄して削除",
         L10nKey::AppWorktreeRemove => "ワークツリーを削除",

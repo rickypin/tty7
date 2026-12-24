@@ -1709,6 +1709,8 @@ l10n_keys! {
     AppWorktreeRemoveDetailClean,
     AppWorktreeRemoveDetailIgnored,
     AppWorktreeKept,
+    AppWorktreeKeptInUse,
+    AppWorktreeKeptUnsure,
     AppWorktreeRemoveTitle,
     AppWorktreeDiscardAndRemove,
     AppWorktreeRemove,

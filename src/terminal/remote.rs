@@ -2310,6 +2310,17 @@ impl RemoteTerminal {
         }
     }
 
+    /// [`Self::list_panes`] for a caller who must not take silence for an
+    /// empty list, nor wait on it for good.
+    pub fn list_local_panes_in_time() -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
+        let mut stream = connect()?;
+        ClientMsg::List.encode(&mut stream)?;
+        match spawn_reply(&mut stream, attach_reply_wait(&PaneRoute::Local), "List")? {
+            DaemonMsg::PaneList(list) => Ok(list),
+            other => Err(anyhow::anyhow!("unexpected reply to List: {other:?}")),
+        }
+    }
+
     /// Whether this machine's daemon answers `Version` right now: what tells
     /// a list it could not give from there being no daemon to give one.
     pub fn local_daemon_answers() -> bool {

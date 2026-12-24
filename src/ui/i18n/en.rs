@@ -2045,6 +2045,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppWorktreeKept => {
             "Kept worktree \"{branch}\": removing it would lose work that cannot be saved — {paths}"
         }
+        L10nKey::AppWorktreeKeptInUse => {
+            "Kept worktree \"{branch}\": a terminal is working in it now"
+        }
+        L10nKey::AppWorktreeKeptUnsure => {
+            "Kept worktree \"{branch}\": could not tell whether a terminal is working in it — {error}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "Remove worktree \"{branch}\"?",
         L10nKey::AppWorktreeDiscardAndRemove => "Discard Changes & Remove",
         L10nKey::AppWorktreeRemove => "Remove Worktree",

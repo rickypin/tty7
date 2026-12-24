@@ -2272,6 +2272,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeKept => {
             "Worktree «{branch}» оставлен: при удалении пропала бы работа, которую нельзя сохранить — {paths}"
         }
+        L10nKey::AppWorktreeKeptInUse => {
+            "Worktree «{branch}» оставлен: сейчас в нём работает терминал"
+        }
+        L10nKey::AppWorktreeKeptUnsure => {
+            "Worktree «{branch}» оставлен: не удалось узнать, работает ли в нём терминал — {error}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "Удалить worktree «{branch}»?",
         L10nKey::AppWorktreeDiscardAndRemove => "Отменить изменения и удалить",
         L10nKey::AppWorktreeRemove => "Удалить worktree",

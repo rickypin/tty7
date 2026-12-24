@@ -1,18 +1,23 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
 use gpui::{
     AnyElement, Context, Div, Entity, PromptLevel, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::notification::Notification;
 use gpui_component::{ActiveTheme as _, WindowExt as _};
 
 use crate::core::cli_agent::CLIAgent;
 use crate::core::config::Config;
 use crate::core::shell_quote::types_as_written;
 use crate::core::worktree::{
-    Blockers, ManagedWorktree, NewWorktree, WorktreeDefaults, WorktreeRequest, setup,
+    self, Blockers, ManagedWorktree, NewWorktree, Removed, WorktreeDefaults, WorktreeRequest, setup,
 };
+use crate::terminal::pane_liveness::PaneLister;
 use crate::ui::app::Tty7App;
 use crate::ui::dialog::{self, Tone};
-use crate::ui::host_ops::HostId;
+use crate::ui::host_ops::{Host, HostId};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::right_panel::META_MONO;
 
@@ -78,6 +83,87 @@ pub(crate) fn kept_notice(wt: &ManagedWorktree) -> Option<String> {
             ],
         )
     })
+}
+
+/// The pauses in which a pane that is being closed gets to leave its machine's
+/// list, in milliseconds.
+pub(crate) const CLOSING_PANES_LEAVE: [u64; 6] = [50, 100, 200, 400, 800, 1600];
+
+/// Whether nobody is left in the worktree of a tab that was just closed: not
+/// in this window, whose panes were in `open_here` as it closed, nor by the
+/// machine's own list, which has those of other windows and of none.
+///
+/// The panes of the closed tab, and of others closed before it, are ended
+/// behind the close, and can still be listed for a moment. They are waited out
+/// rather than left out by their ids: what is still there after that is
+/// running.
+pub(crate) fn vacated(
+    host: &dyn Host,
+    path: &Path,
+    open_here: &[PathBuf],
+    panes: Option<&PaneLister>,
+) -> Result<bool, String> {
+    // Of several tabs closed together the last one asks, and it alone.
+    if worktree::occupied(host, path, open_here)? {
+        return Ok(false);
+    }
+    for pause in CLOSING_PANES_LEAVE {
+        if !in_use(host, path, panes)? {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+    }
+    in_use(host, path, panes).map(|used| !used)
+}
+
+fn in_use(host: &dyn Host, path: &Path, panes: Option<&PaneLister>) -> Result<bool, String> {
+    let panes = panes.ok_or("not connected")?.list()?;
+    worktree::occupants(host, path, &panes).map(|found| !found.is_empty())
+}
+
+/// Why a removal the user agreed to did not happen.
+pub(crate) enum NotRemoved {
+    /// Somebody moved in while the question was up.
+    InUse,
+    /// Nobody could say whether somebody did.
+    Unsure(String),
+    Failed(String),
+}
+
+impl NotRemoved {
+    fn sentence(&self, branch: &str) -> String {
+        match self {
+            NotRemoved::InUse => t_fmt(L10nKey::AppWorktreeKeptInUse, &[("branch", branch)]),
+            NotRemoved::Unsure(e) => t_fmt(
+                L10nKey::AppWorktreeKeptUnsure,
+                &[("branch", branch), ("error", e)],
+            ),
+            NotRemoved::Failed(e) => t_fmt(L10nKey::AppWorktreeRemoveFailed, &[("error", e)]),
+        }
+    }
+
+    pub(crate) fn notice(&self, branch: &str) -> Notification {
+        let sentence = self.sentence(branch);
+        match self {
+            NotRemoved::InUse | NotRemoved::Unsure(_) => Notification::warning(sentence),
+            NotRemoved::Failed(e) => crate::ui::host_ops::failure(sentence, e),
+        }
+    }
+}
+
+/// Remove the worktree the user was asked about, if it is still free: the
+/// answer can take hours.
+pub(crate) fn remove_if_free(
+    host: &dyn Host,
+    wt: &ManagedWorktree,
+    force: bool,
+    panes: Option<&PaneLister>,
+) -> Result<Removed, NotRemoved> {
+    match in_use(host, &wt.path, panes) {
+        Ok(false) => worktree::remove(host, wt, force).map_err(NotRemoved::Failed),
+        Ok(true) => Err(NotRemoved::InUse),
+        Err(e) => Err(NotRemoved::Unsure(e)),
+    }
 }
 
 impl Tty7App {
@@ -552,6 +638,26 @@ mod tests {
             assert!(kept.contains("otter"), "{kept}");
             assert!(kept.contains("vendor/own (a git"), "{kept}");
             assert!(!kept.contains('{'), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_machine_that_is_not_connected_does_not_say_its_worktree_is_free() {
+        let host = tty7_core::host::local::LocalHost::new();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(vacated(&*host, dir.path(), &[], None).is_err());
+    }
+
+    #[test]
+    fn a_kept_worktree_says_which_and_why() {
+        for lang in SUPPORTED_LANGUAGES {
+            set_locale(lang.code);
+            let used = NotRemoved::InUse.sentence("otter");
+            assert!(used.contains("otter") && !used.contains('{'), "{used}");
+            let unsure = NotRemoved::Unsure("no answer".into()).sentence("otter");
+            assert!(unsure.contains("otter"), "{unsure}");
+            assert!(unsure.contains("no answer"), "{unsure}");
+            assert!(!unsure.contains('{'), "{unsure}");
         }
     }
 }

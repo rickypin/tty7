@@ -1896,6 +1896,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "被 git 忽略的文件会一并删除，不会保存：{files}。"
         }
         L10nKey::AppWorktreeKept => "已保留 worktree“{branch}”：删除会丢失无法保存的内容 — {paths}",
+        L10nKey::AppWorktreeKeptInUse => "已保留 worktree“{branch}”：现在有终端正在里面工作",
+        L10nKey::AppWorktreeKeptUnsure => {
+            "已保留 worktree“{branch}”：无法确定是否有终端正在里面工作 — {error}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "删除 worktree“{branch}”？",
         L10nKey::AppWorktreeDiscardAndRemove => "放弃变更并删除",
         L10nKey::AppWorktreeRemove => "删除 worktree",

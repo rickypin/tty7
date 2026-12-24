@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::codename::Names;
 use crate::core::git::git_path;
+use crate::daemon::protocol::PaneInfo;
 use crate::host::Host;
 use survey::Survey;
 pub use survey::{Blocker, Blockers, Ignored};
@@ -132,7 +133,7 @@ fn looked_over(
 
 /// Its checkout, its branch and the main checkout.
 fn locate(host: &dyn Host, cwd: &Path) -> Option<(PathBuf, String, PathBuf)> {
-    let cwd = nearest(host, cwd)?;
+    let cwd = nearest(host, cwd).ok()??;
     let suffix = host.join(Path::new(".tty7"), "worktrees");
     if !cwd.ancestors().any(|a| a.ends_with(&suffix)) {
         return None;
@@ -157,32 +158,73 @@ fn locate(host: &dyn Host, cwd: &Path) -> Option<(PathBuf, String, PathBuf)> {
     Some((path, branch, main_root))
 }
 
-pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
-    let Ok(path) = host.canonicalize(path) else {
-        return false;
-    };
-    cwds.iter()
-        .any(|c| nearest(host, c).is_some_and(|c| c.starts_with(&path)))
+/// The live panes of `panes` that work in the checkout at `path`, or in a
+/// directory below it. A worktree with one in it is not to be removed, whoever
+/// asks. `Err` is a host that does not say, and no reason to think it is free.
+pub fn occupants(host: &dyn Host, path: &Path, panes: &[PaneInfo]) -> Result<Vec<u64>, String> {
+    let live: Vec<_> = panes
+        .iter()
+        .filter(|p| p.alive)
+        .filter_map(|p| Some((p.pane_id, p.cwd.as_deref()?)))
+        .collect();
+    inside(host, path, &live)
+}
+
+/// [`occupants`] for directories alone.
+pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> Result<bool, String> {
+    let cwds: Vec<_> = cwds.iter().map(|c| ((), c.as_path())).collect();
+    inside(host, path, &cwds).map(|found| !found.is_empty())
+}
+
+fn inside<T: Copy>(host: &dyn Host, path: &Path, cwds: &[(T, &Path)]) -> Result<Vec<T>, String> {
+    let unknown = |at: &Path, e| format!("cannot tell where {} is: {e}", at.display());
+    let real = host.canonicalize(path).map_err(|e| unknown(path, e))?;
+    let mut found = Vec::new();
+    for (who, cwd) in cwds {
+        // By its name too: a shell stays in a directory that was deleted from
+        // under it, and there is nothing left of that to look up.
+        if cwd.starts_with(path)
+            || nearest(host, cwd)
+                .map_err(|e| unknown(cwd, e))?
+                .is_some_and(|c| c.starts_with(&real))
+        {
+            found.push(*who);
+        }
+    }
+    Ok(found)
 }
 
 /// Where `cwd` is on disk. A pane tells its directory as text, and a name that
 /// is not UTF-8 leaves U+FFFD in it, which finds nothing: such a pane is still
 /// somewhere below the last directory that can be found. Any other directory
-/// that is not found is gone.
-fn nearest(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+/// that is not found is gone. `Err` is a host that did not answer.
+fn nearest(host: &dyn Host, cwd: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, TimedOut};
     let garbled =
         |text: &std::ffi::OsStr| text.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
     let mut at = cwd;
     let mut explained = true;
     loop {
-        if let Ok(found) = host.canonicalize(at) {
-            return explained.then_some(found);
+        match host.canonicalize(at) {
+            Ok(found) => return Ok(explained.then_some(found)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    BrokenPipe | ConnectionReset | NotConnected | TimedOut
+                ) =>
+            {
+                return Err(e);
+            }
+            Err(_) => {}
         }
         if !garbled(at.as_os_str()) {
-            return None;
+            return Ok(None);
         }
         explained = at.file_name().is_some_and(garbled);
-        at = at.parent()?;
+        let Some(parent) = at.parent() else {
+            return Ok(None);
+        };
+        at = parent;
     }
 }
 
@@ -855,10 +897,85 @@ mod tests {
         let wt = create(&*h, &repo, &req("occ-wt")).unwrap();
         let inside = wt.path.join("deep");
         std::fs::create_dir_all(&inside).unwrap();
-        assert!(occupied(&*h, &wt.path, &[repo.clone(), inside]));
-        assert!(!occupied(&*h, &wt.path, std::slice::from_ref(&repo)));
-        assert!(!occupied(&*h, &wt.path, &[wt.path.join("gone")]));
+        let occupied = |cwds: &[PathBuf]| occupied(&*h, &wt.path, cwds).unwrap();
+        assert!(occupied(&[repo.clone(), inside]));
+        assert!(!occupied(std::slice::from_ref(&repo)));
+        // Deleted from under the shell in it, which is there all the same.
+        assert!(occupied(&[wt.path.join("gone")]));
+        assert!(!occupied(&[repo.join("gone")]));
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn occupants_are_the_live_panes_by_where_they_are_not_by_how_they_say_it() {
+        let h = h();
+        let repo = temp_repo("occupants");
+        let wt = create(&*h, &repo, &req("busy-wt")).unwrap();
+        let sibling = create(&*h, &repo, &req("busy-wt-2")).unwrap();
+        std::fs::create_dir(wt.path.join("deep")).unwrap();
+        let pane = |pane_id, cwd: Option<PathBuf>, alive| PaneInfo {
+            pane_id,
+            cwd,
+            title: String::new(),
+            osc_title: None,
+            alive,
+            owner: None,
+        };
+        let mut panes = vec![
+            pane(1, Some(wt.path.clone()), true),
+            pane(2, Some(wt.path.join("deep")), true),
+            pane(3, Some(wt.path.clone()), false),
+            pane(4, Some(sibling.path), true),
+            pane(5, Some(repo.clone()), true),
+            pane(6, None, true),
+        ];
+        let mut inside = vec![1, 2];
+        if cfg!(unix) {
+            let link = repo.join("link");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&wt.path, &link).unwrap();
+            panes.push(pane(7, Some(link.join("deep")), true));
+            inside.push(7);
+        }
+        assert_eq!(occupants(&*h, &wt.path, &panes).unwrap(), inside);
+        assert!(occupants(&*h, &wt.path.join("gone"), &panes).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A machine that goes away half way through has said nothing about the
+    /// panes that were left.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_stops_answering_is_not_one_with_nobody_in() {
+        use crate::daemon::control::{
+            CONTROL_VERSION, ControlClientMsg, ControlHello, ControlHelloOk, ControlReply,
+            ControlServerMsg, ReplyOk,
+        };
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = ControlClientMsg::read(&mut server);
+            let _ = ControlServerMsg::HelloOk(ControlHelloOk {
+                control_version: CONTROL_VERSION,
+                protocol_version: crate::daemon::protocol::PROTOCOL_VERSION,
+                build: "fake-peer".into(),
+                separator: '/',
+                home: "/home/fake".into(),
+                features: Vec::new(),
+                instance: "fake-instance".into(),
+            })
+            .encode(&mut server);
+            // The worktree is found, and that is the last answer.
+            if let Ok(ControlClientMsg::Request { req_id, .. }) =
+                ControlClientMsg::read(&mut server)
+            {
+                let reply = ControlReply::Ok(ReplyOk::Path("/repo/wt".into()));
+                let _ = ControlServerMsg::Response { req_id, reply }.encode(&mut server);
+            }
+        });
+        let hello = ControlHello::host_rpc("tok", "test");
+        let host = crate::host::remote::RemoteHost::over_unix(client, "gone", &hello).unwrap();
+        let cwds = [PathBuf::from("/link/to/wt")];
+        assert!(occupied(&*host, Path::new("/repo/wt"), &cwds).is_err());
     }
 
     /// A pane in a directory whose name is not UTF-8 tells it with U+FFFD for
@@ -868,9 +985,10 @@ mod tests {
         let h = h();
         let repo = temp_repo("occ-lossy");
         let wt = create(&*h, &repo, &req("occ-lossy-wt")).unwrap();
-        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}")]));
-        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}/deep")]));
-        assert!(!occupied(&*h, &wt.path, &[repo.join("sub\u{fffd}")]));
+        let occupied = |cwd: PathBuf| occupied(&*h, &wt.path, &[cwd]).unwrap();
+        assert!(occupied(wt.path.join("sub\u{fffd}")));
+        assert!(occupied(wt.path.join("sub\u{fffd}/deep")));
+        assert!(!occupied(repo.join("sub\u{fffd}")));
         let found = managed(&*h, &wt.path.join("sub\u{fffd}/deep")).expect("the worktree");
         assert_eq!(found.path, wt.path);
         assert!(managed(&*h, &repo.join("sub\u{fffd}")).is_none());
@@ -879,8 +997,9 @@ mod tests {
         // is gone.
         let named = wt.path.join("named\u{fffd}");
         std::fs::create_dir(&named).unwrap();
-        assert!(occupied(&*h, &wt.path, std::slice::from_ref(&named)));
-        assert!(!occupied(&*h, &wt.path, &[named.join("gone")]));
+        assert!(managed(&*h, &named).is_some());
+        assert!(managed(&*h, &named.join("gone")).is_none());
+        assert!(occupied(named));
         let _ = std::fs::remove_dir_all(&repo);
     }
 

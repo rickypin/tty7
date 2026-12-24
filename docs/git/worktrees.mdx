@@ -104,6 +104,13 @@ Closing a worktree tab offers to remove the worktree with it:
 - **Dirty tree** — the dialog says so, and removing requires the explicit
   *Discard Changes & Remove*.
 
+A worktree somebody is still in is not offered: any pane that machine is
+running with its directory in there counts, whether another window shows it, an
+agent works in it or no window has it. Nor is one on a machine that does not
+answer. tty7 looks again when you agree to the removal: if a pane has moved in
+since, or the machine cannot say, the worktree stays and a notification tells
+you.
+
 Before anything is deleted, the checkout's state — uncommitted and untracked
 files included — is saved under `refs/tty7/trash/<name>`. Even a discarded
 change can come back:
