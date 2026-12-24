@@ -1,24 +1,90 @@
+use std::future::Future;
 #[cfg(unix)]
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey};
+use russh::{AgentAuthError, MethodKind, MethodSet, Signer};
 #[cfg(all(unix, feature = "gssapi"))]
 use russh::{GssapiAuthenticator, GssapiStep};
-use russh::{MethodKind, MethodSet};
 
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, KiPrompt, NativeSshSpec, SshAuthMode};
 
 use super::broker::PromptBroker;
 use super::handler::ClientHandler;
 
+/// How long the parts of an authentication may take. All of it runs with the
+/// host's dial lock held, so without a limit one side that stops answering
+/// keeps every later pane, workspace and reconnect to that host waiting.
+#[derive(Debug, Clone, Copy)]
+pub struct AuthLimits {
+    /// The whole of it, not counting the time a question is out. Two minutes
+    /// is sshd's own default (`LoginGraceTime`), and leaves room for a server
+    /// that waits on a push notification without asking anything here. A
+    /// longer connect timeout in the profile stands instead.
+    pub(super) whole: Duration,
+    /// Until the agent takes a connection.
+    pub(super) agent_connect: Duration,
+    /// Until it says which keys it holds. Usually at once, but one that is
+    /// locked may ask to be unlocked first.
+    pub(super) agent_list: Duration,
+    /// Until it has signed, for each key the server wants. This is where a
+    /// person is asked to touch a security key, to confirm the use of a key or
+    /// for its PIN, and nothing here can tell that from an agent that is stuck.
+    /// A security key itself gives up on the touch after about 30 seconds.
+    pub(super) agent_sign: Duration,
+}
+
+impl Default for AuthLimits {
+    fn default() -> Self {
+        Self {
+            whole: Duration::from_secs(120),
+            agent_connect: Duration::from_secs(5),
+            agent_list: Duration::from_secs(30),
+            agent_sign: Duration::from_secs(60),
+        }
+    }
+}
+
 pub async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     spec: &NativeSshSpec,
     broker: &Arc<PromptBroker>,
+    limits: &AuthLimits,
+) -> Result<(), String> {
+    let whole = match spec.connect_timeout_s {
+        Some(s) => limits.whole.max(Duration::from_secs(u64::from(s))),
+        None => limits.whole,
+    };
+    let mut silent_agent = None;
+    let methods = try_methods(handle, spec, broker, limits, &mut silent_agent);
+    let reason = match broker.within(whole, methods).await {
+        Some(Ok(())) => return Ok(()),
+        Some(Err(reason)) => reason,
+        None => format!(
+            "authentication timed out: {}:{} did not finish it within {whole:?}",
+            spec.host, spec.port
+        ),
+    };
+    // Whatever was tried after it, the agent is where to look: the methods
+    // that follow it are often not set up at all.
+    Err(match silent_agent {
+        Some(silence) => format!("{reason}; {silence}"),
+        None => reason,
+    })
+}
+
+async fn try_methods(
+    handle: &mut Handle<ClientHandler>,
+    spec: &NativeSshSpec,
+    broker: &Arc<PromptBroker>,
+    limits: &AuthLimits,
+    silent_agent: &mut Option<String>,
 ) -> Result<(), String> {
     let user = spec.user.clone();
 
@@ -42,7 +108,9 @@ pub async fn authenticate(
         }
         let outcome = match family {
             MethodKind::GssapiWithMic => try_gssapi(handle, spec).await,
-            MethodKind::PublicKey => try_publickeys(handle, spec, broker).await,
+            MethodKind::PublicKey => {
+                try_publickeys(handle, spec, broker, limits, silent_agent).await
+            }
             MethodKind::KeyboardInteractive => try_keyboard_interactive(handle, spec, broker).await,
             MethodKind::Password => try_password(handle, spec, broker).await,
             _ => Outcome::Skipped,
@@ -148,7 +216,7 @@ enum Outcome {
     Authenticated,
     /// Nobody answered the prompt this method raised: the user closed it, or
     /// no window was there to show it. Either way the attempt is over — see
-    /// the arm in [`authenticate`].
+    /// the arm in [`try_methods`].
     Declined,
     Failed {
         remaining_methods: Option<MethodSet>,
@@ -464,6 +532,8 @@ async fn try_publickeys(
     handle: &mut Handle<ClientHandler>,
     spec: &NativeSshSpec,
     broker: &Arc<PromptBroker>,
+    limits: &AuthLimits,
+    silent_agent: &mut Option<String>,
 ) -> Outcome {
     let mut last: Option<MethodSet> = None;
     let mut round = KeyRound::default();
@@ -479,7 +549,11 @@ async fn try_publickeys(
             AuthStep::IdentityFiles => {
                 try_identity_files(handle, spec, broker, &files, &mut round).await
             }
-            AuthStep::Agent => try_agent(handle, spec, &mut round).await,
+            AuthStep::Agent => {
+                let outcome = try_agent(handle, spec, &mut round, limits).await;
+                *silent_agent = round.agent_silence.clone();
+                outcome
+            }
         };
         match outcome {
             Outcome::Authenticated => return Outcome::Authenticated,
@@ -587,6 +661,8 @@ struct KeyRound {
     agent_available: bool,
     agent_offered: usize,
     agent_rejected: usize,
+    /// What the agent did not answer in time, if it did not.
+    agent_silence: Option<String>,
     /// Explicit files that could not be read or decoded, with the reason.
     /// (Discovered candidates fail silently, so they never land here.)
     unusable: Vec<String>,
@@ -595,6 +671,12 @@ struct KeyRound {
 }
 
 impl KeyRound {
+    fn agent_is_silent(&mut self, what: &str, limit: Duration) {
+        let silence = format!("the SSH agent did not {what} within {limit:?}");
+        log::warn!("{silence}");
+        self.agent_silence = Some(silence);
+    }
+
     /// `named_own_keys` is whether the profile listed identity files of its
     /// own, which is what decides whether the `~/.ssh` defaults were in play
     /// — the two are alternatives, so the "checked" list must name one or
@@ -625,7 +707,9 @@ impl KeyRound {
                 });
             }
             if mode != SshAuthMode::PublicKey {
-                looked.push(if self.agent_available {
+                looked.push(if self.agent_silence.is_some() {
+                    "the SSH agent (no answer)".to_string()
+                } else if self.agent_available {
                     "the SSH agent".to_string()
                 } else {
                     "the SSH agent (unavailable)".to_string()
@@ -889,24 +973,23 @@ async fn try_agent(
     handle: &mut Handle<ClientHandler>,
     spec: &NativeSshSpec,
     round: &mut KeyRound,
+    limits: &AuthLimits,
 ) -> Outcome {
     #[cfg(unix)]
-    {
-        let agent = match AgentClient::connect_env().await {
-            Ok(a) => a,
-            Err(_) => return Outcome::Skipped,
-        };
-        try_agent_identities(handle, spec, agent, round).await
-    }
+    let connecting = AgentClient::connect_env();
     #[cfg(windows)]
-    {
+    let connecting = async {
         let pipe = std::env::var("SSH_AUTH_SOCK")
             .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
-        let agent = match AgentClient::connect_named_pipe(&pipe).await {
-            Ok(a) => a,
-            Err(_) => return Outcome::Skipped,
-        };
-        try_agent_identities(handle, spec, agent, round).await
+        AgentClient::connect_named_pipe(&pipe).await
+    };
+    match tokio::time::timeout(limits.agent_connect, connecting).await {
+        Ok(Ok(agent)) => try_agent_identities(handle, spec, agent, round, limits).await,
+        Ok(Err(_)) => Outcome::Skipped,
+        Err(_) => {
+            round.agent_is_silent("take a connection", limits.agent_connect);
+            Outcome::Skipped
+        }
     }
 }
 
@@ -915,13 +998,19 @@ async fn try_agent_identities<S>(
     spec: &NativeSshSpec,
     mut agent: AgentClient<S>,
     round: &mut KeyRound,
+    limits: &AuthLimits,
 ) -> Outcome
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
-    let identities = match agent.request_identities().await {
-        Ok(ids) => ids,
-        Err(_) => return Outcome::Skipped,
+    let identities = match tokio::time::timeout(limits.agent_list, agent.request_identities()).await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(_)) => return Outcome::Skipped,
+        Err(_) => {
+            round.agent_is_silent("say which keys it holds", limits.agent_list);
+            return Outcome::Skipped;
+        }
     };
     round.agent_available = true;
     let mut last: Option<MethodSet> = None;
@@ -931,24 +1020,116 @@ where
             AgentIdentity::Certificate { .. } => continue,
         };
         round.agent_offered += 1;
-        let hash_alg = rsa_hash_alg(&pubkey.algorithm());
-        match handle
-            .authenticate_publickey_with(&spec.user, pubkey, hash_alg, &mut agent)
-            .await
-        {
-            Ok(AuthResult::Success) => return Outcome::Authenticated,
-            Ok(AuthResult::Failure {
+        match offer_agent_key(handle, spec, &mut agent, pubkey, limits.agent_sign).await {
+            AgentOffer::Answered(AuthResult::Success) => return Outcome::Authenticated,
+            AgentOffer::Answered(AuthResult::Failure {
                 remaining_methods, ..
             }) => {
                 round.agent_rejected += 1;
                 last = Some(remaining_methods);
             }
-            Err(_) => continue,
+            AgentOffer::Refused => round
+                .errors
+                .push("the SSH agent refused to sign with its key".to_string()),
+            // Not asked for another key: it would take as long again, and an
+            // answer that came after all would be read as the next one's.
+            AgentOffer::Silent => {
+                round.agent_is_silent("sign with its key", limits.agent_sign);
+                break;
+            }
+            AgentOffer::Broken => {}
         }
     }
     Outcome::Failed {
         remaining_methods: last,
         reason: None,
+    }
+}
+
+/// What became of one agent key.
+enum AgentOffer {
+    /// The server accepted or rejected it.
+    Answered(AuthResult),
+    /// The server wants it, and the agent would not sign.
+    Refused,
+    /// The server wants it, and the agent did not sign in time.
+    Silent,
+    /// The connection to the server failed.
+    Broken,
+}
+
+/// Offers one agent key, and leaves the connection fit for the next method
+/// whatever the agent does.
+///
+/// A server that wants the key is answered with a signature. While russh has
+/// the signer make it, its session task waits for that signature and drops
+/// every other message, so a signer that gives up with an error leaves the
+/// next method sent to nobody, and its caller waiting for good. The signer
+/// here hands the data back unsigned instead: the session sends nothing and
+/// goes on, and as nothing was sent no reply will come, so the offer is left.
+async fn offer_agent_key<S>(
+    handle: &mut Handle<ClientHandler>,
+    spec: &NativeSshSpec,
+    agent: &mut AgentClient<S>,
+    pubkey: PublicKey,
+    limit: Duration,
+) -> AgentOffer
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let hash_alg = rsa_hash_alg(&pubkey.algorithm());
+    let unsigned = Mutex::new(None);
+    let mut signer = AgentSigner {
+        agent,
+        limit,
+        unsigned: &unsigned,
+    };
+    let offer = handle.authenticate_publickey_with(&spec.user, pubkey, hash_alg, &mut signer);
+    // Unconstrained, or tokio could suspend the offer between the signer's
+    // answer and passing it to the session.
+    let mut offer = std::pin::pin!(tokio::task::unconstrained(offer));
+    std::future::poll_fn(|cx| {
+        let polled = offer.as_mut().poll(cx);
+        match (unsigned.lock().unwrap().take(), polled) {
+            (Some(why), _) => Poll::Ready(why),
+            (None, Poll::Ready(Ok(answer))) => Poll::Ready(AgentOffer::Answered(answer)),
+            (None, Poll::Ready(Err(_))) => Poll::Ready(AgentOffer::Broken),
+            (None, Poll::Pending) => Poll::Pending,
+        }
+    })
+    .await
+}
+
+struct AgentSigner<'a, S: russh::keys::agent::client::AgentStream> {
+    agent: &'a mut AgentClient<S>,
+    limit: Duration,
+    /// Set when `auth_sign` returned the data without a signature.
+    unsigned: &'a Mutex<Option<AgentOffer>>,
+}
+
+impl<S> Signer for AgentSigner<'_, S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    type Error = AgentAuthError;
+
+    async fn auth_sign(
+        &mut self,
+        key: &AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        let signing = self.agent.auth_sign(key, hash_alg, to_sign.clone());
+        let why = match tokio::time::timeout(self.limit, signing).await {
+            Ok(Ok(signed)) => return Ok(signed),
+            Ok(Err(e)) => {
+                log::warn!("the SSH agent did not sign: {e}");
+                AgentOffer::Refused
+            }
+            Err(_) => AgentOffer::Silent,
+        };
+        *self.unsigned.lock().unwrap() = Some(why);
+        Ok(to_sign)
     }
 }
 
@@ -1263,9 +1444,14 @@ mod tests {
             let mut fake = PasswordFake::connect("hunter2").await;
             let (seen, broker) = scripted_broker(vec![AuthResponse::Cancelled]);
 
-            let err = authenticate(&mut fake.handle, &fake.spec, &broker)
-                .await
-                .expect_err("a declined prompt cannot authenticate");
+            let err = authenticate(
+                &mut fake.handle,
+                &fake.spec,
+                &broker,
+                &AuthLimits::default(),
+            )
+            .await
+            .expect_err("a declined prompt cannot authenticate");
 
             assert_eq!(
                 seen.lock().unwrap().as_slice(),
@@ -1293,9 +1479,14 @@ mod tests {
                 AuthResponse::Cancelled,
             ]);
 
-            let err = authenticate(&mut fake.handle, &fake.spec, &broker)
-                .await
-                .expect_err("neither answer was the password");
+            let err = authenticate(
+                &mut fake.handle,
+                &fake.spec,
+                &broker,
+                &AuthLimits::default(),
+            )
+            .await
+            .expect_err("neither answer was the password");
 
             assert_eq!(
                 seen.lock().unwrap().as_slice(),
@@ -1313,9 +1504,14 @@ mod tests {
             let mut fake = PasswordFake::connect("hunter2").await;
             let (seen, broker) = scripted_broker(vec![AuthResponse::Secret("hunter2".into())]);
 
-            authenticate(&mut fake.handle, &fake.spec, &broker)
-                .await
-                .expect("the right password authenticates");
+            authenticate(
+                &mut fake.handle,
+                &fake.spec,
+                &broker,
+                &AuthLimits::default(),
+            )
+            .await
+            .expect("the right password authenticates");
 
             assert_eq!(seen.lock().unwrap().as_slice(), ["password"]);
             assert_eq!(fake.password_attempts(), 1);
