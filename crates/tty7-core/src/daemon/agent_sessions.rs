@@ -1222,6 +1222,35 @@ impl AgentSessionRegistry {
         })
     }
 
+    /// Whether a row waits for an answer to what this notification repeats
+    /// ([`HookPayload::repeats_a_request`]). One that names no subagent can be
+    /// about any of its session.
+    pub fn asks_already(&self, notification: &HookPayload) -> bool {
+        let Some(session_id) = notification.session_id.as_deref() else {
+            return false;
+        };
+        let agent = normalize_agent_key(&notification.agent_key);
+        let sub_id = notification.agent_id.as_deref();
+        self.newest_row(|summary| {
+            asks(summary)
+                && summary.external_id.as_deref() == Some(session_id)
+                && summary.agent == agent
+                && (sub_id.is_none() || summary.external_sub_id.as_deref() == sub_id)
+        })
+        .is_some()
+    }
+
+    /// Whether a subagent of this session of Claude's waits for an answer.
+    pub fn a_subagent_asks(&self, session_id: &str) -> bool {
+        self.newest_row(|summary| {
+            asks(summary)
+                && summary.agent == "claude"
+                && summary.external_id.as_deref() == Some(session_id)
+                && summary.external_sub_id.is_some()
+        })
+        .is_some()
+    }
+
     /// A report about the subagent of a row, when no pane is there to take it.
     pub fn report_to_row(&self, row: AgentSessionSummary, payload: &HookPayload, host: &dyn Host) {
         let Some(parent) = row.parent else {
@@ -2971,6 +3000,16 @@ fn summary_waiting_matches(
         && summary.waiting.as_ref().is_some_and(|waiting| {
             waiting.kind == kind && waiting.request_id.as_deref() == Some(request_id)
         })
+}
+
+/// Whether the row shows a request, and not only that its agent waits.
+fn asks(summary: &AgentSessionSummary) -> bool {
+    is_active(summary.phase)
+        && summary.status == AgentStatus::Waiting
+        && summary
+            .waiting
+            .as_ref()
+            .is_some_and(|waiting| waiting.request_id.is_some())
 }
 
 /// A request that the user can still answer: the one the row shows, or one that

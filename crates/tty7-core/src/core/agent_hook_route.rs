@@ -136,6 +136,8 @@ pub struct HookPayload {
     pub raw_event: String,
     pub session_id: Option<String>,
     pub message: Option<String>,
+    /// What a `Notification` of Claude's is about, where the hook says so.
+    pub notification_type: Option<String>,
     pub cwd: Option<String>,
     pub source: Option<String>,
     pub readout: AgentReadout,
@@ -191,6 +193,20 @@ impl HookPayload {
             HookEventName::SessionEnd => Some((&[], u64::MAX)),
             _ => None,
         }
+    }
+
+    /// Whether this is Claude saying that a request for permission is still
+    /// open. It says so some seconds after the request itself, which only an
+    /// older Claude does not report, and never for whom: a request of a
+    /// subagent reads as one of the main agent. A hook from before
+    /// `notification_type` is taken to say the same.
+    pub fn repeats_a_request(&self) -> bool {
+        self.agent == Some(CLIAgent::Claude)
+            && self.event == HookEventName::Notification
+            && self
+                .notification_type
+                .as_deref()
+                .is_none_or(|kind| kind == "permission_prompt")
     }
 }
 
@@ -407,6 +423,7 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         raw_event,
         session_id,
         message,
+        notification_type: str_field(&value, &["notification_type"]).map(str::to_string),
         cwd,
         source,
         readout,

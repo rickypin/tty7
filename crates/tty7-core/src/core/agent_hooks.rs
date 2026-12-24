@@ -410,6 +410,17 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
     Some(event)
 }
 
+/// What the daemon gets when Claude runs its hooks with `input`: nothing when
+/// tty7 installs none for that event, or when that one says nothing.
+#[cfg(all(test, unix))]
+pub(crate) fn claude_hook_report(input: &serde_json::Value) -> Option<String> {
+    let name = input["hook_event_name"].as_str()?;
+    let (_, event) = CLAUDE_HOOK_EVENTS.iter().find(|(hook, _)| *hook == name)?;
+    let input = input.to_string();
+    let event = effective_event("claude", event, &input)?;
+    Some(build_hook_body("claude", event, &input))
+}
+
 #[cfg(test)]
 fn build_hook_sequence(agent: &str, event: &str, stdin_json: &str) -> Vec<u8> {
     hook_sequence(&build_hook_body(agent, event, stdin_json))
@@ -813,6 +824,7 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
         // repeats the same id as `session_id`.
         ("session_id", "conversation_id"),
         ("message", "message"),
+        ("notification_type", "notificationType"),
         ("cwd", "cwd"),
         // Goose spells the working directory its own way.
         ("cwd", "working_dir"),
@@ -8693,5 +8705,37 @@ console.log(JSON.stringify(out));
         };
         assert_eq!(out, serde_json::json!([[], [], ["for the outer one"]]));
         assert_eq!(log.matches(&announced(&id)).count(), 2, "{log}");
+    }
+}
+
+#[cfg(test)]
+mod claude_call_tests {
+    use super::*;
+    use crate::core::agent_hook_route::{HookPayload, parse_hook_payload};
+    use serde_json::{Value, json};
+
+    fn body(event: &str, input: &Value) -> String {
+        let input = input.to_string();
+        let event = effective_event("claude", event, &input).expect("reported");
+        build_hook_body("claude", event, &input)
+    }
+
+    fn report(event: &str, input: &Value) -> HookPayload {
+        parse_hook_payload(body(event, input).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_notification_says_what_it_is_about() {
+        let repeats = |kind: Option<&str>| {
+            let mut input = json!({ "session_id": "main", "message": "Claude needs you" });
+            if let Some(kind) = kind {
+                input["notification_type"] = kind.into();
+            }
+            report("notification", &input).repeats_a_request()
+        };
+        assert!(repeats(Some("permission_prompt")));
+        assert!(!repeats(Some("elicitation_dialog")));
+        assert!(repeats(None), "a hook that does not say");
+        assert!(!report("stop", &json!({ "session_id": "main" })).repeats_a_request());
     }
 }

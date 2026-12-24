@@ -3063,9 +3063,26 @@ impl DaemonPane {
         agent_state_snapshot(&self.state.lock().unwrap())
     }
 
-    /// See [`expire_stale_agent`].
-    pub fn expire_stale_agent(&self) {
-        expire_stale_agent(&mut self.state.lock().unwrap(), std::time::Instant::now());
+    /// See [`expire_stale_agent`]. A turn that waits for a subagent is as quiet
+    /// as that one is while it waits for the user.
+    pub fn expire_stale_agent(
+        &self,
+        sessions: Option<&crate::daemon::agent_sessions::AgentSessionRegistry>,
+    ) {
+        let session = {
+            let st = self.state.lock().unwrap();
+            let session = st.agent_session.as_ref();
+            session.and_then(|session| session.session_id.clone())
+        };
+        let subagent_asks = session.is_some_and(|session| {
+            sessions.is_some_and(|sessions| sessions.a_subagent_asks(&session))
+        });
+        let mut st = self.state.lock().unwrap();
+        let now = std::time::Instant::now();
+        if subagent_asks {
+            st.agent_clock.last_event = Some(now);
+        }
+        expire_stale_agent(&mut st, now);
     }
 
     /// Apply an agent hook's report that came over the socket rather than
@@ -3247,8 +3264,12 @@ impl DaemonPane {
         {
             registry.end_finished_subagents(self.id, &payload);
         }
+        // Claude has said this already, and for whom.
+        let repeated = payload.repeats_a_request()
+            && sessions.is_some_and(|registry| registry.asks_already(&payload));
         match route {
             HookRoute::Ignore(_) => Ok(None),
+            HookRoute::Child(_) | HookRoute::Pane if repeated => Ok(None),
             HookRoute::Child(child) => {
                 // Codex's server goes on when the pane's process is gone, and so
                 // does a subagent that has a row there.
@@ -5709,6 +5730,9 @@ fn flooded_pane_size() -> WinSize {
     }
 }
 
+#[cfg(all(test, unix))]
+mod claude_waiting_tests;
+
 #[cfg(test)]
 mod tests {
 
@@ -6176,7 +6200,7 @@ mod tests {
     }
 
     /// The rows of a machine whose one workspace has pane 1.
-    fn sessions_of_pane_one() -> (
+    pub(super) fn sessions_of_pane_one() -> (
         tempfile::TempDir,
         Arc<crate::core::machine::MachineStore>,
         Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,

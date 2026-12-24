@@ -443,8 +443,11 @@ fn spawn_agent_stale_sweep(registry: Arc<Registry>) {
 /// One pass of the agent status sweep, over the working panes
 /// ([`Registry::working`]).
 fn expire_stale_agents(registry: &Registry) {
+    let sessions = registry.agent_sessions();
     for pane in registry.working() {
-        each_pane(&pane, "expire its agent's turn", |p| p.expire_stale_agent());
+        each_pane(&pane, "expire its agent's turn", |p| {
+            p.expire_stale_agent(sessions.as_deref())
+        });
     }
 }
 

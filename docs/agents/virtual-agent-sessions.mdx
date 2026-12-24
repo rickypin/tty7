@@ -794,7 +794,14 @@ Routing rules:
 
 A subagent's report leaves the status of its pane alone. It does count as a sign
 of life: a turn that waits for a subagent is not given up on as stale while the
-subagent reports.
+subagent reports, nor while a subagent of Claude's waits for the user.
+
+Some seconds after Claude asks for permission it sends a `Notification` of the
+type `permission_prompt` as well, without an `agent_id` also when a subagent
+asked. While a row of that session shows a request, such a `Notification` changes
+neither the pane nor a row: the request itself was reported, and for whom. When
+none does, it marks the pane as waiting, as it always did; a Claude that reports
+no `PermissionRequest` has nothing else.
 
 ### Answering a request from tty7
 

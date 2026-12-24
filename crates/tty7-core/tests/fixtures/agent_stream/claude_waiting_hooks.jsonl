@@ -1,0 +1,56 @@
+{"case":"two-requests","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
+{"case":"two-requests","at_ms":70,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"two-requests","at_ms":2180,"hook":{"hook_event_name":"PreToolUse","tool_name":"Read","tool_use_id":"toolu_1","tool_input":{"file_path":"/repo/one.txt"},"session_id":"main"}}
+{"case":"two-requests","at_ms":2208,"hook":{"hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"/repo/one.txt"},"session_id":"main"}}
+{"case":"two-requests","at_ms":2474,"hook":{"hook_event_name":"PreToolUse","tool_name":"Read","tool_use_id":"toolu_2","tool_input":{"file_path":"/repo/two.txt"},"session_id":"main"}}
+{"case":"two-requests","at_ms":2493,"hook":{"hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"/repo/two.txt"},"session_id":"main"}}
+{"case":"two-requests","at_ms":5438,"hook":{"hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"toolu_1","tool_input":{"file_path":"/repo/one.txt"},"session_id":"main"}}
+{"case":"two-requests","at_ms":10962,"hook":{"hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"toolu_2","tool_input":{"file_path":"/repo/two.txt"},"session_id":"main"}}
+{"case":"two-requests","at_ms":10976,"hook":{"hook_event_name":"PostToolBatch","session_id":"main","tool_calls":[{"tool_name":"Read","tool_use_id":"toolu_1"},{"tool_name":"Read","tool_use_id":"toolu_2"}]}}
+{"case":"two-requests","at_ms":11860,"hook":{"hook_event_name":"Stop","session_id":"main","background_tasks":[]}}
+{"case":"two-requests","at_ms":17508,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
+{"case":"subagent","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
+{"case":"subagent","at_ms":455,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"subagent","at_ms":2811,"hook":{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_use_id":"toolu_1","tool_input":{"description":"Run python arithmetic command","prompt":"Run it.","subagent_type":"general-purpose"},"session_id":"main"}}
+{"case":"subagent","at_ms":2836,"hook":{"hook_event_name":"SubagentStart","agent_id":"a1","agent_type":"general-purpose","session_id":"main"}}
+{"case":"subagent","at_ms":2836,"hook":{"hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_1","tool_input":{"description":"Run python arithmetic command","prompt":"Run it.","subagent_type":"general-purpose"},"session_id":"main","tool_response":{"agentId":"a1","status":"async_launched"}}}
+{"case":"subagent","at_ms":2874,"hook":{"hook_event_name":"PostToolBatch","session_id":"main","tool_calls":[{"tool_name":"Agent","tool_use_id":"toolu_1"}]}}
+{"case":"subagent","at_ms":4011,"hook":{"hook_event_name":"Stop","session_id":"main","background_tasks":[{"id":"a1","type":"subagent","status":"running"}]}}
+{"case":"subagent","at_ms":4314,"hook":{"hook_event_name":"PreToolUse","agent_id":"a1","agent_type":"general-purpose","tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41+1 using python3"},"session_id":"main"}}
+{"case":"subagent","at_ms":4331,"hook":{"hook_event_name":"PermissionRequest","agent_id":"a1","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41+1 using python3"},"session_id":"main"}}
+{"case":"subagent","at_ms":10352,"hook":{"hook_event_name":"Notification","message":"Claude needs your permission","notification_type":"permission_prompt","session_id":"main"}}
+{"case":"subagent","at_ms":13488,"hook":{"hook_event_name":"PostToolUse","agent_id":"a1","agent_type":"general-purpose","tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41+1 using python3"},"session_id":"main"}}
+{"case":"subagent","at_ms":13505,"hook":{"hook_event_name":"PostToolBatch","agent_id":"a1","agent_type":"general-purpose","session_id":"main","tool_calls":[{"tool_name":"Bash","tool_use_id":"toolu_2"}]}}
+{"case":"subagent","at_ms":14621,"hook":{"hook_event_name":"SubagentStop","agent_id":"a1","agent_type":"general-purpose","session_id":"main","background_tasks":[{"id":"a1","type":"subagent","status":"running"}]}}
+{"case":"subagent","at_ms":14669,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"subagent","at_ms":15696,"hook":{"hook_event_name":"Stop","session_id":"main","background_tasks":[]}}
+{"case":"subagent","at_ms":21033,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
+{"case":"subagent-refused","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
+{"case":"subagent-refused","at_ms":81,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"subagent-refused","at_ms":2482,"hook":{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_use_id":"toolu_1","tool_input":{"description":"Run python arithmetic command","prompt":"Run it.","subagent_type":"general-purpose"},"session_id":"main"}}
+{"case":"subagent-refused","at_ms":2503,"hook":{"hook_event_name":"SubagentStart","agent_id":"a1","agent_type":"general-purpose","session_id":"main"}}
+{"case":"subagent-refused","at_ms":2504,"hook":{"hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_1","tool_input":{"description":"Run python arithmetic command","prompt":"Run it.","subagent_type":"general-purpose"},"session_id":"main","tool_response":{"agentId":"a1","status":"async_launched"}}}
+{"case":"subagent-refused","at_ms":2527,"hook":{"hook_event_name":"PostToolBatch","session_id":"main","tool_calls":[{"tool_name":"Agent","tool_use_id":"toolu_1"}]}}
+{"case":"subagent-refused","at_ms":3738,"hook":{"hook_event_name":"Stop","session_id":"main","background_tasks":[{"id":"a1","type":"subagent","status":"running"}]}}
+{"case":"subagent-refused","at_ms":3916,"hook":{"hook_event_name":"PreToolUse","agent_id":"a1","agent_type":"general-purpose","tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41 plus 1 using python3"},"session_id":"main"}}
+{"case":"subagent-refused","at_ms":3929,"hook":{"hook_event_name":"PermissionRequest","agent_id":"a1","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41 plus 1 using python3"},"session_id":"main"}}
+{"case":"subagent-refused","at_ms":9945,"hook":{"hook_event_name":"Notification","message":"Claude needs your permission","notification_type":"permission_prompt","session_id":"main"}}
+{"case":"subagent-refused","at_ms":12383,"hook":{"hook_event_name":"PostToolBatch","agent_id":"a1","agent_type":"general-purpose","session_id":"main","tool_calls":[{"tool_name":"Bash","tool_use_id":"toolu_2"}]}}
+{"case":"subagent-refused","at_ms":14261,"hook":{"hook_event_name":"SubagentStop","agent_id":"a1","agent_type":"general-purpose","session_id":"main","background_tasks":[{"id":"a1","type":"subagent","status":"running"}]}}
+{"case":"subagent-refused","at_ms":14306,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"subagent-refused","at_ms":14384,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
+{"case":"refused","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
+{"case":"refused","at_ms":355,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"refused","at_ms":2790,"hook":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41+1 using python3"},"session_id":"main"}}
+{"case":"refused","at_ms":2819,"hook":{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"python3 -c 'print(41+1)'","description":"Print 41+1 using python3"},"session_id":"main"}}
+{"case":"refused","at_ms":3935,"hook":{"hook_event_name":"Interrupt","source":"user","reason":"permission_denied","via":"terminal","session_id":"main"}}
+{"case":"refused","at_ms":21685,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
+{"case":"question","at_ms":0,"hook":{"hook_event_name":"SessionStart","source":"startup","session_id":"main"}}
+{"case":"question","at_ms":126,"hook":{"hook_event_name":"UserPromptSubmit","session_id":"main"}}
+{"case":"question","at_ms":2482,"hook":{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"toolu_1","tool_input":{"questions":[{"question":"Do you prefer tea or coffee?","header":"Drink","options":[{"label":"Tea","description":"You prefer tea."},{"label":"Coffee","description":"You prefer coffee."}],"multiSelect":false}]},"session_id":"main"}}
+{"case":"question","at_ms":2509,"hook":{"hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Do you prefer tea or coffee?","header":"Drink","options":[{"label":"Tea","description":"You prefer tea."},{"label":"Coffee","description":"You prefer coffee."}],"multiSelect":false}]},"session_id":"main"}}
+{"case":"question","at_ms":8507,"hook":{"hook_event_name":"Notification","message":"Claude needs your permission","notification_type":"permission_prompt","session_id":"main"}}
+{"case":"question","at_ms":11891,"hook":{"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_use_id":"toolu_1","tool_input":{"questions":[{"question":"Do you prefer tea or coffee?","header":"Drink","options":[{"label":"Tea","description":"You prefer tea."},{"label":"Coffee","description":"You prefer coffee."}],"multiSelect":false}],"answers":{"Do you prefer tea or coffee?":"Tea"},"annotations":{}},"session_id":"main"}}
+{"case":"question","at_ms":11910,"hook":{"hook_event_name":"PostToolBatch","session_id":"main","tool_calls":[{"tool_name":"AskUserQuestion","tool_use_id":"toolu_1"}]}}
+{"case":"question","at_ms":12923,"hook":{"hook_event_name":"Stop","session_id":"main","background_tasks":[]}}
+{"case":"question","at_ms":19979,"hook":{"hook_event_name":"SessionEnd","reason":"other","session_id":"main"}}
