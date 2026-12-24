@@ -393,10 +393,11 @@ fn trace_ends_of_the_signal_that_ended_the_child() {
     assert_eq!(server.outcome(), SessionOutcome::Cancelled);
 }
 
+/// Longer than `trace` has for the rest, which counts from the child's end.
 #[test]
 fn a_child_that_takes_its_time_to_stop_is_waited_for() {
     let server = Server::new(Silent::Never);
-    let traced = server.start(&[], &waits("trap 'sleep 3; exit 5' TERM"));
+    let traced = server.start(&[], &waits("trap 'sleep 6; exit 5' TERM"));
     // Two at once are one request: `timeout` signals its child, and then the
     // group its child is in.
     traced.signal(libc::SIGTERM);
