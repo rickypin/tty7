@@ -208,7 +208,7 @@ forgivingly as `config.json`. If it cannot be parsed, tty7 names the line that
 is wrong, keeps a copy at `servers.json.corrupt`, and leaves the file as it is.
 The hosts it had loaded by then stay, but no host can be added, changed or
 removed until the file is repaired; tty7 then reloads it. Other settings are
-saved all the same.
+saved all the same, unless `config.json` could not be read at the start either.
 
 | Key | Type | Default | |
 |---|---|---|---|
