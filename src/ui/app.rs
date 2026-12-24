@@ -1114,8 +1114,9 @@ pub struct Tty7App {
     pub(crate) github: crate::ui::github::GitHubPanelState,
     pub(crate) diff_probes_inflight:
         std::collections::HashSet<(crate::ui::host_ops::HostId, std::path::PathBuf)>,
+    /// Asked for once more while in flight, and whether by the user.
     pub(crate) diff_probes_restale:
-        std::collections::HashSet<(crate::ui::host_ops::HostId, std::path::PathBuf)>,
+        std::collections::HashMap<(crate::ui::host_ops::HostId, std::path::PathBuf), bool>,
     pub(crate) file_tree: crate::ui::file_tree::FileTreeState,
     pub(crate) panel_search: crate::ui::panel_search::PanelSearchState,
     pub(crate) editor: crate::ui::code_editor::EditorPanelState,
@@ -8162,7 +8163,7 @@ impl Tty7App {
             cx,
             move |h| {
                 let run = |args: &[&str]| {
-                    h.git(&cwd, args)
+                    h.git(&cwd, &crate::core::git::unasked::asked_if(true, args))
                         .ok()
                         .filter(|o| o.success())
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())

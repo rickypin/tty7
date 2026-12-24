@@ -840,6 +840,17 @@ fn failure_reason(out: &crate::host::Output) -> String {
 /// and each one is an RPC on a remote workspace, which is why none of them is
 /// split into the several calls that would read more naturally.
 pub fn probe_status(host: &dyn Host, cwd: &Path) -> StatusProbe {
+    probe_status_asked(host, cwd, &|_| false)
+}
+
+/// [`probe_status`], where `asked` says of the repository it finds whether the
+/// user asked to see what changed in it. Its own programs then have a part in
+/// the answer; see [`super::unasked`].
+pub fn probe_status_asked(
+    host: &dyn Host,
+    cwd: &Path,
+    asked: &dyn Fn(&Path) -> bool,
+) -> StatusProbe {
     let out = match host.git(
         cwd,
         &[
@@ -865,18 +876,21 @@ pub fn probe_status(host: &dyn Host, cwd: &Path) -> StatusProbe {
         };
     }
     let paths = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut lines = paths.lines().map(|l| l.trim_end_matches(['\n', '\r']));
     let unparsed = || StatusProbe::Unreachable("git rev-parse said nothing usable".to_string());
-    let Some(root) = lines.next().map(|l| super::git_path(host, l)) else {
+    let Some(root) = super::root_of(host, cwd, &paths) else {
         return unparsed();
     };
+    let mut lines = paths.lines().skip(1);
     let git_dir = lines.next();
     let home = super::repo_home(host, &root, git_dir, lines.next());
     let Some(git_dir) = git_dir.map(|l| super::git_path(host, l)) else {
         return unparsed();
     };
 
-    let out = match host.git(cwd, STATUS_ARGS) {
+    // Two names that are not UTF-8 read the same here.
+    let known = !paths.contains(char::REPLACEMENT_CHARACTER);
+    let args = super::unasked::asked_if(known && asked(&root), STATUS_ARGS);
+    let out = match host.git(cwd, &args) {
         Ok(out) => out,
         Err(e) => return StatusProbe::Unreachable(e.to_string()),
     };

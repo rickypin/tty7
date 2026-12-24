@@ -4805,11 +4805,12 @@ impl TerminalView {
             return;
         }
         let probe_cwd = cwd.clone();
+        let asked = crate::terminal::git_data::asked_on(cx, id);
         let pane = cx.weak_entity();
         crate::ui::host_ops::HostOps::run_detached(
             host,
             cx,
-            move |h| crate::terminal::git_status::probe_repo(h, &probe_cwd),
+            move |h| crate::core::git::probe_repo_asked(h, &probe_cwd, &asked),
             move |cx, result| {
                 use crate::terminal::git_status::RepoProbe;
                 let rerun = cx.update_global::<GitStatusCache, _>(|cache, _| match result {

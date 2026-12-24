@@ -13,6 +13,7 @@ use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_f
 
 use crate::core::config::{Config, DiffViewMode};
 use crate::core::git::status::DecoStatus;
+use crate::terminal::git_data::asked_on;
 use crate::terminal::git_diff::{
     self, CommitLabel, DiffSnapshot, DiffSource, DiffStats, FileDiff, FileStatus, LineKind,
     Truncation,
@@ -221,7 +222,7 @@ impl Tty7App {
             epoch: None,
         });
         window.focus(&focus_handle, cx);
-        self.spawn_diff_probe(cx);
+        self.spawn_diff_probe(true, cx);
         cx.notify();
     }
 
@@ -402,7 +403,10 @@ impl Tty7App {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     }
 
-    fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
+    /// Read the patch of the overlay in front. `by_user` is whether the user
+    /// has just asked for it: one that is read again by itself was asked for
+    /// once, in a directory that can be in another repository by now.
+    fn spawn_diff_probe(&mut self, by_user: bool, cx: &mut Context<Self>) {
         let active = self.active;
         let Some(overlay) = self.tabs.get(active).and_then(|t| t.diff_overlay.as_ref()) else {
             return;
@@ -432,7 +436,7 @@ impl Tty7App {
         };
         overlay.loading = true;
         overlay.epoch = epoch;
-        self.spawn_diff_probe_for(host, cwd, source, cx);
+        self.spawn_diff_probe_for(host, cwd, source, by_user, cx);
     }
 
     pub(crate) fn spawn_diff_probe_for(
@@ -440,13 +444,15 @@ impl Tty7App {
         host: crate::ui::host_ops::SharedHost,
         cwd: PathBuf,
         source: DiffSource,
+        by_user: bool,
         cx: &mut Context<Self>,
     ) {
         let key = probe_key(host.id(), &cwd, &source);
         if !self.diff_probes_inflight.insert(key.clone()) {
-            self.diff_probes_restale.insert(key);
+            *self.diff_probes_restale.entry(key).or_default() |= by_user;
             return;
         }
+        let asked = asked_on(cx, host.id());
         let host_for_retry = host.clone();
         let probe_cwd = cwd.clone();
         let probe_source = source.clone();
@@ -458,17 +464,45 @@ impl Tty7App {
                     source: probe_source,
                     ..Default::default()
                 };
-                git_diff::probe_diff(h, &probe_cwd, &req)
+                git_diff::probe_diff_asked(h, &probe_cwd, &req, &|root| by_user || asked(root))
             },
             move |app, result, cx| {
                 let id = key.0;
                 app.diff_probes_inflight.remove(&key);
-                app.install_diff_snapshot(id, &cwd, &source, result.map(Arc::new), cx);
-                if app.diff_probes_restale.remove(&key) {
-                    app.spawn_diff_probe_for(host_for_retry, cwd, source, cx);
+                let snap = result.map(Arc::new);
+                // What was asked goes with the connection it was asked on, and
+                // the next one to that machine has the same id.
+                let same_link = crate::ui::host_registry::HostRegistry::lookup(cx, id)
+                    .is_some_and(|now| Arc::ptr_eq(&now, &host_for_retry));
+                if by_user
+                    && same_link
+                    && let Some(snap) = &snap
+                {
+                    app.note_diff_asked(id, snap, cx);
+                }
+                app.install_diff_snapshot(id, &cwd, &source, snap, cx);
+                if let Some(by_user) = app.diff_probes_restale.remove(&key) {
+                    app.spawn_diff_probe_for(host_for_retry, cwd, source, by_user, cx);
                 }
             },
         );
+    }
+
+    /// The numbers and marks beside a diff the user opened are read the way it
+    /// was from here on, or `maybe_refresh` would never see the two agree. A
+    /// commit or a range has none.
+    fn note_diff_asked(
+        &mut self,
+        host: crate::ui::host_ops::HostId,
+        snap: &DiffSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            snap.source,
+            DiffSource::Head | DiffSource::Worktree | DiffSource::Staged
+        ) {
+            self.scm_note_asked(host, &snap.root, cx);
+        }
     }
 
     fn install_diff_snapshot(
@@ -578,7 +612,7 @@ impl Tty7App {
             }
         };
         if stale {
-            self.spawn_diff_probe(cx);
+            self.spawn_diff_probe(false, cx);
         }
     }
 

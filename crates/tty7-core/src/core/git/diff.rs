@@ -442,15 +442,28 @@ pub fn synthesize_added(path: &str, bytes: &[u8], budget: &DiffBudget) -> FileDi
 }
 
 pub fn probe_diff(host: &dyn Host, root: &Path, req: &DiffRequest<'_>) -> Option<DiffSnapshot> {
+    probe_diff_asked(host, root, req, &|_| false)
+}
+
+/// [`probe_diff`], where `asked` says of the repository it finds whether the
+/// user asked to see what changed in it. Its own programs then have a part in
+/// the patch; see [`git::unasked`].
+pub fn probe_diff_asked(
+    host: &dyn Host,
+    root: &Path,
+    req: &DiffRequest<'_>,
+    asked: &dyn Fn(&Path) -> bool,
+) -> Option<DiffSnapshot> {
     if !req.source.revs_are_arguments() {
         return None;
     }
     let toplevel = git::git(host, root, &["rev-parse", "--show-toplevel"])?;
-    let toplevel = git::git_path(host, toplevel.trim_end_matches(['\n', '\r']));
+    let toplevel = git::only_path(host.id(), &toplevel)?;
     let branch = git::branch_name(host, root)?;
 
     let argv = req.args();
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let argv = git::unasked::asked_if(asked(&toplevel), &argv);
     let mut parser = DiffParser::with_budget(req.budget);
     let diffed = host.git_lines(root, &argv, &mut |line| parser.push_line(line));
     let files = match diffed {

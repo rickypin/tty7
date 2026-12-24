@@ -104,3 +104,19 @@ You do not have to open the panel to know where you stand: every
 [sidebar row](/window/sidebar) carries its pane's branch and a `+N −M` count of
 the working tree, refreshed on `cd` and when a command finishes. Clicking the
 counts opens the diff overlay.
+
+## A repository's own programs
+
+Git runs programs that a repository's configuration names: a filter for its
+files, a file system monitor, a hook, a remote that has the objects a partial
+clone lacks. Being in a directory does not start them. What tty7 reads by
+itself, for the counts, the marks in the file tree and the lists in the panel,
+leaves out those that only the repository's own configuration names.
+
+It uses them once you ask: when you open the diff of your changes, or run one of
+the verbs above. From then on they are used for that repository until tty7
+quits, or the connection to its machine is closed.
+
+Filters in your own configuration are always used, such as git-lfs after
+`git lfs install`. Without one that only the repository has, a file it applies
+to can show as changed, or with other counts, until you ask.
