@@ -476,7 +476,9 @@ by hand. The line that starts the agent is typed into the new tab's shell, so
 refuses one before it creates anything. `rm` refuses while a pane is still
 working inside the checkout; pass `--close-panes` to close them first. It
 refuses over uncommitted changes unless `--force`, and over
-[work a snapshot cannot hold](/git/worktrees#removing-one) even then.
+[work a snapshot cannot hold](/git/worktrees#removing-one) even then. `snapshot`
+is the ref with the last state, or `null` if a worktree without uncommitted
+changes went without one.
 
 ## `pane` — panes
 

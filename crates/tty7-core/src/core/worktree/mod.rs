@@ -8,11 +8,15 @@
 //! - **Remove** files a snapshot of the checkout, uncommitted work included,
 //!   under `refs/tty7/trash/<name>` before deleting anything, so even "Discard
 //!   Changes & Remove" can be undone with `git checkout refs/tty7/trash/<name>`.
-//!   Work a snapshot cannot hold stops the removal ([`survey`]). Files git
-//!   ignores do not: they go, and the user is told which.
-//! - **Names** are never reused: that snapshot ref retires the name. An agent
-//!   keys its session history by directory, and a new worktree at an old path
-//!   would open onto another task's conversations.
+//!   A name that was used before has a snapshot there already, which is never
+//!   overwritten: the next ones are `<name>@2`, `<name>@3` ([`Removed`] says).
+//!   Work a snapshot cannot hold stops the removal ([`survey`]), and so does a
+//!   snapshot that fails, unless there is nothing in it that no ref has. Files
+//!   git ignores do not: they go, and the user is told which.
+//! - **Names** that tty7 picks are never reused: that snapshot ref retires the
+//!   name. An agent keys its session history by directory, and a new worktree
+//!   at an old path would open onto another task's conversations. A name that
+//!   is typed in can be an old one.
 
 pub mod include;
 pub mod setup;
@@ -22,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::codename::Names;
 use crate::core::git::git_path;
+use crate::daemon::protocol::PaneInfo;
 use crate::host::Host;
 use survey::Survey;
 pub use survey::{Blocker, Blockers, Ignored};
@@ -132,7 +137,9 @@ fn looked_over(
 
 /// Its checkout, its branch and the main checkout.
 fn locate(host: &dyn Host, cwd: &Path) -> Option<(PathBuf, String, PathBuf)> {
-    let cwd = nearest(host, cwd)?;
+    let (cwd, true) = nearest(host, cwd).ok()?? else {
+        return None;
+    };
     let suffix = host.join(Path::new(".tty7"), "worktrees");
     if !cwd.ancestors().any(|a| a.ends_with(&suffix)) {
         return None;
@@ -157,32 +164,78 @@ fn locate(host: &dyn Host, cwd: &Path) -> Option<(PathBuf, String, PathBuf)> {
     Some((path, branch, main_root))
 }
 
-pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> bool {
-    let Ok(path) = host.canonicalize(path) else {
-        return false;
-    };
-    cwds.iter()
-        .any(|c| nearest(host, c).is_some_and(|c| c.starts_with(&path)))
+/// The live panes of `panes` that work in the checkout at `path`, or in a
+/// directory below it. A worktree with one in it is not to be removed, whoever
+/// asks. `Err` is a host that does not say, and no reason to think it is free.
+pub fn occupants(host: &dyn Host, path: &Path, panes: &[PaneInfo]) -> Result<Vec<u64>, String> {
+    let live: Vec<_> = panes
+        .iter()
+        .filter(|p| p.alive)
+        .filter_map(|p| Some((p.pane_id, p.cwd.as_deref()?)))
+        .collect();
+    inside(host, path, &live)
 }
 
-/// Where `cwd` is on disk. A pane tells its directory as text, and a name that
-/// is not UTF-8 leaves U+FFFD in it, which finds nothing: such a pane is still
-/// somewhere below the last directory that can be found. Any other directory
-/// that is not found is gone.
-fn nearest(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+/// [`occupants`] for directories alone.
+pub fn occupied(host: &dyn Host, path: &Path, cwds: &[PathBuf]) -> Result<bool, String> {
+    let cwds: Vec<_> = cwds.iter().map(|c| ((), c.as_path())).collect();
+    inside(host, path, &cwds).map(|found| !found.is_empty())
+}
+
+fn inside<T: Copy>(host: &dyn Host, path: &Path, cwds: &[(T, &Path)]) -> Result<Vec<T>, String> {
+    let unknown = |at: &Path, e| format!("cannot tell where {} is: {e}", at.display());
+    let real = host.canonicalize(path).map_err(|e| unknown(path, e))?;
+    let mut found = Vec::new();
+    for (who, cwd) in cwds {
+        // By its name too: a shell stays in a directory that was deleted from
+        // under it, and what is left to look up is only what was above that.
+        if cwd.starts_with(path)
+            || nearest(host, cwd)
+                .map_err(|e| unknown(cwd, e))?
+                .is_some_and(|(c, _)| c.starts_with(&real))
+        {
+            found.push(*who);
+        }
+    }
+    Ok(found)
+}
+
+/// The deepest directory of `cwd` that is there, where it is on disk, and
+/// whether that is as far as `cwd` tells. A pane tells its directory as text,
+/// and a name that is not UTF-8 leaves U+FFFD in it, which finds nothing: such
+/// a pane is still somewhere below. Any other directory that is not found was
+/// deleted, perhaps from under the shell in it.
+///
+/// `Err` is a host that did not answer, `None` one that cannot look there.
+fn nearest(host: &dyn Host, cwd: &Path) -> std::io::Result<Option<(PathBuf, bool)>> {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionReset, InvalidData, NotADirectory, NotConnected, NotFound, TimedOut,
+        UnexpectedEof,
+    };
     let garbled =
         |text: &std::ffi::OsStr| text.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
     let mut at = cwd;
-    let mut explained = true;
+    let mut told = true;
     loop {
-        if let Ok(found) = host.canonicalize(at) {
-            return explained.then_some(found);
+        match host.canonicalize(at) {
+            Ok(found) => return Ok(Some((found, told))),
+            Err(e) => match e.kind() {
+                NotFound | NotADirectory => {}
+                BrokenPipe | ConnectionReset | InvalidData | NotConnected | TimedOut
+                | UnexpectedEof => return Err(e),
+                // Root's directories, say. `Other` as well: it can be the
+                // host's own trouble, but a remote one also says it of a loop
+                // of links, and one pane in such a place would keep every
+                // worktree of the machine from being removed.
+                _ if !garbled(at.as_os_str()) => return Ok(None),
+                _ => {}
+            },
         }
-        if !garbled(at.as_os_str()) {
-            return None;
-        }
-        explained = at.file_name().is_some_and(garbled);
-        at = at.parent()?;
+        told = at.file_name().is_some_and(garbled);
+        let Some(parent) = at.parent() else {
+            return Ok(None);
+        };
+        at = parent;
     }
 }
 
@@ -229,6 +282,12 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
                 "could not save the uncommitted changes, so nothing was removed: {e}"
             ));
         }
+        Err(e) if !commit_has_a_ref(host, wt) => {
+            return Err(format!(
+                "could not save the commit it is on, and found no branch or other ref that has it, \
+                 so nothing was removed: {e}"
+            ));
+        }
         Err(e) => {
             log::warn!("no snapshot of {}: {e}", wt.path.display());
             None
@@ -250,9 +309,21 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
     })
 }
 
-/// File the checkout's state under [`TRASH_REFS`]`/<name>`: its commit, or a
+/// Whether the commit the checkout is on outlasts it. On a detached HEAD it
+/// may be in no ref, and HEAD and its log go with the checkout. So do refs of
+/// the checkout's own, `refs/bisect/*` for one, hence the look from the main one.
+fn commit_has_a_ref(host: &dyn Host, wt: &ManagedWorktree) -> bool {
+    git(host, &wt.path, &["rev-parse", "HEAD"])
+        .and_then(|commit| {
+            let refs = ["for-each-ref", "--count=1", "--contains", &commit];
+            git(host, &wt.main_root, &refs)
+        })
+        .is_ok_and(|found| !found.is_empty())
+}
+
+/// File the checkout's state under [`TRASH_REFS`]: its commit, or a
 /// stash-shaped commit on top of it when there are changes, untracked files
-/// included.
+/// included. Returns the ref.
 fn snapshot(host: &dyn Host, wt: &ManagedWorktree, now: &Survey) -> Result<String, String> {
     let name = wt
         .path
@@ -301,9 +372,47 @@ fn snapshot(host: &dyn Host, wt: &ManagedWorktree, now: &Survey) -> Result<Strin
     } else {
         head()?
     };
-    let refname = format!("{TRASH_REFS}/{name}");
-    git(host, &wt.main_root, &["update-ref", &refname, &commit])?;
-    Ok(refname)
+    let taken = retired(host, &wt.main_root);
+    file(host, &wt.main_root, &name, &commit, &taken)
+}
+
+/// Point a new ref at `commit`: `<name>`, or `<name>@2` and so on where that
+/// is one of `taken`. A ref that is there can be all that is left of somebody's
+/// work, and `taken` is only what was there a moment ago, so git is told as
+/// well that there must be none: that is what the empty old value says.
+fn file(
+    host: &dyn Host,
+    main_root: &Path,
+    name: &str,
+    commit: &str,
+    taken: &[String],
+) -> Result<String, String> {
+    let mut nth = 1;
+    loop {
+        let name = match nth {
+            1 => name.to_string(),
+            _ => format!("{name}@{nth}"),
+        };
+        nth += 1;
+        if taken.contains(&name) {
+            continue;
+        }
+        let refname = format!("{TRASH_REFS}/{name}");
+        let Err(e) = git(host, main_root, &["update-ref", &refname, commit, ""]) else {
+            return Ok(refname);
+        };
+        // Taken since, or by a name that differs in case alone where the file
+        // system does not tell those apart.
+        if git(
+            host,
+            main_root,
+            &["rev-parse", "--verify", "--quiet", &refname],
+        )
+        .is_err()
+        {
+            return Err(e);
+        }
+    }
 }
 
 /// One checkout of a repo, as `git worktree list` knows it.
@@ -855,10 +964,119 @@ mod tests {
         let wt = create(&*h, &repo, &req("occ-wt")).unwrap();
         let inside = wt.path.join("deep");
         std::fs::create_dir_all(&inside).unwrap();
-        assert!(occupied(&*h, &wt.path, &[repo.clone(), inside]));
-        assert!(!occupied(&*h, &wt.path, std::slice::from_ref(&repo)));
-        assert!(!occupied(&*h, &wt.path, &[wt.path.join("gone")]));
+        let occupied = |cwds: &[PathBuf]| occupied(&*h, &wt.path, cwds).unwrap();
+        assert!(occupied(&[repo.clone(), inside]));
+        assert!(!occupied(std::slice::from_ref(&repo)));
+        // Deleted from under the shell in it, which is there all the same.
+        assert!(occupied(&[wt.path.join("gone")]));
+        assert!(!occupied(&[repo.join("gone")]));
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn occupants_are_the_live_panes_by_where_they_are_not_by_how_they_say_it() {
+        let h = h();
+        let repo = temp_repo("occupants");
+        let wt = create(&*h, &repo, &req("busy-wt")).unwrap();
+        let sibling = create(&*h, &repo, &req("busy-wt-2")).unwrap();
+        std::fs::create_dir(wt.path.join("deep")).unwrap();
+        let pane = |pane_id, cwd: Option<PathBuf>, alive| PaneInfo {
+            pane_id,
+            cwd,
+            title: String::new(),
+            osc_title: None,
+            alive,
+            owner: None,
+        };
+        let mut panes = vec![
+            pane(1, Some(wt.path.clone()), true),
+            pane(2, Some(wt.path.join("deep")), true),
+            pane(3, Some(wt.path.clone()), false),
+            pane(4, Some(sibling.path), true),
+            pane(5, Some(repo.clone()), true),
+            pane(6, None, true),
+        ];
+        let mut inside = vec![1, 2];
+        if cfg!(unix) {
+            let link = repo.join("link");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&wt.path, &link).unwrap();
+            panes.push(pane(7, Some(link.join("deep")), true));
+            inside.push(7);
+        }
+        assert_eq!(occupants(&*h, &wt.path, &panes).unwrap(), inside);
+        assert!(occupants(&*h, &wt.path.join("gone"), &panes).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The shell is still in there, by whatever name it went in. What is left
+    /// above another worktree that was removed is not this one.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_in_a_deleted_directory_counts_where_that_was() {
+        let h = h();
+        let repo = temp_repo("deleted");
+        let wt = create(&*h, &repo, &req("deleted-wt")).unwrap();
+        let link = repo.join("link");
+        std::os::unix::fs::symlink(&wt.path, &link).unwrap();
+        let all = repo.join("all");
+        std::os::unix::fs::symlink(wt.path.parent().unwrap(), &all).unwrap();
+        let occupied = |cwd: PathBuf| occupied(&*h, &wt.path, &[cwd]).unwrap();
+        assert!(occupied(link.join("gone")));
+        assert!(occupied(all.join("deleted-wt/gone/deep")));
+        assert!(!occupied(all.join("removed-wt/deep")));
+        assert!(!occupied(wt.path.with_file_name("removed-wt").join("deep")));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A machine that goes away half way through, or answers something else,
+    /// has said nothing about the panes that were left. One that cannot look
+    /// into a directory has: that is not the worktree, which it has just found.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_does_not_say_is_not_one_with_nobody_in() {
+        use crate::daemon::control::{
+            CONTROL_VERSION, ControlClientMsg, ControlHello, ControlHelloOk, ControlReply,
+            ControlServerMsg, ReplyOk, WireError, WireErrorKind,
+        };
+        /// The worktree is found, and `then` is what is said of the pane.
+        fn asked(then: Option<ControlReply>) -> Result<bool, String> {
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                let _ = ControlClientMsg::read(&mut server);
+                let _ = ControlServerMsg::HelloOk(ControlHelloOk {
+                    control_version: CONTROL_VERSION,
+                    protocol_version: crate::daemon::protocol::PROTOCOL_VERSION,
+                    build: "fake-peer".into(),
+                    separator: '/',
+                    home: "/home/fake".into(),
+                    features: Vec::new(),
+                    instance: "fake-instance".into(),
+                })
+                .encode(&mut server);
+                let found = ControlReply::Ok(ReplyOk::Path("/repo/wt".into()));
+                for reply in [Some(found), then].into_iter().flatten() {
+                    if let Ok(ControlClientMsg::Request { req_id, .. }) =
+                        ControlClientMsg::read(&mut server)
+                    {
+                        let _ = ControlServerMsg::Response { req_id, reply }.encode(&mut server);
+                    }
+                }
+            });
+            let hello = ControlHello::host_rpc("tok", "test");
+            let host = crate::host::remote::RemoteHost::over_unix(client, "gone", &hello).unwrap();
+            occupied(
+                &*host,
+                Path::new("/repo/wt"),
+                &[PathBuf::from("/link/to/wt")],
+            )
+        }
+        assert!(asked(None).is_err());
+        assert!(asked(Some(ControlReply::Ok(ReplyOk::Unit))).is_err());
+        let failed = |kind| asked(Some(ControlReply::Err(WireError::new(kind, "no"))));
+        assert!(failed(WireErrorKind::TimedOut).is_err());
+        assert_eq!(failed(WireErrorKind::PermissionDenied), Ok(false));
+        assert_eq!(failed(WireErrorKind::Other), Ok(false));
     }
 
     /// A pane in a directory whose name is not UTF-8 tells it with U+FFFD for
@@ -868,9 +1086,10 @@ mod tests {
         let h = h();
         let repo = temp_repo("occ-lossy");
         let wt = create(&*h, &repo, &req("occ-lossy-wt")).unwrap();
-        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}")]));
-        assert!(occupied(&*h, &wt.path, &[wt.path.join("sub\u{fffd}/deep")]));
-        assert!(!occupied(&*h, &wt.path, &[repo.join("sub\u{fffd}")]));
+        let occupied = |cwd: PathBuf| occupied(&*h, &wt.path, &[cwd]).unwrap();
+        assert!(occupied(wt.path.join("sub\u{fffd}")));
+        assert!(occupied(wt.path.join("sub\u{fffd}/deep")));
+        assert!(!occupied(repo.join("sub\u{fffd}")));
         let found = managed(&*h, &wt.path.join("sub\u{fffd}/deep")).expect("the worktree");
         assert_eq!(found.path, wt.path);
         assert!(managed(&*h, &repo.join("sub\u{fffd}")).is_none());
@@ -879,8 +1098,9 @@ mod tests {
         // is gone.
         let named = wt.path.join("named\u{fffd}");
         std::fs::create_dir(&named).unwrap();
-        assert!(occupied(&*h, &wt.path, std::slice::from_ref(&named)));
-        assert!(!occupied(&*h, &wt.path, &[named.join("gone")]));
+        assert!(managed(&*h, &named).is_some());
+        assert!(managed(&*h, &named.join("gone")).is_none());
+        assert!(occupied(named));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -978,6 +1198,95 @@ mod tests {
         assert_eq!(show("a.txt").unwrap(), "changed");
         assert_eq!(show("new.txt").unwrap(), "untracked");
         assert_eq!(retired(&*h, &repo), ["snap-wt"]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_name_used_again_keeps_every_snapshot_it_left() {
+        let h = h();
+        let repo = temp_repo("again");
+        let mut kept = Vec::new();
+        for text in ["first", "second", "third"] {
+            let wt = create(&*h, &repo, &req("again-wt")).unwrap();
+            std::fs::write(wt.path.join("a.txt"), text).unwrap();
+            let wt = managed(&*h, &wt.path).unwrap();
+            kept.push((remove(&*h, &wt, true).unwrap().snapshot.unwrap(), text));
+        }
+        // One with nothing to save files its commit all the same.
+        let wt = create(&*h, &repo, &req("again-wt")).unwrap();
+        let wt = managed(&*h, &wt.path).unwrap();
+        kept.push((remove(&*h, &wt, false).unwrap().snapshot.unwrap(), "a"));
+        let refs: Vec<_> = kept.iter().map(|(at, _)| at.as_str()).collect();
+        assert_eq!(
+            refs,
+            [
+                "refs/tty7/trash/again-wt",
+                "refs/tty7/trash/again-wt@2",
+                "refs/tty7/trash/again-wt@3",
+                "refs/tty7/trash/again-wt@4",
+            ]
+        );
+        for (at, text) in kept {
+            sh(&repo, &["git", "checkout", "-q", &at, "--", "."]);
+            assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), text);
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// As when two removals run at once: both looked before either filed.
+    #[test]
+    fn a_snapshot_filed_since_the_look_is_not_overwritten() {
+        let h = h();
+        let repo = temp_repo("race");
+        let first = git(&*h, &repo, &["rev-parse", "HEAD"]).unwrap();
+        sh(&repo, &["git", "commit", "-q", "--allow-empty", "-m", "2"]);
+        let second = git(&*h, &repo, &["rev-parse", "HEAD"]).unwrap();
+        for (commit, filed) in [(&first, "race-wt"), (&second, "race-wt@2")] {
+            let at = file(&*h, &repo, "race-wt", commit, &[]).unwrap();
+            assert_eq!(at, format!("refs/tty7/trash/{filed}"));
+        }
+        for (commit, filed) in [(first, "race-wt"), (second, "race-wt@2")] {
+            let at = format!("refs/tty7/trash/{filed}");
+            assert_eq!(git(&*h, &repo, &["rev-parse", &at]).unwrap(), commit);
+        }
+        // A name git takes for no ref has no next one either.
+        assert!(file(&*h, &repo, "race..wt", "HEAD", &[]).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// HEAD is all that has a commit made on a detached one, and it goes with
+    /// the checkout. A name with two dots in it makes no ref.
+    #[test]
+    fn a_commit_no_ref_has_is_not_removed_unsaved() {
+        let h = h();
+        let repo = temp_repo("detached");
+        let wt = create(
+            &*h,
+            &repo,
+            &WorktreeRequest {
+                name: "no..ref".into(),
+                ..req("detached-wt")
+            },
+        )
+        .unwrap();
+        sh(&wt.path, &["git", "checkout", "-q", "--detach"]);
+        sh(
+            &wt.path,
+            &["git", "commit", "-q", "--allow-empty", "-m", "c"],
+        );
+        // A ref of the checkout's own goes with it too.
+        sh(&wt.path, &["git", "update-ref", "refs/bisect/bad", "HEAD"]);
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(!m.dirty);
+        for force in [false, true] {
+            let refused = remove(&*h, &m, force).unwrap_err();
+            assert!(refused.contains("nothing was removed"), "{refused}");
+        }
+        assert!(wt.path.exists());
+
+        sh(&wt.path, &["git", "branch", "saved"]);
+        assert_eq!(remove(&*h, &m, false).unwrap().snapshot, None);
+        assert!(!wt.path.exists());
         let _ = std::fs::remove_dir_all(&repo);
     }
 

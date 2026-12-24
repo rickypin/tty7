@@ -1378,12 +1378,8 @@ fn worktree_rm(
     let host = tty7_core::host::local::LocalHost::new();
     let repo = repo_or_here(repo)?;
     let wt = worktree::find(&*host, &repo, target).map_err(anyhow::Error::msg)?;
-    let occupying: Vec<u64> = backend
-        .list_panes()?
-        .into_iter()
-        .filter(|p| p.alive && p.cwd.as_deref().is_some_and(|c| c.starts_with(&wt.path)))
-        .map(|p| p.pane_id)
-        .collect();
+    let occupying = worktree::occupants(&*host, &wt.path, &backend.list_panes()?)
+        .map_err(anyhow::Error::msg)?;
     if !occupying.is_empty() && !close_panes {
         let list = occupying
             .iter()
@@ -5846,5 +5842,80 @@ mod tests {
         .to_string();
         assert!(err.contains("--paste needs text"), "{err}");
         assert!(backend.sent.is_empty());
+    }
+
+    fn repo_in(dir: &std::path::Path) -> std::path::PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let mut git = std::process::Command::new("git");
+            let ran = git.arg("-C").arg(&repo).args(args).status().unwrap();
+            assert!(ran.success(), "{args:?}");
+        }
+        repo
+    }
+
+    fn worktree_in(repo: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let host = tty7_core::host::local::LocalHost::new();
+        let request = tty7_core::core::worktree::WorktreeRequest {
+            name: name.into(),
+            branch: name.into(),
+            base: "HEAD".into(),
+        };
+        tty7_core::core::worktree::create(&*host, repo, &request)
+            .unwrap()
+            .path
+    }
+
+    /// A pane tells the path its shell went by. Through a link, that is not
+    /// the one git has for the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_rm_finds_the_pane_that_came_in_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_in(dir.path());
+        let path = worktree_in(&repo, "quiet-otter");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+
+        let mut backend = mock();
+        backend.registry = vec![tty7_core::daemon::protocol::PaneInfo {
+            cwd: Some(link.join(".tty7/worktrees/quiet-otter")),
+            ..pane_info(5, None)
+        }];
+        let repo = repo.to_str().unwrap();
+        let rm = ["tty7", "worktree", "rm", "quiet-otter", "--repo", repo];
+        let refused = execute(cli(&rm), &Context::default(), &mut backend)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("%5 still working in"), "{refused}");
+        assert!(path.exists());
+        assert!(backend.killed.is_empty());
+    }
+
+    #[test]
+    fn worktree_rm_says_where_it_put_the_last_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_in(dir.path());
+        let repo_arg = repo.to_str().unwrap();
+        for snapshot in [
+            "refs/tty7/trash/quiet-otter",
+            "refs/tty7/trash/quiet-otter@2",
+        ] {
+            worktree_in(&repo, "quiet-otter");
+            let rm = ["tty7", "worktree", "rm", "quiet-otter", "--repo", repo_arg];
+            let out = execute(cli(&rm), &Context::default(), &mut mock()).unwrap();
+            let Outcome::Report(report) = out else {
+                panic!("a report")
+            };
+            assert_eq!(report.json["snapshot"], snapshot);
+            let said = format!("last state in {snapshot}");
+            assert!(report.human.ends_with(&said), "{}", report.human);
+        }
     }
 }

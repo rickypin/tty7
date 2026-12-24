@@ -13,7 +13,11 @@ mod handler;
 pub(crate) mod test_support;
 
 #[cfg(test)]
+pub(crate) mod test_files;
+
+#[cfg(test)]
 mod dial_tests;
+
 #[cfg(test)]
 mod host_key_trust_tests;
 

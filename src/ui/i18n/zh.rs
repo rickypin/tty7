@@ -1889,7 +1889,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "config.json 读取失败。tty7 保留了当前在用的设置，文件也原样保留。修好权限或内容后会自动重载；在此之前保存设置会覆盖它。"
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
-            "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash/{name}。"
+            "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash 下的一个引用。"
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
             "位于 {path} 的已关闭标签页的 worktree 没有未提交的变更。"
@@ -1898,6 +1898,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "被 git 忽略的文件会一并删除，不会保存：{files}。"
         }
         L10nKey::AppWorktreeKept => "已保留 worktree“{branch}”：删除会丢失无法保存的内容 — {paths}",
+        L10nKey::AppWorktreeKeptInUse => "已保留 worktree“{branch}”：现在有终端正在里面工作",
+        L10nKey::AppWorktreeKeptUnsure => {
+            "已保留 worktree“{branch}”：无法确定是否有终端正在里面工作 — {error}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "删除 worktree“{branch}”？",
         L10nKey::AppWorktreeDiscardAndRemove => "放弃变更并删除",
         L10nKey::AppWorktreeRemove => "删除 worktree",
@@ -1934,6 +1938,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemovedBranchKept => {
             "已删除 worktree；分支“{branch}”有未合并的提交，已保留"
         }
+        L10nKey::AppWorktreeRemovedSnapshot => "它最后的状态在 {ref}",
         L10nKey::AppControlCharacterNotTyped => "未输入到 shell：文本中含有控制字符，例如制表符",
         L10nKey::AppPaneNoCodingAgent => "此窗格未运行编码 agent",
         L10nKey::AppForkNoCommand => "tty7 没有用于 {name} 的 fork 命令",

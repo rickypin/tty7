@@ -21,6 +21,7 @@ use crate::daemon::protocol::{NativeSshSpec, SshAuthMode, SshProxy};
 use super::broker::PromptBroker;
 use super::forward::RemoteForwardTable;
 use super::handler::ClientHandler;
+use super::test_files::RemoteFiles;
 use super::{ConnectionKey, SshConnection};
 
 /// How the server answers an `exec` request.
@@ -35,10 +36,12 @@ pub(crate) enum Exec {
 }
 
 /// How the server answers a request for the `sftp` subsystem.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Subsystem {
     /// A working SFTP server behind the channel.
     Sftp,
+    /// One that has files.
+    Files(RemoteFiles),
     /// CHANNEL_FAILURE: sshd with no `Subsystem sftp` line.
     Refused,
     /// Success, then the program behind it exits without a byte: a
@@ -108,7 +111,7 @@ impl server::Handler for Sshd {
         _name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        match self.subsystem {
+        match &self.subsystem {
             Subsystem::Refused => session.channel_failure(channel)?,
             Subsystem::Exits => {
                 session.channel_success(channel)?;
@@ -118,12 +121,18 @@ impl server::Handler for Sshd {
             }
             Subsystem::Prints(text) => {
                 session.channel_success(channel)?;
-                session.data(channel, text)?;
+                session.data(channel, *text)?;
             }
             Subsystem::Sftp => {
                 session.channel_success(channel)?;
                 if let Some(ch) = self.channels.remove(&channel) {
                     russh_sftp::server::run(ch.into_stream(), SftpServer).await;
+                }
+            }
+            Subsystem::Files(files) => {
+                session.channel_success(channel)?;
+                if let Some(ch) = self.channels.remove(&channel) {
+                    russh_sftp::server::run(ch.into_stream(), files.clone()).await;
                 }
             }
         }
