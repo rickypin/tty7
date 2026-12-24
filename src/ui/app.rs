@@ -10352,21 +10352,32 @@ impl ForwardRoute {
         }
     }
 
+    /// `None` when the pane holds its forwards itself. A workspace's pane never
+    /// does, with a connection to its machine or without: the daemon here would
+    /// take its number for a pane of its own.
     fn workspace_op(
         &self,
         op: crate::daemon::protocol::WorkspaceOp,
-    ) -> Option<crate::daemon::protocol::WorkspaceRequest> {
-        crate::terminal::RemoteTerminal::workspace_request(
-            self.workspace.as_ref()?,
+    ) -> anyhow::Result<Option<crate::daemon::protocol::WorkspaceRequest>> {
+        let Some(ws) = &self.workspace else {
+            return Ok(None);
+        };
+        if let Err(why) = &ws.spec {
+            anyhow::bail!("{why}");
+        }
+        Ok(crate::terminal::RemoteTerminal::workspace_request(
+            ws,
             self.pane_id,
             op,
-        )
+        ))
     }
 
     /// The forwards, or `None` when the far side did not answer — which says
     /// nothing about what it still has.
     pub(crate) fn try_list(&self) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
-        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::ListForwards)
+        let Some(req) = self
+            .workspace_op(crate::daemon::protocol::WorkspaceOp::ListForwards)
+            .ok()?
         else {
             return crate::terminal::RemoteTerminal::try_list_forwards(self.pane_id);
         };
@@ -10379,8 +10390,9 @@ impl ForwardRoute {
         &self,
         rule: crate::daemon::protocol::SshForwardRule,
     ) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
-        let Some(req) = self
-            .workspace_op(crate::daemon::protocol::WorkspaceOp::AddForward { rule: rule.clone() })
+        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::AddForward {
+            rule: rule.clone(),
+        })?
         else {
             return crate::terminal::RemoteTerminal::add_forward(self.pane_id, rule);
         };
@@ -10388,7 +10400,8 @@ impl ForwardRoute {
     }
 
     pub(crate) fn teardown(&self) -> Vec<crate::daemon::protocol::ManagedForward> {
-        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::TeardownForwards)
+        let Ok(Some(req)) =
+            self.workspace_op(crate::daemon::protocol::WorkspaceOp::TeardownForwards)
         else {
             return Vec::new();
         };
@@ -10408,10 +10421,12 @@ impl ForwardRoute {
         remote_host: &str,
         remote_port: u16,
     ) -> anyhow::Result<crate::daemon::protocol::LoopbackForward> {
-        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::EnsureLoopback {
-            remote_host: remote_host.to_string(),
-            remote_port,
-        }) else {
+        let Some(req) =
+            self.workspace_op(crate::daemon::protocol::WorkspaceOp::EnsureLoopback {
+                remote_host: remote_host.to_string(),
+                remote_port,
+            })?
+        else {
             return crate::terminal::RemoteTerminal::ensure_loopback_forward(
                 self.pane_id,
                 remote_host,
@@ -10435,7 +10450,7 @@ impl ForwardRoute {
             self.workspace_op(crate::daemon::protocol::WorkspaceOp::SetForwardEnabled {
                 forward_id,
                 enabled,
-            })
+            })?
         else {
             return crate::terminal::RemoteTerminal::set_forward_enabled(
                 self.pane_id,
@@ -10451,7 +10466,7 @@ impl ForwardRoute {
         forward_id: u64,
     ) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
         let Some(req) =
-            self.workspace_op(crate::daemon::protocol::WorkspaceOp::RemoveForward { forward_id })
+            self.workspace_op(crate::daemon::protocol::WorkspaceOp::RemoveForward { forward_id })?
         else {
             return crate::terminal::RemoteTerminal::remove_forward(self.pane_id, forward_id);
         };

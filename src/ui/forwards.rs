@@ -2586,27 +2586,51 @@ mod forward_request_tests {
         });
     }
 
-    /// A workspace's forwards are asked for elsewhere, and for no longer.
-    #[test]
-    fn a_workspace_waits_as_long_as_a_pane() {
+    /// To pane 1 of a workspace.
+    fn on_workspace(
+        spec: Result<Box<crate::daemon::protocol::NativeSshSpec>, String>,
+    ) -> ForwardRoute {
         use crate::core::session::{RemoteTarget, WorkspaceId};
-        let session = FarSession::with(&[forward(1, 8080)]);
         let target = RemoteTarget::Direct {
             user: "me".into(),
             host: "box".into(),
             port: 22,
         };
-        let spec = r#"{"host":"box","port":22,"user":"me","auth_mode":"auto"}"#;
-        let spec = serde_json::from_str(spec).unwrap();
         let workspace = crate::terminal::PaneWorkspace {
             workspace: WorkspaceId::new(),
             target,
-            spec: Ok(Box::new(spec)),
+            spec,
             label: None,
             resize_echo: false,
             size_lease: false,
         };
-        let route = ForwardRoute::new(1, Some(workspace));
+        ForwardRoute::new(1, Some(workspace))
+    }
+
+    /// Pane 1 of the daemon here is another one, with forwards of its own.
+    #[test]
+    fn a_workspace_with_no_connection_is_not_taken_for_a_pane_here() {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let route = on_workspace(Err("no SSH connection".into()));
+        assert_eq!(route.try_list(), None);
+        let changes = [
+            route.set_enabled(1, false),
+            route.add(rule_of(&forward(0, 9000))),
+            route.remove(1),
+        ];
+        for change in changes {
+            assert_eq!(change.unwrap_err().to_string(), "no SSH connection");
+        }
+        assert!(route.ensure_loopback("localhost", 3000).is_err());
+        assert_eq!(session.asked(), [""; 0]);
+    }
+
+    /// A workspace's forwards are asked for elsewhere, and for no longer.
+    #[test]
+    fn a_workspace_waits_as_long_as_a_pane() {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let spec = r#"{"host":"box","port":22,"user":"me","auth_mode":"auto"}"#;
+        let route = on_workspace(Ok(Box::new(serde_json::from_str(spec).unwrap())));
         assert_eq!(route.try_list(), Some(vec![forward(1, 8080)]));
         assert_eq!(route.set_enabled(1, false).unwrap().len(), 1);
         assert_eq!(route.add(rule_of(&forward(0, 9000))).unwrap().len(), 2);
