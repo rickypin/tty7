@@ -26,8 +26,8 @@ use crate::core::agent_session::{
     AgentSessionIdentity, AgentSessionLogEntry, AgentSessionSummary, MAX_AGENT_SESSION_LOG_ENTRIES,
     ParentRef, ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome, SessionPhase,
     WaitingKind, agent_supports_hook_decisions, append_agent_session_log_entry,
-    clamp_virtual_agent_session_ttl_secs, initial_agent_session_title, normalize_agent_key,
-    normalize_prompt, normalize_reply, normalize_title, title_is_unset,
+    clamp_virtual_agent_session_ttl_secs, initial_agent_session_title, may_read_session_input,
+    normalize_agent_key, normalize_prompt, normalize_reply, normalize_title, title_is_unset,
     validate_agent_session_path, validate_decision_request_id,
 };
 use crate::core::agent_session_history::{
@@ -1969,6 +1969,9 @@ impl AgentSessionRegistry {
     /// A host reports that it is ready to consume session input. The summary's
     /// `capabilities.input_channel` is the single source of truth the daemon
     /// and UI consult before accepting or showing input.
+    ///
+    /// Not for a row of an agent that has none ([`may_read_session_input`]),
+    /// which a `tty7 trace` from before that rule still tells of one.
     pub fn register_input_capability(
         &self,
         id: AgentSessionId,
@@ -1993,6 +1996,12 @@ impl AgentSessionRegistry {
             return Err(AgentSessionError::invalid(
                 "agent session is not active; input channel cannot be enabled",
             ));
+        }
+        if !may_read_session_input(&summary.agent) {
+            return Err(AgentSessionError::invalid(format!(
+                "{} reads no session input; input channel cannot be enabled",
+                summary.agent
+            )));
         }
         prepare_queue_dir(&self.queue_dir).map_err(|e| {
             AgentSessionError::internal(format!("could not prepare input queue directory: {e}"))
@@ -6655,6 +6664,38 @@ mod tests {
             AgentSessionError::NotFound(_)
         ));
         let _ = write_queue;
+    }
+
+    /// A Pi inherits the environment of the agent that started it, and with an
+    /// older `tty7 trace` around that agent the id of its row.
+    #[test]
+    fn only_a_row_that_may_be_a_pi_gets_an_input_channel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_at(&dir);
+        let ws = workspace(&store, "input");
+        let registry = make_registry(Arc::clone(&store), 60, Arc::new(AtomicU64::new(1_000)));
+        let row = |agent: &str| {
+            let start = start_report(identity(agent, Some("s-1"), None), Some(ws.id));
+            registry.report(start, &*LocalHost::shared()).unwrap().id
+        };
+        for agent in ["claude", "Codex", "opencode"] {
+            let id = row(agent);
+            let before = store.agent_session(id).unwrap();
+            assert!(matches!(
+                registry.register_input_capability(id, AGENT_SESSION_INPUT_PROTOCOL_VERSION),
+                Err(AgentSessionError::InvalidInput(_))
+            ));
+            assert_eq!(store.agent_session(id).unwrap(), before, "{agent}");
+            assert!(registry.send_input(id, "for the outer one").is_err());
+        }
+        assert!(!registry.input_queue_dir().exists());
+        for agent in ["pi", "omp", "prime-agent", "generic", "reviewer"] {
+            let id = row(agent);
+            registry
+                .register_input_capability(id, AGENT_SESSION_INPUT_PROTOCOL_VERSION)
+                .unwrap();
+            registry.send_input(id, "for this one").unwrap();
+        }
     }
 
     #[test]

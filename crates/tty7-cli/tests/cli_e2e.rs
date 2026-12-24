@@ -2537,6 +2537,33 @@ fn trace_is_transparent_and_reports_lifecycle(daemon: &Daemon) {
     let input_env = session_by_title(&listed, "input env");
     assert_eq!(input_env["id"], env_id, "{listed}");
 
+    // Another known agent gets none, neither its own nor the one of the session
+    // that this trace runs in: a Pi which it starts would inherit it. What is
+    // not known may be a Pi, and gets its own.
+    let inside = |flags: &[&str]| {
+        let mut args = vec!["trace", "--workspace", &ws_id];
+        args.extend(flags);
+        args.extend(["--", "/bin/sh", "-c", script]);
+        let out = daemon
+            .cli(&args)
+            .env("TTY7_AGENT_INPUT", "1")
+            .env("TTY7_AGENT_SESSION_ID", env_id)
+            .env("TTY7_AGENT_INPUT_QUEUE_DIR", "/of/another/session")
+            .output()
+            .expect("run trace inside a traced session");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("utf8 env output")
+    };
+    assert_eq!(inside(&["--agent", "claude"]), "1|||");
+    assert_eq!(inside(&["--agent", "claude", "--adapter", "pi"]), "1|||");
+    for flags in [&[][..], &["--agent", "reviewer"]] {
+        let printed = inside(flags);
+        let own: Vec<&str> = printed.split('|').collect();
+        assert_eq!((own[1], own[3]), ("1", fields[3]), "{flags:?}: {printed}");
+        assert_ne!(own[2], env_id, "{flags:?}");
+        assert!(!own[2].is_empty(), "{flags:?}: {printed}");
+    }
+
     // stdin is inherited by the child unchanged.
     let payload = b"\x00stdin-\xff-payload\nno-newline";
     let mut cmd = daemon.cli(&[

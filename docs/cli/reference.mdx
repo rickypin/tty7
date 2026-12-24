@@ -256,6 +256,17 @@ through. `--json` writes optional diagnostics as one JSON object on stderr;
 `--quiet` suppresses optional diagnostics; neither changes stdout or the child
 exit code. On Unix a signalled child exits `128+signal` and ends `cancelled`.
 
+A Pi, Oh My Pi or Prime Agent with the tty7 extension also gets an input
+channel, by which the session's page in the app sends it messages. The child
+finds the channel in its environment, also when `trace` does not recognize the
+command (`npx`, `npm exec`, a script). There is none when the session's agent is
+another one that tty7 knows: one that `auto` detects, such as `claude`, or one
+named by `--agent`, even with `--adapter pi`. An agent without an adapter of its
+own, such as Goose, has to be named; and so does a Pi that `auto` takes for
+another agent. The extension takes the channel out of the environment when it
+loads, so nothing that this Pi starts gets it. A script that starts several
+agents gives it to each of them.
+
 Daemon unreachable, an old daemon without virtual-session support, or report
 errors are fail-open: the child still runs with its own bytes and exit status,
 and normal mode writes no tty7 output. An invalid explicit placement/identity
