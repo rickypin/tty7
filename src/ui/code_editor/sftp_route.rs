@@ -239,9 +239,9 @@ mod gpui_tests {
     use crate::ui::machine_mirror::MachineMirrors;
     use crate::ui::pane::{Pane, PaneSlot};
     use crate::ui::sftp::SftpRoute;
-    use crate::ui::sftp_host::SftpHost;
 
     const FILE: &str = "/srv/notes.txt";
+    const MORE: &str = "/srv/more.txt";
 
     /// Servers behind one daemon. A server is known by its host name, and what
     /// a pane reaches is whatever `conns` says it is connected to.
@@ -488,6 +488,20 @@ mod gpui_tests {
             self.id = self.update(|app, _, _| app.active_buffer().unwrap().id());
         }
 
+        /// [`MORE`] on `web` as well, in the same tab and in front there.
+        fn open_another(&mut self) -> BufferId {
+            self.someone_writes("web", MORE, "more\n");
+            self.update(|app, window, cx| {
+                let mut entry = app.sftp_panel.entries[0].clone();
+                entry.name = MORE.rsplit('/').next().unwrap().into();
+                app.sftp_open_entry(entry, window, cx)
+            });
+            self.wait("the other file never opened", |s| {
+                s.update(|app, _, _| app.active_buffer().unwrap().path == Path::new(MORE))
+            });
+            self.update(|app, _, _| app.active_buffer().unwrap().id())
+        }
+
         fn edit(&mut self, text: &str) {
             let id = self.id;
             self.update(|app, window, cx| {
@@ -583,21 +597,13 @@ mod gpui_tests {
             self.daemon.moved.notify_all();
         }
 
-        /// The same, and then more round trips through that pane than were left
-        /// of what was kept waiting, so that it has come back too.
+        /// The same, and until all that was asked of a machine has come back.
         fn release_and_drain(&mut self) {
             self.release();
-            self.wait("it is still waiting", |s| !s.daemon.far().waiting);
-            let host: SharedHost = Arc::new(SftpHost::new(SftpRoute::new(1, None)));
-            let back = std::rc::Rc::new(std::cell::Cell::new(false));
-            let done = back.clone();
-            self.update(|_, window, cx| {
-                let trips = |h: &dyn tty7_core::host::Host| {
-                    (0..8).for_each(|_| drop(h.stat(Path::new(FILE))));
-                };
-                HostOps::run_in(host, window, cx, trips, move |_, (), _, _| done.set(true));
+            self.wait("something is still out", |_| {
+                crate::ui::host_ops::all_done()
             });
-            self.wait("nothing came back", |_| back.get());
+            self.update(|_, _, _| ());
         }
 
         /// A tab of its own for an SSH pane that is connected to `host`.
@@ -696,6 +702,11 @@ mod gpui_tests {
             let id = self.id;
             self.update(|app, window, cx| app.editor_save_as(id, false, window, cx));
             assert_eq!(self.bar().as_deref(), Some(FILE));
+            self.press_save_here(to);
+        }
+
+        /// The same, with the path bar up already.
+        fn press_save_here(&mut self, to: &Path) {
             let button = self.vcx.debug_bounds("editor-save-as-here");
             let at = button.expect("the bar has the button").center();
             self.vcx.simulate_click(at, gpui::Modifiers::none());
@@ -1021,8 +1032,33 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn a_close_waiting_for_a_save_goes_on_after_the_move(cx: &mut TestAppContext) {
+    fn a_close_waiting_for_saves_goes_on_after_the_move(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
+        s.id = s.open_another();
+        s.edit("more of mine\n");
+        s.split_with_a_shell();
+        let ssh = s.ssh_pane(0);
+        s.close(&ssh);
+        s.hold("write", 1);
+        s.answer("Save All");
+        s.held();
+        s.lose(&ssh);
+        s.ssh_tab(2, "web");
+        s.moved_to(2);
+        s.release();
+        s.wait("the pane never closed", |s| s.panes() == 2);
+        assert_eq!(s.writes().len(), 2);
+        assert_eq!(s.on_server("web", FILE), "mine\n");
+        assert_eq!(s.on_server("web", MORE), "more of mine\n");
+        assert_eq!(s.toasts(), 0);
+    }
+
+    /// The save is stuck, and so is the server for any other path on it.
+    #[gpui::test]
+    fn a_close_goes_on_once_the_file_is_saved_on_this_computer(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("notes.txt");
         s.split_with_a_shell();
         let ssh = s.ssh_pane(0);
         s.close(&ssh);
@@ -1030,12 +1066,16 @@ mod gpui_tests {
         s.answer("Save");
         s.held();
         s.lose(&ssh);
-        s.ssh_tab(2, "web");
-        s.moved_to(2);
-        s.release();
-        s.wait("the pane never closed", |s| s.panes() == 2);
-        assert_eq!(s.writes(), [(2, "mine\n".to_string())]);
-        assert_eq!(s.toasts(), 0);
+        s.save_as("/srv/copy.txt");
+        s.wait("the bar never came back", |s| s.bar().is_some());
+        assert_eq!(s.panes(), 2);
+        // What says that it was not checked lies over the button for a while.
+        assert_eq!(s.toasts(), 1);
+        s.vcx.executor().advance_clock(Duration::from_secs(6));
+        s.wait("the toast stayed", |s| s.toasts() == 0);
+        s.press_save_here(&here);
+        s.wait("the pane never closed", |s| s.panes() == 1);
+        assert_eq!(std::fs::read_to_string(&here).unwrap(), "mine\n");
     }
 
     fn reload_across_the_move(held: &'static str, cx: &mut TestAppContext) {
@@ -1043,7 +1083,7 @@ mod gpui_tests {
         let id = s.id;
         s.someone_writes("web", FILE, "theirs\n");
         s.hold(held, 1);
-        s.update(|app, window, cx| app.editor_reload_from_disk(id, window, cx));
+        s.update(|app, window, cx| app.editor_reload_from_disk(id, true, window, cx));
         s.held();
         s.drop_connection(1);
         s.reconnect_to(spec("web"));
@@ -1065,10 +1105,35 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn a_reload_left_without_a_time_by_the_old_connection_moves(cx: &mut TestAppContext) {
+    fn a_reload_whose_check_fails_on_the_old_connection_moves(cx: &mut TestAppContext) {
         reload_across_the_move("stat", cx);
     }
 
+    /// They were not there when the banner asked about the ones that were.
+    #[gpui::test]
+    fn a_reload_that_moves_leaves_the_edits_made_since(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let id = s.id;
+        s.someone_writes("web", FILE, "theirs\n");
+        s.hold("read", 1);
+        s.update(|app, window, cx| app.editor_reload_from_disk(id, true, window, cx));
+        s.held();
+        s.edit("mine, later\n");
+        s.drop_connection(1);
+        s.reconnect_to(spec("web"));
+        s.moved_to(11);
+        s.release();
+        s.wait("the file was never read again", |s| {
+            s.update(|app, _, _| {
+                let conflict = app.buffer(id).unwrap().conflict;
+                matches!(conflict, Some(DiskConflict::Changed(Some(_))))
+            })
+        });
+        assert_eq!(s.text(), "mine, later\n");
+        assert!(s.dirty());
+    }
+
+    /// Nor does asking again take the focus, or need the file in front.
     #[gpui::test]
     fn save_as_asks_again_where_the_old_connection_could_not_tell(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
@@ -1080,8 +1145,12 @@ mod gpui_tests {
         s.drop_connection(1);
         s.reconnect_to(spec("web"));
         s.moved_to(11);
+        s.update(|app, window, cx| app.toggle_code_panel(window, cx));
         s.release();
         s.wait("nothing was asked", |s| s.vcx.has_pending_prompt());
+        let pane = s.ssh_pane(0);
+        let handle = pane.read_with(&s.vcx, |view, _| view.focus_handle.clone());
+        assert!(s.update(|_, window, _| handle.is_focused(window)));
         assert_eq!(s.writes(), []);
         s.answer("Replace");
         s.settle();
@@ -1101,6 +1170,42 @@ mod gpui_tests {
         let id = s.id;
         let path = s.update(|app, _, _| app.buffer(id).unwrap().path.clone());
         assert_eq!(path, Path::new(FILE), "it is still the file it was");
+    }
+
+    /// Something else has been brought up since, and the path is let go: with
+    /// it goes the close that waited for the file to be saved there.
+    #[gpui::test]
+    fn a_path_that_was_not_checked_does_not_come_back_over_anything(cx: &mut TestAppContext) {
+        type Leave = fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>);
+        let mut s = Open::new(cx);
+        s.open_another();
+        let id = s.id;
+        let ways: [(Option<&str>, Leave); 3] = [
+            (Some(""), |app, window, cx| {
+                app.editor_go_to_line(window, cx)
+            }),
+            (None, |app, window, cx| app.editor_activate(1, window, cx)),
+            (None, |app, window, cx| app.toggle_code_panel(window, cx)),
+        ];
+        for (n, (bar, leave)) in ways.into_iter().enumerate() {
+            s.daemon.far().conns.insert(1, "web".into());
+            s.update(|app, window, cx| app.editor_activate(0, window, cx));
+            s.hold("stat", 1);
+            s.save_as("/srv/copy.txt");
+            s.held();
+            s.update(|app, window, cx| {
+                app.editor.waiters.push(SaveWaiter {
+                    ids: vec![id],
+                    then: AfterUnsaved::CloseFiles(app.tabs[0].tree_id.get(), vec![id]),
+                });
+                leave(app, window, cx)
+            });
+            s.drop_connection(1);
+            s.release_and_drain();
+            assert_eq!(s.bar().as_deref(), bar);
+            assert!(s.update(|app, _, _| app.editor.waiters.is_empty()));
+            assert_eq!(s.toasts(), n + 1, "and says so");
+        }
     }
 
     /// With the last save still out on a connection that does not answer.
@@ -1134,7 +1239,7 @@ mod gpui_tests {
         let id = s.id;
         let dir = tempfile::tempdir().unwrap();
         s.hold("read", 1);
-        s.update(|app, window, cx| app.editor_reload_from_disk(id, window, cx));
+        s.update(|app, window, cx| app.editor_reload_from_disk(id, true, window, cx));
         s.held();
         s.save_here(&dir.path().join("notes.txt"));
         s.release_and_drain();
