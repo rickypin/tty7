@@ -379,3 +379,36 @@ fn a_later_run_is_not_undone_by_a_load(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+/// The far end's shell keeps no times and drops its oldest commands. What it
+/// dropped is not the latest, nor does it hold up what is.
+#[gpui::test]
+fn a_command_the_shell_has_dropped_stays_the_oldest(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, _| {
+            let mut first = dated(&[("oldest", 0), ("old", 0), (" secret", 20)]);
+            let mut second = dated(&[("old", 0), ("make", 30)]);
+            for untimed in [&mut first, &mut second] {
+                untimed.meta.retain(|_, meta| meta.ts != Some(0));
+            }
+            view.install_loaded_history(first);
+            view.install_loaded_history(second);
+            assert_eq!(view.history, ["old", "oldest", " secret", "make"]);
+        })
+        .unwrap();
+}
+
+/// The far end's clock is ahead, and so is all it has.
+#[gpui::test]
+fn what_runs_during_a_load_is_the_latest_by_any_clock(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, _| {
+            view.install_loaded_history(dated(&[(" before", 90), ("echo mine", 100)]));
+            view.history_load_began = Some(100);
+            view.install_loaded_history(dated(&[("ls", 80), ("make", 150)]));
+            assert_eq!(view.history, ["ls", " before", "make", "echo mine"]);
+        })
+        .unwrap();
+}

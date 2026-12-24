@@ -557,6 +557,9 @@ pub struct TerminalView {
     history_seed_pending: bool,
     /// Bumped by every history load, so only the latest one is installed.
     history_load_gen: u64,
+    /// When the latest one set out. What was run since is later than all it
+    /// brings, whatever the clock of the machine it reads from says.
+    history_load_began: Option<u64>,
     ranked_cwd: Option<std::path::PathBuf>,
     history_nav: Option<usize>,
     history_stash: String,
@@ -2201,6 +2204,7 @@ impl TerminalView {
             history_ready: true,
             history_seed_pending: false,
             history_load_gen: 0,
+            history_load_began: None,
             ranked_cwd: None,
             history_nav: None,
             history_stash: String::new(),
@@ -4844,6 +4848,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.history_load_began = Some(unix_now());
         let generation = self.history_load_gen;
         let loading = scope.clone();
         cx.spawn(async move |this, cx| {
@@ -4915,12 +4920,16 @@ impl TerminalView {
                 kept.push((ran, line));
             }
             // Both lists are in the order things ran, so one pass puts them
-            // together. What has no time goes last, with whatever is after it.
+            // together. What has no time is the oldest, as in `normalize`.
+            let began = self.history_load_began;
+            let before = |at: Option<u64>, ran| {
+                at < ran && at.is_none_or(|at| began.is_none_or(|began| at < began))
+            };
             let loaded = std::mem::take(&mut self.history);
             let mut kept = kept.into_iter().peekable();
             for line in loaded.into_iter().filter(|line| !again.contains(line)) {
                 let ran = self.history_meta.get(&line).and_then(|m| m.ts);
-                while let Some((_, earlier)) = kept.next_if(|(at, _)| at.is_some() && *at < ran) {
+                while let Some((_, earlier)) = kept.next_if(|(at, _)| before(*at, ran)) {
                     self.history.push(earlier);
                 }
                 self.history.push(line);
