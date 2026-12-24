@@ -419,17 +419,13 @@ impl SshManager {
                 .map_err(|e| format!("shell request failed: {e}"))?,
         }
 
+        let mut login = Vec::new();
         for line in &spec.login_script {
-            let mut bytes = line.clone().into_bytes();
-            bytes.push(b'\n');
-            tokio::select! {
-                biased;
-                () = pane.closed() => return Ok(()),
-                _ = channel.data(&bytes[..]) => {}
-            }
+            login.extend_from_slice(line.as_bytes());
+            login.push(b'\n');
         }
-
-        drive_channel(channel.into_inner(), data_tx, cmd_rx, conn).await;
+        let channel = channel.into_inner();
+        drive_channel(channel, login, data_tx, cmd_rx, conn, pane.closed()).await;
         Ok(())
     }
 
