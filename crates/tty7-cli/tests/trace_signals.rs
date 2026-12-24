@@ -883,6 +883,10 @@ fn ctrl_c_reaches_the_child_once() {
     let script = "n=0; trap 'n=$((n+1))' INT; trap 'exit $((50+n))' TERM
                   sleep 60 & echo ready; while :; do wait $!; done";
     let (traced, mut terminal) = on_a_terminal(server.trace(&[], script));
+    // macOS lets the leader of a session end only once its terminal has shown
+    // all there is, here the ^C, so somebody has to read it, as a terminal does.
+    let mut screen = terminal.try_clone().expect("clone");
+    std::thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
     terminal.write_all(b"\x03").expect("type Ctrl-C");
     std::thread::sleep(Duration::from_millis(500));
     traced.signal(libc::SIGTERM);

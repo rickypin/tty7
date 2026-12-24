@@ -19949,8 +19949,13 @@ mod agent_session_fetch_tests {
                     },
                 );
             });
-            // Let whatever the change itself asked for pass.
+            // Let whatever the change itself asked for pass, and what the window
+            // asked of the machine as it opened. A thread that no test clock
+            // moves answers that, and the answer draws whenever it comes.
             for _ in 0..3 {
+                wait_for(&app, &mut vcx, "the machine's answers", |_| {
+                    crate::ui::host_ops::all_done()
+                });
                 vcx.executor()
                     .advance_clock(Duration::from_millis(super::HOME_CURSOR_BLINK_MS));
                 vcx.run_until_parked();
