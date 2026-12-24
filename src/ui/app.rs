@@ -561,7 +561,7 @@ pub(crate) fn window_mark() -> Option<impl IntoElement> {
 pub struct Tab {
     pub pane: Pane,
     pub name: Option<String>,
-    last_focused: Option<gpui::EntityId>,
+    pub(crate) last_focused: Option<gpui::EntityId>,
     /// The pane zoomed in this tab, stashed here by `activate` while another
     /// tab is on screen — zoom is a tab's view state, not the window's, so
     /// looking at another tab and coming back must not lose it (#599). `None`
@@ -2136,10 +2136,15 @@ impl Tty7App {
         use crate::ui::code_editor::AfterUnsaved;
         use crate::ui::ssh_leave::Leaves;
 
+        if self.is_ending_ssh(cx) {
+            return true;
+        }
         let unsaved = self.editor_unsaved();
-        let then = self.and_ending_ssh(Leaves::ThisWindow, AfterUnsaved::CloseWindow, cx);
+        let then = AfterUnsaved::CloseWindow;
+        let then = self.and_ending_ssh(Leaves::ThisWindow, agreed.clone(), then, cx);
+        let again = crate::ui::ssh_leave::in_this_window(window, cx, Self::close_window_agreed);
         self.editor_guard_unsaved(unsaved, then, window, cx)
-            || self.ends_ssh_first(Leaves::ThisWindow, agreed, window, cx, Self::close_window)
+            || self.ends_ssh_first(Leaves::ThisWindow, agreed, window, cx, again)
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2261,24 +2266,32 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if id == Some(self.workspace) {
+            return;
+        }
+        self.once_ssh_has_ended(window, cx, move |app, window, cx| {
+            app.switch_workspace_now(id, window, cx)
+        });
+    }
+
+    /// The same, for what does more than switch, and does all of it in
+    /// [`Self::once_ssh_has_ended`]: this asks about nothing.
+    pub(crate) fn switch_workspace_now(
+        &mut self,
+        id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let previous = self.workspace;
         if id == Some(previous) {
             return;
         }
-        let leaves = crate::ui::ssh_leave::Leaves::ThisWindow;
-        if self.ends_ssh_first(
-            leaves,
-            Default::default(),
-            window,
-            cx,
-            move |app, window, cx| {
-                match id {
-                    // It may have got a window of its own by now.
-                    Some(id) => app.reveal_workspace(id, window, cx),
-                    None => app.switch_workspace(None, window, cx),
-                }
-            },
-        ) {
+        // Another window can have opened it while something was asked about
+        // here, and a workspace has one window.
+        if let Some(handle) =
+            id.and_then(|id| crate::ui::windows::WindowRegistry::window_for(cx, id))
+        {
+            let _ = handle.update(cx, |_, other, _| other.activate_window());
             return;
         }
         // Anything parked for the workspace we are leaving is now meaningless.
@@ -2327,6 +2340,7 @@ impl Tty7App {
     ) {
         let previous_host = self.spawn_host(cx);
         let rebuilds = self.workspace == id;
+        let with_ssh = crate::ui::ssh_leave::tabs_with_ssh(&session);
         self.workspace = id;
         self.rebind_host(previous_host, cx);
         self.refresh_shells(cx);
@@ -2351,9 +2365,9 @@ impl Tty7App {
             );
         }
         // The same workspace again, from its machine's account of it: nobody
-        // closed the SSH tabs, which that account leaves out.
+        // closed the SSH tabs opened here, which that account leaves out.
         let kept = match rebuilds {
-            true => self.take_ssh_tabs(cx),
+            true => self.take_ssh_tabs(&with_ssh, cx),
             false => Vec::new(),
         };
         self.tabs = tabs;
@@ -3262,17 +3276,20 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         use crate::ui::ssh_leave::Leaves;
-        use crate::ui::windows::ServerAtQuit;
+        use crate::ui::windows::{ServerAtQuit, quit_through_agreed};
 
+        let here = self.workspace;
+        let again = move |agreed, cx: &mut App| quit_through_agreed(cx, here, server, agreed);
+        let waiting = agreed.clone();
+        if crate::ui::ssh_leave::waits_for_an_ending(cx, move |cx| again(waiting, cx)) {
+            return;
+        }
         let unsaved = self.editor_unsaved();
         let elsewhere = self.other_window_to_quit_through(server, cx);
         if server != ServerAtQuit::Stop && unsaved.is_empty() && elsewhere.is_none() {
             // Last, so that no session is ended for a quit that is then called
             // off over a file.
-            let go_on = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                app.ask_to_quit(server, window, cx)
-            };
-            if !self.ends_ssh_first(Leaves::Every, agreed, window, cx, go_on) {
+            if !self.ends_ssh_first(Leaves::Every, agreed, window, cx, again) {
                 crate::ui::windows::finish(cx, server);
             }
             return;
@@ -3293,13 +3310,13 @@ impl Tty7App {
         let then = match server {
             // Asked about along with the server, which ends them itself.
             ServerAtQuit::Stop => then,
-            _ => self.and_ending_ssh(Leaves::Every, then, cx),
+            _ => self.and_ending_ssh(Leaves::Every, agreed.clone(), then, cx),
         };
         if self.editor_guard_unsaved(unsaved, then, window, cx) {
             return;
         }
         if let Some(elsewhere) = elsewhere {
-            crate::ui::windows::quit_through(cx, elsewhere, server);
+            quit_through_agreed(cx, elsewhere, server, agreed);
             return;
         }
         let body = self.noting_every_ssh(t(crate::ui::i18n::L10nKey::QuitStopServerBody), cx);
@@ -15056,6 +15073,12 @@ pub(crate) mod unplaced_pane_gpui_tests {
 
         pub(crate) fn runs(&self, pane: u64) -> bool {
             self.machine.lock().unwrap().running.contains(&pane)
+        }
+
+        /// How often it was told to end `pane`, and did.
+        pub(crate) fn times_ended(&self, pane: u64) -> usize {
+            let machine = self.machine.lock().unwrap();
+            machine.killed.iter().filter(|p| **p == pane).count()
         }
 
         /// How often it was asked what it runs.

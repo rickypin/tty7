@@ -236,6 +236,8 @@ pub(crate) fn quit_through_agreed(
 ) {
     cx.defer(move |cx| {
         if !ask_in(cx, workspace, server, agreed) {
+            // Closed by force, for one. What was agreed to there is not taken
+            // along: another window asks from the start.
             quit_in_any(cx, server);
         }
     });
@@ -855,7 +857,10 @@ pub(crate) fn end_workspace_agreed(
     agreed: Agreed,
 ) {
     cx.defer(move |cx| {
-        if !ask_about_files_in(cx, workspace, end)
+        let waiting = agreed.clone();
+        if !crate::ui::ssh_leave::waits_for_an_ending(cx, move |cx| {
+            end_workspace_agreed(cx, workspace, end, waiting)
+        }) && !ask_about_files_in(cx, workspace, end, &agreed)
             && !crate::ui::ssh_leave::ends_first_in(cx, workspace, end, agreed)
         {
             end(cx, workspace);
@@ -871,6 +876,7 @@ fn ask_about_files_in(
     cx: &mut App,
     workspace: WorkspaceId,
     end: fn(&mut App, WorkspaceId),
+    agreed: &Agreed,
 ) -> bool {
     if WindowRegistry::count(cx) <= 1 {
         return false;
@@ -891,6 +897,7 @@ fn ask_about_files_in(
                 window.activate_window();
                 let then = app.and_ending_ssh(
                     crate::ui::ssh_leave::Leaves::ThisWindow,
+                    agreed.clone(),
                     crate::ui::code_editor::AfterUnsaved::EndWorkspace(workspace, end),
                     cx,
                 );

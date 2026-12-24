@@ -906,7 +906,7 @@ impl Tty7App {
         self.connect = None;
         RemoteLinks::ensure_running(cx);
         let previous = self.spawn_host(cx);
-        self.switch_workspace(Some(id), window, cx);
+        self.switch_workspace_now(Some(id), window, cx);
         self.rebind_host(previous, cx);
         cx.notify();
     }

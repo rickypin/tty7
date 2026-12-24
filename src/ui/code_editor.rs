@@ -2804,9 +2804,15 @@ impl Tty7App {
             body.push("…".into());
         }
         let body = (names.len() > 1).then(|| body.join("\n"));
-        let body = match &then {
-            AfterUnsaved::EndingSsh(sessions, _) => sessions.noted_in(body),
-            _ => body,
+        // Above the names: what does not fit on the card is cut off below, and
+        // Return says yes to this as well.
+        let note = match &then {
+            AfterUnsaved::EndingSsh(sessions, _) => sessions.note(),
+            _ => None,
+        };
+        let body = match (note, body) {
+            (Some(note), Some(body)) => Some(format!("{note}\n\n{body}")),
+            (note, body) => note.or(body),
         };
         let answer = window.prompt(
             PromptLevel::Warning,

@@ -1,6 +1,6 @@
 use crate::core::config::Config;
 use crate::core::session::{
-    RemoteRef, RemoteTarget, Session, SessionTab, WindowView, WindowViews, WorkspaceId,
+    HostId, RemoteRef, RemoteTarget, Session, SessionTab, WindowView, WindowViews, WorkspaceId,
     WorkspaceStore,
 };
 use crate::daemon::protocol::{DaemonMsg, NativeSshSpec};
@@ -8,12 +8,14 @@ use crate::terminal::view::{quiet_test_ssh_pane, quiet_test_ssh_pane_with};
 use crate::ui::app::Tab;
 use crate::ui::app::quit_gpui_tests::{Win, launch, left, open_window};
 use crate::ui::app::unplaced_pane_gpui_tests::FakeDaemon;
+use crate::ui::code_editor::AfterUnsaved;
 use crate::ui::i18n::{L10nKey, t};
+use crate::ui::machine_mirror::MachineMirrors;
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::windows::{ServerAtQuit, WindowRegistry};
-use gpui::TestAppContext;
+use gpui::{Focusable as _, TestAppContext, px, size};
 use std::time::{Duration, Instant};
-use tty7_core::core::machine::{LayoutDelta, TabId};
+use tty7_core::core::machine::{self, LayoutDelta, TabId};
 
 type Stream = crate::daemon::transport::Stream;
 
@@ -255,6 +257,26 @@ fn going_to_a_tab_elsewhere_waits_for_the_answer(cx: &mut TestAppContext) {
     assert!(!daemon.runs(SSH));
 }
 
+/// Another window can have it open by the time of the answer.
+#[gpui::test]
+fn going_to_a_tab_goes_to_the_window_that_has_it(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[SSH]);
+    let [mut win, other] = windows(cx, [true, false]);
+    let _stream = ssh_tab(&mut win, SSH);
+    let (from, others) = (workspace_of(&win), workspace_of(&other));
+    let elsewhere = cx.update(|cx| WorkspaceStore::claim(cx, None));
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        app.go_to_tab(elsewhere, TabId::new(), false, window, cx)
+    });
+    asked(cx);
+    cx.update(|cx| WindowRegistry::rebind(cx, others, elsewhere));
+    answer(cx, END);
+    until(cx, "it goes there", |_| other.waits_for_a_tab());
+    assert!(!win.waits_for_a_tab());
+    assert_eq!(workspace_of(&win), from);
+}
+
 /// The name typed into the form is the new workspace's, never this one's, and
 /// Cancel leaves the form as it was.
 #[gpui::test]
@@ -365,10 +387,26 @@ fn unsaved_files_and_sessions_are_one_question(cx: &mut TestAppContext) {
     let _stream = ssh_tab(&mut win, SSH);
     let window = win.vcx.update(|window, _| window.window_handle());
 
+    // With more than one file it names them, after what it ends.
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let two = app.editor_unsaved().repeat(2);
+        let agreed = Default::default();
+        let then = AfterUnsaved::CloseWindow;
+        let then = app.and_ending_ssh(super::Leaves::ThisWindow, agreed, then, cx);
+        app.editor_guard_unsaved(two, then, window, cx)
+    });
+    let (_, body) = asked(cx);
+    let note = "This also ends 1 SSH session";
+    assert!(
+        body.starts_with(note) && !body.ends_with("me@build-box"),
+        "{body}"
+    );
+    answer(cx, CANCEL);
+
     assert!(!win.vcx.simulate_close());
     let (_, body) = asked(cx);
     assert!(
-        body.contains("also ends 1 SSH session") && body.ends_with("me@build-box"),
+        body.starts_with(note) && body.ends_with("me@build-box"),
         "{body}"
     );
     answer(cx, t(L10nKey::EditorDiscard));
@@ -552,6 +590,11 @@ fn a_question_that_is_up_goes_first(cx: &mut TestAppContext) {
     win.vcx.simulate_keystrokes("enter");
     assert_eq!(other.try_recv(), Ok(Some(0)), "and gets the one given");
     assert_eq!(workspace_of(&win), from);
+
+    // Its own, once answered, is not in its way.
+    switch_away(&mut win);
+    win.vcx.simulate_keystrokes("enter");
+    until(cx, "the switch goes on", |_| workspace_of(&win) != from);
 }
 
 /// Asked for again while the sessions are being ended, it happens once.
@@ -700,13 +743,7 @@ fn a_rebuild_keeps_the_ssh_panes(cx: &mut TestAppContext) {
     let _streams = [ssh_split(&mut win, SSH), ssh_tab(&mut win, MORE)];
     let workspace = workspace_of(&win);
     let told = |tabs: &[Option<TabId>]| Session {
-        tabs: tabs
-            .iter()
-            .map(|id| SessionTab {
-                tree_id: *id,
-                ..tab_on_the_machine()
-            })
-            .collect(),
+        tabs: tabs.iter().map(|id| tab_on_the_machine(*id)).collect(),
         ..Session::default()
     };
     let rebuild = |win: &mut Win, session: Session, front: usize| {
@@ -735,8 +772,70 @@ fn a_rebuild_keeps_the_ssh_panes(cx: &mut TestAppContext) {
     assert_eq!(ssh_shown(&win), [vec![SSH], vec![MORE]]);
 }
 
-fn tab_on_the_machine() -> SessionTab {
-    serde_json::from_str(r#"{"pane":{"Leaf":{"pane_id":1}}}"#).unwrap()
+fn tab_on_the_machine(id: Option<TabId>) -> SessionTab {
+    SessionTab {
+        tree_id: id,
+        ..serde_json::from_str(r#"{"pane":{"Leaf":{"pane_id":1}}}"#).unwrap()
+    }
+}
+
+/// The machine can have SSH tabs of its own, which a window dials from here.
+/// A rebuilt one is dialled again, and stands in for what was there.
+#[gpui::test]
+fn a_rebuild_does_not_double_the_machines_own_ssh_tabs(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[]);
+    let [mut win] = windows(cx, [true]);
+    let _streams = [ssh_split(&mut win, SSH), ssh_tab(&mut win, MORE)];
+    let _here_only = ssh_tab(&mut win, MORE + 1);
+    let workspace = workspace_of(&win);
+    let theirs = |id| {
+        let ssh = r#"{"Leaf":{"pane_id":7,"ssh_spec":
+            {"host":"build-box","port":22,"user":"me","auth_mode":"auto"}}}"#;
+        let mut tab = tab_on_the_machine(Some(id));
+        tab.pane = serde_json::from_str(ssh).unwrap();
+        tab
+    };
+    let shown = win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let ids: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
+        let mut asleep = theirs(ids[1]);
+        asleep.hibernated = true;
+        let session = Session {
+            tabs: vec![theirs(ids[0]), asleep],
+            ..Session::default()
+        };
+        app.adopt_workspace(workspace, session, window, cx);
+        let shown: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
+        shown == ids
+    });
+    assert!(shown, "each tab once, where it was");
+    let panes = ssh_shown(&win);
+    assert!(panes[0].len() == 1 && panes[0] != [SSH], "{panes:?}");
+    assert_eq!(panes[1..], [vec![], vec![MORE + 1]]);
+}
+
+/// Typing goes on where it was.
+#[gpui::test]
+fn a_rebuild_leaves_the_split_in_front_and_focused(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[]);
+    let [mut win] = windows(cx, [true]);
+    let _stream = ssh_split(&mut win, SSH);
+    let workspace = workspace_of(&win);
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let ssh = app.tabs[0].pane.terminals().remove(1);
+        app.remember_focused_leaf(ssh.entity_id());
+        app.focus_active(window, cx);
+        let before = tab_on_the_machine(Some(TabId::new()));
+        let same = tab_on_the_machine(Some(app.tabs[0].tree_id.get()));
+        let session = Session {
+            tabs: vec![before, same],
+            ..Session::default()
+        };
+        app.adopt_workspace(workspace, session, window, cx);
+        assert_eq!(app.active, 1, "in front");
+        assert!(ssh.focus_handle(cx).is_focused(window));
+    });
 }
 
 /// Another client can close a tab on the machine that has an SSH pane of this
@@ -770,4 +869,409 @@ fn panes_of_a_server_that_is_gone_have_ended() {
     drop(daemon);
     crate::daemon::transport::remove_stale_endpoint();
     assert!(crate::terminal::RemoteTerminal::end_local_panes(&[SSH]).is_empty());
+}
+
+/// Kills nothing until the test lets background work run: for a host that is
+/// not asked about, the sessions are being ended once this returns.
+fn starts_leaving(win: &mut Win) {
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        app.switch_workspace(None, window, cx)
+    });
+}
+
+fn starts_to_quit(win: &mut Win) {
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        app.ask_to_quit(ServerAtQuit::Leave, window, cx)
+    });
+}
+
+/// The other windows go on working while one asks. A file edited in them by
+/// the time of the answer is asked about before anything is ended.
+#[gpui::test]
+fn a_file_edited_while_a_quit_asks_goes_before_the_sessions(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    let [mut one, mut two] = windows(cx, [true, false]);
+    let _stream = ssh_tab(&mut one, SSH);
+    let first = workspace_of(&one);
+    cx.update(|cx| crate::ui::windows::quit_through(cx, first, ServerAtQuit::Leave));
+    assert_eq!(asked(cx).0, "End 1 SSH session?");
+    two.edit(None);
+    answer(cx, END);
+    assert!(
+        daemon.runs(SSH),
+        "it ended for a quit still to be asked about"
+    );
+    let (title, body) = asked(cx);
+    assert!(title.contains("unsaved changes"), "{title}");
+    assert!(body.contains("also ends 1 SSH session"), "{body}");
+    answer(cx, CANCEL);
+    assert!(!left(cx) && daemon.runs(SSH), "Cancel ends nothing");
+}
+
+/// Going on without knowing that a session ended is for the one time it was
+/// said, and here that came to nothing: the workspace is in another window.
+#[gpui::test]
+fn going_on_anyway_is_for_that_time_only(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    daemon.never_ends(SSH);
+    let [mut win, other] = windows(cx, [true, false]);
+    let _stream = ssh_tab(&mut win, SSH);
+    let from = workspace_of(&win);
+    let elsewhere = cx.update(|cx| WorkspaceStore::claim(cx, None));
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        app.reveal_workspace(elsewhere, window, cx)
+    });
+    answer(cx, END);
+    until(cx, "it is told", |cx| cx.has_pending_prompt());
+    let others = workspace_of(&other);
+    cx.update(|cx| WindowRegistry::rebind(cx, others, elsewhere));
+    answer(cx, "Continue Anyway");
+    assert_eq!(workspace_of(&win), from, "the other window has it");
+
+    switch_away(&mut win);
+    assert_eq!(asked(cx).0, "End 1 SSH session?", "forgotten about");
+    answer(cx, CANCEL);
+}
+
+/// The same for a quit that is then called off over a file; one that is not
+/// has been told, and does not ask again.
+#[gpui::test]
+fn going_on_anyway_holds_to_the_end_of_that_quit(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    daemon.never_ends(SSH);
+    let [mut one, mut two] = windows(cx, [true, false]);
+    let _stream = ssh_tab(&mut one, SSH);
+    let first = workspace_of(&one);
+    let anyway = |cx: &mut TestAppContext| {
+        until(cx, "it is told", |cx| cx.has_pending_prompt());
+        assert_eq!(asked(cx).0, "1 SSH session may still be running");
+        answer(cx, "Continue Anyway");
+    };
+    cx.update(|cx| crate::ui::windows::quit_through(cx, first, ServerAtQuit::Leave));
+    answer(cx, END);
+    until(cx, "it is told", |cx| cx.has_pending_prompt());
+    two.edit(None);
+    anyway(cx);
+    let (title, body) = asked(cx);
+    assert!(title.contains("unsaved changes"), "{title}");
+    assert!(!body.contains("SSH"), "{body}");
+    answer(cx, CANCEL);
+    assert!(!left(cx));
+
+    cx.update(|cx| crate::ui::windows::quit_through(cx, first, ServerAtQuit::Leave));
+    assert!(asked(cx).1.contains("also ends 1 SSH session"));
+    answer(cx, t(L10nKey::EditorDiscard));
+    until(cx, "it is told", |cx| cx.has_pending_prompt());
+    two.edit(None);
+    anyway(cx);
+    answer(cx, t(L10nKey::EditorDiscard));
+    assert!(left(cx), "asked again");
+}
+
+/// A quit ends the sessions of every window, so none of them can be left for
+/// something else meanwhile, with sessions in it or without.
+#[gpui::test]
+fn no_window_is_left_while_a_quit_ends_the_sessions(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut one, mut two] = windows(cx, [true, true]);
+    let _stream = ssh_tab_of(&mut two, SSH, spec);
+    let from = workspace_of(&two);
+    starts_to_quit(&mut one);
+    starts_leaving(&mut two);
+    assert!(!one.vcx.simulate_close(), "the quit would go with it");
+    until(cx, "the app quits", |cx| left(cx));
+    assert_eq!(workspace_of(&two), from);
+    assert_eq!(daemon.times_ended(SSH), 1);
+}
+
+/// Its end can be noticed before the server says so.
+#[gpui::test]
+fn a_switch_under_way_is_the_only_one_once_the_session_is_over(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[SSH]);
+    let [mut win] = windows(cx, [true]);
+    let _stream = ssh_tab_of(&mut win, SSH, a_host_that_is_not_asked_about(cx));
+    let from = workspace_of(&win);
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        app.switch_workspace(None, window, cx);
+        let view = app.tabs[1].pane.terminals().remove(0);
+        view.update(cx, |view, _| view.terminal.exited = true);
+        app.switch_workspace(None, window, cx);
+    });
+    until(cx, "the switch goes on", |_| workspace_of(&win) != from);
+    let known = cx.update(|cx| WorkspaceStore::all(cx).views.len());
+    assert_eq!(known, 2, "the one left, and a single fresh one");
+}
+
+/// What the end of the sessions comes to can be a question of its own.
+#[gpui::test]
+fn a_close_asks_about_no_files_while_sessions_are_being_ended(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[SSH]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows_editing(cx, [true], [true]);
+    let _stream = ssh_tab_of(&mut win, SSH, spec);
+    let from = workspace_of(&win);
+    starts_leaving(&mut win);
+    assert!(!win.vcx.simulate_close());
+    assert!(!cx.has_pending_prompt());
+    until(cx, "the switch goes on", |_| workspace_of(&win) != from);
+    assert!(!win.vcx.simulate_close());
+    assert!(asked(cx).0.contains("unsaved changes"));
+    answer(cx, CANCEL);
+}
+
+/// Closed by force, by the system for one, with the quit it was asked for in
+/// still to come.
+#[gpui::test]
+fn a_quit_goes_on_without_the_window_it_began_in(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH, MORE]);
+    daemon.never_ends(MORE);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut one, mut two] = windows(cx, [true, true]);
+    let _streams = [
+        ssh_tab_of(&mut two, SSH, spec.clone()),
+        ssh_tab_of(&mut two, MORE, spec),
+    ];
+    starts_to_quit(&mut one);
+    one.vcx.update(|window, _| window.remove_window());
+    until(cx, "the other one tells", |cx| cx.has_pending_prompt());
+    assert_eq!(asked(cx).0, "1 SSH session may still be running");
+    assert!(!left(cx) && !daemon.runs(SSH));
+    answer(cx, "Continue Anyway");
+    assert!(left(cx));
+}
+
+/// What was asked for in no window's name is not lost to one that is busy.
+#[gpui::test]
+fn a_quit_waits_for_the_sessions_another_window_is_ending(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut one, mut two] = windows(cx, [true, true]);
+    let _stream = ssh_tab_of(&mut two, SSH, spec);
+    let from = workspace_of(&two);
+    starts_leaving(&mut two);
+    starts_to_quit(&mut one);
+    until(cx, "the app quits", |cx| left(cx));
+    assert_ne!(workspace_of(&two), from);
+    assert_eq!(daemon.times_ended(SSH), 1);
+}
+
+/// And neither to a window that then stays.
+#[gpui::test]
+fn a_quit_that_waited_comes_after_the_answer(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    daemon.never_ends(SSH);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut one, mut two] = windows(cx, [true, true]);
+    let _stream = ssh_tab_of(&mut two, SSH, spec);
+    let from = workspace_of(&two);
+    starts_leaving(&mut two);
+    starts_to_quit(&mut one);
+    for with in [CANCEL, "Continue Anyway"] {
+        until(cx, "it is told", |cx| cx.has_pending_prompt());
+        assert_eq!(asked(cx).0, "1 SSH session may still be running");
+        assert!(!left(cx) && workspace_of(&two) == from);
+        answer(cx, with);
+    }
+    assert!(left(cx));
+}
+
+/// The same for a workspace that is stopped while its window is being left.
+#[gpui::test]
+fn a_stop_waits_for_the_sessions_its_window_is_ending(cx: &mut TestAppContext) {
+    #[derive(Default)]
+    struct Stopped(Vec<WorkspaceId>);
+    impl gpui::Global for Stopped {}
+
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win, _other] = windows(cx, [true, false]);
+    let _stream = ssh_tab_of(&mut win, SSH, spec);
+    let from = workspace_of(&win);
+    starts_leaving(&mut win);
+    cx.update(|cx| {
+        crate::ui::windows::end_workspace(cx, from, |cx, workspace| {
+            cx.default_global::<Stopped>().0.push(workspace)
+        })
+    });
+    let stopped = |cx: &mut TestAppContext| cx.update(|cx| cx.default_global::<Stopped>().0.len());
+    assert_eq!(stopped(cx), 0, "with its sessions still there");
+    until(cx, "it is stopped", |cx| stopped(cx) > 0);
+    assert_ne!(workspace_of(&win), from);
+    assert_eq!((stopped(cx), daemon.times_ended(SSH)), (1, 1));
+}
+
+/// Something else can be asked by the time that the server has not said.
+#[gpui::test]
+fn that_a_session_may_be_left_is_told_after_what_is_being_asked(cx: &mut TestAppContext) {
+    launch(cx, true);
+    let daemon = FakeDaemon::running(&[SSH]);
+    daemon.never_ends(SSH);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows(cx, [true]);
+    let _stream = ssh_tab_of(&mut win, SSH, spec);
+    let from = workspace_of(&win);
+    starts_leaving(&mut win);
+    let mut other = win.vcx.update(|window, cx| {
+        let answers = crate::ui::confirm_answers("Delete", "Cancel");
+        window.prompt(gpui::PromptLevel::Warning, "Delete it?", None, &answers, cx)
+    });
+    win.vcx.run_until_parked();
+    assert_eq!(other.try_recv(), Ok(None), "still waiting for its answer");
+    win.vcx.simulate_keystrokes("enter");
+    assert_eq!(other.try_recv(), Ok(Some(0)), "and gets the one given");
+    // It is still being left.
+    switch_away(&mut win);
+    let is_told = |win: &mut Win| {
+        win.vcx
+            .update(|window, cx| crate::ui::prompt::is_open_in(window, cx))
+    };
+    until(cx, "it is told", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        is_told(&mut win)
+    });
+    win.vcx.simulate_keystrokes("enter");
+    until(cx, "the switch goes on", |_| workspace_of(&win) != from);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!is_told(&mut win), "told twice");
+    let known = cx.update(|cx| WorkspaceStore::all(cx).views.len());
+    assert_eq!(known, 2, "the one left, and a single fresh one");
+}
+
+/// Two windows on one workspace are more than the app can tell apart.
+#[gpui::test]
+fn a_workspace_opened_elsewhere_while_it_asks_is_shown_there(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[SSH]);
+    let [mut win, mut other] = windows(cx, [true, false]);
+    let _stream = ssh_tab(&mut win, SSH);
+    let from = workspace_of(&win);
+    let theirs = WorkspaceId::new();
+    let open = |win: &mut Win| {
+        win.app.update_in(&mut win.vcx, |app, window, cx| {
+            let row = crate::ui::remote_connect::RemoteWorkspaceRow {
+                id: theirs,
+                name: "theirs".into(),
+                panes: 0,
+                last_active: 0,
+            };
+            app.open_remote_workspace(box_of_its_own(), row, window, cx);
+        });
+        win.vcx.run_until_parked();
+    };
+    open(&mut win);
+    asked(cx);
+    open(&mut other);
+    let shown = workspace_of(&other);
+    answer(cx, END);
+    until(cx, "the session ends", |_| {
+        win.app
+            .read_with(&win.vcx, |app, cx| app.ssh_only_here(cx).is_empty())
+    });
+    assert_eq!(workspace_of(&win), from);
+    let windows = cx.update(WindowRegistry::open_windows);
+    assert_eq!(windows.iter().filter(|(ws, _)| *ws == shown).count(), 1);
+}
+
+/// `tty7 tab new --pane` takes a pane of this computer into a workspace of
+/// this computer, and leaves the window it is in as it was.
+#[gpui::test]
+fn a_session_a_workspace_here_has_taken_in_is_not_lost(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH, MORE]);
+    let [mut win] = windows(cx, [true]);
+    let _streams = [ssh_tab(&mut win, SSH), ssh_tab(&mut win, MORE)];
+    let from = workspace_of(&win);
+    cx.update(|cx| {
+        let taker = machine::Workspace {
+            tabs: vec![machine::Tab::leaf(SSH)],
+            ..machine::Workspace::default()
+        };
+        let here = machine::Machine {
+            workspaces: vec![taker],
+            ..machine::Machine::default()
+        };
+        MachineMirrors::install(cx, HostId::LOCAL, here);
+    });
+    switch_away(&mut win);
+    assert_eq!(asked(cx).0, "End 1 SSH session?");
+    answer(cx, END);
+    until(cx, "the switch goes on", |_| workspace_of(&win) != from);
+    assert!(daemon.runs(SSH) && !daemon.runs(MORE));
+}
+
+/// A card does not scroll, and Return agrees to all of it.
+#[gpui::test]
+fn the_questions_have_room_in_the_smallest_window(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[]);
+    let [mut win] = windows_editing(cx, [true], [true]);
+    let _streams: Vec<_> = (0..12)
+        .map(|n| {
+            let mut spec: NativeSshSpec =
+                serde_json::from_str(r#"{"host":"","port":22,"user":"deploy","auth_mode":"auto"}"#)
+                    .unwrap();
+            spec.host = format!("node-{n}.example.com");
+            spec.display_name = Some(format!("node-{n}"));
+            ssh_tab_of(&mut win, SSH + n, spec)
+        })
+        .collect();
+    let workspace = workspace_of(&win);
+    win.vcx.simulate_resize(size(px(720.), px(520.)));
+    win.vcx.run_until_parked();
+
+    for locale in ["en", "zh", "ja", "ru"] {
+        crate::ui::i18n::set_locale(locale);
+        let fits = |win: &mut Win, cx: &mut TestAppContext| {
+            let (title, body) = asked(cx);
+            let whole = win
+                .vcx
+                .update(|window, cx| crate::ui::prompt::shows_whole(&title, &body, window, cx));
+            assert!(whole, "{title}\n{body}");
+            answer(cx, t(L10nKey::Cancel));
+        };
+        switch_away(&mut win);
+        fits(&mut win, cx);
+        win.vcx
+            .update(|window, cx| crate::ui::windows::confirm_and_delete(cx, window, workspace));
+        fits(&mut win, cx);
+        let body = win.app.update(&mut win.vcx, |app, cx| {
+            app.noting_every_ssh(t(L10nKey::QuitStopServerBody), cx)
+        });
+        let whole = win.vcx.update(|window, cx| {
+            crate::ui::prompt::shows_whole(t(L10nKey::QuitStopServerTitle), &body, window, cx)
+        });
+        assert!(whole, "{body}");
+    }
+
+    // This one has three answers, on a card of another width.
+    win.vcx.update(|_, cx| crate::ui::prompt::install(cx));
+    for locale in ["en", "zh", "ja", "ru"] {
+        crate::ui::i18n::set_locale(locale);
+        win.app.update_in(&mut win.vcx, |app, window, cx| {
+            let many = app.editor_unsaved().repeat(12);
+            let then = AfterUnsaved::CloseWindow;
+            let leaves = super::Leaves::ThisWindow;
+            let then = app.and_ending_ssh(leaves, Default::default(), then, cx);
+            assert!(app.editor_guard_unsaved(many, then, window, cx));
+        });
+        win.vcx.run_until_parked();
+        let answers = win.vcx.debug_bounds("prompt-answer-0").unwrap();
+        let detail = win.vcx.debug_bounds("prompt-detail").unwrap();
+        assert!(detail.bottom() <= answers.top());
+        assert!(answers.bottom() <= px(520.), "{locale}: {answers:?}");
+        win.vcx.simulate_keystrokes("escape");
+        win.vcx.run_until_parked();
+    }
 }

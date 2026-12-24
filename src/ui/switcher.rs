@@ -229,7 +229,7 @@ pub(crate) struct OrphanPane {
 
 /// Every pane id the local machine's workspaces hold — what the registry
 /// listing is measured against to find the orphans (#596).
-fn held_local_pane_ids(cx: &App) -> HashSet<u64> {
+pub(crate) fn held_local_pane_ids(cx: &App) -> HashSet<u64> {
     crate::ui::machine_mirror::MachineMirrors::machine(cx, crate::core::session::HostId::LOCAL)
         .map(|machine| {
             machine
@@ -1390,7 +1390,7 @@ impl Tty7App {
         match chosen {
             None => self.once_ssh_has_ended(window, cx, move |this, window, cx| {
                 this.close_switcher(window, cx);
-                this.switch_workspace(None, window, cx);
+                this.switch_workspace_now(None, window, cx);
                 this.name_fresh_workspace(name, window, cx);
             }),
             Some(choice) => match remote_connect::HostLinks::home(cx, choice.target.host_id()) {
@@ -1725,22 +1725,21 @@ impl Tty7App {
         }
         // A workspace that already has a window belongs to that window; anything
         // else comes here, the same as picking the workspace itself.
-        if crate::ui::windows::WindowRegistry::window_for(cx, ws).is_some() {
+        let has_a_window =
+            move |cx: &mut App| crate::ui::windows::WindowRegistry::window_for(cx, ws).is_some();
+        if has_a_window(cx) {
             crate::ui::windows::open_at_tab(cx, ws, tab);
             return;
         }
-        let leaves = crate::ui::ssh_leave::Leaves::ThisWindow;
-        if self.ends_ssh_first(
-            leaves,
-            Default::default(),
-            window,
-            cx,
-            move |this, window, cx| this.go_to_tab(ws, tab, false, window, cx),
-        ) {
-            return;
-        }
-        self.switch_workspace(Some(ws), window, cx);
-        self.activate_tree_tab(tab, window, cx);
+        self.once_ssh_has_ended(window, cx, move |this, window, cx| {
+            // Opened in one while this was being asked about.
+            if has_a_window(cx) {
+                crate::ui::windows::open_at_tab(cx, ws, tab);
+                return;
+            }
+            this.switch_workspace_now(Some(ws), window, cx);
+            this.activate_tree_tab(tab, window, cx);
+        });
     }
 
     pub(crate) fn render_switcher(
