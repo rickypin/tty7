@@ -11,6 +11,7 @@ use gpui_component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_f
 use crate::core::keychain::{CredentialStore as _, OsCredentialStore};
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, SshPhase};
 use crate::terminal::view::TerminalView;
+use crate::ui::own_window;
 
 use super::app::Tty7App;
 use super::dialog::{self, Tone};
@@ -1272,9 +1273,9 @@ fn build_inputs(
     let subs = inputs
         .iter()
         .map(|input| {
-            cx.subscribe_in(
+            own_window::subscribe(
                 input,
-                window,
+                cx,
                 |this, input, ev: &InputEvent, window, cx| match ev {
                     // Submitting sends the sheet on screen, which has to be the
                     // one this was typed into.

@@ -24,6 +24,7 @@ use super::{BufferId, TabCode};
 use crate::ui::app::Tty7App;
 use crate::ui::document_column::DocumentChrome;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 
 pub(super) use crate::ui::document_column::{
     HEADER_CELL_H as CELL_H, HEADER_CELL_MAX_W as CELL_MAX_W, HEADER_CELL_RADIUS as CELL_RADIUS,
@@ -193,7 +194,7 @@ impl Tty7App {
                 .placeholder(t_fmt(L10nKey::EditorStripSearch, &[("n", &n.to_string())]))
         });
         input.update(cx, |state, cx| state.focus(window, cx));
-        let _sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+        let _sub = own_window::subscribe(&input, cx, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 if let Some(p) = this.editor.strip_picker.as_mut() {
                     p.hi = 0;

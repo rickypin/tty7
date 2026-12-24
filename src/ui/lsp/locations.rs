@@ -14,6 +14,7 @@ use super::convert::{self, Encoding};
 use super::{Freshen, LspStore};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t};
+use crate::ui::own_window;
 use crate::ui::search::{CommandKind, Item, SearchTab};
 
 /// One place, in the editor's terms: 0-based, the column counted in chars,
@@ -127,7 +128,7 @@ impl Tty7App {
             let found = cx
                 .background_spawn(async move { resolve(places, open, encoding) })
                 .await;
-            let _ = app.update_in(cx, |app, window, cx| match found.as_slice() {
+            let _ = own_window::update(&app, cx, |app, window, cx| match found.as_slice() {
                 [] => {}
                 [one] => app.open_file_in_editor_at(
                     &one.path,
@@ -198,7 +199,7 @@ impl Tty7App {
                 .into_iter()
                 .filter_map(|l| Some((super::uri_to_path(&l.uri)?, l.range.start)))
                 .collect();
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 app.lsp_show_places(
                     L10nKey::SearchHeadingReferences,
                     places,
@@ -313,7 +314,7 @@ impl Tty7App {
             if LATEST.load(Ordering::Relaxed) != seq {
                 return;
             }
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 if let Some(view) = app.search.clone()
                     && view.read(cx).tab() == SearchTab::Symbols
                 {

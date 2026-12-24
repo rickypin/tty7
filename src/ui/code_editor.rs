@@ -22,6 +22,7 @@ use crate::ui::editor_session::{self, TabEditor};
 use crate::ui::editor_text::{self, EditorConfig, Indent, LineEnding, TextFormat};
 use crate::ui::host_ops::{HostId, HostOps, MTime, SharedHost, WatchSub};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 
 mod gutter;
 mod nav;
@@ -406,7 +407,7 @@ impl EditorPanelState {
                 while let Ok(more) = rx.try_recv() {
                     changed.extend(more);
                 }
-                let ok = app.update_in(cx, |app, window, cx| {
+                let ok = own_window::update(&app, cx, |app, window, cx| {
                     for path in changed {
                         if app.editor.watched_files.contains(&path) {
                             app.editor_handle_external_change(&path, window, cx);
@@ -1428,10 +1429,10 @@ impl Tty7App {
         });
         let id = input.entity_id();
         let git_gutter = gutter::BufferGutter::attach(&input, id, cx);
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
-            move |this: &mut Tty7App, _input, ev, _window, cx| {
+            cx,
+            move |this: &mut Tty7App, _input, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.editor_note_edit(id, cx);
                 }
@@ -1978,7 +1979,7 @@ impl Tty7App {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 app.editor_save_file(id, false, true, window, cx);
             });
         })
@@ -2018,7 +2019,7 @@ impl Tty7App {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 if let Some(f) = app.buffer_mut(id) {
                     f.format = TextFormat {
                         line_ending: f.format.line_ending,
@@ -2082,7 +2083,7 @@ impl Tty7App {
                 let _ = app.update(cx, |app, _cx| app.editor_saves_failed(id));
                 return;
             };
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 app.editor_save_to(id, path, then_close, window, cx);
             });
         })
@@ -2211,10 +2212,10 @@ impl Tty7App {
                 .placeholder(placeholder)
                 .default_value(initial)
         });
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
-            |this: &mut Tty7App, _input, ev, window, cx| {
+            cx,
+            |this: &mut Tty7App, _input, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::PressEnter { .. } => this.editor_submit_bar(window, cx),
                     // Clicking away from a go-to-line box is how you say never
@@ -2393,7 +2394,7 @@ impl Tty7App {
                                 let _ = app.update(cx, |app, _cx| app.editor_saves_failed(id));
                                 return;
                             }
-                            let _ = app.update_in(cx, |app, window, cx| {
+                            let _ = own_window::update(&app, cx, |app, window, cx| {
                                 // Saved on another machine meanwhile, which
                                 // the question was not about.
                                 if app.buffer(id).is_none_or(|f| f.save_seq != seq) {
@@ -2449,7 +2450,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |app, cx| {
             let Ok(choice) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| match choice {
+            let _ = own_window::update(&app, cx, |app, window, cx| match choice {
                 0 => app.editor_save_file(id, true, false, window, cx),
                 2 => app.editor_drop_buffer(id, cx),
                 _ => {}
@@ -2959,8 +2960,6 @@ impl Tty7App {
             AfterUnsaved::EndWorkspace(workspace, end) => {
                 crate::ui::windows::end_workspace(cx, workspace, end)
             }
-            // Not with `window`: a save lands in whichever window drew the app
-            // last, and the settings window draws it too.
             AfterUnsaved::Quit(server) => {
                 crate::ui::windows::quit_through(cx, self.workspace, server)
             }
@@ -4667,6 +4666,67 @@ mod edited_while_saving_gpui_tests {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod written_outside_gpui_tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
+    use crate::ui::app::quit_gpui_tests::{launch, open_window};
+
+    /// The settings window draws the app too. The first change that came just
+    /// after it closed used to be the last one an editor heard of.
+    #[gpui::test]
+    fn a_file_is_still_watched_once_settings_are_shut(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("notes.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut win = open_window(cx);
+        let app = win.app.clone();
+        let until =
+            |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&Tty7App, &gpui::App) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !app.read_with(cx, |app, cx| done(app, cx)) {
+                    assert!(Instant::now() < deadline, "never: {what}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    cx.executor().advance_clock(RELOAD_DEBOUNCE);
+                    cx.run_until_parked();
+                }
+            };
+        win.vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_linked_file(&path, None, None, false, window, cx)
+            })
+        });
+        until(cx, "it is watched", &|app, _| {
+            app.editor.watch_host.is_some() && app.editor.watched_files.contains(&path)
+        });
+
+        let mut settings = win.open_settings();
+        let events = app.read_with(cx, |app, _| app.editor.events_tx.clone());
+        events.try_send(vec![path.clone()]).unwrap();
+        cx.run_until_parked();
+        draw_and_close(&mut settings);
+        cx.executor().advance_clock(RELOAD_DEBOUNCE);
+        cx.run_until_parked();
+
+        cx.update(|cx| cx.refresh_windows());
+        std::fs::write(&path, "two\n").unwrap();
+        // The time of a file can be too coarse to tell the two writes apart.
+        let later = std::time::SystemTime::now() + Duration::from_secs(10);
+        let file = std::fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        let _ = events.try_send(vec![path.clone()]);
+        until(cx, "it is read again", &|app, cx| {
+            app.editor.buffers[0].input.read(cx).value() == "two\n"
+        });
     }
 }
 

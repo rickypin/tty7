@@ -35,6 +35,7 @@ pub mod machine_mirror;
 #[cfg(test)]
 pub(crate) mod mute_host;
 pub mod notice;
+pub(crate) mod own_window;
 pub(crate) mod palette;
 pub mod pane;
 pub mod pane_drag;

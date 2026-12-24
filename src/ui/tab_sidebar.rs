@@ -30,6 +30,7 @@ use crate::ui::agent_session_data::AgentSessionLogAvailability;
 use crate::ui::app::{MainSelection, TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
 use crate::ui::hints::tab_badge_label;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::reorder::{self, Reorder, Surface};
 use crate::ui::right_panel::RESIZE_HANDLE_WIDTH;
 use crate::ui::tab_strip::{
@@ -3188,7 +3189,7 @@ impl Tty7App {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = own_window::update(&this, cx, |this, window, cx| {
                     let id = this.pin_folder(path, cx);
                     this.new_tab_in_group(GroupKey::Pinned(id), window, cx);
                 });
@@ -3371,9 +3372,9 @@ impl Tty7App {
             return;
         };
         let input = Self::rename_box(current, window, cx);
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.commit_group_rename(window, cx)
