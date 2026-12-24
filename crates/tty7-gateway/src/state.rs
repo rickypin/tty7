@@ -155,13 +155,21 @@ impl State {
         read_json(&self.dir.join(DEVICES_FILE)).map(Option::unwrap_or_default)
     }
 
+    /// Whether a phone may open something: only one that is plainly on the
+    /// device list.
     pub fn is_paired(&self, id: &str) -> bool {
+        self.on_list(id).unwrap_or(false)
+    }
+
+    /// Whether `id` is on the device list, or `None` when there is no telling:
+    /// the list could not be read, or is not there. Unpairing the last phone
+    /// leaves an empty list, never none.
+    pub fn on_list(&self, id: &str) -> Option<bool> {
         // Read from disk every time rather than cached: `revoke` runs in
-        // another process, and it has to cut a phone off at its next stream,
-        // not at the gateway's next restart.
-        self.devices()
-            .map(|devices| devices.iter().any(|d| d.id == id))
-            .unwrap_or(false)
+        // another process, and it has to cut a phone off now, not at the
+        // gateway's next restart.
+        let devices: Vec<Device> = read_json(&self.dir.join(DEVICES_FILE)).ok().flatten()?;
+        Some(devices.iter().any(|d| d.id == id))
     }
 
     pub fn add_device(&self, id: &str, name: &str) -> Result<()> {
@@ -472,6 +480,7 @@ mod tests {
         state.add_device("aaaa1111", "iPhone 17").unwrap();
         assert_eq!(state.devices().unwrap().len(), 2);
         assert!(state.is_paired("aaaa1111"));
+        assert_eq!(state.on_list("aaaa1111"), Some(true));
 
         let gone = state.revoke("aaaa").unwrap();
         assert_eq!(gone.len(), 1);
@@ -479,6 +488,17 @@ mod tests {
         assert!(!state.is_paired("aaaa1111"));
         assert_eq!(state.revoke("Pixel").unwrap().len(), 1);
         assert!(state.devices().unwrap().is_empty());
+        assert_eq!(state.on_list("aaaa1111"), Some(false), "said by a list");
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_says_nothing_of_a_phone() {
+        let (_tmp, state) = state();
+        assert_eq!(state.on_list("aaaa1111"), None, "none yet");
+        state.add_device("aaaa1111", "iPhone").unwrap();
+        fs::write(state.dir.join(DEVICES_FILE), b"[{").unwrap();
+        assert_eq!(state.on_list("aaaa1111"), None);
+        assert!(!state.is_paired("aaaa1111"), "and opens nothing to it");
     }
 }
 

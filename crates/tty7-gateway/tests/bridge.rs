@@ -34,6 +34,11 @@ struct FakeMachine {
     /// the messages it goes quiet before, for how long, and whether the
     /// message is on its way meanwhile.
     replay: Mutex<Option<(Vec<DaemonMsg>, Vec<Stall>)>>,
+    /// All the typing that reached the "daemon", in order.
+    received: Mutex<Vec<u8>>,
+    /// Holds up the next typing until its sender is dropped, the way a pane
+    /// that takes nothing does.
+    stuck: Mutex<Option<std_mpsc::Receiver<()>>>,
 }
 
 impl FakeMachine {
@@ -70,6 +75,8 @@ impl FakeMachine {
             leased: Arc::default(),
             closed: Mutex::default(),
             replay: Mutex::default(),
+            received: Mutex::default(),
+            stuck: Mutex::default(),
         }
     }
 }
@@ -150,6 +157,11 @@ impl Backend for FakeMachine {
     fn send_input(&self, _machine: Option<&str>, _pane_id: u64, bytes: &[u8]) -> io::Result<()> {
         if bytes.starts_with(b"refuse") {
             return Err(io::Error::other("the daemon hung up"));
+        }
+        self.received.lock().unwrap().extend_from_slice(bytes);
+        let stuck = self.stuck.lock().unwrap().take();
+        if let Some(stuck) = stuck {
+            let _ = stuck.recv();
         }
         let typed = self.typed.lock().unwrap();
         typed
@@ -352,6 +364,29 @@ impl Rig {
             machine: Some("fake-machine".into()),
         }
         .encode()
+    }
+
+    /// Where the gateway's files are, which is all that another process on
+    /// the machine shares with it.
+    fn state_dir(&self) -> std::path::PathBuf {
+        self._dir.path().join("mobile")
+    }
+
+    /// The gateway as a phone that knows its key dials it, paired or not.
+    fn host(&self) -> tty7_mobile_client::Host {
+        tty7_mobile_client::Host {
+            id: self.gateway.id().to_string(),
+            name: "fake-host".into(),
+            relay: None,
+            addrs: self
+                .gateway
+                .addr()
+                .ip_addrs()
+                .map(|a| a.to_string())
+                .collect(),
+            machine: None,
+            paired_at: None,
+        }
     }
 
     async fn paired(&self) -> Session {
@@ -748,8 +783,12 @@ async fn a_revoked_phone_is_cut_off_at_its_next_stream() {
 
     let id = rig.phone.id().to_string();
     assert_eq!(rig.state.revoke(&id[..8]).unwrap().len(), 1);
+    // Refused, unless the connection was closed on it even before.
     let err = within(session.control()).await.err().expect("revoked");
-    assert!(err.to_string().contains("not paired"), "{err}");
+    assert!(
+        err.to_string().contains("not paired") || session.is_closed(),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -964,4 +1003,179 @@ async fn linked_machines_come_with_the_tree_and_their_panes_open() {
         .err()
         .expect("down");
     assert!(err.to_string().contains("is down"), "{err}");
+}
+
+/// What a phone that has been unpaired is left with: nothing.
+mod unpairing {
+    use super::*;
+
+    /// Unpairs `phone` the way the desktop does: from another process, which
+    /// shares nothing with the gateway but the files.
+    fn unpair(rig: &Rig, phone: &Endpoint) {
+        let desktop = State::open(rig.state_dir()).unwrap();
+        assert_eq!(desktop.revoke(&phone.id().to_string()).unwrap().len(), 1);
+    }
+
+    /// Waits for something the gateway's own threads get to in their time.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Reads a pane until its stream ends, however it does.
+    async fn ended(screen: &mut tty7_mobile_client::PaneReader) {
+        within(async { while let Ok(Some(_)) = screen.next().await {} }).await;
+    }
+
+    /// A take-over the phone has been told it holds.
+    async fn take_over(
+        keys: &mut tty7_mobile_client::PaneWriter,
+        screen: &mut tty7_mobile_client::PaneReader,
+    ) {
+        let size = GridSize { cols: 44, rows: 31 };
+        keys.request(&PaneRequest::TakeOver { size }).await.unwrap();
+        screen_until(screen, |item| {
+            matches!(item, PaneItem::Event(PaneEvent::Lease { held: true, .. }))
+        })
+        .await;
+    }
+
+    /// Whether the gateway holds on to either half of a pane's connection to
+    /// the daemon, which a take-over lasts as long as: the one it asks for
+    /// leases on, which shares `leased` with the fake, or the one it reads.
+    fn holds_a_pane(rig: &Rig) -> bool {
+        let typed = rig.machine.typed.lock().unwrap();
+        let read = typed.as_ref().is_some_and(|t| t.send(Vec::new()).is_ok());
+        read || Arc::strong_count(&rig.machine.leased) > 1
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_loses_what_it_had_open() {
+        let rig = Rig::new().await;
+        let session = within(rig.paired()).await;
+        let (_asks, mut tree) = within(session.control()).await.unwrap().split();
+        within(tree.next()).await.unwrap();
+        let (mut keys, mut screen) = within(session.pane(None, 1)).await.unwrap();
+        take_over(&mut keys, &mut screen).await;
+        assert!(holds_a_pane(&rig));
+
+        unpair(&rig, &rig.phone);
+        // It types on for as long as the connection takes it.
+        within(async {
+            while keys.input(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        ended(&mut screen).await;
+        within(async { while let Ok(Some(_)) = tree.next().await {} }).await;
+        assert!(session.is_closed(), "the connection too, not only streams");
+        // The pane is let go of, and the take-over with it.
+        until("the pane is still held", || !holds_a_pane(&rig)).await;
+
+        // Dialing again does not get it back in.
+        let host = rig.host();
+        let again = Session::connect(&rig.phone, &host).await.unwrap();
+        let err = within(again.pane(None, 1)).await.err().expect("denied");
+        assert!(err.to_string().contains("not paired"), "{err}");
+        let err = within(again.control()).await.err().expect("denied");
+        assert!(err.to_string().contains("not paired"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typing_still_queued_when_a_phone_is_unpaired_is_dropped() {
+        let rig = Rig::new().await;
+        let session = within(rig.paired()).await;
+        let (mut keys, mut screen) = within(session.pane(None, 1)).await.unwrap();
+        take_over(&mut keys, &mut screen).await;
+
+        // The pane is stuck on the first of it; the rest waits its turn.
+        let (unstick, stuck) = std_mpsc::channel::<()>();
+        *rig.machine.stuck.lock().unwrap() = Some(stuck);
+        keys.input(b"first").await.unwrap();
+        until("the first keys never arrived", || {
+            !rig.machine.received.lock().unwrap().is_empty()
+        })
+        .await;
+        for _ in 0..20 {
+            keys.input(b"later").await.unwrap();
+        }
+        // The gateway ends a pane's stream only once it has read all of the
+        // phone's side, so by then the rest is queued behind the first.
+        keys.close();
+        ended(&mut screen).await;
+        assert!(!session.is_closed(), "it left the pane, not the machine");
+
+        unpair(&rig, &rig.phone);
+        until("the connection is still open", || session.is_closed()).await;
+        drop(unstick);
+        until("the pane is still held", || !holds_a_pane(&rig)).await;
+        assert_eq!(
+            String::from_utf8_lossy(&rig.machine.received.lock().unwrap()),
+            "first",
+            "typing from an unpaired phone went on reaching the pane"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_can_be_paired_again_and_others_are_left_alone() {
+        let rig = Rig::new().await;
+        let session = within(rig.paired()).await;
+        within(session.control()).await.unwrap();
+        // Another phone, on a pane of its own connection.
+        let other = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let code = rig.code(rig.state.open_pairing(60).unwrap());
+        let host = within(tty7_mobile_client::pair(&other, &code, "other phone"))
+            .await
+            .unwrap();
+        let theirs = Session::connect(&other, &host).await.unwrap();
+        let (mut keys, mut screen) = within(theirs.pane(None, 1)).await.unwrap();
+
+        unpair(&rig, &rig.phone);
+        until("the connection is still open", || session.is_closed()).await;
+
+        // Paired once more, the first one stays, well past the time it took
+        // to be let go of.
+        let session = within(rig.paired()).await;
+        within(session.control()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        within(session.control()).await.unwrap();
+        // And the other never noticed.
+        keys.input(b"still here\r").await.unwrap();
+        screen_until(
+            &mut screen,
+            |item| matches!(item, PaneItem::Output(bytes) if bytes.ends_with(b"still here\r")),
+        )
+        .await;
+        assert!(!theirs.is_closed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_that_was_never_paired_is_refused_not_hung_up_on() {
+        let rig = Rig::new().await;
+        // A list there is, only this phone is not on it.
+        rig.state.add_device("someone-else", "other phone").unwrap();
+        let session = Session::connect(&rig.phone, &rig.host()).await.unwrap();
+        let err = within(session.control()).await.err().expect("denied");
+        assert!(err.to_string().contains("not paired"), "{err}");
+        // Being refused is not being let in: the same connection is still
+        // there after two more looks at the list, to be told so again.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let err = within(session.control()).await.err().expect("denied");
+        assert!(err.to_string().contains("not paired"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_list_that_stays_unreadable_lets_nobody_stay() {
+        let rig = Rig::new().await;
+        let session = within(rig.paired()).await;
+        let (_keys, mut screen) = within(session.pane(None, 1)).await.unwrap();
+
+        std::fs::write(rig.state_dir().join("devices.json"), b"[{").unwrap();
+        ended(&mut screen).await;
+        until("the connection is still open", || session.is_closed()).await;
+    }
 }

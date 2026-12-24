@@ -6,7 +6,7 @@
 # `--workspace`: the root manifest is a package as well as the workspace, and
 # without it only the desktop app's graph is checked, not the CLI's or the
 # server's. The mobile app (mobile/src-tauri) is a workspace of its own with
-# its own lockfile, and is not checked here.
+# its own lockfile and its own deny.toml, for advisories only.
 #
 # Advisories run on a schedule rather than with the rest: a new advisory is
 # published against code that has not changed, and would otherwise turn every
