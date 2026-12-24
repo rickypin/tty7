@@ -329,8 +329,7 @@ pub(crate) struct RightPanelState {
     pub(crate) procs_loading: bool,
     pub(crate) procs_gen: u64,
     pub(crate) procs_forwards: Option<crate::ui::app::ForwardRoute>,
-    /// Who to ask about `procs_pane` — `None` means this machine's daemon.
-    pub(crate) procs_host: Option<crate::ui::host_ops::SharedHost>,
+    pub(crate) procs_from: ProcsFrom,
     /// Whether the host that owns this pane cannot describe its processes at
     /// all: an older `tty7-server` on the far end, which does not know the
     /// request. Kept apart from an empty list, because "nothing is listening"
@@ -428,11 +427,20 @@ pub(crate) struct PaneForwardCtx {
     /// `Some` when the pane has somewhere to hold managed forwards.
     pub(crate) route: Option<crate::ui::app::ForwardRoute>,
     pub(crate) port_route: crate::terminal::view::PortRoute,
-    /// The host that owns this pane's processes, when that is not this
-    /// machine. A remote workspace's panes live in the peer's registry, so the
-    /// local daemon — which is what `query_procs` asks — has never heard of
-    /// them and answers with an empty list.
-    pub(crate) host: Option<crate::ui::host_ops::SharedHost>,
+    pub(crate) procs_from: ProcsFrom,
+}
+
+/// Who to ask about a pane's processes.
+#[derive(Clone, Default)]
+pub(crate) enum ProcsFrom {
+    /// This computer's daemon, which runs the pane.
+    #[default]
+    Here,
+    /// A remote workspace's panes live in the peer's registry. The local daemon
+    /// has never heard of them, or has a pane of its own by the same number.
+    Peer(crate::ui::host_ops::SharedHost),
+    /// The pane is a peer's, and there is no link to it to ask over.
+    OutOfReach,
 }
 
 /// What a session row draws in its value column.
@@ -1722,6 +1730,9 @@ impl Tty7App {
                         // place the word "None" would have gone; the panel is
                         // reporting what it knows, not raising an alarm.
                         let key = match (self.right_panel.procs_unsupported, &probe) {
+                            (true, _) if matches!(ctx.procs_from, ProcsFrom::OutOfReach) => {
+                                L10nKey::PanelPortsProbeFailed
+                            }
                             (true, _) => L10nKey::PanelPortsUnsupported,
                             (false, PortProbe::Unavailable(_)) => L10nKey::PanelPortsProbeFailed,
                             (false, PortProbe::Restricted) => L10nKey::PanelPortsRestricted,
@@ -1853,9 +1864,11 @@ impl Tty7App {
             pane_id: view.pane_id,
             route: has_forwards.then(|| view.forward_route()),
             port_route: view.port_route(cx),
-            host: (!view.host_id().is_local())
-                .then(|| view.host(cx))
-                .flatten(),
+            procs_from: match view.host(cx) {
+                _ if view.host_id().is_local() => ProcsFrom::Here,
+                Some(host) => ProcsFrom::Peer(host),
+                None => ProcsFrom::OutOfReach,
+            },
         })
     }
 
@@ -1870,9 +1883,9 @@ impl Tty7App {
             .as_ref()
             .map_or(crate::terminal::view::PortRoute::Blocked, |c| c.port_route);
         let pane_id = ctx.as_ref().map(|c| c.pane_id);
-        let host = ctx.as_ref().and_then(|c| c.host.clone());
+        let from = ctx.as_ref().map(|c| c.procs_from.clone());
         let route = ctx.and_then(|c| c.route);
-        self.sync_procs(pane_id, route, host, cx);
+        self.sync_procs(pane_id, route, from.unwrap_or_default(), cx);
     }
 
     /// Whether the process/port poll should run at all this round.
@@ -2023,16 +2036,19 @@ impl Tty7App {
         &mut self,
         pane_id: Option<u64>,
         forwards: Option<crate::ui::app::ForwardRoute>,
-        host: Option<crate::ui::host_ops::SharedHost>,
+        from: ProcsFrom,
         cx: &mut Context<Self>,
     ) {
         let Some(pane_id) = pane_id else { return };
         self.right_panel.procs_forwards = forwards.clone();
-        self.right_panel.procs_host = host.clone();
+        self.right_panel.procs_from = from.clone();
         // Per host, not per pane — see `link_host`. A pane of this machine's
         // own has no host at all, which is what clears the section rather than
         // leaving the last remote pane's numbers under a local one.
-        let link_host = host.as_ref().map(|h| h.id());
+        let link_host = match &from {
+            ProcsFrom::Peer(host) => Some(host.id()),
+            ProcsFrom::Here | ProcsFrom::OutOfReach => None,
+        };
         if self.right_panel.link_host != link_host {
             self.right_panel.link_host = link_host;
             self.right_panel.link_rtt = None;
@@ -2061,7 +2077,7 @@ impl Tty7App {
             // shown as if it were now. A dash for one round is honest.
             self.right_panel.cpu = Default::default();
             let generation = self.right_panel.procs_gen;
-            self.spawn_procs_query(pane_id, generation, forwards, host, cx);
+            self.spawn_procs_query(pane_id, generation, forwards, from, cx);
         }
     }
 
@@ -2070,7 +2086,7 @@ impl Tty7App {
         pane_id: u64,
         generation: u64,
         forwards: Option<crate::ui::app::ForwardRoute>,
-        host: Option<crate::ui::host_ops::SharedHost>,
+        from: ProcsFrom,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -2091,21 +2107,22 @@ impl Tty7App {
                 .background_executor()
                 .spawn(async move {
                     // A remote workspace's pane runs on the peer, so the peer
-                    // is the only one that can walk its process tree; the local
-                    // daemon does not have the pane at all and would answer
-                    // with an empty list. `None` back from the host means it
-                    // could not be asked, which is not the same as an empty
-                    // answer — see `Host::pane_procs`.
-                    let procs = match &host {
-                        Some(host) => host.pane_procs(pane_id),
-                        None => Some(crate::terminal::RemoteTerminal::query_procs(pane_id)),
+                    // is the only one that can walk its process tree. `None`
+                    // back from the host means it could not be asked, which is
+                    // not the same as an empty answer — see `Host::pane_procs`.
+                    let procs = match &from {
+                        ProcsFrom::Here => {
+                            Some(crate::terminal::RemoteTerminal::query_procs(pane_id))
+                        }
+                        ProcsFrom::Peer(host) => host.pane_procs(pane_id),
+                        ProcsFrom::OutOfReach => None,
                     };
                     // `None` when the list could not be had: the watch must
                     // not read a failed answer as "no forwards", or it would
                     // stack a fresh forward on top of one switched off.
                     let managed = route.and_then(|r| r.try_list());
-                    let link = match (want_link, &host) {
-                        (true, Some(host)) => host.link_rtt(),
+                    let link = match (want_link, &from) {
+                        (true, ProcsFrom::Peer(host)) => host.link_rtt(),
                         _ => None,
                     };
                     (procs, managed, link)
@@ -2168,8 +2185,8 @@ impl Tty7App {
                 }
                 if app.procs_wanted() {
                     let forwards = app.right_panel.procs_forwards.clone();
-                    let host = app.right_panel.procs_host.clone();
-                    app.spawn_procs_query(pane_id, generation, forwards, host, cx);
+                    let from = app.right_panel.procs_from.clone();
+                    app.spawn_procs_query(pane_id, generation, forwards, from, cx);
                 } else {
                     app.right_panel.procs_loading = false;
                 }

@@ -1124,6 +1124,37 @@ fn a_disconnect_lets_go_of_them_and_of_none_connected_from_here(cx: &mut TestApp
     far.assert_ended_none();
 }
 
+/// Once the machine is let go of nobody can say what runs in its panes. This
+/// computer's daemon would answer for others of the same numbers.
+#[gpui::test]
+fn what_runs_on_a_machine_out_of_reach_is_not_asked_of_this_computer(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL], |store, ws| {
+        let shell = PaneSeed::bare(SHELL);
+        store.tab_create(ws, None, shell, None, None).unwrap();
+    });
+    far.until("the shell is up", |app, _| {
+        !app.tabs[0].pane.terminals().is_empty()
+    });
+    let look = |far: &mut Far| {
+        far.app.update_in(&mut far.vcx, |app, window, cx| {
+            app.right_panel_visible = true;
+            app.right_panel_tab = crate::core::config::RightPanelTab::Info;
+            app.sync_port_watch(window, cx);
+        });
+        far.vcx.executor().advance_clock(Duration::from_secs(10));
+        far.vcx.run_until_parked();
+        far.app.read_with(&far.vcx, |app, _| {
+            assert_eq!(app.right_panel.procs_pane, Some(SHELL));
+            app.right_panel.procs_unsupported
+        })
+    };
+    assert!(!look(&mut far), "the machine says");
+    let host = far.host;
+    far.vcx.cx.update(|cx| RemoteLinks::disconnect(cx, host));
+    assert!(look(&mut far), "nobody can");
+    assert_eq!(far.daemon.procs_asked(), [0_u64; 0]);
+}
+
 /// The machine ends the SSH panes of a workspace that is stopped or deleted along
 /// with its shells, and the question counts them as those. One connected from
 /// here is named instead, as in `ssh_leave`.

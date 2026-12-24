@@ -15023,6 +15023,8 @@ pub(crate) mod unplaced_pane_gpui_tests {
         says: BTreeMap<u64, Vec<DaemonMsg>>,
         /// The panes it says nothing about yet, with who is waiting for it.
         silent_on: BTreeMap<u64, Vec<transport::Stream>>,
+        /// The panes it was asked for the processes of.
+        procs_asked: Vec<u64>,
         /// How many more connections do not get through to the machine.
         unreachable: u32,
         /// How many more kills do not.
@@ -15212,6 +15214,11 @@ pub(crate) mod unplaced_pane_gpui_tests {
             }
         }
 
+        /// The panes it was asked for the processes of.
+        pub(super) fn procs_asked(&self) -> Vec<u64> {
+            self.machine.lock().unwrap().procs_asked.clone()
+        }
+
         /// The panes it was told to end, now that everything sent to it so far
         /// has reached it.
         pub(super) fn killed_by_now(&self) -> Vec<u64> {
@@ -15342,6 +15349,10 @@ pub(crate) mod unplaced_pane_gpui_tests {
                 ClientMsg::Attach { pane_id, .. } => {
                     machine.refused.push(pane_id);
                     DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut stream)?;
+                }
+                ClientMsg::QueryProcs { pane_id } => {
+                    machine.procs_asked.push(pane_id);
+                    DaemonMsg::Procs(Default::default()).encode(&mut stream)?;
                 }
                 ClientMsg::List if machine.silent => machine.lists += 1,
                 ClientMsg::List => {
