@@ -20,6 +20,8 @@ const CLAUDE_HOOKS_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_hooks.jsonl");
 const CLAUDE_MAIN_PERMISSION_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_main_permission.jsonl");
+const CLAUDE_BACKGROUND_FIXTURE: &str =
+    include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_subagent_background.jsonl");
 const CODEX_FIXTURE: &str = include_str!("../../tty7-core/tests/fixtures/agent_stream/codex.jsonl");
 const GEMINI_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/gemini.jsonl");
@@ -165,6 +167,10 @@ fn main() {
         (
             "trace_claude_hooks_route_subagent_rows",
             trace_claude_hooks_route_subagent_rows,
+        ),
+        (
+            "trace_claude_run_of_two_turns_ends_one_row",
+            trace_claude_run_of_two_turns_ends_one_row,
         ),
         (
             "trace_claude_main_permission_request_sets_waiting",
@@ -363,6 +369,7 @@ fn run_trace_fixture() {
                 "pi" => PI_FIXTURE.as_bytes(),
                 "claude" => CLAUDE_FIXTURE.as_bytes(),
                 "claude_hooks" => CLAUDE_HOOKS_FIXTURE.as_bytes(),
+                "claude_background" => CLAUDE_BACKGROUND_FIXTURE.as_bytes(),
                 "codex" => CODEX_FIXTURE.as_bytes(),
                 "gemini" => GEMINI_FIXTURE.as_bytes(),
                 "qwen" => QWEN_FIXTURE.as_bytes(),
@@ -3315,6 +3322,50 @@ fn trace_claude_hooks_route_subagent_rows(daemon: &Daemon) {
     assert!(!all_logs.contains("do-not-copy"));
     assert!(!all_logs.contains("4242"));
     assert!(!all_logs.contains("ignored sidechain without id"));
+}
+
+/// Two `init` records and two `result` records, with a subagent in between.
+fn trace_claude_run_of_two_turns_ends_one_row(daemon: &Daemon) {
+    let ws = daemon.run_json(&["ws", "new", "twoturns"]);
+    let ws_id = ws["id"].as_str().expect("ws id");
+    let out = daemon
+        .cli(&["trace", "--agent", "claude", "--workspace", ws_id])
+        .args(["--name", "two turns", "--", &trace_fixture_path()])
+        .args([TRACE_FIXTURE_ARG, "agent", "claude_background"])
+        .output()
+        .expect("run trace");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let listed = daemon.run_json(&["agent-session", "ls"]);
+    assert_eq!(listed["agent_sessions"].as_array().unwrap().len(), 2);
+    let log = |session: &serde_json::Value| {
+        let id = session["id"].as_str().expect("session id");
+        daemon.run_json(&["agent-session", "log", id])
+    };
+    let main = session_by_title(&listed, "two turns");
+    assert_eq!(main["phase"], "ended", "{main}");
+    assert_eq!(main["status"], "done", "{main}");
+    assert_eq!(main["outcome"], "succeeded", "{main}");
+    let main_log = log(main);
+    let kinds = [
+        "start",
+        "activity",
+        "activity",
+        "reply",
+        "reply",
+        "turn_done",
+        "end",
+    ];
+    assert_eq!(log_kinds(&main_log), kinds, "{main_log}");
+
+    let sessions = listed["agent_sessions"].as_array().unwrap();
+    let subagent = sessions
+        .iter()
+        .find(|session| session["external_sub_id"] == "agent-1")
+        .expect("the row of the subagent");
+    let subagent_log = log(subagent);
+    let kinds = ["start", "activity", "activity", "reply", "end"];
+    assert_eq!(log_kinds(&subagent_log), kinds, "{subagent_log}");
 }
 
 fn trace_claude_main_permission_request_sets_waiting(daemon: &Daemon) {
