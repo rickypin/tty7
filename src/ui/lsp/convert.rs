@@ -36,7 +36,7 @@ impl Encoding {
         }
     }
 
-    fn units(self, c: char) -> usize {
+    pub(crate) fn units(self, c: char) -> usize {
         match self {
             Self::Utf8 => c.len_utf8(),
             Self::Utf16 => c.len_utf16(),
@@ -173,29 +173,62 @@ pub(crate) fn edits_to_editor(rope: &Rope, edits: &[TextEdit], enc: Encoding) ->
         .collect()
 }
 
-/// `text` with `edits` applied — for a file a rename touches that has no
-/// buffer open.
-pub(crate) fn apply_edits(text: &str, edits: &[TextEdit], enc: Encoding) -> String {
+/// Where each of `edits` goes in `text`, a file with no buffer open, in the
+/// order they come there. `None` unless every one names a place `text` has: a
+/// line past the last, a column past the end of its line or half way into a
+/// character, and edits that overlap mean the server had another text. An edit
+/// of the whole file may end at the line after the last.
+///
+/// `bom_columns` is what the server counts on the first line for a byte order
+/// mark that `text` comes without.
+pub(crate) fn locate_edits<'a>(
+    text: &str,
+    edits: &'a [TextEdit],
+    enc: Encoding,
+    bom_columns: u32,
+) -> Option<Vec<(Range<usize>, &'a str)>> {
     let starts = line_starts(text);
-    let offset = |pos: Position| -> usize {
-        let Some(&start) = starts.get(pos.line as usize) else {
-            return text.len();
-        };
+    let offset = |mut pos: Position| -> Option<usize> {
+        if pos.line == 0 {
+            pos.character = pos.character.saturating_sub(bom_columns);
+        }
+        let start = *starts.get(pos.line as usize)?;
         let end = starts
             .get(pos.line as usize + 1)
-            .map(|&next| next - 1)
-            .unwrap_or(text.len());
+            .map_or(text.len(), |&next| next - 1);
         let line = &text[start..end];
+        let byte = byte_of_column(line, pos.character, enc);
+        if column_of_byte(line, byte, enc) != pos.character {
+            return None;
+        }
+        // A server that breaks lines at `\n` alone has a column after the `\r`
+        // of a `\r\n`. It is the end of the line all the same.
         let line = line.strip_suffix('\r').unwrap_or(line);
-        start + byte_of_column(line, pos.character, enc)
+        Some(start + byte.min(line.len()))
     };
-    let mut out = text.to_owned();
-    for edit in in_application_order(edits) {
-        let start = offset(edit.range.start);
-        let end = offset(edit.range.end).max(start);
-        out.replace_range(start..end, &edit.new_text);
+    let mut located = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let (start, end) = (edit.range.start, edit.range.end);
+        // One that replaces a whole document often ends at the start of the line
+        // after its last, whether or not that has a line break, or at a line no
+        // file has. Any other end past the last line is that of a longer file.
+        let after = Position::new(starts.len() as u32, 0);
+        let whole = start == Position::new(0, 0) && (end == after || end.line >= i32::MAX as u32);
+        let range = if whole {
+            0..text.len()
+        } else {
+            offset(start)?..offset(end)?
+        };
+        if range.start > range.end {
+            return None;
+        }
+        located.push((range, edit.new_text.as_str()));
     }
-    out
+    // Stable, so inserts at one place keep the order the server listed them in.
+    located.sort_by_key(|(range, _)| (range.start, range.end));
+    located
+        .is_sorted_by(|(a, _), (b, _)| a.end <= b.start)
+        .then_some(located)
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -328,6 +361,14 @@ mod tests {
         }
     }
 
+    fn apply_edits(text: &str, edits: &[TextEdit], enc: Encoding) -> Option<String> {
+        let mut out = text.to_owned();
+        for (range, new) in locate_edits(text, edits, enc, 0)?.into_iter().rev() {
+            out.replace_range(range, new);
+        }
+        Some(out)
+    }
+
     #[test]
     fn columns_count_utf16_units_by_default() {
         // a é 🎉 b: bytes 0,1,3,7 — UTF-16 units 0,1,2,4 — chars 0,1,2,3.
@@ -403,8 +444,8 @@ mod tests {
         let texts: Vec<&str> = ordered.iter().map(|e| e.new_text.as_str()).collect();
         assert_eq!(texts, ["LET", "__", "B", "A"]);
         assert_eq!(
-            apply_edits("abcdef\nlet x\n", &edits, Encoding::Utf16),
-            "ABabc__f\nLET x\n"
+            apply_edits("abcdef\nlet x\n", &edits, Encoding::Utf16).as_deref(),
+            Some("ABabc__f\nLET x\n")
         );
     }
 
@@ -414,9 +455,35 @@ mod tests {
         // `x` after the emoji is UTF-16 column 6.
         let edits = vec![edit(0, 6, 0, 7, "y"), edit(1, 0, 1, 1, "y")];
         assert_eq!(
-            apply_edits(text, &edits, Encoding::Utf16),
-            "let 🎉y = 1;\r\ny;\r\n"
+            apply_edits(text, &edits, Encoding::Utf16).as_deref(),
+            Some("let 🎉y = 1;\r\ny;\r\n")
         );
+    }
+
+    #[test]
+    fn edits_that_name_no_place_in_a_file_are_not_applied() {
+        let fits = |edits: &[TextEdit]| apply_edits("a🎉b\r\nc", edits, Encoding::Utf16);
+        assert_eq!(fits(&[edit(0, 1, 0, 3, "")]).as_deref(), Some("ab\r\nc"));
+        assert_eq!(fits(&[edit(0, 2, 0, 3, "")]), None, "half a character");
+        assert_eq!(fits(&[edit(1, 1, 1, 2, "")]), None, "past the line");
+        assert_eq!(fits(&[edit(1, 0, 2, 0, "")]), None, "past the last line");
+        assert_eq!(fits(&[edit(1, 1, 1, 0, "")]), None, "backwards");
+        assert_eq!(
+            fits(&[edit(0, 0, 0, 3, ""), edit(0, 1, 0, 4, "")]),
+            None,
+            "one over the other"
+        );
+        // Between the two halves of a line break is the end of the line.
+        assert_eq!(fits(&[edit(0, 3, 0, 5, "")]).as_deref(), Some("a🎉\r\nc"));
+        // All of it, and what was the start of a longer file.
+        for (line, col) in [(2, 0), (i32::MAX as u32, 0), (u32::MAX, u32::MAX)] {
+            let whole = fits(&[edit(0, 0, line, col, "x")]);
+            assert_eq!(whole.as_deref(), Some("x"), "{line}:{col}");
+        }
+        for (line, col) in [(2, 1), (3, 0), (99, 0)] {
+            let start = fits(&[edit(0, 0, line, col, "x")]);
+            assert_eq!(start, None, "{line}:{col}");
+        }
     }
 
     #[test]

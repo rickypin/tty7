@@ -801,7 +801,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsRestoreLastLayout => "Восстанавливать расположение",
         L10nKey::SettingsRestoreLastLayoutDesc => {
-            "Открывать вкладки, панели и папки прошлого сеанса."
+            "Открывать вкладки, панели и папки прошлого сеанса. Если выключено, tty7 начинает с новой рабочей области, а запущенные сеансы работают дальше: их список — в «Сменить рабочую область»."
         }
         L10nKey::SettingsShowTrayIcon => "Значок в трее",
         L10nKey::SettingsShowTrayIconDesc => {
@@ -1509,6 +1509,19 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspRenameSymbolAction => "Переименовать символ…",
         L10nKey::LspRenamePlaceholder => "Новое имя для {name}",
         L10nKey::LspRenameFailed => "Не удалось переименовать {name}",
+        L10nKey::LspEditRefused => "Правка языкового сервера не внесена",
+        L10nKey::LspEditPartial => "Правка внесена только частично",
+        L10nKey::LspEditNothingChanged => "Ничего не изменено.",
+        L10nKey::LspEditChangedFiles => "Изменены: {files}",
+        L10nKey::LspEditUnchangedFiles => "Не изменены: {files}",
+        L10nKey::LspEditFileChanged => "{path}: файл мог измениться после запроса.",
+        L10nKey::LspEditMismatch => {
+            "{path}: содержимое не то, на которое рассчитывал языковой сервер. Откройте файл и повторите попытку."
+        }
+        L10nKey::LspEditFileOperation => {
+            "Она также создаёт, переименовывает или удаляет файлы, а этого tty7 по просьбе языкового сервера не делает."
+        }
+        L10nKey::LspEditNotAFile => "{uri} — не файл на этом компьютере.",
         L10nKey::LspServerMissing => "{name} не установлен",
         L10nKey::LspServerStarting => "{name} запускается…",
         L10nKey::LspServerDown => "{name} остановлен",
@@ -2261,7 +2274,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "Не удалось прочитать config.json. tty7 сохранил действующие настройки и оставил файл без изменений. После исправления прав или содержимого tty7 перечитает файл. Сохранение настройки до исправления перезапишет его."
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
-            "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в refs/tty7/trash/{name}."
+            "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в ссылке под refs/tty7/trash."
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
             "В worktree закрытой вкладки по пути {path} нет незакоммиченных изменений."
@@ -2271,6 +2284,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AppWorktreeKept => {
             "Worktree «{branch}» оставлен: при удалении пропала бы работа, которую нельзя сохранить — {paths}"
+        }
+        L10nKey::AppWorktreeKeptInUse => {
+            "Worktree «{branch}» оставлен: сейчас в нём работает терминал"
+        }
+        L10nKey::AppWorktreeKeptUnsure => {
+            "Worktree «{branch}» оставлен: не удалось узнать, работает ли в нём терминал — {error}"
         }
         L10nKey::AppWorktreeRemoveTitle => "Удалить worktree «{branch}»?",
         L10nKey::AppWorktreeDiscardAndRemove => "Отменить изменения и удалить",
@@ -2308,6 +2327,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemovedBranchKept => {
             "Worktree удалён, ветка «{branch}» с невлитыми коммитами сохранена"
         }
+        L10nKey::AppWorktreeRemovedSnapshot => "Его последнее состояние — в {ref}",
         L10nKey::AppControlCharacterNotTyped => {
             "Не введено в оболочку: в тексте есть управляющий символ, например табуляция"
         }

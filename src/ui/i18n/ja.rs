@@ -755,7 +755,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRememberWindowSizeDesc => "前回終了時のサイズと位置でウィンドウを開きます",
         L10nKey::SettingsRestoreLastLayout => "前回のレイアウトを復元",
         L10nKey::SettingsRestoreLastLayoutDesc => {
-            "起動時に前回のタブ、分割、ディレクトリを復元します"
+            "起動時に前回のタブ、分割、ディレクトリを復元します。オフにすると新しいワークスペースで起動します。実行中のセッションは動き続け、「ワークスペースを切り替える」から開けます"
         }
         L10nKey::SettingsShowTrayIcon => "システムトレイアイコンを表示",
         L10nKey::SettingsShowTrayIconDesc => "エージェントの入力待ちを通知",
@@ -1456,6 +1456,19 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspRenameSymbolAction => "シンボル名を変更…",
         L10nKey::LspRenamePlaceholder => "{name} の新しい名前",
         L10nKey::LspRenameFailed => "{name} の名前を変更できませんでした",
+        L10nKey::LspEditRefused => "言語サーバーの変更は行われませんでした",
+        L10nKey::LspEditPartial => "変更は一部だけ行われました",
+        L10nKey::LspEditNothingChanged => "何も変更していません。",
+        L10nKey::LspEditChangedFiles => "変更済み: {files}",
+        L10nKey::LspEditUnchangedFiles => "未変更: {files}",
+        L10nKey::LspEditFileChanged => "{path} はリクエストの後に変更された可能性があります。",
+        L10nKey::LspEditMismatch => {
+            "{path} の内容が言語サーバーの想定と異なります。ファイルを開いてからやり直してください。"
+        }
+        L10nKey::LspEditFileOperation => {
+            "ファイルの作成、名前の変更、または削除も含まれていますが、tty7 は言語サーバーの代わりにそれを行いません。"
+        }
+        L10nKey::LspEditNotAFile => "{uri} はこのマシン上のファイルではありません。",
         L10nKey::LspServerMissing => "{name} 未インストール",
         L10nKey::LspServerStarting => "{name} 起動中…",
         L10nKey::LspServerDown => "{name} 停止",
@@ -2095,7 +2108,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "config.json を読み込めませんでした。実行中の設定を保持し、ファイルもそのままです。権限か内容を直せば自動で再読み込みされます。それまでに設定を保存すると上書きされます"
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
-            "閉じたタブの {path} にあるワークツリーには未コミットの変更があります。削除前に refs/tty7/trash/{name} へ保存します"
+            "閉じたタブの {path} にあるワークツリーには未コミットの変更があります。削除前に refs/tty7/trash の下の ref へ保存します"
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
             "閉じたタブの {path} にあるワークツリーに未コミットの変更はありません"
@@ -2105,6 +2118,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AppWorktreeKept => {
             "ワークツリー「{branch}」を残しました。削除すると、保存できない作業が失われます: {paths}"
+        }
+        L10nKey::AppWorktreeKeptInUse => {
+            "ワークツリー「{branch}」を残しました。現在ターミナルが使用中です"
+        }
+        L10nKey::AppWorktreeKeptUnsure => {
+            "ワークツリー「{branch}」を残しました。ターミナルが使用中かどうかを確認できませんでした: {error}"
         }
         L10nKey::AppWorktreeRemoveTitle => "ワークツリー「{branch}」を削除しますか？",
         L10nKey::AppWorktreeDiscardAndRemove => "変更を破棄して削除",
@@ -2144,6 +2163,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemovedBranchKept => {
             "ワークツリーを削除しました。ブランチ「{branch}」には未マージのコミットがあるため残しました"
         }
+        L10nKey::AppWorktreeRemovedSnapshot => "最後の状態は {ref} にあります",
         L10nKey::AppControlCharacterNotTyped => {
             "シェルに入力しませんでした: タブなどの制御文字が含まれています"
         }

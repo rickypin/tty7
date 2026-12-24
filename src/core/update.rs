@@ -640,11 +640,11 @@ pub fn cancel_download(cx: &mut App) {
 /// already staged, otherwise when the download in flight finishes.
 pub fn install_available(cx: &mut App) {
     let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
-    if let Some(pending) = status.ready.clone()
+    if let Some(pending) = &status.ready
         && pending.is_usable()
         && is_update_available(&pending.version, current_version())
     {
-        launch_pending(pending, cx);
+        launch_pending(cx);
         return;
     }
     let Some(update) = status.available.clone() else {
@@ -845,7 +845,7 @@ fn spawn_download(update: AvailableUpdate, cx: &mut App) {
                 status.phase = UpdatePhase::Idle;
             });
             if INSTALL_WHEN_READY.swap(false, Ordering::Relaxed) {
-                launch_pending(pending, cx);
+                launch_pending(cx);
             }
         });
     })
@@ -890,8 +890,29 @@ fn spawn_progress_pump(cx: &mut App) {
     .detach();
 }
 
-fn launch_pending(pending: PendingUpdate, cx: &mut App) {
+/// Restart into the package that is ready, once the files with unsaved edits
+/// have been asked about.
+///
+/// Before the installer is started, not after: it waits for this process to go
+/// and installs then, however long that takes and whatever was answered. Told
+/// no, the package stays ready.
+fn launch_pending(cx: &mut App) {
     if !SELF_UPDATE {
+        return;
+    }
+    use crate::ui::windows::{ServerAtQuit, quit};
+    quit(cx, ServerAtQuit::LeaveForUpdate);
+}
+
+/// What [`launch_pending`] comes to when nothing is left to ask.
+pub(crate) fn install_ready_and_leave(cx: &mut App) {
+    // Read now: Settings can discard the package, or another answer have
+    // started the installer, while the question is up.
+    let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
+    let Some(pending) = status.ready else {
+        return;
+    };
+    if status.phase == UpdatePhase::Installing {
         return;
     }
     update_status(cx, |status| status.phase = UpdatePhase::Installing);
@@ -907,7 +928,7 @@ fn launch_pending(pending: PendingUpdate, cx: &mut App) {
             state.pending = None;
             state.last_prompted = None;
             state.save();
-            cx.quit();
+            crate::ui::windows::leave(cx);
         }
         Err(error) => {
             let detail = format!("{error:#}");
@@ -952,7 +973,7 @@ fn launch_pending_elevated(pending: PendingUpdate, cx: &mut App) {
                 state.pending = None;
                 state.last_prompted = None;
                 state.save();
-                cx.quit();
+                crate::ui::windows::leave(cx);
             }
             Ok(ElevationStart::Declined) => {
                 log::info!(
@@ -3721,7 +3742,7 @@ mod tests {
     /// Serializes the tests that touch the real `update.json` under the
     /// pinned per-process config dir (the pattern `update_guard`'s tests
     /// document: one shared state file, parallel tests, one lock).
-    static UPDATE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static UPDATE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn updater_tail_args_carry_config_and_outcome_as_arguments() {
@@ -4407,5 +4428,113 @@ mod tests {
         push_quoted(&mut line, std::ffi::OsStr::new("one"));
         push_quoted(&mut line, std::ffi::OsStr::new("two"));
         assert_eq!(line.into_string().unwrap(), r#""one" "two""#);
+    }
+}
+
+/// Restarting into an update that is ready. The installer is a script here,
+/// which leaves a file behind to say that it was started.
+#[cfg(all(test, unix))]
+mod restart_asks_gpui_tests {
+    use super::*;
+    use crate::ui::app::quit_gpui_tests::{launch, left, open_window};
+    use gpui::TestAppContext;
+
+    fn ready(cx: &mut TestAppContext, root: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (updater, started) = (root.join("tty7-updater"), root.join("started"));
+        let script = format!("#!/bin/sh\n: > '{}'\n", started.display());
+        std::fs::write(&updater, script).unwrap();
+        std::fs::set_permissions(&updater, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pending = PendingUpdate {
+            version: "9999.0.0".into(),
+            apply_on_launch: false,
+            plan_version: PLAN_VERSION,
+            updater,
+            command: "install".into(),
+            rest: Vec::new(),
+            config_dir: None,
+            stage: root.to_path_buf(),
+            needs_elevation: false,
+            expected_sha256: None,
+        };
+        cx.update(|cx| update_status(cx, |status| status.ready = Some(pending)));
+        started
+    }
+
+    /// Settings' Install. A build that does not update itself stops there, so
+    /// for it this begins one step later.
+    fn install(cx: &mut App) {
+        if SELF_UPDATE {
+            return install_available(cx);
+        }
+        use crate::ui::windows::{ServerAtQuit, quit};
+        quit(cx, ServerAtQuit::LeaveForUpdate);
+    }
+
+    fn phase(cx: &mut TestAppContext) -> UpdatePhase {
+        cx.read(|cx| cx.global::<UpdateStatus>().phase.clone())
+    }
+
+    fn wait_for(started: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "no installer started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[gpui::test]
+    fn the_installer_starts_only_once_the_files_are_asked_about(cx: &mut TestAppContext) {
+        let _lock = tests::UPDATE_STATE_LOCK.lock().unwrap();
+        launch(cx, false);
+        let root = tempfile::tempdir().unwrap();
+        let started = ready(cx, root.path());
+        let mut win = open_window(cx);
+        let mut other = open_window(cx);
+        win.edit(None);
+        other.vcx.update(|window, _| window.activate_window());
+
+        for discard_package in [false, true] {
+            cx.update(install);
+            assert!(!left(cx), "the file went unasked");
+            assert_eq!(phase(cx), UpdatePhase::Idle);
+            if discard_package {
+                cx.update(discard_pending);
+            }
+            cx.simulate_prompt_answer(t(match discard_package {
+                false => L10nKey::Cancel,
+                true => L10nKey::EditorDiscard,
+            }));
+            assert!(!left(cx));
+            assert_eq!(phase(cx), UpdatePhase::Idle, "it can be pressed again");
+            assert!(!cx.has_pending_prompt());
+        }
+
+        ready(cx, root.path());
+        win.edit(None);
+        cx.update(install);
+        assert!(!left(cx));
+        assert!(!started.exists(), "it would install at any later quit");
+        cx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+        assert!(left(cx));
+        wait_for(&started);
+    }
+
+    #[gpui::test]
+    fn without_a_window_the_installer_starts_at_once_and_only_once(cx: &mut TestAppContext) {
+        let _lock = tests::UPDATE_STATE_LOCK.lock().unwrap();
+        launch(cx, false);
+        let root = tempfile::tempdir().unwrap();
+        let started = ready(cx, root.path());
+        cx.update(install);
+        assert!(left(cx));
+        assert!(cx.windows().is_empty(), "there is nothing to ask");
+        wait_for(&started);
+
+        // Started again, it would fail now, and say so.
+        std::fs::remove_file(root.path().join("tty7-updater")).unwrap();
+        cx.update(install_ready_and_leave);
+        assert_eq!(phase(cx), UpdatePhase::Installing);
     }
 }

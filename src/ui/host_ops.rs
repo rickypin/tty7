@@ -13,6 +13,9 @@ pub use tty7_core::host::{
     Entry, Host, HostId, MTime, Meta, Output, SearchHit, SharedHost, WatchSub,
 };
 
+#[cfg(test)]
+pub(crate) use blocking::all_done;
+
 mod blocking {
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -123,6 +126,14 @@ mod blocking {
         }
     }
 
+    /// Whether every job submitted so far has run, for a test in which nothing
+    /// is to come of one.
+    #[cfg(test)]
+    pub(crate) fn all_done() -> bool {
+        let st = pool().state.lock().unwrap_or_else(|e| e.into_inner());
+        st.jobs.is_empty() && st.idle == st.threads
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -185,7 +196,9 @@ mod blocking {
     }
 }
 
-async fn off_thread<T, F>(f: F) -> Option<T>
+/// Runs `f`, which may take its time over a disk, on a thread kept for that.
+/// `None` if it did not come back.
+pub(crate) async fn off_thread<T, F>(f: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,

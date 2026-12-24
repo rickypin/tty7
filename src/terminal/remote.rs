@@ -2310,6 +2310,17 @@ impl RemoteTerminal {
         }
     }
 
+    /// [`Self::list_panes`] for a caller who must not take silence for an
+    /// empty list, nor wait on it for good, to connect included.
+    pub fn list_local_panes_in_time() -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
+        let mut stream = connected(transport::connect_now())?;
+        ClientMsg::List.encode(&mut stream)?;
+        match spawn_reply(&mut stream, attach_reply_wait(&PaneRoute::Local), "List")? {
+            DaemonMsg::PaneList(list) => Ok(list),
+            other => Err(anyhow::anyhow!("unexpected reply to List: {other:?}")),
+        }
+    }
+
     /// Whether this machine's daemon answers `Version` right now: what tells
     /// a list it could not give from there being no daemon to give one.
     pub fn local_daemon_answers() -> bool {
@@ -3773,7 +3784,11 @@ fn parse_osc_notification(
 }
 
 fn connect() -> anyhow::Result<Stream> {
-    transport::connect().map_err(|e| {
+    connected(transport::connect())
+}
+
+fn connected(stream: std::io::Result<Stream>) -> anyhow::Result<Stream> {
+    stream.map_err(|e| {
         anyhow::Error::new(e).context(format!(
             "connect to daemon at {}",
             transport::endpoint_display()
@@ -4667,6 +4682,27 @@ mod replay_tests {
         false
     }
 
+    /// Resizes the view and waits for the daemon's echo of it to reach the grid.
+    ///
+    /// The request goes down the client's link, and the daemon's side of that
+    /// link drops it once another client has the seat, while these tests type
+    /// at the pane itself. Without the wait a loaded machine can have the
+    /// typed line echoed, and the next client attached, before the resize was
+    /// ever applied, and the ring then holds no segment at the new size.
+    fn resize_and_wait_for_the_echo(term: &mut RemoteTerminal, cols: usize, rows: usize) {
+        term.resize(TermSize::new(cols, rows), 8, 17);
+        for _ in 0..600 {
+            if columns(term) == cols {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!(
+            "the daemon never echoed the resize to {cols} columns; the grid is at {}",
+            columns(term)
+        );
+    }
+
     /// Types `line` at the pane until the grid echoes `needle` back, and
     /// answers whether it ever did.
     ///
@@ -4725,7 +4761,7 @@ mod replay_tests {
         // What the first paint does, from the same side it does it on: the
         // pane is not 80x24 on screen, so the real geometry goes down the link
         // and the grid waits for the daemon to echo it back.
-        first.resize(TermSize::new(120, 40), 8, 17);
+        resize_and_wait_for_the_echo(&mut first, 120, 40);
         assert!(
             type_until_echoed(
                 &pane,
@@ -4810,7 +4846,7 @@ mod replay_tests {
         .expect("a pty-backed pane");
 
         let (first_epoch, mut first, first_forward) = attach_client(&pane);
-        first.resize(TermSize::new(120, 40), 8, 17);
+        resize_and_wait_for_the_echo(&mut first, 120, 40);
         assert!(
             type_until_echoed(&pane, b"echo RACED-OUTPUT\r", &first, "RACED-OUTPUT"),
             "the pane never echoed; grid held:\n{}",

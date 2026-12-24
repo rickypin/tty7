@@ -648,7 +648,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRememberWindowSize => "记住窗口大小与位置",
         L10nKey::SettingsRememberWindowSizeDesc => "按上次退出时的大小和位置打开窗口。",
         L10nKey::SettingsRestoreLastLayout => "恢复上次布局",
-        L10nKey::SettingsRestoreLastLayoutDesc => "启动时恢复上次的标签页、分屏和目录。",
+        L10nKey::SettingsRestoreLastLayoutDesc => {
+            "启动时恢复上次的标签页、分屏和目录。关掉后启动时打开新工作区，原来的会话照常运行，可从“切换工作区”找回。"
+        }
         L10nKey::SettingsShowTrayIcon => "显示托盘图标",
         L10nKey::SettingsShowTrayIconDesc => "agent 等待输入时提醒，可跳到对应窗格。",
         L10nKey::SettingsTabs => "标签页",
@@ -1298,6 +1300,17 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspRenameSymbolAction => "重命名符号…",
         L10nKey::LspRenamePlaceholder => "{name} 的新名称",
         L10nKey::LspRenameFailed => "无法重命名 {name}",
+        L10nKey::LspEditRefused => "语言服务器的改动没有执行",
+        L10nKey::LspEditPartial => "改动只完成了一部分",
+        L10nKey::LspEditNothingChanged => "没有改动任何文件。",
+        L10nKey::LspEditChangedFiles => "已改：{files}",
+        L10nKey::LspEditUnchangedFiles => "未改：{files}",
+        L10nKey::LspEditFileChanged => "{path} 在发出请求之后可能被改过。",
+        L10nKey::LspEditMismatch => "{path} 的内容和语言服务器以为的不一样。请打开它再试一次。",
+        L10nKey::LspEditFileOperation => {
+            "这次改动还要创建、重命名或删除文件，tty7 不替语言服务器做这些。"
+        }
+        L10nKey::LspEditNotAFile => "{uri} 不是本机上的文件。",
         L10nKey::LspServerMissing => "未安装 {name}",
         L10nKey::LspServerStarting => "{name} 启动中…",
         L10nKey::LspServerDown => "{name} 已停止",
@@ -1887,7 +1900,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "config.json 读取失败。tty7 保留了当前在用的设置，文件也原样保留。修好权限或内容后会自动重载；在此之前保存设置会覆盖它。"
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
-            "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash/{name}。"
+            "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash 下的一个引用。"
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
             "位于 {path} 的已关闭标签页的 worktree 没有未提交的变更。"
@@ -1896,6 +1909,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "被 git 忽略的文件会一并删除，不会保存：{files}。"
         }
         L10nKey::AppWorktreeKept => "已保留 worktree“{branch}”：删除会丢失无法保存的内容 — {paths}",
+        L10nKey::AppWorktreeKeptInUse => "已保留 worktree“{branch}”：现在有终端正在里面工作",
+        L10nKey::AppWorktreeKeptUnsure => {
+            "已保留 worktree“{branch}”：无法确定是否有终端正在里面工作 — {error}"
+        }
         L10nKey::AppWorktreeRemoveTitle => "删除 worktree“{branch}”？",
         L10nKey::AppWorktreeDiscardAndRemove => "放弃变更并删除",
         L10nKey::AppWorktreeRemove => "删除 worktree",
@@ -1932,6 +1949,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemovedBranchKept => {
             "已删除 worktree；分支“{branch}”有未合并的提交，已保留"
         }
+        L10nKey::AppWorktreeRemovedSnapshot => "它最后的状态在 {ref}",
         L10nKey::AppControlCharacterNotTyped => "未输入到 shell：文本中含有控制字符，例如制表符",
         L10nKey::AppPaneNoCodingAgent => "此窗格未运行编码 agent",
         L10nKey::AppForkNoCommand => "tty7 没有用于 {name} 的 fork 命令",
