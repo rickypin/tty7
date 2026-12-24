@@ -592,9 +592,15 @@ fn exclude(host: &dyn Host, main_root: &Path) -> Result<(), String> {
     let file = host.join(&info, "exclude");
     let failed = |e| format!("{}: {e}", file.display());
     if let Some(rules) = excluding(host.read_file(&file, 1 << 20)).map_err(failed)? {
-        // A link is written through, and that empties the file before it fills
-        // it. What the link leads to is replaced in one go.
-        let real = host.canonicalize(&file).unwrap_or_else(|_| file.clone());
+        // Through a link the file is emptied before it is filled. What the link
+        // leads to is replaced in one go, if a file can be made beside it. Not
+        // by a name that did not survive the way from the host: that can be the
+        // name of another file.
+        let lossy = |p: &Path| p.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
+        let real = match host.canonicalize(&file) {
+            Ok(real) if !lossy(&real) => real,
+            _ => file.clone(),
+        };
         let _ = host.create_dir(&info, true);
         host.write_file(&real, &rules).map_err(failed)?;
     }
@@ -1544,7 +1550,8 @@ mod tests {
     }
 
     /// A write through a link empties the file first, and whatever stops it
-    /// there leaves the user without rules.
+    /// there leaves the user without rules. Here a file can be made beside the
+    /// one it leads to, so that one is replaced instead.
     #[cfg(unix)]
     #[test]
     fn an_exclude_file_that_is_a_link_stays_one_and_is_not_emptied() {
@@ -1567,6 +1574,30 @@ mod tests {
             assert_eq!(std::fs::read(&real).unwrap(), want);
             let is = std::fs::metadata(&real).unwrap().ino();
             assert_ne!(is, was, "written in place");
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    /// A remote host tells the real path as text, and what is not UTF-8 in it
+    /// comes out as the name of another file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exclude_file_with_a_name_that_is_not_utf8_is_not_mistaken_for_another() {
+        use std::os::unix::ffi::OsStrExt;
+        for h in hosts() {
+            let repo = temp_repo("excl-name");
+            let file = repo.join(".git/info/exclude");
+            let name = std::ffi::OsStr::from_bytes(b"rules-\xff");
+            let real = repo.join(".git").join(name);
+            let other = repo.join(".git/rules-\u{fffd}");
+            std::fs::write(&real, "*.o\n").unwrap();
+            std::fs::write(&other, "other").unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(Path::new("..").join(name), &file).unwrap();
+            create(&*h, &repo, &req("excl-name-wt")).unwrap();
+            let want = [b"*.o\n", EXCLUDED].concat();
+            assert_eq!(std::fs::read(&real).unwrap(), want);
+            assert_eq!(std::fs::read(&other).unwrap(), b"other");
             let _ = std::fs::remove_dir_all(&repo);
         }
     }
