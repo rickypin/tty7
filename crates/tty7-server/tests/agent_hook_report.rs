@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tty7_core::client::PaneClient;
+use tty7_core::client::{PaneClient, PaneSession};
 use tty7_core::core::cli_agent::AgentStatus;
 use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
@@ -59,24 +59,19 @@ impl Drop for Daemon {
     }
 }
 
-fn hook_shell(pane_env: &str) -> ShellSpec {
-    let hook = PathBuf::from(env!("CARGO_BIN_EXE_tty7-server"));
-    let command = format!(
-        "printf '%s' '{{\"session_id\":\"s-1\",\"permission_mode\":\"plan\"}}' \
-         | {pane_env} '{}' agent-hook claude prompt-submit; echo hook_ran; exec cat",
-        hook.display()
-    );
-    ShellSpec {
+/// Runs `script` in a fresh pane of `daemon`, once this client is on it.
+///
+/// The daemon starts a pane's shell before it lists the pane and puts the
+/// client on it. A hook that ran in between would be turned away, and the
+/// status it reported could be over with the hook, and not be in what the
+/// client is shown on arrival. So the script waits for a line, and the client
+/// types it.
+fn run_in_pane(daemon: &Daemon, script: &str) -> PaneSession {
+    let shell = ShellSpec {
         program: "/bin/sh".into(),
-        args: vec!["-c".into(), command],
+        args: vec!["-c".into(), format!("read go\n{script}")],
         args_are_tty7_defaults: false,
-    }
-}
-
-/// Runs the hook in a fresh pane and returns what the pane printed up to the
-/// hook finishing, and the agent status the daemon reported meanwhile.
-fn run_hook(pane_env: &str) -> (Vec<u8>, Option<AgentStatus>) {
-    let daemon = Daemon::start();
+    };
     let size = WinSize {
         cols: 100,
         rows: 30,
@@ -85,44 +80,98 @@ fn run_hook(pane_env: &str) -> (Vec<u8>, Option<AgentStatus>) {
     };
     let mut session = daemon
         .panes()
-        .spawn(None, size, Some(hook_shell(pane_env)), None, None)
+        .spawn(None, size, Some(shell), None, None)
         .expect("spawn the pane");
     session
         .set_recv_timeout(Some(STREAM_WITHIN))
         .expect("bound the stream reads");
-    let mut seen = Vec::new();
-    let mut status = None;
-    while !seen.windows(8).any(|w| w == b"hook_ran") {
-        match session.recv().expect("the pane keeps streaming") {
-            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => seen.extend(bytes),
-            DaemonMsg::AgentStatus(Some(s)) => status = Some(s.status),
-            _ => {}
+    session.input(b"\n").expect("let the script go on");
+    session
+}
+
+/// What came over a pane's stream: its output as such, and the rest as text
+/// for the message of a test that fails.
+#[derive(Default)]
+struct Seen {
+    output: Vec<u8>,
+    status: Option<AgentStatus>,
+    others: Vec<String>,
+}
+
+impl Seen {
+    fn take(&mut self, msg: DaemonMsg) {
+        match msg {
+            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => self.output.extend(bytes),
+            other => {
+                if let DaemonMsg::AgentStatus(Some(s)) = &other {
+                    self.status = Some(s.status);
+                }
+                self.others.push(format!("{other:?}"));
+            }
         }
     }
+
+    fn until_the_hook_ran(&mut self, session: &mut PaneSession) {
+        while !self.output.windows(8).any(|w| w == b"hook_ran") {
+            match session.recv() {
+                Ok(msg) => self.take(msg),
+                Err(e) => panic!("the pane stopped streaming: {e}; {self}"),
+            }
+        }
+    }
+
+    fn carries_the_sequence(&self) -> bool {
+        self.output.windows(16).any(|w| w == b"tty7://cli-agent")
+    }
+}
+
+impl std::fmt::Display for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "output {:?}, other messages {:?}",
+            String::from_utf8_lossy(&self.output),
+            self.others
+        )
+    }
+}
+
+/// Runs the hook in a fresh pane and returns what came over the pane's stream
+/// up to the hook finishing and the daemon reporting an agent status.
+fn run_hook(pane_env: &str) -> Seen {
+    let daemon = Daemon::start();
+    let hook = PathBuf::from(env!("CARGO_BIN_EXE_tty7-server"));
+    let mut session = run_in_pane(
+        &daemon,
+        &format!(
+            "printf '%s' '{{\"session_id\":\"s-1\",\"permission_mode\":\"plan\"}}' \
+             | {pane_env} '{}' agent-hook claude prompt-submit; echo hook_ran; exec cat",
+            hook.display()
+        ),
+    );
+    let mut seen = Seen::default();
+    seen.until_the_hook_ran(&mut session);
     // A report over the tty is parsed off the same output, just before it.
-    while status.is_none() {
+    while seen.status.is_none() {
         match session.recv() {
-            Ok(DaemonMsg::AgentStatus(Some(s))) => status = Some(s.status),
-            Ok(_) => {}
-            Err(_) => break,
+            Ok(msg) => seen.take(msg),
+            Err(e) => {
+                seen.others.push(format!("then: {e}"));
+                break;
+            }
         }
     }
     let _ = session.kill();
-    (seen, status)
-}
-
-fn carries_the_sequence(output: &[u8]) -> bool {
-    output.windows(16).any(|w| w == b"tty7://cli-agent")
+    seen
 }
 
 #[test]
 fn a_hook_reports_over_the_socket_and_leaves_the_tty_alone() {
-    let (output, status) = run_hook("");
-    assert_eq!(status, Some(AgentStatus::Working));
+    let seen = run_hook("");
+    assert_eq!(seen.status, Some(AgentStatus::Working), "{seen}");
     assert!(
-        !carries_the_sequence(&output),
-        "the report went through the tty: {:?}",
-        String::from_utf8_lossy(&output)
+        !seen.carries_the_sequence(),
+        "the report went through the tty: {seen}"
     );
 }
 
@@ -130,13 +179,9 @@ fn a_hook_reports_over_the_socket_and_leaves_the_tty_alone() {
 fn a_hook_the_daemon_turns_away_falls_back_to_the_tty() {
     // A pane id this daemon never handed out: the report is refused, and the
     // hook writes the sequence to its tty as before.
-    let (output, status) = run_hook("TTY7_PANE=999999");
-    assert!(
-        carries_the_sequence(&output),
-        "{:?} {status:?}",
-        String::from_utf8_lossy(&output)
-    );
-    assert_eq!(status, Some(AgentStatus::Working));
+    let seen = run_hook("TTY7_PANE=999999");
+    assert!(seen.carries_the_sequence(), "{seen}");
+    assert_eq!(seen.status, Some(AgentStatus::Working), "{seen}");
 }
 
 #[test]
@@ -156,35 +201,12 @@ printf '%s' '{{"session_id":"s-1"}}' | "$H" agent-hook pi future-sentinel
 echo hook_ran; exec cat"#,
         hook = hook.display()
     );
-    let shell = ShellSpec {
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), command],
-        args_are_tty7_defaults: false,
-    };
-    let size = WinSize {
-        cols: 100,
-        rows: 30,
-        cell_w: 8,
-        cell_h: 16,
-    };
-    let mut session = daemon
-        .panes()
-        .spawn(None, size, Some(shell), None, None)
-        .expect("spawn the pane");
-    session
-        .set_recv_timeout(Some(STREAM_WITHIN))
-        .expect("bound the stream reads");
-    let mut seen = Vec::new();
-    while !seen.windows(8).any(|w| w == b"hook_ran") {
-        match session.recv().expect("the pane keeps streaming") {
-            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => seen.extend(bytes),
-            _ => {}
-        }
-    }
+    let mut session = run_in_pane(&daemon, &command);
+    let mut seen = Seen::default();
+    seen.until_the_hook_ran(&mut session);
     let _ = session.kill();
     assert!(
-        !carries_the_sequence(&seen),
-        "an additive sentinel fell back to the tty: {:?}",
-        String::from_utf8_lossy(&seen)
+        !seen.carries_the_sequence(),
+        "an additive sentinel fell back to the tty: {seen}"
     );
 }
