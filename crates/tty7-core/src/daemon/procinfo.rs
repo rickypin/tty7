@@ -470,6 +470,91 @@ fn parent_pid(pid: u32) -> Option<u32> {
     process_table().get(&pid).map(|row| row.ppid)
 }
 
+/// Whether `pid` is in the process group `group`. Not one that is gone.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn is_in_group(pid: u32, group: u32) -> bool {
+    group_and_terminal(pid).is_some_and(|(of, _)| of == group)
+}
+
+/// Whether both the input and the output of `pid` are the terminal it runs in,
+/// as they are for a program the user talks to. One that another program
+/// started for itself has a pipe or nothing on at least one of them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn has_the_terminal(pid: u32) -> bool {
+    group_and_terminal(pid).is_some_and(|(_, terminal)| {
+        [libc::STDIN_FILENO, libc::STDOUT_FILENO]
+            .into_iter()
+            .all(|fd| is_terminal(pid, fd, terminal))
+    })
+}
+
+/// The process group of `pid` and the device number of its terminal, which is
+/// that of no file when it has none.
+#[cfg(target_os = "macos")]
+fn group_and_terminal(pid: u32) -> Option<(u32, u32)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    (ret == size).then_some((info.pbi_pgid, info.e_tdev))
+}
+
+#[cfg(target_os = "linux")]
+fn group_and_terminal(pid: u32) -> Option<(u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let mut fields = stat[close + 1..].split_whitespace().skip(2);
+    let group = fields.next()?.parse().ok()?;
+    let terminal: i32 = fields.nth(1)?.parse().ok()?;
+    Some((group, terminal as u32))
+}
+
+#[cfg(target_os = "macos")]
+fn is_terminal(pid: u32, fd: libc::c_int, terminal: u32) -> bool {
+    /// `PROC_PIDFDVNODEINFO` and the `vnode_fdinfo` it fills, of
+    /// `<sys/proc_info.h>`. The `libc` crate has neither.
+    const FD_VNODE_INFO: libc::c_int = 1;
+    #[repr(C)]
+    struct FdVnodeInfo {
+        /// `struct proc_fileinfo`, of which nothing is read.
+        file: [u64; 3],
+        vnode: libc::vnode_info,
+    }
+    let mut info: FdVnodeInfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<FdVnodeInfo>() as libc::c_int;
+    // SAFETY: `info` is writable, and as large as the call is told.
+    let ret = unsafe {
+        libc::proc_pidfdinfo(
+            pid as libc::c_int,
+            fd,
+            FD_VNODE_INFO,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    ret == size && info.vnode.vi_stat.vst_rdev == terminal
+}
+
+/// By the name of what is open there: asking the file itself could wait for a
+/// mount that does not answer.
+#[cfg(target_os = "linux")]
+fn is_terminal(pid: u32, fd: libc::c_int, terminal: u32) -> bool {
+    /// `UNIX98_PTY_SLAVE_MAJOR`: what the terminals in `/dev/pts` have.
+    const PTS: libc::c_uint = 136;
+    let device = libc::dev_t::from(terminal);
+    libc::major(device) == PTS
+        && std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).is_ok_and(|open| {
+            open == std::path::Path::new(&format!("/dev/pts/{}", libc::minor(device)))
+        })
+}
+
 /// The executable name behind a pid.
 ///
 /// One copy, shared with `pane.rs`. There used to be two, and each carried a

@@ -898,6 +898,7 @@ mod tests {
             is_sidechain: false,
             cwd: None,
             agent_pid_descends_from_shell: false,
+            agent_in_front: false,
             matched_virtual_session: None,
             known_parent: None,
         };

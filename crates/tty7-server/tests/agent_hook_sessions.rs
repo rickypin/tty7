@@ -2118,3 +2118,303 @@ fn an_agent_recognized_before_its_pane_is_registered_reaches_the_tree() {
         Some(CLIAgent::Codex)
     );
 }
+
+/// Agents behind something that stays in front of them: a script that starts
+/// one without `exec`, as `npx` does as well. The process in front of the pane
+/// is then not the one that the agent reports as its own.
+mod wrapped_agent {
+    use super::*;
+
+    /// Stands in for an agent. Called as `agent NAME`, it does what the test
+    /// writes into the files of that name, one after the other, until one says
+    /// `over=1`. From `draws=1` on it writes to the terminal all the time, as
+    /// an agent at work does.
+    const AGENT: &str = r#"#!/bin/bash
+report() {
+    if [[ -n $PI ]]; then
+        printf '{"session_id":"%s","agent_pid":%d}' "$2" "$$" | "$HOOK" agent-hook pi "$1"
+    else
+        printf '{"session_id":"%s","hook_event_name":"%s"}' "$2" "$1" |
+            CLAUDE_PID=$$ "$HOOK" agent-hook claude "$1"
+    fi
+}
+n=0
+while [[ -z $over ]]; do
+    if [[ -f "$DIR/$1.$n.go" ]]; then
+        . "$DIR/$1.$n"
+        : > "$DIR/$1.$n.done"
+        n=$((n + 1))
+    fi
+    [[ -n $draws ]] && echo .
+    sleep 0.05
+done
+"#;
+
+    struct Wrapped {
+        daemon: Daemon,
+        client: ControlClient,
+        dir: PathBuf,
+        pane: u64,
+        steps: std::collections::HashMap<String, usize>,
+    }
+
+    impl Wrapped {
+        /// A pane whose shell is `shell`, given the command line of the script
+        /// `cc`. The config file says that `cc` is Claude.
+        fn start(script: &str, shell: impl FnOnce(&Path) -> Vec<String>) -> Self {
+            let daemon = Daemon::start_with_config(r#"{"agent_commands": {"cc": "claude"}}"#);
+            let client = daemon.control();
+            let ws = create_workspace(&client, "work");
+            let dir = daemon.dir.path().to_path_buf();
+            let agent = dir.join("agent.sh");
+            std::fs::write(&agent, AGENT).unwrap();
+            let cc = dir.join("cc");
+            std::fs::write(
+                &cc,
+                format!(
+                    "#!/bin/bash\nexport DIR={} HOOK={}\nagent() {{ /bin/bash {} \"$@\"; }}\n{script}\n",
+                    quote(&dir),
+                    quote(Path::new(env!("CARGO_BIN_EXE_tty7-server"))),
+                    quote(&agent),
+                ),
+            )
+            .unwrap();
+            let pane = daemon
+                .panes()
+                .spawn(
+                    Some(dir.clone()),
+                    WinSize {
+                        cols: 100,
+                        rows: 30,
+                        cell_w: 8,
+                        cell_h: 16,
+                    },
+                    Some(ShellSpec {
+                        program: "/bin/bash".into(),
+                        args: shell(&cc),
+                        args_are_tty7_defaults: false,
+                    }),
+                    None,
+                    Some(ws.id.to_string()),
+                )
+                .expect("spawn the pane")
+                .pane_id();
+            create_tab(&client, ws.id, pane, &dir);
+            Self {
+                daemon,
+                client,
+                dir,
+                pane,
+                steps: Default::default(),
+            }
+        }
+
+        /// Has the agent `name` do `lines`, without waiting for it.
+        fn begin(&mut self, name: &str, lines: &str) -> PathBuf {
+            let n = self.steps.entry(name.into()).or_default();
+            let step = self.dir.join(format!("{name}.{n}"));
+            *n += 1;
+            std::fs::write(&step, lines).unwrap();
+            std::fs::write(step.with_file_name(format!("{name}.{}.go", *n - 1)), "").unwrap();
+            step.with_file_name(format!("{name}.{}.done", *n - 1))
+        }
+
+        /// As [`Self::begin`], and returns once it is done. A report is by then
+        /// where it belongs: the hook waits for the server to have taken it.
+        fn run(&mut self, name: &str, lines: &str) {
+            let done = self.begin(name, lines);
+            wait_file(&done, &format!("{name}: {lines}"));
+        }
+
+        /// Until the server has looked at what is in front of the pane, and
+        /// found the script there.
+        fn wait_until_noticed(&self) {
+            wait_until(
+                || {
+                    machine(&self.client).panes.iter().any(|pane| {
+                        pane.id == self.pane
+                            && pane.agent.as_ref().is_some_and(|facts| {
+                                facts.agent == CLIAgent::Claude
+                                    && facts.launch_argv.as_ref().is_some_and(|argv| {
+                                        argv.iter().any(|arg| arg.ends_with("/cc"))
+                                    })
+                            })
+                    })
+                },
+                "the script in front of the pane",
+            );
+        }
+
+        /// The session the pane is in, and its status.
+        fn pane(&self) -> Option<(String, AgentStatus)> {
+            agent_states(&self.client)
+                .into_iter()
+                .find(|state| state.pane_id == self.pane)
+                .and_then(|state| Some((state.state.session_id?, state.state.status)))
+        }
+
+        /// What the pane has beside its own agent: the session, whose it is,
+        /// and whether it is over.
+        fn children(&self) -> Vec<(String, String, bool)> {
+            let mut rows: Vec<_> = sessions(&machine(&self.client))
+                .into_iter()
+                .map(|row| {
+                    assert_eq!(row.parent, Some(ParentRef::Pane { pane: self.pane }));
+                    let over = row.phase == SessionPhase::Ended;
+                    (row.external_id.unwrap_or_default(), row.agent, over)
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+    }
+
+    fn at_work(session: &str) -> Option<(String, AgentStatus)> {
+        Some((session.into(), AgentStatus::Working))
+    }
+
+    /// What `/clear` reports, and the next prompt after it.
+    const CLEAR: &str =
+        "report session-end first\nreport session-start second\nreport prompt-submit second";
+
+    #[test]
+    fn an_agent_started_by_a_script_that_is_already_noticed_is_the_panes_own() {
+        let script = r#"[[ -z $2 ]] || exec -a claude /bin/bash "$DIR/agent.sh" "$1"
+agent $1
+exit $?"#;
+        let mut pane = Wrapped::start(script, |_| {
+            vec!["--norc".into(), "--noprofile".into(), "-i".into()]
+        });
+        // Typed at a prompt, so each gets a process group of its own.
+        let cc = format!("/bin/bash {}", quote(&pane.dir.join("cc")));
+        let line = format!("{cc} main; {cc} again; {cc} direct exec > /dev/null\n");
+        pane.daemon
+            .panes()
+            .send_input(pane.pane, line.as_bytes())
+            .unwrap();
+        pane.run("main", "draws=1");
+        pane.wait_until_noticed();
+
+        pane.run("main", "report session-start first");
+        assert_eq!(pane.pane(), Some(("first".into(), AgentStatus::Idle)));
+        pane.run("main", "report prompt-submit first");
+        assert_eq!(pane.pane(), at_work("first"));
+        pane.run("main", CLEAR);
+        assert_eq!(pane.pane(), at_work("second"));
+
+        // Reports before it writes anything, so the script that was noticed is
+        // still the one before.
+        pane.run("main", "over=1");
+        pane.run(
+            "again",
+            "report session-start third\nreport prompt-submit third",
+        );
+        assert_eq!(pane.pane(), at_work("third"));
+        // Is itself in front, and never writes to the terminal.
+        pane.run("again", "over=1");
+        pane.run(
+            "direct",
+            "report session-start fourth\nreport prompt-submit fourth",
+        );
+        assert_eq!(pane.pane(), at_work("fourth"));
+        assert_eq!(pane.children(), []);
+    }
+
+    #[test]
+    fn an_agent_that_reports_before_its_script_is_noticed_keeps_the_pane_after_a_clear() {
+        // Nothing is written to the terminal until the agent has reported, and
+        // the server looks at what is in front only when something is.
+        let script = |cc: &Path| vec![cc.to_string_lossy().into_owned()];
+        // The shim of a version manager runs under the name of the agent.
+        let shim = |cc: &Path| {
+            let line = format!("exec -a claude /bin/bash {}", quote(cc));
+            vec!["-c".into(), line]
+        };
+        let shells: [&dyn Fn(&Path) -> Vec<String>; 2] = [&script, &shim];
+        for shell in shells {
+            let mut pane = Wrapped::start("agent main\nexit $?", shell);
+            pane.run(
+                "main",
+                "report session-start first\nreport prompt-submit first",
+            );
+            assert_eq!(pane.pane(), at_work("first"));
+            pane.run("main", "draws=1");
+            pane.wait_until_noticed();
+            assert_eq!(pane.pane(), at_work("first"));
+
+            pane.run("main", CLEAR);
+            assert_eq!(pane.pane(), at_work("second"));
+            assert_eq!(pane.children(), []);
+        }
+    }
+
+    /// Everything here is started by the script, or by an agent it started, and
+    /// most of it is in the process group in front.
+    #[test]
+    fn only_the_agent_that_has_the_terminal_takes_the_pane() {
+        let mut pane = Wrapped::start(
+            r#"echo up
+answer=$(agent captured)
+agent unattended < /dev/null
+PI=1 agent other
+set -m
+agent aside &
+set +m
+wait
+agent main
+agent next
+exit $?"#,
+            |cc| vec![cc.to_string_lossy().into_owned()],
+        );
+        pane.wait_until_noticed();
+
+        let run = |name: &str| {
+            format!(
+                "report session-start {name}\nreport prompt-submit {name}\nreport session-end {name}\nover=1"
+            )
+        };
+        for name in ["captured", "unattended", "other", "aside"] {
+            pane.run(name, &run(name));
+            assert_eq!(pane.pane(), None, "{name} is not the pane's own");
+        }
+        let claude = |name: &str| (name.to_string(), "claude".to_string(), true);
+        let mut children = vec![
+            claude("aside"),
+            claude("captured"),
+            ("other".into(), "pi".into(), true),
+            claude("unattended"),
+        ];
+        assert_eq!(pane.children(), children);
+
+        pane.run(
+            "main",
+            "report session-start main\nreport prompt-submit main",
+        );
+        assert_eq!(pane.pane(), at_work("main"));
+
+        // One that the pane's own starts stays a child, also when it is given
+        // the terminal.
+        let nested = pane.begin(
+            "main",
+            r#"/bin/bash "$DIR/agent.sh" piped < /dev/null | cat
+/bin/bash "$DIR/agent.sh" nested"#,
+        );
+        for name in ["piped", "nested"] {
+            pane.run(name, &run(name));
+            assert_eq!(pane.pane(), at_work("main"), "{name} is a child");
+        }
+        wait_file(&nested, "the agents that the main one started");
+        children.extend([claude("piped"), claude("nested")]);
+        children.sort();
+        assert_eq!(pane.children(), children);
+
+        // The next one that the script starts comes in its place.
+        pane.run("main", "report session-end main\nover=1");
+        pane.run(
+            "next",
+            "report session-start next\nreport prompt-submit next",
+        );
+        assert_eq!(pane.pane(), at_work("next"));
+        assert_eq!(pane.children(), children);
+    }
+}
