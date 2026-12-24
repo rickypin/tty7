@@ -2331,6 +2331,8 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::PaletteTryDifferentSearch => "別のキーワードを試してください。",
         L10nKey::CompletionListingRemote => "リモートを一覧しています…",
         L10nKey::CompletionRemoteListingFailed => "リモートの一覧に失敗しました — {error}",
+        L10nKey::CompletionListing => "一覧しています…",
+        L10nKey::CompletionDirUnanswered => "{dir} が応答しないため、補完できませんでした",
         L10nKey::CmdUpdateLocalServer => "このコンピュータの tty7 server を更新…",
         L10nKey::CmdUpdateLocalServerSubtitle => "このアプリのビルドで再起動",
         L10nKey::CmdUpdateRemoteServer => "「{machine}」上の tty7 server を更新…",

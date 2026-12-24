@@ -2261,6 +2261,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::PaletteTryDifferentSearch => "Try a different search.",
         L10nKey::CompletionListingRemote => "listing remote…",
         L10nKey::CompletionRemoteListingFailed => "remote listing failed — {error}",
+        L10nKey::CompletionListing => "listing…",
+        L10nKey::CompletionDirUnanswered => "{dir} does not answer, so nothing was completed",
         L10nKey::CmdUpdateLocalServer => "Update tty7 server on this computer…",
         L10nKey::CmdUpdateLocalServerSubtitle => "restarts it onto this app's build",
         L10nKey::CmdUpdateRemoteServer => "Update tty7 server on \"{machine}\"…",

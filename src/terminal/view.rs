@@ -20,6 +20,7 @@ use super::element::{GridSnapshot, RenderCell, TerminalElement};
 use super::highlight::{self, TokenKind};
 use super::hold::{GapHold, Verdict};
 use super::link_url::{self, FileUrl, UrlKind};
+use super::local_fs;
 use super::remote::RemoteTerminal;
 use super::reverse_search::{self, ReverseSearch};
 use super::scrollbar::{GridScroll, TerminalScrollHandle};
@@ -440,10 +441,11 @@ pub struct TerminalView {
     ime_anchor: Option<gpui::Bounds<Pixels>>,
     last_hover_cell: Option<(usize, usize)>,
     link_modifier_down: bool,
-    /// What this pane's host has said about paths printed in it, for panes
-    /// that cannot answer that from the local filesystem. Empty and unused on
-    /// a local pane, which resolves inline instead.
+    /// What this pane's host has said about paths printed in it, whether that
+    /// is a machine far away or the disk of this one.
     link_probes: super::link_probe::LinkProbeCache,
+    /// Where this machine's disk answers, from the first question on.
+    link_answers: Option<LinkAnswers>,
     /// The repository the pane's directory sits in, once the host has been
     /// asked, and the directory that answer belongs to. A second root for
     /// relative paths: build output routinely names files from the workspace
@@ -561,6 +563,9 @@ pub struct TerminalView {
     /// silence, and only one of them is normal (#585). Dismissed by the next
     /// keystroke, like the integration notice.
     remote_completion_notice: Option<String>,
+    /// The Tab this machine's disk has yet to answer, and what waits for it:
+    /// a later one takes its place.
+    late_tab: Option<(TabPress, gpui::Task<()>)>,
     completion_generation: u64,
     editor_handoff: Option<u64>,
     editor_handoff_interrupt_seq: Option<u64>,
@@ -587,6 +592,31 @@ pub struct TerminalView {
     /// outlives the frame it was written for.
     pub(super) dim: f32,
     _focus_subs: Vec<gpui::Subscription>,
+}
+
+/// The channel on which this machine's disk says which paths are there, and
+/// the task that files what arrives while no click waits for it.
+struct LinkAnswers {
+    to: local_fs::Inbox,
+    from: smol::channel::Receiver<local_fs::LinkAnswer>,
+    _filing: gpui::Task<()>,
+}
+
+/// A Tab at the prompt: the line it was pressed on and where its paths are.
+#[derive(Clone)]
+struct TabPress {
+    line: String,
+    cursor: usize,
+    forward: bool,
+    cwd: Option<std::path::PathBuf>,
+    /// A WSL pane's directory, over the distro's share.
+    share_cwd: Option<std::path::PathBuf>,
+}
+
+impl TabPress {
+    fn is_on(&self, editor: &CmdEditor) -> bool {
+        self.cursor == editor.cursor() && self.line == editor.text()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2085,6 +2115,7 @@ impl TerminalView {
             last_hover_cell: None,
             link_modifier_down: false,
             link_probes: Default::default(),
+            link_answers: None,
             link_repo_root: None,
             link_repo_root_pending: false,
             context_menu_allowed: true,
@@ -2150,6 +2181,7 @@ impl TerminalView {
             editor_handoff_interrupt_seq: None,
             remote_completion_inflight: false,
             remote_completion_notice: None,
+            late_tab: None,
             reverse_search: None,
             integration_notice: None,
             integration_notice_shown: false,
@@ -5876,16 +5908,116 @@ impl TerminalView {
         } else {
             None
         };
-        let line = self.cmd.text();
-        let cursor = self.cmd.cursor();
-        let comp = match &share_cwd {
-            Some(share) => super::completion::complete_foreign(&line, cursor, share),
-            None => super::completion::complete(
-                &line,
-                cursor,
-                cwd.as_deref(),
-                self.shell_program().as_deref(),
-            ),
+        if self.tab_is_out() {
+            return;
+        }
+        let tab = TabPress {
+            line: self.cmd.text(),
+            cursor: self.cmd.cursor(),
+            forward,
+            cwd,
+            share_cwd,
+        };
+        let look = {
+            let (tab, shell) = (tab.clone(), self.shell_program());
+            move || {
+                completion::Looked::by(|| match &tab.share_cwd {
+                    Some(share) => completion::complete_foreign(&tab.line, tab.cursor, share),
+                    None => completion::complete(
+                        &tab.line,
+                        tab.cursor,
+                        tab.cwd.as_deref(),
+                        shell.as_deref(),
+                    ),
+                })
+            }
+        };
+        let (to, from) = smol::channel::unbounded();
+        let looked = if tab.cwd.is_none() && tab.share_cwd.is_none() {
+            // Nothing of this machine's disk is asked for.
+            Some(look())
+        } else if !local_fs::ask(&local_fs::LISTINGS, to.clone(), look.clone()) {
+            Some(completion::Looked::default())
+        } else {
+            local_fs::wait(&from, std::time::Instant::now() + local_fs::patience())
+        };
+        if let Some(looked) = looked {
+            self.finish_tab(tab, looked.settled().map_err(Some), cx);
+            return;
+        }
+        let waiting = cx.spawn({
+            let tab = tab.clone();
+            async move |this, cx| {
+                let again = || local_fs::ask(&local_fs::LISTINGS, to.clone(), look.clone());
+                let looked = completion::outlast(from, again).await;
+                let _ = this.update(cx, |view, cx| view.finish_late_tab(tab, looked, cx));
+            }
+        });
+        self.late_tab = Some((tab, waiting));
+        cx.notify();
+    }
+
+    /// Whether the line is as it was for a Tab that is still to be answered.
+    fn tab_is_out(&self) -> bool {
+        (self.late_tab.as_ref()).is_some_and(|(tab, _)| tab.is_on(&self.cmd))
+    }
+
+    /// Uses an answer the disk took its time over, if the line still waits for
+    /// it: what it says to insert belongs at one place in one line.
+    fn finish_late_tab(
+        &mut self,
+        tab: TabPress,
+        looked: Result<Option<completion::Completion>, Option<std::path::PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.late_tab = None;
+        // The pill comes down, whatever becomes of the answer.
+        cx.notify();
+        let gone = self
+            .link_inactive_reason(cx)
+            .or_else(|| self.input_inactive_reason())
+            .or_else(|| (!tab.is_on(&self.cmd)).then_some("the line has moved on"))
+            .or_else(|| {
+                (self.completion.is_some() || self.reverse_search.is_some())
+                    .then_some("another menu is open")
+            });
+        if let Some(reason) = gone {
+            log::debug!(
+                target: "tty7::completion",
+                "dropping a late listing for {:?}: {reason}", tab.line
+            );
+            return;
+        }
+        self.finish_tab(tab, looked, cx);
+    }
+
+    fn finish_tab(
+        &mut self,
+        tab: TabPress,
+        looked: Result<Option<completion::Completion>, Option<std::path::PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
+        let TabPress {
+            line,
+            cursor,
+            forward,
+            cwd,
+            share_cwd,
+        } = tab;
+        let comp = match looked {
+            Ok(comp) => comp,
+            // Not a line for the shell either: it would list the same
+            // directory, and hang there with the line in its hands.
+            Err(dir) => {
+                let dir = dir.or(share_cwd).or(cwd).unwrap_or_default();
+                log::warn!("{} does not answer: nothing to complete", dir.display());
+                self.remote_completion_notice = Some(t_fmt(
+                    L10nKey::CompletionDirUnanswered,
+                    &[("dir", &dir.display().to_string())],
+                ));
+                cx.notify();
+                return;
+            }
         };
         let Some(comp) = comp else {
             if self.spawn_remote_path_completion(&line, cursor, forward, cx) {
@@ -5923,10 +6055,17 @@ impl TerminalView {
             let script = pending.script;
             let cwd = cwd.clone();
             cx.spawn(async move |this, cx| {
-                let results = cx
-                    .background_executor()
-                    .spawn(async move { super::generator::run(&script, &cwd) })
-                    .await;
+                // A shell cannot be started in a directory that does not
+                // answer, and trying to holds the thread it is tried on.
+                let (to, from) = smol::channel::bounded(1);
+                local_fs::ask(&local_fs::GENERATORS, to, move || {
+                    match local_fs::read(&cwd) {
+                        Some(_reading) => super::generator::run(&script, &cwd),
+                        None => Vec::new(),
+                    }
+                });
+                let overdue = std::time::Instant::now() + completion::GENERATOR_OVERDUE;
+                let results = local_fs::next(&from, overdue).await.unwrap_or_default();
                 let _ = this.update(cx, |view, cx| {
                     view.completion_merge(generation, results, cx);
                 });
@@ -6801,7 +6940,7 @@ impl TerminalView {
             return false;
         }
         let include_loopback = self.can_forward_loopback(cx);
-        match self.resolve_link_at(col, row, true, include_loopback, cx) {
+        match self.resolve_link_now(col, row, include_loopback, cx) {
             LinkAt::Found(LinkTarget::Url(url), ..) => self.open_url(&url, window, cx),
             LinkAt::Found(
                 LinkTarget::File {
@@ -6835,7 +6974,7 @@ impl TerminalView {
             return;
         }
         let include_loopback = self.can_forward_loopback(cx);
-        self.menu_link = match self.resolve_link_at(col, row, true, include_loopback, cx) {
+        self.menu_link = match self.resolve_link_now(col, row, include_loopback, cx) {
             LinkAt::Found(target @ LinkTarget::File { .. }, ..) => Some(target),
             _ => None,
         };
@@ -7304,6 +7443,39 @@ impl TerminalView {
         }
     }
 
+    /// [`Self::resolve_link_at`] for a click, which is about what is on the
+    /// disk as it lands and not when the pointer got there. This machine's
+    /// disk is given [`local_fs::patience`] to say; what it said before stands
+    /// after that.
+    fn resolve_link_now(
+        &mut self,
+        col: usize,
+        row: usize,
+        include_loopback: bool,
+        cx: &mut Context<Self>,
+    ) -> LinkAt {
+        let until = std::time::Instant::now() + local_fs::patience();
+        let mut news = false;
+        let found = loop {
+            self.link_probes.insist(true);
+            let found = self.resolve_link_at(col, row, true, include_loopback, cx);
+            if !self.link_probes.insist(false) {
+                break found;
+            }
+            let answer = (self.link_answers.as_ref())
+                .filter(|_| self.link_probes.is_waiting())
+                .and_then(|answers| local_fs::wait(&answers.from, until));
+            match answer {
+                Some(answer) => news |= self.file_link_answers(Some(answer)),
+                None => break self.resolve_link_at(col, row, true, include_loopback, cx),
+            }
+        };
+        if news {
+            self.recompute_link_hover(cx);
+        }
+        found
+    }
+
     fn resolve_link_line(
         &mut self,
         line: GridLink,
@@ -7385,7 +7557,7 @@ impl TerminalView {
         let mut pending = false;
         let found = look(&mut |path, require_file| {
             let answer = match local {
-                true => super::search::local_probe(path, require_file),
+                true => probes.probe_here(path, require_file),
                 false => probes.probe(path, require_file),
             };
             pending |= matches!(answer, super::search::Probe::Unknown);
@@ -7567,6 +7739,11 @@ impl TerminalView {
     /// have been resting on the link the whole time it took.
     fn flush_link_probes(&mut self, cx: &mut Context<Self>) {
         if self.host_id.is_local() {
+            for path in self.link_probes.take_wanted() {
+                if !local_fs::ask_about(&path, self.link_answers(cx)) {
+                    self.link_probes.not_asked(&path);
+                }
+            }
             return;
         }
         // The host comes first: `take_wanted` moves the paths into the
@@ -7605,6 +7782,45 @@ impl TerminalView {
                 }
             },
         );
+    }
+
+    /// Where this machine's disk is to send what it says about a path.
+    fn link_answers(&mut self, cx: &mut Context<Self>) -> &local_fs::Inbox {
+        let answers = self.link_answers.get_or_insert_with(|| {
+            let (to, from, rings) = local_fs::Inbox::new();
+            let filing = cx.spawn(async move |this, cx| {
+                while rings.recv().await.is_ok() {
+                    let filed = this.update(cx, |view, cx| {
+                        if view.file_link_answers(None) {
+                            view.recompute_link_hover(cx);
+                        }
+                    });
+                    if filed.is_err() {
+                        return;
+                    }
+                }
+            });
+            LinkAnswers {
+                to,
+                from,
+                _filing: filing,
+            }
+        });
+        &answers.to
+    }
+
+    /// Files `first` and whatever else has arrived. Says whether any of it is
+    /// news.
+    fn file_link_answers(&mut self, first: Option<local_fs::LinkAnswer>) -> bool {
+        let mut answers: Vec<_> = first.into_iter().collect();
+        if let Some(arrived) = &self.link_answers {
+            answers.extend(std::iter::from_fn(|| arrived.from.try_recv().ok()));
+        }
+        // They are about this machine, and the pane may have moved to another
+        // since it asked.
+        self.link_probes
+            .is_about(crate::ui::host_ops::HostId::LOCAL)
+            && self.link_probes.land(answers)
     }
 
     fn render_input_bar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -8149,15 +8365,18 @@ impl TerminalView {
             .child(text)
     }
 
-    /// What the remote-completion pill should say right now, if anything:
-    /// the listing's failure once it has one, "listing…" while it runs, and
+    /// What the completion pill should say right now, if anything: the
+    /// listing's failure once it has one, "listing…" while it runs, and
     /// nothing at all the rest of the time (#585).
     fn remote_completion_notice_text(&self) -> Option<String> {
         if let Some(notice) = &self.remote_completion_notice {
             return Some(notice.clone());
         }
-        self.remote_completion_inflight
-            .then(|| t(L10nKey::CompletionListingRemote).to_string())
+        if self.remote_completion_inflight {
+            return Some(t(L10nKey::CompletionListingRemote).to_string());
+        }
+        self.tab_is_out()
+            .then(|| t(L10nKey::CompletionListing).to_string())
     }
 
     fn render_remote_completion_notice(
@@ -11725,6 +11944,27 @@ mod gpui_tests {
         (window, daemon_side)
     }
 
+    /// A hover over a path on this machine, once the disk has answered for it.
+    fn hover_answered(
+        view: &mut TerminalView,
+        col: usize,
+        row: usize,
+        armed: bool,
+        cx: &mut Context<TerminalView>,
+    ) -> bool {
+        view.hover_link_at(col, row, armed, cx);
+        while view.link_probes.is_waiting() {
+            let from = view.link_answers.as_ref().unwrap().from.clone();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let answer = local_fs::wait(&from, until);
+            assert!(answer.is_some(), "the disk answers");
+            if view.file_link_answers(answer) {
+                view.recompute_link_hover(cx);
+            }
+        }
+        view.hovered_link.is_some()
+    }
+
     /// The same pane, but hung under a `gpui_component::Root` the way the real
     /// window hangs it.
     ///
@@ -12670,7 +12910,7 @@ mod gpui_tests {
             .update(cx, |view, _, cx| {
                 assert_eq!(view.cwd().as_deref(), Some(dir.as_path()));
                 assert!(
-                    view.hover_link_at(7, 0, true, cx),
+                    hover_answered(view, 7, 0, true, cx),
                     "the file is right there under the pane's directory"
                 );
                 assert!(
@@ -12688,17 +12928,17 @@ mod gpui_tests {
 
                 let gone = "ready (scratchpad/notes.md) and (".len();
                 assert!(
-                    !view.hover_link_at(gone, 0, true, cx),
+                    !hover_answered(view, gone, 0, true, cx),
                     "nothing underlines for a name that is not on disk"
                 );
-                match view.resolve_link_at(gone, 0, true, false, cx) {
+                match view.resolve_link_now(gone, 0, false, cx) {
                     LinkAt::Unresolved { candidate, pending } => {
                         assert_eq!(candidate.path, "scratchpad/gone.md");
                         assert!(
                             candidate.looks_like_a_path(view.link_path_style()),
                             "so the click reports it instead of staying silent"
                         );
-                        assert!(!pending, "a local pane answers on the spot");
+                        assert!(!pending, "this machine's disk has answered");
                     }
                     _ => panic!("expected an unresolved path-shaped candidate"),
                 }
@@ -13056,7 +13296,7 @@ mod gpui_tests {
                 // Row 0 holds `see a/bb/ccc/dddd/n`, row 1 the rest.
                 for (col, row, where_) in [(6, 0, "before the seam"), (2, 1, "after it")] {
                     assert!(
-                        view.hover_link_at(col, row, true, cx),
+                        hover_answered(view, col, row, true, cx),
                         "the wrapped path is a link from {where_}"
                     );
                     let link = view.hovered_link.as_ref().expect("a span");
@@ -13106,7 +13346,7 @@ mod gpui_tests {
                 assert!(!view.cell_is_blank(5, 0), "the spacer belongs to the glyph");
                 for col in [4, 5] {
                     assert!(
-                        view.hover_link_at(col, 0, true, cx),
+                        hover_answered(view, col, 0, true, cx),
                         "column {col} of the same character is the same link"
                     );
                 }
@@ -13150,7 +13390,7 @@ mod gpui_tests {
                     "nothing is pointed out over somebody else's window"
                 );
                 assert!(
-                    view.hover_link_at(6, 0, true, cx),
+                    hover_answered(view, 6, 0, true, cx),
                     "asking for tty7's reading of the screen still gets it"
                 );
             })
@@ -20966,5 +21206,506 @@ mod prompt_handover_tests {
             "",
             "the pane beside it never saw the press, so it hears nothing"
         );
+    }
+}
+
+/// A pane over a network mount whose server is gone: what is asked of it does
+/// not come back until the mount does.
+#[cfg(test)]
+mod dead_mount_tests {
+    use super::*;
+    use crate::daemon::protocol::{ClientMsg, DaemonMsg};
+    use crate::daemon::transport::Stream;
+    use crate::terminal::local_fs::dead::Mount;
+    use gpui::{TestAppContext, WindowHandle};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// A directory of its own with `notes.md` in it, gone with the test.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(what: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tty7-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("notes.md"), b"# notes").unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NOTES: usize = 4;
+    const LATER: usize = 13;
+
+    /// A pane at its prompt in `cwd`, with two names on its first row.
+    fn pane(cx: &mut TestAppContext, cwd: &Path) -> (WindowHandle<TerminalView>, Stream) {
+        crate::core::config::pin_test_config_dir();
+        cx.executor().allow_parking();
+        let (client_side, mut daemon) = test_stream_pair();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Config::default());
+        });
+        let window = cx.add_window(|window, cx| {
+            let terminal = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24))
+                .expect("link-backed terminal");
+            TerminalView::with_terminal(terminal, 1, window, cx)
+        });
+        for msg in [
+            DaemonMsg::Cwd(cwd.to_path_buf()),
+            DaemonMsg::Output(b"see notes.md later.md\r\n".to_vec()),
+            DaemonMsg::Prompt {
+                active: true,
+                at_prompt: true,
+                last_exit: None,
+            },
+        ] {
+            msg.encode(&mut daemon).unwrap();
+        }
+        until(cx, &window, "the pane to be at its prompt", |view| {
+            view.input_active()
+                && view.cwd().is_some()
+                && view.terminal.term.lock().grid()[Line(0)][Column(LATER)].c == 'l'
+        });
+        (window, daemon)
+    }
+
+    fn until(
+        cx: &mut TestAppContext,
+        window: &WindowHandle<TerminalView>,
+        what: &str,
+        so: impl Fn(&TerminalView) -> bool,
+    ) {
+        for _ in 0..4000 {
+            cx.run_until_parked();
+            if window.update(cx, |view, _, _| so(view)).unwrap() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("waited too long for {what}");
+    }
+
+    fn eventually(what: &str, so: impl Fn() -> bool) {
+        for _ in 0..4000 {
+            if so() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("waited too long for {what}");
+    }
+
+    /// Lets what is known about a path on this machine get old.
+    fn a_while() {
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
+    fn tab(cx: &mut TestAppContext, window: &WindowHandle<TerminalView>, line: &str) {
+        window
+            .update(cx, |view, _, cx| {
+                view.cmd.set(line);
+                view.tab_pressed(true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn line(cx: &mut TestAppContext, window: &WindowHandle<TerminalView>) -> String {
+        window.update(cx, |view, _, _| view.cmd.text()).unwrap()
+    }
+
+    fn pill(cx: &mut TestAppContext, window: &WindowHandle<TerminalView>) -> Option<String> {
+        window
+            .update(cx, |view, _, _| view.remote_completion_notice_text())
+            .unwrap()
+    }
+
+    /// What the pane has sent to its shell.
+    fn sent(daemon: &mut Stream) -> Vec<u8> {
+        daemon
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let mut out = Vec::new();
+        while let Ok(msg) = ClientMsg::read(daemon) {
+            if let ClientMsg::Input(bytes) = msg {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        out
+    }
+
+    fn first_on_path() -> PathBuf {
+        let path = std::env::var_os("PATH").expect("a PATH");
+        std::env::split_paths(&path).next().expect("a directory")
+    }
+
+    type Act = fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>);
+
+    #[gpui::test]
+    fn nothing_at_the_prompt_or_under_the_pointer_holds_the_window_up(cx: &mut TestAppContext) {
+        let acts: [(&str, Act); 6] = [
+            ("a hover", |view, _, cx| {
+                view.hover_link_at(NOTES, 0, false, cx);
+            }),
+            ("a click", |view, window, cx| {
+                view.open_link_at(NOTES, 0, window, cx);
+            }),
+            ("a right click", |view, _, cx| {
+                view.record_menu_link(NOTES, 0, cx);
+            }),
+            ("Tab after a path", |view, _, cx| {
+                view.cmd.set("cat no");
+                view.tab_pressed(true, cx);
+            }),
+            ("Tab after a command", |view, _, cx| {
+                view.cmd.set("ech");
+                view.tab_pressed(true, cx);
+            }),
+            (
+                "Tab after a word the shell is asked about",
+                |view, _, cx| {
+                    view.cmd.set("git tag ");
+                    view.tab_pressed(true, cx);
+                },
+            ),
+        ];
+        let dir = Dir::new("dead-window");
+        let mut held_up = Vec::new();
+        for (what, act) in acts {
+            let (window, _daemon) = pane(cx, &dir.0);
+            let mount = Mount::at(&dir.0, Duration::from_millis(20));
+            let on_path = Mount::at(first_on_path(), Duration::from_millis(20));
+            let before = mount.held_the_window();
+            window.update(cx, act).unwrap();
+            cx.run_until_parked();
+            if mount.held_the_window() > before {
+                held_up.push(what);
+            }
+            drop((mount, on_path));
+        }
+        assert!(held_up.is_empty(), "the window waited for {held_up:?}");
+    }
+
+    #[gpui::test]
+    fn an_underline_comes_when_the_disk_answers(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-hover");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        window
+            .update(cx, |view, _, cx| {
+                for col in NOTES..NOTES + 4 {
+                    assert!(!view.hover_link_at(col, 0, false, cx));
+                }
+            })
+            .unwrap();
+        eventually("the question", || mount.threads() == 1);
+        assert_eq!(mount.asked(), 1, "once, however far the pointer goes");
+
+        drop(mount);
+        until(cx, &window, "the underline, under a pointer at rest", |v| {
+            v.hovered_link.is_some()
+        });
+    }
+
+    #[gpui::test]
+    fn an_underline_stays_on_while_its_path_is_asked_about_again(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-again");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let hover = |cx: &mut TestAppContext, col| {
+            window
+                .update(cx, |view, _, cx| view.hover_link_at(col, 0, false, cx))
+                .unwrap()
+        };
+        hover(cx, NOTES);
+        until(cx, &window, "the underline", |v| v.hovered_link.is_some());
+
+        a_while();
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        assert!(hover(cx, NOTES + 1), "it does not go out for the asking");
+        eventually("the question", || mount.asked() == 1);
+        std::fs::remove_file(dir.0.join("notes.md")).unwrap();
+        drop(mount);
+        until(cx, &window, "it to go out with the file", |v| {
+            v.hovered_link.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn a_click_goes_by_what_is_there_when_it_lands(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-click");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let menu = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.record_menu_link(LATER, 0, cx);
+                    view.menu_link_path().map(Path::to_path_buf)
+                })
+                .unwrap()
+        };
+        assert_eq!(menu(cx), None, "not there yet");
+
+        let file = dir.0.join("later.md");
+        std::fs::write(&file, b"now").unwrap();
+        a_while();
+        assert_eq!(menu(cx), Some(file.clone()));
+        assert!(
+            window
+                .update(cx, |view, _, cx| view.hover_link_at(LATER, 0, false, cx))
+                .unwrap(),
+            "and the pointer knows as much"
+        );
+
+        a_while();
+        let mount = Mount::at(&dir.0, Duration::from_millis(20));
+        assert_eq!(menu(cx), Some(file.clone()), "what was known has to do");
+        drop(mount);
+        until(cx, &window, "the answer that was owed", |view| {
+            !view.link_probes.is_waiting()
+        });
+
+        std::fs::remove_file(&file).unwrap();
+        a_while();
+        let clicked = std::time::Instant::now();
+        assert_eq!(menu(cx), None, "gone again");
+        assert!(
+            clicked.elapsed() < local_fs::patience() / 2,
+            "an answer ends the wait for it"
+        );
+    }
+
+    #[gpui::test]
+    fn a_click_without_an_answer_accuses_nobody(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-silent-click");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let _mount = Mount::at(&dir.0, Duration::from_millis(20));
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.open_link_at(LATER, 0, window, cx));
+                assert!(matches!(
+                    view.resolve_link_now(LATER, 0, false, cx),
+                    LinkAt::Unresolved { pending: true, .. }
+                ));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_path_there_was_no_room_to_ask_about_is_asked_about_later(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-room");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let gone = Mount::at("/dead-room", Duration::ZERO);
+        let (to, answers, _rings) = local_fs::Inbox::new();
+        let taken = (0..)
+            .map(|i| PathBuf::from(format!("/dead-room/{i}/a")))
+            .take_while(|path| local_fs::ask_about(path, &to))
+            .count();
+        let hover = |cx: &mut TestAppContext, col| {
+            window
+                .update(cx, |view, _, cx| view.hover_link_at(col, 0, false, cx))
+                .unwrap()
+        };
+        assert!(!hover(cx, NOTES));
+
+        drop(gone);
+        eventually("all of them", || answers.len() == taken);
+        eventually("room", || local_fs::ask_about(&dir.0, &to));
+        hover(cx, NOTES + 1);
+        until(cx, &window, "the underline", |v| v.hovered_link.is_some());
+    }
+
+    #[gpui::test]
+    fn an_answer_about_this_machine_is_not_kept_for_another(cx: &mut TestAppContext) {
+        use super::super::search::Probe;
+        let dir = Dir::new("dead-host");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        let far = crate::ui::host_ops::HostId::from_connection_key("ssh-direct:me@box:22");
+        window
+            .update(cx, |view, _, cx| {
+                view.hover_link_at(NOTES, 0, false, cx);
+                view.host_id = far;
+                view.link_probes.retarget(far);
+            })
+            .unwrap();
+        eventually("the question", || mount.threads() == 1);
+        drop(mount);
+        let answers = window
+            .update(cx, |view, _, _| {
+                view.link_answers.as_ref().unwrap().from.clone()
+            })
+            .unwrap();
+        eventually("the answer", || !answers.is_empty());
+        until(cx, &window, "it to be read", |_| answers.is_empty());
+        window
+            .update(cx, |view, _, _| {
+                let notes = dir.0.join("notes.md");
+                assert_eq!(view.link_probes.probe(&notes, false), Probe::Unknown);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_late_answer_completes_a_line_that_waited_for_it(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-tab");
+        let (window, mut daemon) = pane(cx, &dir.0);
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        tab(cx, &window, "cat no");
+        assert_eq!(pill(cx, &window).as_deref(), Some("listing…"));
+        eventually("the question", || mount.asked() == 1);
+        tab(cx, &window, "cat no");
+        assert_eq!(mount.asked(), 1, "a second Tab waits for the same answer");
+
+        drop(mount);
+        until(cx, &window, "the completion", |view| {
+            view.cmd.text().starts_with("cat notes.md")
+        });
+        assert_eq!(pill(cx, &window), None);
+        assert!(sent(&mut daemon).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_late_answer_is_no_use_to_a_line_that_moved_on(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-typed-on");
+        let (window, mut daemon) = pane(cx, &dir.0);
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        tab(cx, &window, "cat no");
+        window
+            .update(cx, |view, _, cx| view.commit_text("x", cx))
+            .unwrap();
+        assert_eq!(line(cx, &window), "cat nox");
+        assert_eq!(pill(cx, &window), None, "nor is it announced any more");
+
+        drop(mount);
+        until(cx, &window, "the answer", |view| view.late_tab.is_none());
+        assert_eq!(line(cx, &window), "cat nox");
+        assert!(
+            window
+                .update(cx, |view, _, _| view.completion.is_none())
+                .unwrap()
+        );
+        assert!(sent(&mut daemon).is_empty());
+    }
+
+    /// Neither the shell's own line nor the search over the prompt is a place
+    /// for what a Tab found.
+    #[gpui::test]
+    fn a_late_answer_leaves_a_line_in_other_hands_alone(cx: &mut TestAppContext) {
+        let taken: [Act; 2] = [
+            |view, _, _| view.editor_handoff = Some(view.terminal.prompt_cycle()),
+            |view, window, cx| {
+                let search = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("ctrl-r").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                view.on_key_down(&search, window, cx);
+                assert!(view.reverse_search.is_some());
+            },
+        ];
+        let dir = Dir::new("dead-taken");
+        for take in taken {
+            let (window, mut daemon) = pane(cx, &dir.0);
+            let mount = Mount::at(&dir.0, Duration::ZERO);
+            tab(cx, &window, "cat no");
+            window.update(cx, take).unwrap();
+            drop(mount);
+            until(cx, &window, "the answer", |view| view.late_tab.is_none());
+            assert_eq!(line(cx, &window), "cat no");
+            assert!(sent(&mut daemon).is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn a_directory_that_does_not_answer_is_named_and_left_alone(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-named");
+        let (window, mut daemon) = pane(cx, &dir.0);
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        let named = format!(
+            "{} does not answer, so nothing was completed",
+            dir.0.display()
+        );
+        tab(cx, &window, "cat no");
+        until(cx, &window, "the notice", |view| {
+            view.remote_completion_notice.is_some()
+        });
+        assert_eq!(pill(cx, &window).as_deref(), Some(named.as_str()));
+
+        window
+            .update(cx, |view, _, _| view.remote_completion_notice = None)
+            .unwrap();
+        tab(cx, &window, "cat not");
+        until(cx, &window, "the notice again", |view| {
+            view.remote_completion_notice.is_some()
+        });
+        assert_eq!(mount.asked(), 1, "it has not been asked again");
+        assert_eq!(mount.threads(), 1);
+        assert_eq!(line(cx, &window), "cat not", "the line stays here");
+        assert!(sent(&mut daemon).is_empty());
+
+        drop(mount);
+        eventually("the mount to be back", || {
+            local_fs::read(&dir.0.join("sub")).is_some()
+        });
+        tab(cx, &window, "cat not");
+        until(cx, &window, "the completion", |view| {
+            view.cmd.text().starts_with("cat notes.md")
+        });
+    }
+
+    #[gpui::test]
+    fn a_dead_directory_on_path_costs_only_its_own_commands(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-path");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let _mount = Mount::at(first_on_path(), Duration::ZERO);
+        tab(cx, &window, "ech");
+        until(cx, &window, "echo", |view| {
+            view.cmd.text().starts_with("echo")
+                || (view.completion.as_ref())
+                    .is_some_and(|menu| menu.all.iter().any(|c| c.text == "echo"))
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_link_to_a_dead_mount_costs_nothing_else_in_its_directory(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-entry");
+        let nas = dir.0.join("nas");
+        std::os::unix::fs::symlink(&dir.0, &nas).unwrap();
+        let (window, _daemon) = pane(cx, &dir.0);
+        let _mount = Mount::at(&nas, Duration::ZERO);
+        tab(cx, &window, "cat n");
+        until(cx, &window, "the menu", |view| view.completion.is_some());
+        let offered = window
+            .update(cx, |view, _, _| {
+                let menu = view.completion.as_ref().unwrap();
+                (menu.all.iter())
+                    .map(|c| (c.text.clone(), c.is_dir()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(offered, [("nas".into(), true), ("notes.md".into(), false)]);
+    }
+
+    #[gpui::test]
+    fn a_menu_does_not_wait_for_ever_for_a_generator(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-generator");
+        let (window, _daemon) = pane(cx, &dir.0);
+        let mount = Mount::at(&dir.0, Duration::ZERO);
+        let before = mount.held_the_window();
+        tab(cx, &window, "git tag ");
+        until(cx, &window, "the menu", |view| view.completion.is_some());
+        until(cx, &window, "the generator", |_| mount.threads() == 1);
+        until(cx, &window, "the menu to give up on it", |view| {
+            view.completion.is_none()
+        });
+        assert_eq!(mount.threads(), 1, "it is still where it was");
+        assert_eq!(mount.held_the_window(), before);
     }
 }

@@ -1,8 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use smol::channel::Receiver;
 
 use crate::core::shell_quote::{Quoting, unquote_word};
 
+use super::local_fs::{self, LOOK_AGAIN_AFTER};
 use super::signature::{self, Arg, CmdNode, Signature};
 
 struct WordCand {
@@ -53,6 +57,69 @@ pub struct Completion {
     pub candidates: Vec<Candidate>,
     pub pending: Vec<PendingGenerator>,
 }
+
+/// What one look at the disk for a Tab came to.
+#[derive(Debug, Default)]
+pub(super) struct Looked {
+    found: Option<Completion>,
+    /// A directory that was not read because it does not answer.
+    left_out: Option<PathBuf>,
+}
+
+impl Looked {
+    pub fn by(look: impl FnOnce() -> Option<Completion>) -> Self {
+        let (found, left_out) = local_fs::noting_what_is_left_out(look);
+        Self { found, left_out }
+    }
+
+    /// What there is to offer. The directory, if there is nothing and one of
+    /// them did not answer: that is not the same as there being nothing in it.
+    pub fn settled(self) -> Result<Option<Completion>, PathBuf> {
+        match (self.found, self.left_out) {
+            (None, Some(dir)) => Err(dir),
+            (found, _) => Ok(found),
+        }
+    }
+}
+
+/// How long a Tab waits for a directory. A big one on a slow mount takes
+/// seconds and is worth them; one that takes longer than this is not coming.
+const GIVE_UP_AFTER: Duration = match cfg!(test) {
+    true => Duration::from_millis(1500),
+    false => Duration::from_secs(10),
+};
+
+/// What a look that is out comes to in the end, or the directory it is stuck
+/// in, as far as that is known.
+///
+/// `again` looks once more, and is called whenever nothing has come back for
+/// [`LOOK_AGAIN_AFTER`]. By then the place the others are stuck in is left out, so
+/// a dead directory on `PATH`, or a link to one among the names, costs the
+/// menu that one entry and not all the others.
+pub(super) async fn outlast(
+    from: Receiver<Looked>,
+    again: impl Fn() -> bool,
+) -> Result<Option<Completion>, Option<PathBuf>> {
+    let give_up = Instant::now() + GIVE_UP_AFTER;
+    let (mut looks, mut left_out) = (1, None);
+    while looks > 0 {
+        let until = give_up.min(Instant::now() + LOOK_AGAIN_AFTER);
+        match local_fs::next(&from, until).await.map(Looked::settled) {
+            Some(Ok(found)) => return Ok(found),
+            Some(Err(dir)) => {
+                looks -= 1;
+                left_out = Some(dir);
+            }
+            None if Instant::now() >= give_up => break,
+            None => looks += usize::from(again()),
+        }
+    }
+    Err(left_out)
+}
+
+/// How long the menu says that a generator is still at work. The generator is
+/// stopped long before that, but not if it cannot even be started.
+pub(super) const GENERATOR_OVERDUE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingGenerator {
@@ -255,6 +322,9 @@ fn complete_command(word: &str, local: bool) -> Vec<WordCand> {
     }
     if let Some(path) = std::env::var_os("PATH").filter(|_| local) {
         for dir in std::env::split_paths(&path) {
+            let Some(_reading) = local_fs::read(&dir) else {
+                continue;
+            };
             let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -424,6 +494,9 @@ fn complete_path(word: &str, cwd: &Path, dirs_only: bool, quoting: Quoting) -> V
     };
     let base = resolve_dir(dir_part, cwd);
 
+    let Some(_reading) = local_fs::read(&base) else {
+        return Vec::new();
+    };
     let Ok(rd) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
@@ -436,9 +509,14 @@ fn complete_path(word: &str, cwd: &Path, dirs_only: bool, quoting: Quoting) -> V
         if !name.starts_with(prefix) {
             continue;
         }
-        let is_dir = entry
-            .file_type()
-            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
+        let is_dir = entry.file_type().is_ok_and(|t| {
+            // A link to a mount that does not answer leads to a directory, as
+            // far as anyone can tell.
+            let Some(_reading) = local_fs::read(&entry.path()) else {
+                return true;
+            };
+            t.is_dir() || (t.is_symlink() && entry.path().is_dir())
+        });
         if dirs_only && !is_dir {
             continue;
         }

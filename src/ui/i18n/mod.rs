@@ -1865,6 +1865,8 @@ l10n_keys! {
     PaletteTryDifferentSearch,
     CompletionListingRemote,
     CompletionRemoteListingFailed,
+    CompletionListing,
+    CompletionDirUnanswered,
     CmdUpdateLocalServer,
     CmdUpdateLocalServerSubtitle,
     CmdUpdateRemoteServer,

@@ -2484,6 +2484,8 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::PaletteTryDifferentSearch => "Попробуйте изменить запрос.",
         L10nKey::CompletionListingRemote => "чтение удалённого списка…",
         L10nKey::CompletionRemoteListingFailed => "не удалось прочитать удалённый список: {error}",
+        L10nKey::CompletionListing => "чтение списка…",
+        L10nKey::CompletionDirUnanswered => "{dir} не отвечает, дополнить не удалось",
         L10nKey::CmdUpdateLocalServer => "Обновить сервер tty7 здесь…",
         L10nKey::CmdUpdateLocalServerSubtitle => "перезапустить с версией этого приложения",
         L10nKey::CmdUpdateRemoteServer => "Обновить сервер tty7 на «{machine}»…",
