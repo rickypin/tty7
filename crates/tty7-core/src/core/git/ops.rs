@@ -655,6 +655,84 @@ fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
+/// A row of the table fetch and push print, one per ref they moved:
+/// `   61bbb7a..47f9864  main -> origin/main`, ` * [new branch]  dev -> dev`.
+/// The rows of refs they did not move begin with `!`: see [`refused_ref`].
+fn is_ref_row(line: &str) -> bool {
+    let row = line.trim_start();
+    let row = row
+        .strip_prefix(['*', '+', '-', '=', 't'])
+        .map_or(row, str::trim_start);
+    let moved = |word: &str| {
+        word.contains("..") && word.bytes().all(|b| b == b'.' || b.is_ascii_hexdigit())
+    };
+    line.contains(" -> ")
+        && (row.starts_with('[')
+            || row.split(' ').next().is_some_and(moved)
+            || line.trim_end().ends_with("-> FETCH_HEAD"))
+}
+
+/// The row of a ref that was turned down, without its flag:
+/// `[rejected] main -> main (fetch first)`.
+fn refused_ref(line: &str) -> Option<String> {
+    let row = line.trim_start().strip_prefix("! [")?;
+    let words: Vec<&str> = row.split_whitespace().collect();
+    Some(format!("[{}", words.join(" ")))
+}
+
+/// The line that says why git failed, out of everything it printed.
+///
+/// Mostly that is the first one. Fetch, pull and push name the remote first
+/// though, and list the refs they moved, and only then come to what went wrong,
+/// with advice and warnings before it or after it. The line above the table is
+/// known by the table and not by its `To` or `From`, which git translates, and
+/// which can begin the sentence a hook has to say.
+fn reason(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.iter().enumerate().find_map(|(i, line)| {
+        let refused = refused_ref(line);
+        if refused.is_some() {
+            return refused;
+        }
+        let heads_a_table = lines
+            .get(i + 1)
+            .is_some_and(|next| is_ref_row(next) || refused_ref(next).is_some());
+        let said = line.trim();
+        let aside = [
+            "hint:",
+            "warning:",
+            "Warning:",
+            "Auto-merging ",
+            "Updating ",
+        ]
+        .iter()
+        .any(|prefix| said.starts_with(prefix));
+        (!heads_a_table && !aside && !is_ref_row(line)).then(|| said.to_string())
+    })
+}
+
+/// The one line for the notification about a git that ran and failed.
+fn failure_message(op: &GitOp, kind: GitOpErrorKind, stderr: &str, stdout: &str) -> String {
+    match reason(stderr) {
+        // What the row says in git's shorthand. Both mean the same to somebody
+        // who has yet to pull.
+        Some(row)
+            if matches!(op, GitOp::Push { .. })
+                && row.starts_with("[rejected]")
+                && (row.ends_with("(fetch first)") || row.ends_with("(non-fast-forward)")) =>
+        {
+            fallback_message(GitOpErrorKind::NonFastForward).to_string()
+        }
+        Some(line) => line,
+        // Told on stdout, under a status listing that begins with the branch.
+        None if kind == GitOpErrorKind::NothingToCommit => fallback_message(kind).to_string(),
+        None => reason(stdout)
+            .or_else(|| first_line(stderr).map(str::to_string))
+            .or_else(|| first_line(stdout).map(str::to_string))
+            .unwrap_or_else(|| fallback_message(kind).to_string()),
+    }
+}
+
 /// Run one operation to completion.
 ///
 /// Batches run in order and stop at the first non-zero exit: a half-applied
@@ -721,10 +799,7 @@ pub fn run_op(
             // while everything around it goes to stderr, so both are classified.
             let both = format!("{stderr}\n{stdout}");
             let kind = classify(&both, out.status);
-            let mut message = first_line(&stderr)
-                .or_else(|| first_line(&stdout))
-                .unwrap_or(fallback_message(kind))
-                .to_string();
+            let mut message = failure_message(op, kind, &stderr, &stdout);
             if total > 1 {
                 let batch_no = index + 1;
                 message.push_str(&format!(" (batch {batch_no} of {total})"));
@@ -1661,6 +1736,134 @@ mod tests {
         );
     }
 
+    // --- the line a failure is reported by ----------------------------------
+
+    fn push_op() -> GitOp {
+        GitOp::Push {
+            remote: "origin".into(),
+            local: "main".into(),
+            branch: "main".into(),
+            set_upstream: false,
+            force_with_lease: false,
+        }
+    }
+
+    fn said(op: &GitOp, stderr: &str, stdout: &str) -> String {
+        let kind = classify(&format!("{stderr}\n{stdout}"), Some(1));
+        failure_message(op, kind, stderr, stdout)
+    }
+
+    #[test]
+    fn a_push_that_is_refused_says_why_and_not_where_to() {
+        for (stderr, expected) in [
+            (
+                "To github.com:o/r.git\n \
+                 ! [rejected]        main -> main (fetch first)\n\
+                 error: failed to push some refs to 'github.com:o/r.git'\n\
+                 hint: Updates were rejected because the remote contains work",
+                "the remote has commits this branch does not",
+            ),
+            (
+                "To github.com:o/r.git\n \
+                 ! [rejected]        main -> main (non-fast-forward)\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "the remote has commits this branch does not",
+            ),
+            (
+                "To github.com:o/r.git\n \
+                 ! [rejected]        main -> main (stale info)\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "[rejected] main -> main (stale info)",
+            ),
+            // Another ref went through first.
+            (
+                "To /srv/my repos/r.git\n \
+                 * [new tag]         v2 -> v2\n \
+                 ! [remote rejected] main -> main (refusing to update checked out branch)\n\
+                 error: failed to push some refs to '/srv/my repos/r.git'",
+                "[remote rejected] main -> main (refusing to update checked out branch)",
+            ),
+        ] {
+            assert_eq!(said(&push_op(), stderr, ""), expected, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn what_a_hook_or_a_server_says_first_is_still_what_is_shown() {
+        for (stderr, expected) in [
+            (
+                "remote: error: GH006: Protected branch update failed for refs/heads/main.\n\
+                 remote: error: Changes must be made through a pull request.\n\
+                 To github.com:o/r.git\n \
+                 ! [remote rejected] main -> main (protected branch hook declined)\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "remote: error: GH006: Protected branch update failed for refs/heads/main.",
+            ),
+            (
+                "To push here, run the tests first\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "To push here, run the tests first",
+            ),
+            (
+                "Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\n\
+                 git@github.com: Permission denied (publickey).\n\
+                 fatal: Could not read from remote repository.",
+                "git@github.com: Permission denied (publickey).",
+            ),
+        ] {
+            assert_eq!(said(&push_op(), stderr, ""), expected, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn a_pull_that_stops_says_why_and_not_where_from() {
+        let pull = GitOp::Pull {
+            mode: PullMode::FfOnly,
+        };
+        let fetched = "From github.com:o/r\n   \
+                       61bbb7a..47f9864  main       -> origin/main\n \
+                       + 1111111...2222222 dev        -> origin/dev  (forced update)\n \
+                       * [new branch]      topic      -> origin/topic\n \
+                       - [deleted]         (none)     -> origin/gone\n";
+        assert_eq!(
+            said(
+                &pull,
+                &format!(
+                    "{fetched}hint: Diverging branches can't be fast-forwarded, you need to \
+                     either:\nhint: \nfatal: Not possible to fast-forward, aborting."
+                ),
+                "",
+            ),
+            "fatal: Not possible to fast-forward, aborting.",
+        );
+        assert_eq!(
+            said(
+                &pull,
+                fetched,
+                "Auto-merging f\nCONFLICT (content): Merge conflict in f\n\
+                 Automatic merge failed; fix conflicts and then commit the result.",
+            ),
+            "CONFLICT (content): Merge conflict in f",
+        );
+        assert_eq!(
+            said(&pull, fetched, ""),
+            "From github.com:o/r",
+            "with nothing better there, the first line will do",
+        );
+    }
+
+    #[test]
+    fn a_commit_with_nothing_in_it_does_not_answer_with_the_branch() {
+        assert_eq!(
+            said(
+                &commit("m"),
+                "",
+                "On branch main\nnothing to commit, working tree clean"
+            ),
+            "nothing to commit",
+        );
+    }
+
     // --- integration: a real repository in a temporary directory ------------
 
     struct TempRepo {
@@ -1712,6 +1915,58 @@ mod tests {
             .collect();
         lines.sort();
         lines
+    }
+
+    /// The two refusals people meet most, in the words of the git installed
+    /// here and not in ones copied from another.
+    #[test]
+    fn a_refused_push_and_a_diverged_pull_give_their_reason() {
+        let repo = TempRepo::new("refused");
+        let host = crate::host::local::LocalHost::new();
+        let host: &dyn Host = &*host;
+        let (far, here, other) = (
+            repo.dir.join("far.git"),
+            repo.dir.join("here"),
+            repo.dir.join("other"),
+        );
+        run(host, &repo.dir, &["init", "-q", "--bare", "far.git"]);
+        for dir in [&here, &other] {
+            std::fs::create_dir_all(dir).expect("a directory");
+            run(host, dir, &["init", "-q", "-b", "main"]);
+            assert!(pin_repo_config(dir));
+            let far = far.to_str().expect("a UTF-8 path");
+            run(host, dir, &["remote", "add", "origin", far]);
+        }
+        let commit_in = |dir: &Path, file: &str| {
+            std::fs::write(dir.join(file), file).expect("a file is written");
+            run(host, dir, &["add", "-A"]);
+            run(host, dir, &["commit", "-q", "-m", file]);
+        };
+        commit_in(&here, "first");
+        run(host, &here, &["push", "-q", "-u", "origin", "main"]);
+        run(host, &other, &["pull", "-q", "origin", "main"]);
+        commit_in(&other, "theirs");
+        run(host, &other, &["push", "-q", "origin", "main"]);
+        commit_in(&here, "ours");
+
+        let err = run_op(host, &here, &push_op(), &born()).expect_err("the push is refused");
+        assert_eq!(err.kind, GitOpErrorKind::NonFastForward);
+        assert_eq!(
+            err.message, "the remote has commits this branch does not",
+            "{}",
+            err.detail
+        );
+
+        let pull = GitOp::Pull {
+            mode: PullMode::FfOnly,
+        };
+        let err = run_op(host, &here, &pull, &born()).expect_err("the branches diverged");
+        assert!(
+            err.message.contains("Not possible to fast-forward"),
+            "{:?} out of {}",
+            err.message,
+            err.detail
+        );
     }
 
     #[test]
