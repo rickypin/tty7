@@ -346,12 +346,14 @@ fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Resu
         regular_file::refuse_special(src, &meta)?;
         return copy_file(host, src, dest, meta.len());
     }
-    if let Err(e) = host.create_dir(dest, true) {
+    let made = host.create_dir(dest, true);
+    let left = std::fs::read_dir(src).map(Iterator::peekable);
+    if let Err(e) = made {
         // One that cannot be read has something in it, for all that is known.
-        let more = std::fs::read_dir(src).map_or(true, |mut left| left.next().is_some());
+        let more = left.map_or(true, |mut left| left.peek().is_some());
         return Err(stopped(e, more));
     }
-    let mut left = std::fs::read_dir(src)?.peekable();
+    let mut left = left?;
     while let Some(entry) = left.next() {
         let entry = entry?;
         let name = entry.file_name();
