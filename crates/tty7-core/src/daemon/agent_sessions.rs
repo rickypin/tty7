@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
@@ -312,6 +312,37 @@ impl Drop for AgentSessionActivitySubscription {
     }
 }
 
+/// The row that a report is being taken for: the key it goes by, and its id
+/// where the report chose one.
+type ReportedRow = (AgentSessionDedupKey, Option<AgentSessionId>);
+
+/// Keeps other reports about the same row back until this one is through.
+struct Turn<'a> {
+    registry: &'a AgentSessionRegistry,
+    row: ReportedRow,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = self
+            .registry
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        turns.retain(|row| *row != self.row);
+        drop(turns);
+        self.registry.turn_over.notify_all();
+    }
+}
+
+/// What a report that may make a row works with.
+struct RowLock<'a> {
+    inner: MutexGuard<'a, Inner>,
+    /// The repository its `cwd` is in, if it does make one.
+    home: Option<String>,
+    turn: Turn<'a>,
+}
+
 pub struct AgentSessionRegistry {
     store: Arc<MachineStore>,
     ttl_ms: u64,
@@ -320,6 +351,9 @@ pub struct AgentSessionRegistry {
     clock: AgentSessionClock,
     decision_limits: AgentDecisionLimits,
     queue_dir: PathBuf,
+    /// Never taken with `inner` held.
+    turns: Mutex<Vec<ReportedRow>>,
+    turn_over: Condvar,
     inner: Mutex<Inner>,
 }
 
@@ -498,6 +532,8 @@ impl AgentSessionRegistry {
             clock,
             decision_limits,
             queue_dir,
+            turns: Mutex::default(),
+            turn_over: Condvar::new(),
             inner: Mutex::new(Inner {
                 rings: HashMap::new(),
                 tasks: HashMap::new(),
@@ -921,6 +957,73 @@ impl AgentSessionRegistry {
         inner.input_history.retain(|id, _| active.contains(id));
     }
 
+    /// The lock for a report that may make a row, and with it the repository
+    /// that `cwd` is in, for the place of a new row. `cwd` is `None` when the
+    /// report makes none, or says itself where that goes.
+    ///
+    /// The repository is read off a disk that may be slow, or gone, while every
+    /// other report, every answer, the sweep and a handoff want this lock. So it
+    /// is read without the lock, and only for a row that is not there; whether
+    /// it still is not is looked at again afterwards. Meanwhile the turn keeps
+    /// the other reports about the row back. An end among them would find
+    /// nothing to end, and then the start would make a row that never does.
+    fn lock_for_row(
+        &self,
+        host: &dyn Host,
+        key: AgentSessionDedupKey,
+        id: Option<AgentSessionId>,
+        cwd: Option<&str>,
+        now: u64,
+    ) -> RowLock<'_> {
+        let turn = self.take_turn((key, id));
+        let mut home = None;
+        let mut unread = cwd.filter(|cwd| !cwd.trim().is_empty());
+        loop {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.sweep_locked(&mut inner, now);
+            let found = inner.dedup.get(&turn.row.0).copied();
+            let there = |id| self.store.agent_session(id).is_some();
+            if found.is_some_and(there) || id.is_some_and(there) {
+                return RowLock { inner, home, turn };
+            }
+            let Some(cwd) = unread.take() else {
+                return RowLock { inner, home, turn };
+            };
+            drop(inner);
+            home = crate::core::git::probe_home(host, Path::new(cwd))
+                .map(|home| home.to_string_lossy().into_owned());
+        }
+    }
+
+    /// The lock for a report that names its row by id. A trace chooses the id of
+    /// its row before there is one, so what it and its agent report can be here
+    /// while the start that makes the row still is not through.
+    fn lock_after_start(&self, id: AgentSessionId) -> MutexGuard<'_, Inner> {
+        drop(self.wait_for_turns(|row| row.1 == Some(id)));
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take_turn(&self, row: ReportedRow) -> Turn<'_> {
+        let same = |other: &ReportedRow| other.0 == row.0 || row.1.is_some() && other.1 == row.1;
+        let mut turns = self.wait_for_turns(same);
+        turns.push(row.clone());
+        drop(turns);
+        Turn {
+            registry: self,
+            row,
+        }
+    }
+
+    fn wait_for_turns(
+        &self,
+        same: impl Fn(&ReportedRow) -> bool,
+    ) -> MutexGuard<'_, Vec<ReportedRow>> {
+        let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        self.turn_over
+            .wait_while(turns, |turns| turns.iter().any(&same))
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Sum total delivered as a notification result for a waiting episode.
     pub fn report(
         &self,
@@ -942,8 +1045,20 @@ impl AgentSessionRegistry {
                 capabilities,
                 reported_by,
             } => {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                self.sweep_locked(&mut inner, now);
+                let key = identity
+                    .normalize()
+                    .map_err(|e| AgentSessionError::invalid(e.to_string()))?
+                    .dedup_key();
+                let makes_row = id.is_none() || reported_by == ReportedBy::Trace;
+                let placed = project_root
+                    .as_ref()
+                    .is_some_and(|root| !root.trim().is_empty());
+                let row_cwd = cwd.as_deref().filter(|_| makes_row && !placed);
+                let RowLock {
+                    turn,
+                    mut inner,
+                    home,
+                } = self.lock_for_row(host, key, id, row_cwd, now);
                 let ack = match id {
                     Some(id) => {
                         match self.start_with_id_locked(
@@ -971,7 +1086,7 @@ impl AgentSessionRegistry {
                             {
                                 self.start_resolve_locked(
                                     &mut inner,
-                                    host,
+                                    home,
                                     identity,
                                     title,
                                     cwd,
@@ -991,7 +1106,7 @@ impl AgentSessionRegistry {
                     }
                     None => self.start_resolve_locked(
                         &mut inner,
-                        host,
+                        home,
                         identity,
                         title,
                         cwd,
@@ -1010,6 +1125,7 @@ impl AgentSessionRegistry {
                     self.persist_history_locked(&inner, ack.id);
                 }
                 drop(inner);
+                drop(turn);
                 ack
             }
             AgentSessionReport::Event {
@@ -1017,7 +1133,7 @@ impl AgentSessionRegistry {
                 event,
                 reported_by,
             } => {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = self.lock_after_start(id);
                 self.sweep_locked(&mut inner, now);
                 let ack =
                     self.event_locked(&mut inner, id, event, reported_by, now, &mut notifications)?;
@@ -1033,7 +1149,7 @@ impl AgentSessionRegistry {
                 message,
                 reported_by,
             } => {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = self.lock_after_start(id);
                 self.sweep_locked(&mut inner, now);
                 let ack = self.end_locked(
                     &mut inner,
@@ -1158,18 +1274,22 @@ impl AgentSessionRegistry {
             .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
         let now = (self.clock)();
         let mut notifications = Vec::new();
+        let key = identity.dedup_key();
+        let cwd = child.cwd.as_deref().filter(|_| makes_row(child, plan));
         // One report is one step: a second one about the same subagent, sent
         // by another hook process, comes before or after all of it.
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.sweep_locked(&mut inner, now);
-        let key = identity.dedup_key();
+        let RowLock {
+            turn,
+            mut inner,
+            home,
+        } = self.lock_for_row(host, key.clone(), None, cwd, now);
         let result = self.hook_plan_locked(
             &mut inner,
             child,
             identity,
             plan,
             capabilities,
-            host,
+            home,
             now,
             &mut notifications,
         );
@@ -1181,6 +1301,7 @@ impl AgentSessionRegistry {
             self.persist_history_locked(&inner, *id);
         }
         drop(inner);
+        drop(turn);
         self.notify_activity(&notifications);
         result
     }
@@ -1194,12 +1315,15 @@ impl AgentSessionRegistry {
         identity: AgentSessionIdentity,
         plan: &HookSessionPlan,
         capabilities: SessionCapabilities,
-        host: &dyn Host,
+        home: Option<String>,
         now: u64,
         notifications: &mut Vec<(AgentSessionId, u64)>,
     ) -> Result<(), AgentSessionError> {
         let by = Some(ReportedBy::Hook);
         let existing = inner.dedup.get(&identity.dedup_key()).copied();
+        if existing.is_none() && !makes_row(child, plan) {
+            return Ok(());
+        }
         let phase_of = |id| self.store.agent_session(id).map(|summary| summary.phase);
         match plan {
             HookSessionPlan::Ignore => Ok(()),
@@ -1210,7 +1334,7 @@ impl AgentSessionRegistry {
                     kind_title.as_deref(),
                     child.cwd.clone(),
                     capabilities,
-                    host,
+                    home,
                     now,
                     notifications,
                 )
@@ -1219,14 +1343,6 @@ impl AgentSessionRegistry {
                 events,
                 create_if_missing,
             } => {
-                // Only the start of a Codex subagent makes a row (`route_hook`).
-                // This one had a row, and it expired in the sweep just now.
-                if existing.is_none()
-                    && child.external_sub_id.is_some()
-                    && child.agent == CLIAgent::Codex.slug()
-                {
-                    return Ok(());
-                }
                 // What would create a row also wakes one that has ended or was
                 // lost. An agent waits for the hooks that report these, so one
                 // after the end is new work, unless this daemon hung meanwhile.
@@ -1244,7 +1360,7 @@ impl AgentSessionRegistry {
                         child.title.as_deref(),
                         child.cwd.clone(),
                         capabilities,
-                        host,
+                        home,
                         now,
                         notifications,
                     )?
@@ -1270,7 +1386,7 @@ impl AgentSessionRegistry {
                         None,
                         child.cwd.clone(),
                         capabilities,
-                        host,
+                        home,
                         now,
                         notifications,
                     )?;
@@ -1299,7 +1415,7 @@ impl AgentSessionRegistry {
         kind_title: Option<&str>,
         cwd: Option<String>,
         capabilities: SessionCapabilities,
-        host: &dyn Host,
+        home: Option<String>,
         now: u64,
         notifications: &mut Vec<(AgentSessionId, u64)>,
     ) -> Result<AgentSessionId, AgentSessionError> {
@@ -1314,7 +1430,7 @@ impl AgentSessionRegistry {
             .map(|kind| numbered_title(&self.store.machine(), identity.parent.as_ref(), kind));
         self.start_resolve_locked(
             inner,
-            host,
+            home,
             identity,
             title,
             cwd,
@@ -1350,8 +1466,14 @@ impl AgentSessionRegistry {
             .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
         let now = (self.clock)();
         let mut notifications = Vec::new();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.sweep_locked(&mut inner, now);
+        // What the subagent's own reports are looked up by.
+        let reported_key = identity.dedup_key();
+        let cwd = child.cwd.as_deref().filter(|_| launch.running);
+        let RowLock {
+            turn,
+            mut inner,
+            home,
+        } = self.lock_for_row(host, reported_key.clone(), None, cwd, now);
         let caller = caller_sub_id
             .and_then(|sub_id| {
                 let caller = AgentSessionIdentity {
@@ -1367,15 +1489,13 @@ impl AgentSessionRegistry {
             launched: true,
         });
 
-        // What the subagent's own reports are looked up by.
-        let reported_key = identity.dedup_key();
         let Some(id) = inner.dedup.get(&reported_key).copied() else {
             if !launch.running {
                 return Ok(());
             }
             let ack = self.start_resolve_locked(
                 &mut inner,
-                host,
+                home,
                 AgentSessionIdentity {
                     parent: caller.or_else(|| identity.parent.clone()),
                     ..identity
@@ -1401,6 +1521,7 @@ impl AgentSessionRegistry {
             }
             self.persist_history_locked(&inner, ack.id);
             drop(inner);
+            drop(turn);
             self.notify_activity(&notifications);
             return Ok(());
         };
@@ -1447,6 +1568,7 @@ impl AgentSessionRegistry {
             Ok(())
         };
         drop(inner);
+        drop(turn);
         self.notify_activity(&notifications);
         ended
     }
@@ -1538,7 +1660,7 @@ impl AgentSessionRegistry {
     fn start_resolve_locked(
         &self,
         inner: &mut Inner,
-        host: &dyn Host,
+        home: Option<String>,
         identity: AgentSessionIdentity,
         title: Option<String>,
         cwd: Option<String>,
@@ -1652,7 +1774,7 @@ impl AgentSessionRegistry {
         let (project_root, group) = resolve_placement(
             &existing_ws,
             &machine,
-            host,
+            home,
             identity.parent.as_ref(),
             cwd.as_deref(),
             project_root,
@@ -1984,7 +2106,7 @@ impl AgentSessionRegistry {
         }
         let now = (self.clock)();
         let mut notifications = Vec::new();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_after_start(id);
         self.sweep_locked(&mut inner, now);
         let Some(mut summary) = self.store.agent_session(id) else {
             return Err(AgentSessionError::not_found());
@@ -2925,6 +3047,22 @@ fn hook_trail<'a>(
     Some(trail)
 }
 
+/// Whether this report makes a row when it finds none.
+fn makes_row(child: &HookChildRoute, plan: &HookSessionPlan) -> bool {
+    match plan {
+        HookSessionPlan::Start { .. } => true,
+        // Only the start of a Codex subagent makes a row (`route_hook`). One
+        // that reports something else without a row had it, and it expired.
+        HookSessionPlan::Events {
+            create_if_missing, ..
+        } => {
+            *create_if_missing
+                && !(child.external_sub_id.is_some() && child.agent == CLIAgent::Codex.slug())
+        }
+        HookSessionPlan::End { .. } | HookSessionPlan::Ignore => false,
+    }
+}
+
 fn is_active(phase: SessionPhase) -> bool {
     matches!(phase, SessionPhase::Starting | SessionPhase::Running)
 }
@@ -3028,26 +3166,13 @@ fn parent_fallback(
 fn resolve_placement(
     workspace: &Workspace,
     machine: &Machine,
-    host: &dyn Host,
+    cwd_repo_root: Option<String>,
     parent: Option<&ParentRef>,
     cwd: Option<&str>,
     explicit_project: Option<String>,
     explicit_group: Option<SessionGroup>,
 ) -> Result<(Option<String>, Option<SessionGroup>), AgentSessionError> {
-    let cwd_repo_root = match cwd {
-        Some(cwd) if !cwd.is_empty() => {
-            match crate::core::git::probe_repo(host, std::path::Path::new(cwd)) {
-                crate::core::git::RepoProbe::Repo(snapshot) => {
-                    let root = snapshot.home.to_string_lossy().into_owned();
-                    validate_agent_session_path(&root)
-                        .map_err(|e| AgentSessionError::invalid(e.to_string()))?;
-                    Some(root)
-                }
-                crate::core::git::RepoProbe::NotARepo | crate::core::git::RepoProbe::Failed => None,
-            }
-        }
-        _ => None,
-    };
+    let cwd_repo_root = validate_optional_path(cwd_repo_root)?;
     let explicit_project_present = explicit_project.is_some();
     let has_explicit_or_repo_project = explicit_project_present || cwd_repo_root.is_some();
 
@@ -3159,6 +3284,9 @@ pub fn is_agent_session_delta(delta: &crate::core::machine::LayoutDelta) -> bool
 pub fn feature_name() -> &'static str {
     feature::AGENT_SESSIONS
 }
+
+#[cfg(test)]
+mod slow_repo_tests;
 
 #[cfg(test)]
 mod tests {
