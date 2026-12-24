@@ -284,8 +284,8 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
         }
         Err(e) if !commit_has_a_ref(host, wt) => {
             return Err(format!(
-                "could not save the commit it is on, which no branch or other ref has, so nothing \
-                 was removed: {e}"
+                "could not save the commit it is on, and found no branch or other ref that has it, \
+                 so nothing was removed: {e}"
             ));
         }
         Err(e) => {
