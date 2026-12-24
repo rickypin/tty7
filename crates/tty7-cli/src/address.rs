@@ -27,12 +27,33 @@ pub struct Context {
     pub elsewhere: Option<String>,
 }
 
+/// What every address on the command line goes through first (see `cli.rs`).
+///
+/// One that was given and is blank is what a script's unset variable leaves of
+/// `"$WS"`. It is a mistake, and neither an address nor the absence of one:
+/// taken for the latter, the command would act on the pane or workspace it is
+/// called from.
+pub fn given(s: &str) -> std::result::Result<String, &'static str> {
+    if s.trim().is_empty() {
+        return Err("it is blank, which is what an unset variable leaves behind");
+    }
+    Ok(s.to_string())
+}
+
 impl Context {
     pub fn from_env() -> Context {
+        Context::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// A blank variable is an unset one here: it is not something the caller
+    /// wrote in the command, and the verbs that need it then ask for an
+    /// address.
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Context {
+        let named = |name| var(name).filter(|v| !v.trim().is_empty());
         Context {
-            pane: std::env::var(ENV_PANE).ok().filter(|v| !v.is_empty()),
-            ws: std::env::var(ENV_WS).ok().filter(|v| !v.is_empty()),
-            config_dir: std::env::var(ENV_CONFIG_DIR).ok().filter(|v| !v.is_empty()),
+            pane: named(ENV_PANE),
+            ws: named(ENV_WS),
+            config_dir: var(ENV_CONFIG_DIR).filter(|v| !v.is_empty()),
             elsewhere: None,
         }
     }
@@ -316,5 +337,29 @@ mod tests {
         };
         let err = pane_or_context(None, &ctx).unwrap_err().to_string();
         assert!(err.contains("TTY7_PANE"), "{err}");
+    }
+
+    #[test]
+    fn a_blank_address_is_not_one_and_any_other_is_left_to_its_parser() {
+        for blank in ["", " ", "\t", " \n "] {
+            assert!(given(blank).is_err(), "{blank:?}");
+        }
+        assert_eq!(given("%42").unwrap(), "%42");
+        assert_eq!(given(" api ").unwrap(), " api ", "a name is not trimmed");
+    }
+
+    #[test]
+    fn a_blank_variable_is_an_unset_one() {
+        for blank in ["", "  "] {
+            let ctx = Context::from_vars(|name| (name != ENV_CONFIG_DIR).then(|| blank.into()));
+            assert_eq!(ctx.pane, None);
+            assert_eq!(ctx.ws, None);
+            let err = pane_or_context(None, &ctx).unwrap_err().to_string();
+            assert_eq!(err, OUTSIDE_SHELL);
+            let err = workspace_or_context(None, &ctx).unwrap_err().to_string();
+            assert_eq!(err, OUTSIDE_SHELL);
+        }
+        let ctx = Context::from_vars(|name| (name == ENV_PANE).then(|| "7".into()));
+        assert_eq!(pane_or_context(None, &ctx).unwrap(), 7);
     }
 }

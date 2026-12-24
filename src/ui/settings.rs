@@ -748,6 +748,11 @@ fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: General,
+            title: SettingsLspProjects,
+            keywords: SettingsSearchLspProjectsKeywords,
+        },
+        SearchEntry {
+            section: General,
             title: SettingsEditorSoftWrap,
             keywords: SettingsSearchEditorSoftWrapKeywords,
         },
@@ -987,6 +992,7 @@ impl SearchEntry {
             L10nKey::SettingsSidebarGrouping => t(L10nKey::SettingsSidebarGroupingDesc),
             L10nKey::SettingsEditorGitGutter => t(L10nKey::SettingsEditorGitGutterDesc),
             L10nKey::SettingsEditorLsp => t(L10nKey::SettingsEditorLspDesc),
+            L10nKey::SettingsLspProjects => t(L10nKey::SettingsLspProjectsDesc),
             L10nKey::SettingsEditorSoftWrap => t(L10nKey::SettingsEditorSoftWrapDesc),
             L10nKey::SettingsEditorMarkdownPreview => t(L10nKey::SettingsEditorMarkdownPreviewDesc),
             L10nKey::SettingsFilesShowHidden => t(L10nKey::SettingsFilesShowHiddenDesc),
@@ -2625,7 +2631,7 @@ impl Tty7App {
         // is the door all of them go through, and what gets past it lands in
         // the config file — where a host-less profile is a blank row nobody
         // can identify or delete on sight.
-        if !errors.is_empty() {
+        if !errors.is_empty() || !self.can_change_hosts(window, cx) {
             return None;
         }
         let id = profile.id;
@@ -2836,7 +2842,11 @@ impl Tty7App {
         }
     }
 
-    fn delete_profile_confirmed(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn delete_profile_confirmed(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        // Before the keychain and the workspaces let go of a host that stays.
+        if !self.can_change_hosts(window, cx) {
+            return;
+        }
         // "Forget password" lives on the menu that is about to stop existing,
         // so deleting the profile used to strand its keychain entry with no UI
         // left to remove it. Only let go of the secret when nothing else on the
@@ -2927,6 +2937,9 @@ impl Tty7App {
         // hosts each keyword was set on.
         const OPTIONS_SHOWN: usize = 5;
 
+        if !self.can_change_hosts(window, cx) {
+            return;
+        }
         let report = crate::core::ssh_config::import_report();
         let source = report.source.display().to_string();
 
@@ -4312,7 +4325,7 @@ mod gpui_tests {
         assert!(vcx.debug_bounds("ssh-remove-stranded").is_some());
 
         app.update_in(&mut vcx, |app, window, cx| {
-            app.delete_profile_confirmed(bastion.id, cx);
+            app.delete_profile_confirmed(bastion.id, window, cx);
             let saved = cx.global::<Config>().ssh_profiles.clone();
             assert_eq!(saved, [web.clone()], "web still says it has a jump");
             assert!(super::jump_is_missing(&saved[0], &saved));
@@ -4769,5 +4782,81 @@ mod gpui_tests {
         });
         assert!(prompt_editor);
         assert!(tab_completion, "the completion menu comes back with it");
+    }
+}
+
+/// While `servers.json` is broken, every change to a saved host that the page
+/// offers is turned down, and says why.
+#[cfg(test)]
+mod broken_servers_file_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn toasts(vcx: &mut VisualTestContext) -> usize {
+        // One that was taken back takes a moment to leave.
+        let moment = std::time::Duration::from_secs(1);
+        vcx.executor().advance_clock(moment);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let shown = window.notifications(cx).len();
+            window.clear_notifications(cx);
+            shown
+        })
+    }
+
+    #[gpui::test]
+    fn a_file_that_never_loaded_is_not_shown_as_no_hosts(cx: &mut TestAppContext) {
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        vcx.simulate_resize(gpui::size(px(1100.), px(800.)));
+        for error in [None, Some("at line 3 column 5".to_string())] {
+            let broken = error.is_some();
+            app.update_in(&mut vcx, |app, window, cx| {
+                cx.global_mut::<Config>().servers_error = error;
+                app.open_settings_section(SettingsSection::Ssh, window, cx);
+            });
+            vcx.run_until_parked();
+            assert_eq!(vcx.debug_bounds("ssh-hosts-broken").is_some(), broken);
+        }
+    }
+
+    #[gpui::test]
+    fn hosts_cannot_be_changed_while_their_file_is_broken(cx: &mut TestAppContext) {
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        let web = SshProfile::new("web");
+        app.update_in(&mut vcx, |app, window, cx| {
+            let cfg = cx.global_mut::<Config>();
+            cfg.ssh_profiles = vec![web.clone()];
+            cfg.servers_error = Some("expected `,` or `}` at line 3 column 5".into());
+
+            app.open_settings_section(SettingsSection::Ssh, window, cx);
+            app.add_new_profile(window, cx);
+            let form = app.active_settings().unwrap().ssh_form.as_ref().unwrap();
+            for (input, typed) in [(form.name.clone(), "db"), (form.host.clone(), "db.test")] {
+                input.update(cx, |input, cx| input.set_value(typed, window, cx));
+            }
+        });
+        assert_eq!(toasts(&mut vcx), 0, "looking changes nothing");
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            let (_, errors) = app.ssh_form_collect(cx).unwrap();
+            assert!(errors.is_empty(), "nothing else is in the way");
+            assert_eq!(app.save_editing_profile(window, cx), None);
+            assert!(app.ssh_form_dirty(cx), "what was typed is still there");
+        });
+        assert_eq!(toasts(&mut vcx), 1);
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.delete_profile_confirmed(web.id, window, cx);
+        });
+        assert_eq!(toasts(&mut vcx), 1);
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.import_ssh_config_profiles(window, cx);
+            // Whatever an import says about the file it reads is not it.
+            window.remove_notification::<Tty7App>(cx);
+        });
+        assert_eq!(toasts(&mut vcx), 1);
+
+        vcx.update(|_, cx| assert_eq!(cx.global::<Config>().ssh_profiles, [web]));
     }
 }

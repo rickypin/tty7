@@ -215,3 +215,45 @@ persists as `document_ratio`.
 A window too narrow to give both the terminal and the document a readable width
 fills for that file only — widen it and the column comes back, without your
 setting having changed.
+
+### Language servers
+
+Errors, completion, go to definition and rename come from a language server, if
+one for the file's language is installed on this machine: `rust-analyzer`,
+`typescript-language-server`, `pyright-langserver` (or `basedpyright-langserver`,
+or `pylsp`), `gopls`, `clangd`. Files on other machines go without.
+
+<Warning>
+  **A language server can run code from the project it is started in.**
+  rust-analyzer builds and runs the build scripts and macros of the project and
+  of what it depends on; typescript-language-server uses the copy of TypeScript
+  in the project's `node_modules`. Allow it where you would also build the
+  project or run its tests.
+</Warning>
+
+So tty7 asks first. When you open a file of a project for the first time, a strip
+above the text names the server and the directory it would run in, and nothing is
+started there until you choose **Allow**. You can read, edit and save the file in
+the meantime, or leave the question alone. With **Don't Allow** the server stays
+off and the status bar says so; click that note to be asked again. Either answer
+is remembered.
+
+An answer is about one directory on this machine: the one with the project's own
+file (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`…), or the Cargo or
+Go workspace around it; failing that, the repository, or the folder the file is
+in.
+
+- It holds for every language server there, and for the packages below it in the
+  same repository.
+- A submodule, or a worktree inside the repository, is asked about by itself when
+  its server would run in it. If the server would run in a directory around it,
+  because only that one has a project file for the language or because a Cargo or
+  Go workspace encloses it, the answer for that directory counts.
+- Outside a repository it holds for that directory only, not for projects further
+  down.
+- It goes by the path, not by what is there: another project put in the same
+  place later is covered by it too.
+
+**Settings → General → Language server projects → Forget All** takes every answer
+back: the servers stop, and tty7 asks again. With **Language servers** off
+(`editor_lsp`) none are started and nothing is asked.

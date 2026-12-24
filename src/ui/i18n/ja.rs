@@ -1398,8 +1398,15 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsEditorLsp => "言語サーバー",
         L10nKey::SettingsEditorLspDesc => {
-            "対応するファイルで言語サーバーを起動し、エラー表示・補完・定義へ移動を使えるようにします。このマシン上のファイルのみ。"
+            "対応するファイルで言語サーバーを起動し、エラー表示・補完・定義へ移動を使えるようにします。言語サーバーはプロジェクトのコードを実行することがあるため、プロジェクトごとに最初に確認します。このマシン上のファイルのみ。"
         }
+        L10nKey::SettingsLspProjects => "言語サーバーのプロジェクト",
+        L10nKey::SettingsLspProjectsDesc => {
+            "言語サーバーを許可した、または許可しなかったプロジェクト。消去すると実行中の言語サーバーを停止し、もう一度確認します。"
+        }
+        L10nKey::SettingsLspProjectsForget => "すべて消去",
+        L10nKey::SettingsLspProjectsForgotten => "記録したプロジェクトをすべて消去しました",
+        L10nKey::SettingsLspProjectsNotForgotten => "プロジェクトの記録を消去できませんでした",
         L10nKey::SettingsEditorSoftWrap => "長い行を折り返す",
         L10nKey::SettingsEditorSoftWrapDesc => {
             "ファイルを折り返し表示で開きます。ステータスバーの折り返しボタンでファイルごとに切り替えられます。"
@@ -1412,6 +1419,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "git 変更 マーカー 差分 ステージ 変更 追加 削除 gutter diff"
         }
         L10nKey::SettingsSearchEditorLspKeywords => "lsp 言語サーバー 診断 エラー 警告 補完 定義",
+        L10nKey::SettingsSearchLspProjectsKeywords => {
+            "lsp 言語サーバー 許可 拒否 信頼 権限 確認 プロジェクト 消去"
+        }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "折り返し 長い行 wrap",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
             "markdown プレビュー レンダリング md"
@@ -1473,6 +1483,13 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspServerMissing => "{name} 未インストール",
         L10nKey::LspServerStarting => "{name} 起動中…",
         L10nKey::LspServerDown => "{name} 停止",
+        L10nKey::LspAsk => {
+            "このプロジェクトで {name} を実行しますか？ビルドスクリプトやプラグインなど、プロジェクトのコードが実行されることがあります。"
+        }
+        L10nKey::LspAllow => "許可",
+        L10nKey::LspDeny => "許可しない",
+        L10nKey::LspNotAllowed => "{name} はここでは許可されていません",
+        L10nKey::LspAnswerNotSaved => "選択を保存できませんでした",
         L10nKey::LspProblemsTooltip => "エラー {errors} 件、警告 {warnings} 件",
         L10nKey::SearchTabLocations => "場所",
         L10nKey::SearchPlaceholderLocations => "見つかった場所を絞り込む…",
@@ -2107,6 +2124,15 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::ConfigUnreadableReload => {
             "config.json を読み込めませんでした。実行中の設定を保持し、ファイルもそのままです。権限か内容を直せば自動で再読み込みされます。それまでに設定を保存すると上書きされます"
+        }
+        L10nKey::ServersBrokenStartup => {
+            "{path} を読み込めませんでした: {error}。直すまで、このファイルに保存された SSH ホストは表示されません。tty7 はこのファイルを変更せず、直れば自動で再読み込みします"
+        }
+        L10nKey::ServersBrokenReload => {
+            "{path} を読み込めませんでした: {error}。読み込み済みの SSH ホストを保持し、ファイルはそのままです。直せば自動で再読み込みされます。それまでホストは変更できません"
+        }
+        L10nKey::ServersBrokenNoChange => {
+            "{path} が壊れているため、保存済みの SSH ホストを変更できません: {error}。ファイルを直せば自動で再読み込みされます"
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "閉じたタブの {path} にあるワークツリーには未コミットの変更があります。削除前に refs/tty7/trash の下の ref へ保存します"

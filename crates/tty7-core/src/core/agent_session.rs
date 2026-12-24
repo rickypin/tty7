@@ -179,6 +179,20 @@ pub fn agent_supports_hook_decisions(agent_key: &str) -> bool {
     )
 }
 
+/// Whether a session of this agent may have an input channel, which the tty7
+/// extension of Pi, and of the agents built on Pi, reads. One of any other
+/// agent tty7 knows may not: what reads there is a Pi that this agent started,
+/// and it would get what the user writes to the agent. A name tty7 does not
+/// know says nothing, since a script or a package runner may well start a Pi.
+pub fn may_read_session_input(agent_key: &str) -> bool {
+    CLIAgent::from_slug(agent_key).is_none_or(|agent| {
+        matches!(
+            agent,
+            CLIAgent::Pi | CLIAgent::OhMyPi | CLIAgent::PrimeAgent
+        )
+    })
+}
+
 /// Validate the opaque decision request id carried by a hook report. The id
 /// is echoed by the UI to choose one pending request, so it is bounded,
 /// single-line, and limited to a small ASCII alphabet to keep it unambiguous

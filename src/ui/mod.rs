@@ -51,6 +51,7 @@ pub mod rounding;
 pub mod scm;
 pub mod scrollbar;
 pub mod search;
+pub mod servers_error;
 pub mod settings;
 pub mod settings_window;
 pub mod sftp;
