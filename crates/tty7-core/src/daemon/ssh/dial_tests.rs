@@ -70,6 +70,8 @@ struct Seen {
     /// `"tunnel"`, `"withdrawn"`.
     held: Mutex<Option<&'static str>>,
     let_go: tokio::sync::Notify,
+    /// The connection a remote forward was last asked for on.
+    forwarding: Mutex<Option<russh::server::Handle>>,
 }
 
 impl Seen {
@@ -309,8 +311,9 @@ impl russh::server::Handler for Sshd {
         &mut self,
         _address: &str,
         _port: &mut u32,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        *self.seen.forwarding.lock().unwrap() = Some(session.handle());
         self.seen.note("remote forward");
         Ok(true)
     }
@@ -1319,6 +1322,43 @@ mod closed_pane {
             // This test, and whoever waits for the server: no forward.
             assert_eq!(Arc::strong_count(&conn), 2);
             host.seen.release();
+        });
+    }
+
+    /// A pane on a jump host goes, and what is left of the connection is what
+    /// another pane's runs through. Nothing holds it by name any more, but the
+    /// server would go on forwarding. With and without a local forward, which
+    /// is the last to hold it when there is one.
+    #[test]
+    fn a_remote_forward_is_withdrawn_when_only_a_tunnel_is_left() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            for forwards in [1, 2] {
+                let bastion = Host::start(Plan::default()).await;
+                let target = Host::start(Plan::default()).await;
+                let conn = dial(mgr, &bastion.spec()).await.expect("the jump host");
+                let rides = connect::build_transport(&target.spec(), Some(conn.clone()))
+                    .await
+                    .expect("a way to the target");
+                let _pane = mgr.forwards.open_pane(1);
+                for rule in &with_extras(&bastion).forwards[..forwards] {
+                    mgr.forwards.establish(1, conn.clone(), rule).await;
+                }
+                assert_eq!(mgr.list_forwards(1).len(), forwards);
+                let far = bastion.seen.forwarding.lock().unwrap().clone().unwrap();
+                let comes_in = || far.channel_open_forwarded_tcpip("127.0.0.1", 4022, "", 0);
+                let through = comes_in().await.expect("the forward works");
+                through.close().await.unwrap();
+
+                // The shell's hold on it ends about when the pane is closed.
+                let stop = mgr.forwards.teardown_pane(1);
+                drop(conn);
+                stop.await;
+                assert_eq!(bastion.seen.count("withdrawn"), 1, "{forwards} forwards");
+                assert!(comes_in().await.is_err(), "{forwards} forwards");
+                assert_eq!(target.seen.closed(), 0, "the tunnel is still up");
+                drop(rides);
+            }
         });
     }
 }

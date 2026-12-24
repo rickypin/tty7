@@ -73,8 +73,9 @@ that is longer. The time you take to answer a prompt does not count. An SSH
 agent that does not answer is passed over for the next method: after 30 seconds
 when it is asked for its keys, after 60 when it is asked to sign, which is how
 long you have to touch a security key or confirm the use of a key. Both count
-towards the limit for all of it, so a second signature may have less. If
-nothing else gets you in, the error says that the agent did not answer.
+towards the limit for all of it, so a second signature may have less. If an
+agent was passed over and nothing else gets you in, the error says that it did
+not answer.
 
 Closing a pane that is still connecting ends the attempt. Whatever has not
 started by then does not: the rest of its forwards, the shell and the login

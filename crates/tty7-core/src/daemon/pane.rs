@@ -3695,8 +3695,10 @@ impl DaemonPane {
                 Self::signal_group(p, libc::SIGKILL);
             }
             PaneBackend::NativeSsh(b) => {
-                b.handle.close();
+                // Before the shell's channel, which holds the connection that
+                // the pane's remote forwards are withdrawn on.
                 crate::daemon::ssh::SshManager::global().close_pane(self.id);
+                b.handle.close();
             }
         }
     }

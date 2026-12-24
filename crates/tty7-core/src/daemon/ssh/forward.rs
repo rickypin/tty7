@@ -844,12 +844,30 @@ impl SshForwardRegistry {
 
     /// The listeners of this machine first: a server may never answer what a
     /// remote forward asks of it, and those after it would go on listening.
-    async fn cancel_all(entries: Option<Vec<ForwardEntry>>) {
-        let cancels = entries.into_iter().flatten().map(|entry| entry.cancel);
-        let (far, here): (Vec<_>, Vec<_>) =
-            cancels.partition(|cancel| matches!(cancel, ForwardCancel::Remote { .. }));
-        for cancel in here.into_iter().chain(far) {
-            Self::cancel(cancel).await;
+    ///
+    /// Whoever holds the connection may let go of it as soon as this returns,
+    /// and a listener here can be the last to. It can stay up all the same,
+    /// under a [`Tunnel`](super::session::Tunnel), and the server would go on
+    /// forwarding. So it is held from now on until the server was asked.
+    fn cancel_all(entries: Option<Vec<ForwardEntry>>) -> impl Future<Output = ()> + Send + use<> {
+        let (mut here, mut far) = (Vec::new(), Vec::new());
+        for entry in entries.into_iter().flatten() {
+            match entry.cancel {
+                ForwardCancel::Remote {
+                    conn,
+                    bind_host,
+                    bind_port,
+                } => far.extend(conn.upgrade().map(|conn| (conn, bind_host, bind_port))),
+                cancel => here.push(cancel),
+            }
+        }
+        async move {
+            for cancel in here {
+                Self::cancel(cancel).await;
+            }
+            for (conn, bind_host, bind_port) in far {
+                conn.cancel_remote_forward(&bind_host, bind_port).await;
+            }
         }
     }
 
