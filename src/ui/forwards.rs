@@ -11,6 +11,7 @@ use crate::daemon::protocol::{ForwardStatus, ManagedForward, SshForwardKind, Ssh
 use crate::terminal::view::TerminalView;
 use crate::ui::app::{ForwardOwnerKey, ForwardRoute, LoopbackForwardPanelState, Tty7App};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{META, TEXT_MONO};
 
 /// How far a forward's target endpoint fades when the rule is Dynamic and has
@@ -662,7 +663,7 @@ impl Tty7App {
                 refusal: Some(Refusal::NoAnswer),
                 ..Default::default()
             });
-            let _ = this.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&this, cx, |app, window, cx| {
                 app.land_forward_request(id, settled, window, cx)
             });
         })

@@ -31,6 +31,7 @@ use crate::ui::app::{
 };
 use crate::ui::host_ops::HostId;
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
+use crate::ui::own_window;
 use crate::ui::presets;
 
 mod agents;
@@ -2304,7 +2305,8 @@ impl Tty7App {
             let Ok(choice) = answer.await else {
                 return;
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let asked = cx.window_handle();
+            let _ = own_window::update_where_asked(&this, asked, cx, |this, window, cx| {
                 match choice {
                     0 => {
                         if this
@@ -3014,7 +3016,8 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let asked = cx.window_handle();
+            let _ = own_window::update_where_asked(&this, asked, cx, |this, window, cx| {
                 this.remove_host_confirmed(&removal, window, cx)
             });
         })

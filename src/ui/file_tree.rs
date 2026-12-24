@@ -12,6 +12,7 @@ use crate::ui::file_copy;
 use crate::ui::host_ops::{ByHost, HostId, HostOps, InFlight, SharedHost, WatchSub};
 use crate::ui::host_registry::HostRegistry;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, git_badge};
 use crate::ui::scm::status::{status_color, status_glyph};
 use gpui::prelude::*;
@@ -1786,7 +1787,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |app, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 let Some(host) = HostRegistry::lookup(cx, id) else {
                     let failed = t_fmt(L10nKey::FileTreeDeleteFailed, &[("name", &name)]);
                     HostOps::notify_err(window, cx, &failed, &host_gone());
@@ -1946,7 +1947,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |app, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 app.file_tree_copy_into(id, sources, dir, Some(conflicts), window, cx);
             });
         })
@@ -5188,6 +5189,7 @@ mod asked_of_a_machine_gpui_tests {
     use super::render_idle_gpui_tests::{files_panel_on, scratch, serial};
     use super::*;
     use crate::core::session::{WindowViews, WorkspaceStore};
+    use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
     use crate::ui::host_ops::said;
     use crate::ui::mute_host::MuteHost;
     use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -5350,6 +5352,35 @@ mod asked_of_a_machine_gpui_tests {
         assert_eq!(two.note().as_deref(), Some("old"));
         assert_eq!(two.here.asked(), [""; 0]);
         assert_eq!(two.there.asked(), [""; 0]);
+    }
+
+    /// The settings window draws the app too, and an answer used to be for the
+    /// window that did last.
+    #[gpui::test]
+    fn an_answer_is_heard_once_settings_are_shut(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = scratch("asked-settings-source");
+        std::fs::write(from.join("note.txt"), "new").unwrap();
+        let mut two = Two::new(cx, "asked-settings");
+        for (answer, left) in [
+            (L10nKey::FileDropReplace, Some("new")),
+            (L10nKey::Delete, None),
+        ] {
+            match answer {
+                L10nKey::Delete => two.delete_note(),
+                _ => two.drop_note(&from),
+            }
+            two.app.update_in(&mut two.vcx, |app, window, cx| {
+                app.settings_window = None;
+                app.open_settings_window_then(window, cx, None)
+            });
+            two.vcx.run_until_parked();
+            let opened = two.app.read_with(&two.vcx, |app, _| app.settings_window);
+            let (settings, _) = opened.expect("the settings window is open");
+            two.vcx.simulate_prompt_answer(t(answer));
+            draw_and_close(&mut VisualTestContext::from_window(settings, &two.vcx));
+            two.until("it is done", |two| two.note().as_deref() == left);
+        }
     }
 
     /// A name being typed is not a question, and does not wait: it goes with

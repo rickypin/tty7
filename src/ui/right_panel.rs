@@ -14,6 +14,7 @@ use crate::ui::app::{
     Tty7App, tile_trailing_inset,
 };
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::scrollbar::with_vertical_scrollbar;
 
 /// The tab a stored choice shows. Search was a tab of its own until the
@@ -1794,7 +1795,7 @@ impl Tty7App {
                         .background_executor()
                         .spawn(async move { route.ensure_loopback(far_host, port) })
                         .await;
-                    let _ = this.update_in(cx, |app, window, cx| match built {
+                    let _ = own_window::update(&this, cx, |app, window, cx| match built {
                         Ok(f) => {
                             // Asked for by hand: no announcement to follow, and
                             // an earlier deletion no longer stands.
@@ -1994,7 +1995,7 @@ impl Tty7App {
                         .collect::<Vec<_>>()
                 })
                 .await;
-            let _ = this.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&this, cx, |app, window, cx| {
                 for (port, local) in built {
                     app.right_panel.auto_pending.remove(&(owner, port));
                     match local {

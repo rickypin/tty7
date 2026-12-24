@@ -19,6 +19,7 @@ use crate::ui::app::Tty7App;
 use crate::ui::dialog::{self, Tone};
 use crate::ui::host_ops::{Host, HostId};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::META_MONO;
 
 pub(crate) struct WorktreePrompt {
@@ -383,7 +384,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let run = matches!(answer.await, Ok(0));
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if run {
                     this.update_config(cx, |cfg| {
                         cfg.worktree_setup_trust.insert(key, script.digest.clone());
