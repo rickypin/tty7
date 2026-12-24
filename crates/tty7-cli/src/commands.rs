@@ -1919,16 +1919,7 @@ fn wait_giving(
     let mut lost: Option<Instant> = None;
     loop {
         let look = match watch.look(backend, lost) {
-            Ok(_) if lost.is_some() && time_is_up() => {
-                let error = anyhow!(
-                    "lost the server while waiting for pane %{pane}, and it answered again only \
-                     when the time was up"
-                );
-                return Ok(unanswered_wait(pane, &error, true));
-            }
-            Ok(look) => look,
-            Err(e) if !connection_lost(&e) => return Err(e),
-            Err(e) => {
+            Err(e) if connection_lost(&e) => {
                 let until = match lost {
                     // Found again, and lost again before it answered.
                     Some(until) => {
@@ -1945,6 +1936,15 @@ fn wait_giving(
                 };
                 return Ok(unanswered_wait(pane, &error, time_is_up()));
             }
+            // Read to its end, whatever it says, and still too late.
+            _ if lost.is_some_and(|until| Instant::now() >= until) => {
+                let error = anyhow!(
+                    "lost the server while waiting for pane %{pane}, and it answered again only \
+                     when the time was up"
+                );
+                return Ok(unanswered_wait(pane, &error, time_is_up()));
+            }
+            answer => answer?,
         };
         lost = None;
         let Look {
@@ -4799,6 +4799,46 @@ mod tests {
         };
         assert_eq!(report.json["status"], "done");
         assert_eq!(backend.reconnects, 2);
+    }
+
+    /// An answer can still be coming in when the time is up. It is read to its
+    /// end then, and counts no more, whether it is a state or a refusal.
+    #[test]
+    fn a_wait_does_not_count_an_answer_that_came_too_late() {
+        const WITHIN: Duration = Duration::from_secs(1);
+        thread_local!(static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn lost_and_late(refused: bool) -> Option<anyhow::Error> {
+            ASKED.set(ASKED.get() + 1);
+            if ASKED.get() == 1 {
+                return Some(std::io::Error::from(ErrorKind::ConnectionReset).into());
+            }
+            std::thread::sleep(WITHIN + Duration::from_millis(100));
+            refused.then(|| anyhow::anyhow!("not today"))
+        }
+        let states: fn(&ControlRequest) -> Option<anyhow::Error> = |_| lost_and_late(false);
+        let refuses: fn(&ControlRequest) -> Option<anyhow::Error> = |_| lost_and_late(true);
+        for failing in [states, refuses] {
+            // The time that is up is the server's, or that and the wait's own.
+            for own in [false, true] {
+                ASKED.set(0);
+                let mut backend = mock();
+                backend.failing = failing;
+                let done = agent_state(3, AgentStatus::Done);
+                backend.replies.push_back(ReplyOk::AgentStates(vec![done]));
+                let mut args = vec!["tty7", "wait", "%3", "--until", "done"];
+                args.extend(own.then_some(["--timeout", "1"]).into_iter().flatten());
+                let Some(Command::Wait(args)) = cli(&args).command else {
+                    unreachable!()
+                };
+                let out = wait_giving(WITHIN, args, &Context::default(), &mut backend);
+                let Outcome::Exit(code, report) = out.unwrap() else {
+                    panic!("it came too late");
+                };
+                assert_eq!(code, if own { 124 } else { 1 });
+                assert_eq!(report.json["status"], "unknown");
+                assert_eq!(report.json.get("timed_out").is_some(), own);
+            }
+        }
     }
 
     #[test]

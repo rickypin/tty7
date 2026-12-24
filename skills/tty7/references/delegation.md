@@ -202,13 +202,14 @@ while [ -s /tmp/agent-pending ]; do
   : > /tmp/agent-still
   while read -r task PANE WT WS; do
     out=$(tty7 wait "$PANE" --until waiting,done --timeout 120 --json); rc=$?
-    if [ $rc -eq 0 ]; then
-      : # done → collect (step 5); waiting → babysit (step 4), then requeue
+    if [ $rc -eq 0 ] && grep -q '"status": *"done"' <<< "$out"; then
+      :                                                # collect it (step 5)
     elif [ $rc -eq 1 ] && grep -q '"status": *"exit"' <<< "$out"; then
       echo "$task: pane $PANE is gone" >&2             # it died; nothing to requeue
     else
-      echo "$task $PANE $WT $WS" >> /tmp/agent-still   # 124: not yet — come back
-      [ $rc -eq 124 ] || sleep 10                      # 1: nothing is known of it
+      # 0: waiting → babysit it (step 4); 1: nothing is known of it; 124: not yet
+      echo "$task $PANE $WT $WS" >> /tmp/agent-still
+      [ $rc -eq 124 ] || sleep 10
     fi
   done < /tmp/agent-pending
   mv /tmp/agent-still /tmp/agent-pending
@@ -221,7 +222,7 @@ trips of 120 seconds keep you circulating — collecting the finished, answering
 the stuck, and telling the user about the one that has moved nothing for three
 rounds.
 
-A worker stays pending unless its pane is known to be gone. Exit 1 without
+A worker stays pending unless it is done or its pane is known to be gone. Exit 1 without
 `"status": "exit"` says nothing about the worker: the server was lost, and `wait`
 said why on stderr. The worker may well be at it still, so do not start another
 one for its task, and `capture` its pane if this goes on.

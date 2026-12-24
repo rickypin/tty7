@@ -900,35 +900,36 @@ fn a_waits_own_timeout_holds_while_the_server_is_away() {
         let home = Home::new();
         let first = home.serve(Image::default());
         let mut args = WAIT.to_vec();
-        args.extend(["--timeout", "2"]);
+        args.extend(["--timeout", "3"]);
         let began = Instant::now();
         let wait = home.start(&args);
         first.asked(KNOWS_THE_PANE);
         first.stop();
+        let lost = Instant::now();
         let _second = mute.then(|| {
             home.serve(Image {
                 mute,
                 ..Image::default()
             })
         });
-        out_of_time(began, wait);
+        out_of_time(began, lost, wait);
     }
 }
 
-/// How a wait ends whose `--timeout 2` was up before a server it had lost had
+/// How a wait ends whose `--timeout 3` was up before a server it had `lost` had
 /// answered again.
 #[track_caller]
-fn out_of_time(began: Instant, wait: Child) {
+fn out_of_time(began: Instant, lost: Instant, wait: Child) {
     let out = ended(wait);
-    let took = began.elapsed();
+    let (took, away) = (began.elapsed(), lost.elapsed());
     let json = report(&out, 124);
     assert_eq!(json["status"], "unknown", "{json}");
     assert_eq!(json["timed_out"], true, "{json}");
     assert_eq!(json["matched"], false, "{json}");
     assert!(json["error"].is_string(), "{json}");
-    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert!(took >= Duration::from_secs(3), "{took:?}");
     // What one attempt or one question may take when there is time for it.
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(away < Duration::from_secs(5), "{away:?}");
 }
 
 /// Nor does a server that is there again get any more time for its answers:
@@ -950,7 +951,7 @@ fn a_waits_own_timeout_holds_when_the_server_is_slow_to_answer() {
         // Longer than any question is waited for otherwise, or all but.
         Answers::After(Duration::from_secs(7)),
         // Such an answer is read to its end, and comes too late all the same.
-        Answers::InPieces(Duration::from_millis(2500)),
+        Answers::InPieces(Duration::from_secs(3)),
     ];
     std::thread::scope(|scope| {
         for answers in slow {
@@ -972,12 +973,14 @@ fn a_waits_own_timeout_holds_when_the_server_is_slow_to_answer() {
                         "--interval",
                         "50",
                         "--timeout",
-                        "2",
+                        "3",
                     ]);
                     first.asked(KNOWS_THE_PANE);
                     first.stop();
-                    let _second = home.serve(image);
-                    out_of_time(began, wait);
+                    let lost = Instant::now();
+                    let second = home.serve(image);
+                    second.seen("the CLI never came back", |seen| seen.connections > 0);
+                    out_of_time(began, lost, wait);
                 });
             }
         }
