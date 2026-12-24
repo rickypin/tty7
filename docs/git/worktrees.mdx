@@ -150,8 +150,9 @@ says where it is, for you to move, push or delete first:
 - files in the directory of a submodule that is not checked out.
 
 A repository deeper inside an ignored directory is not looked for, and goes with
-that directory. On a remote machine tty7 looks into the first 64 such
-directories only.
+that directory. On a remote machine tty7 looks for one in no more than 64
+directories, ignored ones and ones with files of your repository together. One
+past that is not found, and goes with the worktree.
 
 If tty7 cannot find out whether a directory holds a repository, because the
 machine gives no answer or the directory may not be entered, the worktree is
