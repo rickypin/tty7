@@ -4,7 +4,7 @@
 
 use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{ClipboardItem, Entity, TestAppContext, VisualTestContext};
@@ -32,6 +32,7 @@ struct OneFileHost {
     reading: Mutex<()>,
     writing: Mutex<()>,
     reads: AtomicUsize,
+    gone: AtomicBool,
 }
 
 impl OneFileHost {
@@ -40,6 +41,13 @@ impl OneFileHost {
             file: Mutex::new((bytes.to_vec(), 1)),
             ..Self::default()
         })
+    }
+
+    fn has(&self, p: &Path) -> io::Result<()> {
+        match p == Path::new(PATH) && !self.gone.load(Ordering::SeqCst) {
+            true => Ok(()),
+            false => Err(io::ErrorKind::NotFound.into()),
+        }
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -88,16 +96,11 @@ impl Host for OneFileHost {
     }
 
     fn stat(&self, p: &Path) -> io::Result<Meta> {
-        match p == Path::new(PATH) {
-            true => Ok(self.meta()),
-            false => Err(io::ErrorKind::NotFound.into()),
-        }
+        self.has(p).map(|()| self.meta())
     }
 
     fn read_file(&self, p: &Path, _: u64) -> io::Result<Vec<u8>> {
-        if p != Path::new(PATH) {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        self.has(p)?;
         let bytes = self.bytes();
         if let Some(after) = self.after_read.lock().unwrap().take() {
             self.write(after);
@@ -269,6 +272,14 @@ impl OpenOnDisk {
             let f = app.buffer(id).unwrap();
             f.conflict.is_some() || f.input.read(cx).text() != before
         });
+    }
+
+    /// A click on Reload in the banner.
+    fn click_reload(&mut self) {
+        let _ = self.vcx.update(|window, cx| window.draw(cx));
+        let button = self.vcx.debug_bounds("editor-conflict-reload").unwrap();
+        self.vcx
+            .simulate_click(button.center(), gpui::Modifiers::none());
     }
 
     /// Until everything asked of the host has landed, for what shows nothing.
@@ -575,12 +586,114 @@ fn reload_on_the_banner_still_replaces_the_edits(cx: &mut TestAppContext) {
     file.wait(|app, _| app.active_buffer().unwrap().conflict.is_some());
     assert_eq!(file.text(), "mine one\n");
 
-    let _ = file.vcx.update(|window, cx| window.draw(cx));
-    let button = file.vcx.debug_bounds("editor-conflict-reload").unwrap();
-    file.vcx
-        .simulate_click(button.center(), gpui::Modifiers::none());
+    file.click_reload();
     let id = file.id;
     file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
     assert_eq!(file.text(), "two\n");
     assert!(!file.dirty());
+}
+
+/// A file replaced by deleting it and writing it anew: that it was gone can
+/// land after the reload of the new one was sent for. What it is now decides.
+#[gpui::test]
+fn a_file_found_gone_during_a_reload_is_looked_for_again(cx: &mut TestAppContext) {
+    for (discard, gone) in [(false, false), (true, false), (false, true)] {
+        let case = format!("discard: {discard}, gone: {gone}");
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        if discard {
+            file.paste("mine ");
+        }
+        file.disk.write(b"two\n");
+        let host = file.disk.id();
+        let disk = file.disk.clone();
+        let reading = disk.reading.lock().unwrap();
+        let id = file.id;
+        file.app.update_in(&mut file.vcx, |app, window, cx| {
+            app.editor_reload_from_disk(id, discard, window, cx);
+        });
+        file.wait(|_, _| disk.reads.load(Ordering::SeqCst) == 2);
+        file.app.update_in(&mut file.vcx, |app, window, cx| {
+            let path = Path::new(PATH);
+            app.editor_apply_external_change(host, path, Observed::Missing, window, cx);
+        });
+        assert_eq!(file.conflict(), Some(DiskConflict::Deleted), "{case}");
+        disk.gone.store(gone, Ordering::SeqCst);
+
+        drop(reading);
+        drop(disk);
+        if gone {
+            file.settle();
+            assert_eq!(file.text(), "one\n");
+            assert_eq!(file.conflict(), Some(DiskConflict::Deleted));
+            continue;
+        }
+        file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
+        assert_eq!(file.text(), "two\n", "{case}");
+        assert!(!file.dirty(), "{case}");
+        let known = file.read(|f, _| f.disk_mtime);
+        assert_eq!(known, file.disk.meta().mtime, "{case}");
+        file.settle();
+        assert_eq!(file.disk.reads.load(Ordering::SeqCst), 3, "{case}: once");
+    }
+}
+
+/// The disk is seen to have changed again while a reload is on its way, by an
+/// event or by a save. The banner is about that version from then on.
+#[gpui::test]
+fn a_reload_on_its_way_does_not_outrank_a_newer_change(cx: &mut TestAppContext) {
+    for (clicked, seen_by_save) in [(false, false), (true, false), (false, true)] {
+        let case = format!("clicked: {clicked}, seen by a save: {seen_by_save}");
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        file.disk.write(b"two\n");
+        let disk = file.disk.clone();
+        let reading = if clicked {
+            file.paste("mine ");
+            file.told_of_a_change();
+            file.wait(|app, _| app.active_buffer().unwrap().conflict.is_some());
+            let reading = disk.reading.lock().unwrap();
+            file.click_reload();
+            file.wait(|_, _| disk.reads.load(Ordering::SeqCst) == 2);
+            reading
+        } else {
+            let reading = disk.reading.lock().unwrap();
+            file.reload_and(|_, _, _, _| {});
+            file.wait(|_, _| disk.reads.load(Ordering::SeqCst) == 2);
+            file.paste("mine ");
+            reading
+        };
+
+        disk.write(b"three\n");
+        let newer = Some(DiskConflict::Changed(disk.meta().mtime));
+        if seen_by_save {
+            file.save();
+        } else {
+            file.told_of_a_change();
+        }
+        file.wait(|app, _| app.active_buffer().unwrap().conflict == newer);
+        drop(reading);
+        drop(disk);
+        file.settle();
+        assert_eq!(file.conflict(), newer, "{case}");
+        assert_eq!(file.text(), "mine one\n", "{case}");
+    }
+}
+
+/// A change event about the version the banner is about already, while Reload
+/// on it reads that version, does not undo the click.
+#[gpui::test]
+fn a_second_event_about_the_same_change_leaves_a_reload_alone(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.paste("mine ");
+    file.disk.write(b"two\n");
+    let seen = Observed::Present(file.disk.meta().mtime);
+    let host = file.disk.id();
+    let id = file.id;
+    file.app.update_in(&mut file.vcx, |app, window, cx| {
+        let path = Path::new(PATH);
+        app.editor_apply_external_change(host, path, seen, window, cx);
+        app.editor_reload_from_disk(id, true, window, cx);
+        app.editor_apply_external_change(host, path, seen, window, cx);
+    });
+    file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
+    assert_eq!(file.text(), "two\n");
 }

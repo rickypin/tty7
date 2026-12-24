@@ -178,6 +178,17 @@ impl OpenFile {
         self.format != self.saved_format || !self.saved.matches(self.input.read(cx).text())
     }
 
+    /// The disk was just seen to hold another version than this buffer's. A
+    /// reload still on its way may have read an older one, and must not take
+    /// this back; one asked for with this version on the banner has not.
+    fn note_disk_changed(&mut self, seen: Option<MTime>) {
+        let news = Some(DiskConflict::Changed(seen));
+        if self.conflict != news {
+            self.conflict = news;
+            self.reload_seq = self.reload_seq.wrapping_add(1);
+        }
+    }
+
     fn local(&self) -> Option<LocalFile> {
         (self.untitled.is_none() && self.host.id().is_local()).then(|| LocalFile {
             id: self.id(),
@@ -1874,7 +1885,7 @@ impl Tty7App {
                     }
                     SaveOutcome::Conflict(observed) => {
                         f.save_then_close = false;
-                        f.conflict = Some(DiskConflict::Changed(observed));
+                        f.note_disk_changed(observed);
                         app.editor_saves_failed(id);
                         app.editor_ask_overwrite(id, window, cx);
                     }
@@ -2851,7 +2862,7 @@ impl Tty7App {
                 let Observed::Present(mtime) = observed else {
                     return;
                 };
-                f.conflict = Some(DiskConflict::Changed(mtime));
+                f.note_disk_changed(mtime);
                 cx.notify();
             }
             ExternalChange::Deleted => {
@@ -2908,9 +2919,20 @@ impl Tty7App {
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
-                // Asked for again since, moved to another path, or settled
-                // with the disk another way: saved, kept, or found deleted.
-                if f.reload_seq != seq || !f.is_at(host_id, &path) || f.disk_mtime != known_mtime {
+                // Overtaken by another look at the disk, or the buffer has
+                // moved to another path.
+                if f.reload_seq != seq || !f.is_at(host_id, &path) {
+                    return;
+                }
+                // Settled with the disk another way since. Saved or kept, this
+                // is too late. Found gone, the file may be back already, with
+                // no event left to say so, and only the disk can tell. That
+                // reload starts from "gone", so it does not come by here again
+                // for the same reason.
+                if f.disk_mtime != known_mtime {
+                    if f.conflict == Some(DiskConflict::Deleted) {
+                        app.editor_reload_from_disk(id, discard_edits, window, cx);
+                    }
                     return;
                 }
                 let (decoded, mtime) = match result {
