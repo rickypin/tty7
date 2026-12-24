@@ -247,6 +247,16 @@ pub struct ExecArgs {
     pub cmd: Vec<String>,
 }
 
+/// `nan` and `inf` read as numbers too. The server clamps a ratio that is out
+/// of range, but these are no share at all.
+fn finite(s: &str) -> Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(ratio) if ratio.is_finite() => Ok(ratio),
+        Ok(_) => Err("not a finite number".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("axis").required(true))]
 pub struct SplitArgs {
@@ -279,6 +289,7 @@ pub struct SplitArgs {
         long,
         default_value_t = 0.5,
         value_name = "RATIO",
+        value_parser = finite,
         help = "Share kept by the existing pane"
     )]
     pub ratio: f32,
@@ -1921,5 +1932,15 @@ mod blank_tests {
             assert!(parse(line, "").is_err(), "{line}");
             assert!(parse(line, "dir").is_ok(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_ratio_is_a_finite_number() {
+        for ratio in ["nan", "inf", "-inf", "1e99", "half", ""] {
+            let line = ["tty7", "split", "--h", &format!("--ratio={ratio}")].map(String::from);
+            assert!(Cli::try_parse_from(line).is_err(), "{ratio}");
+        }
+        // Out of range is the server's to clamp, as the docs say.
+        assert!(parse("split --h --ratio ?", "70").is_ok());
     }
 }

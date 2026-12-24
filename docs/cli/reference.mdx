@@ -52,6 +52,22 @@ If `run` cannot learn the child's code it prints a note to stderr and exits 1
 with `"exit_code_known": false` in the JSON — that is how you tell a real 1 from
 a stand-in.
 
+### A command that fails after it started a pane
+
+`new`, `split`, `tab new`, `run --keep`, `worktree new` and `agent-session
+resume`/`fork` start a pane first and then put it into a workspace. If the
+server refuses the second step — the workspace was deleted in between, say —
+the pane they started is closed again, and the command exits 1. What had begun
+to run in it is hung up, but it ran for a moment and may have done something by
+then: think of that before you repeat a `run --keep`. A pane that was already
+running is never closed: `tab new --pane` leaves it as it was.
+
+If the pane may still be running, because the server's answer was lost, the pane
+could not be closed or somebody else gave it a tab first, the error names it,
+and `--json` prints `{"error","pane"}`. Look at that pane before you run the
+command again. A `run`
+that loses its output stream answers the same way.
+
 ## Top-level verbs
 
 ### `tty7 [PATH]`
@@ -79,7 +95,8 @@ its code. The command must come after `--`.
 
 - `--keep` leaves the pane alive as a new tab afterwards. Needs a workspace, so
   it requires `--ws` or `$TTY7_WS` — without one it is an error, not a silent
-  fallback.
+  fallback. A workspace that does not exist is an error too, before `CMD`
+  starts.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — see
   `pane ls --all`.
@@ -110,7 +127,8 @@ Alias of `pane split`. Splits `%PANE` (default `$TTY7_PANE`), spawning a shell
 in the same cwd. Exactly one axis is required — `--v`/`--vertical` puts the new
 pane below, `--h`/`--horizontal` to the right. `--ratio` (default `0.5`) is the
 share kept by the *existing* pane, clamped to `0.05`–`0.95` — a `--ratio 70`
-silently becomes `0.95`, not an error. Prints `%NN`. JSON: `{"pane"}`.
+silently becomes `0.95`, not an error; `nan` and `inf` are usage errors. Prints
+`%NN`. JSON: `{"pane"}`.
 
 ### `tty7 send [%PANE] [TEXT] [--enter] [--key KEY]…`
 

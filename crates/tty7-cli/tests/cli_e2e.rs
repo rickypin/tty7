@@ -208,6 +208,19 @@ fn main() {
             "a_blank_address_is_refused_and_touches_nothing",
             a_blank_address_is_refused_and_touches_nothing,
         ),
+        (
+            "a_verb_that_cannot_work_starts_no_pane",
+            a_verb_that_cannot_work_starts_no_pane,
+        ),
+        #[cfg(unix)]
+        (
+            "a_pane_that_finds_no_workspace_to_go_into_is_ended",
+            a_pane_that_finds_no_workspace_to_go_into_is_ended,
+        ),
+        (
+            "run_reports_on_a_line_of_its_own",
+            run_reports_on_a_line_of_its_own,
+        ),
     ];
 
     let mut failed = 0;
@@ -4712,4 +4725,170 @@ fn a_blank_address_is_refused_and_touches_nothing(daemon: &Daemon) {
     assert!(wrong.is_empty(), "took a blank address: {wrong:#?}");
     assert_eq!(daemon.run_json(&["ws", "tree", &ws]), tree);
     assert_eq!(running_panes(daemon), panes);
+}
+
+/// What can be told beforehand is: a command that was started and then
+/// reported as failed gets run twice by whoever tries again.
+fn a_verb_that_cannot_work_starts_no_pane(daemon: &Daemon) {
+    let made = daemon.run_json(&["new", &workdir()]);
+    let pane = format!("%{}", made["pane"].as_u64().expect("a pane id"));
+    let gone = daemon.run_json(&["ws", "new", "gone"]);
+    let gone = gone["id"].as_str().expect("a workspace id").to_string();
+    daemon.run_ok(&["ws", "rm", &gone]);
+    let panes = running_panes(daemon);
+
+    let mut keep: Vec<String> = vec!["run".into(), "--keep".into(), "--".into()];
+    keep.extend(one_shot("echo tty7_e2e_ran_after_all"));
+    let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+    let mut cmd = daemon.cli(&keep);
+    cmd.env("TTY7_WS", &gone);
+    let out = output_in_time(cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(running_panes(daemon), panes, "run --keep: {stderr}");
+    assert!(stderr.contains("$TTY7_WS"), "{stderr}");
+
+    for ratio in ["nan", "inf", "half"] {
+        let out = output_in_time(daemon.cli(&["split", &pane, "--h", "--ratio", ratio]));
+        assert_eq!(running_panes(daemon), panes, "--ratio {ratio}: {out:?}");
+        assert_eq!(out.status.code(), Some(2), "--ratio {ratio}: {out:?}");
+    }
+}
+
+/// A config directory whose server is the daemon's, except that every
+/// workspace is deleted the moment a client asks for a pane to be filed into
+/// one: what somebody else may do in that same moment. With `first`, not
+/// before that file is there.
+#[cfg(unix)]
+fn deleting_the_workspace_in_between(
+    daemon: &Daemon,
+    first: Option<std::path::PathBuf>,
+) -> tempfile::TempDir {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn delete_every_workspace(control: &std::path::Path) {
+        use tty7_core::daemon::control::{ControlRequest, ReplyOk};
+        let hello = ControlHello::host_rpc("e2e-meddler", "e2e-meddler");
+        let client = ControlClient::connect_at(control, &hello).expect("connect as the meddler");
+        let Ok(ReplyOk::MachineTree(machine)) = client.request(ControlRequest::MachineGet) else {
+            panic!("no machine tree");
+        };
+        for ws in &machine.workspaces {
+            client
+                .request(ControlRequest::WorkspaceRemove { workspace: ws.id })
+                .expect("delete the workspace");
+        }
+    }
+
+    fn relay(mut client: UnixStream, control: &std::path::Path, first: Option<&std::path::Path>) {
+        let mut server = UnixStream::connect(control).expect("connect to the daemon");
+        let mut answers = server.try_clone().expect("clone");
+        let mut to_client = client.try_clone().expect("clone");
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut answers, &mut to_client);
+            let _ = to_client.shutdown(std::net::Shutdown::Both);
+        });
+        // A request may come in pieces. The daemon cannot act on one before
+        // the piece that completes its name is passed on.
+        let mut asked = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = client.read(&mut chunk) {
+            asked.extend_from_slice(&chunk[..n]);
+            let so_far = String::from_utf8_lossy(&asked);
+            if so_far.contains("tab_create") || so_far.contains("pane_split") {
+                asked.clear();
+                if let Some(first) = first {
+                    let until = Instant::now() + READY_WITHIN;
+                    while !first.exists() && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                delete_every_workspace(control);
+            }
+            if server.write_all(&chunk[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(std::net::Shutdown::Both);
+    }
+
+    let dir = tempfile::TempDir::new().expect("a config dir of its own");
+    std::os::unix::fs::symlink(daemon.pane_endpoint(), dir.path().join("daemon.sock"))
+        .expect("the daemon's own pane socket");
+    let listener = UnixListener::bind(dir.path().join("control.sock")).expect("bind");
+    let control = daemon.control_endpoint();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (control, first) = (control.clone(), first.clone());
+            std::thread::spawn(move || relay(client, &control, first.as_deref()));
+        }
+    });
+    dir
+}
+
+/// The pane is gone from the server's list, and what ran in it is gone from
+/// the machine: the list alone would not tell a pane that was only forgotten.
+#[cfg(unix)]
+fn a_pane_that_finds_no_workspace_to_go_into_is_ended(daemon: &Daemon) {
+    let scratch = tempfile::TempDir::new().expect("a scratch dir");
+    let pid_file = scratch.path().join("pid");
+    let pid_path = pid_file.to_str().expect("utf-8 path");
+    let mut wrong = Vec::new();
+    for verb in ["new", "tab new", "split", "run --keep"] {
+        let made = daemon.run_json(&["new", &workdir()]);
+        let ws = made["id"].as_str().expect("a workspace id").to_string();
+        let pane = format!("%{}", made["pane"].as_u64().expect("a pane id"));
+        let home = workdir();
+        let mut args: Vec<&str> = match verb {
+            "new" => vec!["new", &home],
+            "tab new" => vec!["tab", "new", &ws],
+            "split" => vec!["split", &pane, "--h"],
+            _ => vec!["run", "--keep", "--ws", &ws, "--", "/bin/sh", "-c"],
+        };
+        let runs = verb == "run --keep";
+        if runs {
+            args.push(r#"echo $$ > "$0.new" && mv "$0.new" "$0" && exec sleep 600"#);
+            args.push(pid_path);
+        }
+        let between = deleting_the_workspace_in_between(daemon, runs.then(|| pid_file.clone()));
+        let before = running_panes(daemon);
+        let mut cmd = daemon.cli(&args);
+        cmd.env("TTY7_CONFIG_DIR", between.path());
+        let out = output_in_time(cmd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{verb}: {stderr}");
+        assert!(stderr.contains("no workspace"), "{verb}: {stderr}");
+        if running_panes(daemon) != before {
+            wrong.push(format!("{verb}: {stderr}"));
+        }
+    }
+    assert!(wrong.is_empty(), "left a pane running: {wrong:#?}");
+
+    let pid = std::fs::read_to_string(&pid_file).expect("the kept command ran");
+    let pid: i32 = pid.trim().parse().expect("a pid");
+    let until = Instant::now() + SETTLE_WITHIN;
+    // SAFETY: signal 0 only asks whether the process is there.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < until, "the kept command {pid} still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A command need not end its last line. The report is still on one of its own.
+fn run_reports_on_a_line_of_its_own(daemon: &Daemon) {
+    let unended = if cfg!(windows) {
+        "echo|set /p=tty7_e2e_unended"
+    } else {
+        "printf tty7_e2e_unended"
+    };
+    let mut args = vec!["run".to_string(), "--json".into(), "--".into()];
+    args.extend(one_shot(unended));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = output_in_time(daemon.cli(&args));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("tty7_e2e_unended"), "{stdout}");
+    let last = stdout.lines().last().expect("a last line");
+    let json: serde_json::Value =
+        serde_json::from_str(last).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
+    assert!(json["pane"].is_u64(), "{json}");
 }

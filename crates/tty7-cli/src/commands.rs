@@ -5,7 +5,9 @@ use tty7_core::core::agent_hooks::{HookAgent, HooksState};
 use tty7_core::core::machine::{Axis, Machine, PaneSeed, Workspace};
 use tty7_core::core::session::WorkspaceId;
 use tty7_core::core::tab_view::tab_views_of;
-use tty7_core::daemon::control::{CONTROL_VERSION, ControlEvent, ControlRequest, ReplyOk, feature};
+use tty7_core::daemon::control::{
+    CONTROL_VERSION, ControlEvent, ControlRequest, ReplyOk, WireError, feature,
+};
 use tty7_core::daemon::protocol::PROTOCOL_VERSION;
 
 use crate::address::{self, Context, WorkspaceAddress};
@@ -43,6 +45,78 @@ pub(crate) fn report(human: impl Into<String>, json: Value) -> Result<Outcome> {
         human: human.into(),
         json,
     }))
+}
+
+/// A failure that leaves behind a pane this command started: the error on
+/// stderr like any other, and the pane's id in `--json`, for a script to pick
+/// up or to close.
+fn failed_with_pane(pane: u64, error: anyhow::Error) -> Outcome {
+    let error = format!("{error:#}");
+    eprintln!("tty7: {error}");
+    Outcome::Exit(
+        1,
+        Report {
+            human: String::new(),
+            json: json!({ "error": error, "pane": pane }),
+        },
+    )
+}
+
+/// What a verb answers when the pane it has just started could not be put into
+/// a workspace. No tab shows that pane, so it does not outlive the command:
+/// a caller told only of a failure would start its work a second time.
+///
+/// That holds where the server itself has refused the tab, and no other tab
+/// has the pane by now: `tab new --pane` may have found it first, and that is
+/// one of the reasons to refuse it here. When no answer came, the tab may be
+/// there. A pane that is left running is named.
+pub(crate) fn not_filed(
+    pane: u64,
+    workspace: WorkspaceId,
+    error: anyhow::Error,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    let refused = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(WireError::refused);
+    let left = if refused {
+        let ended = fetch_machine(backend).and_then(|machine| {
+            if resolve::workspace_of_pane(&machine, pane).is_ok() {
+                bail!("another tab has it by now");
+            }
+            backend.end_pane(pane, workspace)
+        });
+        match ended {
+            Ok(()) => {
+                return Err(error.context(format!(
+                    "the new pane %{pane} could not be put into the workspace, so it was closed \
+                     again after running for a moment"
+                )));
+            }
+            Err(e) => format!(
+                "the new pane %{pane} could not be put into the workspace, and was not closed \
+                 again ({e:#}), so it may still be running"
+            ),
+        }
+    } else {
+        format!(
+            "no answer on whether the new pane %{pane} is in the workspace, and it may still be \
+             running"
+        )
+    };
+    Ok(failed_with_pane(
+        pane,
+        error.context(format!("{left} — `{} pane ls --all` lists it", ctx.tty7())),
+    ))
+}
+
+/// The tab `TabCreate` made.
+pub(crate) fn tab_made(reply: Result<ReplyOk>) -> Result<tty7_core::core::machine::Tab> {
+    match reply? {
+        ReplyOk::TabTree(tab) => Ok(*tab),
+        other => bail!("the server answered TabCreate with {other:?}"),
+    }
 }
 
 pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
@@ -89,7 +163,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
             ws_attach(address::parse_workspace(&ws), backend)
         }
         Some(Command::Ws(WsCmd::Detach { ws })) => ws_detach(&ws, backend),
-        Some(Command::New { path, open }) => new_workspace(path, open, backend),
+        Some(Command::New { path, open }) => new_workspace(path, open, ctx, backend),
         Some(Command::Run(args)) => run(args, ctx, backend),
         Some(Command::Split(args)) | Some(Command::Pane(PaneCmd::Split(args))) => {
             pane_split(args, ctx, backend)
@@ -324,7 +398,13 @@ fn ws_ls(ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
 
 fn resolve_ws(explicit: Option<&str>, ctx: &Context, machine: &Machine) -> Result<WorkspaceId> {
     let addr = address::workspace_or_context(explicit, ctx)?;
-    Ok(resolve::workspace(machine, &addr)?.id)
+    let found = resolve::workspace(machine, &addr);
+    // The caller typed no workspace, so the error says where this one is from.
+    Ok(match explicit {
+        Some(_) => found?,
+        None => found.context("$TTY7_WS")?,
+    }
+    .id)
 }
 
 fn ws_tree(explicit: Option<&str>, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
@@ -395,7 +475,12 @@ fn ws_detach(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
     report("", json!({ "detached": id.to_string() }))
 }
 
-fn new_workspace(path: Option<String>, open: bool, backend: &mut dyn Backend) -> Result<Outcome> {
+fn new_workspace(
+    path: Option<String>,
+    open: bool,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
     let ws = match backend.control(ControlRequest::WorkspaceCreate {
         name: None,
         workspace: None,
@@ -403,8 +488,11 @@ fn new_workspace(path: Option<String>, open: bool, backend: &mut dyn Backend) ->
         ReplyOk::WorkspaceTree(ws) => *ws,
         other => bail!("the server answered WorkspaceCreate with {other:?}"),
     };
-    let pane = backend.spawn_shell(ws.id, path.clone())?;
-    backend.control(ControlRequest::TabCreate {
+    let made = || format!("workspace {} was made", ws.id);
+    let pane = backend
+        .spawn_shell(ws.id, path.clone())
+        .with_context(made)?;
+    let filed = backend.control(ControlRequest::TabCreate {
         workspace: ws.id,
         at: None,
         pane: PaneSeed {
@@ -415,16 +503,24 @@ fn new_workspace(path: Option<String>, open: bool, backend: &mut dyn Backend) ->
             shell: None,
         },
         tab: None,
-    })?;
+    });
+    if let Err(error) = filed {
+        return not_filed(pane, ws.id, error.context(made()), ctx, backend);
+    }
     // Only when asked: a workspace made from a script has no business
     // stealing the screen, and the switcher lists it either way.
     let opened = match open {
         false => false,
-        true => match backend.control(ControlRequest::GuiOpen {
-            path: None,
-            workspace: Some(ws.id),
-        }) {
-            Ok(ReplyOk::Bool(opened)) => {
+        true => match backend
+            .control(ControlRequest::GuiOpen {
+                path: None,
+                workspace: Some(ws.id),
+            })
+            .and_then(|reply| match reply {
+                ReplyOk::Bool(opened) => Ok(opened),
+                other => bail!("the server answered GuiOpen with {other:?}"),
+            }) {
+            Ok(opened) => {
                 // The workspace exists by the time we ask, so an unreachable
                 // GUI is worth a word and not an exit code: failing here would
                 // read as "nothing was made".
@@ -436,7 +532,6 @@ fn new_workspace(path: Option<String>, open: bool, backend: &mut dyn Backend) ->
                 }
                 opened
             }
-            Ok(other) => bail!("the server answered GuiOpen with {other:?}"),
             Err(error) => {
                 eprintln!(
                     "tty7: could not ask the GUI to open it ({error:#}); \
@@ -453,17 +548,7 @@ fn new_workspace(path: Option<String>, open: bool, backend: &mut dyn Backend) ->
 }
 
 fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
-    let workspace = match args.ws.as_deref() {
-        Some(explicit) => {
-            let machine = fetch_machine(backend)?;
-            Some(resolve::workspace(&machine, &address::parse_workspace(explicit))?.id)
-        }
-        None => ctx
-            .ws
-            .as_deref()
-            .and_then(|v| v.parse::<WorkspaceId>().ok()),
-    };
-    if args.keep && workspace.is_none() {
+    if args.keep && args.ws.is_none() && ctx.ws.is_none() {
         bail!(
             "`run --keep` keeps the pane alive, so it must be filed into a workspace — {}",
             if ctx.elsewhere.is_some() {
@@ -473,6 +558,18 @@ fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcom
             }
         );
     }
+    // Looked up before the command starts: a workspace that is not there would
+    // otherwise only be missed when the pane is filed, with the command under
+    // way. Without --keep the inherited one is a mere environment variable of
+    // the command's, and may name a workspace that is gone.
+    let workspace = if args.keep || args.ws.is_some() {
+        let machine = fetch_machine(backend)?;
+        Some(resolve_ws(args.ws.as_deref(), ctx, &machine)?)
+    } else {
+        ctx.ws
+            .as_deref()
+            .and_then(|v| v.parse::<WorkspaceId>().ok())
+    };
     let pane = backend.run_spawn(RunSpec {
         workspace,
         cwd: args.cwd.clone(),
@@ -481,7 +578,7 @@ fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcom
     })?;
     if args.keep {
         let workspace = workspace.expect("checked above: --keep requires a workspace");
-        backend.control(ControlRequest::TabCreate {
+        let filed = backend.control(ControlRequest::TabCreate {
             workspace,
             at: None,
             pane: PaneSeed {
@@ -492,11 +589,15 @@ fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcom
                 shell: None,
             },
             tab: None,
-        })?;
+        });
+        if let Err(error) = filed {
+            return not_filed(pane, workspace, error, ctx, backend);
+        }
     }
-    let (code, exact) = match backend.run_wait()? {
-        Some(code) => (code, true),
-        None => {
+    let (code, exact) = match backend.run_wait() {
+        Err(error) => return Ok(failed_with_pane(pane, error)),
+        Ok(Some(code)) => (code, true),
+        Ok(None) => {
             eprintln!("tty7: {EXIT_CODE_UNKNOWN}");
             (1, false)
         }
@@ -534,7 +635,7 @@ fn pane_split(args: SplitArgs, ctx: &Context, backend: &mut dyn Backend) -> Resu
         Axis::Vertical
     };
     let new = backend.spawn_shell(workspace, cwd.clone())?;
-    backend.control(ControlRequest::PaneSplit {
+    let filed = backend.control(ControlRequest::PaneSplit {
         workspace,
         pane,
         axis,
@@ -547,7 +648,10 @@ fn pane_split(args: SplitArgs, ctx: &Context, backend: &mut dyn Backend) -> Resu
             shell: None,
         },
         first: false,
-    })?;
+    });
+    if let Err(error) = filed {
+        return not_filed(new, workspace, error, ctx, backend);
+    }
     report(format!("%{new}"), json!({ "pane": new }))
 }
 
@@ -1063,7 +1167,7 @@ fn tab_new(
             (id, pane, cwd)
         }
     };
-    let tab = match backend.control(ControlRequest::TabCreate {
+    let filed = backend.control(ControlRequest::TabCreate {
         workspace: id,
         at: None,
         pane: PaneSeed {
@@ -1074,9 +1178,12 @@ fn tab_new(
             shell: None,
         },
         tab: None,
-    })? {
-        ReplyOk::TabTree(tab) => *tab,
-        other => bail!("the server answered TabCreate with {other:?}"),
+    });
+    let tab = match tab_made(filed) {
+        Ok(tab) => tab,
+        // A pane that ran before this command came goes on running.
+        Err(error) if adopt.is_some() => return Err(error),
+        Err(error) => return not_filed(pane, id, error, ctx, backend),
     };
     report(
         format!("%{pane}"),
@@ -1274,8 +1381,11 @@ fn worktree_new(args: WorktreeNew, ctx: &Context, backend: &mut dyn Backend) -> 
     );
 
     let cwd = wt.path.to_string_lossy().into_owned();
-    let pane = backend.spawn_shell(ws, Some(cwd.clone()))?;
-    let tab = match backend.control(ControlRequest::TabCreate {
+    let made = || format!("the worktree {cwd} was made");
+    let pane = backend
+        .spawn_shell(ws, Some(cwd.clone()))
+        .with_context(made)?;
+    let filed = backend.control(ControlRequest::TabCreate {
         workspace: ws,
         at: None,
         pane: PaneSeed {
@@ -1286,17 +1396,29 @@ fn worktree_new(args: WorktreeNew, ctx: &Context, backend: &mut dyn Backend) -> 
             shell: None,
         },
         tab: None,
-    })? {
-        ReplyOk::TabTree(tab) => *tab,
-        other => bail!("the server answered TabCreate with {other:?}"),
+    });
+    let tab = match tab_made(filed) {
+        Ok(tab) => tab,
+        Err(error) => return not_filed(pane, ws, error.context(made()), ctx, backend),
     };
-    backend.control(ControlRequest::TabRename {
-        workspace: ws,
-        tab: tab.id,
-        name: Some(wt.branch.clone()),
-    })?;
-    if let Some(line) = &line {
-        backend.send_input(pane, format!("{line}\r").into_bytes())?;
+    // From here on the pane has its tab, and stays whatever else fails.
+    let mut set_up = backend
+        .control(ControlRequest::TabRename {
+            workspace: ws,
+            tab: tab.id,
+            name: Some(wt.branch.clone()),
+        })
+        .map(drop);
+    if let (Ok(()), Some(line)) = (&set_up, &line) {
+        set_up = backend.send_input(pane, format!("{line}\r").into_bytes());
+    }
+    if let Err(error) = set_up {
+        return Ok(failed_with_pane(
+            pane,
+            error.context(format!(
+                "the worktree {cwd} was made and is open in pane %{pane}, but setting that up failed"
+            )),
+        ));
     }
 
     let mut notes = vec![format!("branch {} from {}", wt.branch, req.base)];
@@ -5978,5 +6100,251 @@ mod blank_send_tests {
         send(&["%2", " "], &mut backend).unwrap();
         send(&["--key", "C-c"], &mut backend).unwrap();
         assert_eq!(backend.sent, [(2, b" ".to_vec()), (1, b"\x03".to_vec())]);
+    }
+}
+
+/// A verb that fails after it started a pane.
+#[cfg(test)]
+mod left_behind_tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+    use crate::testbed::two_workspace_machine;
+    use clap::Parser;
+    use tty7_core::daemon::control::{WireError, WireErrorKind};
+
+    /// What the mock numbers the first pane it starts.
+    const NEW: u64 = 6;
+
+    const VERBS: [&[&str]; 4] = [
+        &["tty7", "new"],
+        &["tty7", "tab", "new", "api"],
+        &["tty7", "split", "%1", "--h"],
+        &["tty7", "run", "--keep", "--ws", "api", "--", "job"],
+    ];
+
+    fn mock(failing: fn(&ControlRequest) -> Option<anyhow::Error>) -> MockBackend {
+        let machine = two_workspace_machine();
+        let made = ReplyOk::WorkspaceTree(Box::new(machine.workspaces[0].clone()));
+        let mut backend = MockBackend::with_machine(machine);
+        backend.replies.push_back(made);
+        backend.failing = failing;
+        backend
+    }
+
+    fn files_a_pane(req: &ControlRequest) -> bool {
+        matches!(
+            req,
+            ControlRequest::TabCreate { .. } | ControlRequest::PaneSplit { .. }
+        )
+    }
+
+    fn refusing(req: &ControlRequest) -> Option<anyhow::Error> {
+        files_a_pane(req).then(|| {
+            WireError::new(WireErrorKind::NotFound, "no such workspace")
+                .into_io()
+                .into()
+        })
+    }
+
+    fn hanging_up(req: &ControlRequest) -> Option<anyhow::Error> {
+        files_a_pane(req).then(|| {
+            WireError::new(WireErrorKind::ConnectionReset, "the link went down")
+                .into_io()
+                .into()
+        })
+    }
+
+    fn run(args: &[&str], ctx: &Context, backend: &mut MockBackend) -> Result<Outcome> {
+        execute(Cli::try_parse_from(args).unwrap(), ctx, backend)
+    }
+
+    /// The error of an outcome that names the new pane for `--json` too.
+    fn named(out: Result<Outcome>, what: &str) -> String {
+        let Ok(Outcome::Exit(1, report)) = out else {
+            panic!("{what}: {out:?}");
+        };
+        assert_eq!(report.json["pane"], NEW, "{what}");
+        assert_eq!(report.human, "", "{what}: the error is on stderr");
+        let error = report.json["error"].as_str().expect(what).to_string();
+        assert!(error.contains("%6"), "{what}: {error}");
+        error
+    }
+
+    #[test]
+    fn a_pane_the_server_will_not_file_is_ended() {
+        for args in VERBS {
+            let mut backend = mock(refusing);
+            let err = run(args, &Context::default(), &mut backend).expect_err(args[1]);
+            let err = format!("{err:#}");
+            assert_eq!(backend.killed, [NEW], "{args:?}");
+            assert!(err.contains("closed again"), "{args:?}: {err}");
+            assert!(err.contains("no such workspace"), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_pane_that_cannot_be_ended_is_named() {
+        for args in VERBS {
+            let mut backend = mock(refusing);
+            backend.kill_failures = vec![NEW];
+            let error = named(run(args, &Context::default(), &mut backend), args[1]);
+            assert!(error.contains("no such workspace"), "{args:?}: {error}");
+            assert!(error.contains("tty7 pane ls --all"), "{args:?}: {error}");
+        }
+    }
+
+    /// The tab may have been made.
+    #[test]
+    fn a_pane_nothing_was_said_about_is_named_and_left_alone() {
+        for args in VERBS {
+            let mut backend = mock(hanging_up);
+            let error = named(run(args, &Context::default(), &mut backend), args[1]);
+            assert!(backend.killed.is_empty(), "{args:?}: {:?}", backend.killed);
+            assert!(error.contains("the link went down"), "{args:?}: {error}");
+            assert!(!error.contains("no tab"), "nobody knows: {error}");
+        }
+        // An answer that makes no sense is no refusal either.
+        let mut backend = mock(|_| None);
+        backend.replies.clear();
+        let odd = run(VERBS[1], &Context::default(), &mut backend);
+        named(odd, "tab new");
+        assert!(backend.killed.is_empty());
+    }
+
+    /// Somebody saw it in `pane ls --all` and gave it a tab first, which is
+    /// why it is refused here.
+    #[test]
+    fn a_pane_that_is_in_another_tab_by_now_is_left_there() {
+        for args in VERBS {
+            let mut backend = mock(refusing);
+            let theirs = tty7_core::core::machine::Tab::leaf(NEW);
+            backend.machine.workspaces[1].tabs.push(theirs);
+            let error = named(run(args, &Context::default(), &mut backend), args[1]);
+            assert!(backend.killed.is_empty(), "{args:?}: {:?}", backend.killed);
+            assert!(error.contains("another tab has it"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_pane_that_was_already_running_is_not_ended_with_the_tab_it_did_not_get() {
+        let mut backend = mock(refusing);
+        backend.registry = vec![tty7_core::daemon::protocol::PaneInfo {
+            pane_id: 77,
+            cwd: None,
+            title: "job".into(),
+            osc_title: None,
+            alive: true,
+            owner: None,
+        }];
+        let adopt = ["tty7", "tab", "new", "api", "--pane", "%77"];
+        assert!(run(&adopt, &Context::default(), &mut backend).is_err());
+        assert!(backend.killed.is_empty(), "{:?}", backend.killed);
+    }
+
+    #[test]
+    fn run_keep_starts_nothing_for_a_workspace_that_is_gone() {
+        let gone = WorkspaceId::new().to_string();
+        let inside = Context {
+            ws: Some(gone.clone()),
+            ..Context::default()
+        };
+        let mut backend = mock(|_| None);
+        let kept = ["tty7", "run", "--keep", "--", "job"];
+        let err = format!("{:#}", run(&kept, &inside, &mut backend).unwrap_err());
+        assert!(err.contains("$TTY7_WS") && err.contains(&gone), "{err}");
+        assert!(backend.runs.is_empty());
+
+        // As --ws, it may be a name.
+        let by_name = Context {
+            ws: Some("api".into()),
+            ..Context::default()
+        };
+        run(&kept, &by_name, &mut backend).unwrap();
+        assert_eq!(backend.runs.len(), 1);
+
+        // Nothing is filed without --keep, so nothing needs the workspace.
+        run(&["tty7", "run", "--", "job"], &inside, &mut backend).unwrap();
+        assert_eq!(backend.runs.len(), 2);
+    }
+
+    /// All that was asked for is there; only no window shows it.
+    #[test]
+    fn a_new_workspace_is_told_of_whatever_the_window_says() {
+        let mut backend = mock(|_| None);
+        let new = ["tty7", "new", "--open"];
+        let Ok(Outcome::Report(report)) = run(&new, &Context::default(), &mut backend) else {
+            panic!("the workspace was made");
+        };
+        assert_eq!(report.json["pane"], NEW);
+        assert_eq!(report.json["opened"], false);
+    }
+
+    #[test]
+    fn a_run_that_loses_its_command_names_the_pane() {
+        let mut backend = mock(|_| None);
+        backend.run_lost = Some(anyhow::anyhow!("pane %6 may still be running"));
+        let lost = ["tty7", "run", "--", "job"];
+        named(run(&lost, &Context::default(), &mut backend), "run");
+    }
+
+    fn new_worktree(backend: &mut MockBackend) -> Result<Outcome> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let mut git = std::process::Command::new("git");
+            let ran = git.arg("-C").arg(&repo).args(args).status().unwrap();
+            assert!(ran.success(), "{args:?}");
+        }
+        let new = [
+            "tty7",
+            "worktree",
+            "new",
+            "quiet-otter",
+            "--ws",
+            "api",
+            "--from",
+            "HEAD",
+            "--agent",
+            "claude",
+            "--repo",
+            repo.to_str().unwrap(),
+        ];
+        run(&new, &Context::default(), backend)
+    }
+
+    #[test]
+    fn a_worktree_whose_pane_is_not_filed_is_still_told_of() {
+        let mut backend = mock(refusing);
+        let err = format!("{:#}", new_worktree(&mut backend).unwrap_err());
+        assert_eq!(backend.killed, [NEW]);
+        assert!(err.contains("quiet-otter was made"), "{err}");
+
+        let mut backend = mock(hanging_up);
+        let error = named(new_worktree(&mut backend), "worktree new");
+        assert!(error.contains("quiet-otter was made"), "{error}");
+        assert!(!error.contains("no tab"), "nobody knows: {error}");
+        assert!(backend.killed.is_empty(), "{:?}", backend.killed);
+    }
+
+    /// Its tab is there by then, and a command may already be typed in it.
+    #[test]
+    fn a_worktrees_pane_stays_when_only_its_name_or_its_command_fails() {
+        let mut backend = mock(|req| {
+            matches!(req, ControlRequest::TabRename { .. })
+                .then(|| WireError::new(WireErrorKind::NotFound, "no such tab").into_io())
+                .map(Into::into)
+        });
+        let tab = tty7_core::core::machine::Tab::leaf(NEW);
+        backend.replies = [ReplyOk::TabTree(Box::new(tab))].into();
+        let error = named(new_worktree(&mut backend), "worktree new");
+        assert!(error.contains("quiet-otter was made"), "{error}");
+        assert!(backend.killed.is_empty(), "{:?}", backend.killed);
+        assert!(backend.sent.is_empty(), "{:?}", backend.sent);
     }
 }
