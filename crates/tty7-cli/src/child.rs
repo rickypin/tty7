@@ -147,11 +147,12 @@ mod imp {
         unsafe { register_sigaction(signal, action) }.map(drop)
     }
 
-    /// The process that sent a signal, or 0 if none did, which is how the ones
-    /// of a terminal arrive.
+    /// The process that sent a signal. For one of the terminal that is 0 on
+    /// Linux, and on macOS whoever wrote the Ctrl-C to it.
     fn sender(info: &libc::siginfo_t) -> pid_t {
         // SAFETY: a signal that a process sent has the field, and so has a
-        // `SIGCHLD`. For any other it is read and then not used, and 0 on macOS.
+        // `SIGCHLD`. For any other it is read and then not used on Linux, and
+        // macOS has it for every signal.
         let pid = unsafe { info.si_pid() };
         #[cfg(target_os = "linux")]
         match (info.si_code, pid) {
@@ -414,12 +415,45 @@ mod imp {
 
     /// Whether the child knows of a signal that came for `trace`: one that it
     /// sent itself, and one of the terminal, which goes to every process of the
-    /// group in front. The exception is the hangup of a session's leader, which
-    /// goes to nobody else.
+    /// group in front.
     fn has_it_already(signal: c_int, sender: pid_t, child: pid_t) -> bool {
+        sender == child || is_of_the_terminal(signal, sender)
+    }
+
+    /// The exception is the hangup of a session's leader, which goes to nobody
+    /// else.
+    #[cfg(not(target_os = "macos"))]
+    fn is_of_the_terminal(signal: c_int, sender: pid_t) -> bool {
         // SAFETY: neither call touches memory.
         let leads = || unsafe { libc::getsid(0) == libc::getpid() };
-        sender == child || (sender == 0 && !(signal == SIGHUP && leads()))
+        sender == 0 && !(signal == SIGHUP && leads())
+    }
+
+    /// The sender is then the program that shows the terminal, the server for a
+    /// pane. That is in a session of its own, unlike a program that is run in
+    /// the terminal, and only the group in front gets such a signal. Somebody
+    /// else outside who signals a `trace` in front cannot be told from it.
+    ///
+    /// SIGTERM never comes from a terminal, and a hangup, which can be for the
+    /// session's leader alone, had better come twice than not at all.
+    #[cfg(target_os = "macos")]
+    fn is_of_the_terminal(signal: c_int, sender: pid_t) -> bool {
+        // SAFETY: neither call touches memory.
+        let (theirs, own) = unsafe { (libc::getsid(sender), libc::getsid(0)) };
+        // The kernel has room for one sender, and says 0 for the second of two
+        // signals that came at once.
+        let outside = sender == 0 || (theirs != -1 && theirs != own);
+        matches!(signal, SIGINT | SIGQUIT) && outside && is_in_front()
+    }
+
+    /// Whether this process is in the group in front of its terminal.
+    #[cfg(target_os = "macos")]
+    fn is_in_front() -> bool {
+        let Ok(terminal) = std::fs::File::open("/dev/tty") else {
+            return false;
+        };
+        // SAFETY: neither call touches memory.
+        unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() }
     }
 
     /// In this thread, which starts nothing that would inherit it.
