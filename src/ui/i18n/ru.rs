@@ -1362,6 +1362,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeDeleteFailed => "Не удалось удалить {name}",
         L10nKey::FileTreeCreateFailed => "Не удалось создать {name}",
         L10nKey::FileTreeRenameFailed => "Не удалось переименовать {name}",
+        L10nKey::FileTreeDeleteUnknown => "Неизвестно, удалён ли объект {name}",
+        L10nKey::FileTreeCreateUnknown => "Неизвестно, создан ли объект {name}",
+        L10nKey::FileTreeRenameUnknown => "Неизвестно, переименован ли объект {name}",
         L10nKey::FileTreeDownloadFailed => "Не удалось скачать {name}",
         L10nKey::FileTreeDownloaded => "Скачано в {path}",
         L10nKey::FileTreeDownloadTooLarge => "Больше {limit} МБ. Скачайте через scp или rsync.",
@@ -1399,6 +1402,16 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropReplace => "Заменить",
         L10nKey::FileDropFailed => "Не удалось скопировать {name}",
         L10nKey::FileDropFailedMany => "Не удалось скопировать {name} и другие объекты ({n})",
+        L10nKey::FileDropMaybeAside => {
+            "Ответ не пришёл. Прежний объект, возможно, теперь называется «{name}» и находится в той же папке."
+        }
+        L10nKey::FileDropUnknown => "Неизвестно, скопирован ли объект {name}",
+        L10nKey::FileDropUnknownMany => {
+            "Неизвестно, скопирован ли объект {name}; ещё {n} могли не скопироваться"
+        }
+        L10nKey::FileDropUnknownAside => {
+            "Ответ не пришёл. Прежний объект теперь называется «{name}» и находится в той же папке. Копия заняла его место или всё ещё называется «{staged}»."
+        }
         L10nKey::SshPromptNewKey => "новый {fingerprint}",
         L10nKey::SshPromptOldKey => "старый {old_fingerprint}",
         L10nKey::SshPromptHostKeyNewAlgorithm => {
@@ -1409,6 +1422,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorCantRead => "Не удалось прочитать {path}: {e}",
         L10nKey::EditorNotUtf8 => "«{path}» содержит некорректный UTF-8",
         L10nKey::EditorSaveFailed => "Не удалось сохранить {name}",
+        L10nKey::EditorSaveUnknown => "Неизвестно, сохранён ли файл {name}",
+        L10nKey::EditorSaveUnknownBody => {
+            "Ответ не пришёл. Файл мог быть уже записан или ещё записывается. Ваш текст остался здесь. Если tty7 сообщит, что файл изменён на диске, причиной может быть это сохранение."
+        }
         L10nKey::EditorUnsavedChanges => "В «{name}» есть несохранённые изменения",
         L10nKey::EditorDiscard => "Отменить",
         L10nKey::EditorNoFileOpen => "Нет открытого файла",
@@ -2111,6 +2128,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::IoReadOnly => "Это место доступно только для чтения.",
         L10nKey::IoBusy => "Объект открыт другой программой.",
         L10nKey::IoTimedOut => "Компьютер не ответил вовремя.",
+        L10nKey::ChangeUnknownBody => {
+            "Ответ не пришёл. Операция могла уже завершиться или ещё выполняется; результат будет виден в списке."
+        }
         L10nKey::TreeWindowOpenedEmpty => {
             "Сервер не передал вкладки окна, поэтому оно открылось пустым. Ничего не потеряно: вкладки вернутся, когда сервер ответит. Если ответа нет, выполните «Перезапустить сервер tty7» из палитры команд."
         }

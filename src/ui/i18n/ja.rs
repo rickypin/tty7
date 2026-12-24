@@ -1315,6 +1315,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeDeleteFailed => "{name} を削除できませんでした",
         L10nKey::FileTreeCreateFailed => "{name} を作成できませんでした",
         L10nKey::FileTreeRenameFailed => "{name} の名前を変更できませんでした",
+        L10nKey::FileTreeDeleteUnknown => "{name} が削除されたかどうかは不明です",
+        L10nKey::FileTreeCreateUnknown => "{name} が作成されたかどうかは不明です",
+        L10nKey::FileTreeRenameUnknown => "{name} の名前が変更されたかどうかは不明です",
         L10nKey::FileTreeDownloadFailed => "{name} をダウンロードできませんでした",
         L10nKey::FileTreeDownloaded => "{path} にダウンロードしました",
         L10nKey::FileTreeDownloadTooLarge => {
@@ -1352,6 +1355,16 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropReplace => "置き換える",
         L10nKey::FileDropFailed => "{name} をコピーできませんでした",
         L10nKey::FileDropFailedMany => "{name} をコピーできませんでした。他に {n} 件も失敗しました",
+        L10nKey::FileDropMaybeAside => {
+            "応答がありませんでした。元のものは同じフォルダの「{name}」になっている可能性があります"
+        }
+        L10nKey::FileDropUnknown => "{name} がコピーされたかどうかは不明です",
+        L10nKey::FileDropUnknownMany => {
+            "{name} がコピーされたかどうかは不明です。他に {n} 件もコピーされていない可能性があります"
+        }
+        L10nKey::FileDropUnknownAside => {
+            "応答がありませんでした。元のものは同じフォルダの「{name}」になっています。新しいコピーは所定の位置にあるか、まだ「{staged}」のままです"
+        }
         L10nKey::SshPromptNewKey => "新しいキー {fingerprint}",
         L10nKey::SshPromptOldKey => "以前のキー {old_fingerprint}",
         L10nKey::SshPromptHostKeyNewAlgorithm => {
@@ -1362,6 +1375,10 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorCantRead => "{path} を読み取れません: {e}",
         L10nKey::EditorNotUtf8 => "「{path}」は有効な UTF-8 ではありません",
         L10nKey::EditorSaveFailed => "{name} を保存できませんでした",
+        L10nKey::EditorSaveUnknown => "{name} が保存されたかどうかは不明です",
+        L10nKey::EditorSaveUnknownBody => {
+            "応答がありませんでした。ファイルはすでに書き込まれたか、まだ書き込み中の可能性があります。編集中の内容はここに残っています。この後「ディスク上で変更されました」と表示された場合、この保存によるものかもしれません。"
+        }
         L10nKey::EditorUnsavedChanges => "「{name}」には保存されていない変更があります",
         L10nKey::EditorDiscard => "破棄",
         L10nKey::EditorNoFileOpen => "開かれているファイルはありません",
@@ -1947,6 +1964,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::IoReadOnly => "その場所は読み取り専用です。",
         L10nKey::IoBusy => "他のプログラムが使用中です。",
         L10nKey::IoTimedOut => "時間内に応答がありませんでした。",
+        L10nKey::ChangeUnknownBody => {
+            "応答がありませんでした。すでに完了したか、まだ処理中の可能性があります。結果は一覧に表示されます"
+        }
         L10nKey::TreeWindowOpenedEmpty => {
             "サーバーがこのウィンドウのタブを渡さなかったため、空のまま開きました。失われたものはなく、応答すれば戻ります。戻らない場合はコマンドパレットの「tty7 server を再起動」を実行してください"
         }

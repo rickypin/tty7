@@ -32,6 +32,8 @@ pub(crate) mod links;
 pub mod local_link;
 pub mod lsp;
 pub mod machine_mirror;
+#[cfg(test)]
+pub(crate) mod mute_host;
 pub mod notice;
 pub(crate) mod palette;
 pub mod pane;

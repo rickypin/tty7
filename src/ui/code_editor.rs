@@ -14,6 +14,7 @@ use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use tty7_core::core::machine::TabId;
+use tty7_core::daemon::control::Unanswered;
 
 use crate::ui::app::{TITLE_BAR_BORDER, TitleStripRow as _, Tty7App};
 use crate::ui::document_column::DocumentChrome;
@@ -1926,6 +1927,16 @@ impl Tty7App {
                         f.note_disk_changed(observed);
                         app.editor_saves_failed(id);
                         app.editor_ask_overwrite(id, window, cx);
+                    }
+                    // The buffer stays as it is, and so does what it takes the
+                    // disk to hold: if this was written after all, the next
+                    // save or the watcher finds a change there and asks.
+                    SaveOutcome::Failed(e) if Unanswered::is(&e) => {
+                        f.save_then_close = false;
+                        let title = t_fmt(L10nKey::EditorSaveUnknown, &[("name", &f.label())]);
+                        let body = t(L10nKey::EditorSaveUnknownBody);
+                        HostOps::notify_unknown(window, cx, &title, body);
+                        app.editor_saves_failed(id);
                     }
                     SaveOutcome::Failed(e) => {
                         f.save_then_close = false;
@@ -5100,5 +5111,81 @@ mod deleted_file_gpui_tests {
         close(&mut vcx);
         assert!(!vcx.has_pending_prompt(), "nothing to lose");
         assert!(!is_open(&mut vcx, id));
+    }
+}
+
+/// What the editor says and does about a save the machine did not answer.
+#[cfg(test)]
+mod unanswered_save_gpui_tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::ui::app::quit_gpui_tests::{launch, open_window};
+    use crate::ui::host_ops::said;
+    use crate::ui::mute_host::{MuteHost, Silent};
+
+    #[gpui::test]
+    fn a_save_that_got_no_answer_is_neither_saved_nor_failed(cx: &mut TestAppContext) {
+        launch(cx, false);
+        for (silent, one_file) in [
+            (Silent::Made, true),
+            (Silent::NotMade, true),
+            (Silent::Made, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = std::fs::canonicalize(dir.path()).unwrap().join("notes.txt");
+            std::fs::write(&path, "old\n").unwrap();
+            let machine = MuteHost::new(HostId::from_connection_key("mute"));
+            machine.stay_silent("write", 0, silent);
+            let win = open_window(cx);
+            let (app, mut vcx) = (win.app.clone(), win.vcx.clone());
+            crate::ui::i18n::set_locale("en");
+            said::take();
+
+            let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
+            let (there, from) = (path.clone(), machine.clone());
+            let Ok(Ok(loaded)) = std::thread::spawn(move || load_file(&*from, there)).join() else {
+                panic!("the file opens")
+            };
+            let id = app.update_in(&mut vcx, |app, window, cx| {
+                let id = app.editor_install(machine.clone(), loaded, tab, true, window, cx);
+                let input = app.buffer(id).unwrap().input.clone();
+                replace_buffer_text(&input, "mine\n", window, cx);
+                app.editor_note_edit(id, cx);
+                // A close waits for it.
+                if one_file {
+                    app.editor_close_file(0, window, cx);
+                } else {
+                    let then = AfterUnsaved::CloseFiles(tab, vec![id]);
+                    assert!(app.editor_guard_unsaved(vec![id], then, window, cx));
+                }
+                id
+            });
+            vcx.simulate_prompt_answer(t(L10nKey::Save));
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut told = said::take();
+            while told.is_empty() {
+                assert!(Instant::now() < deadline, "nothing was said");
+                std::thread::sleep(Duration::from_millis(5));
+                vcx.run_until_parked();
+                told = said::take();
+            }
+            let [(title, body)] = &told[..] else {
+                panic!("{told:?}")
+            };
+            assert_eq!(title, "Not known whether notes.txt was saved");
+            assert!(body.contains("Your text is still here."), "{body}");
+            app.read_with(&vcx, |app, cx| {
+                let f = app.buffer(id).expect("not closed");
+                assert!(f.dirty && !f.saving);
+                assert_eq!(f.input.read(cx).text().to_string(), "mine\n");
+                assert!(!f.save_then_close && app.editor.waiters.is_empty());
+            });
+            let held = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(held == "mine\n", silent == Silent::Made);
+        }
     }
 }

@@ -596,10 +596,15 @@ impl ControlRequest {
             // between asks would only stack up requests behind a peer that has
             // stopped answering.
             | PaneProcs { .. } => Duration::from_secs(5),
-            ReadFile { .. } | WriteFile { .. } => Duration::from_secs(30),
-            CreateFileNew { .. } | CreateDir { .. } | Rename { .. } | Remove { .. } => {
-                Duration::from_secs(10)
-            }
+            ReadFile { .. } => Duration::from_secs(30),
+            // As with a git write, the peer goes on until it is done, waited
+            // for or not: a big directory can take it a while to remove, and
+            // the last of a file is still on its way to it at first.
+            WriteFile { .. }
+            | CreateFileNew { .. }
+            | CreateDir { .. }
+            | Rename { .. }
+            | Remove { .. } => crate::core::git::ops::GIT_WRITE_DEADLINE,
             Git { .. } | GitStream { .. } | Search { .. } => Duration::from_secs(20),
             // Past the host's own time budget (`ContentLimits::max_millis`),
             // so a search that ran long still gets to say what it found.
@@ -645,6 +650,20 @@ impl ControlRequest {
 
     pub fn returns_blob(&self) -> bool {
         matches!(self, ControlRequest::ReadFile { .. })
+    }
+
+    /// Whether carrying it out changes a file or directory, so that it matters
+    /// whether it was when no answer comes.
+    fn changes_files(&self) -> bool {
+        use ControlRequest::*;
+        matches!(
+            self,
+            WriteFile { .. }
+                | CreateFileNew { .. }
+                | CreateDir { .. }
+                | Rename { .. }
+                | Remove { .. }
+        )
     }
 }
 
@@ -878,6 +897,31 @@ impl std::fmt::Display for WireError {
 }
 
 impl std::error::Error for WireError {}
+
+/// What is inside the error of a change to a file or directory that the peer
+/// was sent and did not answer. It may have been made, may still be going on,
+/// or may never have got there, so nothing can be said to have failed.
+#[derive(Debug)]
+pub struct Unanswered(String);
+
+impl Unanswered {
+    /// `why`, for a change that may have been made all the same.
+    pub fn error(why: io::Error) -> io::Error {
+        io::Error::new(why.kind(), Unanswered(why.to_string()))
+    }
+
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; it may have been done all the same", self.0)
+    }
+}
+
+impl std::error::Error for Unanswered {}
 
 impl WireErrorKind {
     pub fn to_io_kind(self) -> io::ErrorKind {
@@ -1698,6 +1742,7 @@ impl ControlClient {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
         // Read off before `req` is moved into the message below.
         let timed = matches!(req, ControlRequest::Ping);
+        let changes_files = req.changes_files();
         let upload = (req.takes_blob() && blob.len() > SEND_PIECE)
             .then(|| Upload::begin(&self.inner.uploads));
         let sent_at = Instant::now();
@@ -1725,6 +1770,10 @@ impl ControlClient {
             true => deadline.max(DEADLINE_BEHIND_UPLOAD),
             false => deadline,
         };
+        let no_answer = |why: io::Error| match changes_files {
+            true => Unanswered::error(why),
+            false => why,
+        };
         match self.recv_within(&rx, limit) {
             Ok(reply) => {
                 let blob = self.inner.take_blob(req_id);
@@ -1743,22 +1792,26 @@ impl ControlClient {
                     // no measurement at all.
                     self.inner.last_rtt_us.store(us.max(1), Ordering::Relaxed);
                 }
-                out
+                // A link that goes down answers for the peer.
+                out.map_err(|e| match e.kind() {
+                    io::ErrorKind::ConnectionReset => no_answer(e),
+                    _ => e,
+                })
             }
             Err(RecvTimeoutError::Timeout) => {
                 self.inner.forget(req_id);
                 let _ = self.inner.send(&ControlClientMsg::Cancel { req_id });
-                Err(io::Error::new(
+                Err(no_answer(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("control request {req_id} timed out after {limit:?}"),
-                ))
+                )))
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.inner.forget(req_id);
-                Err(io::Error::new(
+                Err(no_answer(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "control connection closed while the request was in flight",
-                ))
+                )))
             }
         }
     }
@@ -3480,28 +3533,28 @@ mod tests {
                 },
                 s(30),
             ),
-            (R::WriteFile { path: "/".into() }, s(30)),
-            (R::CreateFileNew { path: "/".into() }, s(10)),
+            (R::WriteFile { path: "/".into() }, s(120)),
+            (R::CreateFileNew { path: "/".into() }, s(120)),
             (
                 R::CreateDir {
                     path: "/".into(),
                     recursive: false,
                 },
-                s(10),
+                s(120),
             ),
             (
                 R::Rename {
                     from: "/".into(),
                     to: "/".into(),
                 },
-                s(10),
+                s(120),
             ),
             (
                 R::Remove {
                     path: "/".into(),
                     recursive: false,
                 },
-                s(10),
+                s(120),
             ),
             (
                 R::Git {
@@ -4435,6 +4488,96 @@ mod tests {
             });
             let err = client.call_with_deadline(stat(), &[], LIMIT).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    /// Which errors leave it open whether a file was changed.
+    mod unanswered_changes {
+        use super::*;
+
+        fn changes() -> Vec<ControlRequest> {
+            let path = || "/home/me/f".to_string();
+            vec![
+                ControlRequest::WriteFile { path: path() },
+                ControlRequest::CreateFileNew { path: path() },
+                ControlRequest::CreateDir {
+                    path: path(),
+                    recursive: false,
+                },
+                ControlRequest::Rename {
+                    from: path(),
+                    to: path(),
+                },
+                ControlRequest::Remove {
+                    path: path(),
+                    recursive: true,
+                },
+            ]
+        }
+
+        fn read(sock: &mut TcpStream) -> Option<u64> {
+            match ControlClientMsg::read(sock) {
+                Ok(ControlClientMsg::Request { req_id, .. })
+                | Ok(ControlClientMsg::RequestBlob { req_id, .. }) => Some(req_id),
+                _ => None,
+            }
+        }
+
+        fn failure(client: &ControlClient, req: ControlRequest) -> io::Error {
+            client
+                .call_with_deadline(req, &[], Duration::from_millis(50))
+                .unwrap_err()
+        }
+
+        #[test]
+        fn a_change_that_is_not_answered_in_time_may_have_been_made() {
+            let client = client_with_peer(no_events(), |mut sock| {
+                let _ = io::copy(&mut sock, &mut io::sink());
+            });
+            for req in changes() {
+                let what = format!("{req:?}");
+                let e = failure(&client, req);
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{what}");
+                assert!(Unanswered::is(&e), "{what}");
+                assert!(!WireError::refused(&e), "{what}");
+                // For those that show the error as it is.
+                assert!(e.to_string().ends_with("may have been done all the same"));
+            }
+            let e = failure(&client, ControlRequest::Stat { path: "/f".into() });
+            assert!(!Unanswered::is(&e), "a question changes nothing");
+        }
+
+        #[test]
+        fn a_change_the_link_went_down_on_may_have_been_made() {
+            for req in changes() {
+                let what = format!("{req:?}");
+                let client = client_with_peer(no_events(), |mut sock| {
+                    read(&mut sock);
+                });
+                let e = client.call_full(req.clone(), &[]).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "{what}");
+                assert!(Unanswered::is(&e), "{what}");
+                let e = client.call_full(req, &[]).unwrap_err();
+                assert!(!Unanswered::is(&e), "{what}: never sent");
+            }
+        }
+
+        #[test]
+        fn a_change_the_peer_refused_was_not_made() {
+            let client = client_with_peer(no_events(), |mut sock| {
+                while let Some(req_id) = read(&mut sock) {
+                    let reply = ControlReply::Err(WireError::new(WireErrorKind::NotFound, "no"));
+                    ControlServerMsg::Response { req_id, reply }
+                        .encode(&mut sock)
+                        .unwrap();
+                }
+            });
+            for req in changes() {
+                let what = format!("{req:?}");
+                let e = client.call_full(req, &[]).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{what}");
+                assert!(!Unanswered::is(&e), "{what}");
+            }
         }
     }
 }

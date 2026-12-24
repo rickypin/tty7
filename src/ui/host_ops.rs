@@ -5,8 +5,9 @@ use std::hash::Hash;
 use gpui::{App, Context, Window};
 use gpui_component::WindowExt as _;
 
-use crate::ui::i18n::L10nKey;
+use crate::ui::i18n::{L10nKey, t};
 use gpui_component::notification::Notification;
+use tty7_core::daemon::control::Unanswered;
 
 #[allow(unused_imports)]
 pub use tty7_core::host::{
@@ -210,6 +211,24 @@ where
     rx.recv().await.ok()
 }
 
+/// The notices of a test's thread, which a [`Notification`] does not show.
+#[cfg(test)]
+pub(crate) mod said {
+    use std::cell::RefCell;
+
+    thread_local!(static SAID: RefCell<Vec<(String, String)>> = RefCell::default());
+
+    pub(super) fn note(title: &str, body: &str) {
+        SAID.with_borrow_mut(|said| said.push((title.to_string(), body.to_string())));
+    }
+
+    /// Title and body of each since it was last asked, the body only of one
+    /// that says that it is not known how a change ended.
+    pub(crate) fn take() -> Vec<(String, String)> {
+        SAID.take()
+    }
+}
+
 pub struct HostOps;
 
 impl HostOps {
@@ -299,6 +318,34 @@ impl HostOps {
             Notification::error(explain_io(err)).title(context.to_string()),
             cx,
         );
+        #[cfg(test)]
+        said::note(context, "");
+    }
+
+    /// For a change to files that was sent and not answered: it did not fail,
+    /// as far as anyone knows, and `title` must not say that it did.
+    pub fn notify_unknown(window: &mut Window, cx: &mut App, title: &str, body: &str) {
+        window.push_notification(
+            Notification::warning(body.to_string()).title(title.to_string()),
+            cx,
+        );
+        #[cfg(test)]
+        said::note(title, body);
+    }
+
+    /// Says how a change to files ended that came back as `err`: `failed`, or
+    /// `unknown` when the machine gave no answer.
+    pub fn notify_change_err(
+        window: &mut Window,
+        cx: &mut App,
+        failed: &str,
+        unknown: &str,
+        err: &std::io::Error,
+    ) {
+        match Unanswered::is(err) {
+            true => Self::notify_unknown(window, cx, unknown, t(L10nKey::ChangeUnknownBody)),
+            false => Self::notify_err(window, cx, failed, err),
+        }
     }
 }
 
