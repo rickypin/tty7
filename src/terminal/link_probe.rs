@@ -64,8 +64,8 @@ pub(super) struct LinkProbeCache {
     /// Paths already out with the host, so a hover repeated every mouse-move
     /// asks once rather than once per frame.
     in_flight: HashSet<PathBuf>,
-    /// Whether [`Self::probe_here`] is to give only fresh answers.
-    insisting: bool,
+    /// What [`Self::probe_here`] knew before this is not good enough for it.
+    insisting: Option<Instant>,
     /// Whether a lookup since [`Self::insist`] got no answer.
     unanswered: bool,
 }
@@ -105,12 +105,15 @@ impl LinkProbeCache {
     /// [insists](Self::insist) goes without it.
     pub fn probe_here(&mut self, path: &Path, require_file: bool) -> Probe {
         let known = self.answers.get(path).copied();
-        let fresh = known.is_some_and(|(_, at)| at.elapsed() < FRESH_FOR);
+        let fresh = known.is_some_and(|(_, at)| match self.insisting {
+            Some(since) => at >= since,
+            None => at.elapsed() < FRESH_FOR,
+        });
         if !fresh && !self.in_flight.contains(path) {
             self.wanted.insert(path.to_path_buf());
         }
         match known {
-            Some((known, _)) if fresh || !self.insisting => known.answers(require_file),
+            Some((known, _)) if fresh || self.insisting.is_none() => known.answers(require_file),
             _ => {
                 self.unanswered = true;
                 Probe::Unknown
@@ -118,10 +121,10 @@ impl LinkProbeCache {
         }
     }
 
-    /// Starts or ends a lookup that takes no old answer. Says whether the one
-    /// that ends here went without an answer it wanted.
-    pub fn insist(&mut self, on: bool) -> bool {
-        self.insisting = on;
+    /// Starts a lookup that takes no answer from before `since`, or ends it.
+    /// Says whether the one that ends here went without an answer it wanted.
+    pub fn insist(&mut self, since: Option<Instant>) -> bool {
+        self.insisting = since;
         std::mem::take(&mut self.unanswered)
     }
 
@@ -148,10 +151,17 @@ impl LinkProbeCache {
     /// already know came back — a caller that re-resolves on every answer
     /// would otherwise repaint for replies that change nothing.
     pub fn land(&mut self, answers: Vec<(PathBuf, Existence)>) -> bool {
+        let now = Instant::now();
+        self.land_here(answers.into_iter().map(|(p, e)| (p, e, now)).collect())
+    }
+
+    /// The same for paths on this machine, each with when it was looked for:
+    /// what was there then may be gone by the time the answer is here.
+    pub fn land_here(&mut self, answers: Vec<(PathBuf, Existence, Instant)>) -> bool {
         let mut news = false;
-        for (path, existence) in answers {
+        for (path, existence, at) in answers {
             self.in_flight.remove(&path);
-            let before = self.answers.insert(path, (existence, Instant::now()));
+            let before = self.answers.insert(path, (existence, at));
             news |= before.map(|(before, _)| before) != Some(existence);
         }
         // Cheaper than tracking use order, and correct for the same reason the
@@ -217,6 +227,38 @@ mod tests {
         assert!(cache.land(vec![(PathBuf::from("/a/b.rs"), Existence::File)]));
         assert!(!cache.land(vec![(PathBuf::from("/a/b.rs"), Existence::File)]));
         assert!(cache.land(vec![(PathBuf::from("/a/b.rs"), Existence::Missing)]));
+    }
+
+    /// A click is about what is there when it lands, so a look that was under
+    /// way by then does not do, however new its answer is.
+    #[test]
+    fn a_click_takes_no_answer_from_before_it() {
+        let mut cache = LinkProbeCache::default();
+        cache.retarget(local());
+        let path = Path::new("/a/b.rs");
+        let hit = Probe::Hit { is_dir: false };
+        let asked = |cache: &mut LinkProbeCache| cache.take_wanted() == [path.to_path_buf()];
+        let land = |cache: &mut LinkProbeCache, there, looked| {
+            cache.land_here(vec![(path.to_path_buf(), there, looked)])
+        };
+        let clicked = Instant::now();
+        let before = clicked - Duration::from_millis(1);
+        assert_eq!(cache.probe_here(path, false), Probe::Unknown);
+        assert!(asked(&mut cache));
+        land(&mut cache, Existence::Missing, before);
+        assert_eq!(cache.probe_here(path, false), Probe::Miss);
+        assert!(!asked(&mut cache), "the pointer is fine with it");
+
+        cache.insist(Some(clicked));
+        assert_eq!(cache.probe_here(path, false), Probe::Unknown);
+        assert!(asked(&mut cache));
+        land(&mut cache, Existence::Missing, before);
+        assert_eq!(cache.probe_here(path, false), Probe::Unknown);
+        assert!(asked(&mut cache), "that one does not say");
+        land(&mut cache, Existence::File, clicked);
+        assert_eq!(cache.probe_here(path, false), hit);
+        assert!(cache.insist(None), "it had to go without at first");
+        assert!(!cache.insist(None));
     }
 
     #[test]

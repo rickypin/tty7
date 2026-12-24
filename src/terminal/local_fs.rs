@@ -41,8 +41,8 @@ pub(super) fn patience() -> Duration {
     dead::patience_here().unwrap_or(Duration::from_secs(20))
 }
 
-/// A path that has been read for this long is taken not to answer: it is left
-/// alone, by whoever asks, until the read that is out comes back.
+/// A path that has been read for this long is taken not to answer: no Tab
+/// reads it again until the read that is out comes back.
 pub(super) const STUCK_AFTER: Duration = match cfg!(test) {
     true => Duration::from_millis(300),
     false => Duration::from_secs(2),
@@ -205,7 +205,8 @@ pub(super) fn noting_what_is_left_out<T>(look: impl FnOnce() -> T) -> (T, Option
     (found, LEFT_OUT.take())
 }
 
-pub(super) type LinkAnswer = (PathBuf, Existence);
+/// With when the path was looked for.
+pub(super) type LinkAnswer = (PathBuf, Existence, Instant);
 
 /// Where a pane is told what was found.
 ///
@@ -282,12 +283,13 @@ fn answer_the_line(dir: &Path) {
         if inbox.to.is_closed() {
             continue;
         }
+        let looked = Instant::now();
         let existence = match local_probe(&path, false) {
             Probe::Hit { is_dir: true } => Existence::Dir,
             Probe::Hit { is_dir: false } => Existence::File,
             Probe::Miss | Probe::Unknown => Existence::Missing,
         };
-        let _ = inbox.to.try_send((path, existence));
+        let _ = inbox.to.try_send((path, existence, looked));
         let _ = inbox.bell.try_send(());
     }
 }
@@ -418,12 +420,15 @@ mod tests {
 
         let here = std::env::temp_dir();
         assert!(ask_about(&here, &to), "another directory is another line");
-        assert_eq!(wait(&from, soon()), Some((here, Existence::Dir)));
+        let (path, found, _) = wait(&from, soon()).expect("it is answered");
+        assert_eq!((path, found), (here, Existence::Dir));
 
+        let back = Instant::now();
         drop(mount);
-        for _ in 0..50 {
-            let (path, found) = wait(&from, soon()).expect("each is answered in the end");
+        for i in 0..50 {
+            let (path, found, looked) = wait(&from, soon()).expect("each is answered in the end");
             assert_eq!(found, Existence::Missing, "{}", path.display());
+            assert_eq!(looked < back, i == 0, "the first had been looked for");
         }
     }
 

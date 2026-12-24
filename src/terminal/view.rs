@@ -612,15 +612,17 @@ struct TabPress {
     line: String,
     cursor: usize,
     forward: bool,
+    /// [`RemoteTerminal::prompt_cycle`]: which prompt this is.
+    prompt: u64,
+    dirs: TabDirs,
+}
+
+/// Where a Tab looks for paths, if that is on this machine at all.
+#[derive(Clone, Debug, PartialEq)]
+struct TabDirs {
     cwd: Option<std::path::PathBuf>,
     /// A WSL pane's directory, over the distro's share.
     share_cwd: Option<std::path::PathBuf>,
-}
-
-impl TabPress {
-    fn is_on(&self, editor: &CmdEditor) -> bool {
-        self.cursor == editor.cursor() && self.line == editor.text()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5583,6 +5585,7 @@ impl TerminalView {
         // and an empty command when that was nothing, which is the blank line
         // #433 reports.
         self.flush_typeahead();
+        self.late_tab = None;
         let line = self.cmd.text();
         if !line.trim().is_empty() {
             let cwd = self.cwd();
@@ -5980,6 +5983,60 @@ impl TerminalView {
             return;
         }
 
+        if self.tab_is_out() {
+            return;
+        }
+        let tab = TabPress {
+            line: self.cmd.text(),
+            cursor: self.cmd.cursor(),
+            forward,
+            prompt: self.terminal.prompt_cycle(),
+            dirs: self.tab_dirs(),
+        };
+        let look = {
+            let (tab, shell) = (tab.clone(), self.shell_program());
+            move || {
+                completion::Looked::by(|| match &tab.dirs.share_cwd {
+                    Some(share) => completion::complete_foreign(&tab.line, tab.cursor, share),
+                    None => completion::complete(
+                        &tab.line,
+                        tab.cursor,
+                        tab.dirs.cwd.as_deref(),
+                        shell.as_deref(),
+                    ),
+                })
+            }
+        };
+        let (to, from) = smol::channel::unbounded();
+        let again = {
+            let look = look.clone();
+            move || local_fs::ask(&local_fs::LISTINGS, to.clone(), look.clone())
+        };
+        let on_disk = tab.dirs.cwd.is_some() || tab.dirs.share_cwd.is_some();
+        let out = on_disk && again();
+        let looked = if !on_disk {
+            Some(look())
+        } else if out {
+            local_fs::wait(&from, std::time::Instant::now() + local_fs::patience())
+        } else {
+            None
+        };
+        if let Some(looked) = looked {
+            self.finish_tab(tab, looked.settled().map_err(Some), cx);
+            return;
+        }
+        let waiting = cx.spawn({
+            let tab = tab.clone();
+            async move |this, cx| {
+                let looked = completion::outlast(from, out, again).await;
+                let _ = this.update(cx, |view, cx| view.finish_late_tab(tab, looked, cx));
+            }
+        });
+        self.late_tab = Some((tab, waiting));
+        cx.notify();
+    }
+
+    fn tab_dirs(&self) -> TabDirs {
         let cwd = self
             .paths_are_local()
             .then(|| self.local_cwd().or_else(|| std::env::current_dir().ok()))
@@ -5989,58 +6046,21 @@ impl TerminalView {
         } else {
             None
         };
-        if self.tab_is_out() {
-            return;
-        }
-        let tab = TabPress {
-            line: self.cmd.text(),
-            cursor: self.cmd.cursor(),
-            forward,
-            cwd,
-            share_cwd,
-        };
-        let look = {
-            let (tab, shell) = (tab.clone(), self.shell_program());
-            move || {
-                completion::Looked::by(|| match &tab.share_cwd {
-                    Some(share) => completion::complete_foreign(&tab.line, tab.cursor, share),
-                    None => completion::complete(
-                        &tab.line,
-                        tab.cursor,
-                        tab.cwd.as_deref(),
-                        shell.as_deref(),
-                    ),
-                })
-            }
-        };
-        let (to, from) = smol::channel::unbounded();
-        let looked = if tab.cwd.is_none() && tab.share_cwd.is_none() {
-            // Nothing of this machine's disk is asked for.
-            Some(look())
-        } else if !local_fs::ask(&local_fs::LISTINGS, to.clone(), look.clone()) {
-            Some(completion::Looked::default())
-        } else {
-            local_fs::wait(&from, std::time::Instant::now() + local_fs::patience())
-        };
-        if let Some(looked) = looked {
-            self.finish_tab(tab, looked.settled().map_err(Some), cx);
-            return;
-        }
-        let waiting = cx.spawn({
-            let tab = tab.clone();
-            async move |this, cx| {
-                let again = || local_fs::ask(&local_fs::LISTINGS, to.clone(), look.clone());
-                let looked = completion::outlast(from, again).await;
-                let _ = this.update(cx, |view, cx| view.finish_late_tab(tab, looked, cx));
-            }
-        });
-        self.late_tab = Some((tab, waiting));
-        cx.notify();
+        TabDirs { cwd, share_cwd }
     }
 
-    /// Whether the line is as it was for a Tab that is still to be answered.
+    /// Whether everything is as it was for a Tab that is still to be answered.
     fn tab_is_out(&self) -> bool {
-        (self.late_tab.as_ref()).is_some_and(|(tab, _)| tab.is_on(&self.cmd))
+        (self.late_tab.as_ref()).is_some_and(|(tab, _)| self.is_where_it_was(tab))
+    }
+
+    /// The same words typed at the next prompt, or in another directory, are
+    /// another line.
+    fn is_where_it_was(&self, tab: &TabPress) -> bool {
+        tab.cursor == self.cmd.cursor()
+            && tab.line == self.cmd.text()
+            && tab.prompt == self.terminal.prompt_cycle()
+            && tab.dirs == self.tab_dirs()
     }
 
     /// Uses an answer the disk took its time over, if the line still waits for
@@ -6057,7 +6077,7 @@ impl TerminalView {
         let gone = self
             .link_inactive_reason(cx)
             .or_else(|| self.input_inactive_reason())
-            .or_else(|| (!tab.is_on(&self.cmd)).then_some("the line has moved on"))
+            .or_else(|| (!self.is_where_it_was(&tab)).then_some("the line has moved on"))
             .or_else(|| {
                 (self.completion.is_some() || self.reverse_search.is_some())
                     .then_some("another menu is open")
@@ -6082,20 +6102,22 @@ impl TerminalView {
             line,
             cursor,
             forward,
-            cwd,
-            share_cwd,
+            dirs: TabDirs { cwd, share_cwd },
+            ..
         } = tab;
         let comp = match looked {
             Ok(comp) => comp,
             // Not a line for the shell either: it would list the same
             // directory, and hang there with the line in its hands.
             Err(dir) => {
-                let dir = dir.or(share_cwd).or(cwd).unwrap_or_default();
-                log::warn!("{} does not answer: nothing to complete", dir.display());
-                self.remote_completion_notice = Some(t_fmt(
-                    L10nKey::CompletionDirUnanswered,
-                    &[("dir", &dir.display().to_string())],
-                ));
+                log::warn!("nothing to complete without an answer from {dir:?}");
+                self.remote_completion_notice = Some(match dir {
+                    Some(dir) => t_fmt(
+                        L10nKey::CompletionDirUnanswered,
+                        &[("dir", &dir.display().to_string())],
+                    ),
+                    None => t(L10nKey::CompletionUnanswered).to_string(),
+                });
                 cx.notify();
                 return;
             }
@@ -7535,12 +7557,13 @@ impl TerminalView {
         include_loopback: bool,
         cx: &mut Context<Self>,
     ) -> LinkAt {
-        let until = std::time::Instant::now() + local_fs::patience();
+        let landed = std::time::Instant::now();
+        let until = landed + local_fs::patience();
         let mut news = false;
         let found = loop {
-            self.link_probes.insist(true);
+            self.link_probes.insist(Some(landed));
             let found = self.resolve_link_at(col, row, true, include_loopback, cx);
-            if !self.link_probes.insist(false) {
+            if !self.link_probes.insist(None) {
                 break found;
             }
             let answer = (self.link_answers.as_ref())
@@ -7901,7 +7924,7 @@ impl TerminalView {
         // since it asked.
         self.link_probes
             .is_about(crate::ui::host_ops::HostId::LOCAL)
-            && self.link_probes.land(answers)
+            && self.link_probes.land_here(answers)
     }
 
     fn render_input_bar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -21553,7 +21576,6 @@ mod dead_mount_tests {
 
         let file = dir.0.join("later.md");
         std::fs::write(&file, b"now").unwrap();
-        a_while();
         assert_eq!(menu(cx), Some(file.clone()));
         assert!(
             window
@@ -21562,7 +21584,6 @@ mod dead_mount_tests {
             "and the pointer knows as much"
         );
 
-        a_while();
         let mount = Mount::at(&dir.0, Duration::from_millis(20));
         assert_eq!(menu(cx), Some(file.clone()), "what was known has to do");
         drop(mount);
@@ -21571,7 +21592,6 @@ mod dead_mount_tests {
         });
 
         std::fs::remove_file(&file).unwrap();
-        a_while();
         let clicked = std::time::Instant::now();
         assert_eq!(menu(cx), None, "gone again");
         assert!(
@@ -21672,25 +21692,33 @@ mod dead_mount_tests {
 
     #[gpui::test]
     fn a_late_answer_is_no_use_to_a_line_that_moved_on(cx: &mut TestAppContext) {
+        let moves: [(Act, &str); 3] = [
+            (|view, _, cx| view.commit_text("x", cx), "cat nox"),
+            // The cursor is where it was, and the words are what they were.
+            (|view, _, _| view.cmd.set("tac no"), "tac no"),
+            (|view, _, _| view.cmd.move_left(), "cat no"),
+        ];
         let dir = Dir::new("dead-typed-on");
-        let (window, mut daemon) = pane(cx, &dir.0);
-        let mount = Mount::at(&dir.0, Duration::ZERO);
-        tab(cx, &window, "cat no");
-        window
-            .update(cx, |view, _, cx| view.commit_text("x", cx))
-            .unwrap();
-        assert_eq!(line(cx, &window), "cat nox");
-        assert_eq!(pill(cx, &window), None, "nor is it announced any more");
-
-        drop(mount);
-        until(cx, &window, "the answer", |view| view.late_tab.is_none());
-        assert_eq!(line(cx, &window), "cat nox");
-        assert!(
+        for (moves_on, now) in moves {
+            let (window, mut daemon) = pane(cx, &dir.0);
+            let mount = Mount::at(&dir.0, Duration::ZERO);
+            tab(cx, &window, "cat no");
             window
-                .update(cx, |view, _, _| view.completion.is_none())
-                .unwrap()
-        );
-        assert!(sent(&mut daemon).is_empty());
+                .update(cx, |view, window, cx| moves_on(view, window, cx))
+                .unwrap();
+            assert_eq!(line(cx, &window), now);
+            assert_eq!(pill(cx, &window), None, "nor is it announced any more");
+
+            drop(mount);
+            until(cx, &window, "the answer", |view| view.late_tab.is_none());
+            assert_eq!(line(cx, &window), now);
+            assert!(
+                window
+                    .update(cx, |view, _, _| view.completion.is_none())
+                    .unwrap()
+            );
+            assert!(sent(&mut daemon).is_empty());
+        }
     }
 
     /// Neither the shell's own line nor the search over the prompt is a place
@@ -21722,16 +21750,112 @@ mod dead_mount_tests {
         }
     }
 
+    /// The same words are another line at the next prompt, and in another
+    /// directory: `cd` and the same again is quickly typed.
+    #[gpui::test]
+    fn a_late_answer_is_for_the_prompt_it_was_asked_at(cx: &mut TestAppContext) {
+        let elsewhere = Dir::new("dead-elsewhere");
+        std::fs::rename(elsewhere.0.join("notes.md"), elsewhere.0.join("north.md")).unwrap();
+        let prompt = |at_prompt| DaemonMsg::Prompt {
+            active: true,
+            at_prompt,
+            last_exit: None,
+        };
+        let next: [&[DaemonMsg]; 2] = [
+            &[prompt(false), prompt(true)],
+            &[DaemonMsg::Cwd(elsewhere.0.clone())],
+        ];
+        let dir = Dir::new("dead-prompt");
+        for (msgs, there) in next.into_iter().zip(["cat no", "cat north.md"]) {
+            let (window, mut daemon) = pane(cx, &dir.0);
+            let mount = Mount::at(&dir.0, Duration::ZERO);
+            tab(cx, &window, "cat no");
+            assert!(pill(cx, &window).is_some());
+            for msg in msgs {
+                msg.encode(&mut daemon).unwrap();
+            }
+            until(cx, &window, "the news", |view| {
+                view.input_active() && !view.tab_is_out()
+            });
+            assert_eq!(pill(cx, &window), None);
+
+            drop(mount);
+            until(cx, &window, "the answer", |view| view.late_tab.is_none());
+            assert_eq!(line(cx, &window), "cat no");
+            assert!(sent(&mut daemon).is_empty());
+            if there != "cat no" {
+                tab(cx, &window, "cat no");
+                assert_eq!(line(cx, &window).trim_end(), there);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_line_that_is_run_waits_for_nothing(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-run");
+        let (window, mut daemon) = pane(cx, &dir.0);
+        let _mount = Mount::at(&dir.0, Duration::ZERO);
+        tab(cx, &window, "cat no");
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.late_tab.is_some());
+                view.accept_line(cx);
+                assert!(view.late_tab.is_none());
+            })
+            .unwrap();
+        assert_eq!(sent(&mut daemon), b"cat no\r");
+    }
+
+    /// Dead directories have every thread there is. That is not the same as
+    /// nothing to offer: the shell might go and look for itself.
+    #[gpui::test]
+    fn a_tab_there_is_no_thread_for_stays_out_of_the_shell(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-full");
+        let (window, mut daemon) = pane(cx, &dir.0);
+        let gone = Mount::at("/dead-full", Duration::ZERO);
+        let (to, _from) = smol::channel::unbounded();
+        let look = |i| move || local_fs::read(&PathBuf::from(format!("/dead-full/{i}"))).is_some();
+        let taken = (0..)
+            .take_while(|&i| local_fs::ask(&local_fs::LISTINGS, to.clone(), look(i)))
+            .count();
+        eventually("all of them", || gone.threads() == taken);
+
+        tab(cx, &window, "cat no");
+        assert_eq!(pill(cx, &window).as_deref(), Some("listing…"));
+        until(cx, &window, "the notice", |view| view.late_tab.is_none());
+        assert_eq!(
+            pill(cx, &window).as_deref(),
+            Some("no answer from the disk, so nothing was completed"),
+            "it does not say whose fault that is"
+        );
+        assert_eq!(line(cx, &window), "cat no");
+        assert!(sent(&mut daemon).is_empty());
+
+        // The threads come back while the next one waits for its turn.
+        window
+            .update(cx, |view, _, _| view.remote_completion_notice = None)
+            .unwrap();
+        tab(cx, &window, "cat not");
+        drop(gone);
+        until(cx, &window, "the completion", |view| {
+            view.cmd.text().starts_with("cat notes.md")
+        });
+        assert!(sent(&mut daemon).is_empty());
+    }
+
     #[gpui::test]
     fn a_directory_that_does_not_answer_is_named_and_left_alone(cx: &mut TestAppContext) {
-        let dir = Dir::new("dead-named");
-        let (window, mut daemon) = pane(cx, &dir.0);
+        let home = Dir::new("dead-named");
+        let dir = Dir(home.0.join("nas"));
+        std::fs::create_dir(&dir.0).unwrap();
+        std::fs::write(dir.0.join("notes.md"), b"# notes").unwrap();
+        let (window, mut daemon) = pane(cx, &home.0);
         let mount = Mount::at(&dir.0, Duration::ZERO);
         let named = format!(
-            "{} does not answer, so nothing was completed",
+            "{}/ does not answer, so nothing was completed",
             dir.0.display()
         );
-        tab(cx, &window, "cat no");
+        tab(cx, &window, "cat nas/no");
         until(cx, &window, "the notice", |view| {
             view.remote_completion_notice.is_some()
         });
@@ -21740,22 +21864,22 @@ mod dead_mount_tests {
         window
             .update(cx, |view, _, _| view.remote_completion_notice = None)
             .unwrap();
-        tab(cx, &window, "cat not");
+        tab(cx, &window, "cat nas/not");
         until(cx, &window, "the notice again", |view| {
             view.remote_completion_notice.is_some()
         });
         assert_eq!(mount.asked(), 1, "it has not been asked again");
         assert_eq!(mount.threads(), 1);
-        assert_eq!(line(cx, &window), "cat not", "the line stays here");
+        assert_eq!(line(cx, &window), "cat nas/not", "the line stays here");
         assert!(sent(&mut daemon).is_empty());
 
         drop(mount);
         eventually("the mount to be back", || {
             local_fs::read(&dir.0.join("sub")).is_some()
         });
-        tab(cx, &window, "cat not");
+        tab(cx, &window, "cat nas/not");
         until(cx, &window, "the completion", |view| {
-            view.cmd.text().starts_with("cat notes.md")
+            view.cmd.text().starts_with("cat nas/notes.md")
         });
     }
 
@@ -21763,12 +21887,16 @@ mod dead_mount_tests {
     fn a_dead_directory_on_path_costs_only_its_own_commands(cx: &mut TestAppContext) {
         let dir = Dir::new("dead-path");
         let (window, _daemon) = pane(cx, &dir.0);
+        let commands = Dir::new("dead-path-commands");
+        std::fs::write(commands.0.join("tty7-only-here"), b"").unwrap();
+        let path = std::env::join_paths([&dir.0, &commands.0]).unwrap();
+        // SAFETY: each test has a process of its own, and in this one nothing
+        // looks at the environment yet.
+        unsafe { std::env::set_var("PATH", path) };
         let _mount = Mount::at(first_on_path(), Duration::ZERO);
-        tab(cx, &window, "ech");
-        until(cx, &window, "echo", |view| {
-            view.cmd.text().starts_with("echo")
-                || (view.completion.as_ref())
-                    .is_some_and(|menu| menu.all.iter().any(|c| c.text == "echo"))
+        tab(cx, &window, "tty7-on");
+        until(cx, &window, "the command", |view| {
+            view.cmd.text().starts_with("tty7-only-here")
         });
     }
 

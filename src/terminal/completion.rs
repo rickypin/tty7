@@ -89,26 +89,31 @@ const GIVE_UP_AFTER: Duration = match cfg!(test) {
     false => Duration::from_secs(10),
 };
 
-/// What a look that is out comes to in the end, or the directory it is stuck
-/// in, as far as that is known.
+/// What looking comes to in the end, or the directory a look is stuck in, as
+/// far as that is known. `out` says whether one is under way.
 ///
-/// `again` looks once more, and is called whenever nothing has come back for
-/// [`LOOK_AGAIN_AFTER`]. By then the place the others are stuck in is left out, so
-/// a dead directory on `PATH`, or a link to one among the names, costs the
-/// menu that one entry and not all the others.
+/// `again` looks once more, if there is a thread for that, and is called
+/// whenever nothing has come back for [`LOOK_AGAIN_AFTER`]. By then the place
+/// the others are stuck in is left out, so a dead directory on `PATH`, or a
+/// link to one among the names, costs the menu that one entry and not all the
+/// others.
 pub(super) async fn outlast(
     from: Receiver<Looked>,
+    out: bool,
     again: impl Fn() -> bool,
 ) -> Result<Option<Completion>, Option<PathBuf>> {
     let give_up = Instant::now() + GIVE_UP_AFTER;
-    let (mut looks, mut left_out) = (1, None);
-    while looks > 0 {
+    let (mut looks, mut left_out) = (usize::from(out), None);
+    loop {
         let until = give_up.min(Instant::now() + LOOK_AGAIN_AFTER);
         match local_fs::next(&from, until).await.map(Looked::settled) {
             Some(Ok(found)) => return Ok(found),
             Some(Err(dir)) => {
                 looks -= 1;
                 left_out = Some(dir);
+                if looks == 0 {
+                    break;
+                }
             }
             None if Instant::now() >= give_up => break,
             None => looks += usize::from(again()),
@@ -865,6 +870,35 @@ impl CompletionSession {
             }
         }
         Some(lcp.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod outlast_tests {
+    use super::*;
+
+    /// Once every look has been turned away there is nothing left to wait for.
+    /// There may not have been one yet, for want of a thread.
+    #[test]
+    fn a_wait_ends_with_the_last_look() {
+        for out in [true, false] {
+            let (to, from) = smol::channel::unbounded();
+            let look = || {
+                let left_out = Some("/dead".into());
+                let found = None;
+                to.try_send(Looked { found, left_out }).is_ok()
+            };
+            if out {
+                look();
+            }
+            let asked = std::cell::Cell::new(0);
+            let ended = smol::block_on(outlast(from, out, || {
+                asked.set(asked.get() + 1);
+                look()
+            }));
+            assert_eq!(ended.unwrap_err(), Some("/dead".into()));
+            assert_eq!(asked.get(), usize::from(!out));
+        }
     }
 }
 

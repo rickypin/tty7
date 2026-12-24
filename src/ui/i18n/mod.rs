@@ -1884,6 +1884,7 @@ l10n_keys! {
     CompletionRemoteListingFailed,
     CompletionListing,
     CompletionDirUnanswered,
+    CompletionUnanswered,
     CmdUpdateLocalServer,
     CmdUpdateLocalServerSubtitle,
     CmdUpdateRemoteServer,

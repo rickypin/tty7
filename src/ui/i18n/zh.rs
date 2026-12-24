@@ -2124,6 +2124,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CompletionRemoteListingFailed => "远程目录列表失败——{error}",
         L10nKey::CompletionListing => "正在列出目录…",
         L10nKey::CompletionDirUnanswered => "{dir} 没有响应，未能补全",
+        L10nKey::CompletionUnanswered => "磁盘没有响应，未能补全",
         L10nKey::CmdUpdateLocalServer => "更新本机的 tty7 server…",
         L10nKey::CmdUpdateLocalServerSubtitle => "重启到当前应用的版本",
         L10nKey::CmdUpdateRemoteServer => "更新“{machine}”上的 tty7 server…",
