@@ -755,7 +755,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRememberWindowSizeDesc => "前回終了時のサイズと位置でウィンドウを開きます",
         L10nKey::SettingsRestoreLastLayout => "前回のレイアウトを復元",
         L10nKey::SettingsRestoreLastLayoutDesc => {
-            "起動時に前回のタブ、分割、ディレクトリを復元します"
+            "起動時に前回のタブ、分割、ディレクトリを復元します。オフにすると新しいワークスペースで起動します。実行中のセッションは動き続け、「ワークスペースを切り替える」から開けます"
         }
         L10nKey::SettingsShowTrayIcon => "システムトレイアイコンを表示",
         L10nKey::SettingsShowTrayIconDesc => "エージェントの入力待ちを通知",

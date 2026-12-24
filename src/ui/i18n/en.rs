@@ -748,7 +748,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsRestoreLastLayout => "Restore last layout",
         L10nKey::SettingsRestoreLastLayoutDesc => {
-            "Reopen last session's tabs, splits and directories."
+            "Reopen last session's tabs, splits and directories. When off, tty7 starts in a new workspace; what was running keeps running, and Switch Workspace lists it."
         }
         L10nKey::SettingsShowTrayIcon => "Show tray icon",
         L10nKey::SettingsShowTrayIconDesc => "Alerts when an agent needs input; jumps to its pane.",

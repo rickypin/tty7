@@ -1475,19 +1475,19 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let restore = cx.global::<Config>().restore_session;
         let known = id.is_some_and(|id| WorkspaceStore::all(cx).get(id).is_some());
         let workspace = WorkspaceStore::claim(cx, id);
         let is_remote = WorkspaceStore::all(cx)
             .get(workspace)
             .is_some_and(|w| w.is_remote());
-        // Tabs that exist on the machine are shown whatever the restore
-        // setting says: that setting decides whether a window comes back at
-        // launch, not whether an open one shows what is really in it. The
-        // `else` arm below saves this window's session, and saving an empty
-        // one over a live tree would erase it.
+        // A workspace that was here before is shown as it is, whatever the
+        // restore setting says: that setting decides whether a launch opens
+        // it (`windows::open_at_launch`), not what a window on it shows. The
+        // `else` arm below starts a terminal and saves it as the session,
+        // beside tabs this window would not be showing. The mirror alone
+        // cannot tell: until it is pulled it holds nothing.
         let on_machine = id.is_some_and(|id| crate::ui::machine_mirror::machine_holds_tabs(cx, id));
-        let hydrate = on_machine || (known && (restore || is_remote));
+        let hydrate = on_machine || known;
         let session = hydrate.then(Session::default);
         // A window that is about to pull its layout cannot also open the folder
         // the launch asked for as its first terminal — the pull would find a

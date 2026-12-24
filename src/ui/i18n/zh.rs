@@ -648,7 +648,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsRememberWindowSize => "记住窗口大小与位置",
         L10nKey::SettingsRememberWindowSizeDesc => "按上次退出时的大小和位置打开窗口。",
         L10nKey::SettingsRestoreLastLayout => "恢复上次布局",
-        L10nKey::SettingsRestoreLastLayoutDesc => "启动时恢复上次的标签页、分屏和目录。",
+        L10nKey::SettingsRestoreLastLayoutDesc => {
+            "启动时恢复上次的标签页、分屏和目录。关掉后启动时打开新工作区，原来的会话照常运行，可从“切换工作区”找回。"
+        }
         L10nKey::SettingsShowTrayIcon => "显示托盘图标",
         L10nKey::SettingsShowTrayIconDesc => "agent 等待输入时提醒，可跳到对应窗格。",
         L10nKey::SettingsTabs => "标签页",
