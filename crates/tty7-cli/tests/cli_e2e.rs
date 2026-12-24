@@ -2556,6 +2556,26 @@ fn trace_is_transparent_and_reports_lifecycle(daemon: &Daemon) {
     };
     assert_eq!(inside(&["--agent", "claude"]), "1|||");
     assert_eq!(inside(&["--agent", "claude", "--adapter", "pi"]), "1|||");
+    // Nor when the command itself is called `pi`: the session is Claude's.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let pi = daemon.dir.path().join("pi");
+        std::fs::write(&pi, format!("#!/bin/sh\n{script}\n")).expect("write a pi");
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pi = pi.to_string_lossy();
+        let args = [
+            "trace",
+            "--agent",
+            "claude",
+            "--workspace",
+            &ws_id,
+            "--",
+            &pi,
+        ];
+        let out = daemon.cli(&args).output().expect("run a pi as claude");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1|||", "{out:?}");
+    }
     for flags in [&[][..], &["--agent", "reviewer"]] {
         let printed = inside(flags);
         let own: Vec<&str> = printed.split('|').collect();

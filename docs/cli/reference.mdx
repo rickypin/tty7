@@ -265,7 +265,8 @@ named by `--agent`, even with `--adapter pi`. An agent without an adapter of its
 own, such as Goose, has to be named; and so does a Pi that `auto` takes for
 another agent. The extension takes the channel out of the environment when it
 loads, so nothing that this Pi starts gets it. A script that starts several
-agents gives it to each of them.
+agents gives it to each of them. A `trace` whose `--external-id` joins a session
+already there gives its child no working channel.
 
 Daemon unreachable, an old daemon without virtual-session support, or report
 errors are fail-open: the child still runs with its own bytes and exit status,
