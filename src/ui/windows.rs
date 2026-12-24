@@ -591,10 +591,34 @@ pub fn announce_detached_at_launch(cx: &mut App, restored: Option<RestoreTarget>
     });
 }
 
+/// Opens the window a launch starts with.
+///
+/// `restore_session` is about this window and nothing else. Off, the window
+/// gets a workspace of its own, and the earlier ones stay in the switcher with
+/// whatever runs in them. Coming back to an app that is still running
+/// ([`reopen`], or `tty7 <PATH>` with no window up) restores whatever the
+/// setting says: that is not a launch.
+pub fn open_at_launch(cx: &mut App, path: Option<std::path::PathBuf>) {
+    open_at_launch_with(cx, path, open_at);
+}
+
+fn open_at_launch_with(
+    cx: &mut App,
+    path: Option<std::path::PathBuf>,
+    open: impl FnOnce(&mut App, Option<WorkspaceId>, Option<std::path::PathBuf>),
+) {
+    if cx.global::<Config>().restore_session {
+        return open_missing_cli_window_with(cx, path, open);
+    }
+    WorkspaceStore::restore_none(cx);
+    open(cx, None, path);
+}
+
 /// Opens a window after CLI routing reaches a GUI process with no live windows.
 ///
-/// Both shapes of request follow the same restoration policy as normal startup;
-/// see [`restore_target`] for the one way a path narrows it.
+/// Both shapes of request follow the same restoration policy as a launch with
+/// `restore_session` on; see [`restore_target`] for the one way a path narrows
+/// it.
 fn open_missing_cli_window_with(
     cx: &mut App,
     path: Option<std::path::PathBuf>,
@@ -1900,5 +1924,145 @@ pub(crate) mod end_workspace_gpui_tests {
         assert_eq!(win.asked(), Asked::Nothing);
         assert_ne!(workspace_of(&win), stopped, "it goes on with a fresh one");
         assert_eq!(unsaved(&win), 1);
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::core::session::{RemoteRef, RemoteTarget, WindowView, WindowViews};
+    use gpui::TestAppContext;
+
+    /// An app about to open its first window, with `views` left over from the
+    /// last time it ran.
+    fn launching(cx: &mut TestAppContext, restore_session: bool, views: Vec<WindowView>) {
+        crate::core::config::pin_test_config_dir();
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            let mut config = Config::default();
+            config.restore_session = restore_session;
+            cx.set_global(config);
+            crate::ui::keymap::init(cx);
+            WindowRegistry::init(cx);
+            let active = views.first().map(|view| view.id);
+            WorkspaceStore::install_for_test(cx, WindowViews { views, active });
+        });
+    }
+
+    fn remote_view() -> WindowView {
+        WindowView::on_remote(RemoteRef::new(
+            RemoteTarget::Wsl {
+                distro: "Ubuntu".into(),
+            },
+            WorkspaceId::new(),
+        ))
+    }
+
+    #[gpui::test]
+    fn a_launch_that_restores_nothing_opens_a_workspace_of_its_own(cx: &mut TestAppContext) {
+        let last = WindowView::default();
+        let left = [last.id];
+        launching(cx, false, vec![last]);
+
+        cx.update(|cx| open_at_launch(cx, None));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let open: Vec<_> = WindowRegistry::open_windows(cx)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(open.len(), 1, "a launch opens a window");
+            assert!(
+                !left.contains(&open[0]),
+                "the window is not to be on the workspace it does not restore"
+            );
+            let views = WorkspaceStore::all(cx);
+            assert!(views.get(open[0]).is_some_and(|view| view.open));
+            assert!(
+                views.get(left[0]).is_some_and(|view| !view.open),
+                "the last workspace is still listed, and no longer as open"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_launch_that_restores_nothing_leaves_every_workspace_to_the_switcher(
+        cx: &mut TestAppContext,
+    ) {
+        let views = vec![remote_view(), WindowView::default()];
+        let left: Vec<_> = views.iter().map(|view| view.id).collect();
+        launching(cx, false, views);
+        let path = std::path::PathBuf::from("/tmp/somewhere");
+        let mut opened = None;
+
+        cx.update(|cx| {
+            open_at_launch_with(cx, Some(path.clone()), |_, workspace, path| {
+                opened = Some((workspace, path));
+            });
+        });
+
+        assert_eq!(opened, Some((None, Some(path))));
+        cx.update(|cx| {
+            let views = WorkspaceStore::all(cx);
+            for id in left {
+                assert!(
+                    views.get(id).is_some_and(|view| !view.open),
+                    "{id} is to be listed, as a workspace without a window"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn a_launch_restores_the_last_workspace_unless_told_not_to(cx: &mut TestAppContext) {
+        let last = WindowView::default();
+        let restored = last.id;
+        launching(cx, true, vec![last]);
+        let mut opened = None;
+
+        cx.update(|cx| {
+            open_at_launch_with(cx, None, |_, workspace, _| opened = Some(workspace));
+        });
+
+        assert_eq!(opened, Some(Some(restored)));
+    }
+
+    /// Closing the last window retires tty7 to the tray. Bringing it back is
+    /// not a launch, and the workspace that retired is the one to show.
+    #[gpui::test]
+    fn coming_back_to_a_running_app_is_not_a_launch(cx: &mut TestAppContext) {
+        let last = WindowView {
+            open: false,
+            ..WindowView::default()
+        };
+        let retired = last.id;
+        launching(cx, false, vec![last]);
+        let mut opened = None;
+
+        cx.update(|cx| {
+            reopen_with(cx, |_, workspace, _| opened = Some(workspace));
+        });
+
+        assert_eq!(opened, Some(Some(retired)));
+    }
+
+    /// The machine tree is not pulled yet, so nothing says whether the
+    /// workspace has tabs. It is to be asked, not given a new terminal.
+    #[gpui::test]
+    fn a_workspace_opened_with_restoring_off_still_shows_what_is_in_it(cx: &mut TestAppContext) {
+        let last = WindowView::default();
+        let id = last.id;
+        launching(cx, false, vec![last]);
+
+        cx.update(|cx| {
+            open(cx, Some(id));
+            assert!(WindowRegistry::window_for(cx, id).is_some());
+            assert!(
+                crate::ui::tree_sync::layout_is_pending(cx, id),
+                "the window waits for the layout the machine has"
+            );
+        });
     }
 }
