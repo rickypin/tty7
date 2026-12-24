@@ -745,6 +745,17 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
     }
 }
 
+/// The tool call that a report asks the user about. Claude and Codex give the id
+/// of a call with its start and its end and not with a `PermissionRequest`, so
+/// it is known by what the reports of the call say about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskedCall {
+    pub tool: Option<String>,
+    pub summary: String,
+    /// Its id, when this report is also the one that says that it begins.
+    pub begins: Option<String>,
+}
+
 /// What a confirmed child hook report should apply to the virtual-session
 /// registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -757,6 +768,8 @@ pub enum HookSessionPlan {
     Events {
         events: Vec<AgentSessionEventKind>,
         create_if_missing: bool,
+        /// The call that a `Waiting` among them is about.
+        asks: Option<AskedCall>,
     },
     /// End the row with this outcome, after what it handed back; never creates
     /// a row.
@@ -776,6 +789,28 @@ fn fallback_summary(payload: &HookPayload) -> Option<String> {
         .or_else(|| payload.message.clone())
         .or_else(|| payload.tool_name.clone())
         .filter(|text| !text.trim().is_empty())
+}
+
+/// What a report says that a tool call does.
+fn call_summary(payload: &HookPayload) -> String {
+    payload
+        .tool_summary
+        .clone()
+        .or_else(|| payload.summary.clone())
+        .unwrap_or_default()
+}
+
+/// Only of Claude and Codex, whose hooks do not report that a request is over.
+/// Pi's do, and name no call when they ask.
+fn asked_call(payload: &HookPayload) -> Option<AskedCall> {
+    let prompt = payload.prompt.as_ref();
+    matches!(payload.agent, Some(CLIAgent::Claude | CLIAgent::Codex)).then(|| AskedCall {
+        tool: payload.tool_name.clone(),
+        summary: call_summary(payload),
+        begins: prompt
+            .filter(|_| payload.event == HookEventName::QuestionAsked)
+            .map(|prompt| prompt.id.clone()),
+    })
 }
 
 fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessionEventKind {
@@ -842,33 +877,23 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
                 text: payload.prompt_text.clone().unwrap_or_default(),
             }],
             create_if_missing: true,
+            asks: None,
         },
-        HookEventName::ToolStart => {
-            let summary = payload
-                .tool_summary
-                .clone()
-                .or_else(|| payload.summary.clone())
-                .unwrap_or_default();
-            HookSessionPlan::Events {
-                events: vec![AgentSessionEventKind::Activity {
-                    phase: ActivityPhase::Start,
-                    tool: payload.tool_name.clone(),
-                    summary,
-                    call: payload.call.clone(),
-                }],
-                create_if_missing: true,
-            }
-        }
+        HookEventName::ToolStart => HookSessionPlan::Events {
+            events: vec![AgentSessionEventKind::Activity {
+                phase: ActivityPhase::Start,
+                tool: payload.tool_name.clone(),
+                summary: call_summary(payload),
+                call: payload.call.clone(),
+            }],
+            create_if_missing: true,
+            asks: None,
+        },
         HookEventName::ToolEnd | HookEventName::ToolComplete => {
-            let summary = payload
-                .tool_summary
-                .clone()
-                .or_else(|| payload.summary.clone())
-                .unwrap_or_default();
             let mut events = vec![AgentSessionEventKind::Activity {
                 phase: ActivityPhase::End,
                 tool: payload.tool_name.clone(),
-                summary,
+                summary: call_summary(payload),
                 call: payload.call.clone(),
             }];
             // A tool whose call is the agent handing its result back.
@@ -878,19 +903,23 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
             HookSessionPlan::Events {
                 events,
                 create_if_missing: false,
+                asks: None,
             }
         }
         HookEventName::PermissionRequest => HookSessionPlan::Events {
             events: vec![waiting_event(payload, WaitingKind::Permission)],
             create_if_missing: true,
+            asks: asked_call(payload),
         },
         HookEventName::QuestionAsked => HookSessionPlan::Events {
             events: vec![waiting_event(payload, WaitingKind::Question)],
             create_if_missing: true,
+            asks: asked_call(payload),
         },
         HookEventName::Notification => HookSessionPlan::Events {
             events: vec![waiting_event(payload, WaitingKind::Other)],
             create_if_missing: false,
+            asks: None,
         },
         HookEventName::Stop => {
             let mut events = Vec::new();
@@ -916,6 +945,7 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
             HookSessionPlan::Events {
                 events,
                 create_if_missing: false,
+                asks: None,
             }
         }
         HookEventName::SessionEnd | HookEventName::SubagentStop => HookSessionPlan::End {
@@ -1084,6 +1114,7 @@ mod tests {
                     },
                 ],
                 create_if_missing: false,
+                asks: None,
             }
         );
         // A field of another shape is left out and takes nothing with it.
@@ -1106,6 +1137,36 @@ mod tests {
         );
         assert!(!launch.running, "only a launch that says so is running");
         assert!(!launch.finished, "and only one that says so is over");
+    }
+
+    #[test]
+    fn a_request_says_what_the_call_does_and_a_question_that_it_begins() {
+        let asks = |agent: &str, event: &str| {
+            let body = serde_json::json!({
+                "agent": agent, "event": event, "session_id": "s", "agent_id": "a1",
+                "tool_name": "Bash", "summary": "make", "call": { "id": "t1" },
+                "prompt": { "id": "p1", "kind": "permission", "tool": "Bash", "summary": "make it" },
+            });
+            match plan_hook_session(&parse_hook_payload(body.to_string().as_bytes()).unwrap()) {
+                HookSessionPlan::Events { asks, .. } => asks,
+                plan => panic!("{plan:?}"),
+            }
+        };
+        let asked = |begins: Option<&str>| {
+            Some(AskedCall {
+                tool: Some("Bash".into()),
+                summary: "make".into(),
+                begins: begins.map(str::to_string),
+            })
+        };
+        for agent in ["claude", "codex"] {
+            assert_eq!(asks(agent, "permission-request"), asked(None));
+            assert_eq!(asks(agent, "question-asked"), asked(Some("p1")));
+            for event in ["tool-start", "tool-complete", "notification", "stop"] {
+                assert_eq!(asks(agent, event), None, "{event}");
+            }
+        }
+        assert_eq!(asks("pi", "permission-request"), None);
     }
 
     #[test]

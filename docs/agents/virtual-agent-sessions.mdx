@@ -286,7 +286,10 @@ While already waiting with the **same** `Some(request_id)`:
 
 When both ids are `None`, identical `(kind, summary)` is ignored; changed
 `(kind, summary)` starts a new episode. Every other normalized event, and
-`End`/`Lost`, ends the episode by clearing `waiting`.
+`End`/`Lost`, ends the episode by clearing `waiting`. An `Activity` does not when
+it is known to be about another call than the one that waits, and it can also
+bring back the episode of an earlier request: see
+[Several calls at once](#several-calls-at-once).
 
 ### `SessionCapabilities`
 
@@ -857,6 +860,44 @@ optional local history, tree snapshots or deltas, notifications, the terminal
 fallback, or anything the mobile gateway sends. The window keeps it with the log
 it has read, in memory.
 
+### Several calls at once
+
+An agent can make several tool calls together, and one of them can wait for the
+user while another ends. For a subagent of Claude or Codex the daemon keeps track
+of the calls that have started and not ended, by `call.id`. A `PermissionRequest`
+names no call, so it counts as one of the call that started last with the same
+tool and summary. While a request is open, a report of a call does this:
+
+| Report | Effect on the request |
+|---|---|
+| The end of the call that asked | Over. |
+| The end of another call | None. If that one has the same tool and summary, the request is over: it can be the one that asked. |
+| The start of a call, at most 3 seconds after the last request | None: it can have been made together with the one that asks. |
+| The start of a call later than that | Over: an agent makes its next calls when it has the results of the ones before. |
+| A call without an id, or the end of one whose start was not reported | Over. |
+
+Every report of a call ends a request that no started call was found for, and one
+of any other session: of a Pi, of `tty7 trace`, or of the pane's own agent, whose
+calls are not reported when they start. A `Waiting` that is not about a call, as
+from a `Notification`, takes the place of all requests and ends them.
+
+The hooks do not say when the user answers in the agent itself. After an approval
+there the session goes on waiting until the call ends, and after a refusal until a
+report from the table says that the request is over, or the turn ends.
+
+Two calls can ask at the same time. The session shows the last request. The
+earlier one is still held, for what is left of its 60 seconds, and can be answered
+by its `request_id`. When the later one is answered or its call ends, the earlier
+one is shown again, with its `since_ms` and without another log entry; the window
+tells of it as of a new one. A request that is not held, because its time is up
+or because a subagent of Codex asked, is not shown again: the agent asks in its own
+window. Both are never on the page at once.
+
+An answer is for the request that it names and for no other. As the next request
+comes up where the last one was, the daemon refuses an answer within a second of
+one to another request that was open at the same time, with `invalid_input`, and
+goes on waiting: it can be what is left of a double click.
+
 ## Control protocol and feature negotiation
 
 ### Types
@@ -1072,7 +1113,7 @@ On the first event that leaves `starting` (`Prompt`, `Activity`, `Waiting`,
 | `Start` | `starting`/`running` | No status change; `Start` log only if ring has none | Ignore if duplicate (`applied: false`) |
 | `Start` | `ended`/`lost` | Ignore for `Event` action; reattach only via report `Start` | Ignored |
 | `Prompt` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = None`; set title from first prompt if unset | Append `Prompt` |
-| `Activity` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`; `current = Some(call description, summary or tool label, ≤512B)` | Append `Activity` |
+| `Activity` | not `ended`/`lost` | `starting`→`running`; `status = working`; clear `waiting`, unless a request [is still open](#several-calls-at-once); `current = Some(call description, summary or tool label, ≤512B)` | Append `Activity` |
 | `Waiting` | not `ended`/`lost` | `starting`→`running`; `status = waiting`; a new episode sets `since_ms = now`; same `Some(request_id)` with changed `kind`/`summary` updates fields and keeps `since_ms`; identical repeat is ignored; keep `current` | Append `Waiting` for a new episode or changed same-request-id update; identical repeat appends nothing |
 | `Reply` | not `ended`/`lost` | `starting`→`running`; clear `waiting`; set `status = working` unless it was `done` (keep `done` if reply is late) | Append `Reply` always |
 | `TurnDone` | not `ended`/`lost` | `starting`→`running`; `status = done`; clear `waiting`, `current = None` | Append once per turn; duplicate while already `done` with no intervening `Prompt` is ignored |
@@ -1594,7 +1635,8 @@ reported thread/session id.
   one notification per virtual session/episode, subject to
   `notify_on_agent_session_waiting` and the existing notification policy;
   identical or same-request-id Waiting updates and `TurnDone`/`End`/Done never
-  notify. If the parent pane itself is in `AgentStatus::Waiting` (handled by
+  notify. An earlier request that is shown again counts as a new episode here. If
+  the parent pane itself is in `AgentStatus::Waiting` (handled by
   the parent's own notification path), newly waiting children do not add an
   extra system/tray notification; they only update the amber badges/attention
   state. The parent pane's own `AgentStatus` and notification path stay

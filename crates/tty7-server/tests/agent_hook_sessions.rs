@@ -739,6 +739,30 @@ done
                 quote(&input)
             ));
         }
+        self.run(n, &lines);
+    }
+
+    /// Ask for permission, and go on while that hook waits for the answer. What
+    /// it says is in the file once it is over.
+    fn ask(&mut self, payload: &str) -> PathBuf {
+        let n = self.batches;
+        self.batches += 1;
+        let input = self.dir.join(format!("{n}.json"));
+        std::fs::write(&input, payload).unwrap();
+        let answer = self.dir.join(format!("{n}.answer"));
+        let part = self.dir.join(format!("{n}.part"));
+        let lines = format!(
+            "{{ \"$HOOK\" agent-hook claude permission-request < {input} > {part}
+            mv {part} {answer}; }} &\n",
+            input = quote(&input),
+            part = quote(&part),
+            answer = quote(&answer),
+        );
+        self.run(n, &lines);
+        answer
+    }
+
+    fn run(&self, n: usize, lines: &str) {
         std::fs::write(self.dir.join(format!("{n}.sh")), lines).unwrap();
         std::fs::write(self.dir.join(format!("{n}.go")), "go").unwrap();
         wait_file(&self.dir.join(format!("{n}.done")), "the reports");
@@ -883,6 +907,100 @@ fn claude_subagents_come_with_their_task_their_failures_and_their_answer() {
     ] {
         assert!(!persisted.contains(text), "{text} is on disk");
     }
+}
+
+/// Calls that a subagent makes at once, two of which ask, with the payloads of
+/// Claude's documentation: a request names no call. The end of the third leaves
+/// the request alone, and each hook passes on the answer to its own.
+#[test]
+fn requests_of_parallel_calls_are_kept_apart() {
+    use tty7_core::core::agent_session::AgentSessionDecision;
+
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let decider = ControlClient::connect_at(
+        &daemon.control_sock,
+        &ControlHello::host_rpc("decider", "test").with_agent_session_decisions(),
+    )
+    .expect("decision-enabled handshake");
+    let decide = |id, request_id: &str, decision| {
+        decider.request(ControlRequest::AgentSessionDecision {
+            id,
+            request_id: request_id.into(),
+            decision,
+        })
+    };
+
+    let payload = |more: &str| {
+        format!(
+            r#"{{"session_id":"main-session","agent_id":"a1","agent_type":"general-purpose"{more}}}"#
+        )
+    };
+    let fetch = |url: &str| {
+        format!(
+            r#","tool_name":"WebFetch","tool_input":{{"url":"https://{url}","prompt":"Sum it up"}}"#
+        )
+    };
+    let bash = r#","tool_name":"Bash","tool_input":{"command":"make","description":"Build it"}"#;
+    let call = |id: &str, more: &str| payload(&format!(r#"{more},"tool_use_id":"{id}""#));
+
+    let mut claude = PaneClaude::start(&daemon, &client, ws.id);
+    claude.report(&[
+        ("subagent-start", payload("")),
+        ("tool-start", call("toolu_a", &fetch("a.example"))),
+        ("tool-start", call("toolu_b", &fetch("b.example"))),
+        ("tool-start", call("toolu_c", bash)),
+    ]);
+    let row = || {
+        let rows = sessions(&machine(&client));
+        by_external(&rows, "main-session", Some("a1")).clone()
+    };
+    let id = row().id;
+    // The request that can be answered, once it is about this address.
+    let asked = |url: &str| {
+        let mut request = None;
+        wait_until(
+            || {
+                let log = client.agent_session_log(id, None).unwrap();
+                request = log
+                    .operation
+                    .filter(|asked| asked.operation.text.contains(url))
+                    .map(|asked| asked.request_id);
+                request.is_some()
+            },
+            url,
+        );
+        request.unwrap()
+    };
+    let shown = || row().waiting.and_then(|waiting| waiting.request_id);
+
+    let first_answer = claude.ask(&payload(&fetch("a.example")));
+    let first = asked("a.example");
+    claude.report(&[("tool-complete", call("toolu_c", bash))]);
+    assert_eq!(row().status, AgentStatus::Waiting);
+    assert_eq!(shown().as_deref(), Some(&*first));
+
+    let second_answer = claude.ask(&payload(&fetch("b.example")));
+    let second = asked("b.example");
+    decide(id, &second, AgentSessionDecision::Deny).expect("the later request is open");
+    wait_file(&second_answer, "the hook of the later request");
+    let told = std::fs::read_to_string(&second_answer).unwrap();
+    assert!(told.contains(r#""behavior":"deny""#), "{told}");
+
+    assert_eq!(asked("a.example"), first);
+    assert_eq!(shown().as_deref(), Some(&*first));
+    assert!(!first_answer.exists(), "nobody has answered the first");
+    // Not at once: it could be a second click on the other.
+    wait_until(
+        || decide(id, &first, AgentSessionDecision::Allow).is_ok(),
+        "the first request to take its answer",
+    );
+    wait_file(&first_answer, "the hook of the first request");
+    let told = std::fs::read_to_string(&first_answer).unwrap();
+    assert!(told.contains(r#""behavior":"allow""#), "{told}");
+    let row = row();
+    assert_eq!((row.status, row.waiting), (AgentStatus::Working, None));
 }
 
 /// What Claude Code 2.1.355 reports about its own `web-fetch` subagents: their

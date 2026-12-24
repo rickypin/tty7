@@ -12,7 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
-    HookChildRoute, HookEventName, HookLaunch, HookPayload, HookSessionPlan, plan_hook_session,
+    AskedCall, HookChildRoute, HookEventName, HookLaunch, HookPayload, HookSessionPlan,
+    plan_hook_session,
 };
 use crate::core::agent_input::{
     AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputAck, AgentSessionInputCapabilityAck,
@@ -25,7 +26,7 @@ use crate::core::agent_session::{
     AgentSessionDecision, AgentSessionDedupKey, AgentSessionEventKind, AgentSessionId,
     AgentSessionIdentity, AgentSessionLogEntry, AgentSessionSummary, MAX_AGENT_SESSION_LOG_ENTRIES,
     ParentRef, ReportedBy, SessionCapabilities, SessionGroup, SessionOutcome, SessionPhase,
-    WaitingKind, agent_supports_hook_decisions, append_agent_session_log_entry,
+    WaitingKind, WaitingSummary, agent_supports_hook_decisions, append_agent_session_log_entry,
     clamp_virtual_agent_session_ttl_secs, initial_agent_session_title, may_read_session_input,
     normalize_agent_key, normalize_prompt, normalize_reply, normalize_title, title_is_unset,
     validate_agent_session_path, validate_decision_request_id,
@@ -47,6 +48,9 @@ use crate::daemon::control::{
     RequestedOperation, feature,
 };
 use crate::host::Host;
+
+mod calls;
+use calls::OpenCalls;
 
 /// Background TTL sweep cadence. Capacity checks and reads also sweep lazily.
 pub const AGENT_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -279,6 +283,7 @@ struct Inner {
     rings: HashMap<AgentSessionId, Vec<AgentSessionLogEntry>>,
     tasks: HashMap<AgentSessionId, SessionTask>,
     hook_trails: HashMap<AgentSessionId, HookTrail>,
+    calls: HashMap<AgentSessionId, OpenCalls>,
     /// Every row under its own key. A subagent that moved under the one that
     /// launched it is also under the key its own reports go on naming.
     dedup: HashMap<AgentSessionDedupKey, AgentSessionId>,
@@ -538,6 +543,7 @@ impl AgentSessionRegistry {
                 rings: HashMap::new(),
                 tasks: HashMap::new(),
                 hook_trails: HashMap::new(),
+                calls: HashMap::new(),
                 dedup: HashMap::new(),
                 workspaces: HashMap::new(),
                 activity: HashMap::new(),
@@ -1135,8 +1141,15 @@ impl AgentSessionRegistry {
             } => {
                 let mut inner = self.lock_after_start(id);
                 self.sweep_locked(&mut inner, now);
-                let ack =
-                    self.event_locked(&mut inner, id, event, reported_by, now, &mut notifications)?;
+                let ack = self.event_locked(
+                    &mut inner,
+                    id,
+                    event,
+                    None,
+                    reported_by,
+                    now,
+                    &mut notifications,
+                )?;
                 if ack.applied {
                     self.persist_history_locked(&inner, ack.id);
                 }
@@ -1342,6 +1355,7 @@ impl AgentSessionRegistry {
             HookSessionPlan::Events {
                 events,
                 create_if_missing,
+                asks,
             } => {
                 // What would create a row also wakes one that has ended or was
                 // lost. An agent waits for the hooks that report these, so one
@@ -1370,7 +1384,8 @@ impl AgentSessionRegistry {
                     return Ok(());
                 };
                 for event in events {
-                    self.event_locked(inner, id, event.clone(), by, now, notifications)?;
+                    let asks = asks.as_ref();
+                    self.event_locked(inner, id, event.clone(), asks, by, now, notifications)?;
                 }
                 Ok(())
             }
@@ -1396,7 +1411,7 @@ impl AgentSessionRegistry {
                     && !last_reply_is(inner, id, text)
                 {
                     let event = AgentSessionEventKind::Reply { text: text.clone() };
-                    self.event_locked(inner, id, event, by, now, notifications)?;
+                    self.event_locked(inner, id, event, None, by, now, notifications)?;
                 }
                 self.end_locked(inner, id, *outcome, None, by, now, notifications)?;
                 Ok(())
@@ -1959,11 +1974,14 @@ impl AgentSessionRegistry {
         })
     }
 
+    /// `asks` is the call that a `Waiting` is about, where a hook told.
+    #[allow(clippy::too_many_arguments)]
     fn event_locked(
         &self,
         inner: &mut Inner,
         id: AgentSessionId,
         event: AgentSessionEventKind,
+        asks: Option<&AskedCall>,
         reported_by: Option<ReportedBy>,
         now: u64,
         notifications: &mut Vec<(AgentSessionId, u64)>,
@@ -1972,8 +1990,20 @@ impl AgentSessionRegistry {
             return Err(AgentSessionError::not_found());
         };
         let mut ring = inner.rings.remove(&id).unwrap_or_default();
+        let waited_for = summary
+            .waiting
+            .as_ref()
+            .and_then(|waiting| waiting.request_id.clone());
         let result = summary.apply_event(&mut ring, &event, now, reported_by);
         if result.applied {
+            let calls = inner.calls.entry(id).or_default();
+            calls.follow(&event, asks, summary.waiting.as_ref(), now);
+            if matches!(event, AgentSessionEventKind::Activity { .. })
+                && let Some(request) = open_request(inner, id, waited_for.as_deref())
+            {
+                summary.status = AgentStatus::Waiting;
+                summary.waiting = Some(request);
+            }
             if let Err(e) =
                 self.store
                     .agent_session_upsert(summary.workspace, summary.clone(), None)
@@ -2027,6 +2057,7 @@ impl AgentSessionRegistry {
                 return Err(AgentSessionError::internal(e.to_string()));
             }
             cancel_pending_for_session_locked(inner, id);
+            inner.calls.remove(&id);
             notifications.push((id, result.revision));
         }
         inner.rings.insert(id, ring);
@@ -2370,7 +2401,8 @@ impl AgentSessionRegistry {
             .pending_decisions
             .iter()
             .filter(|(_, pending)| {
-                pending.expires_at_ms <= now_ms || !self.pending_matches_store(pending)
+                pending.expires_at_ms <= now_ms
+                    || !self.pending_matches_store(&inner.calls, pending)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -2385,11 +2417,15 @@ impl AgentSessionRegistry {
         }
     }
 
-    fn pending_matches_store(&self, pending: &PendingDecision) -> bool {
+    fn pending_matches_store(
+        &self,
+        calls: &HashMap<AgentSessionId, OpenCalls>,
+        pending: &PendingDecision,
+    ) -> bool {
         let Some(summary) = self.store.agent_session(pending.session_id) else {
             return false;
         };
-        summary_waiting_matches(&summary, &pending.request_id, pending.kind)
+        request_is_open(calls, &summary, &pending.request_id, pending.kind)
     }
 
     /// Mark a virtual session as capable of returning decisions through its
@@ -2472,7 +2508,7 @@ impl AgentSessionRegistry {
             SessionPhase::Starting | SessionPhase::Running
         ) || !summary.capabilities.decision_via_hook
             || !agent_supports_hook_decisions(&summary.agent)
-            || !summary_waiting_matches(&summary, request_id, kind)
+            || !request_is_open(&inner.calls, &summary, request_id, kind)
         {
             return None;
         }
@@ -2632,10 +2668,13 @@ impl AgentSessionRegistry {
     /// the summary. So is an Allow when not all of what it would approve could
     /// be shown; the request stays open, for a Deny or for the agent's own
     /// prompt. This is where that holds for every client, those from before
-    /// there was anything to show included. The waiting state is cleared only
-    /// after the reply was persisted, and the activity notification lets every
-    /// UI refresh from the authoritative summary rather than an optimistic
-    /// local update.
+    /// there was anything to show included. An answer that comes right after
+    /// one to another request of the session is refused in the same way.
+    ///
+    /// The waiting state is cleared only after the reply was persisted, and goes
+    /// over to an earlier request that is still open. The activity notification
+    /// lets every UI refresh from the authoritative summary rather than an
+    /// optimistic local update.
     pub fn decide(
         &self,
         id: AgentSessionId,
@@ -2659,19 +2698,25 @@ impl AgentSessionRegistry {
                     "decision request belongs to another session",
                 ));
             }
-            let kind = pending.kind;
+            let (kind, since) = (pending.kind, pending.created_at_ms);
             let Some(mut summary) = self.store.agent_session(id) else {
                 if let Some(pending) = inner.pending_decisions.remove(request_id) {
                     pending.slot.resolve(None);
                 }
                 return Err(AgentSessionError::not_found());
             };
-            if !summary_waiting_matches(&summary, request_id, kind) {
+            if !request_is_open(&inner.calls, &summary, request_id, kind) {
                 if let Some(pending) = inner.pending_decisions.remove(request_id) {
                     pending.slot.resolve(None);
                 }
                 return Err(AgentSessionError::NotFound(
                     "decision request is no longer pending".to_string(),
+                ));
+            }
+            let calls = inner.calls.get(&id);
+            if calls.is_some_and(|calls| calls.just_answered_another(since, now)) {
+                return Err(AgentSessionError::invalid(
+                    "another request was answered a moment ago; read this one, then answer it",
                 ));
             }
             if decision == AgentSessionDecision::Allow
@@ -2697,9 +2742,16 @@ impl AgentSessionRegistry {
                 pending.source_pid,
                 pending.created_at_ms
             );
-            summary.waiting = None;
-            summary.status = AgentStatus::Working;
-            summary.current = None;
+            // The row can show another request than the one that is answered,
+            // and goes on to show one that is still open.
+            if summary_waiting_matches(&summary, request_id, kind) {
+                summary.waiting = open_request(&inner, id, None);
+                summary.status = match summary.waiting {
+                    Some(_) => AgentStatus::Waiting,
+                    None => AgentStatus::Working,
+                };
+                summary.current = None;
+            }
             summary.last_activity_at = now;
             summary.revision = summary.revision.saturating_add(1);
             if let Err(e) =
@@ -2710,6 +2762,9 @@ impl AgentSessionRegistry {
                     .pending_decisions
                     .insert(request_id.to_string(), pending);
                 return Err(AgentSessionError::internal(e.to_string()));
+            }
+            if let Some(calls) = inner.calls.get_mut(&id) {
+                calls.answered(request_id, now);
             }
             pending.slot.resolve(Some(decision));
             notifications.push((id, summary.revision));
@@ -2820,6 +2875,7 @@ fn remove_session_state(inner: &mut Inner, id: AgentSessionId) {
     inner.rings.remove(&id);
     inner.tasks.remove(&id);
     inner.hook_trails.remove(&id);
+    inner.calls.remove(&id);
     inner.workspaces.remove(&id);
     inner.dedup.retain(|_, value| *value != id);
 }
@@ -2906,6 +2962,42 @@ fn summary_waiting_matches(
         })
 }
 
+/// Whether the user can still answer a request: the one the row shows, or one
+/// that was asked before it and that a call still waits for.
+fn request_is_open(
+    calls: &HashMap<AgentSessionId, OpenCalls>,
+    summary: &AgentSessionSummary,
+    request_id: &str,
+    kind: WaitingKind,
+) -> bool {
+    summary_waiting_matches(summary, request_id, kind)
+        || is_active(summary.phase)
+            && summary.waiting.is_some()
+            && calls
+                .get(&summary.id)
+                .and_then(|calls| calls.request(request_id))
+                .is_some_and(|request| request.kind == kind)
+}
+
+/// What a row waits for once a call has ended or a request is answered: still
+/// what it shows, or else the last request before it that can be answered from
+/// here. One that cannot may have been answered in the agent long ago.
+fn open_request(inner: &Inner, id: AgentSessionId, shown: Option<&str>) -> Option<WaitingSummary> {
+    let calls = inner.calls.get(&id)?;
+    shown
+        .and_then(|request_id| calls.request(request_id))
+        .or_else(|| {
+            calls.requests().find(|request| {
+                request
+                    .request_id
+                    .as_ref()
+                    .and_then(|request_id| inner.pending_decisions.get(request_id))
+                    .is_some_and(|pending| pending.session_id == id)
+            })
+        })
+        .cloned()
+}
+
 fn cancel_pending_for_session_locked(inner: &mut Inner, id: AgentSessionId) {
     let keys: Vec<String> = inner
         .pending_decisions
@@ -2926,7 +3018,7 @@ fn reconcile_pending_for_summary_locked(inner: &mut Inner, summary: &AgentSessio
         .iter()
         .filter(|(_, pending)| {
             pending.session_id == summary.id
-                && !summary_waiting_matches(summary, &pending.request_id, pending.kind)
+                && !request_is_open(&inner.calls, summary, &pending.request_id, pending.kind)
         })
         .map(|(key, _)| key.clone())
         .collect();
@@ -3286,6 +3378,8 @@ pub fn feature_name() -> &'static str {
 }
 
 #[cfg(test)]
+mod parallel_call_tests;
+#[cfg(test)]
 mod slow_repo_tests;
 
 #[cfg(test)]
@@ -3455,6 +3549,7 @@ mod tests {
                         call: None,
                     }],
                     create_if_missing: true,
+                    asks: None,
                 },
             );
         }
@@ -3832,6 +3927,7 @@ mod tests {
                 call: None,
             }],
             create_if_missing: true,
+            asks: None,
         };
         start().apply_hook_child(&child, &call, &*host).unwrap();
         let row = agents.row("a1");
@@ -3883,6 +3979,7 @@ mod tests {
                     call: None,
                 }],
                 create_if_missing: false,
+                asks: None,
             },
         );
         assert_eq!(agents.row("a1").phase, SessionPhase::Ended);
@@ -4179,6 +4276,7 @@ mod tests {
                     text: "the report".into(),
                 }],
                 create_if_missing: false,
+                asks: None,
             },
         );
         agents.stop("a1", Some("the report"));
