@@ -169,9 +169,12 @@ have opened `vim` for.
 | <kbd>⌘ S</kbd> | Save |
 | <kbd>Esc</kbd> | Back to the terminal |
 
-Files are watched on disk: a change underneath you is picked up, and closing
-with unsaved edits asks before discarding them. Files over 4 MB and anything
-that looks binary are refused with a note rather than opened badly.
+Files are watched on disk: a change underneath you is picked up, unless you have
+edits of your own in the file. Those stay, and a banner offers **Reload** and
+**Keep mine**. A file opened over SFTP is not watched; whether it has changed is
+checked when you save it. Closing with unsaved edits asks before discarding
+them. Files over 4 MB and anything that looks binary are refused with a note
+rather than opened badly.
 
 ### Where it opens
 

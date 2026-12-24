@@ -8,7 +8,7 @@ use gpui::{
     SharedString, Subscription, Window, div, px, rems,
 };
 use gpui_component::button::Button;
-use gpui_component::input::{Input, InputEvent, InputState, Position, RopeExt as _, TabSize};
+use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -26,6 +26,8 @@ mod gutter;
 mod nav;
 pub(crate) mod outline;
 mod problems;
+#[cfg(test)]
+mod saved_state_tests;
 mod split;
 mod strip;
 
@@ -49,8 +51,11 @@ pub(crate) type BufferId = gpui::EntityId;
 /// Dirtiness is a comparison against this rather than a flag set by the first
 /// keystroke, so typing a character and deleting it again — or undoing back to
 /// the saved text — leaves the file clean, the way every other editor does.
-/// The length is checked first: it is free, and it settles almost every
+/// The length is checked first: it is next to free, and it settles almost every
 /// keystroke without hashing the whole file.
+///
+/// Both are of the text a save would write (`editor_text::text_to_save`), so
+/// this is made from what a buffer holds, never from what that gave.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Fingerprint {
     len: usize,
@@ -59,21 +64,28 @@ struct Fingerprint {
 
 impl Fingerprint {
     fn of_str(text: &str) -> Self {
-        Self::of_chunks(text.len(), std::iter::once(text))
+        Self::of_chunks(std::iter::once(text))
     }
 
-    fn of_chunks<'a>(len: usize, chunks: impl Iterator<Item = &'a str>) -> Self {
+    fn of_chunks<'a>(chunks: impl Iterator<Item = &'a str>) -> Self {
         use std::hash::Hasher as _;
         // SipHash buffers its input, so the same bytes hash the same however
         // the rope happens to have split them into chunks.
         let mut hasher = std::hash::DefaultHasher::new();
-        for chunk in chunks {
-            hasher.write(chunk.as_bytes());
+        let mut len = 0;
+        for piece in editor_text::text_to_save(chunks) {
+            hasher.write(piece.as_bytes());
+            len += piece.len();
         }
         Self {
             len,
             hash: hasher.finish(),
         }
+    }
+
+    fn matches(self, text: &Rope) -> bool {
+        let len: usize = editor_text::text_to_save(text.chunks()).map(str::len).sum();
+        len == self.len && Self::of_chunks(text.chunks()) == self
     }
 }
 
@@ -157,6 +169,24 @@ impl OpenFile {
             return "text";
         }
         language_for_path(&self.path)
+    }
+
+    /// Whether a save would write something new. `dirty` is this as of the
+    /// last edit the input reported, and it does not report the text an input
+    /// method is still composing.
+    fn is_unsaved(&self, cx: &gpui::App) -> bool {
+        self.format != self.saved_format || !self.saved.matches(self.input.read(cx).text())
+    }
+
+    /// The disk was just seen to hold another version than this buffer's. A
+    /// reload still on its way may have read an older one, and must not take
+    /// this back; one asked for with this version on the banner has not.
+    fn note_disk_changed(&mut self, seen: Option<MTime>) {
+        let news = Some(DiskConflict::Changed(seen));
+        if self.conflict != news {
+            self.conflict = news;
+            self.reload_seq = self.reload_seq.wrapping_add(1);
+        }
     }
 
     fn local(&self) -> Option<LocalFile> {
@@ -1414,11 +1444,7 @@ impl Tty7App {
         let Some(f) = self.buffer(id) else {
             return;
         };
-        let state = f.input.read(cx);
-        let text = state.text();
-        let len = text.len();
-        let same_text = len == f.saved.len && Fingerprint::of_chunks(len, text.chunks()) == f.saved;
-        let dirty = !same_text || f.format != f.saved_format;
+        let dirty = f.is_unsaved(cx);
         if let Some(f) = self.buffer_mut(id) {
             f.dirty = dirty;
         }
@@ -1608,8 +1634,8 @@ impl Tty7App {
     }
 
     /// The status bar's line-ending button: flips the file between LF and
-    /// CRLF. The buffer itself always holds `\n`; this only changes what a
-    /// save writes, so it marks the file unsaved without touching its text.
+    /// CRLF. This only changes what a save writes, so it marks the file unsaved
+    /// without touching the buffer's text.
     fn toggle_line_ending(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.tab_code().and_then(TabCode::active_id) else {
             return;
@@ -1796,14 +1822,8 @@ impl Tty7App {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
-        let text = f.input.read(cx).text().to_string();
-        // Pasted text can carry its own `\r\n`; the buffer's line ending is
-        // the file's, and encoding adds it back uniformly.
-        let text = if text.contains("\r\n") {
-            text.replace("\r\n", "\n")
-        } else {
-            text
-        };
+        let buffer = f.input.read(cx).text().clone();
+        let text: String = editor_text::text_to_save(buffer.chunks()).collect();
         let bytes = match editor_text::encode(&text, &f.format) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -1819,7 +1839,7 @@ impl Tty7App {
             (true, _) | (_, Some(DiskConflict::Deleted)) => None,
             _ => Some(f.disk_mtime),
         };
-        let written = Fingerprint::of_str(&text);
+        let written = Fingerprint::of_chunks(buffer.chunks());
         let format = f.format;
         let host = f.host.clone();
         let target = f.path.clone();
@@ -1865,7 +1885,7 @@ impl Tty7App {
                     }
                     SaveOutcome::Conflict(observed) => {
                         f.save_then_close = false;
-                        f.conflict = Some(DiskConflict::Changed(observed));
+                        f.note_disk_changed(observed);
                         app.editor_saves_failed(id);
                         app.editor_ask_overwrite(id, window, cx);
                     }
@@ -2842,7 +2862,7 @@ impl Tty7App {
                 let Observed::Present(mtime) = observed else {
                     return;
                 };
-                f.conflict = Some(DiskConflict::Changed(mtime));
+                f.note_disk_changed(mtime);
                 cx.notify();
             }
             ExternalChange::Deleted => {
@@ -2850,13 +2870,17 @@ impl Tty7App {
                 f.disk_mtime = None;
                 cx.notify();
             }
-            ExternalChange::Reload => self.editor_reload_from_disk(id, window, cx),
+            ExternalChange::Reload => self.editor_reload_from_disk(id, false, window, cx),
         }
     }
 
+    /// Reads a buffer's file again. An edit that is there by the time that has
+    /// landed is a conflict like any other, unless `discard_edits`: the user
+    /// was shown one and asked for the file instead.
     pub(crate) fn editor_reload_from_disk(
         &mut self,
         id: BufferId,
+        discard_edits: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2868,6 +2892,9 @@ impl Tty7App {
         }
         let target = f.path.clone();
         let host = f.host.clone();
+        let host_id = host.id();
+        let path = target.clone();
+        let known_mtime = f.disk_mtime;
         f.reload_seq = f.reload_seq.wrapping_add(1);
         let seq = f.reload_seq;
         HostOps::run_in(
@@ -2875,11 +2902,14 @@ impl Tty7App {
             window,
             cx,
             move |h| {
+                // The time first, as in `load_file`: a write between the two
+                // is then newer than what the buffer says it holds, so its
+                // event reads the file again and a save does not go over it.
+                let mtime = h.stat(&target)?.mtime;
                 let bytes = h.read_file(&target, MAX_FILE_BYTES)?;
                 let decoded = editor_text::decode(&bytes).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no longer text")
                 })?;
-                let mtime = h.stat(&target).ok().and_then(|m| m.mtime);
                 Ok((decoded, mtime))
             },
             move |app,
@@ -2889,7 +2919,20 @@ impl Tty7App {
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
-                if f.reload_seq != seq {
+                // Overtaken by another look at the disk, or the buffer has
+                // moved to another path.
+                if f.reload_seq != seq || !f.is_at(host_id, &path) {
+                    return;
+                }
+                // Settled with the disk another way since. Saved or kept, this
+                // is too late. Found gone, the file may be back already, with
+                // no event left to say so, and only the disk can tell. That
+                // reload starts from "gone", so it does not come by here again
+                // for the same reason.
+                if f.disk_mtime != known_mtime {
+                    if f.conflict == Some(DiskConflict::Deleted) {
+                        app.editor_reload_from_disk(id, discard_edits, window, cx);
+                    }
                     return;
                 }
                 let (decoded, mtime) = match result {
@@ -2908,6 +2951,11 @@ impl Tty7App {
                         return;
                     }
                 };
+                if !discard_edits && (f.saving || f.is_unsaved(cx)) {
+                    f.conflict = Some(DiskConflict::Changed(mtime));
+                    cx.notify();
+                    return;
+                }
                 f.disk_mtime = mtime;
                 f.conflict = None;
                 f.saved = Fingerprint::of_str(&decoded.text);
@@ -3839,17 +3887,20 @@ impl Tty7App {
         match conflict {
             DiskConflict::Changed(observed) => row
                 .child(message(L10nKey::FileChangedOnDisk))
-                .child(dialog::button(
-                    "editor-conflict-reload",
-                    t(L10nKey::Reload),
-                    Tone::Secondary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, window, cx| {
-                        this.editor_reload_from_disk(id, window, cx);
-                    }),
-                ))
+                .child(
+                    dialog::button(
+                        "editor-conflict-reload",
+                        t(L10nKey::Reload),
+                        Tone::Secondary,
+                        true,
+                        rungs,
+                        cx,
+                        cx.listener(move |this, _, window, cx| {
+                            this.editor_reload_from_disk(id, true, window, cx);
+                        }),
+                    )
+                    .debug_selector(|| "editor-conflict-reload".into()),
+                )
                 .child(dialog::button(
                     "editor-conflict-keep",
                     t(L10nKey::KeepMine),
@@ -4014,10 +4065,7 @@ mod tests {
         let text = "fn main() {\n    println!(\"中文\");\n}\n";
         let whole = Fingerprint::of_str(text);
         let (a, b) = text.split_at(13);
-        assert_eq!(
-            Fingerprint::of_chunks(text.len(), [a, b].into_iter()),
-            whole
-        );
+        assert_eq!(Fingerprint::of_chunks([a, b].into_iter()), whole);
         assert_ne!(Fingerprint::of_str("fn main() {}\n"), whole);
     }
 
