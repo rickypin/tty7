@@ -40,10 +40,10 @@ impl From<io::Error> for Unready {
 /// are waited for.
 ///
 /// With no thread held that is one look, of some milliseconds. It is over
-/// after twice the limit at the latest, though with many threads at a slow
-/// disk there can always be one asleep: a sleep first seen after `limit` is
-/// not followed any more, and by then each of the others has ended or is an
-/// error. So a thread caught that late, while others are still waited for,
+/// after about twice the limit, and what the looks themselves take, though
+/// with many threads at a slow disk there can always be one asleep: a sleep
+/// that a look begun after `limit` is the first to see is not followed any
+/// more, and by then each of the others has ended or is an error. So a thread caught that late, while others are still waited for,
 /// goes unnoticed, as one does that is caught after the last look.
 pub(crate) fn none_after(limit: Duration) -> Result<(), Unready> {
     let mut watch = Watch::begin(threads::asleep()?, Instant::now(), limit);
