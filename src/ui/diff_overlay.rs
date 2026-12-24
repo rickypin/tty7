@@ -18,6 +18,7 @@ use crate::terminal::git_diff::{
     self, CommitLabel, DiffSnapshot, DiffSource, DiffStats, FileDiff, FileStatus, LineKind,
     Truncation,
 };
+use crate::ui::host_registry::HostRegistry;
 
 /// How much of an untracked file the preview will read. Past this the card
 /// says the read failed rather than showing a silently cut-off file — and the
@@ -472,17 +473,17 @@ impl Tty7App {
                 let snap = result.map(Arc::new);
                 // What was asked goes with the connection it was asked on, and
                 // the next one to that machine has the same id.
-                let same_link = crate::ui::host_registry::HostRegistry::lookup(cx, id)
-                    .is_some_and(|now| Arc::ptr_eq(&now, &host_for_retry));
                 if by_user
-                    && same_link
+                    && HostRegistry::is_current(cx, &host_for_retry)
                     && let Some(snap) = &snap
                 {
                     app.note_diff_asked(id, snap, cx);
                 }
                 app.install_diff_snapshot(id, &cwd, &source, snap, cx);
                 if let Some(by_user) = app.diff_probes_restale.remove(&key) {
-                    app.spawn_diff_probe_for(host_for_retry, cwd, source, by_user, cx);
+                    // Which is also the one to ask again.
+                    let host = HostRegistry::lookup(cx, id).unwrap_or(host_for_retry);
+                    app.spawn_diff_probe_for(host, cwd, source, by_user, cx);
                 }
             },
         );

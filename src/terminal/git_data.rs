@@ -860,15 +860,18 @@ impl Tty7App {
         use crate::ui::i18n::{L10nKey, t, t_fmt};
         let id = host.id();
         let wipe = cx.default_global::<ScmData>().wipe;
+        let link = host.clone();
         HostOps::run_in(
             host,
             window,
             cx,
             move |h| ProbeLanding::read(h, &dir, &|_| true),
             move |app, read, window, cx| {
-                let data = cx.default_global::<ScmData>();
-                // The machine went away meanwhile, and what it said with it.
-                if data.wipe != wipe {
+                // The machine went away meanwhile, and what it said with it. It
+                // can be back, with nothing wiped if nothing was known of it.
+                if cx.default_global::<ScmData>().wipe != wipe
+                    || !crate::ui::host_registry::HostRegistry::is_current(cx, &link)
+                {
                     return;
                 }
                 let (status, index) = match read {

@@ -1500,6 +1500,23 @@ mod target_gpui_tests {
         assert_eq!(diff_on_screen(&app, &mut vcx), Some((a.clone(), (1, 1))));
         assert!(!asked(&mut vcx, away, &a), "the answer came too late");
 
+        // The same for what a verb reads first.
+        let read = std::rc::Rc::new(());
+        app.update_in(&mut vcx, |app, window, cx| {
+            let host = HostRegistry::get(cx, away).unwrap();
+            let read = std::rc::Rc::clone(&read);
+            let then = move |_: &mut Tty7App, _, _, _: &mut Window, _: &mut Context<Tty7App>| {
+                panic!("went on with the answer of another connection, {read:?}")
+            };
+            app.scm_read_now(host, a.clone(), None, window, cx, then);
+            HostRegistry::remove(cx, away);
+        });
+        connect(&mut vcx);
+        until(&app, &mut vcx, "it was never read", |_| {
+            std::rc::Rc::strong_count(&read) == 1
+        });
+        assert!(!asked(&mut vcx, away, &a), "nor there");
+
         // The diff is all that was ever read there.
         open_a_diff(&app, &mut vcx, away, &a, DiffSource::Head);
         landed(&mut vcx);
@@ -1509,6 +1526,15 @@ mod target_gpui_tests {
         connect(&mut vcx);
         vcx.background_executor.run_until_parked();
         assert!(!asked(&mut vcx, away, &a));
+
+        // Opened once more on the new connection, before the answer of the old.
+        open_a_diff(&app, &mut vcx, away, &a, DiffSource::Staged);
+        vcx.update(|_, cx| HostRegistry::remove(cx, away));
+        connect(&mut vcx);
+        app.update(&mut vcx, |app, _| app.tabs[app.active].diff_overlay = None);
+        open_a_diff(&app, &mut vcx, away, &a, DiffSource::Staged);
+        landed(&mut vcx);
+        assert!(asked(&mut vcx, away, &a), "that one was asked too");
     }
 
     #[gpui::test]

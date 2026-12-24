@@ -875,7 +875,9 @@ pub fn probe_status_asked(
             StatusProbe::Unreachable(failure_reason(&out))
         };
     }
-    let paths = String::from_utf8_lossy(&out.stdout).into_owned();
+    let paths = String::from_utf8_lossy(&out.stdout);
+    // Two names that are not UTF-8 read the same here.
+    let known = matches!(paths, std::borrow::Cow::Borrowed(_));
     let unparsed = || StatusProbe::Unreachable("git rev-parse said nothing usable".to_string());
     let Some(root) = super::root_of(host, cwd, &paths) else {
         return unparsed();
@@ -887,8 +889,6 @@ pub fn probe_status_asked(
         return unparsed();
     };
 
-    // Two names that are not UTF-8 read the same here.
-    let known = !paths.contains(char::REPLACEMENT_CHARACTER);
     let args = super::unasked::asked_if(known && asked(&root), STATUS_ARGS);
     let out = match host.git(cwd, &args) {
         Ok(out) => out,

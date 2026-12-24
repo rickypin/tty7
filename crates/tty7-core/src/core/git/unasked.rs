@@ -1067,19 +1067,25 @@ mod tests {
     fn a_repository_whose_name_cannot_be_told_was_not_asked_about() {
         use std::os::unix::ffi::OsStrExt;
         let Some(lab) = Lab::new() else { return };
-        let repo = lab.repo("repo");
+        let mut repo = lab.repo("repo");
         append(&repo.join(".git/info/attributes"), "* filter=f\n");
         let clean = lab.program("clean", "cat");
         git(&repo, &["config", "filter.f.clean", &clean]);
-        let named = lab.at("").join(std::ffi::OsStr::from_bytes(b"r\xff"));
-        if std::fs::rename(&repo, &named).is_err() {
-            return;
+        // The other one has a name like any, though it looks like the first
+        // does once it is read.
+        let names: [(&[u8], &[&str]); 2] = [("r\u{fffd}".as_bytes(), &["clean"]), (b"r\xff", &[])];
+        for (name, runs) in names {
+            let named = lab.at("").join(std::ffi::OsStr::from_bytes(name));
+            if std::fs::rename(&repo, &named).is_err() {
+                return;
+            }
+            repo = named;
+            touch(&repo);
+            lab.ran();
+            let status = probe_status_asked(&*lab.host, &repo, &|_| true);
+            assert!(matches!(status, StatusProbe::Status(_)), "{status:?}");
+            assert_eq!(lab.ran(), runs, "{name:?}");
         }
-        touch(&named);
-        lab.ran();
-        let status = probe_status_asked(&*lab.host, &named, &|_| true);
-        assert!(matches!(status, StatusProbe::Status(_)), "{status:?}");
-        assert_eq!(lab.ran(), [""; 0]);
     }
 
     #[cfg(unix)]
