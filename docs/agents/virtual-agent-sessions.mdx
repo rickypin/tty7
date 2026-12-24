@@ -991,7 +991,8 @@ the turn of the main agent.
 What the daemon knows of a pane's calls, and the turn beneath such a wait, is in
 memory and is not passed on when a new daemon takes over. Until the next request,
 any call that ends then ends a wait for the main agent, and a wait for a subagent
-lasts until the main agent reports something. Mixed versions:
+lasts until the main agent reports something. If the turn beneath was over, the
+new daemon gets that turn instead of the wait. Mixed versions:
 
 | Older part | What happens |
 |---|---|

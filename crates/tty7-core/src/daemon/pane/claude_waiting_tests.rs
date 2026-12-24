@@ -310,6 +310,27 @@ fn a_finished_turn_is_the_same_one_after_a_subagent_asked() {
     }
 }
 
+/// The rows ask nothing there any more, so nothing but the agent of the pane
+/// could end the wait.
+#[test]
+fn the_next_daemon_does_not_have_an_agent_wait_that_is_done() {
+    let handed_over = |claude: &Claude| {
+        let carried = claude.pane.carry().expect("a whole pane");
+        carried.expect("a pty pane").agent_session
+    };
+    let claude = Claude::new();
+    let hooks = recorded("subagent");
+    let rest = claude.replay(&hooks, |hook| is(hook, "Stop"));
+    let done = claude.session();
+    claude.replay(rest, |hook| is(hook, "Notification"));
+    claude.assert_waits_for_subagent();
+    assert_eq!(handed_over(&claude), Some(done));
+
+    let hooks = in_foreground("subagent");
+    let (claude, _) = Claude::with_subagent_asking(&hooks);
+    assert_eq!(handed_over(&claude), Some(claude.session()));
+}
+
 fn end_row(claude: &Claude, id: AgentSessionId) {
     let end = AgentSessionReport::End {
         id,

@@ -8,12 +8,11 @@
 //! wait is over. What the agent asks for itself is shown before it.
 //!
 //! Which subagents ask, their rows say. That is not known again after a daemon
-//! handoff, and nor is the turn beneath: the pane then waits until its agent
-//! reports something.
+//! handoff, and nor is the turn beneath: see [`to_hand_over`].
 
 use super::{DaemonPane, PaneState, facts_changed, notify, observed_facts, publish_facts, unix_ms};
 use crate::core::agent_hook_route::HookPayload;
-use crate::core::cli_agent::AgentStatus;
+use crate::core::cli_agent::{AgentSessionState, AgentStatus};
 use crate::daemon::agent_sessions::AgentSessionRegistry;
 use crate::daemon::protocol::DaemonMsg;
 use std::sync::atomic::Ordering;
@@ -35,6 +34,15 @@ struct OwnTurn {
     inferred: bool,
 }
 
+impl OwnTurn {
+    fn show(&self, session: &mut AgentSessionState) {
+        session.status = self.status;
+        session.message = self.message.clone();
+        session.since_ms = self.since_ms;
+        session.inferred = self.inferred;
+    }
+}
+
 /// Have the state of `st` be that of the pane's own agent, for it to change.
 /// Whether it was not.
 pub(super) fn lift(st: &mut PaneState) -> bool {
@@ -42,10 +50,7 @@ pub(super) fn lift(st: &mut PaneState) -> bool {
     let (Some(turn), Some(session)) = (turn, st.agent_session.as_mut()) else {
         return false;
     };
-    session.status = turn.status;
-    session.message = turn.message;
-    session.since_ms = turn.since_ms;
-    session.inferred = turn.inferred;
+    turn.show(session);
     true
 }
 
@@ -71,6 +76,21 @@ pub(super) fn lay(st: &mut PaneState) {
     session.status = AgentStatus::Waiting;
     session.inferred = turn.status == AgentStatus::Done;
     wait.over = Some(turn);
+}
+
+/// What the next daemon gets to know of the agent's session. It does not know of
+/// the wait. That is over there when the agent reports something, which an agent
+/// that is done may not do for long: of that one it gets the turn.
+pub(super) fn to_hand_over(st: &PaneState) -> Option<AgentSessionState> {
+    let mut session = st.agent_session.clone()?;
+    let turn = st
+        .subagent_wait
+        .as_ref()
+        .and_then(|wait| wait.over.as_ref());
+    if let Some(turn) = turn.filter(|turn| turn.status == AgentStatus::Done) {
+        turn.show(&mut session);
+    }
+    Some(session)
 }
 
 impl DaemonPane {

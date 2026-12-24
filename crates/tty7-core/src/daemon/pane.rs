@@ -2319,7 +2319,7 @@ impl DaemonPane {
             agent: st.agent,
             agent_pid: st.agent_pid,
             agent_argv: st.agent_argv.clone(),
-            agent_session: st.agent_session.clone(),
+            agent_session: subagent_wait::to_hand_over(&st),
             head_modes: st.ring.head_modes.restore_bytes(),
         }))
     }
