@@ -46,7 +46,11 @@ in gitignore syntax:
 config/local/*.json
 ```
 
-A path is copied only if it matches **and** git ignores it.
+A path is copied only if it matches **and** git ignores it. The worktrees under
+`.tty7/worktrees` are left out, by a rule as wide as `*` too.
+
+Where the commit you start from has a symlink that leads out of the new
+worktree, nothing is copied through it.
 
 Copies are copy-on-write where the filesystem supports it (APFS on macOS,
 btrfs and XFS on Linux): a copied directory costs no disk until one side
@@ -93,8 +97,10 @@ Worktrees land inside the repository, under:
 <repo>/.tty7/worktrees/<name>
 ```
 
-The directory is listed in `.git/info/exclude`, so it never shows up in
-`git status`, and `.tty7/setup` next to it stays committable.
+tty7 adds a line for the directory to `.git/info/exclude`, so that it does not
+show up in `git status` and `.tty7/setup` next to it stays committable. If it
+cannot read that file, it leaves it as it is, and the directory can show up as
+untracked.
 
 ## Removing one
 

@@ -17,11 +17,16 @@
 //! A remote host has no copy of its own to ask for, so there the bytes go
 //! through `Host::read_file` / `write_file` under a budget — enough for the
 //! config files this is for, not for a dependency tree.
+//!
+//! No rule brings the worktrees under `.tty7/worktrees` along, no directory is
+//! copied into itself, and nothing is written through a link that leads out of
+//! the new worktree ([`carry`] says so instead).
 
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use super::{MANAGED, nearest};
 use crate::core::regular_file;
 use crate::host::Host;
 
@@ -53,17 +58,20 @@ pub fn carry(host: &dyn Host, main_root: &Path, worktree: &Path) -> Carried {
         return out;
     }
     let picked = picks(host, main_root, &rules);
+    if picked.is_empty() {
+        return out;
+    }
+    // Asked once for all of them: on a remote host it is a round trip.
+    let home = host.canonicalize(worktree).map_err(|e| unknown(&e));
     let mut budget = REMOTE_BUDGET;
     for rel in picked {
         let src = join_rel(host, main_root, &rel);
         let dst = join_rel(host, worktree, &rel);
-        if host.stat(&dst).is_ok() {
-            continue;
-        }
-        let result = if host.id().is_local() {
-            copy_local(&src, &dst)
-        } else {
-            copy_remote(host, &src, &dst, &mut budget)
+        let result = match may_copy(host, &src, &dst, worktree, &home) {
+            Ok(false) => continue,
+            Ok(true) if host.id().is_local() => copy_local(&src, &dst),
+            Ok(true) => copy_remote(host, &src, &dst, &mut budget),
+            Err(e) => Err(e),
         };
         match result {
             Ok(()) => out.copied.push(rel),
@@ -136,7 +144,8 @@ impl Rules {
     }
 }
 
-/// The ignored paths in `main_root` the rules select, outermost only.
+/// The ignored paths in `main_root` the rules select, outermost only, and
+/// without tty7's own worktrees.
 fn picks(host: &dyn Host, main_root: &Path, rules: &Rules) -> Vec<String> {
     let Ok(out) = host.git(
         main_root,
@@ -172,6 +181,121 @@ fn picks(host: &dyn Host, main_root: &Path, rules: &Rules) -> Vec<String> {
     // ignored, though the directory itself is not. Git has the last word.
     let found = confirm_ignored(host, main_root, found);
     outermost(found)
+        .into_iter()
+        .flat_map(|rel| beside_managed(host, main_root, rel))
+        .collect()
+}
+
+/// Whether `rel` is `dir` or in it. In any letter case, because where the file
+/// system does not tell cases apart git goes by whichever is on disk.
+fn within(rel: &str, dir: &str) -> bool {
+    rel.get(..dir.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(dir))
+        && matches!(rel.as_bytes().get(dir.len()), None | Some(b'/'))
+}
+
+/// What of `rel` is not tty7's worktrees: nothing, all of it, or, of a directory
+/// they are in, what else it holds. A repo that ignores all of `.tty7/` has its
+/// setup script there too, and a rule for it is how a worktree gets one.
+fn beside_managed(host: &dyn Host, root: &Path, rel: String) -> Vec<String> {
+    if within(&rel, MANAGED) {
+        return Vec::new();
+    }
+    let dir = join_rel(host, root, &rel);
+    // A link is carried as one, and has nothing in it.
+    let holds_them =
+        within(MANAGED, &rel) && host.stat(&dir).is_ok_and(|m| m.is_dir && !m.is_symlink);
+    if !holds_them {
+        return vec![rel];
+    }
+    let Ok(entries) = host.read_dir(&dir, None) else {
+        // For `carry` to say that it was left out.
+        return vec![rel];
+    };
+    entries
+        .iter()
+        .flat_map(|e| beside_managed(host, root, format!("{rel}/{}", e.name)))
+        .collect()
+}
+
+fn unknown(e: &dyn std::fmt::Display) -> String {
+    format!("cannot tell where the copy would go: {e}")
+}
+
+/// Whether `src` is to be copied to `dst`: not over what the checkout has there.
+/// `home` is where `worktree` is on disk, and the answer goes by that:
+///
+/// - The commit it was made from can have a link where the main checkout has a
+///   directory, and a copy would go wherever that leads.
+/// - `.tty7/worktrees` can be a link to a directory a rule asks for, and copied
+///   into itself a directory never ends.
+///
+/// `Err` is why it must not be, and a host that does not say is a reason too:
+/// the next thing it is asked, it may answer.
+fn may_copy(
+    host: &dyn Host,
+    src: &Path,
+    dst: &Path,
+    worktree: &Path,
+    home: &Result<PathBuf, String>,
+) -> Result<bool, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match host.stat(dst) {
+        Ok(_) => return Ok(false),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+        Err(e) => return Err(unknown(&e)),
+    }
+    let home = home.as_ref().map_err(String::clone)?;
+    let dir = dst.parent().unwrap_or(worktree);
+    let at = if dir == worktree {
+        home.clone()
+    } else {
+        nearest(host, dir)
+            .map_err(|e| unknown(&e))?
+            .ok_or_else(|| unknown(&dir.display()))?
+            .0
+    };
+    if !at.starts_with(home) {
+        return Err("a link there leads out of the new worktree".into());
+    }
+    // A link is copied as one, if at all, wherever it leads and whether or not
+    // that can be looked up.
+    let is_dir = if host.id().is_local() {
+        std::fs::symlink_metadata(src).map(|m| m.is_dir())
+    } else {
+        host.stat(src).map(|m| m.is_dir && !m.is_symlink)
+    };
+    if is_dir.map_err(|e| e.to_string())? {
+        let src = host.canonicalize(src).map_err(|e| unknown(&e))?;
+        if at.starts_with(src) {
+            return Err("the new worktree is inside it".into());
+        }
+    } else if leads_nowhere(host, dir, dst).map_err(|e| unknown(&e))? {
+        return Err("there is a link there that leads nowhere".into());
+    }
+    Ok(true)
+}
+
+/// Whether `dst` in `dir`, which was looked up and not found, is a link all the
+/// same. A file written to it would be made where the link leads. (A directory
+/// is not: making one fails.)
+fn leads_nowhere(host: &dyn Host, dir: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Some(name) = dst.file_name().map(|n| n.to_string_lossy()) else {
+        return Ok(false);
+    };
+    // Asked by its name where that can be done: the link can be spelled in
+    // other letters, and still be the one that is written to.
+    let found = if host.id().is_local() {
+        std::fs::symlink_metadata(dst).map(|m| m.is_symlink())
+    } else {
+        host.read_dir(dir, None)
+            .map(|all| all.iter().any(|e| e.is_symlink && e.name == name))
+    };
+    match found {
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
+        said => said,
+    }
 }
 
 fn walk(
@@ -182,6 +306,10 @@ fn walk(
     found: &mut Vec<String>,
     walked: &mut usize,
 ) {
+    // Whole checkouts, which would use up `walked`.
+    if within(dir, MANAGED) {
+        return;
+    }
     let Ok(entries) = host.read_dir(&join_rel(host, root, dir), None) else {
         return;
     };
@@ -340,6 +468,45 @@ mod tests {
             "a".into(),
         ]);
         assert_eq!(got, vec!["a", "ab", "c/d"]);
+    }
+
+    #[test]
+    fn the_directory_of_the_worktrees_is_told_by_name_in_any_case() {
+        for rel in [
+            ".tty7/worktrees",
+            ".tty7/worktrees/a/.env",
+            ".TTY7/Worktrees/a",
+        ] {
+            assert!(within(rel, MANAGED), "{rel}");
+        }
+        for rel in [
+            ".tty7",
+            ".tty7/setup",
+            ".tty7/worktrees-old",
+            "a/.tty7/worktrees",
+            ".tty7/worktree\u{fffd}",
+        ] {
+            assert!(!within(rel, MANAGED), "{rel}");
+        }
+        assert!(within(MANAGED, ".tty7"));
+        assert!(!within(MANAGED, ".tty"));
+    }
+
+    /// A walk may look at so many entries, and a file comes after the
+    /// directories beside it.
+    #[test]
+    fn a_walk_does_not_spend_itself_on_the_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(".tty7/worktrees/old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("setup"), "").unwrap();
+        std::fs::write(dir.path().join(".tty7/setup"), "").unwrap();
+        let host = crate::host::local::LocalHost::new();
+        let (mut found, mut walked) = (Vec::new(), 0);
+        let rules = Rules::parse("/.tty7/**/setup\n");
+        walk(&*host, dir.path(), ".tty7", &rules, &mut found, &mut walked);
+        assert_eq!(found, [".tty7/setup"]);
+        assert_eq!(walked, 2);
     }
 
     #[cfg(unix)]
