@@ -171,6 +171,13 @@ impl OpenFile {
         language_for_path(&self.path)
     }
 
+    /// Whether a save would write something new. `dirty` is this as of the
+    /// last edit the input reported, and it does not report the text an input
+    /// method is still composing.
+    fn is_unsaved(&self, cx: &gpui::App) -> bool {
+        self.format != self.saved_format || !self.saved.matches(self.input.read(cx).text())
+    }
+
     fn local(&self) -> Option<LocalFile> {
         (self.untitled.is_none() && self.host.id().is_local()).then(|| LocalFile {
             id: self.id(),
@@ -1426,8 +1433,7 @@ impl Tty7App {
         let Some(f) = self.buffer(id) else {
             return;
         };
-        let same_text = f.saved.matches(f.input.read(cx).text());
-        let dirty = !same_text || f.format != f.saved_format;
+        let dirty = f.is_unsaved(cx);
         if let Some(f) = self.buffer_mut(id) {
             f.dirty = dirty;
         }
@@ -2853,13 +2859,17 @@ impl Tty7App {
                 f.disk_mtime = None;
                 cx.notify();
             }
-            ExternalChange::Reload => self.editor_reload_from_disk(id, window, cx),
+            ExternalChange::Reload => self.editor_reload_from_disk(id, false, window, cx),
         }
     }
 
+    /// Reads a buffer's file again. An edit that is there by the time that has
+    /// landed is a conflict like any other, unless `discard_edits`: the user
+    /// was shown one and asked for the file instead.
     pub(crate) fn editor_reload_from_disk(
         &mut self,
         id: BufferId,
+        discard_edits: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2871,6 +2881,9 @@ impl Tty7App {
         }
         let target = f.path.clone();
         let host = f.host.clone();
+        let host_id = host.id();
+        let path = target.clone();
+        let known_mtime = f.disk_mtime;
         f.reload_seq = f.reload_seq.wrapping_add(1);
         let seq = f.reload_seq;
         HostOps::run_in(
@@ -2878,11 +2891,14 @@ impl Tty7App {
             window,
             cx,
             move |h| {
+                // The time first, as in `load_file`: a write between the two
+                // is then newer than what the buffer says it holds, so its
+                // event reads the file again and a save does not go over it.
+                let mtime = h.stat(&target)?.mtime;
                 let bytes = h.read_file(&target, MAX_FILE_BYTES)?;
                 let decoded = editor_text::decode(&bytes).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no longer text")
                 })?;
-                let mtime = h.stat(&target).ok().and_then(|m| m.mtime);
                 Ok((decoded, mtime))
             },
             move |app,
@@ -2892,7 +2908,9 @@ impl Tty7App {
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
-                if f.reload_seq != seq {
+                // Asked for again since, moved to another path, or settled
+                // with the disk another way: saved, kept, or found deleted.
+                if f.reload_seq != seq || !f.is_at(host_id, &path) || f.disk_mtime != known_mtime {
                     return;
                 }
                 let (decoded, mtime) = match result {
@@ -2911,6 +2929,11 @@ impl Tty7App {
                         return;
                     }
                 };
+                if !discard_edits && (f.saving || f.is_unsaved(cx)) {
+                    f.conflict = Some(DiskConflict::Changed(mtime));
+                    cx.notify();
+                    return;
+                }
                 f.disk_mtime = mtime;
                 f.conflict = None;
                 f.saved = Fingerprint::of_str(&decoded.text);
@@ -3842,17 +3865,20 @@ impl Tty7App {
         match conflict {
             DiskConflict::Changed(observed) => row
                 .child(message(L10nKey::FileChangedOnDisk))
-                .child(dialog::button(
-                    "editor-conflict-reload",
-                    t(L10nKey::Reload),
-                    Tone::Secondary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, window, cx| {
-                        this.editor_reload_from_disk(id, window, cx);
-                    }),
-                ))
+                .child(
+                    dialog::button(
+                        "editor-conflict-reload",
+                        t(L10nKey::Reload),
+                        Tone::Secondary,
+                        true,
+                        rungs,
+                        cx,
+                        cx.listener(move |this, _, window, cx| {
+                            this.editor_reload_from_disk(id, true, window, cx);
+                        }),
+                    )
+                    .debug_selector(|| "editor-conflict-reload".into()),
+                )
                 .child(dialog::button(
                     "editor-conflict-keep",
                     t(L10nKey::KeepMine),

@@ -1,9 +1,10 @@
 //! What the editor calls saved, against a machine that holds one file in
-//! memory: the bytes a save writes, whether the buffer is clean after it, and
-//! what a close that waited for it does.
+//! memory: the bytes a save writes, whether the buffer is clean after it, what
+//! a close that waited for it does, and what a file read again may replace.
 
 use std::io;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{ClipboardItem, Entity, TestAppContext, VisualTestContext};
@@ -21,14 +22,23 @@ const PATH: &str = "/disk/notes.txt";
 
 /// The machine. Not this one, so nothing but the test looks at the file; and
 /// every write has a time of its own.
+#[derive(Default)]
 struct OneFileHost {
     file: Mutex<(Vec<u8>, i64)>,
+    /// Something else writes this right after the next read.
+    after_read: Mutex<Option<&'static [u8]>>,
+    /// A read has the bytes, and a write is about to change them, when they
+    /// stop here for a test that holds one of these.
+    reading: Mutex<()>,
+    writing: Mutex<()>,
+    reads: AtomicUsize,
 }
 
 impl OneFileHost {
     fn holding(bytes: &[u8]) -> Arc<Self> {
         Arc::new(Self {
             file: Mutex::new((bytes.to_vec(), 1)),
+            ..Self::default()
         })
     }
 
@@ -85,10 +95,16 @@ impl Host for OneFileHost {
     }
 
     fn read_file(&self, p: &Path, _: u64) -> io::Result<Vec<u8>> {
-        match p == Path::new(PATH) {
-            true => Ok(self.bytes()),
-            false => Err(io::ErrorKind::NotFound.into()),
+        if p != Path::new(PATH) {
+            return Err(io::ErrorKind::NotFound.into());
         }
+        let bytes = self.bytes();
+        if let Some(after) = self.after_read.lock().unwrap().take() {
+            self.write(after);
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let _held = self.reading.lock().unwrap();
+        Ok(bytes)
     }
 
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
@@ -116,6 +132,7 @@ impl Host for OneFileHost {
     }
 
     fn write_file(&self, _: &Path, bytes: &[u8]) -> io::Result<Meta> {
+        let _held = self.writing.lock().unwrap();
         self.write(bytes);
         Ok(self.meta())
     }
@@ -214,6 +231,63 @@ impl OpenOnDisk {
             .write_to_clipboard(ClipboardItem::new_string(text.into()));
         self.act(&Paste);
         assert!(self.text().starts_with(text), "pasted as it is");
+    }
+
+    fn conflict(&mut self) -> Option<DiskConflict> {
+        self.read(|f, _| f.conflict)
+    }
+
+    /// What the watcher does when something else wrote the file.
+    fn told_of_a_change(&mut self) {
+        let disk = self.disk.clone();
+        self.app.update_in(&mut self.vcx, |app, window, cx| {
+            app.editor.watch_host = Some(disk);
+            app.editor_handle_external_change(Path::new(PATH), window, cx);
+        });
+    }
+
+    /// The file is being read again, and `meanwhile` happens before that has
+    /// landed.
+    fn reload_and(
+        &mut self,
+        meanwhile: impl FnOnce(&mut Tty7App, BufferId, &mut Window, &mut Context<Tty7App>),
+    ) {
+        let (id, disk) = (self.id, self.disk.clone());
+        self.app.update_in(&mut self.vcx, |app, window, cx| {
+            let before = app.buffer(id).unwrap().reload_seq;
+            let seen = Observed::Present(disk.meta().mtime);
+            app.editor_apply_external_change(disk.id(), Path::new(PATH), seen, window, cx);
+            assert_ne!(app.buffer(id).unwrap().reload_seq, before, "reads it again");
+            meanwhile(app, id, window, cx);
+        });
+    }
+
+    /// Until the reload shows: in the text, or in the banner.
+    fn wait_for_reload(&mut self, before: &str) {
+        let id = self.id;
+        self.wait(|app, cx| {
+            let f = app.buffer(id).unwrap();
+            f.conflict.is_some() || f.input.read(cx).text() != before
+        });
+    }
+
+    /// Until everything asked of the host has landed, for what shows nothing.
+    /// An operation lets go of the host just before it hands in its answer, so
+    /// another one is sent after it. For a test with no handle of its own on
+    /// the host.
+    fn settle(&mut self) {
+        let disk = self.disk.clone();
+        self.wait(|app, _| {
+            let editor = &app.editor;
+            let held = editor.buffers.len() + usize::from(editor.watch_host.is_some());
+            Arc::strong_count(&disk) == held + 2
+        });
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let landed = done.clone();
+        self.app.update(&mut self.vcx, |_, cx| {
+            HostOps::run(disk, cx, |_| (), move |_, (), _| landed.set(true));
+        });
+        self.wait(|_, _| done.get());
     }
 
     fn save(&mut self) {
@@ -363,4 +437,150 @@ fn a_close_that_waited_for_a_pasted_crlf_to_be_saved_goes_ahead(cx: &mut TestApp
             _ => assert!(left(cx)),
         }
     }
+}
+
+/// Two writes close together: the second comes while the first is being read.
+/// What is on screen is the first then, and the second is still news.
+#[gpui::test]
+fn a_write_during_a_reload_is_neither_missed_nor_saved_over(cx: &mut TestAppContext) {
+    for save in [false, true] {
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        file.disk.write(b"two\n");
+        *file.disk.after_read.lock().unwrap() = Some(b"three\n");
+        file.told_of_a_change();
+        file.wait_for_reload("one\n");
+        assert_eq!(file.text(), "two\n");
+        assert_eq!(file.disk.bytes(), b"three\n");
+        let known = file.read(|f, _| f.disk_mtime);
+        assert_ne!(known, file.disk.meta().mtime, "not read yet");
+
+        if save {
+            file.paste("mine ");
+            file.save();
+            assert!(file.vcx.has_pending_prompt(), "asks before writing over it");
+            assert_eq!(file.disk.bytes(), b"three\n");
+        } else {
+            file.told_of_a_change();
+            file.wait_for_reload("two\n");
+            assert_eq!(file.text(), "three\n");
+            assert!(!file.dirty());
+        }
+    }
+}
+
+/// An edit made while the file is read again is one like any other: it stays,
+/// and the banner says that there is another version.
+#[gpui::test]
+fn an_edit_made_during_a_reload_stays(cx: &mut TestAppContext) {
+    for edit in ["typed", "being composed", "line ending"] {
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        file.disk.write(b"two\n");
+        let seen = file.disk.meta().mtime;
+        file.reload_and(|app, id, window, cx| {
+            let input = app.buffer(id).unwrap().input.clone();
+            match edit {
+                "typed" => input.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, "x", window, cx)
+                }),
+                // An input method's text, not committed yet.
+                "being composed" => input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "x", None, window, cx)
+                }),
+                _ => app.toggle_line_ending(cx),
+            }
+        });
+        let edited = file.text();
+        assert_eq!(
+            edited,
+            if edit == "line ending" {
+                "one\n"
+            } else {
+                "xone\n"
+            }
+        );
+        file.wait_for_reload(&edited);
+        assert_eq!(file.text(), edited, "{edit}");
+        assert_eq!(file.conflict(), Some(DiskConflict::Changed(seen)), "{edit}");
+    }
+}
+
+/// The file was gone, is back with other text, and Save on the banner that
+/// said it was gone is writing this buffer over that.
+#[gpui::test]
+fn a_reload_leaves_text_that_is_being_saved(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.disk.write(b"two\n");
+    let seen = file.disk.meta().mtime;
+    let disk = file.disk.clone();
+    let writing = disk.writing.lock().unwrap();
+    file.reload_and(|app, id, window, cx| app.editor_save_file(id, false, true, window, cx));
+    file.wait_for_reload("one\n");
+    assert_eq!(file.text(), "one\n");
+    assert_eq!(file.conflict(), Some(DiskConflict::Changed(seen)));
+
+    drop(writing);
+    file.wait_for_save();
+    assert_eq!(disk.bytes(), b"one\n");
+    assert_eq!(file.conflict(), None, "settled by the save");
+    assert!(!file.dirty());
+}
+
+/// What a reload read is older than a save that has landed since.
+#[gpui::test]
+fn a_reload_does_not_take_back_a_save_that_came_after_it(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.disk.write(b"two\n");
+    let disk = file.disk.clone();
+    let reading = disk.reading.lock().unwrap();
+    file.reload_and(|_, _, _, _| {});
+    file.wait(|_, _| disk.reads.load(Ordering::SeqCst) == 2);
+    file.paste("mine ");
+    let id = file.id;
+    file.app.update_in(&mut file.vcx, |app, window, cx| {
+        app.editor_save_file(id, false, true, window, cx);
+    });
+    file.wait_for_save();
+    assert_eq!(disk.bytes(), b"mine one\n");
+
+    drop(reading);
+    drop(disk);
+    file.settle();
+    assert_eq!(file.text(), "mine one\n");
+    assert!(!file.dirty());
+    let known = file.read(|f, _| f.disk_mtime);
+    assert_eq!(known, file.disk.meta().mtime);
+}
+
+/// The buffer went on to another path while its old one was being read.
+#[gpui::test]
+fn a_reload_of_the_path_a_buffer_had_before_is_dropped(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.disk.write(b"two\n");
+    let host = file.disk.id();
+    file.reload_and(|app, _, _, cx| {
+        app.editor_path_moved(host, Path::new(PATH), Path::new("/disk/moved.txt"), cx);
+    });
+    file.settle();
+    assert_eq!(file.text(), "one\n");
+    assert_eq!(file.conflict(), None);
+}
+
+/// Reload on the banner is asked for with the edits in view: they go.
+#[gpui::test]
+fn reload_on_the_banner_still_replaces_the_edits(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.paste("mine ");
+    file.disk.write(b"two\n");
+    file.told_of_a_change();
+    file.wait(|app, _| app.active_buffer().unwrap().conflict.is_some());
+    assert_eq!(file.text(), "mine one\n");
+
+    let _ = file.vcx.update(|window, cx| window.draw(cx));
+    let button = file.vcx.debug_bounds("editor-conflict-reload").unwrap();
+    file.vcx
+        .simulate_click(button.center(), gpui::Modifiers::none());
+    let id = file.id;
+    file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
+    assert_eq!(file.text(), "two\n");
+    assert!(!file.dirty());
 }
