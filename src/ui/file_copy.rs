@@ -258,7 +258,11 @@ fn copy_over(
     old: bool,
     left: &mut Vec<String>,
 ) -> Result<(), Failure> {
-    let (staged, staged_name) = free_name_beside(host, dir, "partial", name)?;
+    // A name of its own each time. What was sent to one can still be written
+    // there after the copy was given up, and would then be in the next one.
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let tag = format!("partial-{}", &id[..8]);
+    let (staged, staged_name) = free_name_beside(host, dir, &tag, name)?;
     let maybe_left = |name: &str| t_fmt(L10nKey::FileDropMaybeLeft, &[("name", name)]);
     // `late` if it can still be written after it was cleared away.
     let clear_staged = |left: &mut Vec<String>, late: bool| {
@@ -946,6 +950,20 @@ mod tests {
     }
 }
 
+/// `text` with the temporary names in it as they would be without what tells
+/// one copy's from another's.
+#[cfg(test)]
+pub(crate) fn without_id(text: &str) -> String {
+    let mut parts = text.split(".tty7-partial-");
+    let mut plain = parts.next().unwrap().to_string();
+    for part in parts {
+        let (id, name) = part.split_once('-').unwrap();
+        assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()));
+        plain += &format!(".tty7-partial-{name}");
+    }
+    plain
+}
+
 /// What a drop says of a change the machine did not answer.
 #[cfg(test)]
 mod unanswered_tests {
@@ -983,6 +1001,17 @@ mod unanswered_tests {
         }
 
         fn copy_all(&self, names: &[&str], agreed: Option<&[String]>) -> DropReport {
+            let mut report = self.copy_as_told(names, agreed);
+            for left in &mut report.left {
+                *left = without_id(left);
+            }
+            for (_, what) in &mut report.unknown {
+                *what = without_id(what);
+            }
+            report
+        }
+
+        fn copy_as_told(&self, names: &[&str], agreed: Option<&[String]>) -> DropReport {
             let sources: Vec<_> = names.iter().map(|n| self.from.path().join(n)).collect();
             copy_into_dir(&*self.machine, &sources, self.into.path(), agreed)
         }
@@ -1000,7 +1029,7 @@ mod unanswered_tests {
                 .map(|entry| entry.unwrap())
                 .map(|entry| {
                     let held = std::fs::read_to_string(entry.path()).unwrap();
-                    format!("{}={held}", entry.file_name().display())
+                    without_id(&format!("{}={held}", entry.file_name().display()))
                 })
                 .collect();
             there.sort();
@@ -1038,6 +1067,29 @@ mod unanswered_tests {
             );
             assert_eq!(report.left, [maybe_left(".tty7-partial-note.txt")]);
             assert_eq!(drop.there(), Vec::<String>::new());
+        }
+    }
+
+    /// A write that was given up can still be made, and the file was changed and
+    /// dropped again by then.
+    #[test]
+    fn what_was_sent_before_does_not_end_up_in_the_next_copy() {
+        for old in [false, true] {
+            let drop = Drop::new(old);
+            let agreed = ["note.txt".to_string()];
+            drop.machine.stay_silent("write", 0, Silent::NotMade);
+            let before = drop.copy_as_told(&["note.txt"], Some(&agreed));
+            let named = before.left[0].split('"').nth(1).unwrap();
+            assert!(named.starts_with(".tty7-partial-"), "{named}");
+
+            std::fs::write(drop.from.path().join("note.txt"), "newer").unwrap();
+            let late = drop.into.path().join(named);
+            let come = move || std::fs::write(late, "new").unwrap();
+            drop.machine.meanwhile("rename", 0, come);
+            let report = drop.copy("note.txt");
+            assert_eq!(report.copied, ["note.txt"]);
+            let there = [".tty7-partial-note.txt=new", "note.txt=newer"];
+            assert_eq!(drop.there(), there);
         }
     }
 
@@ -1324,17 +1376,14 @@ mod unanswered_tests {
     /// A working name can be that of somebody's own file.
     #[test]
     fn a_working_name_that_may_be_taken_is_not_used() {
-        for (nth, tag, asked) in [
-            (1, "partial", &[][..]),
-            (2, "replaced", &["write", "remove"]),
-        ] {
+        for (nth, asked) in [(1, &[][..]), (2, &["write", "remove"])] {
             let drop = Drop::new(true);
-            let theirs = format!(".tty7-{tag}-note.txt");
-            std::fs::write(drop.into.path().join(&theirs), "theirs").unwrap();
+            let theirs = ".tty7-replaced-note.txt";
+            std::fs::write(drop.into.path().join(theirs), "theirs").unwrap();
             drop.machine.stay_silent("stat", nth, Silent::NotMade);
             let report = drop.copy("note.txt");
             assert_eq!(report.errors[0].1.kind(), io::ErrorKind::TimedOut);
-            assert_eq!(drop.machine.asked(), asked, "{tag}");
+            assert_eq!(drop.machine.asked(), asked, "{nth}");
             let theirs = format!("{theirs}=theirs");
             assert_eq!(drop.there(), [theirs, "note.txt=old".to_string()]);
         }

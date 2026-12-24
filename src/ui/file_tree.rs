@@ -5076,6 +5076,7 @@ mod unanswered_gpui_tests {
                 app.file_tree_copy_into(sources, root, Some(agreed), window, cx);
             });
             let (title, body) = panel.told();
+            let body = file_copy::without_id(&body);
             assert_eq!(title, said);
             for name in left {
                 let name = format!("\".tty7-{name}\"");
