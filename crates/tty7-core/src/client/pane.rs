@@ -33,6 +33,16 @@ enum PaneEndpoint {
     Routed(RouteTarget),
 }
 
+/// What came of input that was sent whole.
+#[derive(Debug)]
+pub enum InputSent {
+    Taken,
+    /// The daemon would not have it, for the reason it gives.
+    Refused(String),
+    /// No answer came, so the pane may have got it.
+    Unanswered(io::Error),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PaneClient {
     endpoint: PaneEndpoint,
@@ -161,17 +171,30 @@ impl PaneClient {
     }
 
     pub fn send_input(&self, pane_id: u64, bytes: &[u8]) -> io::Result<()> {
+        match self.input(pane_id, bytes)? {
+            InputSent::Taken => Ok(()),
+            InputSent::Refused(message) => Err(io::Error::other(message)),
+            InputSent::Unanswered(e) => Err(e),
+        }
+    }
+
+    /// [`Self::send_input`], for a caller that has to know whether the pane may
+    /// have got the input after all. An error means that it was never sent: a
+    /// message that went out in part is none, and the daemon acts on nothing
+    /// of it.
+    pub fn input(&self, pane_id: u64, bytes: &[u8]) -> io::Result<InputSent> {
         let mut stream = self.open()?;
         ClientMsg::SendInput {
             pane_id,
             bytes: bytes.to_vec(),
         }
         .encode(&mut stream)?;
-        match DaemonMsg::read(&mut stream)? {
-            DaemonMsg::InputAck { .. } => Ok(()),
-            DaemonMsg::Error(message) => Err(io::Error::other(message)),
-            other => Err(unexpected_reply("SendInput", &other)),
-        }
+        Ok(match DaemonMsg::read(&mut stream) {
+            Ok(DaemonMsg::InputAck { .. }) => InputSent::Taken,
+            Ok(DaemonMsg::Error(message)) => InputSent::Refused(message),
+            Ok(other) => InputSent::Unanswered(unexpected_reply("SendInput", &other)),
+            Err(e) => InputSent::Unanswered(e),
+        })
     }
 
     /// Hand the daemon an agent hook's report about `pane_id` (see

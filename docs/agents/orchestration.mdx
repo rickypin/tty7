@@ -22,7 +22,7 @@ tty7 wait "$PANE" --until waiting,done --changed --timeout 600
 # 4. read what happened
 tty7 capture "$PANE" --plain
 
-# 5. clean up
+# 5. clean up, once it is finished: closing the pane ends the worker
 tty7 pane close "$PANE"
 ```
 
@@ -49,10 +49,14 @@ Exit codes are made for scripts:
 |---|---|
 | `0` | A state you asked for was reached |
 | `124` | Timed out — the `timeout(1)` convention, so "not yet" is distinguishable from "broken" |
-| `1` | The worker died first; the JSON says `"status": "exit"` |
+| `1` | The worker died first, and the JSON says `"status": "exit"`. With `"status": "unknown"` nothing is known of the worker, which may still be running: the `error` or `free_unknown` beside it says why |
 
 The reply carries the agent's own message and its native session id, so a
 wake-up is directly actionable.
+
+A server that is restarted, or a machine link that drops, does not end a wait:
+it [connects again](/cli/reference#when-the-server-restarts-during-a-wait) and
+goes on, as long as the server is back within a minute and still has the pane.
 
 ### The states
 

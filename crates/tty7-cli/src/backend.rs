@@ -30,9 +30,24 @@ pub struct RunSpec {
 }
 
 pub trait Backend {
-    fn control(&mut self, req: ControlRequest) -> Result<ReplyOk>;
+    fn control(&mut self, req: ControlRequest) -> Result<ReplyOk> {
+        self.control_by(req, None)
+    }
+
+    /// [`Self::control`], giving up on the answer at `until` if that is sooner
+    /// than it would by itself.
+    fn control_by(
+        &mut self,
+        req: ControlRequest,
+        until: Option<std::time::Instant>,
+    ) -> Result<ReplyOk>;
 
     fn hello(&mut self) -> Result<ControlHelloOk>;
+
+    /// Lets go of every connection and makes them anew, to the machine they
+    /// were to: a name that fits another one by now does not lead there. The
+    /// answer has come by `within`, whatever the server does.
+    fn reconnect(&mut self, within: std::time::Duration) -> Result<ControlHelloOk>;
 
     fn spawn_shell(&mut self, workspace: WorkspaceId, cwd: Option<String>) -> Result<u64>;
 
@@ -91,6 +106,8 @@ pub trait Backend {
         timeout: Option<std::time::Duration>,
     ) -> Result<crate::exec::ExecRun>;
 
+    /// Hands over events for as long as the server sends them. A server that
+    /// is gone is an error: the caller has missed whatever came after.
     fn events(&mut self, on_event: &mut dyn FnMut(ControlEvent) -> Result<()>) -> Result<()>;
 }
 
@@ -148,6 +165,9 @@ pub mod mock {
         pub failing: fn(&ControlRequest) -> Option<anyhow::Error>,
         /// What `run_wait` fails with instead of answering `run_exit`.
         pub run_lost: Option<anyhow::Error>,
+        pub reconnects: u32,
+        /// Errors for successive `reconnect` calls, before one goes through.
+        pub reconnect_errors: VecDeque<anyhow::Error>,
     }
 
     impl Default for MockBackend {
@@ -184,6 +204,8 @@ pub mod mock {
                 control_errors: VecDeque::new(),
                 failing: |_| None,
                 run_lost: None,
+                reconnects: 0,
+                reconnect_errors: VecDeque::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
                         exit: Some(0),
@@ -212,7 +234,17 @@ pub mod mock {
     }
 
     impl Backend for MockBackend {
-        fn control(&mut self, req: ControlRequest) -> Result<ReplyOk> {
+        fn control_by(
+            &mut self,
+            req: ControlRequest,
+            until: Option<std::time::Instant>,
+        ) -> Result<ReplyOk> {
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            if let ControlRequest::PaneProcs { pane_id } = req {
+                return self.procs(pane_id).map(ReplyOk::PaneProcs);
+            }
             let is_machine_get = req == ControlRequest::MachineGet;
             self.control_calls.push(req);
             if is_machine_get {
@@ -240,6 +272,14 @@ pub mod mock {
                 features: self.features.clone(),
                 instance: "mock-instance".into(),
             })
+        }
+
+        fn reconnect(&mut self, _within: std::time::Duration) -> Result<ControlHelloOk> {
+            self.reconnects += 1;
+            if let Some(error) = self.reconnect_errors.pop_front() {
+                return Err(error);
+            }
+            self.hello()
         }
 
         fn spawn_shell(&mut self, workspace: WorkspaceId, cwd: Option<String>) -> Result<u64> {

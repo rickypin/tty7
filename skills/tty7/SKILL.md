@@ -119,7 +119,9 @@ free` first). The words after `--` become one shell line, so `&&`, pipes and
 redirections work if you quote them: `tty7 exec %3 -- 'make && ./run'`. Always
 give `--timeout` when nobody is watching: a line the shell never runs — an
 unclosed quote waiting on `dquote>` — has no end to wait for. On timeout it
-exits 124 and leaves the command running.
+exits 124 and leaves the command running. An `error` in its `--json` means that
+the server was lost meanwhile: the command may still be running, so look at the
+pane before you run it again.
 
 ### Non-blocking: a pane you talk to over time
 
@@ -243,14 +245,17 @@ The whole shape, end to end:
 
 ```bash
 tty7 send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
-tty7 wait "$PANE" --until free --changed --timeout 900
-cat /tmp/t.rc /tmp/t.log
-tty7 pane close "$PANE"
+if tty7 wait "$PANE" --until free --changed --timeout 900; then
+  cat /tmp/t.rc /tmp/t.log
+  tty7 pane close "$PANE"      # only now: closing it ends what still runs there
+fi
 ```
 
 Exit codes are built for this: `0` means a state you asked for was reached,
 `124` means the timeout ran out (the `timeout(1)` convention, so "not yet" is
-distinguishable from "broken"), `1` means the pane died first.
+distinguishable from "broken"), `1` means the pane died first — or, when the
+`--json` says `"status": "unknown"`, that nothing is known of it and it may
+still be running. A server restart by itself does not end a wait.
 
 One trap in `--changed`: a command that finishes inside a single poll (500ms by
 default) is never *seen* running, so the wait keeps going until it times out.
@@ -299,7 +304,7 @@ tty7 pane ls --all         # + orphans: panes the server runs that no workspace 
 tty7 agents                # every coding agent on the machine and its status
 tty7 status                # server pid, uptime, pane count, build, socket
 tty7 machine ls            # this machine plus any linked remotes
-tty7 events                # stream server events, one per line, until interrupted
+tty7 events                # stream server events, one per line; exits 1 if the server goes
 ```
 
 `tty7 agents` is worth knowing about: it reports each pane running a recognised

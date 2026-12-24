@@ -44,11 +44,11 @@ all, and no command can tell that from an address left out on purpose.
 | `0` | Success |
 | `1` | The command failed; one line on stderr, prefixed `tty7:` |
 | `2` | Usage error — unknown verb, missing argument, bad type |
-| `124` | `tty7 wait` timed out (the `timeout(1)` convention) |
+| `124` | `tty7 wait` or `tty7 exec` timed out (the `timeout(1)` convention) |
 | `141` | Unix only: the reader hung up — piping into `head -1`, say — and SIGPIPE ended it, exactly as it ends `cat`. Not a failure. Windows reports 0 for the same thing, having no signal to imitate. |
-| *other* | Only from `tty7 run` and `tty7 trace`, which pass the child's exit code through (trace also maps a signal to `128+signal`) |
+| *other* | Only from `tty7 run`, `tty7 exec` and `tty7 trace`, which pass the child's exit code through (trace also maps a signal to `128+signal`) |
 
-If `run` cannot learn the child's code it prints a note to stderr and exits 1
+If `run` or `exec` cannot learn the child's code it prints a note to stderr and exits 1
 with `"exit_code_known": false` in the JSON — that is how you tell a real 1 from
 a stand-in.
 
@@ -65,8 +65,20 @@ running is never closed: `tab new --pane` leaves it as it was.
 If the pane may still be running, because the server's answer was lost, the pane
 could not be closed or somebody else gave it a tab first, the error names it,
 and `--json` prints `{"error","pane"}`. Look at that pane before you run the
-command again. A `run`
-that loses its output stream answers the same way.
+command again.
+
+### When the server is lost
+
+The server can be restarted, and the link to a machine can drop, while a command
+is waiting for something in a pane. That says nothing about the pane, which may
+well go on running, so these commands do not say that it exited:
+
+| Command | Then |
+|---|---|
+| `run` | Exits 1 and names the pane. JSON: `{"error","pane"}` |
+| `exec` | Exits 1. JSON: its usual object, with `"pane_exited": false` and an `error` that is there in this case only. The command may still be running: look at the pane before you run it again. If nothing had been typed yet, the error says so, and there is no JSON |
+| `wait` | Connects again and [goes on](#when-the-server-restarts-during-a-wait) |
+| `events` | Exits 1 with the reason on stderr. What happens from then on is not in what it printed |
 
 ## Top-level verbs
 
@@ -409,14 +421,40 @@ while you watched, and `free_unknown` carries the reason when `free` was asked
 for and never resolved.
 [Orchestration →](/agents/orchestration)
 
+#### When the server restarts during a wait
+
+`wait` connects again and goes on. It gives the server a minute to come back,
+or what is left of `--timeout` if that is less. With `-m`, it goes back to the
+login on that machine that it began with, and gives the link to it the same time
+to come back. A bare host name does not lead to another login meanwhile.
+
+A server that restarted in place has kept the pane, unless it was a native-SSH
+one. A server that was stopped and started has kept none, and the wait ends as
+it does when the pane exits, also when a new pane has been given the same id by
+then.
+
+If the server does not come back, or there is no telling whether the pane is
+still the same one, `wait` exits 1 with `"status": "unknown"` and an `error`;
+`stale` and the agent's fields are `null` there. The pane may still be running.
+When `--timeout` runs out before the server has answered again, the object is
+the same, with `"timed_out": true` and exit code 124.
+
+The wait ends at once if the server refuses to say how the pane stands, if it is
+not there when the wait begins, or if the new one is of another version. Any
+other error while `wait` is connecting counts as the server not being back yet.
+
 ### `tty7 events`
 
 Streams server events until interrupted, one per line — pane exits, agent status
 changes, workspace preemption, layout deltas. `--json` makes it NDJSON. Blocks
-forever; run it with a timeout or in the background.
+for as long as the server runs; use it with a timeout or in the background.
 
-A reader that takes nothing for 30 seconds while events are waiting is let go,
-and the stream ends as it does when the server goes away.
+When the server is stopped or restarted, in place or not, or the link to its
+machine drops, `events` exits 1 with the reason on stderr. It does not connect
+again by itself, because what happened in between would be missing without a
+word: start it anew, and read the state you follow (`ls`, `agents`) once more. A
+reader that takes nothing for 30 seconds while events are waiting is let go, and
+the stream ends the same way.
 
 ### `tty7 status`
 

@@ -9,22 +9,29 @@
 //! correct invocation, from a CLI whose whole point is being driven by scripts
 //! and agents.
 //!
-//! Two mechanisms, one contract:
+//! Two mechanisms, one contract, both in [`out`]:
 //!
-//! - On Unix [`end_pipelines_quietly`] hands the job back to the kernel. That
-//!   covers every write site at once, including ones added later, and gives
-//!   callers the ending they already know from `cat` (shells report 141).
+//! - On Unix the write that finds the reader gone raises the SIGPIPE that Rust
+//!   held back, which gives callers the ending they already know from `cat`
+//!   (shells report 141).
 //! - Windows has no SIGPIPE — the write fails with `ERROR_NO_DATA` instead — so
-//!   [`out`] is the stand-in that recognizes the hang-up and leaves quietly.
+//!   there the process leaves quietly.
+//!
+//! The signal is raised here, for stdout, and not left to the kernel for the
+//! whole process. This binary also writes to the server's sockets, and one the
+//! server has closed raises the same signal: with it at its default, a verb
+//! whose server went away under it was killed at its next request, with
+//! nothing said on stderr and nothing in `--json`.
 //!
 //! Which is why every stdout write in this binary goes through [`out`] or
 //! [`line`]: the `print!` family has no way to express "the reader left".
+//! `eprintln!` is this module's too, for the same reason: see [`complain`].
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Exit code once the reader is gone. Unix rarely gets here — SIGPIPE has
-/// already killed the process, and shells render that as 141 — so this is
+/// Exit code once the reader is gone. Unix only gets here with SIGPIPE blocked
+/// — it kills the process, and shells render that as 141 — so this is
 /// Windows's answer, and Windows has no signal convention to imitate. Success
 /// is the honest report: everything the reader asked for did reach it.
 const READER_GONE: i32 = 0;
@@ -33,22 +40,34 @@ const READER_GONE: i32 = 0;
 /// output of a command may that `run` streams.
 static MID_LINE: AtomicBool = AtomicBool::new(false);
 
-/// Let a hung-up pipe end this process the way it ends `cat`.
-///
-/// Called once, before anything is written, so no output can be lost to it.
-#[cfg(unix)]
-pub fn end_pipelines_quietly() {
-    // SAFETY: setting a signal disposition is safe from single-threaded startup
-    // code, and SIG_DFL is the disposition every other process starts with —
-    // Rust's runtime is the thing that changed it.
+/// End this process the way a hung-up pipe ends `cat`.
+fn reader_gone() -> ! {
+    #[cfg(unix)]
+    // SAFETY: neither call touches memory. SIG_DFL is the disposition every
+    // other process starts with — Rust's runtime is the thing that changed it —
+    // and the process does not outlive the raise, so nothing else sees it.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::raise(libc::SIGPIPE);
     }
+    std::process::exit(READER_GONE)
 }
 
-/// No-op: Windows has no SIGPIPE, so [`out`] carries the whole contract there.
-#[cfg(not(unix))]
-pub fn end_pipelines_quietly() {}
+/// Takes the place of the standard one in this crate (see `main.rs`), which
+/// panics when stderr is a pipe nobody reads any more.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::stdio::complain(format_args!($($arg)*))
+    };
+}
+
+/// One line to stderr. When that has no reader left there is nobody to tell,
+/// and the exit code still says what it was going to say.
+pub fn complain(message: std::fmt::Arguments<'_>) {
+    // In one write: another process may be writing to the same terminal.
+    let line = format!("{message}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
 
 /// Write to stdout, leaving quietly if the reader has hung up.
 ///
@@ -62,7 +81,7 @@ pub fn out(bytes: &[u8]) {
     // dropped on the floor.
     if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
-            std::process::exit(READER_GONE);
+            reader_gone();
         }
         // A stdout that failed for any other reason (full disk, closed fd) is
         // worth saying out loud — the caller is missing output either way, and

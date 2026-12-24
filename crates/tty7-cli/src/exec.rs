@@ -45,6 +45,11 @@ pub enum ExecEnd {
     TimedOut { started: bool },
     /// The pane went away before its shell came back to a prompt.
     PaneExited(Option<i32>),
+    /// Nothing is known of the pane any more, for the reason given: the link
+    /// dropped, the server restarted, or it let a watcher go that had fallen
+    /// behind. The line was typed, or may have been, so the command may still
+    /// be running.
+    StreamLost(String),
 }
 
 /// What an `exec` saw: how it ended, and the output that belongs to it.
