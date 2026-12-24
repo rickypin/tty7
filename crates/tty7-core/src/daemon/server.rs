@@ -1123,8 +1123,8 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     // Once more, as late as it can be: a thread that a dead mount has caught
     // since `ready_crossing` looked would hang the exec like any other. It
     // costs the panes closed there, which is less than all of them.
-    if let Err(stuck) = held::none_after(FS_ANSWER_LIMIT) {
-        return anyhow::anyhow!("cannot hand off: {}", no_answer_about(stuck));
+    if let Err(why) = held::none_after(FS_ANSWER_LIMIT) {
+        return anyhow::anyhow!("cannot hand off: {}", over_threads(why));
     }
 
     // Pending decisions are memory-only and cannot cross exec; wake their
@@ -1191,8 +1191,10 @@ impl Drop for Standstill {
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How long a handoff waits for the panes' filesystem calls to come back, and
-/// for other threads that a filesystem holds. A filesystem that is there
-/// answers in a moment; for the rest of the time a SIGTERM waits too.
+/// how long another thread has to be held by a filesystem to refuse it. The
+/// second is asked twice, and takes twice as long each time at the most
+/// ([`held::none_after`]). A filesystem that is there answers in a moment; for
+/// the rest of the time a SIGTERM waits too.
 #[cfg(unix)]
 const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -1201,12 +1203,29 @@ const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(50
 fn no_answer_about(mut about: Vec<String>) -> String {
     about.sort_unstable();
     about.dedup();
+    // A path can be anybody's, and a client can print this to its terminal.
+    let mut names = String::new();
+    for c in about.join(", ").chars() {
+        if c.is_control() {
+            names.extend(c.escape_default());
+        } else {
+            names.push(c);
+        }
+    }
     format!(
-        "the filesystem does not answer about {}, and {}; \
+        "the filesystem does not answer about {names}, and {}; \
          try again once it answers, or once its mount is gone (umount -f)",
-        about.join(", "),
         crate::daemon::protocol::HANDOFF_WOULD_HANG
     )
+}
+
+/// Why a handoff is refused over the daemon's own threads.
+#[cfg(unix)]
+fn over_threads(why: held::Unready) -> String {
+    match why {
+        held::Unready::Held(about) => no_answer_about(about),
+        held::Unready::Unseen(why) => format!("could not look at the daemon's threads: {why}"),
+    }
 }
 
 /// Readies `panes` for a handoff: carries each across, or closes it before
@@ -1292,7 +1311,7 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
         .map_err(|e| format!("could not stage the handoff: {e}"))?;
     // Everybody else's calls, after what takes long and before anything is
     // given up.
-    held::none_after(FS_ANSWER_LIMIT).map_err(no_answer_about)?;
+    held::none_after(FS_ANSWER_LIMIT).map_err(over_threads)?;
     // A native-SSH pane is let go of here, so that its far end sees the close
     // before the exec. One with a reader stopped would wait for it to go on: it
     // is hung up here, and let go of with the others.
@@ -3917,6 +3936,37 @@ mod tests {
         assert_eq!(crossing.staged.panes.len(), 1);
         assert!(reg.get(closable_id).is_none(), "closed by the handoff");
         drop(terminal);
+    }
+
+    /// A path that is named in a refusal can hold whatever its owner put there,
+    /// and has no say in what the terminal does that it is printed to.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_handoff_names_no_control_characters() {
+        let about = ["/mnt/a b/\u{1b}]0;x\u{7}\r\n\u{9b}2J", "/mnt/共有/é"];
+        let why = no_answer_about(about.map(String::from).to_vec());
+        assert!(!why.contains(char::is_control), "{why:?}");
+        assert!(
+            why.contains(r"about /mnt/a b/\u{1b}]0;x\u{7}\r\n\u{9b}2J, /mnt/共有/é, and"),
+            "{why}"
+        );
+    }
+
+    /// Threads that could not be looked at are a reason of their own: whether
+    /// the daemon would hang, or a stop help, nobody knows then.
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_refused_for_a_shortage_says_so() {
+        use crate::daemon::protocol::HANDOFF_WOULD_HANG;
+        let shortage = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let why = over_threads(held::Unready::Unseen(shortage));
+        assert!(
+            why.starts_with("could not look at the daemon's threads: "),
+            "{why}"
+        );
+        assert!(!why.contains(HANDOFF_WOULD_HANG), "{why}");
+        let why = over_threads(held::Unready::Held(vec!["/mnt/gone".into()]));
+        assert!(why.contains(HANDOFF_WOULD_HANG), "{why}");
     }
 
     /// Nor does it while any other thread of the daemon is held by a

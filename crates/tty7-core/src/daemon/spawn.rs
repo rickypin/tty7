@@ -24,7 +24,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 /// The daemon either execs — in which case this socket dies and the read fails
 /// at once — or writes back why it did not. Neither takes long as a rule, but
 /// the daemon first waits for the panes that are being closed, for two seconds
-/// at most, and gives its mobile gateway three to stop. Giving up before it is
+/// at most, gives its mobile gateway three to stop, and waits three more at
+/// most for its readers and for filesystems to answer. Giving up before it is
 /// done takes the old image, still answering, for a handoff that did not
 /// happen; so the timeout is well past that, and only here so a daemon that
 /// hangs mid-handoff does not hang the window with it.

@@ -623,7 +623,10 @@ fn a_file_tree_stuck_on_a_dead_mount_refuses_a_handoff() {
         .expect("PRECONDITION: the mount answers");
     mount.fall_silent();
     std::thread::scope(|scope| {
-        let asked = scope.spawn(|| tree.request(listing()));
+        let asked = scope.spawn(|| {
+            // Longer than all the waits below together.
+            tree.request_with_deadline(listing(), &[], Duration::from_secs(120))
+        });
         mount.await_unanswered(1);
 
         for _ in 0..2 {

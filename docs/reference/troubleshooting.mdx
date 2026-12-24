@@ -97,8 +97,9 @@ there is nothing left to restore — that is by design, not a bug.
 
 tty7 updated in place, so the app is new and your panes are still served by the
 previous build. Restarting the server picks up the new one. On macOS and Linux
-your shells go on through it; on Windows it **ends every process in every
-pane**, so do it when they are idle.
+your shells go on through it and only panes on tty7's built-in SSH client close;
+on Windows, or if the running server is too old for that, it **ends every
+process in every pane**, so do it when they are idle.
 [Updates →](/reference/updates)
 
 ## A remote machine will not connect
