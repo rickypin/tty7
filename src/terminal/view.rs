@@ -37,6 +37,7 @@ use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 mod copy_unwrap;
+mod line_to_shell_tests;
 
 pub(super) const GRID_PAD_X: f32 = 8.;
 pub(super) const GRID_PAD_Y: f32 = 4.;
@@ -561,6 +562,9 @@ pub struct TerminalView {
     /// silence, and only one of them is normal (#585). Dismissed by the next
     /// keystroke, like the integration notice.
     remote_completion_notice: Option<String>,
+    /// Why the last line or paste did not go to the shell, or not all of it.
+    /// Dismissed the same way.
+    line_notice: Option<String>,
     completion_generation: u64,
     editor_handoff: Option<u64>,
     editor_handoff_interrupt_seq: Option<u64>,
@@ -1107,6 +1111,10 @@ fn ring_system_bell() -> bool {
     }
 }
 
+pub(super) fn is_pasted_text(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || !c.is_control()
+}
+
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     tty7_core::core::paste::paste_bytes(text.as_bytes(), bracketed)
 }
@@ -1114,12 +1122,12 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// A line the shell can be handed byte for byte, as if it had been typed at its
 /// own prompt.
 ///
-/// Control characters are what rule a line out. Under bracketed paste the shell
-/// inserts every byte literally; delivered raw, each one runs through the line
-/// editor's binding table instead, and a Tab completes, a `^U` kills, a `^C`
-/// abandons the line. ESC is already stripped upstream; `is_control` covers the
-/// rest, embedded newlines included — a multi-line command still goes as one
-/// paste, which is what [`submit_bytes`] was built for.
+/// Control characters are what rule a line out. Delivered raw, each one runs
+/// through the line editor's binding table, and a Tab completes, a `^U` kills.
+/// Under bracketed paste the shell inserts tabs and newlines literally, so a
+/// multi-line command still goes as one paste, which is what [`submit_bytes`]
+/// was built for. A line with any other in it does not get this far — see
+/// `TerminalView::refuses_line`.
 ///
 /// Printable keys are deliberately *not* excluded, and cannot be: a line editor
 /// binding one is exactly the mechanism this exists to reach. fish binds space
@@ -1160,7 +1168,7 @@ pub(super) fn types_cleanly(line: &str) -> bool {
 /// `ls -la /tmp`. So a line that has carried clipboard content keeps the paste
 /// framing whatever else is true of it — see [`CmdEditor::pasted`].
 ///
-/// Multi-line and control characters keep it too. A multi-line command goes in
+/// Line breaks and tabs keep it too. A multi-line command goes in
 /// as one paste and one CR, so it costs one prompt cycle instead of one per
 /// line — preexec, the user's precmd chain, a syntax-highlight pass over the
 /// whole buffer — and zle keeps the embedded newlines in its buffer, so
@@ -2150,6 +2158,7 @@ impl TerminalView {
             editor_handoff_interrupt_seq: None,
             remote_completion_inflight: false,
             remote_completion_notice: None,
+            line_notice: None,
             reverse_search: None,
             integration_notice: None,
             integration_notice_shown: false,
@@ -2878,6 +2887,9 @@ impl TerminalView {
         // The remote-listing failure pill goes away on the next keystroke
         // too — by then the user has seen it (#585).
         if self.remote_completion_notice.take().is_some() {
+            cx.notify();
+        }
+        if self.line_notice.take().is_some() {
             cx.notify();
         }
         let reshaped = if cfg!(target_os = "macos") {
@@ -3663,6 +3675,21 @@ impl TerminalView {
         }
     }
 
+    /// Whether `name`, a file's, holds a control character. It is then not to
+    /// be pasted, and the pane says so: someone else may have named the file,
+    /// no quoting carries such a character past the prompt (see
+    /// [`types_as_written`]), and without it the name is another file's.
+    fn refuses_name(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let refused = name.contains(char::is_control);
+        if refused {
+            self.line_notice = Some(t(L10nKey::AppControlCharacterNotTyped).to_string());
+            cx.notify();
+        }
+        refused
+    }
+
+    /// Paste `text`, except for its control characters: whatever takes the
+    /// paste would act on them, not insert them. Tabs and line breaks are text.
     pub fn paste(&mut self, text: String, cx: &mut Context<Self>) {
         if !self.accepts_input(cx) {
             return;
@@ -3678,7 +3705,30 @@ impl TerminalView {
         // make out of sight. This also clears the selection, which the tail of
         // this function used to do on its own.
         self.jump_to_prompt();
-        if self.input_active() {
+        let in_editor = self.input_active();
+        let bracketed = self.bracketed_paste();
+        let left_out = text.chars().filter(|&c| !is_pasted_text(c)).count();
+        if left_out > 0 {
+            // Unframed, every break in it is Enter: its lines would run with
+            // something missing before anyone had seen them.
+            let runs = !in_editor && !bracketed && text.contains(['\n', '\r']);
+            self.line_notice = Some(match runs {
+                true => t(L10nKey::AppControlCharacterNotTyped).to_string(),
+                false => t_fmt(
+                    L10nKey::AppControlCharactersLeftOut,
+                    &[("n", &left_out.to_string())],
+                ),
+            });
+            cx.notify();
+            if runs {
+                return;
+            }
+        }
+        let text: String = text.chars().filter(|&c| is_pasted_text(c)).collect();
+        if in_editor {
+            // A lone CR is a break too, and has to look like one: in the line
+            // it is a blank to the eye and Enter to the shell.
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
             let trimmed = text.strip_suffix('\n').unwrap_or(&text);
             self.cmd.insert_pasted(trimmed);
             self.history_nav = None;
@@ -3688,14 +3738,16 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let bracketed = self
-            .terminal
+        self.write_gap_text(&text, paste_bytes(&text, bracketed), true, cx);
+        cx.notify();
+    }
+
+    fn bracketed_paste(&self) -> bool {
+        self.terminal
             .term
             .lock()
             .mode()
-            .contains(TermMode::BRACKETED_PASTE);
-        self.write_gap_text(&text, paste_bytes(&text, bracketed), true, cx);
-        cx.notify();
+            .contains(TermMode::BRACKETED_PASTE)
     }
 
     fn flash_bell(&mut self, cx: &mut Context<Self>) {
@@ -4016,6 +4068,9 @@ impl TerminalView {
     /// something to paste — a drop, a copied file, a screenshot, an upload to
     /// a remote pane — ends here.
     fn paste_paths(&mut self, spelled: Vec<String>, cx: &mut Context<Self>) {
+        if spelled.iter().any(|name| self.refuses_name(name, cx)) {
+            return;
+        }
         let Some(spelled) = self.composer_takes_paths(spelled, cx) else {
             return;
         };
@@ -5480,6 +5535,12 @@ impl TerminalView {
             return;
         }
         self.engage_hold_into_editor();
+        let bracketed = self.bracketed_paste();
+        // Before the ^U below, and before the history: a line that stays here
+        // has not run. The record that ^U drains holds no control character.
+        if self.refuses_line(bracketed, cx) {
+            return;
+        }
         // The shell is still holding the recorded text on its own line, and the
         // ^U that erases it has not gone out yet: `at_prompt` comes back on the
         // `D` mark, before the prompt is even drawn, while the wipe waits for
@@ -5530,18 +5591,32 @@ impl TerminalView {
         self.history_prefix.clear();
         self.close_completion();
 
-        let bracketed = self
-            .terminal
-            .term
-            .lock()
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
         let pasted = self.cmd.pasted();
         self.terminal.write(submit_bytes(&line, bracketed, pasted));
         self.cmd.clear();
         self.cursor_visible = true;
         self.jump_to_prompt();
         cx.notify();
+    }
+
+    /// Whether the editor's line has to stay where it is, because the shell
+    /// would not take it as it is shown; the pane then says why. A control
+    /// character is what does that: see [`types_as_written`]. A tab is text to
+    /// a shell that is told it was pasted, and a completion to any other.
+    ///
+    /// A paste brings none here, but a recalled command or a completed file
+    /// name can.
+    fn refuses_line(&mut self, bracketed: bool, cx: &mut Context<Self>) -> bool {
+        let line = self.cmd.text();
+        let refused = !types_as_written(&match bracketed {
+            true => line.replace('\t', " "),
+            false => line,
+        });
+        if refused {
+            self.line_notice = Some(t(L10nKey::AppControlCharacterNotTyped).to_string());
+            cx.notify();
+        }
+        refused
     }
 
     fn insert_last_word(&mut self, cx: &mut Context<Self>) {
@@ -5810,11 +5885,17 @@ impl TerminalView {
             cx.notify();
             return;
         }
+        let bracketed = self.bracketed_paste();
+        if self.refuses_line(bracketed, cx) {
+            return;
+        }
         self.close_completion();
         self.flush_typeahead();
         let tail = line.chars().count().saturating_sub(self.cmd.cursor());
         if !line.is_empty() {
-            self.terminal.write(line.into_bytes());
+            // What was typed goes as keys, however long it is.
+            let framed = bracketed && (self.cmd.pasted() || line.contains('\t'));
+            self.terminal.write(paste_bytes(&line, framed));
             if tail > 0 {
                 let left: &[u8] = if self.key_flags().app_cursor() {
                     b"\x1bOD"
@@ -8321,6 +8402,10 @@ impl Render for TerminalView {
         let integration_notice = self.render_integration_notice(cx);
         let remote_completion_notice = self.render_remote_completion_notice(cx);
         let link_target = self.render_link_target(cx);
+        let line_notice = self
+            .line_notice
+            .clone()
+            .map(|text| Self::notice_pill(text, cx));
 
         let menu_focus = self.focus_handle.clone();
         let has_selection = self.any_selection();
@@ -8466,6 +8551,7 @@ impl Render for TerminalView {
             .children(remote_completion_notice)
             .children(link_target)
             .children(composer_over)
+            .children(line_notice)
             .context_menu(move |menu, window, cx| {
                 // Suppressing the popup means handing back an item-less menu:
                 // gpui-component's `ContextMenu` element skips rendering the
@@ -8736,9 +8822,22 @@ fn highlight_runs(line: &str, positions: &[usize]) -> Vec<(String, bool)> {
 ///
 /// Control characters have no width of their own. The bar still gives them a
 /// column — one was typed, and a cell that occupies nothing is a cell nobody
-/// can put the caret on.
+/// can put the caret on. What is drawn there is [`control_picture`]'s.
 fn display_width(c: char) -> usize {
     unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+}
+
+/// What stands in the input bar for a control character, so that one that
+/// keeps the line from being sent can be found and taken out. A tab stays the
+/// blank it is.
+fn control_picture(c: char) -> char {
+    match c {
+        '\t' => c,
+        '\0'..='\x1f' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+        '\x7f' => '\u{2421}',
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    }
 }
 
 /// One drawn cell of the input bar.
@@ -8801,7 +8900,7 @@ fn input_cells(chars: &[char]) -> Vec<InputCell> {
             _ => cells.push(InputCell {
                 start: i,
                 end: i + 1,
-                text: ch.to_string(),
+                text: control_picture(ch).to_string(),
                 width: w.max(1),
             }),
         }
@@ -10836,16 +10935,17 @@ mod tests {
             "echo 中文\r".as_bytes()
         );
 
-        // A control character would be acted on by the shell's binding table
-        // rather than inserted -- a Tab completes, a ^U kills the line -- so
-        // those keep the paste framing.
+        // A tab would be acted on by the shell's binding table rather than
+        // inserted, so it keeps the paste framing. Any other control character
+        // is acted on in there too, by the tty: the editor keeps such a line
+        // (`refuses_line`), and the framing lets none through.
         assert_eq!(
             submit_bytes("echo a\tb", true, false),
             b"\x1b[200~echo a\tb\x1b[201~\r".to_vec()
         );
         assert_eq!(
             submit_bytes("echo a\x15b", true, false),
-            b"\x1b[200~echo a\x15b\x1b[201~\r".to_vec()
+            b"\x1b[200~echo ab\x1b[201~\r".to_vec()
         );
 
         // Past the length bound the flat cost of a paste wins over the shell's

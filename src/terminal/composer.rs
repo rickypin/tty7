@@ -44,7 +44,9 @@ use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Size, WindowExt as _, h_flex,
 };
 
-use super::view::{GRID_PAD_X, GRID_PAD_Y, TerminalView, pasted_paths_text, types_cleanly};
+use super::view::{
+    GRID_PAD_X, GRID_PAD_Y, TerminalView, is_pasted_text, pasted_paths_text, types_cleanly,
+};
 use crate::core::cli_agent::{AgentStatus, CLIAgent};
 use crate::core::shell_quote::{Quoting, quoting_for};
 use crate::ui::host_ops::{Host, HostId, HostOps};
@@ -212,7 +214,7 @@ pub(super) fn submit_plan(agent: CLIAgent, text: &str, bracketed: bool) -> Vec<S
     let clean: String = text
         .replace("\r\n", "\n")
         .chars()
-        .filter(|&c| c != '\x1b')
+        .filter(|&c| is_pasted_text(c))
         .map(|c| if c == '\r' { '\n' } else { c })
         .collect();
     let mut body = clean.trim_end();
@@ -421,7 +423,8 @@ pub(super) enum Piece<'a> {
 /// `text` cut at its `@` mentions of paths that `exists` — an `@` at the
 /// start of a word, followed by the longest run of up to a few words that
 /// names one, a closing `.`, `,` and the like left out. An `@` that names
-/// nothing is left in the text.
+/// nothing is left in the text, and so is one with a control character in the
+/// name, which would be looked up without it.
 pub(super) fn mention_pieces<'a>(text: &'a str, exists: impl Fn(&str) -> bool) -> Vec<Piece<'a>> {
     const MAX_WORDS: usize = 4;
     let mut pieces = Vec::new();
@@ -459,7 +462,7 @@ pub(super) fn mention_pieces<'a>(text: &'a str, exists: impl Fn(&str) -> bool) -
         }
         let path = ends.iter().rev().find_map(|&end| {
             let path = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
-            (!path.is_empty() && exists(path)).then_some(path)
+            (!path.is_empty() && !path.contains(char::is_control) && exists(path)).then_some(path)
         });
         if let Some(path) = path {
             if from < sign {
@@ -2043,6 +2046,8 @@ pub(super) fn mention(agent: Option<CLIAgent>, path: &str, shell: Option<&str>) 
 
 /// The `@` menu for `query`. The mention is spelled relative to `cwd` — which
 /// is what the agent resolves it against — and in full for a file outside it.
+/// A file whose name has a control character in it is left out: the message
+/// goes without such characters, and would name another file.
 fn file_items(
     index: &FileIndex,
     query: &str,
@@ -2062,12 +2067,22 @@ fn file_items(
         insert: mention(agent, &spell(&f.path), shell),
         is_file: true,
     };
+    let sendable = |f: &&IndexedFile| !spell(&f.path).contains(char::is_control);
     match query.is_empty() {
         // The walk is breadth-first, so its head is the top of the project.
-        true => index.files.iter().take(MENU_ROWS).map(item).collect(),
-        false => rank(index, query, MENU_ROWS)
+        true => index
+            .files
+            .iter()
+            .filter(sendable)
+            .take(MENU_ROWS)
+            .map(item)
+            .collect(),
+        false => rank(index, query, usize::MAX)
             .into_iter()
-            .map(|(_, f)| item(f))
+            .map(|(_, f)| f)
+            .filter(sendable)
+            .take(MENU_ROWS)
+            .map(item)
             .collect(),
     }
 }
@@ -4197,6 +4212,20 @@ mod tests {
         assert_eq!(bytes(&steps)[0], b"\x1b[200~a\n[201~b\x1b[201~");
     }
 
+    /// Framed or not: a `^C` in a message would interrupt the agent and leave
+    /// what follows it as a message of its own.
+    #[test]
+    fn a_message_goes_without_its_control_characters() {
+        for bracketed in [true, false] {
+            let steps = submit_plan(CLIAgent::Claude, "one\u{3}\r\ntwo\u{0}\u{7f}", bracketed);
+            let text = match bracketed {
+                true => &b"\x1b[200~one\ntwo\x1b[201~"[..],
+                false => b"one\ntwo",
+            };
+            assert_eq!(bytes(&steps), [text, b"\r"]);
+        }
+    }
+
     #[test]
     fn copilot_and_gemini_wait_longer_after_a_paste() {
         for agent in [CLIAgent::Copilot, CLIAgent::Gemini] {
@@ -6198,6 +6227,31 @@ mod tests {
             items[0].insert, "@/repo/README.md",
             "outside the cwd: in full"
         );
+    }
+
+    #[test]
+    fn a_file_whose_name_the_message_cannot_carry_is_not_offered() {
+        let bad = ["a\u{7}b.rs", "a\tb.rs", "a\nb.rs"];
+        // More of them than the menu has rows, and no worse a match.
+        let more = (0..MENU_ROWS).map(|i| format!("a\u{7}{i}"));
+        let names = bad.map(String::from).into_iter().chain(more);
+        let names = names.chain(["src/ab.rs".to_string()]);
+        let index = crate::ui::search::files::build_index(
+            &[PathBuf::from("/repo")],
+            names.map(|n| Path::new("/repo").join(n)).collect(),
+            false,
+        );
+        for query in ["", "ab", "a"] {
+            let items = file_items(&index, query, Some(Path::new("/repo")), None, None);
+            let offered: Vec<_> = items.iter().map(|i| i.insert.as_str()).collect();
+            assert_eq!(offered, ["@src/ab.rs"], "for {query:?}");
+        }
+        // Nor is it looked up in the agent's own list, where `ab.rs` is.
+        for name in bad {
+            let message = format!("read @{name}");
+            let pieces = mention_pieces(&message, |p| p == name);
+            assert_eq!(pieces, [Piece::Text(&message)]);
+        }
     }
 
     #[test]
