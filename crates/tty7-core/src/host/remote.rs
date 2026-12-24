@@ -1336,7 +1336,7 @@ mod tests {
     /// a `git` that never ran, or a tab loses its group to a flaky link.
     #[test]
     fn a_remote_repo_probe_tells_not_a_repo_from_a_failure() {
-        use crate::core::git::{RepoProbe, probe_repo};
+        use crate::core::git::{RepoProbe, probe_home, probe_repo};
         let out = |status: i32, stdout: &str| {
             ControlReply::Ok(ReplyOk::Output(Output {
                 status: Some(status),
@@ -1379,6 +1379,8 @@ mod tests {
         assert_eq!(probe_repo(h, Path::new("/gone")), RepoProbe::NotARepo);
         assert_eq!(probe_repo(h, Path::new("/shim")), RepoProbe::Failed);
         assert_eq!(probe_repo(h, Path::new("/flaky")), RepoProbe::Failed);
+        assert_eq!(probe_home(h, Path::new("/repo")), Some("/repo".into()));
+        assert_eq!(probe_home(h, Path::new("/plain")), None);
     }
 
     #[test]

@@ -1222,7 +1222,14 @@ Behavior:
   is `generic`. `--agent generic` always uses `generic`; `--agent <other
   slug>` normalizes the key and uses `generic` unless the slug resolves to
   pi/claude/codex. An explicit `--adapter` always overrides the default.
-- Sets `TTY7_TRACED=1` in the child's environment and preserves the rest.
+- Sets `TTY7_TRACED=1` in the child's environment and preserves the rest, except
+  for the input channel's variables (`TTY7_AGENT_INPUT`,
+  `TTY7_AGENT_SESSION_ID`, `TTY7_AGENT_INPUT_QUEUE_DIR`). The child gets those of
+  its own session, or none if the summary `agent` key is that of a known agent
+  other than `pi`, `omp` and `prime-agent`, whatever the adapter. The daemon
+  goes by the same rule when it is told that a session reads its input. A trace
+  that merges into an existing row (`--external-id`) has handed its child an id
+  that row does not have, so its channel does not work.
 - On Unix the CLI exits with the child's exit status (same code, or same
   signal/`128+signal` convention as the shell); on spawn failure exits 127.
 - Stdout is **always** the child's stdout bytes. `--json` selects optional

@@ -2554,6 +2554,53 @@ fn trace_is_transparent_and_reports_lifecycle(daemon: &Daemon) {
     let input_env = session_by_title(&listed, "input env");
     assert_eq!(input_env["id"], env_id, "{listed}");
 
+    // Another known agent gets none, neither its own nor the one of the session
+    // that this trace runs in: a Pi which it starts would inherit it. What is
+    // not known may be a Pi, and gets its own.
+    let inside = |flags: &[&str]| {
+        let mut args = vec!["trace", "--workspace", &ws_id];
+        args.extend(flags);
+        args.extend(["--", "/bin/sh", "-c", script]);
+        let out = daemon
+            .cli(&args)
+            .env("TTY7_AGENT_INPUT", "1")
+            .env("TTY7_AGENT_SESSION_ID", env_id)
+            .env("TTY7_AGENT_INPUT_QUEUE_DIR", "/of/another/session")
+            .output()
+            .expect("run trace inside a traced session");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("utf8 env output")
+    };
+    assert_eq!(inside(&["--agent", "claude"]), "1|||");
+    assert_eq!(inside(&["--agent", "claude", "--adapter", "pi"]), "1|||");
+    // Nor when the command itself is called `pi`: the session is Claude's.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let pi = daemon.dir.path().join("pi");
+        std::fs::write(&pi, format!("#!/bin/sh\n{script}\n")).expect("write a pi");
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pi = pi.to_string_lossy();
+        let args = [
+            "trace",
+            "--agent",
+            "claude",
+            "--workspace",
+            &ws_id,
+            "--",
+            &pi,
+        ];
+        let out = daemon.cli(&args).output().expect("run a pi as claude");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1|||", "{out:?}");
+    }
+    for flags in [&[][..], &["--agent", "reviewer"]] {
+        let printed = inside(flags);
+        let own: Vec<&str> = printed.split('|').collect();
+        assert_eq!((own[1], own[3]), ("1", fields[3]), "{flags:?}: {printed}");
+        assert_ne!(own[2], env_id, "{flags:?}");
+        assert!(!own[2].is_empty(), "{flags:?}: {printed}");
+    }
+
     // stdin is inherited by the child unchanged.
     let payload = b"\x00stdin-\xff-payload\nno-newline";
     let mut cmd = daemon.cli(&[
