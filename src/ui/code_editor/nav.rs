@@ -232,6 +232,8 @@ struct OutlineCache {
     text: gpui_component::Rope,
     outline: Arc<Outline>,
     at: Instant,
+    /// Read off a tree that `text` had not been parsed into yet.
+    behind: bool,
 }
 
 /// Go to Symbol's preview: where the caret was before the picker started
@@ -460,9 +462,10 @@ impl Tty7App {
         cx.notify();
     }
 
-    /// A buffer's outline. `fresh` rebuilds a stale one now; otherwise a text
-    /// that keeps changing is re-outlined at most every [`OUTLINE_THROTTLE`],
-    /// with a redraw scheduled for when it may be.
+    /// A buffer's outline. `fresh` rebuilds a stale one now, with a parse of
+    /// our own if the editor's is not done; otherwise a text that keeps
+    /// changing is re-outlined at most every [`OUTLINE_THROTTLE`], with a
+    /// redraw scheduled for when it may be.
     fn editor_outline(
         &mut self,
         id: BufferId,
@@ -487,17 +490,25 @@ impl Tty7App {
         if !outline::supports(&language) {
             return None;
         }
+        // The editor gives a parse two milliseconds of a frame, which a long
+        // file or a busy machine takes longer than, and leaves the rest to a
+        // task. Until that is done the text is the new one and the tree the
+        // one before it, marked as edited: an empty one if the file has only
+        // just been opened.
+        let behind = tree.as_ref().is_some_and(|t| t.root_node().has_changes());
         if let Some(cache) = self.editor.nav.outlines.get(&id) {
             let current = cache.text.len() == text.len() && cache.text == text;
-            if current {
+            if current && (!cache.behind || (behind && !fresh)) {
                 return Some(cache.outline.clone());
             }
-            if !fresh && cache.at.elapsed() < OUTLINE_THROTTLE {
+            if !current && !fresh && cache.at.elapsed() < OUTLINE_THROTTLE {
                 let stale = cache.outline.clone();
                 self.nav_schedule_refresh(cx);
                 return Some(stale);
             }
         }
+        let tree = tree.filter(|_| !(behind && fresh));
+        let behind = behind && tree.is_some();
         let outline = Arc::new(match tree {
             Some(tree) => outline::outline_from_tree(&language, &tree, &text),
             None => outline::outline_of_text(&language, &text),
@@ -508,6 +519,7 @@ impl Tty7App {
                 text,
                 outline: outline.clone(),
                 at: Instant::now(),
+                behind,
             },
         );
         Some(outline)
@@ -1199,6 +1211,15 @@ pub(super) mod gpui_tests {
         vcx: &mut VisualTestContext,
         path: impl Into<PathBuf>,
     ) -> BufferId {
+        open_text(app, vcx, path, source())
+    }
+
+    fn open_text(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        path: impl Into<PathBuf>,
+        text: String,
+    ) -> BufferId {
         let path = path.into();
         app.update_in(vcx, |app, window, cx| {
             let host = app.active_host(cx).expect("a host");
@@ -1208,7 +1229,7 @@ pub(super) mod gpui_tests {
                 host,
                 path,
                 None,
-                source(),
+                text,
                 TextFormat::default(),
                 EditorConfig::default(),
                 indent,
@@ -1344,6 +1365,77 @@ pub(super) mod gpui_tests {
             );
         });
         assert_eq!(caret(&app, &mut vcx), Position::new(50, 3));
+    }
+
+    /// Too long to be parsed in the two milliseconds the editor gives it
+    /// before it leaves the rest to a task.
+    fn long_source() -> String {
+        (0..LONG)
+            .map(|n| format!("fn item_{n}() {{\n    let x = {n};\n    x + 1;\n}}\n\n"))
+            .collect()
+    }
+
+    const LONG: usize = 6000;
+
+    fn still_being_parsed(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> bool {
+        app.read_with(vcx, |app, cx| {
+            let (_, tree, _) = app
+                .active_buffer()
+                .and_then(|f| f.input.read(cx).syntax_tree())
+                .expect("the file has been drawn");
+            tree.root_node().has_changes()
+        })
+    }
+
+    /// Return on a symbol went nowhere when the file had not been parsed yet:
+    /// the list was empty.
+    #[gpui::test]
+    fn go_to_symbol_lists_a_file_that_is_still_being_parsed(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        open_text(&app, &mut vcx, "/nav-test/long.rs", long_source());
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_go_to_symbol(window, cx)
+        });
+        assert!(still_being_parsed(&app, &mut vcx));
+        let listed = app.read_with(&vcx, |app, cx| {
+            app.search.as_ref().unwrap().read(cx).symbol_count()
+        });
+        assert_eq!(listed, LONG);
+
+        vcx.simulate_keystrokes("i t e m _ 4 3 2 1");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(app.read_with(&vcx, |app, _| app.search.is_none()));
+        assert_eq!(caret(&app, &mut vcx), Position::new(4321 * 5, 3));
+    }
+
+    /// And the breadcrumbs, which had taken the empty outline for the file's,
+    /// kept it until the next edit.
+    #[gpui::test]
+    fn an_outline_taken_before_the_parse_is_done_is_taken_again(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        let id = open_text(&app, &mut vcx, "/nav-test/long.rs", long_source());
+        let outlined = |vcx: &mut VisualTestContext| {
+            app.update(vcx, |app, cx| {
+                app.editor_outline(id, false, cx).unwrap().symbols.len()
+            })
+        };
+        assert!(still_being_parsed(&app, &mut vcx));
+        assert_eq!(outlined(&mut vcx), 0, "nothing has been parsed yet");
+        // Taken this moment, however long the parse goes on: only a text that
+        // keeps changing waits for the next outline.
+        app.update(&mut vcx, |app, _| {
+            app.editor.nav.outlines.get_mut(&id).unwrap().at += Duration::from_secs(3600);
+        });
+        vcx.run_until_parked();
+        assert!(!still_being_parsed(&app, &mut vcx));
+        let drawn = app.read_with(&vcx, |app, _| {
+            app.editor.nav.outlines[&id].outline.symbols.len()
+        });
+        assert_eq!(drawn, LONG, "by the frame drawn when the parse was done");
     }
 
     #[gpui::test]
