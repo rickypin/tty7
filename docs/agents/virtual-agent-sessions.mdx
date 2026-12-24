@@ -755,9 +755,28 @@ Routing rules:
    agent pid: a payload `agent_pid` (Pi `process.pid`; Claude `CLAUDE_PID`
    fallback) equal to the pane's foreground agent pid, or a `session_id` equal
    to the pane's current agent session id, belongs to the pane and keeps the
-   existing `apply_reported_agent_event` path unchanged. A different
+   existing `apply_reported_agent_event` path unchanged. Any other
    `agent_pid` that descends from the pane's shell and has a different or new
    `session_id` creates/routes to a virtual child under `ParentRef::Pane(pane)`.
+
+   The foreground agent pid is the leader of the terminal's foreground process
+   group, as the pane last saw it, or as it is when the report comes if its
+   command line names the agent that reports. That is not the agent itself when
+   a script starts it without `exec`, or when `npx`, another Node launcher or a
+   version manager's shim does: these stay in front and wait for it. So a report belongs to the pane as well when
+   its `agent_pid`
+   - is in that group, as it is when the report comes, and the command line of
+     the leader names the same agent,
+   - has the pane's terminal as both its input and its output, and
+   - is not there beside another one: the process that last reported as the
+     pane's own is this one, or is no longer in the group.
+
+   Being in the group is not enough. Hooks, extensions and MCP servers can start
+   agents in the group of their own, and a script can start one for its answer.
+   Those normally have a pipe or a file in place of the terminal, and stay
+   children. Outside the foreground group, or when any of this cannot be read,
+   the rule above decides alone. The daemon keeps the process that last reported
+   in memory only.
 5. Otherwise (platform without foreground pid detection, or missing
    self-reported pid): fall back to `agent_id` (Claude) or `agent_pid`
    (including Claude's `CLAUDE_PID` fallback) compared with the pane's cached
