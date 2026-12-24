@@ -854,6 +854,21 @@ impl WireError {
     pub fn into_io(self) -> io::Error {
         io::Error::new(self.kind.to_io_kind(), self)
     }
+
+    /// Whether `e`, from a request, is the peer's own answer that it did not
+    /// do it. A request that was sent and never answered may have been done
+    /// all the same; a link going down answers those that wait with a wire
+    /// error of its own.
+    pub fn refused(e: &io::Error) -> bool {
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<Self>())
+            .is_some_and(|wire| {
+                !matches!(
+                    wire.kind,
+                    WireErrorKind::ConnectionReset | WireErrorKind::TimedOut
+                )
+            })
+    }
 }
 
 impl std::fmt::Display for WireError {
@@ -3176,6 +3191,26 @@ mod tests {
                 "wire kind {kind:?} collapsed through io::Error"
             );
         }
+    }
+
+    #[test]
+    fn only_an_answer_of_the_peer_counts_as_its_refusal() {
+        let answered = |kind| WireError::refused(&WireError::new(kind, "no").into_io());
+        for kind in [
+            WireErrorKind::NotFound,
+            WireErrorKind::InvalidInput,
+            WireErrorKind::LimitExceeded,
+            WireErrorKind::Other,
+        ] {
+            assert!(answered(kind), "{kind:?}");
+        }
+        // What a request still waiting is told when the link goes down.
+        assert!(!answered(WireErrorKind::ConnectionReset));
+        assert!(!answered(WireErrorKind::TimedOut));
+        assert!(!WireError::refused(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "said on this side, not by the peer",
+        )));
     }
 
     #[test]

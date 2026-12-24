@@ -39,6 +39,13 @@ Outside a tty7 shell the address-taking verbs fail with
 ask for one too: pane ids start from one on every machine, so this shell's pane
 and workspace are not taken for ones over there.
 
+The defaults are for an address that was left out. One that was given and is
+empty or only blanks (`"$WS"` with `WS` unset) is a usage error, exit 2, in
+every command and option that takes one, and nothing is done; so is a blank
+directory for `new`, `run --cwd` and `tab new --cwd`. A blank `TTY7_PANE` or
+`TTY7_WS` counts as unset. Keep the quotes: an unquoted variable that is unset
+leaves no argument at all, which looks like an address left out on purpose.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -53,6 +60,15 @@ and workspace are not taken for ones over there.
 If `run` or `exec` cannot learn the command's code it prints a note to stderr
 and exits 1 with `"exit_code_known": false` in the JSON — that is how you tell
 a real 1 from a stand-in.
+
+`new`, `split`, `tab new`, `run --keep`, `worktree new` and `agent-session
+resume`/`fork` start a pane and then put it into a workspace. When the server
+refuses that, the pane they started is closed again. Its command is hung up, but
+it ran for a moment and may have done something by then, so a retry is only as
+safe as running it twice. When the pane may still be running (the answer was
+lost, it could not be closed, or somebody else gave it a tab first) the error
+names it and `--json` prints `{"error","pane"}`: check that pane before you
+retry.
 
 ## Top-level verbs
 
@@ -80,7 +96,7 @@ the child, so `tty7 run -- cargo test --keep` passes `--keep` to cargo.
 
 - `--keep` leaves the pane alive as a new tab afterwards. It needs a workspace,
   so it requires `--ws` or `$TTY7_WS`; without one it is an error, not a
-  silent fallback.
+  silent fallback, and so is one that does not exist, before `CMD` starts.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — `pane ls --all`.
 - Closing its pane, from a window or with `pane close`, hangs the command up
@@ -141,7 +157,8 @@ Alias of `pane split`. Splits `%PANE` (default `$TTY7_PANE`), spawning a shell
 in the same cwd. Exactly one axis is required — `--v`/`--vertical` puts the new
 pane below, `--h`/`--horizontal` to the right. `--ratio` (default 0.5) is the
 share kept by the *existing* pane, clamped to 0.05–0.95 — a `--ratio 70`
-silently becomes 0.95, not an error. Prints `%NN`. JSON: `{"pane"}`.
+silently becomes 0.95, not an error; `nan` and `inf` are usage errors. Prints
+`%NN`. JSON: `{"pane"}`.
 
 ### `tty7 send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]…`
 Types `TEXT` into the pane as keystrokes; `--enter` is shorthand for `--key
@@ -158,6 +175,10 @@ that still doesn't parse (`%3x`) is an address error, never text for your own
 pane — while text that merely starts with `%` (`%s/foo/bar/`, `%!sort`) types
 as given, as does anything unmarked that is not a plain number (`3x`, `+5`). To
 type an address-shaped string, name the pane as well: `tty7 send %42 %3x`.
+A first argument that is empty or only blanks is refused (exit 2) even alone,
+where it could be text, so that `send "$PANE" --key C-c` with `PANE` unset does
+not press the key in your own pane: leave the argument out for that, and to type
+blanks name the pane or use `--key space`.
 JSON: `{"pane","sent","source","bytes","paste","bracketed","bracketed_paste_mode","enter","keys"}`
 — `source` is `argument`, `stdin`, `file` or `none`.
 
@@ -351,8 +372,8 @@ rather than claiming a gap it cannot see.
 
 A workspace is a named tree of tabs and panes the server keeps alive. Address
 one by name, by full id, or by a unique id prefix (the 8-char prefix `tty7 ls`
-prints is what you normally use). An ambiguous name or prefix is an error that
-lists the candidates.
+prints is what you normally use; at least four characters). An ambiguous name or
+prefix is an error that lists the candidates.
 
 | Command | Effect | JSON |
 |---|---|---|

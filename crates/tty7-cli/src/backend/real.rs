@@ -124,6 +124,13 @@ impl RealBackend {
     }
 }
 
+/// Leaves a pane just started to run on its own. Its connection ends here
+/// whether or not the goodbye gets through, so a failure to say it is no
+/// reason to report the spawn as failed, with no word of the pane it made.
+fn let_go(session: PaneSession) {
+    let _ = session.detach();
+}
+
 /// What `run` ends with when its stream is lost before the command ended:
 /// a link that dropped, a server that restarted, another client that took
 /// the pane. The pane is left as an interrupted `run` leaves it: the
@@ -157,7 +164,7 @@ impl Backend for RealBackend {
             )
             .context("spawning a shell")?;
         let pane = session.pane_id();
-        session.detach()?;
+        let_go(session);
         Ok(pane)
     }
 
@@ -196,7 +203,7 @@ impl Backend for RealBackend {
             )
             .map_err(|e| anyhow!(e).context(format!("spawning `{command}`")))?;
         let pane = session.pane_id();
-        session.detach()?;
+        let_go(session);
         Ok(pane)
     }
 
@@ -278,6 +285,13 @@ impl Backend for RealBackend {
         self.pane_client()?
             .kill(pane)
             .with_context(|| format!("hanging up pane %{pane}"))?;
+        Ok(())
+    }
+
+    fn end_pane(&mut self, pane: u64, workspace: WorkspaceId) -> Result<()> {
+        self.pane_client()?
+            .end(pane, &workspace.to_string())
+            .with_context(|| format!("ending pane %{pane}"))?;
         Ok(())
     }
 
