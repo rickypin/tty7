@@ -3,8 +3,8 @@
 //! "The sidebar groups tabs by repo automatically. Pin what you want to keep."
 //! Everything here follows from that sentence. Groups above the divider are
 //! *kept*: a [`PinnedGroup`] is stored with the workspace, has an id, an order
-//! the user chose and a name they may change, and a tab in one only ever
-//! leaves by hand. Everything below the divider is *derived*: an [`AutoKey`]
+//! the user chose and a name they may change, and a tab put in one by hand
+//! only ever leaves by hand. Everything below the divider is *derived*: an [`AutoKey`]
 //! is worked out from the tab's cwd (or, for an SSH pane, from the host it is
 //! on) every time the sidebar is drawn, so a tab that `cd`s into another
 //! repository walks into another group on its own, and a group whose last tab
@@ -13,8 +13,8 @@
 //!
 //! A pinned group may name a folder. That is what lets a group be kept for a
 //! project while its tabs come and go: a tab whose cwd *enters* the folder
-//! joins it (see [`EntryWatch`]), and an empty folder group stays on screen
-//! with a row to open a tab in it. A pinned group without a folder is a plain
+//! joins it and one whose cwd leaves it goes (see [`EntryWatch`]), and an empty
+//! folder group stays on screen with a row to open a tab in it. A pinned group without a folder is a plain
 //! label the user files tabs under by hand.
 
 use std::path::{Path, PathBuf};
@@ -90,6 +90,14 @@ impl PinnedGroup {
 
     pub fn folder_path(&self) -> Option<&Path> {
         self.folder.as_deref().map(Path::new)
+    }
+
+    /// Whether this group's folder holds a tab sitting in `cwd`, whose repo
+    /// home, when it is in one, is `repo_home`. Never, for a label group. See
+    /// [`pinned_folder_for`] for which of several folders gets the tab.
+    fn keeps(&self, cwd: Option<&Path>, repo_home: Option<&Path>) -> bool {
+        self.folder_path()
+            .is_some_and(|f| cwd.is_some_and(|c| c.starts_with(f)) || repo_home == Some(f))
     }
 
     /// The name the user typed, when there is one worth printing. A blank
@@ -263,8 +271,7 @@ pub fn pinned_folder_for(
         let Some(folder) = group.folder_path() else {
             continue;
         };
-        let inside = cwd.is_some_and(|c| c.starts_with(folder)) || repo_home == Some(folder);
-        if !inside {
+        if !group.keeps(cwd, repo_home) {
             continue;
         }
         let depth = folder.components().count();
@@ -317,17 +324,32 @@ pub fn place(
 }
 
 /// Edge detection for rule 2: a tab joins a pinned folder when its cwd
-/// *enters* the folder, not whenever it happens to be inside.
+/// *enters* the folder, not whenever it happens to be inside, and leaves its
+/// group when its cwd walks out of that group's folder.
 ///
 /// The difference is the user's say. A tab dragged out of a folder group while
 /// it is still sitting in the folder has been told where to go; re-applying
 /// "inside means member" on the next frame would put it straight back. So the
 /// watch remembers which pinned folder the tab was last seen in, and only a
 /// change of answer — outside to inside, or one folder to another — counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// Leaving is asked of the tab's own group instead: it was seen in that
+/// group's folder, and now its cwd is another one that is not. A tab standing
+/// still never leaves, whatever becomes of the folder around it — the group
+/// pointed elsewhere, a folder inside it pinned, a probe that forgets the repo
+/// — and nor does a tab that was never seen inside, since it did not come by
+/// its cwd.
+///
+/// A tab put in a folder group by hand stays too, wherever it walks. Whether it
+/// was is the caller's to know.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EntryWatch {
     /// `None` until the tab is first looked at; then the folder it was in.
     last: Option<Option<GroupId>>,
+    /// The cwd at the last look, and the home of the repo it was in — kept
+    /// when a later look at the same cwd finds no repo, since the tab has not
+    /// left the one it was in.
+    at: Option<(PathBuf, Option<PathBuf>)>,
 }
 
 impl EntryWatch {
@@ -336,7 +358,7 @@ impl EntryWatch {
     /// records where it is: whatever it is sitting in, it was already there,
     /// and whoever last had it decided its group.
     pub fn baseline() -> Self {
-        Self { last: None }
+        Self::default()
     }
 
     /// For a tab that was just opened, here or by another client. It starts
@@ -344,18 +366,55 @@ impl EntryWatch {
     /// entry — which is what makes a tab opened in a pinned folder land in
     /// that group.
     pub fn fresh() -> Self {
-        Self { last: Some(None) }
+        Self {
+            last: Some(None),
+            at: None,
+        }
     }
 
-    /// Records that the tab is now in `now` (the deepest pinned folder
-    /// containing it, if any), and answers the folder it just entered.
-    pub fn observe(&mut self, now: Option<GroupId>) -> Option<GroupId> {
-        let entered = match self.last {
-            Some(before) => now.filter(|g| before != Some(*g)),
-            None => None,
+    /// The folders were replaced from elsewhere, so which of them the tab was
+    /// in means nothing now: whatever it is sitting in at the next look, it did
+    /// not enter. Where it was is still where it was, for the group it is in.
+    pub fn folders_replaced(&mut self) {
+        self.last = None;
+    }
+
+    /// Records that the tab is now in `cwd`, whose repo home is `repo_home`,
+    /// and answers the pinned group it belongs in, given the one of `pinned`
+    /// it is in now and whether someone put it there `by_hand`.
+    pub fn follow(
+        &mut self,
+        pinned: &[PinnedGroup],
+        group: Option<GroupId>,
+        by_hand: bool,
+        cwd: &Path,
+        repo_home: Option<&Path>,
+    ) -> Option<GroupId> {
+        let inside = pinned_folder_for(pinned, Some(cwd), repo_home);
+        let before = self.last.replace(inside);
+        let at = self.at.take();
+        let stood = at
+            .as_ref()
+            .filter(|(was, _)| was == cwd)
+            .and_then(|(_, home)| home.clone());
+        self.at = Some((
+            cwd.to_path_buf(),
+            repo_home.map(Path::to_path_buf).or(stood),
+        ));
+        let named = |id: GroupId| pinned.iter().find(|g| g.id == id);
+        let moves = match group.map(named) {
+            None => before.is_some_and(|before| before != inside),
+            Some(None) => false,
+            Some(Some(own)) => {
+                !by_hand
+                    && inside.and_then(named).and_then(PinnedGroup::folder_path)
+                        != own.folder_path()
+                    && at.is_some_and(|(was, home)| {
+                        was != cwd && own.keeps(Some(&was), home.as_deref())
+                    })
+            }
         };
-        self.last = Some(now);
-        entered
+        if moves { inside } else { group }
     }
 }
 
@@ -532,31 +591,61 @@ mod tests {
         assert_eq!(pinned_folder_for(&pinned, Some(Path::new("/")), None), None);
     }
 
+    /// Walks a tab through `cwds`, none of them in a repo, starting in
+    /// `group`, and answers the group it is in after each.
+    fn walk(
+        watch: &mut EntryWatch,
+        pinned: &[PinnedGroup],
+        mut group: Option<GroupId>,
+        cwds: &[&str],
+    ) -> Vec<Option<GroupId>> {
+        cwds.iter()
+            .map(|cwd| {
+                group = watch.follow(pinned, group, false, Path::new(cwd), None);
+                group
+            })
+            .collect()
+    }
+
+    /// `/a`, `/b` and a label, pinned, and their ids.
+    fn a_b_and_a_label() -> (Vec<PinnedGroup>, [Option<GroupId>; 3]) {
+        let pinned = vec![
+            PinnedGroup::folder(Path::new("/a")),
+            PinnedGroup::folder(Path::new("/b")),
+            PinnedGroup::label("work"),
+        ];
+        let ids = [0, 1, 2].map(|i: usize| Some(pinned[i].id));
+        (pinned, ids)
+    }
+
     #[test]
     fn a_fresh_tab_entering_a_folder_joins_it() {
-        let g = GroupId::new();
+        let (pinned, [a, ..]) = a_b_and_a_label();
         let mut watch = EntryWatch::fresh();
-        assert_eq!(watch.observe(None), None);
-        assert_eq!(watch.observe(Some(g)), Some(g), "outside to inside");
-        assert_eq!(watch.observe(Some(g)), None, "staying inside is no entry");
+        assert_eq!(
+            walk(&mut watch, &pinned, None, &["/else", "/a", "/a/sub"]),
+            [None, a, a]
+        );
     }
 
     #[test]
     fn a_fresh_tab_opened_inside_a_folder_joins_on_its_first_look() {
-        let g = GroupId::new();
+        let (pinned, [a, ..]) = a_b_and_a_label();
         let mut watch = EntryWatch::fresh();
-        assert_eq!(watch.observe(Some(g)), Some(g));
+        assert_eq!(walk(&mut watch, &pinned, None, &["/a"]), [a]);
     }
 
     /// A tab this window met already in place keeps the group whoever had it
     /// gave it — sitting in a folder is not the same as walking into it.
     #[test]
     fn a_restored_tab_is_not_pulled_in_by_where_it_already_is() {
-        let g = GroupId::new();
+        let (pinned, [a, ..]) = a_b_and_a_label();
         let mut watch = EntryWatch::baseline();
-        assert_eq!(watch.observe(Some(g)), None);
-        assert_eq!(watch.observe(None), None);
-        assert_eq!(watch.observe(Some(g)), Some(g), "but walking back in is");
+        assert_eq!(
+            walk(&mut watch, &pinned, None, &["/a", "/else", "/a"]),
+            [None, None, a],
+            "but walking back in is an entry"
+        );
     }
 
     /// Dragged out while inside: not pulled back until it leaves and comes
@@ -564,22 +653,153 @@ mod tests {
     /// already knows the tab is inside when the drag lands.
     #[test]
     fn a_tab_dragged_out_is_not_pulled_back_until_it_re_enters() {
-        let g = GroupId::new();
+        let (pinned, [a, ..]) = a_b_and_a_label();
         let mut watch = EntryWatch::fresh();
-        assert_eq!(watch.observe(Some(g)), Some(g), "joined on the way in");
+        assert_eq!(walk(&mut watch, &pinned, None, &["/a"]), [a]);
         // … dragged out here; the cwd has not moved …
-        assert_eq!(watch.observe(Some(g)), None, "still inside: stays out");
-        assert_eq!(watch.observe(Some(g)), None);
-        assert_eq!(watch.observe(None), None, "left");
-        assert_eq!(watch.observe(Some(g)), Some(g), "re-entered: joins again");
+        assert_eq!(
+            walk(&mut watch, &pinned, None, &["/a", "/a/sub", "/else", "/a"]),
+            [None, None, None, a]
+        );
+    }
+
+    /// Whether it joined on the way in, was opened in the group, or was met
+    /// already there, a tab that walks out of its group's folder leaves it.
+    #[test]
+    fn a_tab_walking_out_of_its_folder_leaves_the_group() {
+        let (pinned, [a, b, _]) = a_b_and_a_label();
+        for (mut watch, group) in [
+            (EntryWatch::fresh(), None),
+            (EntryWatch::fresh(), a),
+            (EntryWatch::baseline(), a),
+        ] {
+            assert_eq!(
+                walk(&mut watch, &pinned, group, &["/a", "/a/sub", "/else"]),
+                [a, a, None]
+            );
+        }
+        let mut watch = EntryWatch::fresh();
+        assert_eq!(walk(&mut watch, &pinned, None, &["/a", "/b"]), [a, b]);
+    }
+
+    /// Straight from one folder into another, by a tab taken out of the first.
+    #[test]
+    fn moving_from_one_folder_into_another_is_an_entry() {
+        let (pinned, [a, b, _]) = a_b_and_a_label();
+        let mut watch = EntryWatch::fresh();
+        assert_eq!(walk(&mut watch, &pinned, None, &["/a"]), [a]);
+        assert_eq!(walk(&mut watch, &pinned, None, &["/b"]), [b]);
+    }
+
+    /// A tab in a group whose folder it is not in — a label group, or a folder
+    /// group it was put in — did not come by its cwd and does not go by it,
+    /// whatever other folder it walks through.
+    #[test]
+    fn a_tab_in_a_group_it_never_walked_into_stays() {
+        let (pinned, [_, b, work]) = a_b_and_a_label();
+        for group in [b, work] {
+            for mut watch in [EntryWatch::fresh(), EntryWatch::baseline()] {
+                assert_eq!(
+                    walk(&mut watch, &pinned, group, &["/x", "/a", "/x"]),
+                    [group; 3]
+                );
+            }
+        }
     }
 
     #[test]
-    fn moving_from_one_folder_into_another_is_an_entry() {
-        let (a, b) = (GroupId::new(), GroupId::new());
+    fn a_tab_put_in_a_folder_group_by_hand_stays_when_it_walks_out() {
+        let (pinned, [a, ..]) = a_b_and_a_label();
         let mut watch = EntryWatch::fresh();
-        watch.observe(Some(a));
-        assert_eq!(watch.observe(Some(b)), Some(b));
+        for cwd in ["/else", "/a", "/b", "/else"] {
+            assert_eq!(watch.follow(&pinned, a, true, Path::new(cwd), None), a);
+        }
+    }
+
+    /// A folder pinned inside the group's own takes the tab once it moves, and
+    /// does not hide from the watch that the tab was in its group's folder.
+    #[test]
+    fn a_folder_pinned_inside_the_groups_own_does_not_hold_the_tab_in_it() {
+        let (mut pinned, [a, ..]) = a_b_and_a_label();
+        let mut watch = EntryWatch::fresh();
+        assert_eq!(walk(&mut watch, &pinned, None, &["/a/pkg"]), [a]);
+        let pkg = PinnedGroup::folder(Path::new("/a/pkg"));
+        let inner = Some(pkg.id);
+        pinned.push(pkg);
+        assert_eq!(
+            walk(&mut watch, &pinned, a, &["/a/pkg"]),
+            [a],
+            "stands still"
+        );
+        let mut to_inner = watch.clone();
+        assert_eq!(walk(&mut watch, &pinned, a, &["/else"]), [None]);
+        assert_eq!(walk(&mut to_inner, &pinned, a, &["/a/pkg/src"]), [inner]);
+    }
+
+    /// The group is pointed at another folder, or loses its folder and is a
+    /// label: the tab was not in what it keeps now, so it cannot walk out of
+    /// it — even when the edit and a `cd` are first seen together.
+    #[test]
+    fn a_group_whose_folder_changed_keeps_its_tabs() {
+        for folder in [Some("/moved".to_string()), None] {
+            for next in [&["/a", "/else"][..], &["/else"]] {
+                let (mut pinned, [a, ..]) = a_b_and_a_label();
+                let mut watch = EntryWatch::fresh();
+                assert_eq!(walk(&mut watch, &pinned, None, &["/a"]), [a]);
+                pinned[0].folder = folder.clone();
+                let seen = walk(&mut watch, &pinned, a, next);
+                assert!(seen.iter().all(|g| *g == a), "{folder:?} {next:?}");
+            }
+        }
+    }
+
+    /// Two groups can be pointed at one folder. The first is the one a tab
+    /// walking in joins; a tab of the second's is not walking out by going
+    /// from one place in the folder to another.
+    #[test]
+    fn a_tab_moving_inside_its_folder_stays_though_another_group_has_it_too() {
+        let (mut pinned, [_, b, _]) = a_b_and_a_label();
+        pinned[1].folder = Some("/a".into());
+        let mut watch = EntryWatch::fresh();
+        assert_eq!(
+            walk(&mut watch, &pinned, b, &["/a", "/a/sub", "/else"]),
+            [b, b, None]
+        );
+    }
+
+    /// Another window folded a group while a `cd` out was still being looked
+    /// up: the tab still walked out. One that was in no group did not walk in.
+    #[test]
+    fn folders_arriving_from_elsewhere_are_not_entered_but_can_be_left() {
+        let (pinned, [a, ..]) = a_b_and_a_label();
+        for (next, group, expect) in [("/else", a, None), ("/a", None, None), ("/a", a, a)] {
+            let mut watch = EntryWatch::fresh();
+            walk(&mut watch, &pinned, a, &["/a"]);
+            watch.folders_replaced();
+            assert_eq!(walk(&mut watch, &pinned, group, &[next]), [expect]);
+        }
+    }
+
+    /// A worktree is in the group by its repo's home. A probe that loses the
+    /// repo and finds it again moved nothing.
+    #[test]
+    fn a_worktree_leaves_by_walking_and_not_by_a_probe() {
+        let (pinned, [a, ..]) = a_b_and_a_label();
+        let mut watch = EntryWatch::fresh();
+        let home = Some(Path::new("/a"));
+        let mut group = None;
+        for (cwd, home, expect) in [
+            ("/wt", home, a),
+            ("/wt", None, a),
+            ("/wt", home, a),
+            ("/wt/src", home, a),
+            // Lost again, and not found before the tab goes.
+            ("/wt/src", None, a),
+            ("/else", None, None),
+        ] {
+            group = watch.follow(&pinned, group, false, Path::new(cwd), home);
+            assert_eq!(group, expect, "{cwd} {home:?}");
+        }
     }
 
     /// The same remote path on two machines is two directories.
