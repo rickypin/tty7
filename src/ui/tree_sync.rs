@@ -2988,18 +2988,28 @@ fn machine_get(client: &ControlClient) -> io::Result<Machine> {
 }
 
 /// The record this computer's tree has of `pane`, asked for: a change to the tree
-/// names the panes in it and need not say what they are. `None` when the tree has
-/// no such pane any more.
+/// names the panes in it and need not say what they are. `None` when `workspace` has no
+/// such pane any more. The machine lists others too: those of tabs that were closed,
+/// which it keeps for a while, and what its daemon runs in no tab.
 pub(crate) fn look_up_pane_here(
+    workspace: WorkspaceId,
     pane: u64,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<Option<PaneRecord>>> {
+    let workspace = tree_workspace_id(cx, workspace);
     let link = tree_control_for(cx, HostId::LOCAL);
     cx.background_executor().spawn(async move {
         let TreeLink::Ready(client) = link else {
             anyhow::bail!("not connected to this computer's server");
         };
-        let panes = machine_get(&client)?.panes;
+        let Machine { workspaces, panes } = machine_get(&client)?;
+        let mut tabs = workspaces
+            .iter()
+            .filter(|ws| ws.id == workspace)
+            .flat_map(|ws| &ws.tabs);
+        if !tabs.any(|tab| tab.root.contains(pane)) {
+            return Ok(None);
+        }
         Ok(panes.into_iter().find(|record| record.id == pane))
     })
 }

@@ -5263,7 +5263,7 @@ impl Tty7App {
             return;
         };
         pending.update(cx, |p, _| p.set_out());
-        let record = crate::ui::tree_sync::look_up_pane_here(pane, cx);
+        let record = crate::ui::tree_sync::look_up_pane_here(self.workspace, pane, cx);
         cx.spawn_in(window, async move |this, cx| {
             let record = record.await;
             // Not `this.update_in`, see `start_pane_spawn`.
@@ -12465,10 +12465,11 @@ fn start_pane_spawn(
 /// its layout again or by closing, and in all of those the pane goes on.
 /// Dropping the parts is what detaches from it. Where the user closed the pane
 /// itself it is not `wanted`: the close ended it (see [`pane_to_end`]), and it
-/// is ended again here in case that did not get through.
+/// is ended again here in case that did not get through. Not if it is this
+/// computer's: whether the close is to end it is found out by [`end_if_still_ours`].
 fn release_unplaced_pane(parts: crate::terminal::view::ShellParts, wanted: bool, cx: &mut App) {
     let pane = parts.pane_id;
-    if parts.restored && wanted {
+    if parts.restored && (wanted || parts.workspace.is_none()) {
         log::info!("pane {pane} reattached after its slot went away; detaching");
         return;
     }
@@ -12523,9 +12524,12 @@ fn still_coming(slot: &PaneSlot, cx: &App) -> Option<crate::ui::tree_sync::Comin
 /// Ends pane `pane` of this computer's daemon if it runs, and is `workspace`'s. The
 /// user has closed a slot that never came up: the id is out of the layout, and may be
 /// somebody else's by now. A daemon that does not answer is asked again for a minute,
-/// since the pane may be running and with its slot gone nobody else would end it.
+/// since the pane may be running and with its slot gone nobody else would end it. If
+/// another client takes the workspace over meanwhile, it may be using the pane.
 pub(crate) fn end_if_still_ours(workspace: WorkspaceId, pane: u64, cx: &mut App) {
+    use crate::ui::remote_workspace::workspace_is_preempted;
     const ASKED_AGAIN_AFTER: [u64; 6] = [1, 2, 4, 8, 16, 32];
+    let was_taken_over = workspace_is_preempted(cx, workspace);
     cx.spawn(async move |cx| {
         let mut waits = ASKED_AGAIN_AFTER.into_iter();
         let alive = loop {
@@ -12547,8 +12551,9 @@ pub(crate) fn end_if_still_ours(workspace: WorkspaceId, pane: u64, cx: &mut App)
             };
             if another_owner(recorded.as_deref(), workspace).is_some()
                 || pane_is_placed(workspace, pane, cx)
+                || (!was_taken_over && workspace_is_preempted(cx, workspace))
             {
-                log::info!("pane {pane} of a closed slot is in another place; leaving it");
+                log::info!("pane {pane} of a closed slot may be in use elsewhere; leaving it");
                 return;
             }
             let on = (HostId::LOCAL, workspace);

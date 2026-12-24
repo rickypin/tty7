@@ -692,6 +692,24 @@ fn one_that_is_out_of_the_tree_by_then_has_nothing_in_its_place(cx: &mut TestApp
     assert_eq!(here.daemon.started(), 0);
 }
 
+/// The machine keeps what a closed tab had in it for a while, to open it again.
+#[gpui::test]
+fn one_in_a_tab_that_is_closed_again_is_not_connected(cx: &mut TestAppContext) {
+    let mut here = Here::open(cx, FakeDaemon::running(&[SHELL]), a_shell);
+    here.changes(web_alone);
+    let web = here.store.workspace(here.ws).unwrap().tabs[1].id;
+    let now = crate::ui::home::now_secs();
+    here.store
+        .tab_close_remembered(here.ws, web, &[WEB], now, None)
+        .unwrap();
+    assert!(here.recorded(WEB).is_some());
+    here.comes_to_rest(2);
+    assert_eq!(here.shows(), [["shell"], ["not running"]]);
+    assert_eq!(here.daemon.dialled(), [""; 0]);
+    here.hears_of(here.ws);
+    assert_eq!(here.shows(), [["shell"]]);
+}
+
 #[gpui::test]
 fn one_that_is_closed_before_it_is_looked_up_stays_closed(cx: &mut TestAppContext) {
     let mut here = Here::open(cx, FakeDaemon::running(&[SHELL, WEB, 14]), a_shell);
@@ -899,5 +917,42 @@ fn closing_the_tab_of_one_leaves_it_if_it_is_opened_again(cx: &mut TestAppContex
     });
     assert_eq!(here.shows(), [["shell"], [CONNECTED]]);
     here.passes(1);
+    assert_eq!(here.daemon.killed_by_now(), [0; 0]);
+}
+
+/// It is a shell, and has been attached to by the time the user closes its place.
+#[gpui::test]
+fn closing_the_place_of_one_that_is_about_to_come_up_leaves_the_pane_of_another_workspace(
+    cx: &mut TestAppContext,
+) {
+    const OTHER: u64 = 14;
+    let mut here = Here::open_with(cx, FakeDaemon::running(&[SHELL, OTHER]), None, a_shell);
+    here.changes(|store, ws| {
+        let shell = PaneSeed::bare(OTHER);
+        store.tab_create(ws, None, shell, None, None).unwrap();
+    });
+    while !here.daemon.attached().contains(&OTHER) {
+        assert!(here.vcx.background_executor.tick(), "never attached to");
+    }
+    here.daemon.has_down_as(OTHER, WorkspaceId::new());
+    here.close_tab(1);
+    here.vcx.run_until_parked();
+    assert_eq!(here.shows(), [["shell"]]);
+    assert_eq!(here.daemon.killed_by_now(), [0; 0]);
+}
+
+/// Another client has the workspace by the time the daemon answers, and may have the
+/// pane in front of its user.
+#[gpui::test]
+fn closing_the_place_of_one_leaves_it_if_the_workspace_is_taken_over(cx: &mut TestAppContext) {
+    let daemon = daemon_that_does_not_dial(&[SHELL]);
+    let mut here = Here::open(cx, daemon, web_beside_a_shell);
+    here.web_runs_unsaid();
+    here.close_the_one_waiting();
+    here.vcx.run_until_parked();
+    let ws = here.ws;
+    here.vcx
+        .update(|_, cx| LocalLink::preempt_for_test(cx, ws, "a phone"));
+    here.it_is_said_that_web_runs();
     assert_eq!(here.daemon.killed_by_now(), [0; 0]);
 }
