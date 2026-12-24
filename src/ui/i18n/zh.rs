@@ -1166,6 +1166,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeDeleteFailed => "无法删除 {name}",
         L10nKey::FileTreeCreateFailed => "无法创建 {name}",
         L10nKey::FileTreeRenameFailed => "无法重命名 {name}",
+        L10nKey::FileTreeDeleteUnknown => "不确定 {name} 是否已删除",
+        L10nKey::FileTreeCreateUnknown => "不确定 {name} 是否已创建",
+        L10nKey::FileTreeRenameUnknown => "不确定 {name} 是否已重命名",
         L10nKey::FileTreeDownloadFailed => "无法下载 {name}",
         L10nKey::FileTreeDownloaded => "已下载到 {path}",
         L10nKey::FileTreeDownloadTooLarge => "超过 {limit} MB，请改用 scp 或 rsync 下载。",
@@ -1197,6 +1200,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropReplace => "替换",
         L10nKey::FileDropFailed => "无法复制 {name}",
         L10nKey::FileDropFailedMany => "无法复制 {name}，另有 {n} 个也失败了",
+        L10nKey::FileDropMaybeAside => "没有收到回复。原有项目可能已在同一目录下重命名为“{name}”。",
+        L10nKey::FileDropMaybeLeft => "同一目录下可能留有“{name}”。",
+        L10nKey::FileDropUnknown => "不确定 {name} 是否已复制",
+        L10nKey::FileDropUnknownMany => "不确定 {name} 是否已复制，另有 {n} 个可能也没有复制",
+        L10nKey::FileDropUnknownAside => {
+            "没有收到回复。原有项目已在同一目录下重命名为“{name}”。新的副本或者已经就位，或者仍名为“{staged}”。"
+        }
         L10nKey::SshPromptNewKey => "新 {fingerprint}",
         L10nKey::SshPromptOldKey => "旧 {old_fingerprint}",
         L10nKey::SshPromptHostKeyNewAlgorithm => {
@@ -1207,6 +1217,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorCantRead => "无法读取 {path}：{e}",
         L10nKey::EditorNotUtf8 => "“{path}”不是有效的 UTF-8",
         L10nKey::EditorSaveFailed => "保存 {name} 失败",
+        L10nKey::EditorSaveUnknown => "不确定 {name} 是否已保存",
+        L10nKey::EditorSaveUnknownBody => {
+            "没有收到回复。文件可能已经写入，也可能仍在写入。你的内容还在这里。如果接下来提示文件在磁盘上已被修改，那可能就是这次保存。"
+        }
         L10nKey::EditorUnsavedChanges => "“{name}”有未保存的更改",
         L10nKey::EditorDiscard => "放弃",
         L10nKey::EditorNoFileOpen => "没有打开的文件",
@@ -1738,6 +1752,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::IoReadOnly => "目标位置是只读的。",
         L10nKey::IoBusy => "它正被其他程序占用。",
         L10nKey::IoTimedOut => "对方没有在规定时间内响应。",
+        L10nKey::ChangeUnknownBody => {
+            "没有收到回复。操作可能已经完成，也可能仍在进行，以列表显示的为准。"
+        }
         L10nKey::TreeWindowOpenedEmpty => {
             "tty7 server 尚未返回这个窗口的标签页，所以窗口暂时是空的。会话没有丢失，server 响应后会自动恢复；如果长时间没有恢复，请在命令面板中执行“重启 tty7 server”。"
         }

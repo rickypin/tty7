@@ -1249,6 +1249,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeDeleteFailed => "Could not delete {name}",
         L10nKey::FileTreeCreateFailed => "Could not create {name}",
         L10nKey::FileTreeRenameFailed => "Could not rename {name}",
+        L10nKey::FileTreeDeleteUnknown => "Not known whether {name} was deleted",
+        L10nKey::FileTreeCreateUnknown => "Not known whether {name} was created",
+        L10nKey::FileTreeRenameUnknown => "Not known whether {name} was renamed",
         L10nKey::FileTreeDownloadFailed => "Could not download {name}",
         L10nKey::FileTreeDownloaded => "Downloaded to {path}",
         L10nKey::FileTreeDownloadTooLarge => {
@@ -1286,6 +1289,17 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileDropReplace => "Replace",
         L10nKey::FileDropFailed => "Could not copy {name}",
         L10nKey::FileDropFailedMany => "Could not copy {name}, and {n} more failed",
+        L10nKey::FileDropMaybeAside => {
+            "No answer came back. What was there may now be named \"{name}\" in the same folder."
+        }
+        L10nKey::FileDropMaybeLeft => "\"{name}\" may be left in the same folder.",
+        L10nKey::FileDropUnknown => "Not known whether {name} was copied",
+        L10nKey::FileDropUnknownMany => {
+            "Not known whether {name} was copied, and {n} more may not have been"
+        }
+        L10nKey::FileDropUnknownAside => {
+            "No answer came back. What was there is now named \"{name}\" in the same folder. The copy has taken its place, or is still named \"{staged}\"."
+        }
         L10nKey::SshPromptNewKey => "new {fingerprint}",
         L10nKey::SshPromptOldKey => "old {old_fingerprint}",
         L10nKey::SshPromptHostKeyNewAlgorithm => {
@@ -1297,6 +1311,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorCantRead => "Could not read {path}: {e}",
         L10nKey::EditorNotUtf8 => "\"{path}\" is not valid UTF-8",
         L10nKey::EditorSaveFailed => "Could not save {name}",
+        L10nKey::EditorSaveUnknown => "Not known whether {name} was saved",
+        L10nKey::EditorSaveUnknownBody => {
+            "No answer came back. The file may have been written already, or still be. Your text is still here. If tty7 says next that the file changed on disk, that can be this save."
+        }
         L10nKey::EditorUnsavedChanges => "\"{name}\" has unsaved changes",
         L10nKey::EditorDiscard => "Discard",
         L10nKey::EditorNoFileOpen => "No file open",
@@ -1884,6 +1902,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::IoReadOnly => "That location is read-only.",
         L10nKey::IoBusy => "Something else has it open.",
         L10nKey::IoTimedOut => "The machine did not answer in time.",
+        L10nKey::ChangeUnknownBody => {
+            "No answer came back. It may have been done already, or still be going on; the list will show it."
+        }
         L10nKey::TreeWindowOpenedEmpty => {
             "The server never handed over this window's tabs, so it opened empty. Nothing was lost — they come back when it answers. If it doesn't, run \"Restart tty7 server\" from the command palette."
         }

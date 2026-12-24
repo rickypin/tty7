@@ -1647,14 +1647,19 @@ impl Tty7App {
         // done to it, and those are the only two things worth knowing here.
         // A rename is named by the name it is leaving, which is the one still
         // on screen to find.
-        let (context, failed_name) = match &edit {
+        let (context, unknown, failed_name) = match &edit {
             TreeEdit::Rename { path, .. } => (
                 L10nKey::FileTreeRenameFailed,
+                L10nKey::FileTreeRenameUnknown,
                 path.file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| name.clone()),
             ),
-            _ => (L10nKey::FileTreeCreateFailed, name.clone()),
+            _ => (
+                L10nKey::FileTreeCreateFailed,
+                L10nKey::FileTreeCreateUnknown,
+                name.clone(),
+            ),
         };
         HostOps::run_in(
             host,
@@ -1692,10 +1697,11 @@ impl Tty7App {
                         {
                             code.selected = None;
                         }
-                        HostOps::notify_err(
+                        HostOps::notify_change_err(
                             window,
                             cx,
                             &t_fmt(context, &[("name", &failed_name)]),
+                            &t_fmt(unknown, &[("name", &failed_name)]),
                             &e,
                         );
                     }
@@ -1820,13 +1826,12 @@ impl Tty7App {
                             }
                             Err(e) => {
                                 app.file_tree.rollback(id, &parent, rollback);
-                                HostOps::notify_err(
+                                let name = [("name", failed_name.as_str())];
+                                HostOps::notify_change_err(
                                     window,
                                     cx,
-                                    &t_fmt(
-                                        L10nKey::FileTreeDeleteFailed,
-                                        &[("name", &failed_name)],
-                                    ),
+                                    &t_fmt(L10nKey::FileTreeDeleteFailed, &name),
+                                    &t_fmt(L10nKey::FileTreeDeleteUnknown, &name),
                                     &e,
                                 );
                             }
@@ -1879,11 +1884,20 @@ impl Tty7App {
             cx,
             move |h| file_copy::copy_into_dir(h, &sources, &target, overwrite),
             move |app, report: file_copy::DropReport, window, cx| {
-                if !report.copied.is_empty() {
+                if report.may_have_written() {
                     app.file_tree.invalidate_dir(id, &dir);
                 }
                 if !report.conflicts.is_empty() {
                     app.file_tree_confirm_replace(asked_for, dir, report.conflicts, window, cx);
+                } else if let Some((name, what)) = report.unknown.first() {
+                    let title = match report.unknown.len() + report.errors.len() {
+                        1 => t_fmt(L10nKey::FileDropUnknown, &[("name", name)]),
+                        n => t_fmt(
+                            L10nKey::FileDropUnknownMany,
+                            &[("name", name), ("n", &(n - 1).to_string())],
+                        ),
+                    };
+                    HostOps::notify_unknown(window, cx, &title, &report.told(what.clone()));
                 } else if let Some((name, e)) = report.errors.first() {
                     // One notification for the drop, not one per file: a folder
                     // of unreadable files would otherwise bury the screen.
@@ -1894,7 +1908,9 @@ impl Tty7App {
                             &[("name", name), ("n", &(n - 1).to_string())],
                         ),
                     };
-                    HostOps::notify_err(window, cx, &context, e);
+                    let why = report.told(crate::ui::host_ops::explain_io(e));
+                    let why = std::io::Error::other(why);
+                    HostOps::notify_err(window, cx, &context, &why);
                 }
                 cx.notify();
             },
@@ -4853,5 +4869,219 @@ mod drop_gpui_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&from);
+    }
+}
+
+/// What the panel shows and says of a change the machine did not answer.
+#[cfg(test)]
+mod unanswered_gpui_tests {
+    use super::render_idle_gpui_tests::{files_panel_on, scratch, serial, settle};
+    use super::*;
+    use crate::ui::host_ops::said;
+    use crate::ui::mute_host::{MuteHost, Silent};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    struct Panel {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        machine: Arc<MuteHost>,
+        root: PathBuf,
+        _pane: crate::daemon::transport::Stream,
+    }
+
+    impl Panel {
+        /// The tree of a folder that holds the folder `old`, on a machine that
+        /// leaves the next `change` without an answer.
+        fn new(cx: &mut TestAppContext, change: &'static str, silent: Silent) -> Self {
+            let root = scratch(&format!("mute-{change}-{}", silent as u8));
+            std::fs::create_dir(root.join("old")).unwrap();
+            std::fs::write(root.join("old/a.txt"), "a").unwrap();
+            let (app, mut vcx, pane) = files_panel_on(cx, &root);
+            crate::ui::i18n::set_locale("en");
+            let machine = MuteHost::new(HostId::LOCAL);
+            machine.stay_silent(change, 0, silent);
+            app.update(&mut vcx, |app, cx| {
+                HostRegistry::insert(cx, machine.clone());
+                // The one there is watches through the machine as it was.
+                app.file_tree.watch = None;
+                app.file_tree.watched.clear();
+            });
+            said::take();
+            Panel {
+                app,
+                vcx,
+                machine,
+                root,
+                _pane: pane,
+            }
+        }
+
+        fn delete(&mut self) {
+            let path = self.root.join("old");
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                app.file_tree_delete(path, true, window, cx);
+            });
+            self.vcx.simulate_prompt_answer(t(L10nKey::Delete));
+        }
+
+        fn enter(&mut self, kind: TreeEditKind, name: &str) {
+            let (target, is_dir) = match kind {
+                TreeEditKind::Rename => (self.root.join("old"), true),
+                _ => (self.root.clone(), true),
+            };
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                app.file_tree_begin_edit(kind, &target, is_dir, window, cx);
+                let input = app.file_tree.editing.as_ref().unwrap().input().clone();
+                input.update(cx, |input, cx| {
+                    input.set_value(name.to_string(), window, cx)
+                });
+                app.file_tree_commit_edit(window, cx);
+            });
+        }
+
+        /// The one notice there is, once the tree shows what is on disk.
+        fn told(&mut self) -> (String, String) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut told = said::take();
+            while told.is_empty() {
+                assert!(Instant::now() < deadline, "nothing was said");
+                std::thread::sleep(Duration::from_millis(10));
+                self.vcx.run_until_parked();
+                told = said::take();
+            }
+            settle(&self.app, &mut self.vcx, &self.root);
+            assert_eq!(told.len(), 1, "{told:?}");
+            told.remove(0)
+        }
+
+        fn shown(&mut self) -> Vec<String> {
+            let root = self.root.clone();
+            self.app.read_with(&self.vcx, |app, _| {
+                let listed = app.file_tree.children.get(HostId::LOCAL, &root);
+                listed.unwrap().iter().map(|e| e.name.clone()).collect()
+            })
+        }
+    }
+
+    const UNKNOWN: &str = "No answer came back.";
+
+    #[gpui::test]
+    fn a_delete_that_got_no_answer_is_not_said_to_have_failed(cx: &mut TestAppContext) {
+        let _serial = serial();
+        for (silent, there) in [(Silent::Made, vec![]), (Silent::NotMade, vec!["old"])] {
+            let mut panel = Panel::new(cx, "remove", silent);
+            panel.delete();
+            let (title, body) = panel.told();
+            assert_eq!(title, "Not known whether old was deleted");
+            assert!(body.starts_with(UNKNOWN), "{body}");
+            assert_eq!(panel.shown(), there, "what the machine lists");
+            assert_eq!(panel.machine.asked(), ["remove"]);
+        }
+    }
+
+    #[gpui::test]
+    fn a_delete_that_was_refused_is_said_to_have_failed(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let mut panel = Panel::new(cx, "remove", Silent::Refused);
+        panel.delete();
+        let (title, body) = panel.told();
+        assert_eq!(title, "Could not delete old");
+        assert_eq!(body, t(L10nKey::IoDenied));
+        assert_eq!(panel.shown(), ["old"]);
+    }
+
+    #[gpui::test]
+    fn a_rename_that_got_no_answer_is_not_said_to_have_failed(cx: &mut TestAppContext) {
+        let _serial = serial();
+        for (silent, there) in [(Silent::Made, "new"), (Silent::NotMade, "old")] {
+            let mut panel = Panel::new(cx, "rename", silent);
+            panel.enter(TreeEditKind::Rename, "new");
+            let (title, body) = panel.told();
+            assert_eq!(title, "Not known whether old was renamed");
+            assert!(body.starts_with(UNKNOWN), "{body}");
+            assert_eq!(panel.shown(), [there]);
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_name_that_got_no_answer_is_not_said_to_have_failed(cx: &mut TestAppContext) {
+        let _serial = serial();
+        for (silent, there) in [
+            (Silent::Made, vec!["new", "old"]),
+            (Silent::NotMade, vec!["old"]),
+        ] {
+            for (change, kind) in [
+                ("create_dir", TreeEditKind::NewFolder),
+                ("create", TreeEditKind::NewFile),
+            ] {
+                let mut panel = Panel::new(cx, change, silent);
+                panel.enter(kind, "new");
+                let (title, body) = panel.told();
+                assert_eq!(title, "Not known whether new was created");
+                assert!(body.starts_with(UNKNOWN), "{body}");
+                let mut shown = panel.shown();
+                shown.sort();
+                assert_eq!(shown, there, "{change}");
+            }
+        }
+    }
+
+    /// Replacing goes through the machine's own renames wherever it is.
+    #[gpui::test]
+    fn a_replacement_that_got_no_answer_is_not_said_to_have_failed(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = scratch("mute-drop-source");
+        for name in ["old", "too", "tri"] {
+            std::fs::write(from.join(name), "a file by that name").unwrap();
+        }
+        for (names, unanswered, said, left) in [
+            // Two renames for each.
+            (
+                &["old"][..],
+                &[1][..],
+                "Not known whether old was copied",
+                &["replaced-old", "partial-old"][..],
+            ),
+            (
+                &["old", "too", "tri"],
+                &[1, 3, 4],
+                "Not known whether old was copied, and 2 more may not have been",
+                &[
+                    "replaced-old",
+                    "partial-old",
+                    "replaced-too",
+                    "partial-too",
+                    "replaced-tri",
+                ],
+            ),
+            // One that failed first does not hide the one after it.
+            (
+                &["old", "too"],
+                &[0, 1],
+                "Could not copy old, and 1 more failed",
+                &["replaced-old", "replaced-too"],
+            ),
+        ] {
+            let mut panel = Panel::new(cx, "create", Silent::Refused);
+            for nth in unanswered {
+                panel.machine.stay_silent("rename", *nth, Silent::Made);
+            }
+            let root = panel.root.clone();
+            for name in ["too", "tri", "since"] {
+                std::fs::write(root.join(name), "").unwrap();
+            }
+            let sources = names.iter().map(|name| from.join(name)).collect();
+            panel.app.update_in(&mut panel.vcx, |app, window, cx| {
+                app.file_tree_copy_into(sources, root, true, window, cx);
+            });
+            let (title, body) = panel.told();
+            assert_eq!(title, said);
+            for name in left {
+                let name = format!("\".tty7-{name}\"");
+                assert_eq!(body.matches(&name).count(), 1, "{name} in {body}");
+            }
+            assert_eq!(body.matches(".tty7-").count(), left.len(), "{body}");
+            assert!(panel.shown().contains(&"since".into()), "listed again");
+        }
     }
 }

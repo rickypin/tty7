@@ -61,6 +61,12 @@ Both directions work over a [remote workspace](/remote/workspaces) too, reading
 on one machine and writing on the other, up to the size one control frame can
 carry — past that the panel tells you to use [SFTP](/remote/sftp).
 
+The machine of a remote workspace has two minutes to confirm a delete, a rename,
+or a new or copied file. If it does not, or the connection goes down first, tty7
+does not know how that ended, and says so instead of calling it failed: it may
+have been done already, or still be going on. The tree lists the folder again
+and shows what is there.
+
 ## Search
 
 Find in files across the project the Files tab shows: the repository root of
@@ -179,6 +185,10 @@ checked when you save it. Closing with unsaved edits asks before discarding
 them. So does closing the last pane through which an unsaved file [on a
 server](/remote/sftp#editing) can be saved. Files over 4 MB and anything that
 looks binary are refused with a note rather than opened badly.
+
+When the machine of a remote workspace gives no answer to a save, tty7 says that
+it does not know whether the file was saved. Your text stays in the editor. If
+the file was written after all, the editor may say next that it changed on disk.
 
 In the Markdown preview, and in the text a language server shows over the code,
 a link to a web or mail address opens. One for any other app does not open what

@@ -1,0 +1,159 @@
+//! A machine that stops answering, for tests of what is said and done then.
+//!
+//! It is this one, except that a change to its files can be left without an
+//! answer: made or not made, which is what nobody on this side can tell.
+
+#![cfg(test)]
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tty7_core::daemon::control::Unanswered;
+use tty7_core::host::local::LocalHost;
+use tty7_core::host::{
+    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output, SearchHit,
+    SharedHost, ShellInventory, WatchSub,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Silent {
+    Made,
+    NotMade,
+    /// Not silent at all: it answers that it will not.
+    Refused,
+}
+
+pub(crate) struct MuteHost {
+    id: HostId,
+    machine: SharedHost,
+    /// What becomes of a change of a kind, counted from 0, if not the usual.
+    silent: Mutex<HashMap<(&'static str, usize), Silent>>,
+    /// The changes it was asked for, in that order.
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl MuteHost {
+    pub(crate) fn new(id: HostId) -> Arc<Self> {
+        Arc::new(MuteHost {
+            id,
+            machine: LocalHost::shared(),
+            silent: Mutex::default(),
+            asked: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn stay_silent(&self, change: &'static str, nth: usize, silent: Silent) {
+        self.silent.lock().unwrap().insert((change, nth), silent);
+    }
+
+    pub(crate) fn asked(&self) -> Vec<&'static str> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn change<T>(&self, what: &'static str, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let nth = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(what);
+            asked.iter().filter(|asked| **asked == what).count() - 1
+        };
+        let silent = self.silent.lock().unwrap().get(&(what, nth)).copied();
+        match silent {
+            None => return make(),
+            Some(Silent::Refused) => return Err(io::ErrorKind::PermissionDenied.into()),
+            Some(Silent::Made) => drop(make()?),
+            Some(Silent::NotMade) => {}
+        }
+        let late = io::Error::new(io::ErrorKind::TimedOut, "no answer");
+        Err(Unanswered::error(late))
+    }
+}
+
+impl Host for MuteHost {
+    fn id(&self) -> HostId {
+        self.id
+    }
+
+    fn separator(&self) -> char {
+        self.machine.separator()
+    }
+
+    fn is_absolute(&self, p: &Path) -> bool {
+        self.machine.is_absolute(p)
+    }
+
+    fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
+        self.machine.read_dir(dir, root)
+    }
+
+    fn stat(&self, p: &Path) -> io::Result<Meta> {
+        self.machine.stat(p)
+    }
+
+    fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+        self.machine.read_file(p, max_bytes)
+    }
+
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.machine.canonicalize(p)
+    }
+
+    fn search(
+        &self,
+        roots: &[PathBuf],
+        query: &str,
+        limit: usize,
+        max_dirs: usize,
+        show_hidden: bool,
+    ) -> io::Result<Vec<SearchHit>> {
+        self.machine
+            .search(roots, query, limit, max_dirs, show_hidden)
+    }
+
+    fn search_content(
+        &self,
+        roots: &[PathBuf],
+        query: &ContentQuery,
+        limits: &ContentLimits,
+    ) -> io::Result<ContentResults> {
+        self.machine.search_content(roots, query, limits)
+    }
+
+    fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
+        self.change("write", || self.machine.write_file(p, bytes))
+    }
+
+    fn create_file_new(&self, p: &Path) -> io::Result<()> {
+        self.change("create", || self.machine.create_file_new(p))
+    }
+
+    fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+        self.change("create_dir", || self.machine.create_dir(p, recursive))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.change("rename", || self.machine.rename(from, to))
+    }
+
+    fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+        self.change("remove", || self.machine.remove(p, recursive))
+    }
+
+    fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.machine.repo_root(p)
+    }
+
+    fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+        self.machine.git(cwd, args)
+    }
+
+    fn shells(&self) -> io::Result<ShellInventory> {
+        self.machine.shells()
+    }
+
+    /// Nor does it tell of a change by itself.
+    fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+        self.machine.watch(&[])
+    }
+}
