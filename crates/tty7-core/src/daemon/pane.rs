@@ -810,13 +810,29 @@ const EXIT_CODE_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 /// too, so it stays short.
 const CLOSE_OUTPUT_WINDOW: Duration = Duration::from_millis(500);
 
-/// How long a shell this image did not start is given to act on a hangup
-/// before it is killed: what `portable-pty` gives one it started.
+/// How long a shell is given to act on a hangup before it is killed. bash and
+/// zsh write their history in that time, and nothing else does it for them.
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(200);
 
 #[cfg(unix)]
 const HANGUP_GRACE_POLL: Duration = Duration::from_millis(10);
+
+/// Waits for a shell that was hung up to end, for [`HANGUP_GRACE`] at most, and
+/// says whether it did.
+#[cfg(unix)]
+fn ended_in_grace(shell: &mut dyn Child) -> bool {
+    let deadline = std::time::Instant::now() + HANGUP_GRACE;
+    loop {
+        if matches!(shell.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(HANGUP_GRACE_POLL);
+    }
+}
 
 struct Observer {
     id: u64,
@@ -1822,8 +1838,8 @@ struct AdoptedKiller {
 #[cfg(unix)]
 impl portable_pty::ChildKiller for AdoptedChild {
     /// A hangup, then [`HANGUP_GRACE`] to act on it, and only then a kill, as
-    /// `portable-pty` closes a child it started. bash and zsh write their
-    /// history in that time, and nothing else does it for them.
+    /// `portable-pty` does with a child it started. Closing a pane does not
+    /// come through here: see [`DaemonPane::hangup`].
     ///
     /// The killer [`clone_killer`](Self::clone_killer) hands out has no child
     /// to ask whether it is gone yet, so it kills at once.
@@ -1833,12 +1849,8 @@ impl portable_pty::ChildKiller for AdoptedChild {
             return Ok(());
         }
         unsafe { libc::kill(self.pid, libc::SIGHUP) };
-        let deadline = std::time::Instant::now() + HANGUP_GRACE;
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(HANGUP_GRACE_POLL);
-            if matches!(self.try_wait(), Ok(Some(_))) {
-                return Ok(());
-            }
+        if ended_in_grace(self) {
+            return Ok(());
         }
         AdoptedKiller { pid: self.pid }.kill()
     }
@@ -3792,15 +3804,25 @@ impl DaemonPane {
         self.input.close();
         match &self.backend {
             PaneBackend::Pty(p) => {
+                // The shell is hung up with its group, and only then. Not by
+                // `Child::kill` as well, which begins with a hangup of its
+                // own: the bash that macOS comes with dies of a second one
+                // that finds it writing its history.
                 #[cfg(unix)]
-                Self::signal_group(p, libc::SIGHUP);
-                #[cfg(windows)]
-                Self::kill_descendants(p);
-                if let Ok(mut child) = p.child.lock() {
-                    let _ = child.kill();
+                {
+                    Self::signal_group(p, libc::SIGHUP);
+                    if let Ok(mut child) = p.child.lock() {
+                        ended_in_grace(child.as_mut());
+                    }
+                    Self::signal_group(p, libc::SIGKILL);
                 }
-                #[cfg(unix)]
-                Self::signal_group(p, libc::SIGKILL);
+                #[cfg(windows)]
+                {
+                    Self::kill_descendants(p);
+                    if let Ok(mut child) = p.child.lock() {
+                        let _ = child.kill();
+                    }
+                }
             }
             PaneBackend::NativeSsh(b) => {
                 // Before the shell's channel, which holds the connection that
@@ -5964,17 +5986,32 @@ mod tests {
         assert!(pane.queue_input(b"more").is_err());
     }
 
-    /// A shell that counts how often it is asked to die.
+    /// What was asked of a [`Counted`] shell.
+    #[cfg(unix)]
+    #[derive(Debug, Default)]
+    struct Asked {
+        /// Whether it is gone, by the thread that closes the pane. The pane's
+        /// reader asks as well, whenever it gets to it.
+        looks: std::sync::atomic::AtomicUsize,
+        /// To die, which `portable-pty` does with a hangup of its own.
+        kills: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A shell that counts what is asked of it.
     #[cfg(unix)]
     #[derive(Debug)]
     struct Counted {
         shell: Box<dyn Child + Send + Sync>,
-        kills: Arc<std::sync::atomic::AtomicUsize>,
+        asked: Arc<Asked>,
+        closer: std::thread::ThreadId,
     }
 
     #[cfg(unix)]
     impl portable_pty::Child for Counted {
         fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            if std::thread::current().id() == self.closer {
+                self.asked.looks.fetch_add(1, Ordering::SeqCst);
+            }
             self.shell.try_wait()
         }
 
@@ -5990,7 +6027,7 @@ mod tests {
     #[cfg(unix)]
     impl portable_pty::ChildKiller for Counted {
         fn kill(&mut self) -> std::io::Result<()> {
-            self.kills.fetch_add(1, Ordering::SeqCst);
+            self.asked.kills.fetch_add(1, Ordering::SeqCst);
             self.shell.kill()
         }
 
@@ -5999,23 +6036,21 @@ mod tests {
         }
     }
 
-    /// A pane outlives its close for as long as a client stays connected to
-    /// it. By the time it is dropped its shell is long reaped, and the shell's
-    /// pid may be another process's: that one is not signalled.
+    /// A pane running `script`, closed from this thread, and what is asked of
+    /// its shell.
     #[cfg(unix)]
-    #[test]
-    fn a_closed_pane_does_not_signal_its_shell_again_when_dropped() {
+    fn counted_pane(id: u64, script: &str) -> (Arc<DaemonPane>, Arc<Asked>) {
         // A pane that is dropped settles its history file, wherever those are.
         let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::core::config::set_config_dir(dir);
         let pane = DaemonPane::spawn(
-            91_201,
+            id,
             Some(PathBuf::from("/")),
             ws(80, 24),
             Some(ShellSpec {
                 program: "sh".into(),
-                args: vec!["-c".into(), "exec sleep 60".into()],
+                args: vec!["-c".into(), script.into()],
                 args_are_tty7_defaults: false,
             }),
             None,
@@ -6025,7 +6060,7 @@ mod tests {
             || {},
         )
         .expect("spawn pane");
-        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = Arc::new(Asked::default());
         {
             let mut child = pane.pty().expect("a pty pane").child.lock().unwrap();
             let shell = std::mem::replace(
@@ -6034,14 +6069,54 @@ mod tests {
             );
             *child = Box::new(Counted {
                 shell,
-                kills: kills.clone(),
+                asked: asked.clone(),
+                closer: std::thread::current().id(),
             });
         }
+        (pane, asked)
+    }
+
+    /// A pane outlives its close for as long as a client stays connected to
+    /// it. By the time it is dropped its shell is long reaped, and the shell's
+    /// pid may be another process's: that one is not signalled.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_pane_does_not_signal_its_shell_again_when_dropped() {
+        let (pane, asked) = counted_pane(91_201, "exec sleep 60");
 
         pane.close();
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        let looks = asked.looks.load(Ordering::SeqCst);
+        assert!(looks > 0, "PRECONDITION: this thread's looks are counted");
         drop(pane);
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert_eq!(asked.looks.load(Ordering::SeqCst), looks);
+    }
+
+    /// The bash that macOS comes with writes its history when it is hung up,
+    /// and dies of a second hangup that finds it writing. The shell is hung up
+    /// with its process group; `Child::kill` would do it again, right after.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_shell_is_hung_up_once() {
+        let (pane, asked) = counted_pane(91_202, "exec sleep 60");
+
+        pane.close();
+        let status = pane
+            .pty()
+            .expect("a pty pane")
+            .child
+            .lock()
+            .unwrap()
+            .wait()
+            .expect("the shell's status");
+        assert!(
+            status.to_string().contains("Hangup"),
+            "the shell got a hangup, and died of it: {status}"
+        );
+        assert_eq!(
+            asked.kills.load(Ordering::SeqCst),
+            0,
+            "and no second one from `Child::kill`"
+        );
     }
 
     #[test]
