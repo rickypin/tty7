@@ -181,8 +181,8 @@ const MAX_CLOSED_TABS: usize = 20;
 /// before asking it for the newest closed tab: polls of [`REOPEN_SETTLE_POLL`].
 /// A close is one round trip; two seconds covers a slow link without making a
 /// wedged one hang the keypress.
-const REOPEN_SETTLE_POLLS: u32 = 40;
-const REOPEN_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const REOPEN_SETTLE_POLLS: u32 = 40;
+pub(crate) const REOPEN_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 const RESIZE_STEP: f32 = 0.05;
 
@@ -4286,20 +4286,21 @@ impl Tty7App {
         self.update_config(cx, |cfg| cfg.ssh_warn_on_close = on);
     }
 
-    /// The pane the Ports panel means by `pane_id`. The panel is about the tab
-    /// in front, so that is looked in first: a window on another machine can
-    /// hold a pane of this computer's daemon and one of the machine's under the
-    /// same number.
+    /// The pane the Ports panel means by `pane_id`. The panel is about the pane
+    /// in front, so that comes first, and its tab next: a window on another
+    /// machine can hold a pane of this computer's daemon and one of the machine's
+    /// under the same number.
     pub(crate) fn pane_of_panel(
         &self,
         pane_id: u64,
         cx: &gpui::App,
     ) -> Option<Entity<TerminalView>> {
         let front = self.tabs.get(self.active);
-        front
+        let shown = front.and_then(|tab| tab.focus_target()?.terminal().cloned());
+        let in_front_first = front.into_iter().chain(&self.tabs);
+        shown
             .into_iter()
-            .chain(&self.tabs)
-            .flat_map(|tab| tab.pane.terminals())
+            .chain(in_front_first.flat_map(|tab| tab.pane.terminals()))
             .find(|leaf| leaf.read(cx).pane_id == pane_id)
     }
 

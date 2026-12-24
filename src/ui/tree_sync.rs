@@ -16,7 +16,7 @@ use crate::core::group_key::{AutoKey, GroupId, WorkspaceGroups};
 use crate::core::session::{
     Session, SessionPane, SessionTab, SshPane, WorkspaceId, WorkspaceStore,
 };
-use crate::ui::app::Tty7App;
+use crate::ui::app::{REOPEN_SETTLE_POLL, REOPEN_SETTLE_POLLS, Tty7App};
 use crate::ui::i18n::{L10nKey, t};
 use crate::ui::pane::{Pane, PaneSlot};
 
@@ -306,13 +306,29 @@ pub(crate) fn put_back_on_machine(
         }
         cx.update(|cx| {
             // Whoever makes a change is left out of what the machine says of it.
-            let delta = LayoutDelta::TabCreated { at: last, tab };
+            let active = LayoutDelta::ActiveTabChanged { tab: tab.id };
+            let created = LayoutDelta::TabCreated { at: last, tab };
             let key = machine_ws.to_string();
-            crate::ui::machine_mirror::MachineMirrors::apply_delta(cx, host, &key, &delta);
-            if crate::ui::windows::WindowRegistry::app_for(cx, client_ws).is_some() {
-                resync_window_from_tree(cx, client_ws);
+            for delta in [created, active] {
+                crate::ui::machine_mirror::MachineMirrors::apply_delta(cx, host, &key, &delta);
             }
         });
+        // A window that shows the workspace again reads it anew, which would drop
+        // the changes that it has not told the machine yet.
+        for polls_left in (0..REOPEN_SETTLE_POLLS).rev() {
+            let read = cx.update(|cx| {
+                let settled = tree_ops_settled(cx, client_ws) || polls_left == 0;
+                let shown = crate::ui::windows::WindowRegistry::app_for(cx, client_ws).is_some();
+                if settled && shown {
+                    resync_window_from_tree(cx, client_ws);
+                }
+                settled || !shown
+            });
+            if read {
+                break;
+            }
+            cx.background_executor().timer(REOPEN_SETTLE_POLL).await;
+        }
     })
     .detach();
 }

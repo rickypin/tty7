@@ -674,6 +674,8 @@ fn a_reopen_answered_after_the_window_moved_on_goes_back_to_its_workspace(cx: &m
         let machine = MachineMirrors::machine(cx, host).unwrap();
         let known = &machine.workspaces.iter().find(|w| w.id == ws).unwrap().tabs;
         assert_eq!(known.last(), Some(&closed));
+        let known = machine.workspaces.iter().find(|w| w.id == ws).unwrap();
+        assert_eq!(known.active_tab, Some(closed.id), "as over there");
     });
     far.assert_only_attached();
 
@@ -709,6 +711,38 @@ fn a_tab_that_goes_back_to_its_workspace_is_shown_there(cx: &mut TestAppContext)
         said == ["12: ready", "10: ready", "11: ready"]
     });
     far.assert_only_attached();
+}
+
+/// The window reads the workspace again for it, and has something to tell the
+/// machine first.
+#[gpui::test(iterations = 10)]
+fn a_tab_that_goes_back_takes_no_change_with_it(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], one_open_and_one_closed);
+    far.settle();
+    let (ws, now) = (far.machine_ws, crate::ui::home::now_secs());
+    let (reopened, _) = far.store.tab_reopen(ws, None, now, None).unwrap();
+    let host = far.host;
+    far.app.update_in(&mut far.vcx, |app, _, cx| {
+        for name in ["one", "two"] {
+            app.tabs[0].name = Some(name.into());
+            app.save_session(cx);
+        }
+        let client = tree_sync::control_for(cx, host).unwrap();
+        tree_sync::put_back_on_machine(cx, client, host, (app.workspace, ws), reopened.unwrap());
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while far.app.read_with(&far.vcx, |app, _| app.tabs.len()) < 2 {
+        assert!(Instant::now() < deadline, "{}", far.state());
+        far.vcx
+            .background_executor
+            .advance_clock(Duration::from_millis(50));
+        far.vcx.run_until_parked();
+    }
+    far.settle();
+    assert_eq!(far.tree()[0].name.as_deref(), Some("two"));
+    let name = |app: &Tty7App| app.tabs[0].name.clone();
+    let shown = far.app.read_with(&far.vcx, |app, _| name(app));
+    assert_eq!(shown.as_deref(), Some("two"));
 }
 
 /// What the next workspace has closed is no answer to what was asked in this one.
@@ -1279,6 +1313,17 @@ fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestApp
         app.active = 1;
         app.loopback_panel.requests = Default::default();
         assert_eq!(switched(app), (ForwardOwnerKey::Pane(5), Some(id)));
+
+        // Side by side in one tab, it is the one in front of the two.
+        let [theirs, ours] = [0, 1].map(|tab| app.tabs[tab].pane.terminals().remove(0));
+        for (in_front, owner) in [(&theirs, of_the_machine), (&ours, ForwardOwnerKey::Pane(5))] {
+            let [a, b] = [&ours, &theirs].map(|view| Pane::leaf(PaneSlot::Ready(view.clone())));
+            let mut tab = Tab::new(Pane::split_node(gpui::Axis::Horizontal, 0.5, a, b));
+            tab.last_focused = Some(in_front.entity_id());
+            app.tabs = vec![tab];
+            app.active = 0;
+            assert_eq!(app.forward_route(5, cx).owner_key(), owner);
+        }
     });
 }
 

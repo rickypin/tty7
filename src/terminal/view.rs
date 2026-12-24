@@ -6292,11 +6292,11 @@ impl TerminalView {
     }
 
     fn remote_ssh_cwd(&self) -> Option<String> {
+        if self.is_ssh_of_its_machine() {
+            return None;
+        }
         let owned = match self.terminal.remote_context() {
-            Some(remote) => {
-                remote.kind == crate::daemon::protocol::RemoteKind::NativeSsh
-                    && !self.is_ssh_of_its_machine()
-            }
+            Some(remote) => remote.kind == crate::daemon::protocol::RemoteKind::NativeSsh,
             // A WSL workspace carries no SSH spec: there is no connection to
             // list over, and its panes complete through the `\\wsl$` share
             // instead — so only a spec-carrying (SSH) workspace claims the
