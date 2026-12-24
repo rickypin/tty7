@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::fs::File as RemoteFile;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::daemon::protocol::{
@@ -252,7 +254,7 @@ struct SessionSlot {
 
 struct CachedSession {
     conn: Weak<SshConnection>,
-    sftp: Arc<SftpSession>,
+    sftp: Arc<Sftp>,
 }
 
 pub struct SftpManager {
@@ -375,7 +377,7 @@ impl SftpManager {
 
     async fn with_session<T, F, Fut>(&self, conn: &Arc<SshConnection>, f: F) -> Result<T, String>
     where
-        F: Fn(Arc<SftpSession>) -> Fut,
+        F: Fn(Arc<Sftp>) -> Fut,
         Fut: Future<Output = Result<T, String>>,
     {
         let sftp = self.session_for(conn).await?;
@@ -390,7 +392,7 @@ impl SftpManager {
         }
     }
 
-    async fn session_for(&self, conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
+    async fn session_for(&self, conn: &Arc<SshConnection>) -> Result<Arc<Sftp>, String> {
         let slot = {
             let mut map = self.sessions.lock().unwrap();
             map.entry(conn.key().clone())
@@ -448,7 +450,7 @@ const SFTP_EXITED: &str = "the server's SFTP program exited before it answered �
 /// has its own cause on the server and its own fix, so each is told apart
 /// here: the subsystem request's answer is read instead of ignored, and the
 /// first bytes back are checked to be an SFTP version reply.
-async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
+async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<Sftp>, String> {
     let mut channel = conn
         .open_session_channel()
         .await
@@ -462,16 +464,49 @@ async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String
         Err(_) => return Err("sftp subsystem request got no answer: Timeout".into()),
     }
     let (verdict_tx, verdict_rx) = tokio::sync::oneshot::channel();
-    let stream = FirstPacketProbe::new(channel.into_stream(), verdict_tx);
+    let probe = FirstPacketProbe::new(channel.into_stream(), verdict_tx);
+    let posix_rename = Arc::clone(&probe.posix_rename);
+    let stream = PosixRenameRequests::new(probe);
     // Biased, verdict first: a rejected probe hands the library an end of
     // stream, and its own error for that must not win the race against the
     // reason the probe already sent.
     tokio::select! {
         biased;
         Ok(reason) = verdict_rx => Err(reason),
-        sftp = SftpSession::new(stream) => {
-            sftp.map(Arc::new).map_err(|e| format!("sftp init failed: {e}"))
+        session = SftpSession::new(stream) => match session {
+            Ok(session) => Ok(Arc::new(Sftp {
+                session,
+                posix_rename: posix_rename.load(Ordering::SeqCst),
+            })),
+            Err(e) => Err(format!("sftp init failed: {e}")),
         }
+    }
+}
+
+/// An SFTP session, and whether its server declared
+/// `posix-rename@openssh.com`.
+struct Sftp {
+    session: SftpSession,
+    posix_rename: bool,
+}
+
+impl std::ops::Deref for Sftp {
+    type Target = SftpSession;
+
+    fn deref(&self) -> &SftpSession {
+        &self.session
+    }
+}
+
+impl Sftp {
+    /// Renames `from` over the file at `to` in one step, so there is no moment
+    /// without a file there. `None` when the server does not offer it.
+    async fn posix_rename(&self, from: &str, to: &str) -> Option<Result<(), SftpError>> {
+        if !self.posix_rename {
+            return None;
+        }
+        let to = format!("{POSIX_RENAME_MARK}{to}");
+        Some(self.session.rename(from.to_string(), to).await)
     }
 }
 
@@ -512,16 +547,26 @@ fn not_sftp(bytes: &[u8]) -> String {
 /// on a packet. Text read as a length prefix lands far above it.
 const MAX_VERSION_PACKET: u32 = 256 * 1024;
 const SSH_FXP_VERSION: u8 = 2;
+const SSH_FXP_RENAME: u8 = 18;
+const SSH_FXP_EXTENDED: u8 = 200;
+
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
 
 /// Passes a channel through to the SFTP library once its first five bytes
 /// read as the header of a version reply. Anything else — text, or the end
 /// of the stream — is reported on `verdict` and read as end of stream, since
 /// the library itself would only wait out its request timeout on it.
+///
+/// The version reply is held until it is whole: it is where the server says
+/// what it can do beyond the protocol, and the library keeps that to itself.
 struct FirstPacketProbe<S> {
     inner: S,
     head: Vec<u8>,
     passed: bool,
     verdict: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Whether the version reply declared [`POSIX_RENAME`]. Settled before
+    /// the library is given the first byte of it.
+    posix_rename: Arc<AtomicBool>,
 }
 
 impl<S> FirstPacketProbe<S> {
@@ -531,6 +576,7 @@ impl<S> FirstPacketProbe<S> {
             head: Vec::new(),
             passed: false,
             verdict: Some(verdict),
+            posix_rename: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -546,6 +592,35 @@ fn is_version_header(head: &[u8]) -> bool {
     (1..=MAX_VERSION_PACKET).contains(&len) && head[4] == SSH_FXP_VERSION
 }
 
+/// The length of the packet `bytes` starts with, its own length field
+/// included.
+fn packet_len(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.first_chunk::<4>()?;
+    Some(u32::from_be_bytes(*len) as usize + 4)
+}
+
+/// The length-prefixed string `bytes` starts with, and what follows it.
+fn wire_string(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = bytes.split_first_chunk::<4>()?;
+    rest.split_at_checked(u32::from_be_bytes(*len) as usize)
+}
+
+/// Whether a version reply lists [`POSIX_RENAME`]: past the header and the
+/// version number it is pairs of an extension's name and its version.
+fn declares_posix_rename(version_reply: &[u8]) -> bool {
+    let mut rest = version_reply.get(9..).unwrap_or_default();
+    while let Some((name, after)) = wire_string(rest) {
+        let Some((version, after)) = wire_string(after) else {
+            return false;
+        };
+        if name == POSIX_RENAME.as_bytes() {
+            return version == b"1";
+        }
+        rest = after;
+    }
+    false
+}
+
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstPacketProbe<S> {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -558,7 +633,17 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstPacketProbe<
             if this.verdict.is_none() {
                 return Poll::Ready(Ok(()));
             }
-            while this.head.len() < 5 {
+            loop {
+                if this.head.len() >= 5 {
+                    if !is_version_header(&this.head) {
+                        let reason = not_sftp(&this.head);
+                        this.reject(reason);
+                        return Poll::Ready(Ok(()));
+                    }
+                    if packet_len(&this.head).is_some_and(|len| this.head.len() >= len) {
+                        break;
+                    }
+                }
                 let mut chunk = [0u8; 512];
                 let mut rb = tokio::io::ReadBuf::new(&mut chunk);
                 match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
@@ -571,11 +656,8 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstPacketProbe<
                     Poll::Ready(Ok(())) => this.head.extend_from_slice(rb.filled()),
                 }
             }
-            if !is_version_header(&this.head) {
-                let reason = not_sftp(&this.head);
-                this.reject(reason);
-                return Poll::Ready(Ok(()));
-            }
+            this.posix_rename
+                .store(declares_posix_rename(&this.head), Ordering::SeqCst);
             this.passed = true;
             this.verdict = None;
         }
@@ -596,6 +678,120 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FirstPacketProb
         data: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Put in front of a rename's new path by [`Sftp::posix_rename`]. No path on a
+/// server can hold a NUL, so nothing else asks for a rename that looks so.
+const POSIX_RENAME_MARK: &str = "\0posix-rename\0";
+
+/// Sends the renames that carry [`POSIX_RENAME_MARK`] as [`POSIX_RENAME`].
+///
+/// The SFTP library in use (russh-sftp 2) has no such request, and keeps the
+/// raw session one could be sent on to itself. Rewritten here, the request
+/// goes out under the id the library gave the rename, and its answer, a plain
+/// status either way, comes back to that caller. russh-sftp 4 has the request;
+/// this goes when the dependency moves there.
+struct PosixRenameRequests<S> {
+    inner: S,
+    /// How much of the packet being passed through is still to come. A packet
+    /// can take several writes, and the later ones are file contents, which
+    /// may read as anything.
+    rest: usize,
+    /// The request being sent in place of the one handed in, and how much of
+    /// it has gone out.
+    rewritten: Option<(Vec<u8>, usize)>,
+}
+
+impl<S> PosixRenameRequests<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            rest: 0,
+            rewritten: None,
+        }
+    }
+}
+
+/// The [`POSIX_RENAME`] request to send for `packet`, when it is a rename that
+/// carries the mark.
+fn posix_rename_request(packet: &[u8]) -> Option<Vec<u8>> {
+    let (kind, body) = packet.get(4..)?.split_first()?;
+    if *kind != SSH_FXP_RENAME {
+        return None;
+    }
+    let (id, body) = body.split_first_chunk::<4>()?;
+    let (from, body) = wire_string(body)?;
+    let (to, _) = wire_string(body)?;
+    let to = to.strip_prefix(POSIX_RENAME_MARK.as_bytes())?;
+
+    let mut request = vec![SSH_FXP_EXTENDED];
+    request.extend_from_slice(id);
+    for part in [POSIX_RENAME.as_bytes(), from, to] {
+        request.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        request.extend_from_slice(part);
+    }
+    let mut out = (request.len() as u32).to_be_bytes().to_vec();
+    out.append(&mut request);
+    Some(out)
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PosixRenameRequests<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PosixRenameRequests<S> {
+    /// The library writes one packet at a time with `write_all`, so a write
+    /// that starts a packet holds all of it, and one that was not taken whole
+    /// comes back with the rest.
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::{Poll, ready};
+        let this = self.get_mut();
+        if this.rest == 0 && this.rewritten.is_none() {
+            this.rewritten = posix_rename_request(data).map(|request| (request, 0));
+        }
+        if let Some((request, sent)) = &mut this.rewritten {
+            while *sent < request.len() {
+                let n =
+                    ready!(std::pin::Pin::new(&mut this.inner).poll_write(cx, &request[*sent..]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                *sent += n;
+            }
+            this.rewritten = None;
+            return Poll::Ready(Ok(data.len()));
+        }
+        let n = ready!(std::pin::Pin::new(&mut this.inner).poll_write(cx, data))?;
+        if this.rest == 0 {
+            this.rest = packet_len(data).unwrap_or(data.len());
+        }
+        this.rest = this.rest.saturating_sub(n);
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(
@@ -736,10 +932,10 @@ async fn run_op(sftp: &SftpSession, op: &SftpOp) -> Result<SftpOpResult, String>
         }
         SftpOp::WriteFile { path, bytes } => {
             // In place on purpose — truncate and rewrite the same inode. The
-            // temp-and-rename dance the transfer path does would hand the file
-            // fresh default permissions and ownership, and this op overwrites
-            // a file the user just had open in the editor, so its identity is
-            // worth more than crash-atomicity here.
+            // temp-and-rename dance the transfer path does cannot always give
+            // the file its owner back, and never its hard links or ACL. This
+            // op overwrites a file the user just had open in the editor, so
+            // its identity is worth more than crash-atomicity here.
             let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
             let mut file = sftp
                 .open_with_flags(path.clone(), flags)
@@ -759,16 +955,6 @@ async fn run_op(sftp: &SftpSession, op: &SftpOp) -> Result<SftpOpResult, String>
             SftpOpResult::Stat(entry_from_attrs(&remote_basename(path), &attrs))
         }
     })
-}
-
-async fn rename_over(sftp: &SftpSession, from: &str, to: &str) -> Result<(), String> {
-    if sftp.rename(from.to_string(), to.to_string()).await.is_ok() {
-        return Ok(());
-    }
-    let _ = sftp.remove_file(to.to_string()).await;
-    sftp.rename(from.to_string(), to.to_string())
-        .await
-        .map_err(|e| format!("rename failed: {e}"))
 }
 
 async fn remove_dir_recursive(sftp: &SftpSession, path: &str) -> Result<(), String> {
@@ -807,14 +993,16 @@ async fn remove_dir_recursive(sftp: &SftpSession, path: &str) -> Result<(), Stri
     Ok(())
 }
 
-async fn run_transfer(sftp: Arc<SftpSession>, spec: SftpTransferSpec, job: Arc<Job>) {
+async fn run_transfer(sftp: Arc<Sftp>, spec: SftpTransferSpec, job: Arc<Job>) {
     let result = match spec.kind {
         SftpTransferKind::Download => download(&sftp, &spec, &job).await,
         SftpTransferKind::Upload => upload(&sftp, &spec, &job).await,
     };
     match result {
         Ok(()) => job.finish(),
-        Err(_) if job.is_cancelled() => job.mark_cancelled(),
+        // Only what the cancel itself ended: an upload can fail after it in a
+        // way that leaves something to be told.
+        Err(e) if job.is_cancelled() && e == cancelled() => job.mark_cancelled(),
         Err(e) => job.fail(e),
     }
 }
@@ -927,7 +1115,7 @@ async fn download_file(
     Ok(())
 }
 
-async fn upload(sftp: &SftpSession, spec: &SftpTransferSpec, job: &Job) -> Result<(), String> {
+async fn upload(sftp: &Sftp, spec: &SftpTransferSpec, job: &Job) -> Result<(), String> {
     let total = local_size(&spec.local, spec.recursive, job).await?;
     job.set_total(total);
 
@@ -944,7 +1132,19 @@ async fn upload(sftp: &SftpSession, spec: &SftpTransferSpec, job: &Job) -> Resul
             if !spec.recursive {
                 return Err("local path is a directory (enable recursive)".to_string());
             }
-            let _ = sftp.create_dir(rpath.clone()).await;
+            if let Err(e) = sftp.create_dir(rpath.clone()).await {
+                // Usually because there is one already, and then what is in
+                // the two is merged. Not every server says what is there.
+                match sftp.metadata(rpath.clone()).await {
+                    Ok(there) if matches!(type_bits(&there), 0 | 0o040000) => {}
+                    Ok(_) => {
+                        return Err(format!(
+                            "{rpath} is not a folder on the server, and a folder cannot replace it"
+                        ));
+                    }
+                    Err(_) => return Err(format!("create {rpath}: {e}")),
+                }
+            }
             let mut read_dir = tokio::fs::read_dir(&lpath)
                 .await
                 .map_err(|e| format!("read local dir: {e}"))?;
@@ -971,59 +1171,397 @@ async fn upload(sftp: &SftpSession, spec: &SftpTransferSpec, job: &Job) -> Resul
     Ok(())
 }
 
-async fn upload_file(
-    sftp: &SftpSession,
-    lpath: &Path,
-    rpath: &str,
-    job: &Job,
-) -> Result<(), String> {
+/// Uploads one file: under a temporary name beside the target, then renamed
+/// into place. A file already there is not touched before that rename. It
+/// keeps its permissions, the link it was reached through, and its owner as
+/// far as the server lets this login set one.
+async fn upload_file(sftp: &Sftp, lpath: &Path, rpath: &str, job: &Job) -> Result<(), String> {
     job.set_current(rpath.to_string());
-    let temp = upload_temp_name(rpath);
     let mut local = tokio::fs::File::open(lpath)
         .await
         .map_err(|e| format!("open {}: {e}", lpath.display()))?;
-    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
-    let mut remote = match sftp.open_with_flags(temp.clone(), flags).await {
-        Ok(f) => f,
-        Err(e) => return Err(format!("open remote temp: {e}")),
+    let (target, replaced) = upload_target(sftp, rpath).await?;
+    let temp = upload_temp_name(&target);
+
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+    let mut attrs = FileAttributes::empty();
+    if replaced.as_ref().and_then(mode_bits).is_some() {
+        attrs.permissions = Some(PRIVATE_MODE);
+    }
+    let remote = sftp
+        .open_with_flags_and_attributes(temp.clone(), flags, attrs)
+        .await
+        .map_err(|e| format!("open remote temp {temp}: {e}"))?;
+    let replaces = replaced.as_ref().map(|before| (target.as_str(), before));
+    if let Err(e) = write_upload(sftp, &mut local, remote, &temp, replaces, job).await {
+        discard(sftp, &temp).await;
+        return Err(e);
+    }
+    match replaced {
+        Some(_) => replace_file(sftp, &temp, &target).await,
+        None => place_new_file(sftp, &temp, &target).await,
+    }
+}
+
+/// The mode an upload is written under when it is to replace a file: whatever
+/// that file allows, nobody but this login reads the upload before it is done.
+const PRIVATE_MODE: u32 = 0o600;
+
+/// Links followed one after another before they count as a circle: what the
+/// kernel allows.
+const MAX_LINK_HOPS: usize = 40;
+
+/// A server answers for both alike.
+const NOWHERE: &str = "leads nowhere (what it points to is missing, or it points back to itself)";
+
+fn is_missing(e: &SftpError) -> bool {
+    matches!(e, SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile)
+}
+
+fn mode_bits(attrs: &FileAttributes) -> Option<u32> {
+    attrs.permissions.map(|mode| mode & 0o7777)
+}
+
+/// The type part of a mode. Zero when the server does not say.
+fn type_bits(attrs: &FileAttributes) -> u32 {
+    attrs.permissions.unwrap_or(0) & 0o170000
+}
+
+/// A regular file, or something the server gives no type for.
+fn is_plain_file(attrs: &FileAttributes) -> bool {
+    matches!(type_bits(attrs), 0 | 0o100000)
+}
+
+/// Where the link at `link` points, given the text it holds.
+fn link_destination(link: &str, text: &str) -> String {
+    match link.rfind('/') {
+        Some(slash) if !text.starts_with('/') => format!("{}/{text}", &link[..slash]),
+        _ => text.to_string(),
+    }
+}
+
+/// The path an upload to `rpath` has to land on, and the file there now, if
+/// there is one. Through a link that is the file it leads to, since a rename
+/// onto the link itself would put the upload in the link's place.
+async fn upload_target(
+    sftp: &SftpSession,
+    rpath: &str,
+) -> Result<(String, Option<FileAttributes>), String> {
+    let mut path = rpath.to_string();
+    let mut attrs = match sftp.symlink_metadata(path.clone()).await {
+        Ok(attrs) => attrs,
+        Err(e) if is_missing(&e) => return Ok((path, None)),
+        Err(e) => return Err(format!("look at {rpath}: {e}")),
     };
-    let mut buf = vec![0u8; CHUNK];
-    let result: Result<(), String> = async {
-        loop {
-            if job.is_cancelled() {
-                return Err(cancelled());
+    if attrs.is_symlink() {
+        // The server is asked to follow it first, and its refusal stands: the
+        // kernel may not follow a link someone else left in a shared
+        // directory, and reading the link's text below would step around that.
+        sftp.metadata(path.clone()).await.map_err(|e| {
+            let why = match is_missing(&e) {
+                true => NOWHERE.to_string(),
+                false => format!("cannot be followed ({e})"),
+            };
+            format!("{rpath} is a link that {why}, and was left as it is")
+        })?;
+        let mut hops = 0;
+        while attrs.is_symlink() {
+            hops += 1;
+            if hops > MAX_LINK_HOPS {
+                return Err(format!(
+                    "{rpath} is a link that {NOWHERE}, and was left as it is"
+                ));
             }
-            let n = local.read(&mut buf).await.map_err(|e| format!("{e}"))?;
-            if n == 0 {
-                break;
-            }
-            remote
-                .write_all(&buf[..n])
+            let text = sftp
+                .read_link(path.clone())
                 .await
-                .map_err(|e| format!("write remote: {e}"))?;
-            job.add_bytes(n as u64);
+                .map_err(|e| format!("read the link {path}: {e}"))?;
+            path = link_destination(&path, &text);
+            attrs = sftp
+                .symlink_metadata(path.clone())
+                .await
+                .map_err(|e| format!("{rpath} is a link to {path}: {e}"))?;
+        }
+    }
+    let there = match path == rpath {
+        true => path.clone(),
+        false => format!("{path}, which {rpath} links to,"),
+    };
+    if attrs.file_type().is_dir() {
+        return Err(format!(
+            "{there} is a folder on the server, and a file cannot replace it"
+        ));
+    }
+    if !is_plain_file(&attrs) {
+        return Err(format!(
+            "{there} is not a regular file on the server, and was left as it is"
+        ));
+    }
+    Ok((path, Some(attrs)))
+}
+
+/// Copies `local` into the open temporary file, makes it match the one at the
+/// path in `replaces`, and closes it.
+async fn write_upload(
+    sftp: &SftpSession,
+    local: &mut tokio::fs::File,
+    mut remote: RemoteFile,
+    temp: &str,
+    replaces: Option<(&str, &FileAttributes)>,
+    job: &Job,
+) -> Result<(), String> {
+    if let Some(mode) = replaces.and_then(|(_, before)| mode_bits(before)) {
+        keep_private(sftp, &remote, temp, mode).await?;
+    }
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if job.is_cancelled() {
+            return Err(cancelled());
+        }
+        let n = local.read(&mut buf).await.map_err(|e| format!("{e}"))?;
+        if n == 0 {
+            break;
         }
         remote
-            .flush()
+            .write_all(&buf[..n])
             .await
             .map_err(|e| format!("write remote: {e}"))?;
-        remote
-            .shutdown()
-            .await
-            .map_err(|e| format!("write remote: {e}"))?;
-        Ok(())
+        job.add_bytes(n as u64);
     }
-    .await;
+    remote
+        .flush()
+        .await
+        .map_err(|e| format!("write remote: {e}"))?;
+    if let Some((target, before)) = replaces {
+        match_replaced(sftp, &remote, target, before).await?;
+    }
+    remote
+        .shutdown()
+        .await
+        .map_err(|e| format!("write remote: {e}"))
+}
 
-    if let Err(e) = result {
-        let _ = sftp.remove_file(temp.clone()).await;
-        return Err(e);
+/// Refuses to go on when the temporary file is open to others in a way the one
+/// it is to replace is not. [`PRIVATE_MODE`] went out with the open, but a
+/// server is free to ignore that.
+async fn keep_private(
+    sftp: &SftpSession,
+    remote: &RemoteFile,
+    temp: &str,
+    replaced_mode: u32,
+) -> Result<(), String> {
+    let too_open = |attrs: Result<FileAttributes, SftpError>| match attrs {
+        Ok(attrs) => Ok(mode_bits(&attrs).is_some_and(|mode| mode & 0o077 & !replaced_mode != 0)),
+        Err(e) => Err(format!("check the remote temp: {e}")),
+    };
+    if !too_open(remote.metadata().await)? {
+        return Ok(());
     }
-    if let Err(e) = rename_over(sftp, &temp, rpath).await {
-        let _ = sftp.remove_file(temp).await;
-        return Err(e);
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(PRIVATE_MODE);
+    let _ = remote.set_metadata(attrs).await;
+    if !too_open(remote.metadata().await)? {
+        return Ok(());
+    }
+    // OpenSSH on Windows says the same of every open file. Asked by path, as
+    // the file to be replaced was, it says what others may do.
+    match too_open(sftp.symlink_metadata(temp.to_string()).await)? {
+        true => Err(
+            "the server gives others access to the upload that they do not have to the file it \
+             replaces, which was left as it is"
+                .to_string(),
+        ),
+        false => Ok(()),
+    }
+}
+
+/// Gives the finished upload the owner, group and mode of the file it is to
+/// replace. Only the mode has to succeed: giving a file away takes root.
+///
+/// All of it on the open file. Its path may by now lead somewhere else, if
+/// others can write to the folder, and root would give that file away.
+async fn match_replaced(
+    sftp: &SftpSession,
+    upload: &RemoteFile,
+    target: &str,
+    before: &FileAttributes,
+) -> Result<(), String> {
+    // Looked at again: a long upload leaves time for a chmod, and the later
+    // mode is the one to keep.
+    let now = match sftp.symlink_metadata(target.to_string()).await {
+        Ok(now) if is_plain_file(&now) => now,
+        Ok(_) => {
+            return Err(format!(
+                "{target} is no longer a regular file, and was left as it is"
+            ));
+        }
+        Err(e) if is_missing(&e) => before.clone(),
+        Err(e) => return Err(format!("look at {target}: {e}")),
+    };
+    let Some(mode) = mode_bits(&now) else {
+        return Ok(());
+    };
+    let own = upload
+        .metadata()
+        .await
+        .map_err(|e| format!("check the remote temp: {e}"))?;
+    let mut same_uid = own.uid == now.uid;
+    let mut same_gid = own.gid == now.gid;
+    if !(same_uid && same_gid) {
+        if set_owner(upload, now.uid, now.gid).await {
+            (same_uid, same_gid) = (true, true);
+        } else if !same_uid && !same_gid {
+            // The two go in one request, and a member of the group may still
+            // set that half.
+            same_gid = set_owner(upload, own.uid, now.gid).await;
+        }
+    }
+    // Last, since a change of owner clears the setuid and setgid bits.
+    let was = mode;
+    let mode = mode_for(was, same_uid, same_gid);
+    if mode != was {
+        log::warn!(
+            "sftp upload: {target} goes from mode {was:o} to {mode:o}, as its owner or group \
+             could not be given back"
+        );
+    }
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(mode);
+    if let Err(e) = upload.set_metadata(attrs).await {
+        // No loss where the server has no modes to set and reports one for
+        // every file.
+        let has = upload.metadata().await;
+        if has.ok().as_ref().and_then(mode_bits) != Some(mode) {
+            return Err(format!(
+                "could not give the upload the permissions of {target}, which was left as it is: {e}"
+            ));
+        }
     }
     Ok(())
+}
+
+async fn set_owner(upload: &RemoteFile, uid: Option<u32>, gid: Option<u32>) -> bool {
+    let mut attrs = FileAttributes::empty();
+    attrs.uid = uid;
+    attrs.gid = gid;
+    upload.set_metadata(attrs).await.is_ok()
+}
+
+/// What is left of `mode` on a file that did not get its owner or group back.
+/// Setuid and setgid would hand out another identity than they did. And in
+/// another group, both that group's members and the old one's are people the
+/// file treated as something else before, so each gets only what the group and
+/// everyone else had in common.
+fn mode_for(mode: u32, same_uid: bool, same_gid: bool) -> u32 {
+    let mut mode = mode;
+    if !same_uid {
+        mode &= !0o4000;
+    }
+    if !same_gid {
+        let shared = (mode >> 3) & mode & 0o7;
+        mode = (mode & !0o2077) | (shared << 3) | shared;
+    }
+    mode
+}
+
+/// Removes an upload nothing is to come of.
+async fn discard(sftp: &SftpSession, temp: &str) {
+    if let Err(e @ SftpError::Status(_)) = sftp.remove_file(temp.to_string()).await
+        && !is_missing(&e)
+        && let Ok(there) = sftp.symlink_metadata(temp.to_string()).await
+        && there.file_type().is_file()
+    {
+        // Windows does not delete a read-only file, which it has become if
+        // the one it was to replace is. The upload is closed by now, so this
+        // goes by its path, and not through a link put there since.
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(PRIVATE_MODE);
+        if sftp.set_metadata(temp.to_string(), attrs).await.is_ok() {
+            let _ = sftp.remove_file(temp.to_string()).await;
+        }
+    }
+}
+
+/// Puts an upload where there was no file when it began. One that has turned
+/// up since is somebody else's, and stays.
+async fn place_new_file(sftp: &SftpSession, temp: &str, target: &str) -> Result<(), String> {
+    let Err(e) = sftp.rename(temp.to_string(), target.to_string()).await else {
+        return Ok(());
+    };
+    discard(sftp, temp).await;
+    Err(match sftp.symlink_metadata(target.to_string()).await {
+        Ok(_) => format!("{target} appeared during the upload, and was left as it is"),
+        Err(_) => format!("rename failed: {e}"),
+    })
+}
+
+/// Puts an upload in place of the file at `target`, which stays as it is when
+/// this fails, except as [`replace_by_deleting`] says.
+async fn replace_file(sftp: &Sftp, temp: &str, target: &str) -> Result<(), String> {
+    match sftp.posix_rename(temp, target).await {
+        Some(Ok(())) => Ok(()),
+        // Declared, and then not there after all.
+        Some(Err(SftpError::Status(s))) if s.status_code == StatusCode::OpUnsupported => {
+            replace_by_deleting(sftp, temp, target).await
+        }
+        Some(Err(e)) => {
+            discard(sftp, temp).await;
+            Err(format!("rename failed: {e}"))
+        }
+        None => replace_by_deleting(sftp, temp, target).await,
+    }
+}
+
+/// [`replace_file`] on a server whose only rename gives way to a file that is
+/// there, which then has to be deleted first. From that moment the upload may
+/// be the only copy, so whatever goes wrong after it, the upload is kept and
+/// the error says where.
+async fn replace_by_deleting(sftp: &SftpSession, temp: &str, target: &str) -> Result<(), String> {
+    let rename = async |from: &str, to: &str| sftp.rename(from.to_string(), to.to_string()).await;
+    let Err(refused) = rename(temp, target).await else {
+        return Ok(());
+    };
+    // The status does not say why: a full disk and a file in the way are both
+    // a plain failure. The file is in the way if it is there and the same
+    // rename to a name nobody has works.
+    let upload = upload_temp_name(target);
+    let in_the_way = rename(temp, &upload).await.is_ok()
+        && matches!(
+            sftp.symlink_metadata(target.to_string()).await,
+            Ok(attrs) if is_plain_file(&attrs)
+        );
+    if !in_the_way {
+        discard(sftp, temp).await;
+        discard(sftp, &upload).await;
+        return Err(format!("rename failed: {refused}"));
+    }
+    let mut at = upload.clone();
+    let lost = match sftp.remove_file(target.to_string()).await {
+        Ok(()) => match rename(&upload, target).await {
+            Ok(()) => return Ok(()),
+            Err(e @ SftpError::Status(_)) => format!(
+                "{target} was deleted to make room for the upload, which then could not be \
+                 renamed into place ({e})"
+            ),
+            Err(e) => {
+                at = format!("{target} or as {upload}");
+                format!(
+                    "{target} was deleted to make room for the upload, and the server did not \
+                     say whether it renamed that into place ({e})"
+                )
+            }
+        },
+        Err(e @ SftpError::Status(_)) => {
+            discard(sftp, &upload).await;
+            return Err(format!("{target} could not be replaced: {e}"));
+        }
+        Err(e) => format!(
+            "the server did not say whether it deleted {target} to make room for the upload ({e})"
+        ),
+    };
+    let error = format!("{lost}. The uploaded file is on the server as {at}");
+    log::error!("sftp upload: {error}");
+    Err(error)
 }
 
 async fn remote_size(
@@ -1115,6 +1653,9 @@ fn preserve_mode(path: &Path, mode: Option<u32>) {
 fn preserve_mode(_path: &Path, _mode: Option<u32>) {}
 
 #[cfg(test)]
+mod upload_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::test_support::{FakeSshd, Subsystem};
     use super::*;
@@ -1122,7 +1663,7 @@ mod tests {
     /// Opens SFTP on a server that answers as `subsystem` says, giving up
     /// well inside the library's own 10s request timeout so a test that
     /// waits that long fails instead of passing on the old message.
-    async fn start_sftp(subsystem: Subsystem) -> Result<Arc<SftpSession>, String> {
+    async fn start_sftp(subsystem: Subsystem) -> Result<Arc<Sftp>, String> {
         let sshd = FakeSshd::with_subsystem(subsystem).await;
         tokio::time::timeout(Duration::from_secs(5), open_sftp(&sshd.conn))
             .await

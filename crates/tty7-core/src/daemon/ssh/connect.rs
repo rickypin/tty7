@@ -11,12 +11,12 @@ use tokio::net::TcpStream;
 use crate::daemon::protocol::{NativeSshSpec, SshAlgorithms, SshProxy};
 
 use super::known_hosts;
-use super::session::SshConnection;
+use super::session::{SshConnection, Tunnel};
 
 pub enum Transport {
     Tcp(TcpStream),
     Process(ProcessStream),
-    Channel(russh::ChannelStream<russh::client::Msg>),
+    Tunnel(Tunnel),
 }
 
 impl AsyncRead for Transport {
@@ -28,7 +28,7 @@ impl AsyncRead for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Process(s) => Pin::new(s).poll_read(cx, buf),
-            Transport::Channel(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Tunnel(t) => Pin::new(&mut t.stream).poll_read(cx, buf),
         }
     }
 }
@@ -42,7 +42,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Process(s) => Pin::new(s).poll_write(cx, buf),
-            Transport::Channel(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Tunnel(t) => Pin::new(&mut t.stream).poll_write(cx, buf),
         }
     }
 
@@ -50,7 +50,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_flush(cx),
             Transport::Process(s) => Pin::new(s).poll_flush(cx),
-            Transport::Channel(s) => Pin::new(s).poll_flush(cx),
+            Transport::Tunnel(t) => Pin::new(&mut t.stream).poll_flush(cx),
         }
     }
 
@@ -58,7 +58,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Process(s) => Pin::new(s).poll_shutdown(cx),
-            Transport::Channel(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Tunnel(t) => Pin::new(&mut t.stream).poll_shutdown(cx),
         }
     }
 }
@@ -253,17 +253,14 @@ pub async fn build_transport(
         return spawn_proxy_command(template, &spec.host, spec.port, &spec.user);
     }
     if let Some(jump) = jump {
-        let channel = jump
-            .open_direct_tcpip(&spec.host, spec.port)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "jump host direct-tcpip to {}:{} failed: {e}",
-                    spec.host,
-                    spec.port
-                )
-            })?;
-        return Ok(Transport::Channel(channel.into_stream()));
+        let tunnel = jump.open_tunnel(&spec.host, spec.port).await.map_err(|e| {
+            anyhow::anyhow!(
+                "jump host direct-tcpip to {}:{} failed: {e}",
+                spec.host,
+                spec.port
+            )
+        })?;
+        return Ok(Transport::Tunnel(tunnel));
     }
     match &spec.proxy {
         SshProxy::Socks { host, port } => {

@@ -24,9 +24,12 @@ use lsp_types::{
     CompletionTriggerKind, InsertTextFormat, LocationLink,
 };
 
+use super::apply::{self, Baseline, Outcome};
 use super::convert::{self, Encoding};
+use super::rpc::ResponseError;
 use super::{DocContext, Freshen, LspStore};
 use crate::ui::app::Tty7App;
+use crate::ui::i18n::{L10nKey, t};
 
 /// The most completion items handed to the menu. A server asked at the top
 /// of a file can offer thousands; the menu filters as you type, and the
@@ -34,10 +37,9 @@ use crate::ui::app::Tty7App;
 const MAX_COMPLETIONS: usize = 300;
 
 pub(crate) struct LspProvider {
-    /// Every open buffer's text when the code-action menu was last filled:
-    /// an action picked from it is applied only if what it edits is
-    /// unchanged since.
-    actions_baseline: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Rope>>>,
+    /// How things were when the code-action menu was last filled: an action
+    /// picked from it is applied only if what it edits is unchanged since.
+    actions_baseline: std::cell::RefCell<Option<Baseline>>,
     path: PathBuf,
     /// The buffer this provider serves — always the document's owner.
     input: gpui::EntityId,
@@ -454,7 +456,7 @@ impl CodeActionProvider for LspProvider {
         if doc.caps.code_action_provider.is_none() {
             return not_available();
         }
-        *self.actions_baseline.borrow_mut() = Some(LspStore::snapshot(cx));
+        *self.actions_baseline.borrow_mut() = Some(LspStore::snapshot(&doc.client, cx));
         let lsp_range = convert::offsets_to_lsp_range(&text, range, doc.encoding);
         // The diagnostics the range touches, which is what turns a server's
         // quick fixes on.
@@ -518,14 +520,15 @@ impl CodeActionProvider for LspProvider {
         );
         // Taken when the menu was filled, which is also when an action that
         // came with its edit was computed. Without one there is nothing to
-        // vouch for the open buffers, and an edit to any of them is refused.
+        // vouch for any file, and every edit is refused.
         let baseline = self
             .actions_baseline
             .borrow_mut()
             .take()
-            .unwrap_or_default();
+            .unwrap_or_else(Baseline::nothing_known);
+        let asked = baseline.asked;
         let client = doc.client.clone();
-        let encoding = doc.encoding;
+        let (encoding, root) = (doc.encoding, doc.root.clone());
         window.spawn(cx, async move |cx| {
             let action = if action.edit.is_none() && action.data.is_some() && resolvable {
                 client
@@ -536,17 +539,23 @@ impl CodeActionProvider for LspProvider {
                 action
             };
             if let Some(edit) = action.edit {
-                let applied = cx.update(|_, cx| {
-                    super::apply_workspace_edit(edit, encoding, Some(baseline), cx)
-                })?;
-                if !applied {
+                let applying = gpui::AsyncApp::update(cx, |cx| {
+                    super::apply_workspace_edit(edit, encoding, baseline, cx)
+                });
+                let outcome = applying.await;
+                if let Some(note) = outcome.notice(t(L10nKey::LspEditRefused).into(), &root) {
+                    let window = cx.window_handle();
+                    gpui::AsyncApp::update(cx, |cx| apply::tell(Some(window), note, cx));
+                }
+                if !matches!(outcome, Outcome::Applied) {
                     // Its command would act on the same stale ground.
                     return Ok(());
                 }
             }
             if let Some(command) = action.command {
+                gpui::AsyncApp::update(cx, |cx| LspStore::command_goes_out(&client, asked, cx));
                 // Whatever this changes comes back as `workspace/applyEdit`.
-                client
+                let answer = client
                     .request::<lsp_types::request::ExecuteCommand>(
                         lsp_types::ExecuteCommandParams {
                             command: command.command,
@@ -554,7 +563,16 @@ impl CodeActionProvider for LspProvider {
                             work_done_progress_params: Default::default(),
                         },
                     )
-                    .await?;
+                    .await;
+                // One that has only not answered in time can still be at it.
+                let answered = match &answer {
+                    Ok(_) => true,
+                    Err(e) => e.is::<ResponseError>(),
+                };
+                if answered {
+                    gpui::AsyncApp::update(cx, |cx| LspStore::command_answered(&client, asked, cx));
+                }
+                answer?;
             }
             Ok(())
         })

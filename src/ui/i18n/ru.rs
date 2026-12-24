@@ -1510,6 +1510,19 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspRenameSymbolAction => "Переименовать символ…",
         L10nKey::LspRenamePlaceholder => "Новое имя для {name}",
         L10nKey::LspRenameFailed => "Не удалось переименовать {name}",
+        L10nKey::LspEditRefused => "Правка языкового сервера не внесена",
+        L10nKey::LspEditPartial => "Правка внесена только частично",
+        L10nKey::LspEditNothingChanged => "Ничего не изменено.",
+        L10nKey::LspEditChangedFiles => "Изменены: {files}",
+        L10nKey::LspEditUnchangedFiles => "Не изменены: {files}",
+        L10nKey::LspEditFileChanged => "{path}: файл мог измениться после запроса.",
+        L10nKey::LspEditMismatch => {
+            "{path}: содержимое не то, на которое рассчитывал языковой сервер. Откройте файл и повторите попытку."
+        }
+        L10nKey::LspEditFileOperation => {
+            "Она также создаёт, переименовывает или удаляет файлы, а этого tty7 по просьбе языкового сервера не делает."
+        }
+        L10nKey::LspEditNotAFile => "{uri} — не файл на этом компьютере.",
         L10nKey::LspServerMissing => "{name} не установлен",
         L10nKey::LspServerStarting => "{name} запускается…",
         L10nKey::LspServerDown => "{name} остановлен",
