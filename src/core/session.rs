@@ -133,6 +133,25 @@ impl WorkspaceStore {
         Some((keep, detached))
     }
 
+    /// Closes every workspace that was open at quit, for a launch that
+    /// restores none of them. They stay in the store, and so in the switcher.
+    /// One left open here would be listed as open with no window on it, and a
+    /// remote one would keep its machine connected.
+    pub fn restore_none(cx: &mut gpui::App) {
+        let Some(store) = Self::try_store(cx) else {
+            return;
+        };
+        let mut detached = 0usize;
+        for view in store.views.views.iter_mut().filter(|view| view.open) {
+            view.open = false;
+            detached += 1;
+        }
+        if detached > 0 {
+            store.views.save();
+            log::info!("launch: restoring nothing, left {detached} detached");
+        }
+    }
+
     pub fn close_window(cx: &mut gpui::App, id: WorkspaceId) {
         let hint = Self::all(cx)
             .get(id)

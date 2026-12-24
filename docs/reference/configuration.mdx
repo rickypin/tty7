@@ -80,7 +80,7 @@ sessions.
 | `auto_hide_titlebar_buttons` | bool | `false` | Show the title bar's new tab and sidebar buttons only while the pointer is over the bar they sit in. |
 | `startup_mode` | enum | `"normal"` | `normal`, `maximized`, `fullscreen`. |
 | `remember_window_size` | bool | `true` | Reopen at the last size and position. |
-| `restore_session` | bool | `true` | Reopen the last window's tabs, splits, and directories. |
+| `restore_session` | bool | `true` | Reopen the last window's tabs, splits, and directories when tty7 starts. Off, it starts in a new workspace. Nothing is ended either way: the earlier workspaces and what runs in them stay in the [switcher](/window/sidebar#the-switcher). |
 | `gui_language` | enum | `"en"` | `en`, `zh-CN`, `ja-JP`, `ru-RU`. Anything else falls back to `en`. |
 
 Built-in theme ids: `light`, `one_light`, `catppuccin_latte`, `rose_pine_dawn`,
