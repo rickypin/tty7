@@ -538,8 +538,9 @@ impl SshConnection {
     /// [`FORWARD_ANSWER_TIMEOUT`] is a no.
     ///
     /// A yes that comes after that, or when the caller has gone, would leave
-    /// the server forwarding a port nobody here knows of. It is taken back,
-    /// and until then the port cannot be asked for again.
+    /// the server forwarding a port nobody here knows of. It is taken back.
+    /// Until then the port cannot be asked for again, and whoever comes in by
+    /// it is turned away.
     pub async fn add_remote_forward(
         &self,
         bind_host: &str,
@@ -547,15 +548,15 @@ impl SshConnection {
         target_host: &str,
         target_port: u16,
     ) -> Result<u16, String> {
-        if !self
-            .remote_forwards
-            .register(bind_host, bind_port, target_host, target_port)
-        {
+        let Some(asker) =
+            self.remote_forwards
+                .register(bind_host, bind_port, target_host, target_port)
+        else {
             return Err(format!(
                 "{bind_host}:{bind_port} is already forwarded on this connection, \
                  or the server has yet to answer an earlier request for it"
             ));
-        }
+        };
         let (answer, answered) = tokio::sync::oneshot::channel();
         let handle = Arc::clone(&self.handle);
         let forwards = self.remote_forwards.clone();
@@ -588,6 +589,7 @@ impl SshConnection {
             .await
             .map_err(|_| "the server did not answer in time".to_string())?
             .map_err(|_| "the SSH connection is gone".to_string())??;
+        asker.told();
         let _ = take.send(());
         Ok(real)
     }
@@ -607,10 +609,10 @@ impl SshConnection {
         let _ = tokio::time::timeout(FORWARD_ANSWER_TIMEOUT, told).await;
     }
 
-    /// How many ports the server forwards, or was asked to.
+    /// The ports the server forwards, or was asked to.
     #[cfg(test)]
-    pub(super) fn forwards_of_the_server(&self) -> usize {
-        self.remote_forwards.len()
+    pub(super) fn forwards_of_the_server(&self) -> &RemoteForwardTable {
+        &self.remote_forwards
     }
 
     pub async fn cancel_remote_forward(&self, bind_host: &str, bind_port: u16) {

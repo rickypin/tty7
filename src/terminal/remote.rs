@@ -2707,6 +2707,17 @@ impl RemoteTerminal {
         .ok()
     }
 
+    /// The forwards of a workspace after `req`, which is about them. For the
+    /// same time as a pane's: see [`Self::add_forward`] and
+    /// [`Self::try_list_forwards`].
+    pub fn workspace_forwards(req: WorkspaceRequest) -> anyhow::Result<Vec<ManagedForward>> {
+        let wait = match req.op {
+            WorkspaceOp::ListForwards => Self::FORWARD_LIST_TIMEOUT,
+            _ => Self::FORWARD_CHANGE_TIMEOUT,
+        };
+        Self::ask_for_forwards(ClientMsg::OnWorkspace(Box::new(req)), wait, "OnWorkspace")
+    }
+
     const WORKSPACE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     pub fn on_workspace(req: WorkspaceRequest) -> anyhow::Result<DaemonMsg> {

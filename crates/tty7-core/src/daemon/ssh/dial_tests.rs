@@ -30,6 +30,9 @@ const FAR: AuthLimits = AuthLimits {
 
 const SOON: Duration = Duration::from_millis(400);
 
+/// The port a server forwards when the choice is its own.
+const ITS_CHOICE: u16 = 40123;
+
 fn manager(auth_limits: AuthLimits) -> &'static SshManager {
     Box::leak(Box::new(SshManager {
         runtime: tokio::runtime::Builder::new_multi_thread()
@@ -310,22 +313,39 @@ impl russh::server::Handler for Sshd {
     async fn tcpip_forward(
         &mut self,
         _address: &str,
-        _port: &mut u32,
+        port: &mut u32,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        if *port == 0 {
+            *port = u32::from(ITS_CHOICE);
+        }
         *self.seen.forwarding.lock().unwrap() = Some(session.handle());
         self.seen.asked_for("remote forward").await;
         Ok(true)
     }
 
+    /// The port is open until this is answered, and somebody comes in by it.
     async fn cancel_tcpip_forward(
         &mut self,
-        _address: &str,
-        _port: u32,
-        _session: &mut Session,
+        address: &str,
+        port: u32,
+        session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        self.seen.note(format!("stop {address}:{port}"));
+        session.channel_open_forwarded_tcpip(address, port, "", 0)?;
         self.seen.asked_for("withdrawn").await;
         Ok(true)
+    }
+
+    async fn channel_open_confirmation(
+        &mut self,
+        _id: russh::ChannelId,
+        _max_packet_size: u32,
+        _window_size: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note("let in");
+        Ok(())
     }
 
     /// The jump host's half: a real connection to the target.
@@ -1429,11 +1449,14 @@ mod unanswered_forward {
                 host.seen.count("withdrawn") == 1
             })
             .await;
-            let port_is_free = || conn.forwards_of_the_server() == 0;
+            let port_is_free = || conn.forwards_of_the_server().len() == 0;
             until("the port can be asked for again", port_is_free).await;
+            assert_eq!(host.seen.count("stop 127.0.0.1:4022"), 1);
             let third = add(mgr, &conn).await;
             assert_eq!(third.status, ForwardStatus::Listening);
             assert_eq!(host.seen.count("withdrawn"), 1);
+            // It has answered since, so it knows what became of this one.
+            assert_eq!(host.seen.count("let in"), 0, "a forward given up");
         });
     }
 
@@ -1464,6 +1487,31 @@ mod unanswered_forward {
             .await;
             assert!(conn.is_alive());
         });
+    }
+
+    /// The yes has arrived, and whom it is for goes before looking at it.
+    /// There is one thread, so nothing happens while this does not wait.
+    #[tokio::test]
+    async fn one_that_nobody_takes_is_taken_back() {
+        let host = Host::start(Plan::default()).await;
+        let mgr = manager(FAR);
+        let conn = dial(mgr, &host.spec()).await.expect("connect");
+        let mut adding = Box::pin(conn.add_remote_forward("127.0.0.1", 0, "127.0.0.1", 22));
+        tokio::select! {
+            biased;
+            up = &mut adding => panic!("{up:?} before the server was asked"),
+            () = std::future::ready(()) => {}
+        }
+        let known = conn.forwards_of_the_server();
+        let gets_in = || known.lookup("127.0.0.1", ITS_CHOICE).is_some();
+        // Known by its port as the answer is handed over.
+        until("the answer", gets_in).await;
+        drop(adding);
+        assert!(!gets_in(), "nobody has this forward");
+
+        until("the port is free", || known.len() == 0).await;
+        assert_eq!(host.seen.count(&format!("stop 127.0.0.1:{ITS_CHOICE}")), 1);
+        assert!(conn.is_alive());
     }
 
     /// The question stays open on the connection, and does not keep it up.

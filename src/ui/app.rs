@@ -4228,6 +4228,10 @@ impl Tty7App {
         kind: crate::daemon::protocol::SshForwardKind,
         cx: &mut Context<Self>,
     ) {
+        // The rest of the form does not take anything either until then.
+        if self.loopback_panel.mf_request.is_some() {
+            return;
+        }
         self.loopback_panel.mf_kind = kind;
         cx.notify();
     }
@@ -4269,12 +4273,20 @@ impl Tty7App {
         // typed one number to forward one port has not been asked to care
         // which local port it lands on, and the row says where it came out.
         let any_port = !fields.advanced && rule.bind_port != 0;
+        self.loopback_panel.mf_error = None;
+        // Closing the form does not call its rule back, so this may be out.
+        let owner = self.forward_route(pane_id, cx).owner_key();
+        let requests = &self.loopback_panel.requests;
+        if let Some(out) = requests.asks_for(owner, &rule, replaces.as_ref()) {
+            self.loopback_panel.mf_request = Some(out);
+            cx.notify();
+            return;
+        }
         let wanted = Wanted::Rule {
             rule,
             replaces,
             any_port,
         };
-        self.loopback_panel.mf_error = None;
         self.loopback_panel.mf_request = Some(self.ask_for_forward(pane_id, wanted, cx));
     }
 
@@ -10234,24 +10246,6 @@ impl ForwardRoute {
         )
     }
 
-    /// The list a forward request was answered with, or why there is none.
-    ///
-    /// The two are not the same and the panel has to be able to tell them
-    /// apart: an empty list is a pane with no forwards left, while a request
-    /// that failed says nothing about what the far side still has. Reporting
-    /// the second as the first is what blanked the panel whenever the daemon
-    /// was briefly unreachable.
-    fn forwards(
-        reply: anyhow::Result<crate::daemon::protocol::DaemonMsg>,
-    ) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
-        match reply? {
-            crate::daemon::protocol::DaemonMsg::ForwardList(list) => Ok(list),
-            other => Err(anyhow::anyhow!(
-                "unexpected reply to a workspace forward request: {other:?}"
-            )),
-        }
-    }
-
     /// The forwards, or `None` when the far side did not answer — which says
     /// nothing about what it still has.
     pub(crate) fn try_list(&self) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
@@ -10259,7 +10253,7 @@ impl ForwardRoute {
         else {
             return crate::terminal::RemoteTerminal::try_list_forwards(self.pane_id);
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
             .inspect_err(|e| log::warn!("a workspace forward request failed: {e}"))
             .ok()
     }
@@ -10273,7 +10267,7 @@ impl ForwardRoute {
         else {
             return crate::terminal::RemoteTerminal::add_forward(self.pane_id, rule);
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
 
     pub(crate) fn teardown(&self) -> Vec<crate::daemon::protocol::ManagedForward> {
@@ -10281,9 +10275,7 @@ impl ForwardRoute {
         else {
             return Vec::new();
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
-            .inspect_err(|e| log::warn!("a workspace forward request failed: {e}"))
-            .unwrap_or_default()
+        crate::terminal::RemoteTerminal::on_workspace_forwards(req)
     }
 
     /// The local port that reaches `remote_host:remote_port` over this route,
@@ -10334,7 +10326,7 @@ impl ForwardRoute {
                 enabled,
             );
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
 
     pub(crate) fn remove(
@@ -10346,7 +10338,7 @@ impl ForwardRoute {
         else {
             return crate::terminal::RemoteTerminal::remove_forward(self.pane_id, forward_id);
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
 }
 

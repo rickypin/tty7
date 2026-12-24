@@ -177,6 +177,8 @@ pub(crate) struct ForwardRequest {
     pane_id: u64,
     pub(crate) wanted: Wanted,
     progress: Progress,
+    /// How many had been answered when it was sent.
+    sent_at: u64,
 }
 
 impl ForwardRequest {
@@ -269,8 +271,26 @@ impl ForwardRequests {
             pane_id,
             wanted,
             progress: Progress::Sent,
+            sent_at: self.landed,
         });
         self.last_id
+    }
+
+    /// The request that is out for just this rule, in the place of the same
+    /// one.
+    pub(crate) fn asks_for(
+        &self,
+        owner: ForwardOwnerKey,
+        wanted: &SshForwardRule,
+        instead_of: Option<&ManagedForward>,
+    ) -> Option<u64> {
+        let same = |r: &&ForwardRequest| {
+            matches!(&r.wanted, Wanted::Rule { rule, replaces, .. }
+                if rule == wanted
+                    && replaces.as_ref().map(|f| f.id) == instead_of.map(|f| f.id))
+        };
+        let mut out = self.list.iter().filter(|r| r.is_out() && r.owner == owner);
+        out.find(same).map(|r| r.id)
     }
 
     fn land(&mut self, id: u64) -> Option<ForwardRequest> {
@@ -325,6 +345,15 @@ impl ForwardRequests {
 pub(crate) struct ForwardRow {
     pub(crate) forward: ManagedForward,
     pub(crate) note: Option<RowNote>,
+}
+
+impl ForwardRow {
+    /// Whether this is where the pane's `port` comes out on this machine. Not
+    /// while it is being changed, but still when that has failed.
+    pub(crate) fn brings_here(&self, port: u16) -> bool {
+        !matches!(self.note, Some(RowNote::Waiting(_)))
+            && crate::ui::right_panel::forwards_port(&self.forward, port)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -454,13 +483,14 @@ fn settle_rule(
         restored: None,
     };
     // Put back what the edit took out, so the worst a failed Save can do is
-    // leave everything exactly as it was. Not when nobody answers any more:
-    // that would only wait again.
-    if let (Some(_), Some(old), Some(before)) = (&settled.refusal, replaces, &settled.list) {
+    // leave everything exactly as it was. Also when the last question had no
+    // answer: this one may.
+    if let (Some(_), Some(old)) = (&settled.refusal, replaces) {
         let back = rule_of(old);
-        if let Ok(list) = route.add(back.clone()) {
-            settled.restored = added_forward(&back, before, &list).cloned();
-            settled.list = Some(list);
+        if let Ok(now) = route.add(back.clone()) {
+            let before = settled.list.as_ref().unwrap_or(&list);
+            settled.restored = added_forward(&back, before, &now).cloned();
+            settled.list = Some(now);
         }
     }
     settled
@@ -538,6 +568,7 @@ pub(crate) fn added_forward<'a>(
             && (rule.bind_port == 0 || m.bind_port == rule.bind_port)
             && m.target_host == rule.target_host
             && m.target_port == rule.target_port
+            && m.description == rule.description
     })
 }
 
@@ -664,7 +695,13 @@ impl Tty7App {
         cx.notify();
         if let Some(list) = settled.list {
             let now = self.loopback_panel.requests.landed();
-            self.show_forward_list(request.owner, now, list, cx);
+            if now == request.sent_at + 1 {
+                self.show_forward_list(request.owner, now, list, cx);
+            } else if let Some(shown) = self.right_panel.procs_pane {
+                // Another one has been answered since this was sent, and there
+                // is no telling which of the two lists is the later one.
+                self.refresh_managed_forwards(shown, cx);
+            }
         }
         let form_waits = self.loopback_panel.mf_request == Some(id);
         if form_waits {
@@ -725,6 +762,13 @@ impl Tty7App {
         ] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
+    }
+
+    /// The forwards of the pane on show, for its ports to be matched with.
+    pub(crate) fn forward_rows(&self, pane_id: u64, cx: &gpui::App) -> Vec<ForwardRow> {
+        let owner = self.forward_route(pane_id, cx).owner_key();
+        let panel = &self.loopback_panel;
+        panel.requests.rows(owner, pane_id, &panel.managed)
     }
 
     fn shows_forwards_of(&self, pane_id: u64) -> bool {
@@ -1544,7 +1588,9 @@ mod tests {
 #[cfg(test)]
 mod forward_request_tests {
     use super::*;
-    use crate::daemon::protocol::{ClientMsg, DaemonMsg, PaneProcs, PortEntry};
+    use crate::daemon::protocol::{
+        ClientMsg, DaemonMsg, PaneProcs, PortEntry, WorkspaceOp, WorkspaceRequest,
+    };
     use crate::daemon::transport;
     use crate::ui::app::test_window::harness_with_tabs;
     use gpui::{TestAppContext, VisualTestContext};
@@ -1570,6 +1616,17 @@ mod forward_request_tests {
         mute: bool,
         /// Changes are made, and not answered.
         tells_nobody: bool,
+        /// This one change is taken and not made for now.
+        stops_before: Option<&'static str>,
+        /// This one is made, and answered with what there was then, but not
+        /// for now.
+        stops_after: Option<&'static str>,
+        /// This one is answered with a no.
+        refuses: Option<&'static str>,
+        /// From the first of these on, whoever asks for something is hung up
+        /// on, until it is the second.
+        hangs_up: Option<(&'static str, &'static str)>,
+        hanging_up: bool,
         /// What the pane's processes listen on.
         ports: Vec<u16>,
     }
@@ -1613,6 +1670,10 @@ mod forward_request_tests {
         }
 
         fn answer(&self, msg: ClientMsg) -> Option<DaemonMsg> {
+            let msg = match msg {
+                ClientMsg::OnWorkspace(req) => pane_request(*req)?,
+                msg => msg,
+            };
             let (lock, wake) = &*self.0;
             let mut s = lock.lock().unwrap();
             let asked = match &msg {
@@ -1629,11 +1690,23 @@ mod forward_request_tests {
                 _ => return None,
             };
             let lists = matches!(&asked[..], "list" | "ports");
-            s.asked.push(asked);
+            s.asked.push(asked.clone());
             wake.notify_all();
+            let is = |one: Option<&str>| one == Some(&asked);
+            if let Some((from, to)) = s.hangs_up {
+                s.hanging_up |= asked == from;
+                match asked == to {
+                    true => s.hangs_up = None,
+                    false if s.hanging_up => return None,
+                    false => {}
+                }
+            }
             let mut s = wake
-                .wait_while(s, |s| s.mute || (s.held && !lists))
+                .wait_while(s, |s| s.mute || (s.held && !lists) || is(s.stops_before))
                 .unwrap();
+            if is(s.refuses) {
+                return Some(DaemonMsg::Error("not now".into()));
+            }
             match msg {
                 ClientMsg::AddForward { pane_id, rule } => {
                     s.last_id += 1;
@@ -1691,7 +1764,9 @@ mod forward_request_tests {
                 std::thread::sleep(TOO_LONG);
                 return None;
             }
-            Some(DaemonMsg::ForwardList(s.forwards.clone()))
+            let answer = DaemonMsg::ForwardList(s.forwards.clone());
+            drop(wake.wait_while(s, |s| is(s.stops_after)).unwrap());
+            Some(answer)
         }
 
         /// Until it was asked to do `what`.
@@ -1703,6 +1778,28 @@ mod forward_request_tests {
                 vcx.run_until_parked();
             }
         }
+    }
+
+    /// What a pane would ask for where a workspace asks for this.
+    fn pane_request(req: WorkspaceRequest) -> Option<ClientMsg> {
+        let pane_id = req.view_pane;
+        Some(match req.op {
+            WorkspaceOp::ListForwards => ClientMsg::ListForwards { pane_id },
+            WorkspaceOp::AddForward { rule } => ClientMsg::AddForward { pane_id, rule },
+            WorkspaceOp::RemoveForward { forward_id } => ClientMsg::RemoveForward {
+                pane_id,
+                forward_id,
+            },
+            WorkspaceOp::SetForwardEnabled {
+                forward_id,
+                enabled,
+            } => ClientMsg::SetForwardEnabled {
+                pane_id,
+                forward_id,
+                enabled,
+            },
+            _ => return None,
+        })
     }
 
     fn forward(id: u64, port: u16) -> ManagedForward {
@@ -1723,33 +1820,52 @@ mod forward_request_tests {
     type Click = fn(&mut Tty7App, &mut gpui::Window, &mut Context<Tty7App>);
 
     /// Each of the clicks that ask the session for something returns while the
-    /// session keeps its answer to itself.
+    /// session keeps its answer to itself. What each has asked for in the end
+    /// stands next to it.
     #[gpui::test]
     fn no_click_waits_for_the_session(cx: &mut TestAppContext) {
         let session = FarSession::with(&[forward(1, 8080)]);
-        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
-        let clicks: [(&str, Click); 5] = [
-            ("switching one off", |app, _, cx| {
-                app.set_managed_forward_enabled(1, 1, false, cx)
-            }),
-            ("removing one", |app, _, cx| {
-                app.remove_managed_forward(1, 1, cx)
-            }),
-            ("opening the form", |app, window, cx| {
-                app.toggle_managed_forward_form(1, window, cx)
-            }),
-            ("adding one", |app, window, cx| {
-                fill(app, "9000", window, cx);
-                app.add_managed_forward(1, cx)
-            }),
-            ("editing one", |app, window, cx| {
-                app.edit_managed_forward(forward(1, 8080), window, cx);
-                app.add_managed_forward(1, cx)
-            }),
+        let clicks: [(&str, Click, &str); 5] = [
+            (
+                "switching one off",
+                |app, _, cx| app.set_managed_forward_enabled(1, 1, false, cx),
+                "off 1",
+            ),
+            (
+                "removing one",
+                |app, _, cx| app.remove_managed_forward(1, 1, cx),
+                "remove 1",
+            ),
+            (
+                "opening the form",
+                |app, window, cx| app.toggle_managed_forward_form(1, window, cx),
+                "list",
+            ),
+            (
+                "adding one",
+                |app, window, cx| {
+                    fill(app, "9000", window, cx);
+                    app.add_managed_forward(1, cx)
+                },
+                "add 9000",
+            ),
+            (
+                "editing one",
+                |app, window, cx| {
+                    app.edit_managed_forward(forward(1, 8080), window, cx);
+                    app.add_managed_forward(1, cx)
+                },
+                "remove 1",
+            ),
         ];
         let mut held_up = Vec::new();
-        for (what, click) in clicks {
-            session.set(|s| s.mute = true);
+        for (what, click, asks) in clicks {
+            let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+            session.set(|s| {
+                s.mute = true;
+                s.held = true;
+                s.asked.clear();
+            });
             // A window that waits is let go after a while, for the test to say
             // so and not to hang. That is before any of the requests gives up.
             let (done, waiting) = std::sync::mpsc::channel::<()>();
@@ -1771,6 +1887,9 @@ mod forward_request_tests {
             if watch.join().unwrap() {
                 held_up.push(what);
             }
+            // The list some of them ask for first is not all they want.
+            session.set(|s| s.mute = false);
+            session.wait_until_asked(asks, &mut vcx);
         }
         assert!(held_up.is_empty(), "the window waited: {held_up:?}");
     }
@@ -2179,6 +2298,241 @@ mod forward_request_tests {
             app.read_with(&vcx, |app, _| drawn(app)),
             [(9000, true, None), (9001, true, None)]
         );
+    }
+
+    /// The same when the session is gone for a moment, and says neither whether
+    /// the new rule came up nor what there is. It is back by the time it is
+    /// asked for the old one.
+    #[gpui::test]
+    fn an_edit_that_nobody_answers_puts_the_old_rule_back(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.hangs_up = Some(("add 9001", "add 8080")));
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.edit_managed_forward(forward(1, 8080), window, cx);
+            fill(app, "9001", window, cx);
+            app.add_managed_forward(1, cx);
+        });
+        until("it is given up", &app, &mut vcx, nothing_is_out);
+        app.read_with(&vcx, |app, _| {
+            assert_eq!(drawn(app), [(8080, true, None)]);
+            let panel = &app.loopback_panel;
+            let editing = panel.mf_editing.as_ref();
+            assert_eq!(editing.map(|f| (f.id, f.bind_port)), Some((2, 8080)));
+            let error = panel.mf_error.as_deref();
+            assert_eq!(error, Some(t(L10nKey::ForwardUnanswered)));
+        });
+    }
+
+    /// Two are removed one after the other. The first is answered last, with
+    /// what there was before the second had gone.
+    #[gpui::test]
+    fn an_answer_that_was_overtaken_does_not_bring_a_forward_back(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080), forward(2, 9090)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.stops_after = Some("remove 1"));
+        app.update(&mut vcx, |app, cx| app.remove_managed_forward(1, 1, cx));
+        until("the first is made", &app, &mut vcx, |_| {
+            session.0.0.lock().unwrap().forwards.len() == 1
+        });
+        app.update(&mut vcx, |app, cx| app.remove_managed_forward(1, 2, cx));
+        until("the second is answered", &app, &mut vcx, |app| {
+            app.loopback_panel.requests.about(2).is_none()
+        });
+        session.set(|s| s.stops_after = None);
+        until("the first is answered", &app, &mut vcx, nothing_is_out);
+        assert_eq!(app.read_with(&vcx, |app, _| drawn(app)), []);
+    }
+
+    /// Which of two answers is the later one cannot be told, so the session is
+    /// asked again. No time goes by here for the panel to do so by itself.
+    #[gpui::test]
+    fn answers_that_cross_are_followed_by_a_question(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080), forward(2, 9090)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.stops_before = Some("remove 2"));
+        app.update(&mut vcx, |app, cx| {
+            app.remove_managed_forward(1, 1, cx);
+            app.remove_managed_forward(1, 2, cx);
+        });
+        session.wait_until_asked("remove 2", &mut vcx);
+        let deadline = Instant::now() + TOO_LONG;
+        for (freed, left) in [(Some("remove 2"), 1), (None, 0)] {
+            session.set(|s| s.stops_before = freed);
+            while app.read_with(&vcx, |app, _| {
+                app.loopback_panel.managed.len() > left
+                    || app.loopback_panel.requests.list.len() > left
+            }) {
+                assert!(Instant::now() < deadline, "{left} are left in the end");
+                std::thread::sleep(Duration::from_millis(5));
+                vcx.run_until_parked();
+            }
+        }
+    }
+
+    /// A form that was closed with its rule under way, and filled in again.
+    #[gpui::test]
+    fn the_same_rule_is_not_asked_for_twice(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            fill(app, "9000", window, cx);
+            app.add_managed_forward(1, cx);
+            app.close_managed_forward_form(window, cx);
+            fill(app, "9000", window, cx);
+            assert!(!app.forward_form_waits());
+            app.add_managed_forward(1, cx);
+            assert!(app.forward_form_waits(), "for the one that is out");
+        });
+        session.wait_until_asked("add 9000", &mut vcx);
+        session.set(|s| s.held = false);
+        until("it is up", &app, &mut vcx, nothing_is_out);
+        app.read_with(&vcx, |app, _| {
+            assert_eq!(drawn(app), [(9000, true, None)]);
+            assert_eq!(app.loopback_panel.form_pane_id, None);
+        });
+        let asked = session.asked();
+        assert_eq!(asked.iter().filter(|a| *a == "add 9000").count(), 1);
+    }
+
+    /// Only the same rule for the same forwards, and in the same one's place.
+    #[test]
+    fn another_rule_is_another_request() {
+        let owner = ForwardOwnerKey::Pane(1);
+        let rule = rule_of(&forward(0, 9000));
+        let mut requests = ForwardRequests::default();
+        let wanted = |replaces| Wanted::Rule {
+            rule: rule.clone(),
+            replaces,
+            any_port: false,
+        };
+        let id = requests.send(owner, 1, wanted(None));
+        assert_eq!(requests.asks_for(owner, &rule, None), Some(id));
+        let named = SshForwardRule {
+            description: Some("the staging box".into()),
+            ..rule.clone()
+        };
+        assert_eq!(requests.asks_for(owner, &named, None), None);
+        let old = forward(1, 8080);
+        assert_eq!(requests.asks_for(owner, &rule, Some(&old)), None);
+        let elsewhere = ForwardOwnerKey::Pane(2);
+        assert_eq!(requests.asks_for(elsewhere, &rule, None), None);
+        requests.list[0].progress = Progress::Failed("no".into());
+        assert_eq!(requests.asks_for(owner, &rule, None), None);
+
+        // Two that differ in nothing but that, put up at once.
+        let mut mine = forward(2, 9000);
+        mine.description = named.description.clone();
+        let list = [forward(1, 9000), mine];
+        let added = added_forward(&named, &[], &list).map(|f| f.id);
+        assert_eq!(added, Some(2));
+    }
+
+    #[gpui::test]
+    fn a_form_that_waits_keeps_its_kind(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            fill(app, "9000", window, cx);
+            app.set_managed_forward_kind(SshForwardKind::Remote, cx);
+            app.add_managed_forward(1, cx);
+            app.set_managed_forward_kind(SshForwardKind::Dynamic, cx);
+            assert_eq!(app.loopback_panel.mf_kind, SshForwardKind::Remote);
+            app.close_managed_forward_form(window, cx);
+            app.set_managed_forward_kind(SshForwardKind::Dynamic, cx);
+            assert_eq!(app.loopback_panel.mf_kind, SshForwardKind::Dynamic);
+        });
+    }
+
+    /// A workspace's forwards are asked for elsewhere, and for no longer.
+    #[test]
+    fn a_workspace_waits_as_long_as_a_pane() {
+        use crate::core::session::{RemoteTarget, WorkspaceId};
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let target = RemoteTarget::Direct {
+            user: "me".into(),
+            host: "box".into(),
+            port: 22,
+        };
+        let spec = r#"{"host":"box","port":22,"user":"me","auth_mode":"auto"}"#;
+        let spec = serde_json::from_str(spec).unwrap();
+        let workspace = crate::terminal::PaneWorkspace {
+            workspace: WorkspaceId::new(),
+            target,
+            spec: Ok(Box::new(spec)),
+            label: None,
+            resize_echo: false,
+            size_lease: false,
+        };
+        let route = ForwardRoute::new(1, Some(workspace));
+        assert_eq!(route.try_list(), Some(vec![forward(1, 8080)]));
+        assert_eq!(route.set_enabled(1, false).unwrap().len(), 1);
+        assert_eq!(route.add(rule_of(&forward(0, 9000))).unwrap().len(), 2);
+        assert_eq!(route.remove(1).unwrap().len(), 1);
+
+        session.set(|s| s.mute = true);
+        let asks: [fn(&ForwardRoute) -> bool; 4] = [
+            |route| route.try_list().is_some(),
+            |route| route.set_enabled(2, false).is_ok(),
+            |route| route.add(rule_of(&forward(0, 9001))).is_ok(),
+            |route| route.remove(2).is_ok(),
+        ];
+        let begun = Instant::now();
+        std::thread::scope(|all| {
+            for ask in asks {
+                let route = &route;
+                all.spawn(move || assert!(!ask(route), "nobody has answered"));
+            }
+        });
+        assert!(begun.elapsed() < TOO_LONG, "{:?}", begun.elapsed());
+    }
+
+    /// A forward that could not be removed is still where its port comes out:
+    /// what the port's row says is what it opens. Not while it is on its way
+    /// out.
+    #[gpui::test]
+    fn a_port_opens_where_its_row_says(cx: &mut TestAppContext) {
+        let mut here = forward(1, 53000);
+        here.target_host = "localhost".into();
+        here.target_port = 3000;
+        let session = FarSession::with(&[here]);
+        session.set(|s| s.ports = vec![3000]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        let says = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.debug_bounds("panel-port-3000-is-53000").is_some()
+        };
+        let open = |app: &mut Tty7App, cx: &mut Context<Tty7App>| {
+            app.open_pane_port(3000, "localhost", "box:3000".into(), cx)
+        };
+        until("the port is listed", &app, &mut vcx, |app| {
+            let procs = app.right_panel.procs.as_ref();
+            procs.is_some_and(|p| !p.ports.is_empty())
+        });
+        assert!(says(&mut vcx));
+
+        session.set(|s| s.stops_before = Some("remove 1"));
+        app.update(&mut vcx, |app, cx| app.remove_managed_forward(1, 1, cx));
+        a_while_later(&mut vcx);
+        assert!(!says(&mut vcx), "it is on its way out");
+        app.update(&mut vcx, |app, cx| open(app, cx));
+        session.wait_until_asked("watched 3000", &mut vcx);
+        assert_eq!(vcx.opened_url(), None);
+
+        session.set(|s| {
+            s.refuses = Some("remove 1");
+            s.stops_before = None;
+        });
+        until("it is refused", &app, &mut vcx, nothing_is_out);
+        assert_eq!(
+            app.read_with(&vcx, |app, _| drawn(app)),
+            [(53000, true, failed("not now"))]
+        );
+        assert!(says(&mut vcx));
+        app.update(&mut vcx, |app, cx| open(app, cx));
+        assert_eq!(vcx.opened_url().as_deref(), Some("http://127.0.0.1:53000"));
     }
 
     /// The port watch looks at the same port while it is being forwarded by

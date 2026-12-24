@@ -1519,11 +1519,7 @@ impl Tty7App {
             .procs(Some(pane_id))
             .map(|p| (p.ports.clone(), p.probe.clone()))
             .unwrap_or_default();
-        let forwards = self.loopback_panel.requests.rows(
-            self.forward_route(pane_id, cx).owner_key(),
-            pane_id,
-            &self.loopback_panel.managed,
-        );
+        let forwards = self.forward_rows(pane_id, cx);
         let form_open = self.loopback_panel.form_pane_id == Some(pane_id);
         // A pane that cannot hold a forward and is serving nothing has no
         // section: the heading alone would be an empty promise.
@@ -1546,18 +1542,16 @@ impl Tty7App {
         let mut paired: Vec<u64> = Vec::new();
 
         for (i, p) in ports.iter().enumerate() {
+            let row = forwards.iter().find(|row| row.brings_here(p.port));
             // One there is something to say of has a row of its own to say it.
-            let forward = forwards
-                .iter()
-                .find(|row| row.note.is_none() && forwards_port(&row.forward, p.port))
-                .map(|row| &row.forward);
+            let forward = row.filter(|row| row.note.is_none()).map(|r| &r.forward);
             if let Some(f) = forward {
                 paired.push(f.id);
             }
             // What a click and a copy are about: the address that works from
             // here. Once a forward exists that is the local end of it, not the
             // far side's own spelling of the port.
-            let here = forward.map(|f| f.bind_port);
+            let here = row.map(|row| row.forward.bind_port);
             let authority = here
                 .map(|local| format!("127.0.0.1:{local}"))
                 .unwrap_or_else(|| p.authority());
@@ -1672,6 +1666,7 @@ impl Tty7App {
                     // that differs.
                     .children(here.map(|local| {
                         div()
+                            .debug_selector(|| format!("panel-port-{}-is-{local}", p.port))
                             .flex_none()
                             .text_size(rems(META_MONO))
                             .font_family(mono.clone())
@@ -1769,13 +1764,12 @@ impl Tty7App {
             PortRoute::Blocked => {}
             PortRoute::Direct => cx.open_url(&format!("http://{direct_authority}")),
             PortRoute::Forward => {
-                if let Some(f) = self
-                    .loopback_panel
-                    .managed
-                    .iter()
-                    .find(|m| forwards_port(m, port))
-                {
-                    cx.open_url(&format!("http://127.0.0.1:{}", f.bind_port));
+                // The one the port's row names.
+                let rows = (self.right_panel.procs_pane)
+                    .map(|pane_id| self.forward_rows(pane_id, cx))
+                    .unwrap_or_default();
+                if let Some(row) = rows.iter().find(|row| row.brings_here(port)) {
+                    cx.open_url(&format!("http://127.0.0.1:{}", row.forward.bind_port));
                     return;
                 }
                 let Some(route) = self.right_panel.procs_forwards.clone() else {
