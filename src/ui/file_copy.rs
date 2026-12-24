@@ -346,9 +346,12 @@ fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Resu
         regular_file::refuse_special(src, &meta)?;
         return copy_file(host, src, dest, meta.len());
     }
-    let made = host.create_dir(dest, true);
+    if let Err(e) = host.create_dir(dest, true) {
+        // One that cannot be read has something in it, for all that is known.
+        let more = std::fs::read_dir(src).map_or(true, |mut left| left.next().is_some());
+        return Err(stopped(e, more));
+    }
     let mut left = std::fs::read_dir(src)?.peekable();
-    made.map_err(|e| stopped(e, left.peek().is_some()))?;
     while let Some(entry) = left.next() {
         let entry = entry?;
         let name = entry.file_name();
@@ -1009,6 +1012,27 @@ mod unanswered_tests {
         std::fs::create_dir(drop.into.path().join("folder")).unwrap();
         drop.machine.stay_silent("write", 0, Silent::Made);
         let report = drop.copy("folder");
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.left, [maybe_left(".tty7-partial-folder")]);
+    }
+
+    /// That a folder cannot be read is not what went wrong first.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_got_no_answer_and_cannot_be_read_may_have_left_something() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let drop = Drop::new(true);
+        folder(&drop, &["a"]);
+        std::fs::create_dir(drop.into.path().join("folder")).unwrap();
+        let from = drop.from.path().join("folder");
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&from, mode).unwrap();
+        };
+        allow(0o311);
+        drop.machine.stay_silent("create_dir", 0, Silent::Made);
+        let report = drop.copy("folder");
+        allow(0o755);
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.left, [maybe_left(".tty7-partial-folder")]);
     }

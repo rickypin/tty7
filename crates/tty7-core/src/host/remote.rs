@@ -2419,13 +2419,16 @@ mod tests {
                 times,
                 |sock| sock,
                 |mut sock| {
-                    while let Ok(ControlClientMsg::Request { req_id, .. }) =
-                        ControlClientMsg::read(&mut sock)
-                    {
+                    while let Ok(msg) = ControlClientMsg::read(&mut sock) {
+                        // Or that nobody waits any more, when this was slow.
+                        let ControlClientMsg::Request { req_id, .. } = msg else {
+                            continue;
+                        };
                         let reply = ControlReply::Ok(ReplyOk::Pong);
-                        ControlServerMsg::Response { req_id, reply }
-                            .encode(&mut sock)
-                            .unwrap();
+                        let reply = ControlServerMsg::Response { req_id, reply };
+                        if reply.encode(&mut sock).is_err() {
+                            break;
+                        }
                     }
                 },
             );
