@@ -84,7 +84,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsCopySshCommand => "Copy ssh command",
         L10nKey::SettingsStoredInTty7 => "Stored in tty7 settings",
-        L10nKey::SettingsClickAgainToRemove => "Click again to remove",
         L10nKey::SettingsRemoveHost => "Remove host",
         L10nKey::SettingsEditHost => "Edit",
         L10nKey::SettingsLive => "Connected",
@@ -415,14 +414,21 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{count} other host profiles use {endpoint} as well, so those connections will have to enter the password again too."
         }
         L10nKey::SettingsForgotPasswordFor => "Forgot saved password for {endpoint}",
+        L10nKey::SettingsRemoveHostTitle => "Remove \"{name}\"?",
         L10nKey::SettingsDeleteProfileBody => {
-            "The password saved for it goes too, unless another connection still uses the same address."
+            "The password saved for {endpoint} is deleted from the system keychain."
+        }
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "The passphrases saved for these keys are deleted from the system keychain: {keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "{count} saved remote workspace entries point at {endpoint} and go with it. The sessions on the remote machine keep running — connect with a new profile and they reappear in the workspace list."
         }
         L10nKey::SettingsCouldntForgetPassword => {
             "Could not forget the saved password for {endpoint}: {error}"
+        }
+        L10nKey::SettingsCouldntForgetPassphrase => {
+            "Could not forget the saved passphrase for {key}: {error}"
         }
         L10nKey::SettingsSecurity => "Security",
         L10nKey::SettingsSecurityIntro => "Any host can override these under its Advanced.",

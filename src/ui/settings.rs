@@ -19,8 +19,10 @@ use crate::core::config::{
     WindowBackdrop,
 };
 use crate::core::keychain::{
-    CredentialRef, CredentialStore as _, OsCredentialStore, key_account_from_contents,
+    CredentialRef, CredentialResult, CredentialStore as _, OsCredentialStore,
+    key_account_from_contents,
 };
+use crate::core::session::WorkspaceId;
 use crate::core::ssh_profile::{
     Algorithms, AuthMode, ForwardKind, ForwardRule, HostPort, SshProfile,
 };
@@ -1318,9 +1320,6 @@ pub(crate) struct SettingsState {
     pub(crate) ssh_open: Option<Uuid>,
     /// Every host, grouped by where it is defined, rather than the recent few.
     pub(crate) ssh_show_all: bool,
-    /// Remove was pressed once on the host being edited; the second press
-    /// removes it.
-    pub(crate) ssh_confirm_remove: bool,
     /// The host whose ssh command was just copied, for the moment the button
     /// says so.
     pub(crate) ssh_copied: Option<Uuid>,
@@ -1413,6 +1412,13 @@ fn ssh_row_matches(p: &SshProfile, query: &str) -> bool {
     hit(&p.name) || hit(&p.host) || hit(&p.user) || hit(&p.port.to_string())
 }
 
+/// The login a profile's password is saved for. By the user it logs in as, as
+/// the keychain has it: left blank, that is this machine's.
+fn password_endpoint(profile: &SshProfile) -> (String, &str, u16) {
+    let user = crate::core::ssh_profile::login_user(&profile.user);
+    (user, &profile.host, profile.port)
+}
+
 /// How many *other* profiles reach the same `user@host:port` as this one.
 ///
 /// The keychain is keyed by the endpoint, not by the profile, so two hosts that
@@ -1428,9 +1434,7 @@ fn profiles_sharing_endpoint(cfg: &Config, id: Uuid) -> usize {
     };
     cfg.ssh_profiles
         .iter()
-        .filter(|p| {
-            p.id != id && (&p.user, &p.host, p.port) == (&profile.user, &profile.host, profile.port)
-        })
+        .filter(|p| p.id != id && password_endpoint(p) == password_endpoint(profile))
         .count()
 }
 
@@ -1791,6 +1795,154 @@ fn hosts_through(id: Uuid, profiles: &[SshProfile]) -> Vec<&SshProfile> {
         found.push(next);
     }
     found
+}
+
+/// The keys a connection to `profile` offers: with none named, the `~/.ssh`
+/// defaults.
+fn keys_used_by(profile: &SshProfile) -> Vec<String> {
+    match profile.identity_files.is_empty() {
+        true => crate::core::ssh_profile::default_identity_candidates(),
+        false => profile.expanded_identity_files(),
+    }
+}
+
+/// What removing a host does besides taking it off the list. Its confirmation
+/// says all of this, and nothing that stays.
+struct HostRemoval {
+    profile: SshProfile,
+    /// Whether a password is saved for its login, and no other host has that.
+    password: bool,
+    /// The keys only it uses that have a passphrase saved: the account that is
+    /// under, and the key as the host has it.
+    passphrases: Vec<(String, String)>,
+    /// The remote workspace entries that connect through it.
+    workspaces: Vec<WorkspaceId>,
+    /// The hosts that will not connect without it.
+    stranded: Vec<String>,
+}
+
+impl HostRemoval {
+    /// `None` for a host that is not saved.
+    fn of(id: Uuid, cx: &mut App) -> Option<Self> {
+        let workspaces = crate::ui::windows::cascade_for_profile(cx, id);
+        let cfg = cx.global::<Config>();
+        let (mine, others): (Vec<_>, Vec<_>) = cfg.ssh_profiles.iter().partition(|p| p.id == id);
+        let profile = (*mine.first()?).clone();
+        // One that cannot be read is not promised to be deleted, nor deleted.
+        let saved = |found: CredentialResult<Option<String>>| {
+            found.unwrap_or_else(|e| {
+                log::warn!("could not look up what is saved for a host: {e}");
+                None
+            })
+        };
+
+        let (user, host, port) = password_endpoint(&profile);
+        let password = profiles_sharing_endpoint(cfg, id) == 0
+            && saved(OsCredentialStore.password_for(&user, host, port)).is_some();
+
+        // A passphrase is filed by the key's contents, so that is also how to
+        // tell that another host uses the key, by whatever path.
+        let account = |path: &String| {
+            let bytes = std::fs::read(path).ok()?;
+            Some(key_account_from_contents(&bytes))
+        };
+        let mut passphrases: Vec<(String, String)> = Vec::new();
+        for (key, path) in
+            std::iter::zip(&profile.identity_files, profile.expanded_identity_files())
+        {
+            if let Some(account) = account(&path)
+                && !passphrases.iter().any(|(seen, _)| *seen == account)
+                && saved(OsCredentialStore.passphrase_for_key(&account)).is_some()
+            {
+                passphrases.push((account, key.clone()));
+            }
+        }
+        if !passphrases.is_empty() {
+            let used: Vec<String> = others
+                .iter()
+                .flat_map(|p| keys_used_by(p))
+                .filter_map(|path| account(&path))
+                .collect();
+            passphrases.retain(|(account, _)| !used.contains(account));
+        }
+
+        let stranded = hosts_through(id, &cfg.ssh_profiles);
+        Some(Self {
+            password,
+            passphrases,
+            workspaces,
+            stranded: stranded.into_iter().map(SshProfile::title).collect(),
+            profile,
+        })
+    }
+
+    /// The login the password is saved for, as the user knows it.
+    fn endpoint(&self) -> String {
+        let mut profile = self.profile.clone();
+        profile.user = password_endpoint(&self.profile).0;
+        tty7_core::core::session::RouteSnapshot::of_profile(&profile).endpoint()
+    }
+
+    /// Whether this names something `shown` did not, or the host itself is not
+    /// what it was then.
+    fn has_more_than(&self, shown: &Self) -> bool {
+        fn any_new<T: PartialEq>(now: &[T], shown: &[T]) -> bool {
+            now.iter().any(|item| !shown.contains(item))
+        }
+        self.profile != shown.profile
+            || self.password && !shown.password
+            || any_new(&self.passphrases, &shown.passphrases)
+            || any_new(&self.workspaces, &shown.workspaces)
+            || any_new(&self.stranded, &shown.stranded)
+    }
+
+    fn detail(&self) -> String {
+        /// The dialog does not scroll, and its buttons come last. With this
+        /// many of each they are in sight in the settings window as it opens;
+        /// the rest is a number.
+        const LISTED: usize = 2;
+        fn list<'a>(all: impl ExactSizeIterator<Item = &'a String>) -> String {
+            let rest = all.len().saturating_sub(LISTED);
+            let mut listed: Vec<String> = all.take(LISTED).cloned().collect();
+            if rest > 0 {
+                listed.push(t_fmt(
+                    L10nKey::SettingsImportMoreOptions,
+                    &[("count", &rest.to_string())],
+                ));
+            }
+            listed.join(", ")
+        }
+
+        let mut lines: Vec<String> = Vec::new();
+        let endpoint = self.endpoint();
+        if self.password {
+            lines.push(t_fmt(
+                L10nKey::SettingsDeleteProfileBody,
+                &[("endpoint", &endpoint)],
+            ));
+        }
+        if !self.passphrases.is_empty() {
+            let keys = list(self.passphrases.iter().map(|(_, key)| key));
+            lines.push(t_fmt(
+                L10nKey::SettingsDeleteProfilePassphrases,
+                &[("keys", &keys)],
+            ));
+        }
+        if !self.workspaces.is_empty() {
+            lines.push(t_plural(
+                L10nKey::SettingsDeleteProfileCascade,
+                self.workspaces.len(),
+                &[("endpoint", &endpoint)],
+            ));
+        }
+        if !self.stranded.is_empty() {
+            lines.push(t_fmt(
+                L10nKey::SettingsRemoveHostStrands,
+                &[("hosts", &list(self.stranded.iter()))],
+            ));
+        }
+        lines.join("\n\n")
+    }
 }
 
 /// The SSH profile form as plain text, lifted out of the `InputState` entities
@@ -2532,7 +2684,6 @@ impl Tty7App {
             .any(|p| p.id == editing);
         if let Some(s) = self.active_settings_mut() {
             s.ssh_form = Some(form);
-            s.ssh_confirm_remove = false;
             // A saved host edits in its own row; a new one gets a row of its
             // own at the top, so nothing else is shown opened.
             s.ssh_open = known.then_some(editing);
@@ -2655,7 +2806,6 @@ impl Tty7App {
     pub(crate) fn cancel_ssh_form(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = self.active_settings_mut() {
             s.ssh_form = None;
-            s.ssh_confirm_remove = false;
         }
         cx.notify();
     }
@@ -2679,10 +2829,11 @@ impl Tty7App {
         let typed = form.password.read(cx).value().to_string();
         let typed_passphrase = form.passphrase.read(cx).value().to_string();
         let (old_user, old_host, old_port) = form.loaded_endpoint.clone();
+        let old_user = crate::core::ssh_profile::login_user(&old_user);
         let was = form.loaded_password.clone();
         let was_passphrase = form.loaded_passphrase.clone();
-        let moved = (old_user.as_str(), old_host.as_str(), old_port)
-            != (profile.user.as_str(), profile.host.as_str(), profile.port);
+        let (user, host, port) = password_endpoint(profile);
+        let moved = (old_user.as_str(), old_host.as_str(), old_port) != (user.as_str(), host, port);
 
         let mut failures: Vec<String> = Vec::new();
         let endpoint = |u: &str, h: &str, p: u16| format!("{u}@{h}:{p}");
@@ -2690,10 +2841,14 @@ impl Tty7App {
 
         // The entry the form read from, once it is no longer the entry the
         // form would write to. Left alone when another profile still dials the
-        // same address — the keychain accounts by endpoint, not by profile.
+        // address this one moved away from — the keychain accounts by endpoint,
+        // not by profile. A field cleared in place is the user forgetting that
+        // login's password, whichever of its hosts they do it in, the same as
+        // typing a new one there changes it for all of them.
         let stranded = plan.drop_old && !old_host.trim().is_empty();
         if stranded
-            && !self.endpoint_still_in_use(&old_user, &old_host, old_port, profile.id, cx)
+            && (!moved
+                || !self.endpoint_still_in_use(&old_user, &old_host, old_port, profile.id, cx))
             && let Err(e) = OsCredentialStore.delete_password(&old_user, &old_host, old_port)
         {
             failures.push(t_fmt(
@@ -2705,17 +2860,13 @@ impl Tty7App {
             ));
         }
         if plan.store
-            && !profile.host.trim().is_empty()
-            && let Err(e) =
-                OsCredentialStore.set_password(&profile.user, &profile.host, profile.port, &typed)
+            && !host.trim().is_empty()
+            && let Err(e) = OsCredentialStore.set_password(&user, host, port, &typed)
         {
             failures.push(t_fmt(
                 L10nKey::SettingsCouldntSavePassword,
                 &[
-                    (
-                        "endpoint",
-                        &endpoint(&profile.user, &profile.host, profile.port),
-                    ),
+                    ("endpoint", &endpoint(&user, host, port)),
                     ("error", &e.to_string()),
                 ],
             ));
@@ -2796,7 +2947,7 @@ impl Tty7App {
         cx.global::<Config>()
             .ssh_profiles
             .iter()
-            .any(|p| p.id != except && p.user == user && p.host == host && p.port == port)
+            .any(|p| p.id != except && password_endpoint(p) == (user.to_string(), host, port))
     }
 
     /// Whether the SSH profile form on screen holds edits that were never
@@ -2842,62 +2993,84 @@ impl Tty7App {
         }
     }
 
-    fn delete_profile_confirmed(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask before removing a host, naming what goes with it.
+    fn remove_host(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_hosts(window, cx) {
+            return;
+        }
+        let Some(removal) = HostRemoval::of(id, cx) else {
+            return;
+        };
+        let detail = removal.detail();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &t_fmt(
+                L10nKey::SettingsRemoveHostTitle,
+                &[("name", &removal.profile.title())],
+            ),
+            (!detail.is_empty()).then_some(detail.as_str()),
+            &crate::ui::confirm_answers(t(L10nKey::SettingsRemoveHost), t(L10nKey::Cancel)),
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(0) = answer.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remove_host_confirmed(&removal, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// `shown` is what the user agreed to. It is worked out again, because the
+    /// question can have been up for a while: what has gone since, or is used
+    /// by another host now, is left alone, and what has come is asked about.
+    fn remove_host_confirmed(
+        &mut self,
+        shown: &HostRemoval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Before the keychain and the workspaces let go of a host that stays.
         if !self.can_change_hosts(window, cx) {
             return;
         }
-        // "Forget password" lives on the menu that is about to stop existing,
-        // so deleting the profile used to strand its keychain entry with no UI
-        // left to remove it. Only let go of the secret when nothing else on the
-        // list still points at the same endpoint.
-        let cfg = cx.global::<Config>();
-        let endpoint = cfg
-            .ssh_profiles
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| (p.user.clone(), p.host.clone(), p.port));
-        let shared = profiles_sharing_endpoint(cfg, id) > 0;
-        if let Some((user, host, port)) = endpoint.filter(|_| !shared) {
-            use crate::core::keychain::{CredentialStore, OsCredentialStore};
-            let _ = OsCredentialStore.delete_password(&user, &host, port);
+        let id = shown.profile.id;
+        let Some(removal) = HostRemoval::of(id, cx) else {
+            return;
+        };
+        if removal.has_more_than(shown) {
+            return self.remove_host(id, window, cx);
         }
-        // The same argument for the key passphrases this profile taught the
-        // app about: the comment above says "the secret", but until now only
-        // the password was let go of, so a deleted profile stranded its
-        // passphrase entries with no UI left to reach them. A key is only
-        // forgotten when no surviving profile still lists it.
-        use crate::core::keychain::{CredentialStore as _, OsCredentialStore};
-        let mine = cfg
-            .ssh_profiles
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.expanded_identity_files())
-            .unwrap_or_default();
-        let kept: std::collections::HashSet<String> = cfg
-            .ssh_profiles
-            .iter()
-            .filter(|p| p.id != id)
-            .flat_map(|p| p.expanded_identity_files())
-            .collect();
-        for path in mine.iter().filter(|p| !kept.contains(*p)) {
-            // Keyed by the key file's contents, so a key already gone from
-            // disk cannot be looked up — and has no live passphrase to leak.
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            let account = crate::core::keychain::key_account_from_contents(&bytes);
-            let _ = OsCredentialStore.delete_key_passphrase(&account);
+
+        // The host's form is where its password and passphrases are edited, so
+        // they go with it rather than stay behind with nothing to reach them.
+        let mut failures: Vec<String> = Vec::new();
+        if removal.password {
+            let (user, host, port) = password_endpoint(&removal.profile);
+            if let Err(e) = OsCredentialStore.delete_password(&user, host, port) {
+                failures.push(t_fmt(
+                    L10nKey::SettingsCouldntForgetPassword,
+                    &[("endpoint", &removal.endpoint()), ("error", &e.to_string())],
+                ));
+            }
+        }
+        for (account, key) in &removal.passphrases {
+            if let Err(e) = OsCredentialStore.delete_key_passphrase(account) {
+                failures.push(t_fmt(
+                    L10nKey::SettingsCouldntForgetPassphrase,
+                    &[("key", key), ("error", &e.to_string())],
+                ));
+            }
+        }
+        for line in failures {
+            window.push_notification(line, cx);
         }
 
         // Forget the entries that routed through this profile (#485) —
         // forgotten, not deleted: `forget_workspace` never sends
         // `WorkspaceRemove`, so the remote sessions keep running and a new
-        // profile to the same machine rediscovers them. Recomputed here
-        // rather than carried from the prompt: the set can only have shrunk
-        // (a new live link) while the dialog was up.
-        let cascade = crate::ui::windows::cascade_for_profile(cx, id);
-        for workspace in cascade {
+        // profile to the same machine rediscovers them.
+        for workspace in removal.workspaces {
             crate::ui::windows::forget_workspace(cx, workspace);
         }
         self.update_config(cx, |cfg| {
@@ -2911,7 +3084,6 @@ impl Tty7App {
             if s.ssh_open == Some(id) {
                 s.ssh_open = None;
             }
-            s.ssh_confirm_remove = false;
         }
         cx.notify();
     }
@@ -4292,13 +4464,13 @@ mod gpui_tests {
         );
     }
 
-    /// Removing a host others jump through names them before the second click.
+    /// Removing a host others jump through names them in its confirmation.
     /// After it they keep a jump host that is not there, which the page shows
     /// and an editor opened on one of them leaves as it is.
     #[gpui::test]
     fn removing_a_jump_host_names_the_hosts_behind_it(cx: &mut TestAppContext) {
         use crate::core::ssh_profile::SshProfile;
-        use crate::ui::i18n::{L10nKey, t};
+        use crate::ui::i18n::{L10nKey, t, t_fmt};
 
         let (app, mut vcx) = harness(cx);
         // Neither names an address, so opening an editor asks the keychain
@@ -4312,20 +4484,17 @@ mod gpui_tests {
                 cfg.ssh_profiles = vec![bastion.clone(), web.clone()]
             });
             app.ssh_form_load(&bastion, window, cx);
+            app.remove_host(bastion.id, window, cx);
         });
-        vcx.simulate_resize(size(px(1100.), px(900.)));
+        let (_, detail) = vcx.pending_prompt().expect("it is asked about");
+        assert_eq!(
+            detail,
+            t_fmt(L10nKey::SettingsRemoveHostStrands, &[("hosts", "web")])
+        );
+        vcx.simulate_prompt_answer(t(L10nKey::SettingsRemoveHost));
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("ssh-remove-stranded").is_none());
-
-        app.update_in(&mut vcx, |app, _, cx| {
-            app.active_settings_mut().unwrap().ssh_confirm_remove = true;
-            cx.notify();
-        });
-        vcx.run_until_parked();
-        assert!(vcx.debug_bounds("ssh-remove-stranded").is_some());
 
         app.update_in(&mut vcx, |app, window, cx| {
-            app.delete_profile_confirmed(bastion.id, window, cx);
             let saved = cx.global::<Config>().ssh_profiles.clone();
             assert_eq!(saved, [web.clone()], "web still says it has a jump");
             assert!(super::jump_is_missing(&saved[0], &saved));
@@ -4342,12 +4511,11 @@ mod gpui_tests {
         vcx.run_until_parked();
 
         // Removing a host nobody jumps through strands nobody.
-        app.update_in(&mut vcx, |app, _, cx| {
-            app.active_settings_mut().unwrap().ssh_confirm_remove = true;
-            cx.notify();
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.remove_host(web.id, window, cx)
         });
-        vcx.run_until_parked();
-        assert!(vcx.debug_bounds("ssh-remove-stranded").is_none());
+        let (_, detail) = vcx.pending_prompt().expect("it is asked about");
+        assert_eq!(detail, "");
     }
 
     #[gpui::test]
@@ -4785,6 +4953,589 @@ mod gpui_tests {
     }
 }
 
+/// The passwords and passphrases of saved hosts, through the ways the app has
+/// of saving, using and letting go of them.
+#[cfg(test)]
+mod host_secrets_tests {
+    use super::*;
+    use crate::core::keychain::{SERVICE_PASSWORD, another_user};
+    use crate::core::session::{RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceStore};
+    use crate::core::ssh_profile::login_user;
+    use crate::daemon::protocol::{AuthPromptKind, AuthResponse};
+    use crate::ui::app::test_window::harness;
+    use crate::ui::remote_connect::PendingAuth;
+    use crate::ui::ssh_prompt::PromptEndpoint;
+    use crate::ui::windows::WindowRegistry;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn host(name: &str, user: &str) -> SshProfile {
+        let mut profile = SshProfile::new(name);
+        profile.host = "build.example.com".into();
+        profile.user = user.into();
+        profile.auth = AuthMode::Password;
+        profile
+    }
+
+    fn window_with(
+        profiles: &[SshProfile],
+        cx: &mut TestAppContext,
+    ) -> (Entity<Tty7App>, VisualTestContext) {
+        let me = login_user("");
+        assert!(!me.is_empty(), "the environment names this machine's user");
+        let (app, mut vcx) = harness(cx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = profiles.to_vec();
+            app.open_settings_section(SettingsSection::Ssh, window, cx);
+        });
+        (app, vcx)
+    }
+
+    /// The password the next connection to `profile` is made with.
+    fn dialled_with(
+        profile: &SshProfile,
+        app: &Entity<Tty7App>,
+        vcx: &VisualTestContext,
+    ) -> Option<String> {
+        app.read_with(vcx, |app, cx| {
+            app.native_ssh_spec_for_profile(profile, cx)
+                .expect("nothing is in the way of it")
+                .password
+        })
+    }
+
+    /// The daemon asks for the password of `profile`, and gets `typed`.
+    /// `turned_down`: the connection was made with a saved one, in vain.
+    fn answer_the_sheet(
+        profile: &SshProfile,
+        typed: &str,
+        turned_down: bool,
+        remember: bool,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) {
+        let user = login_user(&profile.user);
+        let question = AuthPromptKind::Password {
+            user: user.clone(),
+            host: profile.host.clone(),
+        };
+        let (mut pending, rx, _asker) = PendingAuth::for_test(HostId(7), question);
+        pending.auto_supplied_password = turned_down;
+        pending.endpoint = Some(PromptEndpoint {
+            user,
+            host: profile.host.clone(),
+            port: profile.port,
+        });
+        app.update_in(vcx, |app, window, cx| {
+            app.raise_routed_auth(pending, window, cx);
+            if remember {
+                app.toggle_ssh_remember(cx);
+            }
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input(typed);
+        app.update_in(vcx, |app, window, cx| app.submit_ssh_prompt(window, cx));
+        vcx.run_until_parked();
+        assert_eq!(rx.try_recv(), Ok(AuthResponse::Secret(typed.into())));
+    }
+
+    /// Open `profile` in the editor, set one field and save. Returns what the
+    /// field had in it.
+    fn edit(
+        profile: &SshProfile,
+        field: fn(&SshProfileForm) -> &Entity<InputState>,
+        text: &str,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> String {
+        let was = app.update_in(vcx, |app, window, cx| {
+            app.ssh_form_load(profile, window, cx);
+            let form = app.active_settings().unwrap().ssh_form.as_ref().unwrap();
+            let field = field(form).clone();
+            let was = field.read(cx).value().to_string();
+            field.update(cx, |input, cx| {
+                input.set_value(text.to_string(), window, cx)
+            });
+            app.save_editing_profile(window, cx).expect("it is saved");
+            app.cancel_ssh_form(cx);
+            was
+        });
+        vcx.run_until_parked();
+        was
+    }
+
+    #[gpui::test]
+    fn a_password_remembered_at_the_prompt_is_used_with_no_user_in_the_host(
+        cx: &mut TestAppContext,
+    ) {
+        let web = host("web", "");
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        assert_eq!(dialled_with(&web, &app, &vcx), None);
+        answer_the_sheet(&web, "hunter2", false, true, &app, &mut vcx);
+        assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("hunter2"));
+
+        // And it is what the host's editor shows, and lets go of.
+        let shown = edit(&web, |form| &form.password, "", &app, &mut vcx);
+        assert_eq!(shown, "hunter2");
+        assert_eq!(dialled_with(&web, &app, &vcx), None);
+    }
+
+    /// A wrong one, saved in the editor by this version or an earlier one, is
+    /// gone once the user has answered the prompt it led to.
+    #[gpui::test]
+    fn a_password_saved_wrong_in_the_editor_is_forgotten_at_the_prompt(cx: &mut TestAppContext) {
+        let web = host("web", "");
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        for remember in [false, true] {
+            for earlier in [false, true] {
+                if earlier {
+                    let account = "@build.example.com:22";
+                    OsCredentialStore
+                        .set(SERVICE_PASSWORD, account, "wrong")
+                        .unwrap();
+                } else {
+                    edit(&web, |form| &form.password, "wrong", &app, &mut vcx);
+                }
+                assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("wrong"));
+                answer_the_sheet(&web, "right", true, remember, &app, &mut vcx);
+                let left = dialled_with(&web, &app, &vcx);
+                assert_eq!(left.as_deref(), remember.then_some("right"), "{earlier}");
+                OsCredentialStore
+                    .delete_password("", &web.host, web.port)
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The one way to forget a password without the server turning it down, so
+    /// it does also when another host has the same login: each of them edits
+    /// what they share.
+    #[gpui::test]
+    fn a_password_cleared_in_the_editor_is_forgotten_for_all_its_hosts(cx: &mut TestAppContext) {
+        let (web, spare) = (host("web", ""), host("spare", &login_user("")));
+        let (app, mut vcx) = window_with(&[web.clone(), spare.clone()], cx);
+        for (edited, other) in [(&web, &spare), (&spare, &web)] {
+            for account in [
+                "@build.example.com:22",
+                &format!("{}@build.example.com:22", spare.user),
+            ] {
+                OsCredentialStore
+                    .set(SERVICE_PASSWORD, account, "hunter2")
+                    .unwrap();
+                let shown = edit(edited, |form| &form.password, "", &app, &mut vcx);
+                assert_eq!(shown, "hunter2", "{account}");
+                assert_eq!(dialled_with(edited, &app, &vcx), None, "{account}");
+                assert_eq!(dialled_with(other, &app, &vcx), None, "{account}");
+            }
+        }
+    }
+
+    /// Writing out the name a host logs in as anyway changes nothing about its
+    /// password, and another host with the same login still has it afterwards.
+    #[gpui::test]
+    fn two_ways_to_write_one_login_are_one_password(cx: &mut TestAppContext) {
+        let me = login_user("");
+        let (web, spare, third) = (host("web", ""), host("spare", ""), host("third", &me));
+        let (app, mut vcx) = window_with(&[web.clone(), spare.clone(), third.clone()], cx);
+        answer_the_sheet(&web, "hunter2", false, true, &app, &mut vcx);
+
+        edit(&web, |form| &form.user, &me, &app, &mut vcx);
+        let web = saved_host(web.id, &app, &vcx);
+        assert_eq!(web.user, me);
+        assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("hunter2"));
+
+        edit(&web, |form| &form.host, "new.example.com", &app, &mut vcx);
+        let web = saved_host(web.id, &app, &vcx);
+        assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("hunter2"));
+        assert_eq!(
+            dialled_with(&spare, &app, &vcx).as_deref(),
+            Some("hunter2"),
+            "it was spare's password as well"
+        );
+
+        edit(
+            &spare,
+            |form| &form.host,
+            "other.example.com",
+            &app,
+            &mut vcx,
+        );
+        assert_eq!(
+            dialled_with(&third, &app, &vcx).as_deref(),
+            Some("hunter2"),
+            "and third's, which has the name written out"
+        );
+    }
+
+    /// Click "Remove host" in the editor of `profile`. Returns what is asked.
+    fn click_remove(
+        profile: &SshProfile,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> (String, String) {
+        app.update_in(vcx, |app, window, cx| {
+            app.ssh_form_load(profile, window, cx);
+            cx.notify();
+        });
+        vcx.simulate_resize(gpui::size(px(1100.), px(1600.)));
+        vcx.run_until_parked();
+        let button = vcx.debug_bounds("ssh-form-remove").expect("the button");
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.pending_prompt().expect("it asks before it removes")
+    }
+
+    fn answer(key: L10nKey, vcx: &mut VisualTestContext) {
+        vcx.simulate_prompt_answer(t(key));
+        vcx.run_until_parked();
+    }
+
+    fn saved_names(app: &Entity<Tty7App>, vcx: &VisualTestContext) -> Vec<String> {
+        app.read_with(vcx, |_, cx| {
+            let saved = &cx.global::<Config>().ssh_profiles;
+            saved.iter().map(SshProfile::title).collect()
+        })
+    }
+
+    /// The hosts the remote workspace entries of this computer go through.
+    fn entries(vcx: &mut VisualTestContext) -> Vec<Uuid> {
+        vcx.update(|_, cx| {
+            let entries = WorkspaceStore::all(cx).views.iter();
+            entries
+                .filter_map(|view| match view.host.as_ref()?.target {
+                    RemoteTarget::Profile { id } => Some(id),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn set_entries(through: &[&SshProfile], vcx: &mut VisualTestContext) {
+        let views = through.iter().map(|profile| {
+            WindowView::on_remote(RemoteRef::new(
+                RemoteTarget::Profile { id: profile.id },
+                WorkspaceId::new(),
+            ))
+        });
+        let (views, active) = (views.collect(), None);
+        vcx.update(|_, cx| {
+            WindowRegistry::init(cx);
+            WorkspaceStore::install_for_test(cx, WindowViews { views, active });
+        });
+    }
+
+    fn password_of(profile: &SshProfile) -> Option<String> {
+        OsCredentialStore
+            .password_for(&profile.user, &profile.host, profile.port)
+            .unwrap()
+    }
+
+    /// A key file of its own for `name`, with a passphrase saved.
+    fn key_file(name: &str, dir: &tempfile::TempDir) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        OsCredentialStore
+            .set_key_passphrase(&key_account_from_contents(name.as_bytes()), "phrase")
+            .unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn passphrase_of(name: &str) -> Option<String> {
+        OsCredentialStore
+            .passphrase_for_key(&key_account_from_contents(name.as_bytes()))
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn removing_a_host_names_what_goes_with_it_and_waits_for_a_yes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut web, mut mail) = (host("web", ""), host("mail", &another_user()));
+        web.identity_files = ["web-1", "no-phrase", "web-2", "web-1"]
+            .map(|k| key_file(k, &dir))
+            .into();
+        mail.identity_files = vec![key_file("mail", &dir)];
+        OsCredentialStore
+            .delete_key_passphrase(&key_account_from_contents(b"no-phrase"))
+            .unwrap();
+        // One saved by an earlier version, under no user.
+        for (user, secret) in [("", "hers"), (&*mail.user, "his")] {
+            let account = format!("{user}@build.example.com:22");
+            OsCredentialStore
+                .set(SERVICE_PASSWORD, &account, secret)
+                .unwrap();
+        }
+        let (app, mut vcx) = window_with(&[web.clone(), mail.clone()], cx);
+        set_entries(&[&web, &mail, &web], &mut vcx);
+        let all_there = |vcx: &mut VisualTestContext| {
+            assert_eq!(saved_names(&app, vcx), ["web", "mail"]);
+            assert_eq!(password_of(&web).as_deref(), Some("hers"));
+            for key in ["web-1", "web-2"] {
+                assert_eq!(passphrase_of(key).as_deref(), Some("phrase"));
+            }
+            assert_eq!(entries(vcx), [web.id, mail.id, web.id]);
+        };
+
+        let (title, detail) = click_remove(&web, &app, &mut vcx);
+        assert!(title.contains("web"), "{title}");
+        let login = format!("{}@build.example.com", login_user(""));
+        let keys = [&*web.identity_files[0], &*web.identity_files[2]].join(", ");
+        let said = [
+            t_fmt(
+                L10nKey::SettingsDeleteProfileBody,
+                &[("endpoint", login.as_str())],
+            ),
+            t_fmt(
+                L10nKey::SettingsDeleteProfilePassphrases,
+                &[("keys", keys.as_str())],
+            ),
+            t_plural(
+                L10nKey::SettingsDeleteProfileCascade,
+                2,
+                &[("endpoint", login.as_str())],
+            ),
+        ];
+        assert_eq!(detail, said.join("\n\n"));
+        for part in [login.as_str(), keys.as_str(), "2 "] {
+            assert!(detail.contains(part), "{part} in {detail}");
+        }
+        all_there(&mut vcx);
+        answer(L10nKey::Cancel, &mut vcx);
+        all_there(&mut vcx);
+
+        assert_eq!(click_remove(&web, &app, &mut vcx).1, detail);
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert!(!vcx.has_pending_prompt());
+        assert_eq!(saved_names(&app, &vcx), ["mail"]);
+        assert_eq!(password_of(&web), None);
+        assert_eq!(["web-1", "web-2"].map(passphrase_of), [None, None]);
+        assert_eq!(entries(&mut vcx), [mail.id]);
+        assert_eq!(password_of(&mail).as_deref(), Some("his"));
+        assert_eq!(passphrase_of("mail").as_deref(), Some("phrase"));
+        vcx.update(|window, cx| assert!(window.notifications(cx).is_empty()));
+    }
+
+    /// What another host uses stays, so it is not in the question.
+    #[gpui::test]
+    fn removing_a_host_does_not_name_or_touch_what_another_one_uses(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        // The same login, one spelling its user out, and the same key by two
+        // paths: that is one password and one passphrase.
+        let (mut web, mut spare) = (host("web", ""), host("spare", &login_user("")));
+        web.identity_files = vec![key_file("key", &dir)];
+        let copy = dir.path().join("copy");
+        std::fs::copy(&web.identity_files[0], &copy).unwrap();
+        spare.identity_files = vec![copy.to_str().unwrap().into()];
+        OsCredentialStore
+            .set_password("", &web.host, web.port, "shared")
+            .unwrap();
+        let (app, mut vcx) = window_with(&[web.clone(), spare.clone()], cx);
+        set_entries(&[&spare], &mut vcx);
+
+        let (_, detail) = click_remove(&web, &app, &mut vcx);
+        assert_eq!(detail, "");
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert_eq!(saved_names(&app, &vcx), ["spare"]);
+        assert_eq!(password_of(&spare).as_deref(), Some("shared"));
+        assert_eq!(passphrase_of("key").as_deref(), Some("phrase"));
+        assert_eq!(entries(&mut vcx), [spare.id]);
+
+        // The last one that uses them takes them along.
+        let (_, detail) = click_remove(&spare, &app, &mut vcx);
+        assert_eq!(detail.split("\n\n").count(), 3, "{detail}");
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert!(saved_names(&app, &vcx).is_empty());
+        assert_eq!((password_of(&spare), passphrase_of("key")), (None, None));
+        assert!(entries(&mut vcx).is_empty());
+    }
+
+    /// A host that names no key uses the `~/.ssh` defaults.
+    #[test]
+    fn a_host_with_no_key_uses_the_default_ones() {
+        let mut web = host("web", &another_user());
+        let defaults = crate::core::ssh_profile::default_identity_candidates();
+        assert_eq!(keys_used_by(&web), defaults);
+        web.identity_files = vec!["/keys/%r".into()];
+        assert_eq!(keys_used_by(&web), [format!("/keys/{}", web.user)]);
+    }
+
+    /// Yes is to what the question said, so more than that is asked about, and
+    /// what is in use by then is left alone.
+    #[gpui::test]
+    fn what_changed_while_the_question_was_up_is_not_deleted_unasked(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = host("web", &another_user());
+        web.identity_files = vec![dir.path().join("key").to_str().unwrap().into()];
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        let save_host = |profile: SshProfile, vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |_, _, cx| {
+                cx.global_mut::<Config>().ssh_profiles.push(profile)
+            });
+        };
+        let mut behind = host("behind", &web.user);
+        behind.host = "behind.example.com".into();
+        behind.jump_host = Some(web.id);
+        assert_eq!(click_remove(&web, &app, &mut vcx).1, "");
+
+        for more in 1..=4 {
+            match more {
+                1 => {
+                    OsCredentialStore
+                        .set_password(&web.user, &web.host, web.port, "pw")
+                        .unwrap();
+                }
+                2 => set_entries(&[&web], &mut vcx),
+                3 => {
+                    key_file("key", &dir);
+                }
+                _ => save_host(behind.clone(), &mut vcx),
+            }
+            answer(L10nKey::SettingsRemoveHost, &mut vcx);
+            let (_, detail) = vcx.pending_prompt().expect("there is more to say");
+            assert_eq!(detail.split("\n\n").count(), more, "{detail}");
+            assert_eq!(saved_names(&app, &vcx)[0], "web");
+            assert_eq!(password_of(&web).as_deref(), Some("pw"));
+        }
+
+        let twin = host("twin", &web.user);
+        save_host(twin.clone(), &mut vcx);
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert!(!vcx.has_pending_prompt(), "there is less to delete");
+        assert_eq!(saved_names(&app, &vcx), ["behind", "twin"]);
+        assert_eq!(password_of(&twin).as_deref(), Some("pw"));
+        assert_eq!(passphrase_of("key"), None);
+        assert!(entries(&mut vcx).is_empty());
+
+        // Gone in another window meanwhile: there is nothing left to do.
+        click_remove(&twin, &app, &mut vcx);
+        app.update_in(&mut vcx, |_, _, cx| {
+            cx.global_mut::<Config>().ssh_profiles = vec![web.clone()]
+        });
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert_eq!(saved_names(&app, &vcx), ["web"]);
+        assert_eq!(password_of(&web).as_deref(), Some("pw"));
+    }
+
+    /// The host goes, and the user hears about each secret that did not.
+    #[gpui::test]
+    fn a_secret_that_could_not_be_deleted_with_its_host_is_reported(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = host("web", &another_user());
+        web.identity_files = vec![key_file("key", &dir)];
+        OsCredentialStore
+            .set_password(&web.user, &web.host, web.port, "pw")
+            .unwrap();
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        click_remove(&web, &app, &mut vcx);
+        crate::core::keychain::NO_DELETING.set(true);
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert!(saved_names(&app, &vcx).is_empty());
+        vcx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 2));
+    }
+
+    /// Another window can have made the host something else while the question
+    /// was up. Yes was not to that one going.
+    #[gpui::test]
+    fn a_host_edited_while_the_question_was_up_is_asked_about_again(cx: &mut TestAppContext) {
+        let web = host("web", "");
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        let edits: [fn(&mut SshProfile); 2] = [
+            |p| p.name = "production".into(),
+            |p| p.host = "production.example.com".into(),
+        ];
+        assert_eq!(click_remove(&web, &app, &mut vcx).1, "");
+        for change in edits {
+            let edited = app.update_in(&mut vcx, |_, _, cx| {
+                let saved = &mut cx.global_mut::<Config>().ssh_profiles[0];
+                change(saved);
+                saved.clone()
+            });
+            answer(L10nKey::SettingsRemoveHost, &mut vcx);
+            let (title, _) = vcx.pending_prompt().expect("it is another host now");
+            assert!(title.contains("production"), "{title}");
+            assert_eq!(saved_host(web.id, &app, &vcx), edited);
+        }
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert!(!vcx.has_pending_prompt());
+        assert!(saved_names(&app, &vcx).is_empty());
+    }
+
+    /// Some of them are named and the others counted, and yes is to all.
+    #[gpui::test]
+    fn removing_a_host_with_many_keys_and_hosts_behind_it_counts_them(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = host("web", "");
+        let keys: Vec<String> = (0..5).map(|n| format!("key-{n}")).collect();
+        web.identity_files = keys.iter().map(|key| key_file(key, &dir)).collect();
+        let behind = |n: usize| {
+            let mut profile = host(&format!("behind-{n}"), "");
+            profile.jump_host = Some(web.id);
+            profile
+        };
+        let mut hosts = vec![web.clone()];
+        hosts.extend((0..4).map(behind));
+        let (app, mut vcx) = window_with(&hosts, cx);
+
+        let more = |n: usize| {
+            t_fmt(
+                L10nKey::SettingsImportMoreOptions,
+                &[("count", &n.to_string())],
+            )
+        };
+        let named = |list: [&str; 2], rest| format!("{}, {}", list.join(", "), more(rest));
+        let of_the_keys = named([&web.identity_files[0], &web.identity_files[1]], 3);
+        let (_, detail) = click_remove(&web, &app, &mut vcx);
+        for part in [&of_the_keys, &named(["behind-0", "behind-1"], 2)] {
+            assert!(detail.contains(part), "{part} in {detail}");
+        }
+
+        // One more that would only have been counted is still one more.
+        app.update_in(&mut vcx, |_, _, cx| {
+            cx.global_mut::<Config>().ssh_profiles.push(behind(4))
+        });
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        let (_, detail) = vcx.pending_prompt().expect("there is more to say");
+        let of_the_hosts = named(["behind-0", "behind-1"], 3);
+        assert!(detail.contains(&of_the_hosts), "{detail}");
+        answer(L10nKey::SettingsRemoveHost, &mut vcx);
+        assert_eq!(saved_names(&app, &vcx).len(), 5);
+        assert!(keys.iter().all(|key| passphrase_of(key).is_none()));
+    }
+
+    #[gpui::test]
+    fn the_buttons_of_the_longest_question_are_in_the_window(cx: &mut TestAppContext) {
+        let (_app, mut vcx) = window_with(&[], cx);
+        let (width, height) = crate::ui::settings_window::DEFAULT_SIZE;
+        vcx.simulate_resize(gpui::size(px(width), px(height)));
+        let removal = HostRemoval {
+            profile: host("production-bastion", ""),
+            password: true,
+            passphrases: (10..99)
+                .map(|n| (n.to_string(), format!("~/.ssh/id_ed25519_work_{n}")))
+                .collect(),
+            workspaces: vec![WorkspaceId::new(); 99],
+            stranded: (10..99).map(|n| format!("database-{n}")).collect(),
+        };
+        for language in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(language.code);
+            let name = removal.profile.title();
+            let title = t_fmt(L10nKey::SettingsRemoveHostTitle, &[("name", &name)]);
+            let detail = removal.detail();
+            assert_eq!(detail.split("\n\n").count(), 4, "{detail}");
+            vcx.update(|window, cx| {
+                let whole = crate::ui::prompt::shows_whole(&title, &detail, window, cx);
+                assert!(whole, "{}: {detail}", language.code);
+            });
+        }
+    }
+
+    fn saved_host(id: Uuid, app: &Entity<Tty7App>, vcx: &VisualTestContext) -> SshProfile {
+        app.read_with(vcx, |_, cx| {
+            let saved = &cx.global::<Config>().ssh_profiles;
+            saved.iter().find(|p| p.id == id).cloned()
+        })
+        .expect("it is saved")
+    }
+}
+
 /// While `servers.json` is broken, every change to a saved host that the page
 /// offers is turned down, and says why.
 #[cfg(test)]
@@ -4846,8 +5597,21 @@ mod broken_servers_file_tests {
         assert_eq!(toasts(&mut vcx), 1);
 
         app.update_in(&mut vcx, |app, window, cx| {
-            app.delete_profile_confirmed(web.id, window, cx);
+            app.remove_host(web.id, window, cx)
         });
+        assert!(!vcx.has_pending_prompt());
+        assert_eq!(toasts(&mut vcx), 1);
+
+        // It can break while the question about a removal is up, too.
+        let error = app.update_in(&mut vcx, |app, window, cx| {
+            let error = cx.global_mut::<Config>().servers_error.take();
+            app.remove_host(web.id, window, cx);
+            error
+        });
+        assert!(vcx.has_pending_prompt());
+        assert_eq!(toasts(&mut vcx), 0);
+        vcx.update(|_, cx| cx.global_mut::<Config>().servers_error = error);
+        vcx.simulate_prompt_answer(t(L10nKey::SettingsRemoveHost));
         assert_eq!(toasts(&mut vcx), 1);
 
         app.update_in(&mut vcx, |app, window, cx| {

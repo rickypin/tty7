@@ -8621,7 +8621,6 @@ impl Tty7App {
             ssh_form: None,
             ssh_open: None,
             ssh_show_all: false,
-            ssh_confirm_remove: false,
             ssh_copied: None,
             mobile_pairing: None,
             mobile_paired: None,
@@ -14505,7 +14504,9 @@ mod missing_jump_gpui_tests {
         let (app, mut vcx, _, bastion, _stream) = window_on_web(cx);
         let _shell = app.update_in(&mut vcx, |app, window, cx| {
             // The one login that asks the keychain, once.
-            cx.global_mut::<Config>().ssh_profiles[0].auth = AuthMode::Password;
+            let web = &mut cx.global_mut::<Config>().ssh_profiles[0];
+            web.auth = AuthMode::Password;
+            web.user = crate::core::keychain::another_user();
             let (shell, stream) = crate::terminal::view::quiet_test_pane(2, window, cx);
             let web = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
             let shell = Pane::leaf(PaneSlot::Ready(shell));
@@ -14922,7 +14923,7 @@ mod worktree_in_use_gpui_tests {
 /// The daemon is played by a thread on this process's own scratch endpoint,
 /// so what is asserted is what a machine would be left running.
 #[cfg(test)]
-mod unplaced_pane_gpui_tests {
+pub(crate) mod unplaced_pane_gpui_tests {
     use super::test_window::harness;
     use super::{Tab, Tty7App, new_terminal};
     use crate::core::session::{
@@ -14950,6 +14951,8 @@ mod unplaced_pane_gpui_tests {
         running: BTreeSet<u64>,
         attached: Vec<u64>,
         detached: Vec<u64>,
+        /// The panes a question was answered to.
+        answered: Vec<u64>,
         started: u64,
         /// How many more connections do not get through to the machine.
         unreachable: u32,
@@ -14967,14 +14970,14 @@ mod unplaced_pane_gpui_tests {
         open: u32,
     }
 
-    pub(super) struct FakeDaemon {
+    pub(crate) struct FakeDaemon {
         machine: Arc<Mutex<Machine>>,
         /// The endpoint is the process's, so one test at a time serves it.
         _seat: MutexGuard<'static, ()>,
     }
 
     impl FakeDaemon {
-        pub(super) fn running(panes: &[u64]) -> Self {
+        pub(crate) fn running(panes: &[u64]) -> Self {
             static SEAT: Mutex<()> = Mutex::new(());
             let seat = SEAT.lock().unwrap_or_else(|e| e.into_inner());
             crate::core::config::pin_test_config_dir();
@@ -15026,6 +15029,16 @@ mod unplaced_pane_gpui_tests {
         /// How many panes it was asked to start.
         pub(super) fn started(&self) -> u64 {
             self.machine.lock().unwrap().started
+        }
+
+        /// The panes it was asked for, in the order they were asked for.
+        pub(crate) fn attached(&self) -> Vec<u64> {
+            self.machine.lock().unwrap().attached.clone()
+        }
+
+        /// The panes it was sent the answer to a question for.
+        pub(crate) fn answered(&self) -> Vec<u64> {
+            self.machine.lock().unwrap().answered.clone()
         }
 
         /// It runs `pane`, in `cwd`.
@@ -15141,6 +15154,7 @@ mod unplaced_pane_gpui_tests {
                     machine.killed.push(pane_id);
                 }
                 ClientMsg::Detach => machine.detached.extend(pane),
+                ClientMsg::AuthResponse { .. } => machine.answered.extend(pane),
                 _ => {}
             }
         }

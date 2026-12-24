@@ -703,7 +703,6 @@ impl Tty7App {
             return div().into_any_element();
         };
         let id = form.editing;
-        let confirm_remove = self.active_settings().is_some_and(|s| s.ssh_confirm_remove);
         let (_, errors) = self.ssh_form_collect(cx).unzip();
         let errors = errors.unwrap_or_default();
         let dirty = self.ssh_form_dirty(cx);
@@ -718,15 +717,6 @@ impl Tty7App {
             .or(errors.http.as_ref())
             .map(|e| e.message());
         let can_save = errors.is_empty() && (dirty || !saved);
-        // Read when the first click has asked the question, so the second one
-        // is taken knowing what else stops working.
-        let stranded: Vec<String> = match confirm_remove {
-            true => hosts_through(id, &cx.global::<Config>().ssh_profiles)
-                .into_iter()
-                .map(SshProfile::title)
-                .collect(),
-            false => Vec::new(),
-        };
 
         let field = |label: &'static str, input: &Entity<InputState>, bad: bool| {
             let focused = self.settings_input_focused(input, cx);
@@ -838,18 +828,6 @@ impl Tty7App {
             .when_some(error, |v, e| {
                 v.child(div().text_size(fs(12.)).text_color(tk.danger).child(e))
             })
-            .when(!stranded.is_empty(), |v| {
-                v.child(
-                    div()
-                        .debug_selector(|| "ssh-remove-stranded".into())
-                        .text_size(fs(12.))
-                        .text_color(tk.danger)
-                        .child(t_fmt(
-                            L10nKey::SettingsRemoveHostStrands,
-                            &[("hosts", &stranded.join(", "))],
-                        )),
-                )
-            })
             .child(
                 h_flex()
                     .gap(px(8.))
@@ -883,32 +861,16 @@ impl Tty7App {
                     .child(div().flex_1())
                     .when(saved, |r| {
                         r.child(
-                            kit::button(
-                                "ssh-form-remove",
-                                if confirm_remove {
-                                    t(L10nKey::SettingsClickAgainToRemove)
-                                } else {
-                                    t(L10nKey::SettingsRemoveHost)
-                                },
-                                if confirm_remove {
-                                    BtnKind::Danger
-                                } else {
-                                    BtnKind::Link
-                                },
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    let confirmed = this
-                                        .active_settings()
-                                        .is_some_and(|s| s.ssh_confirm_remove);
-                                    if confirmed {
-                                        this.delete_profile_confirmed(id, window, cx);
-                                    } else if let Some(s) = this.active_settings_mut() {
-                                        s.ssh_confirm_remove = true;
-                                        cx.notify();
-                                    }
-                                },
-                            )),
+                            div().debug_selector(|| "ssh-form-remove".into()).child(
+                                kit::button(
+                                    "ssh-form-remove",
+                                    t(L10nKey::SettingsRemoveHost),
+                                    BtnKind::Link,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.remove_host(id, window, cx),
+                                )),
+                            ),
                         )
                     }),
             )
@@ -920,7 +882,6 @@ impl Tty7App {
             if let Some(s) = self.active_settings_mut() {
                 s.ssh_form = None;
                 s.ssh_open = Some(id);
-                s.ssh_confirm_remove = false;
             }
             cx.notify();
         } else {
