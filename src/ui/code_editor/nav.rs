@@ -465,7 +465,8 @@ impl Tty7App {
     /// A buffer's outline. `fresh` rebuilds a stale one now, with a parse of
     /// our own if the editor's is not done; otherwise a text that keeps
     /// changing is re-outlined at most every [`OUTLINE_THROTTLE`], with a
-    /// redraw scheduled for when it may be.
+    /// redraw scheduled for when it may be, and once more when the parse of a
+    /// text already outlined is done.
     fn editor_outline(
         &mut self,
         id: BufferId,
@@ -490,12 +491,7 @@ impl Tty7App {
         if !outline::supports(&language) {
             return None;
         }
-        // The editor gives a parse two milliseconds of a frame, which a long
-        // file or a busy machine takes longer than, and leaves the rest to a
-        // task. Until that is done the text is the new one and the tree the
-        // one before it, marked as edited: an empty one if the file has only
-        // just been opened.
-        let behind = tree.as_ref().is_some_and(|t| t.root_node().has_changes());
+        let behind = tree.as_ref().is_some_and(|t| outline::is_behind(t, &text));
         if let Some(cache) = self.editor.nav.outlines.get(&id) {
             let current = cache.text.len() == text.len() && cache.text == text;
             if current && (!cache.behind || (behind && !fresh)) {
