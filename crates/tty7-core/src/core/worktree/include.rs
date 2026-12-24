@@ -284,10 +284,17 @@ fn leads_nowhere(host: &dyn Host, dir: &Path, dst: &Path) -> std::io::Result<boo
     let Some(name) = dst.file_name().map(|n| n.to_string_lossy()) else {
         return Ok(false);
     };
-    match host.read_dir(dir, None) {
-        Ok(all) => Ok(all.iter().any(|e| e.is_symlink && e.name == name)),
+    // Asked by its name where that can be done: the link can be spelled in
+    // other letters, and still be the one that is written to.
+    let found = if host.id().is_local() {
+        std::fs::symlink_metadata(dst).map(|m| m.is_symlink())
+    } else {
+        host.read_dir(dir, None)
+            .map(|all| all.iter().any(|e| e.is_symlink && e.name == name))
+    };
+    match found {
         Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
-        Err(e) => Err(e),
+        said => said,
     }
 }
 
