@@ -26,6 +26,7 @@ mod gutter;
 mod nav;
 pub(crate) mod outline;
 mod problems;
+mod sftp_route;
 mod split;
 mod strip;
 
@@ -103,6 +104,9 @@ pub(crate) struct OpenFile {
     /// local file can share the string `/etc/hosts` without being the same
     /// file — and saving goes straight through this handle, so a buffer stays
     /// saveable however the window's own machine has changed underneath it.
+    /// Except over SFTP, where the handle is good for as long as one pane is
+    /// connected, and is replaced by that of the pane that comes after it (see
+    /// `sftp_route`).
     pub(crate) host: SharedHost,
     pub(crate) input: Entity<InputState>,
     pub(crate) dirty: bool,
@@ -117,6 +121,9 @@ pub(crate) struct OpenFile {
     saving: bool,
     save_pending: bool,
     save_then_close: bool,
+    /// Moves on when the file is saved to another machine, so what the last one
+    /// answers after that is not taken for an answer about this one.
+    save_seq: u64,
     reload_seq: u64,
     pub(crate) conflict: Option<DiskConflict>,
     pub(crate) preview: bool,
@@ -328,6 +335,9 @@ pub(crate) struct EditorPanelState {
     watch_dirty: bool,
     watched_dirs: HashSet<PathBuf>,
     watched_files: HashSet<PathBuf>,
+    /// The server behind each SFTP host a file was opened through, `None` for
+    /// one that cannot be told — see `sftp_route`.
+    sftp_servers: HashMap<HostId, Option<crate::daemon::ssh::ConnectionKey>>,
     events_tx: smol::channel::Sender<Vec<PathBuf>>,
     /// Back/forward history, outlines and Go to Symbol's preview.
     nav: nav::EditorNav,
@@ -384,6 +394,7 @@ impl EditorPanelState {
             watch_dirty: false,
             watched_dirs: HashSet::new(),
             watched_files: HashSet::new(),
+            sftp_servers: HashMap::new(),
             events_tx: tx,
             nav: nav::EditorNav::new(cx),
             problems: Default::default(),
@@ -1396,6 +1407,7 @@ impl Tty7App {
             saving: false,
             save_pending: false,
             save_then_close: false,
+            save_seq: 0,
             reload_seq: 0,
             conflict: None,
             preview,
@@ -1792,6 +1804,9 @@ impl Tty7App {
             f.save_pending = true;
             return;
         }
+        // Not left to the next frame: the pane a file was opened through can be
+        // gone, and its id be another server's, since the last one was drawn.
+        self.editor_follow_sftp_panes(cx);
         self.apply_save_rules(id, window, cx);
         let Some(f) = self.buffer_mut(id) else {
             return;
@@ -1824,6 +1839,7 @@ impl Tty7App {
         let host = f.host.clone();
         let target = f.path.clone();
         let host_id = host.id();
+        let seq = f.save_seq;
         let saved_in = target.parent().map(Path::to_path_buf);
         HostOps::run_in(
             host,
@@ -1831,11 +1847,20 @@ impl Tty7App {
             cx,
             move |h| write_checked(h, &target, &bytes, expect),
             move |app, outcome: SaveOutcome, window, cx| {
+                let moved =
+                    !matches!(outcome, SaveOutcome::Saved(_)) && app.editor_host_moved(id, host_id);
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
+                if f.save_seq != seq {
+                    return;
+                }
                 f.saving = false;
                 let pending = std::mem::take(&mut f.save_pending);
+                if moved {
+                    app.editor_save_file(id, false, force, window, cx);
+                    return;
+                }
                 match outcome {
                     SaveOutcome::Saved(mtime) => {
                         f.disk_mtime = mtime;
@@ -2013,6 +2038,39 @@ impl Tty7App {
         .detach();
     }
 
+    /// Save As from the path bar, to a place on this computer: for a file whose
+    /// own machine cannot be reached, or that is wanted here. The bar stays up
+    /// until a place is chosen.
+    fn editor_save_as_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.editor.bar.as_ref() else {
+            return;
+        };
+        let BarKind::SaveAs { id, then_close } = bar.kind else {
+            return;
+        };
+        let typed = bar.input.read(cx).value().to_string();
+        let name = Path::new(typed.trim()).file_name().and_then(|n| n.to_str());
+        let rx = cx.prompt_for_new_path(&dirs_home(), name);
+        cx.spawn_in(window, async move |app, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let _ = cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    if matches!(
+                        app.editor.bar.as_ref().map(|b| &b.kind),
+                        Some(BarKind::SaveAs { id: up, .. }) if *up == id
+                    ) {
+                        app.editor.bar = None;
+                    }
+                    let here = crate::ui::host_registry::HostRegistry::local(cx);
+                    app.editor_save_on(here, id, path, then_close, window, cx);
+                })
+            });
+        })
+        .detach();
+    }
+
     /// Writes a buffer to a new path and points it there from then on.
     fn editor_save_to(
         &mut self,
@@ -2022,10 +2080,21 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.buffer(id) else {
-            return;
-        };
-        let host = f.host.clone();
+        if let Some(host) = self.buffer(id).map(|f| f.host.clone()) {
+            self.editor_save_on(host, id, path, then_close, window, cx);
+        }
+    }
+
+    /// The same, with the machine the path is on.
+    fn editor_save_on(
+        &mut self,
+        host: SharedHost,
+        id: BufferId,
+        path: PathBuf,
+        then_close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(other) = self.buffer_at(host.id(), &path)
             && other != id
         {
@@ -2040,6 +2109,14 @@ impl Tty7App {
             return;
         }
         if let Some(f) = self.buffer_mut(id) {
+            if f.host.id() != host.id() {
+                // Whatever is still out was asked of the other machine, which
+                // may never answer.
+                f.host = host;
+                f.save_seq = f.save_seq.wrapping_add(1);
+                f.reload_seq = f.reload_seq.wrapping_add(1);
+                f.saving = false;
+            }
             f.path = path.clone();
             f.untitled = None;
             f.conflict = None;
@@ -2170,7 +2247,8 @@ impl Tty7App {
                 if path.as_os_str().is_empty() {
                     return;
                 }
-                let Some(host) = self.buffer(id).map(|f| f.host.clone()) else {
+                let Some((host, seq)) = self.buffer(id).map(|f| (f.host.clone(), f.save_seq))
+                else {
                     return;
                 };
                 if !host.is_absolute(&path) {
@@ -2179,12 +2257,43 @@ impl Tty7App {
                 self.editor.bar = None;
                 cx.notify();
                 let check = path.clone();
+                let host_id = host.id();
                 HostOps::run_in(
                     host,
                     window,
                     cx,
-                    move |h| h.exists(&check),
-                    move |app, exists: bool, window, cx| {
+                    move |h| match h.stat(&check) {
+                        Ok(_) => Ok(true),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(e),
+                    },
+                    move |app, exists: std::io::Result<bool>, window, cx| {
+                        // Saved on another machine meanwhile.
+                        if app.buffer(id).is_none_or(|f| f.save_seq != seq) {
+                            return;
+                        }
+                        let exists = match exists {
+                            Ok(exists) => exists,
+                            // Not known, so nothing is written: there may be a
+                            // file to ask about. The bar comes back, with its
+                            // other places to save to.
+                            Err(e) => {
+                                let moved = app.editor_host_moved(id, host_id);
+                                let Some(name) = app.buffer(id).map(OpenFile::label) else {
+                                    return;
+                                };
+                                let kind = BarKind::SaveAs { id, then_close };
+                                let typed = path.display().to_string();
+                                app.editor_open_bar(kind, typed, window, cx);
+                                if moved {
+                                    app.editor_submit_bar(window, cx);
+                                    return;
+                                }
+                                let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &name)]);
+                                HostOps::notify_err(window, cx, &context, &e);
+                                return;
+                            }
+                        };
                         if !exists {
                             app.editor_save_to(id, path, then_close, window, cx);
                             return;
@@ -2868,6 +2977,7 @@ impl Tty7App {
         }
         let target = f.path.clone();
         let host = f.host.clone();
+        let host_id = host.id();
         f.reload_seq = f.reload_seq.wrapping_add(1);
         let seq = f.reload_seq;
         HostOps::run_in(
@@ -2892,6 +3002,13 @@ impl Tty7App {
                 if f.reload_seq != seq {
                     return;
                 }
+                if !matches!(result, Ok((_, Some(_)))) && app.editor_host_moved(id, host_id) {
+                    app.editor_reload_from_disk(id, window, cx);
+                    return;
+                }
+                let Some(f) = app.buffer_mut(id) else {
+                    return;
+                };
                 let (decoded, mtime) = match result {
                     Ok(ok) => ok,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2926,7 +3043,8 @@ impl Tty7App {
 
     /// Once per frame: buffers no tab shows any more are dropped — or, if
     /// they hold unsaved work, handed to the tab in front rather than lost —
-    /// the active tab gets back the files it had open last time, and any
+    /// the active tab gets back the files it had open last time, files on a
+    /// pane's SFTP connection move to the pane that took its place, and any
     /// tab whose files changed is recorded for next time.
     ///
     /// Done here rather than at each place a tab can go — a close, a shell
@@ -2939,6 +3057,7 @@ impl Tty7App {
             let live: HashSet<TabId> = self.tabs.iter().map(|t| t.tree_id.get()).collect();
             self.editor.restored.retain(|id| live.contains(id));
         }
+        self.editor_follow_sftp_panes(cx);
         self.editor_adopt_orphans(window, cx);
         self.editor_restore_active(window, cx);
         self.editor_record_sessions(cx);
@@ -3634,6 +3753,17 @@ impl Tty7App {
                         .min_w_0()
                         .child(Input::new(&bar.input).small()),
                 )
+                .when(matches!(bar.kind, BarKind::SaveAs { .. }), |row| {
+                    row.child(
+                        Button::new("editor-save-as-here")
+                            .debug_selector(|| "editor-save-as-here".into())
+                            .small()
+                            .label(t(L10nKey::EditorSaveAsHere))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.editor_save_as_here(window, cx);
+                            })),
+                    )
+                })
                 .into_any_element(),
         )
     }

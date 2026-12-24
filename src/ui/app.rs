@@ -5530,7 +5530,16 @@ impl Tty7App {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_last_pane(self.active, window, cx) {
+        let leaves = self.tabs.get(self.active).map(|tab| tab.pane.leaves());
+        let closing = match leaves.as_deref() {
+            Some([only]) => Some(only.entity_id()),
+            Some(several) => several
+                .iter()
+                .find(|l| l.contains_focused(window, cx))
+                .map(|l| l.entity_id()),
+            None => None,
+        };
+        if closing.is_some_and(|pane| self.guard_pane(pane, window, cx)) {
             return;
         }
         if let Some((pane, reason)) = self.focused_pane_close_reason(window, cx) {
@@ -5578,26 +5587,23 @@ impl Tty7App {
         }
     }
 
-    /// Closing the last pane of tab `index` closes the tab, and with it the
-    /// files only this tab's editor shows. Answers whether that had to be
-    /// asked about.
-    fn guard_last_pane(
+    /// Closing the last pane of a tab closes the tab, and with it the files
+    /// only this tab's editor shows. Closing any pane can take away the only
+    /// way to save a file that was opened through it. Answers whether there
+    /// was something to ask about.
+    fn guard_pane(
         &mut self,
-        index: usize,
+        pane: gpui::EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let leaves = self.tabs.get(index).map(|tab| tab.pane.leaves());
-        let Some([only]) = leaves.as_deref() else {
-            return false;
-        };
-        let then = crate::ui::code_editor::AfterUnsaved::ClosePane(only.entity_id());
-        self.editor_guard_unsaved(self.editor_unsaved_in_tab(index), then, window, cx)
+        let then = crate::ui::code_editor::AfterUnsaved::ClosePane(pane);
+        self.editor_guard_unsaved(self.editor_unsaved_closing_pane(pane, cx), then, window, cx)
     }
 
-    /// The pane close a question about unsaved files was holding up. `pane`
-    /// was the only one of its tab when that was asked, but the tab can be
-    /// split since, or be split while a second question is up.
+    /// The pane close a question about unsaved files was holding up. Asked
+    /// again if there is something new to ask: `pane` can have become the only
+    /// one of its tab since, or the last one a file is reached through.
     pub(crate) fn close_pane_after_unsaved(
         &mut self,
         pane: gpui::EntityId,
@@ -5614,7 +5620,7 @@ impl Tty7App {
             }
             return;
         };
-        if self.guard_last_pane(index, window, cx) {
+        if self.guard_pane(pane, window, cx) {
             return;
         }
         match self.leaf_close_reason(&view, cx) {
@@ -6585,7 +6591,7 @@ impl Tty7App {
         }
         if !confirmed {
             let id = self.tabs[index].tree_id.get();
-            let unsaved = self.editor_unsaved_in_tab(index);
+            let unsaved = self.editor_unsaved_closing_tab(index, cx);
             if self.editor_guard_unsaved(
                 unsaved,
                 crate::ui::code_editor::AfterUnsaved::CloseTab(id),
@@ -6830,7 +6836,7 @@ impl Tty7App {
     /// Unsaved editor files are skipped the same way: a bulk close cannot ask
     /// about them one tab at a time, and must not lose them.
     fn bulk_closable(&self, index: usize, cx: &App) -> bool {
-        !self.tab_has_warn_ssh(index, cx) && self.editor_unsaved_in_tab(index).is_empty()
+        !self.tab_has_warn_ssh(index, cx) && self.editor_unsaved_closing_tab(index, cx).is_empty()
     }
 
     /// Under [`ConfirmClose::Always`](crate::core::config::ConfirmClose::Always)

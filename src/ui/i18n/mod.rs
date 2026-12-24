@@ -1071,6 +1071,7 @@ l10n_keys! {
     EditorSaveAs,
     EditorSaveAsAction,
     EditorSaveAsPlaceholder,
+    EditorSaveAsHere,
     EditorReplaceExisting,
     EditorReplace,
     EditorNewFile,

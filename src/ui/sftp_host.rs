@@ -8,6 +8,10 @@
 //! channel cannot do — git, search, shells, watching — says so honestly
 //! instead of pretending.
 //!
+//! A host is one pane's SSH connection and ends with it. A pane that
+//! reconnects is another pane, and so another host; an open file is moved to
+//! it by the editor (`code_editor::sftp_route`), not by anything here.
+//!
 //! Calls block on a daemon round trip, so they must stay off the UI thread;
 //! `HostOps` already guarantees that for every `Host`.
 
@@ -23,17 +27,36 @@ use crate::ui::sftp::SftpRoute;
 
 pub(crate) struct SftpHost {
     id: HostId,
-    route: SftpRoute,
+    /// `None` for one that leads nowhere — see [`SftpHost::lost`].
+    route: Option<SftpRoute>,
 }
 
 impl SftpHost {
     pub(crate) fn new(route: SftpRoute) -> Self {
-        let id = HostId::from_connection_key(&route.connection_key());
-        SftpHost { id, route }
+        SftpHost {
+            id: route.host_id(),
+            route: Some(route),
+        }
+    }
+
+    /// The host of a file whose pane is gone while its id, and so the route,
+    /// has come to stand for a pane on another server. Pane ids are given out
+    /// from the start again after the daemon was restarted. Nothing is read or
+    /// written through this one.
+    pub(crate) fn lost(server: &str) -> Self {
+        SftpHost {
+            id: HostId::from_connection_key(&format!("sftp:lost:{server}")),
+            route: None,
+        }
+    }
+
+    fn route(&self) -> Result<&SftpRoute, String> {
+        let lost = || "the pane this file was opened through is gone".to_string();
+        self.route.as_ref().ok_or_else(lost)
     }
 
     fn op(&self, op: SftpOp) -> io::Result<SftpOpResult> {
-        match self.route.op(op) {
+        match self.route().map_err(sftp_io)?.op(op) {
             SftpOpResult::Error(e) => Err(sftp_io(e)),
             other => Ok(other),
         }
@@ -100,7 +123,10 @@ impl Host for SftpHost {
     }
 
     fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
-        let entries = self.route.list(&rpath(dir)).map_err(sftp_io)?;
+        let entries = self
+            .route()
+            .and_then(|route| route.list(&rpath(dir)))
+            .map_err(sftp_io)?;
         Ok(entries
             .iter()
             .map(|e| Entry {

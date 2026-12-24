@@ -85,6 +85,10 @@ impl SftpRoute {
         }
     }
 
+    pub(crate) fn host_id(&self) -> crate::ui::host_ops::HostId {
+        crate::ui::host_ops::HostId::from_connection_key(&self.connection_key())
+    }
+
     fn workspace_op(
         &self,
         op: crate::daemon::protocol::WorkspaceOp,
@@ -787,7 +791,7 @@ impl Tty7App {
         let target = remote_join(&self.sftp_panel.cwd, &entry.name);
         if is_dir_like(&entry) {
             self.sftp_navigate(target, cx);
-        } else if let Some(host) = self.sftp_editor_host() {
+        } else if let Some(host) = self.sftp_editor_host(cx) {
             self.editor_open_on_host(host, Path::new(&target), window, cx);
         }
     }
@@ -798,14 +802,15 @@ impl Tty7App {
     /// means "a machine this window has a link to", and its entries are
     /// listed as machines and swept when no workspace is left holding one.
     /// An SFTP channel borrowed from a pane is neither, so the buffer holds
-    /// the host itself and stays saveable for as long as it is open.
+    /// the host itself. It is good for as long as the pane is connected; the
+    /// editor moves the buffer to the pane that comes after it (see
+    /// `code_editor::sftp_route`).
     ///
     /// [`Host`]: crate::ui::host_ops::Host
-    fn sftp_editor_host(&self) -> Option<crate::ui::host_ops::SharedHost> {
+    fn sftp_editor_host(&mut self, cx: &App) -> Option<crate::ui::host_ops::SharedHost> {
         self.sftp_panel.open_pane_id?;
-        Some(std::sync::Arc::new(crate::ui::sftp_host::SftpHost::new(
-            self.sftp_route(),
-        )))
+        let route = self.sftp_route();
+        Some(self.editor_sftp_host(route, cx))
     }
 
     pub(crate) fn sftp_download_entry(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
