@@ -2687,8 +2687,10 @@ impl RemoteTerminal {
         query(spec).unwrap_or_else(|e| Err(e.to_string()))
     }
 
-    /// The transfers of the pane after one of them was told to stop, or why it
-    /// was not told.
+    /// The transfers of the pane after one of them was told to stop, which it
+    /// may not have done yet. An empty list if the daemon does not know that
+    /// one. An error does not mean that it was not told: the answer may have
+    /// got lost.
     pub fn sftp_transfer_cancel(job_id: u64) -> Result<Vec<SftpJobProgress>, String> {
         fn query(job_id: u64) -> anyhow::Result<Result<Vec<SftpJobProgress>, String>> {
             let mut stream = connect()?;

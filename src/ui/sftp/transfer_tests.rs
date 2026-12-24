@@ -12,6 +12,7 @@ use crate::daemon::transport;
 use crate::terminal::view::quiet_test_ssh_pane;
 use crate::ui::app::{Tab, Tty7App, test_window};
 use crate::ui::pane::{Pane, PaneSlot};
+use crate::ui::sftp::remote_parent;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -26,23 +27,27 @@ enum NoCancel {
     HangsUp,
 }
 
-/// The daemon, and one folder on the server behind each pane.
+/// A file on the server behind this pane: the folder it is in, and its name.
+type FarFile = (u64, String, String);
+
+/// The daemon, and the servers behind the panes.
 #[derive(Default)]
 struct Far {
     jobs: Vec<SftpJobProgress>,
     last_job: u64,
-    /// The names in a folder, by the pane that leads to it.
-    files: Vec<(u64, String)>,
-    /// The next listing is answered with the folder as it was at this moment.
-    taken_before: Option<Vec<(u64, String)>>,
+    files: Vec<FarFile>,
+    /// The next listing is answered with the files as they were at this moment.
+    taken_before: Option<Vec<FarFile>>,
     no_cancel: Option<NoCancel>,
+    /// The transfers that were told to stop, and have not done so yet.
+    told_to_stop: Vec<u64>,
 }
 
 impl Far {
     fn start(&mut self, spec: SftpTransferSpec) -> u64 {
         self.last_job += 1;
         let temp = remote_basename(&upload_temp_name(&spec.remote));
-        self.files.push((spec.pane_id, temp.clone()));
+        self.put(spec.pane_id, &remote_parent(&spec.remote), &temp);
         self.jobs.push(SftpJobProgress {
             job_id: self.last_job,
             pane_id: spec.pane_id,
@@ -58,13 +63,26 @@ impl Far {
         self.last_job
     }
 
+    fn put(&mut self, pane_id: u64, folder: &str, name: &str) {
+        self.files.push((pane_id, folder.into(), name.into()));
+    }
+
     /// The upload gets its name, and then counts as done.
     fn finish(&mut self, job_id: u64) {
         let job = self.jobs.iter_mut().find(|j| j.job_id == job_id).unwrap();
-        let there = (job.pane_id, job.current.clone());
+        let folder = remote_parent(&job.remote);
+        let there = (job.pane_id, folder, job.current.clone());
         let file = self.files.iter_mut().find(|file| **file == there).unwrap();
-        file.1 = remote_basename(&job.remote);
+        file.2 = remote_basename(&job.remote);
         job.state = SftpJobState::Done;
+    }
+
+    /// Those that were told to stop have done so.
+    fn stop(&mut self) {
+        for job_id in self.told_to_stop.drain(..) {
+            let job = self.jobs.iter_mut().find(|j| j.job_id == job_id).unwrap();
+            job.state = SftpJobState::Cancelled;
+        }
     }
 
     /// Another process in its place knows of no transfer, and counts from 1.
@@ -80,11 +98,13 @@ impl Far {
 
     fn answer(&mut self, msg: ClientMsg) -> Option<DaemonMsg> {
         Some(match msg {
-            ClientMsg::SftpList { pane_id, .. } => {
+            ClientMsg::SftpList { pane_id, path } => {
                 let files = self.taken_before.take();
                 let files = files.as_ref().unwrap_or(&self.files);
-                let here = files.iter().filter(|(pane, _)| *pane == pane_id);
-                DaemonMsg::SftpEntries(here.map(|(_, name)| entry(name)).collect())
+                let here = files
+                    .iter()
+                    .filter(|(pane, folder, _)| *pane == pane_id && *folder == path);
+                DaemonMsg::SftpEntries(here.map(|(_, _, name)| entry(name)).collect())
             }
             ClientMsg::SftpOp {
                 op: SftpOp::Realpath { .. },
@@ -100,10 +120,11 @@ impl Far {
                 Some(NoCancel::Refuses) => DaemonMsg::Error("out of threads".into()),
                 Some(NoCancel::HangsUp) => return None,
                 None => {
-                    let job = self.jobs.iter_mut().find(|j| j.job_id == job_id)?;
-                    job.state = SftpJobState::Cancelled;
-                    let pane_id = job.pane_id;
-                    DaemonMsg::SftpTransferProgress(self.jobs_of(pane_id))
+                    let job = self.jobs.iter().find(|j| j.job_id == job_id);
+                    let pane_id = job.map(|job| job.pane_id);
+                    self.told_to_stop.extend(pane_id.map(|_| job_id));
+                    let jobs = pane_id.map(|pane_id| self.jobs_of(pane_id));
+                    DaemonMsg::SftpTransferProgress(jobs.unwrap_or_default())
                 }
             },
             _ => return None,
@@ -307,7 +328,8 @@ fn a_transfer_after_a_restart_is_not_taken_for_one_put_away_before(cx: &mut Test
     assert!(s.tray_is_up());
 }
 
-/// The pane can also get the number of the one before.
+/// The pane can also get the number of the one before. The panel tells the two
+/// transfers apart if it had a list in between, with neither of them.
 #[gpui::test]
 fn nor_if_the_pane_has_its_number_from_before_too(cx: &mut TestAppContext) {
     let mut s = Transfers::new(cx);
@@ -318,6 +340,10 @@ fn nor_if_the_pane_has_its_number_from_before_too(cx: &mut TestAppContext) {
     s.far().restart();
     s.ssh_pane(0, 1);
     s.wait();
+    let kept = s
+        .app
+        .read_with(&s.vcx, |app, _| app.sftp_panel.dismissed_jobs.len());
+    assert_eq!(kept, 0);
     assert_eq!(s.upload("new.txt"), before, "the same number");
     assert!(s.tray_is_up());
 }
@@ -358,6 +384,8 @@ fn an_upload_that_ends_after_a_look_at_another_pane_is_listed_by_its_name(cx: &m
     s.wait();
     assert_eq!(s.jobs(), [(upload, SftpJobState::Done)]);
     assert_eq!(s.names(), ["new.txt".to_string()].into());
+    let owed = |app: &Tty7App, _: &gpui::App| app.sftp_panel.uploads_awaiting_listing.len();
+    assert_eq!(s.app.read_with(&s.vcx, owed), 0);
 }
 
 /// The panel is back over the pane, and its listing was taken just before the
@@ -388,6 +416,7 @@ fn a_listing_from_before_the_end_of_an_upload_is_not_the_last(cx: &mut TestAppCo
 fn the_end_of_an_upload_does_not_call_off_the_way_to_another_folder(cx: &mut TestAppContext) {
     let mut s = Transfers::new(cx);
     let upload = s.upload("new.txt");
+    s.far().put(1, "/srv/other", "there.txt");
     let far = s.far.clone();
     s.app.update_in(&mut s.vcx, |app, _, cx| {
         app.sftp_navigate("/srv/other".into(), cx);
@@ -396,6 +425,13 @@ fn the_end_of_an_upload_does_not_call_off_the_way_to_another_folder(cx: &mut Tes
     });
     s.wait();
     assert_eq!(s.over(), (Some(1), "/srv/other".into()));
+    assert_eq!(s.names(), ["there.txt".to_string()].into());
+
+    s.app.update_in(&mut s.vcx, |app, _, cx| {
+        app.sftp_navigate("/srv/app".into(), cx)
+    });
+    s.settle();
+    assert_eq!(s.over(), (Some(1), "/srv/app".into()));
     assert_eq!(s.names(), ["new.txt".to_string()].into());
 }
 
@@ -427,11 +463,48 @@ fn a_cancel_that_fails_leaves_the_transfer_and_says_why(cx: &mut TestAppContext)
 
         s.far().no_cancel = None;
         s.cancel(upload);
-        assert_eq!(s.jobs(), [(upload, SftpJobState::Cancelled)]);
-        assert!(!s.says_a_cancel_failed(upload));
-        s.far().jobs[0].state = SftpJobState::Running;
-        s.wait();
+        assert_eq!(s.jobs(), running, "told to stop, and still at it");
+        assert!(!s.says_a_cancel_failed(upload), "{why}: it was told now");
+        s.far().told_to_stop.clear();
     }
+
+    s.cancel(upload);
+    s.far().stop();
+    s.wait();
+    assert_eq!(s.jobs(), [(upload, SftpJobState::Cancelled)]);
+}
+
+/// The one that is cancelled is over and forgotten, which the panel does not
+/// know yet. The daemon then answers with no transfer at all.
+#[gpui::test]
+fn a_cancel_of_a_transfer_that_is_gone_leaves_the_others(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let gone = s.upload("one.txt");
+    let other = s.upload("two.txt");
+    s.far().jobs.retain(|job| job.job_id == other);
+    s.cancel(gone);
+    let running = SftpJobState::Running;
+    assert_eq!(s.jobs(), [(gone, running), (other, running)], "as it was");
+    s.wait();
+    assert_eq!(s.jobs(), [(other, running)]);
+}
+
+/// The answer to a cancel tells of the other transfers too.
+#[gpui::test]
+fn a_failed_cancel_is_forgotten_when_another_one_shows_it_moot(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let one = s.upload("one.txt");
+    let other = s.upload("two.txt");
+    s.far().no_cancel = Some(NoCancel::Refuses);
+    s.cancel(one);
+    assert!(s.says_a_cancel_failed(one));
+
+    s.far().finish(one);
+    s.far().no_cancel = None;
+    s.cancel(other);
+    let jobs = [(one, SftpJobState::Done), (other, SftpJobState::Running)];
+    assert_eq!(s.jobs(), jobs);
+    assert!(!s.says_a_cancel_failed(one));
 }
 
 #[gpui::test]

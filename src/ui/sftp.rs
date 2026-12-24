@@ -228,10 +228,12 @@ pub(crate) struct SftpPanelState {
     /// Two quick downloads of the same remote file would otherwise both find
     /// the name free and the second would write over the first.
     claimed_downloads: HashSet<PathBuf>,
-    /// The transfers put away with the tray, by pane. A daemon that has been
-    /// restarted numbers them from 1 again.
+    /// The transfers put away with the tray, by pane, until a list of the pane
+    /// comes in without them: a daemon that has been restarted counts from 1
+    /// again.
     dismissed_jobs: HashMap<u64, HashSet<u64>>,
-    /// The transfers whose cancel did not go through, which go on, and why.
+    /// The transfers whose cancel failed, and why. If only the answer got lost,
+    /// the transfer may be stopping all the same, which the next list shows.
     cancel_failed: HashMap<u64, String>,
     show_history: bool,
     tray_expanded: bool,
@@ -291,6 +293,14 @@ impl SftpPanelState {
             transfers_scroll: gpui::ScrollHandle::new(),
             _subs: vec![sub],
         }
+    }
+
+    /// That a cancel failed is of no use once the transfer is over.
+    fn forget_moot_cancels(&mut self) {
+        self.cancel_failed.retain(|id, _| {
+            let mut jobs = self.jobs.iter();
+            jobs.any(|job| job.job_id == *id && matches!(job.state, SftpJobState::Running))
+        });
     }
 }
 
@@ -1304,8 +1314,13 @@ impl Tty7App {
     pub(crate) fn sftp_cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
         match RemoteTerminal::sftp_transfer_cancel(job_id) {
             Ok(jobs) => {
-                self.sftp_panel.jobs = jobs;
                 self.sftp_panel.cancel_failed.remove(&job_id);
+                // A daemon that does not know the transfer names none at all,
+                // also if the pane has others. The next poll tells.
+                if jobs.iter().any(|job| job.job_id == job_id) {
+                    self.sftp_panel.jobs = jobs;
+                    self.sftp_panel.forget_moot_cancels();
+                }
             }
             Err(e) => {
                 self.sftp_panel.cancel_failed.insert(job_id, e);
@@ -1379,24 +1394,33 @@ impl Tty7App {
         let panel = &mut self.sftp_panel;
         // One that is over and forgotten does not come back, but its number
         // can: a restarted daemon counts transfers from 1, and may give a pane
-        // the number of an earlier one too.
-        if let Some(dismissed) = panel.dismissed_jobs.get_mut(&pane_id) {
-            dismissed.retain(|id| panel.jobs.iter().any(|job| job.job_id == *id));
-        }
-        panel.cancel_failed.retain(|id, _| {
-            let mut jobs = panel.jobs.iter();
-            jobs.any(|job| job.job_id == *id && matches!(job.state, SftpJobState::Running))
+        // the number of an earlier one too. This tells them apart only if a
+        // list without the number came in between.
+        panel.dismissed_jobs.retain(|pane, ids| {
+            if *pane == pane_id {
+                ids.retain(|id| panel.jobs.iter().any(|job| job.job_id == *id));
+            }
+            !ids.is_empty()
         });
+        panel.forget_moot_cancels();
         cx.notify();
-        let owed = panel.uploads_awaiting_listing.entry(pane_id).or_default();
+        let Some(owed) = panel.uploads_awaiting_listing.get(&pane_id) else {
+            return;
+        };
         let still_running = uploads_still_running(owed, &panel.jobs);
         let settled = still_running.len() != owed.len();
         // A listing that is on its way may have been taken before the upload
         // got its name, and is not to be called off either. The next poll finds
         // the same again.
         if settled && !panel.loading {
-            *owed = still_running;
-            let cwd = self.sftp_panel.cwd.clone();
+            if still_running.is_empty() {
+                panel.uploads_awaiting_listing.remove(&pane_id);
+            } else {
+                panel
+                    .uploads_awaiting_listing
+                    .insert(pane_id, still_running);
+            }
+            let cwd = panel.cwd.clone();
             self.sftp_list(cwd, cx);
         }
     }
