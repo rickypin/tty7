@@ -1203,6 +1203,14 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ForwardAdvancedToggle => "Advanced",
         L10nKey::ForwardSimpleToggle => "Simple",
         L10nKey::ForwardRequestFailed => "Could not reach the session — nothing changed.",
+        L10nKey::ForwardAdding => "Adding…",
+        L10nKey::ForwardRemoving => "Removing…",
+        L10nKey::ForwardApplying => "Applying the change…",
+        L10nKey::ForwardUnanswered => {
+            "No answer from the session. If the change still goes through, the list will show it."
+        }
+        L10nKey::ForwardRemoveFailed => "Couldn't remove the forward — {error}",
+        L10nKey::ForwardSetUpFailed => "Couldn't set up the forward — {error}",
         L10nKey::FileTreePlaceholderFileName => "file name",
         L10nKey::FileTreePlaceholderFolderName => "folder name",
         L10nKey::FileTreePlaceholderNewName => "new name",

@@ -1519,13 +1519,11 @@ impl Tty7App {
             .procs(Some(pane_id))
             .map(|p| (p.ports.clone(), p.probe.clone()))
             .unwrap_or_default();
-        let forwards: Vec<ManagedForward> = self
-            .loopback_panel
-            .managed
-            .iter()
-            .filter(|m| m.pane_id == pane_id)
-            .cloned()
-            .collect();
+        let forwards = self.loopback_panel.requests.rows(
+            self.forward_route(pane_id, cx).owner_key(),
+            pane_id,
+            &self.loopback_panel.managed,
+        );
         let form_open = self.loopback_panel.form_pane_id == Some(pane_id);
         // A pane that cannot hold a forward and is serving nothing has no
         // section: the heading alone would be an empty promise.
@@ -1548,7 +1546,11 @@ impl Tty7App {
         let mut paired: Vec<u64> = Vec::new();
 
         for (i, p) in ports.iter().enumerate() {
-            let forward = forwards.iter().find(|m| forwards_port(m, p.port));
+            // One there is something to say of has a row of its own to say it.
+            let forward = forwards
+                .iter()
+                .find(|row| row.note.is_none() && forwards_port(&row.forward, p.port))
+                .map(|row| &row.forward);
             if let Some(f) = forward {
                 paired.push(f.id);
             }
@@ -1617,8 +1619,8 @@ impl Tty7App {
                     )
                     .rounded(px(4.))
                     .tooltip(t(L10nKey::ForwardTooltipTurnOff))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_managed_forward_enabled(pane_id, forward_id, false, window, cx)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.set_managed_forward_enabled(pane_id, forward_id, false, cx)
                     })),
                 );
                 actions = actions.child(
@@ -1682,8 +1684,8 @@ impl Tty7App {
 
         // Forwards no port row spoke for: the remote and dynamic ones, and any
         // local forward pointed somewhere this pane is not itself serving.
-        for forward in forwards.iter().filter(|m| !paired.contains(&m.id)) {
-            list = list.child(self.forward_row(forward, &mono, cx));
+        for row in forwards.iter().filter(|r| !paired.contains(&r.forward.id)) {
+            list = list.child(self.forward_row(row, &mono, cx));
         }
 
         let add = ctx.route.is_some().then(|| {
@@ -1697,7 +1699,7 @@ impl Tty7App {
             )
             .rounded(px(5.))
             .tooltip(if form_open {
-                t(L10nKey::Cancel)
+                self.forward_form_dismissal()
             } else {
                 t(L10nKey::ForwardTooltipAdd)
             })
@@ -1916,6 +1918,11 @@ impl Tty7App {
         if !self.right_panel.managed_fresh {
             return;
         }
+        // A port may be just what is being added by hand, or let go of.
+        let asked = &self.loopback_panel.requests;
+        if asked.any_out(route.owner_key()) {
+            return;
+        }
         // Each port with the host the far side reaches it at: a server on
         // IPv6 loopback alone refuses 127.0.0.1 (`PortEntry::forward_host`).
         let listening: Vec<(u16, &'static str)> = match self.right_panel.procs.as_ref() {
@@ -2066,6 +2073,10 @@ impl Tty7App {
     ) {
         cx.spawn(async move |this, cx| {
             let route = forwards.clone();
+            let owner = forwards.as_ref().map(|route| route.owner_key());
+            let asked_at = this
+                .read_with(cx, |app, _| app.loopback_panel.requests.landed())
+                .unwrap_or_default();
             // Only while someone is looking. This poll also runs with the panel
             // shut, watching for ports to forward, and a round trip per round
             // for a row nobody can see is the far end's time spent on nothing.
@@ -2113,10 +2124,12 @@ impl Tty7App {
                             .sample(&procs.procs, std::time::Instant::now());
                         app.right_panel.procs = Some(procs);
                     }
-                    app.right_panel.managed_fresh = managed.is_some();
-                    if let Some(managed) = managed {
-                        app.loopback_panel.managed = managed;
-                    }
+                    app.right_panel.managed_fresh = match (owner, managed) {
+                        (Some(owner), Some(list)) => {
+                            app.show_forward_list(owner, asked_at, list, cx)
+                        }
+                        _ => false,
+                    };
                     // Only when this round actually asked. A round that did not
                     // leaves the last answer in place, so reopening the panel
                     // shows the number it was closed on rather than a dash

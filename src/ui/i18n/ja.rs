@@ -1270,6 +1270,14 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ForwardAdvancedToggle => "詳細",
         L10nKey::ForwardSimpleToggle => "シンプル",
         L10nKey::ForwardRequestFailed => "セッションに届きませんでした。何も変更していません",
+        L10nKey::ForwardAdding => "追加しています…",
+        L10nKey::ForwardRemoving => "削除しています…",
+        L10nKey::ForwardApplying => "変更を適用しています…",
+        L10nKey::ForwardUnanswered => {
+            "セッションから応答がありません。変更があとから反映されたときは、一覧に表示されます"
+        }
+        L10nKey::ForwardRemoveFailed => "フォワードを削除できませんでした — {error}",
+        L10nKey::ForwardSetUpFailed => "フォワードを設定できませんでした — {error}",
         L10nKey::FileTreePlaceholderFileName => "ファイル名",
         L10nKey::FileTreePlaceholderFolderName => "フォルダ名",
         L10nKey::FileTreePlaceholderNewName => "新しい名前",

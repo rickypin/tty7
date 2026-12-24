@@ -167,6 +167,11 @@ impl RemoteForwardTable {
             .remove(&(bind_host.to_string(), bind_port));
     }
 
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
     pub(super) fn rekey(&self, bind_host: &str, from_port: u16, to_port: u16) {
         let mut map = self.inner.lock().unwrap();
         if let Some(target) = map.remove(&(bind_host.to_string(), from_port)) {
@@ -885,7 +890,7 @@ impl SshForwardRegistry {
                 bind_port,
             } => {
                 if let Some(conn) = conn.upgrade() {
-                    conn.cancel_remote_forward(&bind_host, bind_port).await;
+                    conn.withdraw_remote_forward(&bind_host, bind_port).await;
                 }
             }
             ForwardCancel::None => {}
@@ -1064,7 +1069,7 @@ impl SshForwardRegistry {
             Err(e) => (
                 rule.bind_port,
                 Arc::new(Mutex::new(ForwardStatus::Error(format!(
-                    "remote forward request denied: {e}"
+                    "remote forward request failed: {e}"
                 )))),
                 ForwardCancel::None,
             ),

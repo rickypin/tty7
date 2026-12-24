@@ -74,6 +74,16 @@ need it about as often as you need `ssh -R`.
 
 These live only as long as the session unless you save them into the profile.
 
+A remote forward is opened by the SSH server, and on a connection that has just
+died the server never answers. The rule says *Adding…*, *Removing…* or *Applying
+the change…* for as long as it waits, and the rest of tty7 goes on working. The
+server has 15 seconds. After that, adding a forward or switching it on counts as
+failed: the form or the row gives the reason, and you can try again. Should the
+server still open the port later, tty7 has it closed again.
+
+Closing the form does not call back a rule that is being added. The list shows
+it as *Adding…* until it is up, or a notice says that it failed.
+
 ## Switching a rule off
 
 Every forward in the Ports section has a switch. Off, the forward lets go of

@@ -1317,6 +1317,14 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::ForwardAdvancedToggle => "Дополнительно",
         L10nKey::ForwardSimpleToggle => "Простой",
         L10nKey::ForwardRequestFailed => "Сеанс недоступен. Ничего не изменено.",
+        L10nKey::ForwardAdding => "Добавление…",
+        L10nKey::ForwardRemoving => "Удаление…",
+        L10nKey::ForwardApplying => "Применение изменения…",
+        L10nKey::ForwardUnanswered => {
+            "Сеанс не ответил. Если изменение всё же вступит в силу, это будет видно в списке."
+        }
+        L10nKey::ForwardRemoveFailed => "Не удалось удалить проброс: {error}",
+        L10nKey::ForwardSetUpFailed => "Не удалось настроить проброс: {error}",
         L10nKey::FileTreePlaceholderFileName => "имя файла",
         L10nKey::FileTreePlaceholderFolderName => "имя папки",
         L10nKey::FileTreePlaceholderNewName => "новое имя",
