@@ -269,6 +269,19 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::QuitAndStop => "終了して停止",
         L10nKey::CloseSshConnectionTitle => "この SSH 接続を閉じますか？",
         L10nKey::CloseSshConnectionBody => "接続中です。閉じると切断されます",
+        L10nKey::SshLeaveTitle => "{count} 個の SSH セッションを終了しますか？",
+        L10nKey::SshLeaveBody => {
+            "{machines}\n\nリモートワークスペースのウィンドウにある SSH タブは、このコンピュータから接続しているもので、そのワークスペースには含まれません。続けると、そこで実行中のものとポートフォワーディングは終了します。"
+        }
+        L10nKey::SshLeaveNote => {
+            "このコンピュータから接続している {count} 個の SSH セッションと、そのポートフォワーディングも終了します：\n{machines}"
+        }
+        L10nKey::SshLeaveGoOn => "終了して続ける",
+        L10nKey::SshLeaveLeftTitle => "{count} 個の SSH セッションがまだ動いている可能性があります",
+        L10nKey::SshLeaveLeftBody => {
+            "{machines}\n\nこのコンピュータの tty7 server は、終了したことを確認できませんでした。続けると、まだ動いているセッションに戻るタブはなくなります。"
+        }
+        L10nKey::SshLeaveGoOnAnyway => "それでも続ける",
         L10nKey::ClosePaneBusyTitle => "このペインを閉じますか？",
         L10nKey::CloseTabBusyTitle => "このタブを閉じますか？",
         L10nKey::CloseIdleBody => "中のシェルも終了します。",
@@ -2818,6 +2831,20 @@ pub fn translate_variant_ja(key: L10nKey, branch: &'static str) -> Option<&'stat
         }
         (L10nKey::SftpReplaceBody, "other") => {
             "{names} はこのフォルダに既に存在します。アップロードすると上書きされます。"
+        }
+        (L10nKey::SshLeaveTitle, "one") => "1 個の SSH セッションを終了しますか？",
+        (L10nKey::SshLeaveTitle, "other") => "{count} 個の SSH セッションを終了しますか？",
+        (L10nKey::SshLeaveNote, "one") => {
+            "このコンピュータから接続している 1 個の SSH セッションと、そのポートフォワーディングも終了します：\n{machines}"
+        }
+        (L10nKey::SshLeaveNote, "other") => {
+            "このコンピュータから接続している {count} 個の SSH セッションと、そのポートフォワーディングも終了します：\n{machines}"
+        }
+        (L10nKey::SshLeaveLeftTitle, "one") => {
+            "1 個の SSH セッションがまだ動いている可能性があります"
+        }
+        (L10nKey::SshLeaveLeftTitle, "other") => {
+            "{count} 個の SSH セッションがまだ動いている可能性があります"
         }
         (L10nKey::CloseTabsTitle, "one") => "1 個のタブを閉じますか？",
         (L10nKey::CloseTabsTitle, "other") => "{count} 個のタブを閉じますか？",

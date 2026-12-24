@@ -198,7 +198,7 @@ angle brackets, and a tab:
 | Key | Type | Default | |
 |---|---|---|---|
 | `verify_host_keys` | bool | `true` | |
-| `ssh_warn_on_close` | bool | `false` | Confirm before closing a live connection. |
+| `ssh_warn_on_close` | bool | `false` | Confirm before closing a tab or pane with a live connection. [SSH tabs in a remote workspace's window](/remote/workspaces#ssh-tabs-in-a-remote-workspaces-window) are asked about when the window leaves them behind, whatever this says. |
 
 ### servers.json
 
@@ -226,6 +226,7 @@ Each object in `ssh_profiles` can also set:
 
 | Key | Type | Default | |
 |---|---|---|---|
+| `warn_on_close` | bool | — | `ssh_warn_on_close` for this host. `false` also ends its sessions without asking when a remote workspace's window leaves them behind. |
 | `remote_clipboard_write` | bool | `false` | Allow programs on that SSH host to write PNG, JPEG, GIF, or WebP images to this machine's clipboard with OSC 5522. |
 
 ## Updates and network

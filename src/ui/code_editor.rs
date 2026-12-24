@@ -317,6 +317,9 @@ pub(crate) enum AfterUnsaved {
         fn(&mut gpui::App, crate::core::session::WorkspaceId),
     ),
     Quit(crate::ui::windows::ServerAtQuit),
+    /// One of those that let go of a window's tabs, with the SSH sessions that
+    /// ends: the question names them, and its answer is about them as well.
+    EndingSsh(crate::ui::ssh_leave::Agreed, Box<AfterUnsaved>),
 }
 
 /// Saves that something is waiting on: once every buffer in `ids` has landed
@@ -2807,6 +2810,16 @@ impl Tty7App {
             body.push("…".into());
         }
         let body = (names.len() > 1).then(|| body.join("\n"));
+        // Above the names: what does not fit on the card is cut off below, and
+        // Return says yes to this as well.
+        let note = match &then {
+            AfterUnsaved::EndingSsh(sessions, _) => sessions.note(),
+            _ => None,
+        };
+        let body = match (note, body) {
+            (Some(note), Some(body)) => Some(format!("{note}\n\n{body}")),
+            (note, body) => note.or(body),
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             &title,
@@ -2932,6 +2945,9 @@ impl Tty7App {
             // last, and the settings window draws it too.
             AfterUnsaved::Quit(server) => {
                 crate::ui::windows::quit_through(cx, self.workspace, server)
+            }
+            AfterUnsaved::EndingSsh(agreed, then) => {
+                self.go_on_ending_ssh(agreed, *then, window, cx)
             }
         }
     }
