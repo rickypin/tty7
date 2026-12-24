@@ -84,12 +84,14 @@ pub(crate) fn web_links_only_cut(source: &str) -> String {
 /// `None` if there are links left that have to change.
 fn rewrite(source: &str) -> Option<String> {
     let mut text = source.to_string();
+    let mut room = 4 * source.len() + (64 << 10);
     // Once is enough unless the edits have made a link of what was none.
     for _ in 0..4 {
-        let links = Links::in_source(&text)?;
+        let links = Links::in_source(&text, room)?;
         if links.edits.is_empty() {
             return Some(text);
         }
+        room = links.room;
         text = links.apply()?;
     }
     None
@@ -109,7 +111,7 @@ struct Links<'a> {
 
 impl<'a> Links<'a> {
     /// `None` when there is no saying what the text view would make of it.
-    fn in_source(source: &'a str) -> Option<Self> {
+    fn in_source(source: &'a str, room: usize) -> Option<Self> {
         // As `gpui_component::text` parses it. The parser panics on a few
         // texts, and would take the window down from there.
         let parse = || markdown::to_mdast(source, &markdown::ParseOptions::gfm());
@@ -117,7 +119,7 @@ impl<'a> Links<'a> {
         let mut links = Self {
             source,
             targets: HashMap::new(),
-            room: 4 * source.len() + (64 << 10),
+            room,
             edits: Vec::new(),
         };
         links.read_definitions(&root);
@@ -643,6 +645,15 @@ mod tests {
         assert!(shown.len() <= most, "{} of {most}", shown.len());
         assert!(shown.starts_with(&format!("[r]: #\n\n[r] `{target}`")));
         assert_eq!(destinations(&shown), ["#"]);
+
+        // Nor twice over, with a target that is one only after the first time.
+        let later = source.replace("[r]", "[s]");
+        let source = format!("{source}\n\n<p =x>\n# title\n{later}");
+        let shown = web_links_only(&source);
+        let most = 5 * source.len() + (65 << 10);
+        assert!(shown.contains("\n[s]: #\n"), "it has become one");
+        assert!(shown.len() <= most, "{} of {most}", shown.len());
+        assert_eq!(destinations(&shown), ["#", "#"]);
     }
 
     /// Whatever the text, no link in what is shown leads to an app: put

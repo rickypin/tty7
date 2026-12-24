@@ -182,8 +182,8 @@ program does not take what is typed next as more of the paste; the rest is
 dropped, not typed later.
 
 A `--paste` that goes in as one leaves out the text's ASCII control characters
-other than tabs and line breaks. Every other byte goes as it is, and so does the
-whole text without `--paste`.
+other than tabs and line breaks, and a CRLF goes as a single line feed. Every
+other byte goes as it is, and so does the whole text without `--paste`.
 
 JSON: `{"pane","sent","enter","keys"}`.
 
