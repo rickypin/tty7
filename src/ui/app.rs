@@ -580,8 +580,9 @@ pub struct Tab {
     /// Ungrouped for the frames the probe takes.
     pub(crate) auto_group: std::cell::RefCell<Option<crate::core::group_key::AutoKey>>,
     /// Which pinned folder this tab was last seen inside, so it joins one only
-    /// on the way *in* — see [`crate::core::group_key::EntryWatch`].
-    pub(crate) folder_watch: std::cell::Cell<crate::core::group_key::EntryWatch>,
+    /// on the way *in* and leaves it only on the way out — see
+    /// [`crate::core::group_key::EntryWatch`].
+    pub(crate) folder_watch: std::cell::RefCell<crate::core::group_key::EntryWatch>,
     pub(crate) overlay_top: OverlayTop,
     /// Whether this tab's document fills the workspace or docks beside the
     /// terminal, once the tab has been told. `None` follows `document_layout`
@@ -656,7 +657,7 @@ impl Tab {
             document_layout: None,
             group: std::cell::Cell::new(None),
             auto_group: std::cell::RefCell::new(None),
-            folder_watch: std::cell::Cell::new(crate::core::group_key::EntryWatch::fresh()),
+            folder_watch: std::cell::RefCell::new(crate::core::group_key::EntryWatch::fresh()),
             tree_id: std::cell::Cell::new(tty7_core::core::machine::TabId::new()),
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
@@ -680,7 +681,7 @@ impl Tab {
             // `tty7 tab new`, or another window — so it is as new as one
             // opened here: opened inside a pinned folder, it joins it. Every
             // window that hears of it reaches the same answer.
-            folder_watch: std::cell::Cell::new(crate::core::group_key::EntryWatch::fresh()),
+            folder_watch: std::cell::RefCell::new(crate::core::group_key::EntryWatch::fresh()),
             tree_id: std::cell::Cell::new(tree.id),
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
@@ -3116,7 +3117,7 @@ impl Tty7App {
                 auto_group: std::cell::RefCell::new(st.last_auto),
                 // Reopened here, so it is this window's new tab: walking into
                 // a pinned folder files it there like any other.
-                folder_watch: std::cell::Cell::new(crate::core::group_key::EntryWatch::fresh()),
+                folder_watch: std::cell::RefCell::new(crate::core::group_key::EntryWatch::fresh()),
                 // A tab the machine kept comes back under its own id; one from
                 // this window's list never had one the machine still knows.
                 tree_id: std::cell::Cell::new(
@@ -3128,6 +3129,7 @@ impl Tty7App {
                 asleep: None,
             },
         );
+        crate::ui::tab_sidebar::forget_placed_by_hand(&self.tabs[insert_at], cx);
         self.clear_virtual_selection();
         self.active = insert_at;
         self.focus_active(window, cx);
@@ -11786,7 +11788,7 @@ fn tabs_from_session(
             // The hint the tree kept: the tab is drawn in its auto group from
             // the first frame, not parked in Ungrouped until its probe lands.
             auto_group: std::cell::RefCell::new(st.last_auto.clone()),
-            folder_watch: std::cell::Cell::new(crate::core::group_key::EntryWatch::baseline()),
+            folder_watch: std::cell::RefCell::new(crate::core::group_key::EntryWatch::baseline()),
             tree_id: std::cell::Cell::new(
                 st.tree_id
                     .unwrap_or_else(tty7_core::core::machine::TabId::new),
@@ -14749,6 +14751,32 @@ mod missing_jump_gpui_tests {
         });
         assert!(spawn_probe::take_refusals().is_empty());
         assert!(spawn_probe::take().is_empty(), "it is not dialled again");
+    }
+
+    /// The machine gives a closed tab back under the id it had. It is a new tab
+    /// all the same: that the old one was put in its group by hand is over.
+    #[gpui::test]
+    fn a_reopened_tab_is_in_its_group_for_where_it_is(cx: &mut TestAppContext) {
+        use crate::core::group_key::PinnedGroup;
+        use crate::ui::tab_sidebar::was_placed_by_hand;
+        let _daemon = super::unplaced_pane_gpui_tests::FakeDaemon::running(&[1]);
+        let (app, mut vcx, _, _, _stream) = window_on_web(cx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let pinned = PinnedGroup::folder(std::path::Path::new("/a"));
+            let group = pinned.id;
+            app.edit_groups(cx, |groups| groups.pinned.push(pinned));
+            app.set_tab_group(0, Some(group), cx);
+            assert!(was_placed_by_hand(&app.tabs[0], group, cx));
+
+            let id = app.tabs[0].tree_id.get();
+            let mut closed = tab_to_session(&app.tabs[0], cx);
+            closed.tree_id = Some(id);
+            app.tabs.clear();
+            assert!(app.put_back_closed_tab(closed, window, cx).is_ok());
+            let back = &app.tabs[0];
+            assert_eq!((back.tree_id.get(), back.group.get()), (id, Some(group)));
+            assert!(!was_placed_by_hand(back, group, cx));
+        });
     }
 
     /// A window on `web` as a workspace. Its panes go through the same jump, and

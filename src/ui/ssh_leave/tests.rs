@@ -12,9 +12,12 @@ use crate::ui::code_editor::AfterUnsaved;
 use crate::ui::i18n::{L10nKey, t};
 use crate::ui::machine_mirror::MachineMirrors;
 use crate::ui::pane::{Pane, PaneSlot};
+use crate::ui::tab_sidebar::was_placed_by_hand;
 use crate::ui::windows::{ServerAtQuit, WindowRegistry};
 use gpui::{Focusable as _, TestAppContext, px, size};
+use std::path::Path;
 use std::time::{Duration, Instant};
+use tty7_core::core::group_key::PinnedGroup;
 use tty7_core::core::machine::{self, LayoutDelta, TabId};
 
 type Stream = crate::daemon::transport::Stream;
@@ -818,6 +821,42 @@ fn tab_on_the_machine(id: Option<TabId>) -> SessionTab {
         tree_id: id,
         ..serde_json::from_str(r#"{"pane":{"Leaf":{"pane_id":1}}}"#).unwrap()
     }
+}
+
+/// The machine's account does not say who put a tab in its group. A window
+/// built anew from it goes on knowing which were put there by hand.
+#[gpui::test]
+fn a_rebuild_remembers_a_tab_put_in_its_group_by_hand(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let _daemon = FakeDaemon::running(&[]);
+    let [mut win] = windows(cx, [true]);
+    let here = workspace_of(&win);
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let pinned = PinnedGroup::folder(Path::new("/a"));
+        let group = pinned.id;
+        app.edit_groups(cx, |groups| groups.pinned.push(pinned));
+        app.set_tab_group(0, Some(group), cx);
+        let by_hand = app.tabs[0].tree_id.get();
+        let told = |id| SessionTab {
+            group: Some(group),
+            ..tab_on_the_machine(Some(id))
+        };
+        // Its own workspace again, and back to it from another.
+        for by_way_of in [None, Some(WorkspaceId::new())] {
+            if let Some(other) = by_way_of {
+                app.adopt_workspace(other, Session::default(), window, cx);
+            }
+            let session = Session {
+                tabs: vec![told(by_hand), told(TabId::new())],
+                ..Session::default()
+            };
+            app.adopt_workspace(here, session, window, cx);
+            let placed = [0, 1].map(|i: usize| was_placed_by_hand(&app.tabs[i], group, cx));
+            assert_eq!(placed, [true, false]);
+        }
+        app.set_tab_group(0, None, cx);
+        assert!(!was_placed_by_hand(&app.tabs[0], group, cx), "taken out");
+    });
 }
 
 /// The machine can have SSH tabs of its own. They are in its account, and come

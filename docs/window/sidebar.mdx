@@ -31,19 +31,23 @@ leaves, the group is gone.
 **Pinned groups** sit at the top, each marked ◆ beside its name, in the order
 you put them, and stay until you delete them — an empty one keeps its place
 with a **+ New Tab** row.
-A tab in a pinned group never leaves it on its own. There are two kinds:
+There are two kinds:
 
 - A **folder group** keeps a directory. A tab whose working directory *enters*
   the folder joins it — a tab opened there, a `cd` into it, or a worktree of the
-  repository the folder is. When folders nest, the deepest one wins, so pinning
-  a monorepo and one package in it files the package's tabs under the package.
-  A tab you drag out while it is still inside stays out until it leaves the
-  folder and comes back. Hover the header for the folder's path. To unpin it,
+  repository the folder is — and a tab whose working directory leaves the folder
+  leaves the group. When folders nest, the deepest one wins, so pinning a
+  monorepo and one package in it files the package's tabs under the package.
+  Where you put a tab by hand wins over its directory. One you drag out while it
+  is still inside stays out until it leaves the folder and comes back. One you
+  move into the group stays, wherever it goes; tty7 remembers that until it
+  restarts or you close the tab, and from then on the tab leaves like any other
+  once it has been in the folder. Hover the header for the folder's path. To unpin it,
   right-click the header and choose **Unpin**; its tabs go back to auto
   groups. The ◆ only marks the group as pinned — clicking it does nothing
   more than clicking the rest of the header.
 - A **label group** is just a name, for tabs that belong together for a reason
-  no directory shows. Tabs go in and out of it by hand.
+  no directory shows. Tabs go in and out of it only by hand.
 
 Ways to pin:
 

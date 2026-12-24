@@ -2987,8 +2987,7 @@ impl Tty7App {
         }
         self.sidebar_groups = groups;
         for tab in &self.tabs {
-            tab.folder_watch
-                .set(crate::core::group_key::EntryWatch::baseline());
+            tab.folder_watch.borrow_mut().folders_replaced();
         }
         cx.notify();
     }
@@ -3028,7 +3027,7 @@ impl Tty7App {
         if group.is_some_and(|id| !self.sidebar_groups.contains(id)) {
             return;
         }
-        tab.group.set(group);
+        place_by_hand(tab, group, cx);
         // Carries the move to the daemon as a `TabSetGroup`, so another
         // window on the same workspace sees it too.
         self.save_session(cx);
@@ -3081,7 +3080,7 @@ impl Tty7App {
         let group = PinnedGroup::label(self.fresh_group_name());
         let id = group.id;
         if let Some(tab) = self.tabs.get(index) {
-            tab.group.set(Some(id));
+            place_by_hand(tab, Some(id), cx);
         }
         self.edit_groups(cx, |groups| groups.pinned.push(group));
         self.start_group_rename(id, window, cx);
@@ -3137,8 +3136,10 @@ impl Tty7App {
             .zip(self.sidebar_group_keys(cx))
             .enumerate()
         {
-            if place == wanted || also == Some(i) {
+            if place == wanted {
                 tab.group.set(Some(id));
+            } else if also == Some(i) {
+                place_by_hand(tab, Some(id), cx);
             }
         }
         self.edit_groups(cx, |groups| {
@@ -3224,7 +3225,7 @@ impl Tty7App {
     pub(crate) fn delete_group(&mut self, id: GroupId, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             if tab.group.get() == Some(id) {
-                tab.group.set(None);
+                place_by_hand(tab, None, cx);
             }
         }
         if self.group_rename.as_ref().is_some_and(|r| r.group == id) {
@@ -3747,14 +3748,15 @@ impl Tty7App {
             .into_any_element()
     }
 
-    /// Rule 2: a tab whose cwd walks into a pinned folder joins that group.
+    /// Rule 2: a tab whose cwd walks into a pinned folder joins that group,
+    /// and one whose cwd walks out of its group's folder leaves it.
     ///
     /// Run once per frame, before anything asks where a tab is drawn. Every
     /// tab's [`EntryWatch`](crate::core::group_key::EntryWatch) is fed whether or not the tab is in a pinned group
     /// — that is what lets a tab dragged out of a folder group while it is
     /// still inside the folder stay out: the watch already knows it is
-    /// inside, so staying there is no entry. Only a tab not already kept in a
-    /// pinned group acts on an entry; a kept tab never leaves on its own.
+    /// inside, so staying there is no entry. A tab put in its group by hand,
+    /// or never seen in its group's folder, is left where it is.
     ///
     /// A tab is only looked at once its repo probe has answered. Before that
     /// the question "is it inside" has half an answer — the cwd without the
@@ -3780,7 +3782,7 @@ impl Tty7App {
             }
             return;
         };
-        let mut joined = changed;
+        let mut moved = changed;
         for tab in &self.tabs {
             let Some(leaf) = tab.pane.first_leaf() else {
                 continue;
@@ -3798,22 +3800,20 @@ impl Tty7App {
             let Some(home) = cache.known_repo_for(view.host_id(), cwd) else {
                 continue;
             };
-            let inside = self.sidebar_groups.folder_for(Some(cwd), home.as_deref());
-            let mut watch = tab.folder_watch.get();
-            let entered = watch.observe(inside);
-            tab.folder_watch.set(watch);
-            let kept = tab
-                .group
-                .get()
-                .is_some_and(|g| self.sidebar_groups.contains(g));
-            if let Some(id) = entered
-                && !kept
-            {
-                tab.group.set(Some(id));
-                joined = true;
+            let kept = tab.group.get().filter(|g| self.sidebar_groups.contains(*g));
+            let next = tab.folder_watch.borrow_mut().follow(
+                &self.sidebar_groups.pinned,
+                kept,
+                kept.is_some_and(|group| was_placed_by_hand(tab, group, cx)),
+                cwd,
+                home.as_deref(),
+            );
+            if next != kept {
+                tab.group.set(next);
+                moved = true;
             }
         }
-        if joined {
+        if moved {
             self.save_session(cx);
         }
     }
@@ -4098,6 +4098,46 @@ fn auto_header_menu(
         ));
     }
     menu
+}
+
+/// The tabs that someone put in the pinned group they are in, rather than
+/// their directories, and which group that was. They do not leave it by where
+/// they go.
+///
+/// Kept for as long as the app runs and by tab, so that it outlives the window's
+/// own list of tabs, which is built anew when the window comes back to a
+/// workspace or its machine does. The machine is not told: after a restart, a
+/// tab sitting in its group's folder is one of the folder's own.
+#[derive(Default)]
+struct PlacedByHand(std::collections::HashMap<tty7_core::core::machine::TabId, GroupId>);
+
+impl gpui::Global for PlacedByHand {}
+
+/// Put `tab` in pinned group `group` on someone's say, or take it out of the
+/// one it is in. Saying what is already so — a row dropped back in its own
+/// group — says nothing new.
+fn place_by_hand(tab: &Tab, group: Option<GroupId>, cx: &mut gpui::App) {
+    if tab.group.replace(group) == group {
+        return;
+    }
+    let placed = &mut cx.default_global::<PlacedByHand>().0;
+    match group {
+        Some(group) => placed.insert(tab.tree_id.get(), group),
+        None => placed.remove(&tab.tree_id.get()),
+    };
+}
+
+/// `tab` was closed and is open again. The machine can give it back under the
+/// id it had, but it is a new tab, as one that comes back under another is.
+pub(crate) fn forget_placed_by_hand(tab: &Tab, cx: &mut gpui::App) {
+    cx.default_global::<PlacedByHand>()
+        .0
+        .remove(&tab.tree_id.get());
+}
+
+pub(crate) fn was_placed_by_hand(tab: &Tab, group: GroupId, cx: &gpui::App) -> bool {
+    cx.try_global::<PlacedByHand>()
+        .is_some_and(|placed| placed.0.get(&tab.tree_id.get()) == Some(&group))
 }
 
 /// Where a tab about to be spawned goes, worked out before it exists — see
@@ -5803,6 +5843,76 @@ mod fold_tests {
         });
     }
 
+    /// ⌘T in a folder group, then `cd` to another project: the tab goes with
+    /// its directory, to the auto group of the repo it is in now.
+    #[gpui::test]
+    fn a_tab_walking_out_of_a_pinned_folder_leaves_its_group(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+
+        let (probed, work) = app.update(&mut vcx, |app, cx| {
+            let probed = folder(app, "/w/probed", cx);
+            let work = label(app, "work", cx);
+            // Opened in the group, put there by hand, and in a group no
+            // directory decides.
+            app.tabs[0].group.set(Some(probed));
+            app.set_tab_group(1, Some(probed), cx);
+            app.set_tab_group(2, Some(work), cx);
+            for i in 0..3 {
+                plant_repo(app, i, "/w/probed/sub", "/w/probed", cx);
+            }
+            cx.notify();
+            (probed, work)
+        });
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(app.tabs[0].group.get(), Some(probed), "inside: stays");
+            // Another window folds a group in the same moment.
+            let mut folded = app.sidebar_groups.clone();
+            folded.ungrouped_collapsed = !folded.ungrouped_collapsed;
+            app.adopt_sidebar_groups(folded, cx);
+            for i in 0..3 {
+                plant_repo(app, i, "/w/other", "/w/other", cx);
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            let keys = app.sidebar_group_keys(cx);
+            assert_eq!(keys[0], repo("/w/other"), "walked out: left");
+            assert_eq!(
+                keys[1],
+                Some(GroupKey::Pinned(probed)),
+                "put there by hand: stays"
+            );
+            assert_eq!(keys[2], Some(GroupKey::Pinned(work)), "a label: stays");
+        });
+    }
+
+    /// Pointing a folder group at another folder moves the group, not its
+    /// tabs: none of them walked anywhere.
+    #[gpui::test]
+    fn a_group_given_another_folder_keeps_its_tabs(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        let probed = app.update(&mut vcx, |app, cx| {
+            let probed = folder(app, "/w/probed", cx);
+            plant_repo(app, 0, "/w/probed/sub", "/w/probed", cx);
+            cx.notify();
+            probed
+        });
+        vcx.run_until_parked();
+        for to in [Some("/w/moved"), None] {
+            app.update(&mut vcx, |app, cx| {
+                app.set_group_folder(probed, to.map(PathBuf::from), cx);
+            });
+            vcx.run_until_parked();
+            app.update(&mut vcx, |app, _| {
+                assert_eq!(app.tabs[0].group.get(), Some(probed), "folder: {to:?}");
+            });
+        }
+    }
+
     /// A tab restored from the machine tree was filed by whoever had it
     /// last. Sitting in a folder at launch is not walking into it.
     #[gpui::test]
@@ -5812,7 +5922,7 @@ mod fold_tests {
         app.update(&mut vcx, |app, cx| {
             app.tabs[0]
                 .folder_watch
-                .set(crate::core::group_key::EntryWatch::baseline());
+                .replace(crate::core::group_key::EntryWatch::baseline());
             folder(app, "/w/probed", cx);
             plant_repo(app, 0, "/w/probed/sub", "/w/probed", cx);
             cx.notify();
