@@ -201,13 +201,6 @@ impl Host for RemoteHost {
         }
     }
 
-    fn exists(&self, p: &Path) -> bool {
-        matches!(
-            self.call(ControlRequest::Exists { path: wire_path(p) }),
-            Ok(ReplyOk::Bool(true))
-        )
-    }
-
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         let got = self.client.call_full(
             ControlRequest::ReadFile {
@@ -1321,7 +1314,7 @@ mod tests {
     fn only_a_ping_is_timed() {
         let (host, _seen) = host_with_peer('/', |req| match req {
             ControlRequest::Ping => Some((ControlReply::Ok(ReplyOk::Pong), vec![])),
-            ControlRequest::Exists { .. } => Some((ControlReply::Ok(ReplyOk::Bool(true)), vec![])),
+            ControlRequest::Stat { .. } => Some((ControlReply::Ok(ReplyOk::Meta(meta())), vec![])),
             other => panic!("unexpected request {other:?}"),
         });
 
@@ -1330,7 +1323,7 @@ mod tests {
             None,
             "a link nothing has pinged has no measurement to report"
         );
-        assert!(host.exists(Path::new("/etc/hosts")));
+        assert!(host.exists(Path::new("/etc/hosts")).unwrap());
         assert_eq!(
             host.client().last_rtt(),
             None,
@@ -1522,7 +1515,6 @@ mod tests {
                     ignored: false,
                 }]),
                 ControlRequest::Stat { .. } => ReplyOk::Meta(meta()),
-                ControlRequest::Exists { .. } => ReplyOk::Bool(true),
                 ControlRequest::Canonicalize { .. } => ReplyOk::Path("/real".into()),
                 ControlRequest::RepoRoot { .. } => ReplyOk::OptPath(Some("/repo".into())),
                 ControlRequest::Search { .. } => ReplyOk::Hits(vec![]),
@@ -1544,7 +1536,7 @@ mod tests {
             1
         );
         assert_eq!(h.stat(Path::new("/f")).unwrap(), meta());
-        assert!(h.exists(Path::new("/f")));
+        assert!(h.exists(Path::new("/f")).unwrap());
         assert_eq!(
             h.canonicalize(Path::new("/a/../b")).unwrap(),
             PathBuf::from("/real")
@@ -1568,11 +1560,44 @@ mod tests {
         let sent: Vec<_> = (0..7).map(|_| seen.recv().unwrap()).collect();
         assert!(matches!(sent[0], ControlRequest::ReadDir { .. }));
         assert!(matches!(sent[1], ControlRequest::Stat { .. }));
-        assert!(matches!(sent[2], ControlRequest::Exists { .. }));
+        assert!(matches!(sent[2], ControlRequest::Stat { .. }));
         assert!(matches!(sent[3], ControlRequest::Canonicalize { .. }));
         assert!(matches!(sent[4], ControlRequest::RepoRoot { .. }));
         assert!(matches!(sent[5], ControlRequest::Search { .. }));
         assert!(matches!(sent[6], ControlRequest::Git { .. }));
+    }
+
+    /// An old server says no to [`ControlRequest::Exists`] when it cannot look,
+    /// so that is not what it is asked.
+    #[test]
+    fn only_an_answer_says_that_there_is_nothing() {
+        let old_server = |kind| {
+            move |req: &ControlRequest| {
+                let reply = match req {
+                    ControlRequest::Exists { .. } => ControlReply::Ok(ReplyOk::Bool(false)),
+                    _ => ControlReply::Err(WireError::new(kind, "why")),
+                };
+                Some((reply, vec![]))
+            }
+        };
+        let path = Path::new("/f");
+        for kind in [WireErrorKind::NotFound, WireErrorKind::NotADirectory] {
+            let (host, _seen) = host_with_peer('/', old_server(kind));
+            assert!(!host.exists(path).unwrap(), "{kind:?}");
+        }
+        for kind in [
+            WireErrorKind::PermissionDenied,
+            WireErrorKind::TimedOut,
+            WireErrorKind::Other,
+        ] {
+            let (host, _seen) = host_with_peer('/', old_server(kind));
+            let e = host.exists(path).unwrap_err();
+            assert_eq!(e.kind(), kind.to_io_kind());
+        }
+        // The link goes down before the answer, and is down the second time.
+        let (host, _seen) = host_with_peer('/', |_| None);
+        assert!(host.exists(path).is_err());
+        assert!(host.exists(path).is_err());
     }
 
     #[test]

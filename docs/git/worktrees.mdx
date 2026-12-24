@@ -146,6 +146,10 @@ says where it is, for you to move, push or delete first:
 A repository deeper inside an ignored directory is not looked for, and goes with
 that directory.
 
+If tty7 cannot find out whether a directory holds a repository, because the
+machine gives no answer or the directory may not be entered, the worktree is
+kept as well.
+
 The branch is deleted only if it is merged; otherwise tty7 says it kept it.
 *Keep* leaves the worktree on disk, and `tty7 worktree ls` finds it later.
 

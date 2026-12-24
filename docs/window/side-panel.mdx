@@ -52,7 +52,8 @@ while there is something in it.
   cursor. A folder row takes them itself, a file row stands in for the folder
   holding it, and the empty space below the tree means the top of it. Folders
   come in whole, the executable bit survives, and a name that is already taken
-  is asked about rather than replaced.
+  is asked about rather than replaced. If tty7 cannot find out whether a name is
+  taken, it says so and does not copy that one.
 
 A folder that could not be read, and a search that failed, say so in red with
 a **Retry** under the message.
@@ -66,6 +67,10 @@ or a new or copied file. If it does not, or the connection goes down first, tty7
 does not know how that ended, and says so instead of calling it failed: it may
 have been done already, or still be going on. The tree lists the folder again
 and shows what is there.
+
+A file you drag in is sent under a temporary name first. If there is no answer
+to that, the file was not copied, and tty7 gives the name that part of it may be
+left under.
 
 ## Search
 

@@ -287,8 +287,20 @@ pub trait Host: Send + Sync + 'static {
 
     fn stat(&self, p: &Path) -> io::Result<Meta>;
 
-    fn exists(&self, p: &Path) -> bool {
-        self.stat(p).is_ok()
+    /// Whether there is anything at `p`, links followed. `Err` is a host that
+    /// could not say, and no reason to think that there is nothing: what is
+    /// taken not to be there gets written over, or deleted with what it is in.
+    ///
+    /// It is a `stat` on a remote host too. To `ControlRequest::Exists` a
+    /// server from before this was a `Result` answers a plain no when it could
+    /// not look.
+    fn exists(&self, p: &Path) -> io::Result<bool> {
+        use io::ErrorKind::{NotADirectory, NotFound};
+        match self.stat(p) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The whole of the file at `p`, following symlinks, and

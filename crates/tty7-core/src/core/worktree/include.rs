@@ -57,13 +57,11 @@ pub fn carry(host: &dyn Host, main_root: &Path, worktree: &Path) -> Carried {
     for rel in picked {
         let src = join_rel(host, main_root, &rel);
         let dst = join_rel(host, worktree, &rel);
-        if host.stat(&dst).is_ok() {
-            continue;
-        }
-        let result = if host.id().is_local() {
-            copy_local(&src, &dst)
-        } else {
-            copy_remote(host, &src, &dst, &mut budget)
+        let result = match super::exists(host, &dst) {
+            Ok(true) => continue,
+            Ok(false) if host.id().is_local() => copy_local(&src, &dst),
+            Ok(false) => copy_remote(host, &src, &dst, &mut budget),
+            Err(e) => Err(e),
         };
         match result {
             Ok(()) => out.copied.push(rel),

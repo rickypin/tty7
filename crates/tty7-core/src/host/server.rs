@@ -771,7 +771,7 @@ fn run_request(
             (ReplyOk::Entries(entries), Vec::new())
         }
         ControlRequest::Stat { path } => (ReplyOk::Meta(h.stat(&p(&path))?), Vec::new()),
-        ControlRequest::Exists { path } => (ReplyOk::Bool(h.exists(&p(&path))), Vec::new()),
+        ControlRequest::Exists { path } => (ReplyOk::Bool(h.exists(&p(&path))?), Vec::new()),
         ControlRequest::Canonicalize { path } => {
             let canon = h.canonicalize(&p(&path))?;
             (
@@ -3075,7 +3075,7 @@ mod tests {
         }
 
         let started = Instant::now();
-        assert!(p.host.exists(tmp.path()));
+        assert!(p.host.exists(tmp.path()).unwrap());
         assert!(
             started.elapsed() < Duration::from_millis(800),
             "24 in-flight gits stalled a trivial request"

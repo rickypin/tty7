@@ -1275,6 +1275,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileDropIntoItself => "A folder cannot be copied into itself.",
         L10nKey::FileDropNotHere => "Not on this machine.",
         L10nKey::FileDropNameTaken => "Another item in the same drop already has that name.",
+        L10nKey::FileDropNotLooked => {
+            "It could not be found out whether something by that name is there already, so it was not copied. {why}"
+        }
+        L10nKey::FileDropTaken => {
+            "Something by that name is there now, and it was left alone. Drop yours again to be asked whether to replace it."
+        }
         L10nKey::FileDropTooDeep => "Nested more than {n} folders deep.",
         L10nKey::FileDropTooLarge => "Larger than {limit} MB — send it over SFTP instead.",
         L10nKey::FileDropNoWorkingName => "No free name beside it to copy onto first.",

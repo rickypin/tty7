@@ -19,6 +19,8 @@
 //!   is typed in can be an old one.
 
 pub mod include;
+#[cfg(test)]
+mod no_answer_tests;
 pub mod setup;
 mod survey;
 
@@ -81,6 +83,11 @@ fn git(host: &dyn Host, dir: &Path, args: &[&str]) -> Result<String, String> {
         Ok(out) => Err(out.stderr_trimmed()),
         Err(e) => Err(format!("failed to run git: {e}")),
     }
+}
+
+fn exists(host: &dyn Host, path: &Path) -> Result<bool, String> {
+    host.exists(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 fn branch_exists(host: &dyn Host, repo_root: &Path, name: &str) -> bool {
@@ -467,7 +474,7 @@ pub fn find(host: &dyn Host, cwd: &Path, target: &str) -> Result<ManagedWorktree
     } else {
         host.join(&repo_dir(host, cwd)?.1, target)
     };
-    if !host.exists(&path) {
+    if !exists(host, &path)? {
         return Err(format!("no worktree at {}", path.display()));
     }
     let (path, branch, main_root) = locate(host, &path)
@@ -509,7 +516,8 @@ pub fn defaults(host: &dyn Host, cwd: &Path) -> Result<WorktreeDefaults, String>
     let name = Names::new().unique(|name| {
         retired.iter().any(|r| r == name)
             || branch_exists(host, &repo_root, name)
-            || host.exists(&host.join(&dir, name))
+            // Only a suggestion: `create` looks again.
+            || host.exists(&host.join(&dir, name)).unwrap_or(false)
     });
     let has_setup = setup::find(host, &repo_root).is_some();
     Ok(WorktreeDefaults {
@@ -627,7 +635,7 @@ pub fn create(host: &dyn Host, cwd: &Path, req: &WorktreeRequest) -> Result<NewW
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     exclude(host, &main_root);
 
-    if host.exists(&path) {
+    if exists(host, &path)? {
         return Err(format!("{} already exists", path.display()));
     }
     refresh(host, &repo_root, &req.base);

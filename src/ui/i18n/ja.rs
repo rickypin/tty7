@@ -1342,6 +1342,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropIntoItself => "フォルダを自分自身の中にはコピーできません",
         L10nKey::FileDropNotHere => "このマシンにはありません",
         L10nKey::FileDropNameTaken => "同じドロップ内の別の項目がすでにこの名前を使っています",
+        L10nKey::FileDropNotLooked => {
+            "同じ名前のものがすでにあるか確認できなかったため、コピーしませんでした。{why}"
+        }
+        L10nKey::FileDropTaken => {
+            "同じ名前のものがあるため、置き換えませんでした。もう一度ドロップすると、置き換えるかどうかを確認します"
+        }
         L10nKey::FileDropTooDeep => "フォルダの入れ子が {n} 階層を超えています",
         L10nKey::FileDropTooLarge => "{limit} MB を超えています。SFTP で転送してください",
         L10nKey::FileDropNoWorkingName => "隣に空いている一時的な名前がなく、先にコピーできません",

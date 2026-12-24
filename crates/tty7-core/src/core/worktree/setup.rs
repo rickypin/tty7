@@ -98,7 +98,7 @@ pub fn hint(host: &dyn Host, worktree: &Path) -> Option<&'static str> {
     ];
     LOCKS
         .iter()
-        .find(|(file, _)| host.exists(&host.join(worktree, file)))
+        .find(|(file, _)| host.exists(&host.join(worktree, file)).unwrap_or(false))
         .map(|(_, cmd)| *cmd)
 }
 
