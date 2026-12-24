@@ -1873,8 +1873,7 @@ impl Tty7App {
         );
         // The Files tab's one field drives both of its searches: names here,
         // and what the files say through the content search.
-        let panel_search =
-            crate::ui::panel_search::PanelSearchState::new(file_search.clone(), window, cx);
+        let panel_search = crate::ui::panel_search::PanelSearchState::new(file_search.clone(), cx);
         let mut app = Self {
             tabs,
             active,
