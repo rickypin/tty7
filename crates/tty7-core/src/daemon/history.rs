@@ -128,6 +128,12 @@ fn merge_back(path: &Path) {
     let Some(origin) = read_origin(&with_suffix(path, ".origin")) else {
         return;
     };
+    // It can be on another filesystem than the pane's own file, and one that
+    // does not answer.
+    let _call = crate::daemon::fs_calls::CALLS.begin(&origin);
+    if !can_take_history(&origin) {
+        return;
+    }
     let seeded: usize = std::fs::read_to_string(with_suffix(path, ".seed"))
         .ok()
         .and_then(|text| text.trim().parse().ok())
@@ -155,22 +161,24 @@ fn merge_back(path: &Path) {
     }
 }
 
-/// The path the shell said it seeded from, if it is one worth writing to.
+/// The path the shell said it seeded from.
 ///
 /// It arrives from inside a pane, which is a place a user's rc file can put
 /// anything at all. A relative path would be resolved against the daemon's
 /// working directory rather than the pane's, so it would name a file nobody
-/// meant. A path that does not exist yet is fine and is the first-ever shell's
-/// case — its history file is created by this very append — but its directory
-/// has to be one already, so a typo cannot make this build a tree.
+/// meant.
 fn read_origin(path: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(path).ok()?;
     let origin = PathBuf::from(text.trim());
-    if !origin.is_absolute() || origin.is_dir() {
-        return None;
-    }
-    let parent_exists = origin.parent().is_some_and(Path::is_dir);
-    (origin.is_file() || parent_exists).then_some(origin)
+    origin.is_absolute().then_some(origin)
+}
+
+/// Whether `origin` is worth writing to. A path that does not exist yet is
+/// fine and is the first-ever shell's case — its history file is created by
+/// this very append — but its directory has to be one already, so a typo
+/// cannot make this build a tree.
+fn can_take_history(origin: &Path) -> bool {
+    !origin.is_dir() && (origin.is_file() || origin.parent().is_some_and(Path::is_dir))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -271,6 +279,28 @@ mod tests {
         assert!(!with_suffix(&pane, ".seed").exists());
         assert!(!with_suffix(&pane, ".origin").exists());
         let _ = std::fs::remove_file(&origin);
+    }
+
+    /// A handoff has to know of the look at the user's history file, which may
+    /// be on a filesystem that does not answer.
+    #[test]
+    fn giving_a_history_back_waits_while_calls_are_stopped() {
+        pin_config_dir();
+        let origin = a_global_history("counted", "old command\n");
+        let pane = seed(80_009, &origin);
+        std::fs::write(&pane, "old command\nnew command\n").unwrap();
+        let stopped = crate::daemon::fs_calls::CALLS
+            .stop(std::time::Duration::ZERO)
+            .expect("no call is out");
+        let closed = std::thread::spawn(|| retire(80_009));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let waited = !closed.is_finished();
+        drop(stopped);
+        closed.join().unwrap();
+        let given_back = std::fs::read_to_string(&origin).unwrap();
+        let _ = std::fs::remove_file(&origin);
+        assert!(waited, "asked while calls are stopped");
+        assert_eq!(given_back, "old command\nnew command\n");
     }
 
     #[test]

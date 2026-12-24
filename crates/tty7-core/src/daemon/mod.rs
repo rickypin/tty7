@@ -3,6 +3,7 @@ pub mod control;
 pub mod duplex;
 /// Stopping and handing off, kept from running side by side.
 pub(crate) mod ending;
+pub(crate) mod fs_calls;
 /// Upgrading the daemon in place, keeping the ptys and the shells on them.
 ///
 /// Unix only, and not for want of trying: `execve` is what makes it possible,
