@@ -21,12 +21,17 @@
 //! [`line`]: the `print!` family has no way to express "the reader left".
 
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exit code once the reader is gone. Unix rarely gets here — SIGPIPE has
 /// already killed the process, and shells render that as 141 — so this is
 /// Windows's answer, and Windows has no signal convention to imitate. Success
 /// is the honest report: everything the reader asked for did reach it.
 const READER_GONE: i32 = 0;
+
+/// Whether what went out last stopped short of the end of its line, as the
+/// output of a command may that `run` streams.
+static MID_LINE: AtomicBool = AtomicBool::new(false);
 
 /// Let a hung-up pipe end this process the way it ends `cat`.
 ///
@@ -65,11 +70,18 @@ pub fn out(bytes: &[u8]) {
         eprintln!("tty7: writing to stdout: {e}");
         std::process::exit(1);
     }
+    if let Some(last) = bytes.last() {
+        MID_LINE.store(*last != b'\n', Ordering::Relaxed);
+    }
 }
 
-/// One line and its newline, in a single write.
+/// One line and its newline, in a single write, and none of it on the line
+/// something else began.
 pub fn line(text: &str) {
-    let mut buf = String::with_capacity(text.len() + 1);
+    let mut buf = String::with_capacity(text.len() + 2);
+    if MID_LINE.load(Ordering::Relaxed) {
+        buf.push('\n');
+    }
     buf.push_str(text);
     buf.push('\n');
     out(buf.as_bytes());

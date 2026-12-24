@@ -2632,7 +2632,8 @@ fn engagement_for(cx: &mut gpui::App, workspace: WorkspaceId) -> Engagement {
     }
 }
 
-/// Claims every pane of `workspace` for a relink and files it in `waves`.
+/// Claims every pane `workspace` has on its machine for a relink and files it
+/// in `waves`. Nothing happened to the others: see [`is_on_machine`].
 ///
 /// Claimed here, before any dial, so the pump's sweep — which runs every
 /// 250 ms and sees these panes as dead until they adopt — does not fire a
@@ -2643,7 +2644,10 @@ fn claim_relinks(cx: &mut gpui::App, workspace: WorkspaceId, waves: &mut RelinkW
     if matches!(route, crate::terminal::PaneRoute::Local) {
         return;
     }
-    let (front, back) = panes_front_first_of(cx, workspace);
+    let host = WorkspaceStore::host_of(cx, workspace);
+    let (mut front, mut back) = panes_front_first_of(cx, workspace);
+    front.retain(|view| is_on_machine(view, host, cx));
+    back.retain(|view| is_on_machine(view, host, cx));
     if front.is_empty() && back.is_empty() {
         return;
     }
@@ -2990,12 +2994,24 @@ fn refresh_window_shells(cx: &mut gpui::App, workspace: WorkspaceId) {
     app.update(cx, |app, cx| app.refresh_shells(cx));
 }
 
-/// Detaches every pane of `workspace`'s window from its daemon. A detach ends
-/// the stream only; the process in the pane runs on for whoever drives it next.
+/// Detaches every pane `workspace`'s window has on the workspace's machine. A
+/// detach ends the stream only; the process in the pane runs on for whoever
+/// drives it next. Nobody drives the others next: see [`is_on_machine`].
 pub(crate) fn release_panes(cx: &mut gpui::App, workspace: WorkspaceId) {
+    let host = WorkspaceStore::host_of(cx, workspace);
     for view in panes_of(cx, workspace) {
-        view.update(cx, |view, cx| view.detach_link(cx));
+        if is_on_machine(&view, host, cx) {
+            view.update(cx, |view, cx| view.detach_link(cx));
+        }
     }
+}
+
+/// Whether `view` shows a pane of `host`'s own. An SSH tab opened in a window
+/// on another machine does not: this computer dialled it and runs its pane, so
+/// it keeps its connection whatever becomes of the machine's, and its number
+/// means nothing there. The machine may have a different pane by that number.
+fn is_on_machine(view: &TerminalViewEntity, host: HostId, cx: &gpui::App) -> bool {
+    view.read(cx).host_id() == host
 }
 
 pub(crate) fn pump_auth_sheets(cx: &mut gpui::App) {
@@ -3598,7 +3614,7 @@ mod tests {
     /// A live `Connected` over a socketpair, served by a real control server in
     /// a thread — what a connect that finally landed hands `finish_connect`.
     #[cfg(unix)]
-    fn fake_connected(connection_key: &str) -> remote_connect::Connected {
+    pub(super) fn fake_connected(connection_key: &str) -> remote_connect::Connected {
         use tty7_core::daemon::control::ControlHello;
         use tty7_core::host::local::LocalHost;
         use tty7_core::host::server::{Services, serve_with};
@@ -6260,5 +6276,208 @@ mod tests {
                 assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
             }
         }
+    }
+}
+
+/// A window on another machine can also hold SSH tabs that were dialled from
+/// this computer. Their panes are this computer's, and so are the numbers they
+/// go by: the machine may well have a pane of the same number.
+#[cfg(all(test, unix))]
+mod ssh_tabs_in_a_remote_window_tests {
+    use super::*;
+    use crate::daemon::protocol::{AuthResponse, ClientMsg};
+    use crate::daemon::transport::Stream;
+    use crate::terminal::view::{quiet_test_pane, quiet_test_ssh_pane};
+    use crate::ui::app::test_window::harness;
+    use crate::ui::app::unplaced_pane_gpui_tests::FakeDaemon;
+    use crate::ui::pane::{Pane, PaneSlot};
+    use crate::ui::ssh_prompt::test_questions::{
+        AskingPane, password, sheet_on_screen, ssh_tab, submit,
+    };
+    use gpui::{Entity, TestAppContext, VisualContext as _, VisualTestContext};
+
+    /// The numbers of the SSH tabs' panes, and of others the machine has too.
+    const IN_FRONT: u64 = 7;
+    const BEHIND: u64 = 9;
+    const THE_MACHINES: u64 = 8;
+
+    struct MixedWindow {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        target: RemoteTarget,
+        workspace: WorkspaceId,
+        ssh: AskingPane,
+        _behind: AskingPane,
+        /// The far end of the pane the window has on the machine.
+        machines: Stream,
+    }
+
+    impl MixedWindow {
+        /// A tab on the machine, an SSH tab and, in front of them, another one
+        /// whose connection is asking for a password.
+        fn asking(cx: &mut TestAppContext) -> Self {
+            let (app, mut vcx) = harness(cx);
+            let target = RemoteTarget::LocalStdio {
+                program: "tty7-server".into(),
+                args: Vec::new(),
+            };
+            let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
+                target.clone(),
+                WorkspaceId::new(),
+            ));
+            entry.open = true;
+            let workspace = entry.id;
+            let handle = vcx.window_handle();
+            let weak = app.downgrade();
+            let machines = app.update_in(&mut vcx, |app, window, cx| {
+                WorkspaceStore::install_for_test(
+                    cx,
+                    crate::core::session::WindowViews {
+                        views: vec![entry],
+                        active: None,
+                    },
+                );
+                crate::ui::windows::WindowRegistry::init(cx);
+                crate::ui::windows::WindowRegistry::register(cx, workspace, handle, weak);
+                app.workspace = workspace;
+                let (view, stream) = quiet_test_pane(THE_MACHINES, window, cx);
+                let on = pane_workspace_for(cx, workspace);
+                assert!(on.is_some(), "the window is on a machine");
+                view.update(cx, |view, _| view.set_workspace(on));
+                app.tabs
+                    .push(crate::ui::app::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                stream
+            });
+            let _behind = ssh_tab(BEHIND, &app, &mut vcx);
+            let mut ssh = ssh_tab(IN_FRONT, &app, &mut vcx);
+            app.update_in(&mut vcx, |app, window, cx| app.activate(2, window, cx));
+            ssh.ask(1, password("build-box"), &app, &mut vcx);
+            let mut window = Self {
+                app,
+                vcx,
+                target,
+                workspace,
+                ssh,
+                _behind,
+                machines,
+            };
+            window.still_asks();
+            window
+        }
+
+        fn still_asks(&mut self) {
+            assert_eq!(
+                sheet_on_screen(&self.app, &mut self.vcx),
+                Some(self.ssh.view.entity_id())
+            );
+        }
+
+        /// The password typed now goes to the connection that asked for it.
+        fn answers_where_it_was_asked(&mut self) {
+            self.still_asks();
+            self.vcx.simulate_input("hunter2");
+            submit(&mut self.vcx);
+            assert_eq!(
+                self.ssh.answer(),
+                Some((1, AuthResponse::Secret("hunter2".into())))
+            );
+        }
+    }
+
+    /// Whether the window let go of the pane at the far end of `stream`: said
+    /// so, or, on a machine too busy for that, hung up.
+    fn was_let_go(stream: &mut Stream) -> bool {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        loop {
+            match ClientMsg::read(stream) {
+                Ok(ClientMsg::Detach) => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    use std::io::ErrorKind::{TimedOut, WouldBlock};
+                    return !matches!(e.kind(), TimedOut | WouldBlock);
+                }
+            }
+        }
+    }
+
+    /// Asking the machine for the SSH tab's number would put the machine's
+    /// pane of that number in the tab, and take the password there.
+    #[gpui::test]
+    fn an_ssh_tab_keeps_its_connection_when_the_windows_machine_comes_back(
+        cx: &mut TestAppContext,
+    ) {
+        let machine = FakeDaemon::running(&[IN_FRONT, BEHIND, THE_MACHINES]);
+        let mut window = MixedWindow::asking(cx);
+        let target = window.target.clone();
+        let link = tests::fake_connected(&target.connection_key());
+        window
+            .vcx
+            .update(|_, cx| finish_attempt(cx, target.host_id(), &target, Ok((link, Vec::new()))));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !machine.attached().contains(&THE_MACHINES) {
+            assert!(
+                Instant::now() < deadline,
+                "the machine's own pane is asked back, not {:?}",
+                machine.attached()
+            );
+            // Panes behind the one on screen wait on this clock.
+            window.vcx.executor().advance_clock(FRONT_WAVE_POLL);
+            window.vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.vcx.run_until_parked();
+        assert_eq!(machine.attached(), [THE_MACHINES]);
+
+        window.answers_where_it_was_asked();
+        assert_eq!(machine.answered(), [0_u64; 0]);
+    }
+
+    #[gpui::test]
+    fn an_ssh_tab_outlasts_another_client_taking_the_workspace(cx: &mut TestAppContext) {
+        let mut window = MixedWindow::asking(cx);
+        let workspace = window.workspace;
+        window
+            .vcx
+            .update(|_, cx| yield_workspace(cx, workspace, "other".into()));
+        assert!(was_let_go(&mut window.machines));
+        window.answers_where_it_was_asked();
+    }
+
+    #[gpui::test]
+    fn an_ssh_tab_outlasts_disconnecting_from_the_windows_machine(cx: &mut TestAppContext) {
+        let mut window = MixedWindow::asking(cx);
+        let host = window.target.host_id();
+        window.vcx.update(|_, cx| RemoteLinks::disconnect(cx, host));
+        assert!(was_let_go(&mut window.machines));
+        window.answers_where_it_was_asked();
+    }
+
+    /// In a window on this computer the SSH tabs are part of what another
+    /// client takes over.
+    #[gpui::test]
+    fn a_window_on_this_computer_lets_go_of_its_ssh_tabs_too(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let handle = vcx.window_handle();
+        let weak = app.downgrade();
+        let mut streams = app.update_in(&mut vcx, |app, window, cx| {
+            WorkspaceStore::install_for_test(cx, crate::core::session::WindowViews::default());
+            crate::ui::windows::WindowRegistry::init(cx);
+            crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, weak);
+            let panes = [
+                quiet_test_pane(1, window, cx),
+                quiet_test_ssh_pane(2, window, cx),
+            ];
+            panes.map(|(view, stream)| {
+                app.tabs
+                    .push(crate::ui::app::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                stream
+            })
+        });
+        let workspace = app.read_with(&vcx, |app, _| app.workspace);
+        vcx.update(|_, cx| release_panes(cx, workspace));
+        assert_eq!(streams.each_mut().map(was_let_go), [true, true]);
     }
 }

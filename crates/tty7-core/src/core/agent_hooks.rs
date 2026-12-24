@@ -3481,6 +3481,29 @@ function inputSessionId(): string {
   return validUuid(raw) ? raw.toLowerCase() : "";
 }
 
+type InputChannel = { id: string; dir: string; taken: boolean };
+
+/** The input channel of the session tty7 traces in this process, if it does.
+ *
+ *  It comes in the environment, which everything the agent starts inherits: a
+ *  Pi among that would read what was written to this one. So the first load
+ *  takes it out of there. A reload evaluates this file anew and needs it again,
+ *  which is why it stays on globalThis. */
+function inputChannel(): InputChannel | undefined {
+  const held = globalThis as unknown as Record<symbol, InputChannel | undefined>;
+  const key = Symbol.for("tty7.agent-input");
+  const id = process.env["TTY7_AGENT_INPUT"] === "1" ? inputSessionId() : "";
+  if (id) held[key] ??= { id, dir: inputQueueDir(), taken: false };
+  for (const name of [
+    "TTY7_AGENT_INPUT",
+    "TTY7_AGENT_SESSION_ID",
+    "TTY7_AGENT_INPUT_QUEUE_DIR",
+  ]) {
+    delete process.env[name];
+  }
+  return held[key];
+}
+
 function queuePath(dir: string, id: string): string {
   return join(dir, id + ".json");
 }
@@ -3687,7 +3710,12 @@ function pollInput(
   }
 }
 
-function emit(event: string, ctx?: SessionCtx, extra?: Record<string, unknown>): void {
+function emit(
+  event: string,
+  ctx?: SessionCtx,
+  extra?: Record<string, unknown>,
+  env?: Record<string, string>,
+): void {
   try {
     const payload: Record<string, unknown> = { agent_pid: process.pid };
     try {
@@ -3705,17 +3733,20 @@ function emit(event: string, ctx?: SessionCtx, extra?: Record<string, unknown>):
     }
     const text = JSON.stringify(payload);
     const args = ["agent-hook", "__SLUG__", event];
+    const more = env ? { env: { ...process.env, ...env } } : {};
     // Nothing to send → leave stdin closed rather than handing the emitter a
     // pipe it has to read to EOF.
     if (text) {
-      spawnSync(EXE, args, { input: text, stdio: ["pipe", "ignore", "ignore"] });
+      spawnSync(EXE, args, { input: text, stdio: ["pipe", "ignore", "ignore"], ...more });
     } else {
-      spawnSync(EXE, args, { stdio: ["ignore", "ignore", "ignore"] });
+      spawnSync(EXE, args, { stdio: ["ignore", "ignore", "ignore"], ...more });
     }
   } catch {}
 }
 
 export default function (pi: ExtensionAPI) {
+  // First of all, so that nothing started from here on inherits it.
+  const traced = inputChannel();
   if (!process.env["TTY7"]) return;
   // Extension load = the agent is running in this pane. No context here yet,
   // so the id rides on session_start instead.
@@ -3723,26 +3754,30 @@ export default function (pi: ExtensionAPI) {
   // Input channel is opt-in: only a traced virtual session sets
   // TTY7_AGENT_INPUT=1 together with its session id and private queue path.
   // Normal Pi sessions never poll, report the capability, or touch the queue.
-  const inputId = inputSessionId();
-  const inputDir = inputQueueDir();
-  const inputEnabled =
-    process.env["TTY7_AGENT_INPUT"] === "1" &&
-    !!inputId &&
-    typeof (pi as unknown as Record<string, unknown>)["sendUserMessage"] === "function";
+  // Neither does a subagent that runs in this process, as Oh My Pi's do: the
+  // traced session came first, and has the channel until it is over.
+  const channel =
+    traced &&
+    !traced.taken &&
+    typeof (pi as unknown as Record<string, unknown>)["sendUserMessage"] === "function"
+      ? traced
+      : null;
+  if (channel) channel.taken = true;
   const channelPrompts: string[] = [];
   const inputDelivered = new Set<string>();
   const inputPending = new Set<string>();
   let inputStopped = false;
   let inputTimer: ReturnType<typeof setInterval> | null = null;
   const announceInput = () => {
-    if (!inputEnabled || inputStopped) return;
-    emit("input-capability", undefined, { version: INPUT_CHANNEL_VERSION });
+    if (!channel || inputStopped) return;
+    const session = { TTY7_AGENT_INPUT: "1", TTY7_AGENT_SESSION_ID: channel.id };
+    emit("input-capability", undefined, { version: INPUT_CHANNEL_VERSION }, session);
   };
-  if (inputEnabled) {
+  if (channel) {
     const poll = () => {
       if (inputStopped) return;
       try {
-        pollInput(pi, inputDir, inputId, inputDelivered, inputPending, channelPrompts);
+        pollInput(pi, channel.dir, channel.id, inputDelivered, inputPending, channelPrompts);
       } catch {}
     };
     poll();
@@ -3805,6 +3840,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", (_event, ctx) => {
     inputStopped = true;
+    if (channel) channel.taken = false;
     if (inputTimer) {
       clearInterval(inputTimer);
       inputTimer = null;
@@ -8218,6 +8254,7 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             "privateFile",
             "INPUT_CHANNEL_VERSION",
             "channelPrompts",
+            "delete process.env[name]",
         ] {
             assert!(bridge.contains(needle), "pi bridge contains {needle}");
         }
@@ -8472,5 +8509,173 @@ console.log(JSON.stringify({ calls, handlerNames: Object.keys(handlers) }));
         let log = std::fs::read_to_string(&hook_log).unwrap();
         assert!(log.contains("agent-hook pi session-start"), "{log}");
         assert!(!log.contains("input-capability"), "{log}");
+    }
+}
+
+/// Who in and under a traced Pi gets its input channel, with the extension run
+/// for real in node.
+#[cfg(all(test, unix))]
+mod pi_input_channel_tests {
+    use super::*;
+    use crate::core::agent_input::{
+        AGENT_SESSION_ID_ENV, AGENT_SESSION_INPUT_ENV, AGENT_SESSION_INPUT_QUEUE_DIR_ENV,
+        AgentSessionInputQueue, enqueue_item, prepare_queue_dir, queue_path, write_queue,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    /// `load` is what Pi does with the file at every start of a session and at
+    /// `/reload`, which evaluates it anew. The message comes once `load` ran,
+    /// as a user's does.
+    const HARNESS: &str = r#"
+import { spawnSync } from "node:child_process";
+import { renameSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [harness, bridge, step] = process.argv.slice(1);
+let loads = 0;
+async function load() {
+  const url = `${pathToFileURL(bridge).href}?${++loads}`;
+  const got = [];
+  const handlers = {};
+  (await import(url)).default({
+    on(name, fn) { handlers[name] = fn; },
+    sendUserMessage(text) { got.push(text); },
+  });
+  return { got, end: () => handlers["session_shutdown"]({}, {}) };
+}
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const message = () => renameSync(process.env.TEST_MESSAGE, process.env.TEST_QUEUE);
+async function delivered(...sessions) {
+  for (let n = 0; n < 200 && !sessions.some((s) => s.got.length); n++) await wait(50);
+  await wait(600);
+  return sessions.map((s) => s.got);
+}
+let out;
+if (step === "tool") {
+  const outer = await load();
+  message();
+  // The way a tool of the agent runs a command: with this environment as it
+  // is now. Nothing else runs here until it is done.
+  const tool = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", harness, bridge, "inner"],
+    { env: { ...process.env, TEST_LOG: process.env.TEST_LOG + ".inner" } },
+  );
+  out = { inner: JSON.parse(String(tool.stdout)), outer: (await delivered(outer))[0] };
+} else if (step === "inner") {
+  const channel = ["TTY7_AGENT_INPUT", "TTY7_AGENT_SESSION_ID", "TTY7_AGENT_INPUT_QUEUE_DIR"];
+  const env = channel.filter((name) => name in process.env);
+  const inner = await load();
+  await wait(600);
+  out = { env, got: inner.got };
+} else if (step === "reload") {
+  const first = await load();
+  const beside = await load();
+  first.end();
+  const reloaded = await load();
+  message();
+  out = await delivered(first, beside, reloaded);
+}
+console.log(JSON.stringify(out));
+"#;
+
+    /// What the harness printed, and what the extension reported: in the Pi the
+    /// harness is, and in the one a tool of it ran. `None` without a node that
+    /// takes the extension as it is.
+    fn run(step: &str, id: &str) -> Option<(serde_json::Value, String, String)> {
+        let version = Command::new("node").arg("--version").output().ok()?;
+        let version = String::from_utf8_lossy(&version.stdout).into_owned();
+        let mut parts = version.trim().trim_start_matches('v').split('.');
+        let mut part = || parts.next().and_then(|s| s.parse::<u32>().ok());
+        if (part()?, part()?) < (22, 6) {
+            return None;
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // Written where the extension does not look, and moved from there.
+        let session = id.parse().unwrap();
+        for queues in ["queues", "later"] {
+            prepare_queue_dir(&at(queues)).unwrap();
+        }
+        let mut queue = AgentSessionInputQueue::new(session);
+        let now = crate::daemon::agent_sessions::system_now_ms();
+        enqueue_item(&mut queue, "for the outer one", now).unwrap();
+        write_queue(&at("later"), &queue).unwrap();
+
+        let exe = at("hook.sh");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\ncat >/dev/null\necho \"$3 $TTY7_AGENT_INPUT $TTY7_AGENT_SESSION_ID\" >> \"$TEST_LOG\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = crate::host::local::LocalHost::new();
+        let target = HookTarget {
+            host: &*host,
+            home: dir.path().to_path_buf(),
+            exe,
+        };
+        std::fs::write(
+            at("bridge.ts"),
+            pi_extension_ts(&target, HookAgent::Pi).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(at("harness.mjs"), HARNESS).unwrap();
+
+        let out = Command::new("node")
+            .arg("--experimental-strip-types")
+            .args([at("harness.mjs"), at("bridge.ts"), PathBuf::from(step)])
+            .env("TTY7", "1")
+            .env(AGENT_SESSION_INPUT_ENV, "1")
+            .env(AGENT_SESSION_ID_ENV, id)
+            .env(AGENT_SESSION_INPUT_QUEUE_DIR_ENV, at("queues"))
+            .env("TEST_MESSAGE", queue_path(&at("later"), session))
+            .env("TEST_QUEUE", queue_path(&at("queues"), session))
+            .env("TEST_LOG", at("log"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let log = |name: &str| std::fs::read_to_string(at(name)).unwrap_or_default();
+        Some((
+            serde_json::from_slice(&out.stdout).unwrap(),
+            log("log"),
+            log("log.inner"),
+        ))
+    }
+
+    fn announced(id: &str) -> String {
+        format!("input-capability 1 {id}\n")
+    }
+
+    #[test]
+    fn a_pi_that_a_tool_of_a_traced_one_starts_gets_none_of_its_input() {
+        let id = crate::core::agent_session::AgentSessionId::new().to_string();
+        let Some((out, log, inner_log)) = run("tool", &id) else {
+            return;
+        };
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "outer": ["for the outer one"],
+                "inner": { "env": [], "got": [] },
+            })
+        );
+        assert_eq!(log.matches(&announced(&id)).count(), 1, "{log}");
+        assert!(inner_log.contains("session-start"), "{inner_log}");
+        assert!(!inner_log.contains("input-capability"), "{inner_log}");
+    }
+
+    /// The channel is of the session that Pi runs: it goes on in what a reload
+    /// or `/new` puts in its place, and not in one that an extension opens
+    /// beside it in the same process.
+    #[test]
+    fn a_reload_of_pi_keeps_its_input_and_a_session_beside_it_gets_none() {
+        let id = crate::core::agent_session::AgentSessionId::new().to_string();
+        let Some((out, log, _)) = run("reload", &id) else {
+            return;
+        };
+        assert_eq!(out, serde_json::json!([[], [], ["for the outer one"]]));
+        assert_eq!(log.matches(&announced(&id)).count(), 2, "{log}");
     }
 }

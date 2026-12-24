@@ -14,6 +14,11 @@
 //! shutting it down once its last file has been closed for a while, restarting
 //! it when it crashes — happens here.
 //!
+//! A server runs code out of the project it is started in, so it is started
+//! only where the user has allowed that (`core::lsp_projects`). A file in a
+//! project nobody has answered for is [`Held`] instead of opened, and the
+//! editor asks above its text.
+//!
 //! Only files on this machine are served: a server runs next to the files it
 //! reads. A buffer from an SFTP or remote host is skipped in
 //! [`LspStore::sync_window`]; serving those means running the server on that
@@ -52,8 +57,11 @@ use self::client::{LspClient, ServerEvent};
 use self::convert::Encoding;
 use self::rpc::ResponseError;
 use self::servers::ServerSpec;
+use crate::core::lsp_projects::{self, Answer};
 use crate::ui::host_ops::off_thread;
 use crate::ui::i18n::{L10nKey, t};
+use crate::ui::links;
+use crate::ui::path_display::local_home;
 
 pub(crate) use self::apply::tell;
 pub(crate) use self::editor::LspBuffer;
@@ -157,6 +165,31 @@ pub(crate) enum LspStatus {
     Down(String),
 }
 
+/// A file that has a server, which was not started: its project is not one the
+/// user has allowed that in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// The program that would run.
+    pub(crate) server: String,
+    /// The directory it would run in, by its real path: what an answer is for.
+    pub(crate) project: PathBuf,
+    /// The answer was no. Otherwise there is none yet.
+    pub(crate) denied: bool,
+}
+
+/// An open file that is not in [`LspStore::docs`] because its server is held.
+struct HeldDoc {
+    owner: WeakEntity<InputState>,
+    why: Held,
+}
+
+/// Why no server was started.
+enum NotStarted {
+    /// It is not installed, or would not run.
+    Missing,
+    Held(Held),
+}
+
 /// How [`LspStore::context`] brings the server up to date before a request.
 pub(crate) enum Freshen<'a> {
     /// With this text — the caller's view of the buffer, from inside the
@@ -184,6 +217,8 @@ pub(crate) struct DocContext {
 pub(crate) struct LspStore {
     servers: HashMap<ServerKey, Server>,
     docs: HashMap<PathBuf, Doc>,
+    /// By window, and path: another one can have the same file open.
+    held: HashMap<(EntityId, PathBuf), HeldDoc>,
     missing: HashMap<&'static str, Instant>,
     next_generation: u64,
     /// Each window editor's way to offer its buffers again, for when the
@@ -191,6 +226,9 @@ pub(crate) struct LspStore {
     windows: HashMap<EntityId, Resync>,
     /// `editor_lsp` as last seen, to tell a turn-on from any other change.
     enabled: bool,
+    /// Where a test looks for servers instead of on `PATH`.
+    #[cfg(test)]
+    search_path: Option<std::ffi::OsString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -267,19 +305,27 @@ impl LspStore {
 
     /// The `editor_lsp` setting, as it changes. Off closes every document
     /// and lets the servers go; on asks each window for its open buffers,
-    /// which starts them again — deferred, since the setting is changed from
-    /// inside some window's own update.
+    /// which starts them again.
     fn set_enabled(&mut self, enabled: bool, cx: &mut App) {
         let was = std::mem::replace(&mut self.enabled, enabled);
         if !enabled {
+            if !self.held.is_empty() {
+                self.held.clear();
+                cx.refresh_windows();
+            }
             if !self.docs.is_empty() || !self.servers.is_empty() {
                 self.close_all(cx);
             }
             return;
         }
-        if was {
-            return;
+        if !was {
+            self.resync(cx);
         }
+    }
+
+    /// Asks each window for its open buffers again. Deferred: what calls for
+    /// it can be inside one of those windows' own update.
+    fn resync(&self, cx: &mut App) {
         let windows: Vec<(EntityId, Resync)> = self
             .windows
             .iter()
@@ -322,12 +368,48 @@ impl LspStore {
             for path in stale {
                 store.close_doc(&path, cx);
             }
+            store.held.retain(|(window, _), _| *window != app_id);
             for buffer in buffers {
                 if !store.docs.contains_key(&buffer.path) {
                     store.open_doc(app_id, buffer, cx);
                 }
             }
         });
+    }
+
+    /// Set for a file of the window `app_id` that is waiting to be allowed its
+    /// server, or was refused it.
+    pub(crate) fn held<'a>(app_id: EntityId, path: &Path, cx: &'a App) -> Option<&'a Held> {
+        let store = cx.try_global::<LspStore>()?;
+        let doc = store.held.get(&(app_id, path.to_path_buf()))?;
+        Some(&doc.why)
+    }
+
+    /// Puts the question again to someone who has said no. The answer that is
+    /// kept stays until there is another.
+    pub(crate) fn ask_again(app_id: EntityId, path: &Path, cx: &mut App) {
+        if let Some(doc) =
+            try_store_mut(cx).and_then(|store| store.held.get_mut(&(app_id, path.to_path_buf())))
+        {
+            doc.why.denied = false;
+        }
+    }
+
+    /// The user's answer for `project`. Every window goes by it at once.
+    pub(crate) fn answer(project: &Path, answer: Answer, cx: &mut App) -> std::io::Result<()> {
+        lsp_projects::record(project, answer)?;
+        Self::update(cx, |store, cx| store.resync(cx));
+        Ok(())
+    }
+
+    /// Takes every answer back. What runs on the strength of one is stopped.
+    pub(crate) fn forget_answers(cx: &mut App) -> std::io::Result<()> {
+        lsp_projects::forget_all()?;
+        Self::update(cx, |store, cx| {
+            store.close_all(cx);
+            store.resync(cx);
+        });
+        Ok(())
     }
 
     /// A buffer's text changed. The server hears about it after a pause, or
@@ -539,7 +621,12 @@ impl LspStore {
             .servers
             .get(&key)
             .is_none_or(|s| s.phase == Phase::Stopping);
-        if needs_start && !self.start_server(key.clone(), spec, cx) {
+        if needs_start && let Err(why) = self.start_server(key.clone(), spec, cx) {
+            if let NotStarted::Held(why) = why {
+                let owner = buffer.input.downgrade();
+                self.held
+                    .insert((app_id, buffer.path), HeldDoc { owner, why });
+            }
             return;
         }
         let text = buffer.input.read(cx).text().clone();
@@ -750,30 +837,56 @@ impl LspStore {
 
     // ---- Servers ----
 
-    fn start_server(&mut self, key: ServerKey, spec: &'static ServerSpec, cx: &mut App) -> bool {
+    fn search_path(&self) -> std::ffi::OsString {
+        #[cfg(test)]
+        if let Some(path) = &self.search_path {
+            return path.clone();
+        }
+        std::env::var_os("PATH").unwrap_or_default()
+    }
+
+    /// The one place a server is started from, whether for a file or after a
+    /// crash, and so the one that asks whether it may be.
+    fn start_server(
+        &mut self,
+        key: ServerKey,
+        spec: &'static ServerSpec,
+        cx: &mut App,
+    ) -> Result<(), NotStarted> {
         if self
             .missing
             .get(spec.name)
             .is_some_and(|at| at.elapsed() < MISSING_RECHECK)
         {
-            return false;
+            return Err(NotStarted::Missing);
         }
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = self.search_path();
         let Some((program, args)) = servers::resolve(spec, &path) else {
             self.missing.insert(spec.name, Instant::now());
-            return false;
+            return Err(NotStarted::Missing);
         };
         self.missing.remove(spec.name);
         let label = program
             .file_name()
             .map(|n| n.to_string_lossy().trim_end_matches(".exe").to_owned())
             .unwrap_or_else(|| spec.name.to_owned());
+        let project = lsp_projects::real_path(&key.root);
+        match lsp_projects::answer(&project, local_home().as_deref()) {
+            Some(Answer::Allow) => {}
+            other => {
+                return Err(NotStarted::Held(Held {
+                    server: label,
+                    project,
+                    denied: other.is_some(),
+                }));
+            }
+        }
         let (client, events) = match LspClient::spawn(&label, &program, args, &key.root) {
             Ok(started) => started,
             Err(e) => {
                 log::warn!("lsp: could not start {label}: {e:#}");
                 self.missing.insert(spec.name, Instant::now());
-                return false;
+                return Err(NotStarted::Missing);
             }
         };
         log::info!("lsp: started {label} for {}", key.root.display());
@@ -831,7 +944,7 @@ impl LspStore {
                 _tasks: vec![init_task, events_task],
             },
         );
-        true
+        Ok(())
     }
 
     fn initialized(
@@ -1032,7 +1145,11 @@ impl LspStore {
         input.update(cx, |state, cx| {
             let text = state.text().clone();
             if !stale && sent.as_ref() == Some(&text) {
-                let mapped = convert::diagnostics_to_editor(&text, &diagnostics, encoding);
+                let mut mapped = convert::diagnostics_to_editor(&text, &diagnostics, encoding);
+                // The popover on an underline draws the message as Markdown.
+                for d in &mut mapped {
+                    d.message = links::web_links_only_cached(&d.message).to_string();
+                }
                 if let Some(set) = state.diagnostics_mut() {
                     set.replace_all(&text, mapped);
                 }
@@ -1115,7 +1232,7 @@ impl LspStore {
         // Forget the grace period for a program that vanished: the restart
         // is the check.
         self.missing.remove(spec.name);
-        if !self.start_server(key.clone(), spec, cx) {
+        if self.start_server(key.clone(), spec, cx).is_err() {
             if let Some(server) = self.servers.get_mut(key) {
                 server.phase = Phase::Dead;
             }
@@ -1411,7 +1528,9 @@ fn edit_buffers(
         let doc = cx
             .try_global::<LspStore>()
             .and_then(|store| store.docs.get(&target.path));
-        let input = doc.and_then(|doc| doc.owner.upgrade());
+        let input = cx
+            .try_global::<LspStore>()
+            .and_then(|store| store.buffer_of(&target.path));
         let windows = cx.windows();
         let window = doc
             .and_then(|doc| doc.window)
@@ -1519,7 +1638,30 @@ impl LspStore {
                 baseline.texts.insert(path.clone(), text);
             }
         }
+        for (_, path) in self.held.keys() {
+            if !baseline.texts.contains_key(path)
+                && let Some(owner) = self.buffer_of(path)
+            {
+                let text = owner.read(cx).text().clone();
+                baseline.texts.insert(path.clone(), text);
+            }
+        }
         baseline
+    }
+
+    /// The buffer an edit to `path` goes to, if the file is open: with a server,
+    /// or without because that is held. Of several windows' that is always the
+    /// same one's.
+    fn buffer_of(&self, path: &Path) -> Option<Entity<InputState>> {
+        if let Some(owner) = self.docs.get(path).and_then(|doc| doc.owner.upgrade()) {
+            return Some(owner);
+        }
+        self.held
+            .iter()
+            .filter(|((_, held), _)| held == path)
+            .filter_map(|((window, _), doc)| Some((*window, doc.owner.upgrade()?)))
+            .min_by_key(|(window, _)| *window)
+            .map(|(_, owner)| owner)
     }
 
     /// What those of `paths` that are open hold in their buffers.
@@ -1527,18 +1669,7 @@ impl LspStore {
         let Some(store) = cx.try_global::<LspStore>() else {
             return HashMap::new();
         };
-        let text = |path| {
-            Some(
-                store
-                    .docs
-                    .get(path)?
-                    .owner
-                    .upgrade()?
-                    .read(cx)
-                    .text()
-                    .clone(),
-            )
-        };
+        let text = |path| Some(store.buffer_of(path)?.read(cx).text().clone());
         paths
             .iter()
             .filter_map(|path| Some((path.clone(), text(path)?)))

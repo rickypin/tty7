@@ -78,7 +78,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopySshCommand => "复制 ssh 命令",
         L10nKey::SettingsStoredInTty7 => "保存在 tty7 设置中",
-        L10nKey::SettingsClickAgainToRemove => "再次点击以删除",
         L10nKey::SettingsRemoveHost => "删除主机",
         L10nKey::SettingsEditHost => "编辑",
         L10nKey::SettingsLive => "已连接",
@@ -378,13 +377,16 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "还有 {count} 个主机配置同样使用 {endpoint}，那些连接也需要重新输入密码。"
         }
         L10nKey::SettingsForgotPasswordFor => "已清除 {endpoint} 的已保存密码",
-        L10nKey::SettingsDeleteProfileBody => {
-            "为它保存的密码也会一并删除，除非还有别的连接用着同一个地址。"
+        L10nKey::SettingsRemoveHostTitle => "删除“{name}”？",
+        L10nKey::SettingsDeleteProfileBody => "为 {endpoint} 保存的密码会从系统钥匙串里删除。",
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "为这些密钥保存的口令会从系统钥匙串里删除：{keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "有 {count} 个已保存的远程工作区条目指向 {endpoint}，会一并从本机清除。远端机器上的会话照常跑——新建配置连上去就能在工作区列表里找回。"
         }
         L10nKey::SettingsCouldntForgetPassword => "无法清除 {endpoint} 的已保存密码：{error}",
+        L10nKey::SettingsCouldntForgetPassphrase => "无法清除 {key} 的已保存口令：{error}",
         L10nKey::SettingsSecurity => "安全",
         L10nKey::SettingsSecurityIntro => "主机可以在自己的高级选项中覆盖这些设置。",
         L10nKey::SettingsVerifyHostKeys => "校验主机密钥",
@@ -1244,8 +1246,15 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorGitGutterDesc => "在行号旁和滚动条上标出与暂存版本不同的行。",
         L10nKey::SettingsEditorLsp => "语言服务器",
         L10nKey::SettingsEditorLspDesc => {
-            "为支持的文件启动语言服务器，提供错误提示、补全和跳转到定义。仅限本机文件。"
+            "为支持的文件启动语言服务器，提供错误提示、补全和跳转到定义。语言服务器可能运行项目里的代码，所以每个项目第一次会先询问。仅限本机文件。"
         }
+        L10nKey::SettingsLspProjects => "语言服务器的项目",
+        L10nKey::SettingsLspProjectsDesc => {
+            "你允许或不允许运行语言服务器的项目。清除后会停止正在运行的语言服务器，并重新询问。"
+        }
+        L10nKey::SettingsLspProjectsForget => "全部清除",
+        L10nKey::SettingsLspProjectsForgotten => "已清除记住的所有项目",
+        L10nKey::SettingsLspProjectsNotForgotten => "无法清除记住的项目",
         L10nKey::SettingsEditorSoftWrap => "自动换行",
         L10nKey::SettingsEditorSoftWrapDesc => {
             "打开文件时启用自动换行。状态栏的换行按钮可单独切换某个文件。"
@@ -1258,6 +1267,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "git 更改 标记 差异 暂存 修改 新增 删除 gutter diff"
         }
         L10nKey::SettingsSearchEditorLspKeywords => "lsp 语言服务器 诊断 错误 警告 补全 定义",
+        L10nKey::SettingsSearchLspProjectsKeywords => {
+            "lsp 语言服务器 允许 拒绝 信任 权限 询问 项目 清除"
+        }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "换行 自动换行 长行 wrap",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => "markdown 预览 渲染 md",
         L10nKey::SettingsFilesShowHidden => "显示隐藏文件",
@@ -1315,6 +1327,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspServerMissing => "未安装 {name}",
         L10nKey::LspServerStarting => "{name} 启动中…",
         L10nKey::LspServerDown => "{name} 已停止",
+        L10nKey::LspAsk => {
+            "要在这个项目里运行 {name} 吗？它可能运行项目里的代码，例如构建脚本和插件。"
+        }
+        L10nKey::LspAllow => "允许",
+        L10nKey::LspDeny => "不允许",
+        L10nKey::LspNotAllowed => "这里不允许运行 {name}",
+        L10nKey::LspAnswerNotSaved => "无法保存你的选择",
         L10nKey::LspProblemsTooltip => "{errors} 个错误，{warnings} 个警告",
         L10nKey::SearchTabLocations => "位置",
         L10nKey::SearchPlaceholderLocations => "筛选找到的位置…",
@@ -1903,6 +1922,15 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ConfigUnreadableReload => {
             "config.json 读取失败。tty7 保留了当前在用的设置，文件也原样保留。修好权限或内容后会自动重载；在此之前保存设置会覆盖它。"
         }
+        L10nKey::ServersBrokenStartup => {
+            "{path} 无法加载：{error}。修好之前看不到其中保存的 SSH 主机。tty7 不会改动这个文件，修好后会自动重载。"
+        }
+        L10nKey::ServersBrokenReload => {
+            "{path} 无法加载：{error}。tty7 保留了已加载的 SSH 主机，不会改动这个文件。修好后会自动重载；在此之前不能更改主机。"
+        }
+        L10nKey::ServersBrokenNoChange => {
+            "{path} 有错误，暂时不能更改已保存的 SSH 主机：{error}。修好这个文件后，tty7 会自动重载。"
+        }
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "位于 {path} 的已关闭标签页的 worktree 有未提交的变更。删除前会先存到 refs/tty7/trash 下的一个引用。"
         }
@@ -1955,6 +1983,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AppWorktreeRemovedSnapshot => "它最后的状态在 {ref}",
         L10nKey::AppControlCharacterNotTyped => "未输入到 shell：文本中含有控制字符，例如制表符",
+        L10nKey::AppControlCharactersLeftOut => "粘贴时去掉了 {n} 个控制字符",
         L10nKey::AppPaneNoCodingAgent => "此窗格未运行编码 agent",
         L10nKey::AppForkNoCommand => "tty7 没有用于 {name} 的 fork 命令",
         L10nKey::AppForkLocalOnly => "无法在 SSH 或 WSL 会话里 fork {name} 会话",

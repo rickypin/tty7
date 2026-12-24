@@ -1,0 +1,17 @@
+# cargo-deny for the phone app, which is a workspace of its own with its own
+# lockfile. Run from this directory:
+#
+#   cargo deny --locked check advisories   # daily, .github/workflows/advisories.yml
+#
+# Only advisories are checked. Licenses, bans and sources are not: this file
+# has no policy for them. The root deny.toml's exceptions are not taken over,
+# because they are about versions that lockfile is held to and this one is not.
+
+[graph]
+# Every target and every feature, as for the desktop: iOS and Android each
+# pull in crates the other does not.
+all-features = true
+
+[advisories]
+# Each entry needs a reason, and a bd issue that removes it.
+ignore = []

@@ -37,6 +37,13 @@ and the error says so rather than guessing.
 Re-resolve `@N` immediately before using it. Pane and workspace ids are safe to
 remember.
 
+<Note>
+  Quote the variables you keep them in. `tty7 ws rm "$WS"` with `WS` unset is
+  refused as a blank address and does nothing. Without the quotes the shell
+  drops the argument, and a command that has a default takes it: `tty7 send $PANE
+  --key C-c` presses `C-c` in your own pane.
+</Note>
+
 ## Two ways to run something
 
 ### Blocking, with a real exit code
