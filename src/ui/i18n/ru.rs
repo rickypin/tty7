@@ -261,6 +261,19 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::QuitAndStop => "Выйти и остановить",
         L10nKey::CloseSshConnectionTitle => "Закрыть это SSH-соединение?",
         L10nKey::CloseSshConnectionBody => "Соединение активно. Закрытие завершит его.",
+        L10nKey::SshLeaveTitle => "Завершить {count} SSH-сеансов?",
+        L10nKey::SshLeaveBody => {
+            "{machines}\n\nSSH-вкладки в окне удалённой рабочей области запущены с этого компьютера и в неё не входят. Если продолжить, всё, что в них работает, завершится, как и их проброс портов."
+        }
+        L10nKey::SshLeaveNote => {
+            "Также завершатся {count} SSH-сеансов с этого компьютера и их проброс портов:\n{machines}"
+        }
+        L10nKey::SshLeaveGoOn => "Завершить и продолжить",
+        L10nKey::SshLeaveLeftTitle => "{count} SSH-сеансов, возможно, ещё работают",
+        L10nKey::SshLeaveLeftBody => {
+            "{machines}\n\nСервер tty7 на этом компьютере не подтвердил, что они завершены. Если продолжить, к тем, что ещё работают, не останется вкладки."
+        }
+        L10nKey::SshLeaveGoOnAnyway => "Всё равно продолжить",
         L10nKey::ClosePaneBusyTitle => "Закрыть эту панель?",
         L10nKey::CloseTabBusyTitle => "Закрыть эту вкладку?",
         L10nKey::CloseBusyCommandBody => "{what} ещё работает. Закрытие завершит процесс.",
@@ -1718,16 +1731,21 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::WindowThisWorkspace => "эта рабочая область",
         L10nKey::WindowConfirmTitle => "{verb} рабочую область «{name}»?",
         L10nKey::WindowStopUnreachable => {
-            "Компьютер недоступен. Все работающие на нём оболочки будут завершены."
+            "Компьютер недоступен. Работающие на нём оболочки продолжат работу."
         }
         L10nKey::WindowDeleteUnreachable => {
-            "Компьютер недоступен. Все работающие на нём оболочки будут завершены, расположение удалится."
+            "Компьютер недоступен, поэтому рабочая область только исчезнет из списка здесь. Работающие на нём оболочки продолжат работу, а при следующем подключении к этому компьютеру она снова появится в списке."
+        }
+        L10nKey::WindowStopFailed => "Не удалось остановить рабочую область «{name}»: {error}",
+        L10nKey::WindowDeleteFailed => "Не удалось удалить рабочую область «{name}»: {error}",
+        L10nKey::WindowEndFailed => {
+            "Она остаётся в списке, и часть её оболочек может ещё работать. ({error})"
         }
         L10nKey::WindowStopUnlisted => {
-            "Локальный сервер tty7 ответил, но не смог перечислить оболочки, поэтому неизвестно, сколько их ещё работает. Оболочки из расположения этой рабочей области будут завершены."
+            "Не удалось перечислить оболочки, поэтому неизвестно, сколько их ещё работает. Оболочки из расположения этой рабочей области будут завершены."
         }
         L10nKey::WindowDeleteUnlisted => {
-            "Локальный сервер tty7 ответил, но не смог перечислить оболочки, поэтому неизвестно, сколько их ещё работает. Оболочки из расположения этой рабочей области будут завершены, расположение удалится."
+            "Не удалось перечислить оболочки, поэтому неизвестно, сколько их ещё работает. Оболочки из расположения этой рабочей области будут завершены, расположение удалится."
         }
         L10nKey::WindowStopShells => "Работающие оболочки ({count}) будут завершены.",
         L10nKey::WindowDeleteShells => {
@@ -2902,6 +2920,29 @@ pub fn translate_variant_ru(key: L10nKey, branch: &'static str) -> Option<&'stat
         (L10nKey::SftpReplaceBody, "other") => {
             "{names} уже есть в этой папке. Загрузка перезапишет файлы."
         }
+        (L10nKey::SshLeaveTitle, "zero") => "Нет SSH-сеансов для завершения",
+        (L10nKey::SshLeaveTitle, "one") => "Завершить {count} SSH-сеанс?",
+        (L10nKey::SshLeaveTitle, "few") => "Завершить {count} SSH-сеанса?",
+        (L10nKey::SshLeaveTitle, "many") => "Завершить {count} SSH-сеансов?",
+        (L10nKey::SshLeaveTitle, "other") => "Завершить {count} SSH-сеансов?",
+        (L10nKey::SshLeaveNote, "zero") => "SSH-сеансы с этого компьютера не затронуты.",
+        (L10nKey::SshLeaveNote, "one") => {
+            "Также завершится {count} SSH-сеанс с этого компьютера и его проброс портов:\n{machines}"
+        }
+        (L10nKey::SshLeaveNote, "few") => {
+            "Также завершатся {count} SSH-сеанса с этого компьютера и их проброс портов:\n{machines}"
+        }
+        (L10nKey::SshLeaveNote, "many") => {
+            "Также завершатся {count} SSH-сеансов с этого компьютера и их проброс портов:\n{machines}"
+        }
+        (L10nKey::SshLeaveNote, "other") => {
+            "Также завершатся {count} SSH-сеансов с этого компьютера и их проброс портов:\n{machines}"
+        }
+        (L10nKey::SshLeaveLeftTitle, "zero") => "Работающих SSH-сеансов не осталось",
+        (L10nKey::SshLeaveLeftTitle, "one") => "{count} SSH-сеанс, возможно, ещё работает",
+        (L10nKey::SshLeaveLeftTitle, "few") => "{count} SSH-сеанса, возможно, ещё работают",
+        (L10nKey::SshLeaveLeftTitle, "many") => "{count} SSH-сеансов, возможно, ещё работают",
+        (L10nKey::SshLeaveLeftTitle, "other") => "{count} SSH-сеансов, возможно, ещё работают",
         (L10nKey::CloseTabsTitle, "zero") => "Нет вкладок для закрытия",
         (L10nKey::CloseTabsTitle, "one") => "Закрыть {count} вкладку?",
         (L10nKey::CloseTabsTitle, "few") => "Закрыть {count} вкладки?",

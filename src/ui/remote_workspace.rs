@@ -668,6 +668,7 @@ impl Tty7App {
         cx.notify();
 
         let host_id = choice.target.host_id();
+        let engagement = RemoteLinks::engagement(cx, host_id);
         remote_connect::clear_install_progress(host_id);
         self.watch_for_install_consent(host_id, cx);
         cx.spawn(async move |this, cx| {
@@ -686,6 +687,9 @@ impl Tty7App {
             // A login that asked for nothing can be over before the first look
             // at its banner, which has this window to be shown in until then.
             cx.update(pump_auth_sheets);
+            if engagement.is_over() {
+                return;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.connect_came_back(host_id, result, window, cx)
             });
@@ -718,6 +722,20 @@ impl Tty7App {
             }
         })
         .detach();
+    }
+
+    /// This window's connect to `host` ends with a disconnect asked of another
+    /// one, and so does the create that was waiting on it, as they do in the
+    /// window that was asked (`switcher_disconnect`).
+    fn call_off_connect(&mut self, host: HostId, cx: &mut Context<Self>) {
+        let connect = self.connect.as_ref().and_then(ConnectFlow::choice);
+        if connect.is_some_and(|c| c.target.host_id() == host) {
+            self.connect = None;
+        }
+        for create in [&mut self.pending_create, &mut self.parked_create] {
+            create.take_if(|p| p.target.host_id() == host);
+        }
+        cx.notify();
     }
 
     /// The window may be connecting to another machine by the time an attempt
@@ -777,9 +795,7 @@ impl Tty7App {
                 // asked of a machine that was not connected yet) can now run:
                 // the link just told us the home directory to root it at.
                 if let Some(pending) = self.take_create_waiting_on(&choice.target) {
-                    self.close_switcher(window, cx);
-                    self.create_remote_workspace(pending.target, home, window, cx);
-                    self.name_fresh_workspace(pending.name, window, cx);
+                    self.enter_new_remote_workspace(pending.target, home, pending.name, window, cx);
                 }
             }
             Err(error) => {
@@ -828,13 +844,21 @@ impl Tty7App {
     /// whatever the restart cut, and connects at the machine again if a create
     /// is still parked on it, so the workspace the user asked for finally
     /// exists; `finish_connect` finds the create via `take_create_waiting_on`.
+    ///
+    /// Not after a disconnect since the restart was asked for: what link there
+    /// is by now, the user has asked for anew.
     fn server_replaced(
         &mut self,
         target: &RemoteTarget,
         label: &str,
         origin: &str,
+        engagement: &Engagement,
         cx: &mut Context<Self>,
     ) {
+        if engagement.is_over() {
+            crate::daemon::install::forget_remote_mismatch(origin);
+            return;
+        }
         reconnect_after_restart(origin, cx);
         if self
             .parked_create
@@ -859,12 +883,31 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host = RemoteRef::new(target, row.id);
-        let id = WorkspaceStore::claim_remote(cx, host);
-        self.enter_remote_workspace(id, window, cx);
+        // Before the claim, which puts the workspace down as one that is open.
+        self.once_ssh_has_ended(window, cx, move |this, window, cx| {
+            let host = RemoteRef::new(target, row.id);
+            let id = WorkspaceStore::claim_remote(cx, host);
+            this.enter_remote_workspace(id, window, cx);
+        });
     }
 
-    pub(crate) fn create_remote_workspace(
+    /// What the switcher's form asks for on a machine that is connected.
+    pub(crate) fn enter_new_remote_workspace(
+        &mut self,
+        target: RemoteTarget,
+        home: PathBuf,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.once_ssh_has_ended(window, cx, move |this, window, cx| {
+            this.close_switcher(window, cx);
+            this.create_remote_workspace(target, home, window, cx);
+            this.name_fresh_workspace(name, window, cx);
+        });
+    }
+
+    fn create_remote_workspace(
         &mut self,
         target: RemoteTarget,
         home: PathBuf,
@@ -889,7 +932,7 @@ impl Tty7App {
         self.connect = None;
         RemoteLinks::ensure_running(cx);
         let previous = self.spawn_host(cx);
-        self.switch_workspace(Some(id), window, cx);
+        self.switch_workspace_now(Some(id), window, cx);
         self.rebind_host(previous, cx);
         cx.notify();
     }
@@ -1077,6 +1120,7 @@ impl Tty7App {
         let host_id = target.host_id();
         let target_for_error = target.clone();
         log::info!("restarting tty7's server on {label} at the user's request");
+        let engagement = RemoteLinks::engagement(cx, host_id);
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         self.watch_for_restart_consent(host_id, running.clone(), cx);
         cx.spawn(async move |this, cx| {
@@ -1090,7 +1134,7 @@ impl Tty7App {
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} now runs a server of our dialect");
-                    this.server_replaced(&target_for_error, &label, &host, cx);
+                    this.server_replaced(&target_for_error, &label, &host, &engagement, cx);
                 }
                 Err(e) => {
                     log::warn!("could not restart tty7's server on {label}: {e}");
@@ -1206,6 +1250,7 @@ impl Tty7App {
         let host_id = target.host_id();
         let target_for_error = target.clone();
         log::info!("replacing tty7's server on {label} at the user's request");
+        let engagement = RemoteLinks::engagement(cx, host_id);
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         self.watch_for_restart_consent(host_id, running.clone(), cx);
         cx.spawn(async move |this, cx| {
@@ -1219,7 +1264,7 @@ impl Tty7App {
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} now runs a server of our dialect");
-                    this.server_replaced(&target_for_error, &label, &host, cx);
+                    this.server_replaced(&target_for_error, &label, &host, &engagement, cx);
                 }
                 Err(e) => {
                     log::warn!("could not replace tty7's server on {label}: {e}");
@@ -1479,9 +1524,27 @@ pub(crate) enum MachineStatus {
     Failed(String),
 }
 
+/// One stretch of being connected to a machine, or of trying to be: it lasts
+/// until the user disconnects. What sets out for the machine takes the
+/// engagement of its time along, and comes to nothing if that is over by the
+/// time it gets back, whatever the user has asked for since.
+#[derive(Clone, Default)]
+struct Engagement(Arc<AtomicBool>);
+
+impl Engagement {
+    fn is_over(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn end(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RemoteLinks {
     machines: std::collections::HashMap<HostId, MachineLink>,
+    engagements: std::collections::HashMap<HostId, Engagement>,
     /// Dead panes being asked for again, one clock per workspace — see
     /// [`PaneRetry`].
     pane_retries: std::collections::HashMap<WorkspaceId, PaneRetry>,
@@ -1698,11 +1761,37 @@ impl RemoteLinks {
         cx.refresh_windows();
     }
 
+    /// The engagement with `host` that is on, for something that sets out for
+    /// it now. After a disconnect that is the user's doing, and starts another.
+    fn engagement(cx: &mut gpui::App, host: HostId) -> Engagement {
+        let links = cx.default_global::<RemoteLinks>();
+        let engagement = links.engagements.entry(host).or_default();
+        if engagement.is_over() {
+            *engagement = Engagement::default();
+        }
+        engagement.clone()
+    }
+
     pub(crate) fn disconnect(cx: &mut gpui::App, host: HostId) {
-        cx.default_global::<RemoteLinks>().suspended.insert(host);
-        for (workspace, _) in workspaces_on(cx, host) {
-            release_panes(cx, workspace);
+        let shown = workspaces_on(cx, host);
+        let links = cx.default_global::<RemoteLinks>();
+        // With none of its workspaces in a window nothing would connect to it
+        // unasked, and opening one later is asking for it.
+        if !shown.is_empty() {
+            links.suspended.insert(host);
+        }
+        links.engagements.entry(host).or_default().end();
+        for (_, app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+            let _ = app.update(cx, |app, cx| app.call_off_connect(host, cx));
+        }
+        for (workspace, _) in shown {
+            for view in panes_of(cx, workspace) {
+                if is_on_machine(&view, host, cx) {
+                    view.update(cx, |view, cx| view.disconnect_link(cx));
+                }
+            }
             let links = cx.default_global::<RemoteLinks>();
+            links.pane_retries.remove(&workspace);
             links.preempted.remove(&workspace);
             links.reclaiming.remove(&workspace);
             links.attaching.remove(&workspace);
@@ -1990,6 +2079,7 @@ fn claim_blocking(
     client: &crate::daemon::control::ControlClient,
     key: &str,
     claim: Claim,
+    engagement: &Engagement,
 ) -> ClaimOutcome {
     if claim == Claim::IfFree
         && let Ok(workspace) = key.parse::<WorkspaceId>()
@@ -2002,6 +2092,10 @@ fn claim_blocking(
         // attach below is possible and harmless: that client is told it was
         // taken over, and keeps its Take Back.
         return ClaimOutcome::HeldBy(by);
+    }
+    // Asked for now, it would only be taken from somebody.
+    if engagement.is_over() {
+        return ClaimOutcome::Failed("the user has disconnected".into());
     }
     match client.call(ControlRequest::WorkspaceAttach {
         id: key.to_string(),
@@ -2044,12 +2138,16 @@ fn pump_attachments(cx: &mut gpui::App, host: HostId) {
         // Never on the UI thread: the request's deadline is ten seconds, and a
         // far end that has stopped answering would freeze every window.
         let client = Arc::clone(link.client());
+        let engagement = RemoteLinks::engagement(cx, host);
+        let for_claim = engagement.clone();
         cx.spawn(async move |cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { claim_blocking(&client, &key, claim) })
+                .spawn(async move { claim_blocking(&client, &key, claim, &for_claim) })
                 .await;
-            cx.update(|cx| finish_reclaim(cx, host, workspace, outcome));
+            if !engagement.is_over() {
+                cx.update(|cx| finish_reclaim(cx, host, workspace, outcome));
+            }
         })
         .detach();
     }
@@ -2308,6 +2406,8 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
     // the one that reaches this state, because it is the one that retries.
     remote_connect::clear_install_progress(host);
     let for_finish = target.clone();
+    let engagement = RemoteLinks::engagement(cx, host);
+    let for_claims = engagement.clone();
     cx.spawn(async move |cx| {
         let label_for_task = label.clone();
         let outcome = cx
@@ -2318,7 +2418,11 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
                 // on to send the same attach a second time over this link.
                 let mut sent: Vec<(String, ClaimOutcome)> = Vec::new();
                 for (key, claim) in claims {
-                    let outcome = claim_blocking(connected.host.client(), &key, claim);
+                    if for_claims.is_over() {
+                        break;
+                    }
+                    let client = connected.host.client();
+                    let outcome = claim_blocking(client, &key, claim, &for_claims);
                     match &outcome {
                         ClaimOutcome::Attached {
                             took_over_from: Some(who),
@@ -2339,6 +2443,11 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
                 Ok::<_, String>((connected, sent))
             })
             .await;
+        if engagement.is_over() {
+            log::info!("the user disconnected from {label} while it was being dialled");
+            remote_connect::clear_install_progress(host);
+            return;
+        }
         cx.update(|cx| finish_attempt(cx, host, &for_finish, outcome));
     })
     .detach();
@@ -2519,6 +2628,7 @@ struct PaneRelink {
     workspace: WorkspaceId,
     route: crate::terminal::PaneRoute,
     plan: (u64, crate::terminal::TermSize, u16, u16),
+    engagement: Engagement,
 }
 
 /// What a machine-level reconnect owes its panes, in two waves.
@@ -2542,6 +2652,13 @@ struct RelinkWaves {
 const FRONT_WAVE_HEAD_START: Duration = Duration::from_secs(15);
 const FRONT_WAVE_POLL: Duration = Duration::from_millis(50);
 
+fn engagement_for(cx: &mut gpui::App, workspace: WorkspaceId) -> Engagement {
+    match WorkspaceStore::remote_ref(cx, workspace) {
+        Some(host) => RemoteLinks::engagement(cx, host.host_id()),
+        None => Engagement::default(),
+    }
+}
+
 /// Claims every pane `workspace` has on its machine for a relink and files it
 /// in `waves`. Nothing happened to the others: see [`is_on_machine`].
 ///
@@ -2561,6 +2678,7 @@ fn claim_relinks(cx: &mut gpui::App, workspace: WorkspaceId, waves: &mut RelinkW
     if front.is_empty() && back.is_empty() {
         return;
     }
+    let engagement = engagement_for(cx, workspace);
     log::info!(
         "relinking {} pane(s) of workspace {workspace}, {} on screen first",
         front.len() + back.len(),
@@ -2577,6 +2695,7 @@ fn claim_relinks(cx: &mut gpui::App, workspace: WorkspaceId, waves: &mut RelinkW
                 workspace,
                 route: route.clone(),
                 plan,
+                engagement: engagement.clone(),
             });
         }
     }
@@ -2677,20 +2796,27 @@ fn dial_relink(cx: &mut gpui::App, relink: PaneRelink, slot: Option<FrontSlot>) 
         view,
         route,
         plan: (pane_id, size, cell_w, cell_h),
+        engagement,
         ..
     } = relink;
+    if engagement.is_over() {
+        return;
+    }
     let opening = route.clone();
+    let for_attach = engagement.clone();
     cx.spawn(async move |cx| {
         let opened = cx
             .background_executor()
             .spawn(async move {
+                let wanted = || !for_attach.is_over();
                 crate::terminal::RemoteTerminal::open_relink(
-                    &opening, pane_id, size, cell_w, cell_h,
+                    &opening, pane_id, size, cell_w, cell_h, wanted,
                 )
                 .map_err(|e| e.to_string())
             })
             .await;
         let state = match opened {
+            _ if engagement.is_over() => FrontState::Over,
             Ok((stream, buffered)) => view.update(cx, |view, cx| {
                 match view.adopt_relink(stream, buffered, &route, size, cell_w, cell_h, cx) {
                     Ok(()) => FrontState::Replaying(view.replay_settled()),
@@ -2811,14 +2937,17 @@ fn relink_dead_panes(
             (view.clone(), plan)
         })
         .collect();
+    let engagement = engagement_for(cx, workspace);
     cx.spawn(async move |cx| {
         let attempts: Vec<_> = plans
             .into_iter()
             .map(|(view, (pane_id, size, cell_w, cell_h))| {
                 let opening = route.clone();
+                let for_attach = engagement.clone();
                 let opened = cx.background_executor().spawn(async move {
+                    let wanted = || !for_attach.is_over();
                     crate::terminal::RemoteTerminal::open_relink(
-                        &opening, pane_id, size, cell_w, cell_h,
+                        &opening, pane_id, size, cell_w, cell_h, wanted,
                     )
                 });
                 (view, opened, pane_id, size, cell_w, cell_h)
@@ -2826,7 +2955,11 @@ fn relink_dead_panes(
             .collect();
         let mut misses = 0usize;
         for (view, opened, pane_id, size, cell_w, cell_h) in attempts {
-            match opened.await {
+            let opened = opened.await;
+            if engagement.is_over() {
+                return;
+            }
+            match opened {
                 Ok((stream, buffered)) => {
                     let adopted = view.update(cx, |view, cx| {
                         view.adopt_relink(stream, buffered, &route, size, cell_w, cell_h, cx)
@@ -3187,6 +3320,9 @@ pub(crate) fn workspace_is_preempted(cx: &gpui::App, workspace: WorkspaceId) -> 
         .is_some_and(|links| links.preempted.contains_key(&workspace))
         || crate::ui::local_link::LocalLink::is_preempted(cx, workspace)
 }
+
+#[cfg(all(test, unix))]
+mod disconnect_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3612,7 +3748,9 @@ mod tests {
         });
 
         app.update(cx, |app, cx| {
-            app.server_replaced(&target, "refused-box", "tty7-test-unknown-origin", cx);
+            let asked = Engagement::default();
+            let origin = "tty7-test-unknown-origin";
+            app.server_replaced(&target, "refused-box", origin, &asked, cx);
             // The old refusal is still `Failed { target }` too, so the target
             // alone proves nothing — what has to change is the failure itself:
             // a fresh attempt ran and left its own outcome in its place.

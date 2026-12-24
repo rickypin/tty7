@@ -150,7 +150,7 @@ fn shown<'a>(path: &'a Path, root: &Path) -> Cow<'a, str> {
 }
 
 /// Shows `note` in `window`, or in another of tty7's if that one is gone.
-pub(super) fn tell(window: Option<AnyWindowHandle>, note: Notification, cx: &mut App) {
+pub(crate) fn tell(window: Option<AnyWindowHandle>, note: Notification, cx: &mut App) {
     let mut note = Some(note);
     let windows = window.into_iter().chain(cx.active_window());
     for window in windows.chain(cx.windows()).collect::<Vec<_>>() {

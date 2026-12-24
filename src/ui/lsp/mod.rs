@@ -63,6 +63,7 @@ use crate::ui::i18n::{L10nKey, t};
 use crate::ui::links;
 use crate::ui::path_display::local_home;
 
+pub(crate) use self::apply::tell;
 pub(crate) use self::editor::LspBuffer;
 
 /// How long typing may go on before the server hears about it. Requests

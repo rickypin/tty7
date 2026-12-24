@@ -11604,6 +11604,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "core-foundation 0.10.0",
+ "filedescriptor",
  "getrandom 0.3.4",
  "gix-discover",
  "hex",

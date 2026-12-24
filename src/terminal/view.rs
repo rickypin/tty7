@@ -2433,6 +2433,15 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// [`Self::detach_link`] for a pane whose machine the user disconnected
+    /// from: it is without a link until they connect again, and wants one then.
+    /// A relink already on its way has lost its claim.
+    pub fn disconnect_link(&mut self, cx: &mut Context<Self>) {
+        self.detach_link(cx);
+        self.terminal.exited = true;
+        self.relink_inflight = false;
+    }
+
     pub fn host_cwd(&self) -> Option<std::path::PathBuf> {
         self.cwd_is_on_host().then(|| self.cwd())?
     }
@@ -2899,6 +2908,14 @@ impl TerminalView {
                 self.terminal.write(reply.into_bytes());
             }
             _ => {}
+        }
+    }
+
+    /// Its session was ended from here, and the server says that it is gone:
+    /// for the link to say so as well can take a moment longer.
+    pub(crate) fn session_ended(&mut self, cx: &mut Context<Self>) {
+        if !self.terminal.exited {
+            self.handle_event(AlacEvent::Exit, cx);
         }
     }
 
@@ -4894,11 +4911,12 @@ impl TerminalView {
             return;
         }
         let probe_cwd = cwd.clone();
+        let asked = crate::terminal::git_data::asked_on(cx, id);
         let pane = cx.weak_entity();
         crate::ui::host_ops::HostOps::run_detached(
             host,
             cx,
-            move |h| crate::terminal::git_status::probe_repo(h, &probe_cwd),
+            move |h| crate::core::git::probe_repo_asked(h, &probe_cwd, &asked),
             move |cx, result| {
                 use crate::terminal::git_status::RepoProbe;
                 let rerun = cx.update_global::<GitStatusCache, _>(|cache, _| match result {

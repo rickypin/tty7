@@ -12,7 +12,7 @@
 //! entries a `git add` touched is a losing game; bumping a counter for the
 //! repository and letting readers notice they are behind is not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,8 +22,9 @@ use gpui::{Context, Window};
 
 use crate::core::git::ops::{GitOp, GitOpError, GitOpErrorKind, GitOpOutcome, run_op};
 use crate::core::git::status::{
-    HeadState, StatusIndex, StatusProbe, WorkingTreeStatus, probe_status,
+    HeadState, StatusIndex, StatusProbe, WorkingTreeStatus, probe_status_asked,
 };
+use crate::core::path_spelling::{spelling_on, spelling_on_buf};
 use crate::ui::app::Tty7App;
 use crate::ui::host_ops::{ByHost, Host, HostId, HostOps, InFlight, SharedHost, WatchSub};
 
@@ -349,9 +350,10 @@ impl ProbeLanding {
     /// `catch_unwind` because a panic on the pool thread would skip the
     /// landing entirely — and with it `probes.finish`, wedging this
     /// repository's refresh for the life of the process.
-    fn read(host: &dyn Host, dir: &Path) -> ProbeLanding {
-        let probe =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe_status(host, dir)));
+    fn read(host: &dyn Host, dir: &Path, asked: &dyn Fn(&Path) -> bool) -> ProbeLanding {
+        let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe_status_asked(host, dir, asked)
+        }));
         match probe {
             Ok(StatusProbe::Status(status)) => {
                 let index = StatusIndex::build(&status);
@@ -430,6 +432,11 @@ pub struct ScmData {
     /// rather than a [`ByHost`] because this one is mutated in place.
     watches: HashMap<(HostId, PathBuf), RepoWatch>,
     subs: GitSubscriptions,
+    /// The repositories the user asked to see the changes of, or changed, since
+    /// the app started. A pane being in one is not asking. The reads that are
+    /// repeated by themselves run a repository's own programs in these only;
+    /// see [`crate::core::git::unasked`].
+    asked: HashSet<(HostId, PathBuf)>,
     /// Bumped by [`ScmData::clear_host`]. A probe that was in flight across a
     /// disconnect is holding a picture of a machine we have stopped believing,
     /// and neither the epoch nor the generation can say so: the disconnect
@@ -520,6 +527,12 @@ impl ScmData {
         self.probes.invalidate(&(host, root.to_path_buf()));
     }
 
+    /// The user asked to see what changed in the repository at `root`. Whether
+    /// that is the first time; see [`Tty7App::scm_note_asked`].
+    fn note_asked(&mut self, host: HostId, root: &Path) -> bool {
+        self.asked.insert((host, spelling_on_buf(host, root)))
+    }
+
     /// Drop everything for a host that went away, so a reconnect does not show
     /// the state the machine was in when it dropped off.
     pub fn clear_host(&mut self, host: HostId) {
@@ -531,6 +544,7 @@ impl ScmData {
         self.network.clear_host(host);
         self.watches.retain(|(held, _), _| *held != host);
         self.subs.clear_host(host);
+        self.asked.retain(|(on, _)| *on != host);
         // In-flight probe bookkeeping too: a probe whose landing never runs
         // (its work panicked, say) would otherwise hold `begin` false for
         // this key for the life of the process.
@@ -541,7 +555,9 @@ impl ScmData {
     /// Which hosts we are holding anything for. Used to notice the ones that
     /// have since disappeared from the registry.
     pub fn hosts(&self) -> Vec<HostId> {
-        let mut hosts: Vec<HostId> = self.epoch.keys().map(|(host, _)| host).collect();
+        let read = self.epoch.keys().map(|(host, _)| host);
+        let asked = self.asked.iter().map(|(host, _)| *host);
+        let mut hosts: Vec<HostId> = read.chain(asked).collect();
         hosts.sort_unstable();
         hosts.dedup();
         hosts
@@ -708,6 +724,16 @@ pub(crate) fn index_of(cx: &gpui::App, host: HostId, root: &Path) -> Option<Arc<
     cx.try_global::<ScmData>()?.index_for(host, root)
 }
 
+/// Which repositories of `host` the user has asked about, for a read to go by
+/// once it knows which one it is in: that can be another than the one its
+/// directory was in the last time.
+pub(crate) fn asked_on(cx: &gpui::App, host: HostId) -> impl Fn(&Path) -> bool + Send + use<> {
+    let asked = cx.try_global::<ScmData>().map(|data| &data.asked);
+    let on_host = asked.into_iter().flatten().filter(|(on, _)| *on == host);
+    let roots: HashSet<PathBuf> = on_host.map(|(_, root)| root.clone()).collect();
+    move |root| roots.contains(&*spelling_on(host, root))
+}
+
 impl Tty7App {
     /// Read a repository's status, unless a read is already running or what we
     /// hold is current. Safe to call from `render`.
@@ -721,13 +747,14 @@ impl Tty7App {
         let at = data.epoch(id, &root);
         let sub_gen = data.generation(id, &root);
         let wipe = data.wipe;
+        let asked = asked_on(cx, id);
 
         let probe_root = root.clone();
         let this = cx.weak_entity();
         HostOps::run_detached(
             host,
             cx,
-            move |h| ProbeLanding::read(h, &probe_root),
+            move |h| ProbeLanding::read(h, &probe_root, &asked),
             move |cx, result| {
                 let data = cx.default_global::<ScmData>();
                 // `finish` says whether the epoch held still while this was in
@@ -833,15 +860,18 @@ impl Tty7App {
         use crate::ui::i18n::{L10nKey, t, t_fmt};
         let id = host.id();
         let wipe = cx.default_global::<ScmData>().wipe;
+        let link = host.clone();
         HostOps::run_in(
             host,
             window,
             cx,
-            move |h| ProbeLanding::read(h, &dir),
+            move |h| ProbeLanding::read(h, &dir, &|_| true),
             move |app, read, window, cx| {
-                let data = cx.default_global::<ScmData>();
-                // The machine went away meanwhile, and what it said with it.
-                if data.wipe != wipe {
+                // The machine went away meanwhile, and what it said with it. It
+                // can be back, with nothing wiped if nothing was known of it.
+                if cx.default_global::<ScmData>().wipe != wipe
+                    || !crate::ui::host_registry::HostRegistry::is_current(cx, &link)
+                {
                     return;
                 }
                 let (status, index) = match read {
@@ -860,6 +890,8 @@ impl Tty7App {
                     }
                 };
                 let root = status.root.clone();
+                app.scm_note_asked(id, &root, cx);
+                let data = cx.default_global::<ScmData>();
                 // A probe may have landed since this was read, with something
                 // newer. So it counts as read never: the next look at the
                 // panel reads once more.
@@ -897,6 +929,18 @@ impl Tty7App {
         };
         let sub_gen = data.generation(host, root);
         self.scm_debounce(host, root.to_path_buf(), seq, sub_gen, cx);
+    }
+
+    /// The user asked to see what changed in the repository at `root`, or to
+    /// change it.
+    ///
+    /// The first time, what was read of it before is out of date with nothing
+    /// having happened to it, and so is what is being read: its own programs had
+    /// no part in either.
+    pub(crate) fn scm_note_asked(&mut self, host: HostId, root: &Path, cx: &mut Context<Self>) {
+        if cx.default_global::<ScmData>().note_asked(host, root) {
+            self.scm_invalidate(host, root, cx);
+        }
     }
 
     /// As [`Tty7App::scm_invalidate`], for a caller that knows a directory
@@ -1191,6 +1235,7 @@ impl Tty7App {
         };
         let head = status.head.clone();
         let id = host.id();
+        self.scm_note_asked(id, &root, cx);
 
         // The guard rides into the work closure rather than being released in
         // the landing one: `run_in` skips landing entirely if the view died
@@ -1447,6 +1492,19 @@ mod tests {
             data.is_stale(HostId::LOCAL, &root()),
             "a reconnect must not show the state from before the drop"
         );
+    }
+
+    /// Also if that is all there is about the host.
+    #[test]
+    fn what_was_asked_about_a_host_goes_with_it() {
+        let mut data = ScmData::default();
+        let gone = HostId::from_connection_key("ssh-direct:me@box:22");
+        assert!(data.note_asked(gone, &root()));
+        assert!(!data.note_asked(gone, &root()), "once");
+        assert_eq!(data.hosts(), [gone]);
+        data.clear_host(gone);
+        assert!(data.asked.is_empty());
+        assert!(data.hosts().is_empty());
     }
 
     /// Nothing read and nothing failed is Loading; a failure with nothing

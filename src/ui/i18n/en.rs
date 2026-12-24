@@ -254,6 +254,19 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::QuitAndStop => "Quit and Stop",
         L10nKey::CloseSshConnectionTitle => "Close this SSH connection?",
         L10nKey::CloseSshConnectionBody => "The connection is live. Closing will end it.",
+        L10nKey::SshLeaveTitle => "End {count} SSH sessions?",
+        L10nKey::SshLeaveBody => {
+            "{machines}\n\nSSH tabs in a remote workspace's window run from this computer and are not part of that workspace. Going on ends what runs in them, and their port forwards."
+        }
+        L10nKey::SshLeaveNote => {
+            "This also ends {count} SSH sessions run from this computer, and their port forwards:\n{machines}"
+        }
+        L10nKey::SshLeaveGoOn => "End and Continue",
+        L10nKey::SshLeaveLeftTitle => "{count} SSH sessions may still be running",
+        L10nKey::SshLeaveLeftBody => {
+            "{machines}\n\ntty7 server on this computer did not confirm that they ended. If you go on, whatever still runs has no tab to reach it by."
+        }
+        L10nKey::SshLeaveGoOnAnyway => "Continue Anyway",
         L10nKey::ClosePaneBusyTitle => "Close this pane?",
         L10nKey::CloseTabBusyTitle => "Close this tab?",
         L10nKey::CloseBusyCommandBody => "{what} is still running. Closing ends it.",
@@ -1594,16 +1607,21 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::WindowThisWorkspace => "this workspace",
         L10nKey::WindowConfirmTitle => "{verb} Workspace \"{name}\"?",
         L10nKey::WindowStopUnreachable => {
-            "Its machine could not be reached. Any shells still running there will be ended."
+            "Its machine could not be reached. Shells still running there keep running."
         }
         L10nKey::WindowDeleteUnreachable => {
-            "Its machine could not be reached. Any shells still running there will be ended, and the layout forgotten."
+            "Its machine could not be reached, so this only takes it off the list here. Shells still running there keep running, and it is listed again the next time that machine is connected."
+        }
+        L10nKey::WindowStopFailed => "Could not stop workspace \"{name}\": {error}",
+        L10nKey::WindowDeleteFailed => "Could not delete workspace \"{name}\": {error}",
+        L10nKey::WindowEndFailed => {
+            "It stays on the list, and some of its shells may still be running. ({error})"
         }
         L10nKey::WindowStopUnlisted => {
-            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended."
+            "Its shells could not be listed, so how many still run is not known. Those in this workspace's layout will be ended."
         }
         L10nKey::WindowDeleteUnlisted => {
-            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended, and the layout forgotten."
+            "Its shells could not be listed, so how many still run is not known. Those in this workspace's layout will be ended, and the layout forgotten."
         }
         L10nKey::WindowStopShells => "{count} running shells will be ended.",
         L10nKey::WindowDeleteShells => {
@@ -2748,6 +2766,16 @@ pub fn translate_variant_en(key: L10nKey, branch: &'static str) -> Option<&'stat
         (L10nKey::SftpReplaceBody, "other") => {
             "{names} already exist in this folder. Uploading overwrites them."
         }
+        (L10nKey::SshLeaveTitle, "one") => "End 1 SSH session?",
+        (L10nKey::SshLeaveTitle, "other") => "End {count} SSH sessions?",
+        (L10nKey::SshLeaveNote, "one") => {
+            "This also ends 1 SSH session run from this computer, and its port forwards:\n{machines}"
+        }
+        (L10nKey::SshLeaveNote, "other") => {
+            "This also ends {count} SSH sessions run from this computer, and their port forwards:\n{machines}"
+        }
+        (L10nKey::SshLeaveLeftTitle, "one") => "1 SSH session may still be running",
+        (L10nKey::SshLeaveLeftTitle, "other") => "{count} SSH sessions may still be running",
         (L10nKey::CloseTabsTitle, "one") => "Close 1 tab?",
         (L10nKey::CloseTabsTitle, "other") => "Close {count} tabs?",
         (L10nKey::AppTabsNotRestored, "one") => "1 tab from last time could not be reopened",
