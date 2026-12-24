@@ -28,6 +28,15 @@ Outside a tty7 shell, address-taking verbs fail with
 ask for one too: pane ids start from one on every machine, so this shell's pane
 and workspace are not taken for ones over there.
 
+The defaults are for an address that was left out. One that was given and is
+empty or only blanks — `tty7 ws rm "$WS"` with `WS` unset — is a usage error
+(exit 2) in every command and option that takes one, and nothing is done. So is
+a blank directory for `new`, `run --cwd` and `tab new --cwd`. A `TTY7_PANE` or
+`TTY7_WS` that is itself blank counts as unset.
+
+Keep the quotes: an unquoted `$WS` that is unset leaves no argument behind at
+all, and no command can tell that from an address left out on purpose.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -42,6 +51,22 @@ and workspace are not taken for ones over there.
 If `run` cannot learn the child's code it prints a note to stderr and exits 1
 with `"exit_code_known": false` in the JSON — that is how you tell a real 1 from
 a stand-in.
+
+### A command that fails after it started a pane
+
+`new`, `split`, `tab new`, `run --keep`, `worktree new` and `agent-session
+resume`/`fork` start a pane first and then put it into a workspace. If the
+server refuses the second step — the workspace was deleted in between, say —
+the pane they started is closed again, and the command exits 1. What had begun
+to run in it is hung up, but it ran for a moment and may have done something by
+then: think of that before you repeat a `run --keep`. A pane that was already
+running is never closed: `tab new --pane` leaves it as it was.
+
+If the pane may still be running, because the server's answer was lost, the pane
+could not be closed or somebody else gave it a tab first, the error names it,
+and `--json` prints `{"error","pane"}`. Look at that pane before you run the
+command again. A `run`
+that loses its output stream answers the same way.
 
 ## Top-level verbs
 
@@ -70,7 +95,8 @@ its code. The command must come after `--`.
 
 - `--keep` leaves the pane alive as a new tab afterwards. Needs a workspace, so
   it requires `--ws` or `$TTY7_WS` — without one it is an error, not a silent
-  fallback.
+  fallback. A workspace that does not exist is an error too, before `CMD`
+  starts.
 - `--cwd` sets the working directory. `--ws` also sets the pane's `TTY7_WS`.
 - Interrupting `run` can leave the pane behind as an orphan — see
   `pane ls --all`.
@@ -101,7 +127,8 @@ Alias of `pane split`. Splits `%PANE` (default `$TTY7_PANE`), spawning a shell
 in the same cwd. Exactly one axis is required — `--v`/`--vertical` puts the new
 pane below, `--h`/`--horizontal` to the right. `--ratio` (default `0.5`) is the
 share kept by the *existing* pane, clamped to `0.05`–`0.95` — a `--ratio 70`
-silently becomes `0.95`, not an error. Prints `%NN`. JSON: `{"pane"}`.
+silently becomes `0.95`, not an error; `nan` and `inf` are usage errors. Prints
+`%NN`. JSON: `{"pane"}`.
 
 ### `tty7 send [%PANE] [TEXT] [--enter] [--key KEY]…`
 
@@ -119,6 +146,12 @@ that still doesn't parse (`%3x`) is an address error, never text for your own
 pane — while text that merely starts with `%` (`%s/foo/bar/`, `%!sort`) types
 as given, as does anything unmarked that is not a plain number (`3x`, `+5`). To
 type an address-shaped string, name the pane as well: `tty7 send %42 %3x`.
+
+A first argument that is empty or only blanks is refused like a blank address
+anywhere else (exit 2), even alone, where it could be text: `tty7 send "$PANE"
+--key C-c` with `PANE` unset must not press `C-c` in your own pane. To press a
+key there, leave the argument out; to type blanks, name the pane, or press
+`--key space`.
 
 `--key` presses a key instead of typing characters, which is what a pane wants
 once something is already running in it: answering a prompt that only takes
@@ -258,11 +291,14 @@ exit code. On Unix a signalled child exits `128+signal` and ends `cancelled`.
 
 Daemon unreachable, an old daemon without virtual-session support, or report
 errors are fail-open: the child still runs with its own bytes and exit status,
-and normal mode writes no tty7 output. An invalid explicit placement/identity
-flag (unknown `--workspace`, missing `--project`, invalid `--parent`) still runs
-the child fail-open but prints one `tty7: trace:` diagnostic on stderr in normal
+and normal mode writes no tty7 output. An explicit placement flag that names
+nothing there is (unknown `--workspace`, missing `--project`) still runs the
+child fail-open but prints one `tty7: trace:` diagnostic on stderr in normal
 mode (`--json` reports it in the JSON diagnostic; `--quiet` suppresses it).
-Normal successful runs are silent.
+Normal successful runs are silent. A `--parent` or `--session` that is not a
+pane or a session id at all, and a blank `--workspace`, are mistakes in the
+command line itself, as an unknown flag is: exit 2, and the child is not
+started.
 
 ptrek-style isolated home/neutral cwd integration:
 
@@ -388,8 +424,8 @@ of agent slugs.
 ## `ws` — workspaces
 
 Address a workspace by name, by full id, or by a unique id prefix (the 8-char
-prefix `tty7 ls` prints). An ambiguous name or prefix is an error that lists the
-candidates.
+prefix `tty7 ls` prints; at least four characters). An ambiguous name or prefix
+is an error that lists the candidates.
 
 | Command | Effect | JSON |
 |---|---|---|

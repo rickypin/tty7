@@ -603,7 +603,7 @@ Parent resolution for CLI and trace:
 1. Explicit `--parent <REF>` or `--session <UUID>`. `--parent` accepts `%N`,
    `N`, or an `AgentSessionId` UUID; `--session` is the UUID-only alias for a
    virtual parent. Supplying both with different values is a usage error (exit
-   2).
+   2), and so is one that has neither form, a blank one included.
 2. Otherwise `$TTY7_PANE` if set and valid, as `ParentRef::Pane(pane)`.
 3. Otherwise a root virtual session (`parent: None`).
 
@@ -628,7 +628,8 @@ Project/group resolution, reusing `group_key.rs`; the summary's
    otherwise the parent pane's workspace; otherwise the parent session's
    workspace. A root session with none of these is `invalid_input`
    (`"workspace required"`). The workspace must already exist (`not_found`
-   otherwise); Phase 1–3 never implicitly creates a workspace.
+   otherwise); Phase 1–3 never implicitly creates a workspace. A blank
+   `--workspace` is a usage error (exit 2), not the absence of one.
 
 Parent pane isolation: reports and hook routing for a virtual session never
 write `agent_session`, `session_id`, `agent_argv`, or `AgentStatus` on the
@@ -1232,12 +1233,14 @@ Behavior:
 - Daemon unreachable, old daemon without `feature::AGENT_SESSIONS`, or report
   errors: **fail-open**. The child runs normally with transparent bytes and
   exit code; no extra output is written to stdout or stderr in normal mode
-  (diagnostics go to the local log only). An explicit placement/identity flag
-  error (for example an unknown `--workspace`, a missing `--project` path, or
-  an invalid `--parent`) is still fail-open for the child, but normal mode
-  prints one `tty7: trace:` diagnostic on stderr so a typo is not silent;
-  `--json` reports it inside the stderr JSON diagnostic instead, and `--quiet`
-  suppresses it.
+  (diagnostics go to the local log only). An explicit placement flag that names
+  nothing there is (an unknown `--workspace`, a missing `--project` path) is
+  still fail-open for the child, but normal mode prints one `tty7: trace:`
+  diagnostic on stderr so a typo is not silent; `--json` reports it inside the
+  stderr JSON diagnostic instead, and `--quiet` suppresses it. A `--parent` or
+  `--session` that is not a pane or a session id at all, and a blank
+  `--workspace`, are refused with the rest of the command line (exit 2), before
+  the child is started.
 - Reports `Start` before or as soon as streaming begins (adapter metadata may
   supply native ids), forwards normalized events, reports `TurnDone` if a turn
   is still open at process exit, then reports `End` with the exit outcome.

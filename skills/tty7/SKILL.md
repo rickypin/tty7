@@ -75,6 +75,10 @@ back in.
 Omitting the address inside a tty7 shell means "this pane" / "this workspace".
 An explicit address always wins over the environment.
 
+Always quote the variable an address is in. `"$PANE"` that turns out empty is
+refused and nothing happens; an unquoted `$PANE` vanishes, and the command acts
+on your own pane instead.
+
 ## Running a command: three shapes
 
 ### Blocking, with a real exit code
