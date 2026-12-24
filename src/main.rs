@@ -734,12 +734,10 @@ fn main() {
     #[cfg(target_os = "windows")]
     crate::core::aumid::init();
 
-    let restore_session = config.restore_session;
-    let daemon_result = if restore_session {
-        crate::daemon::spawn::ensure_running()
-    } else {
-        crate::daemon::spawn::restart()
-    };
+    // Never `restart`, whatever `restore_session` says: the server holds the
+    // sessions of every client, and of a window this launch could not hand
+    // itself to. The setting is about the window: `windows::open_at_launch`.
+    let daemon_result = crate::daemon::spawn::ensure_running();
     // A pathless launch that found a GUI already registered hands the request
     // to it — the GUI may be sitting in the tray with no window — and exits.
     // The forward above cannot do this: it runs before the daemon exists, and
@@ -826,9 +824,7 @@ fn main() {
         keymap::init(cx);
         crate::ui::local_link::LocalLink::install(cx);
 
-        let reopen = crate::ui::windows::restore_target(cx, open_path.as_deref());
-        crate::ui::windows::open_at(cx, reopen.map(|(id, _)| id), open_path);
-        crate::ui::windows::announce_detached_at_launch(cx, reopen);
+        crate::ui::windows::open_at_launch(cx, open_path);
         if config_outcome.failed() {
             notify_config_load_failed(cx, config_outcome, true);
         }
