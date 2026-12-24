@@ -13013,6 +13013,10 @@ mod gpui_tests {
                 assert!(!view.upload_for_remote(vec!["/tmp/a".into()], cx));
                 let place = view.file_url_place("file:///etc/hosts");
                 assert!(matches!(place, FileUrlPlace::FarEnd));
+
+                assert!(!view.ssh_ended_on_its_machine());
+                view.relink_abandoned = true;
+                assert!(view.ssh_ended_on_its_machine(), "it was not there any more");
             })
             .unwrap();
     }
