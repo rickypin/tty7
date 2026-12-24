@@ -623,39 +623,109 @@ fn one_from_the_windows_own_list_is_the_machines_too(cx: &mut TestAppContext) {
     assert_eq!(far.daemon.dialled(), [""; 0]);
 }
 
-/// The tab was asked of the machine. That the window has moved to a workspace
-/// of this computer by the time it comes does not make it this computer's.
+/// A tab on `db`, and a closed one: a shell beside an SSH pane on `web`.
+fn one_open_and_one_closed(store: &MachineStore, ws: WorkspaceId) {
+    let db = ssh(DB, spec("db.example.com"));
+    store.tab_create(ws, None, db, None, None).unwrap();
+    let shell = PaneSeed {
+        cwd: Some("/srv".into()),
+        ..PaneSeed::bare(SHELL)
+    };
+    let tab = store.tab_create(ws, None, shell, None, None).unwrap().id;
+    let web = ssh(WEB, spec("web.example.com"));
+    store
+        .pane_split(ws, SHELL, Axis::Vertical, 0.25, web, false, None)
+        .unwrap();
+    store
+        .tab_rename(ws, tab, Some("deploy".into()), None)
+        .unwrap();
+    let now = crate::ui::home::now_secs();
+    store.tab_close_remembered(ws, tab, &[], now, None).unwrap();
+}
+
+/// The machine gives a tab back to a window that has left for a workspace of
+/// this computer. It goes back where it was, as it was.
 #[gpui::test]
-fn a_reopen_answered_after_the_window_moved_on_is_still_the_machines(cx: &mut TestAppContext) {
-    let mut far = Far::open(cx, &[DB], |store, ws| {
-        for (pane, host) in [(DB, "db.example.com"), (WEB, "web.example.com")] {
-            let tab = store
-                .tab_create(ws, None, ssh(pane, spec(host)), None, None)
-                .unwrap();
-            if pane == WEB {
-                let now = crate::ui::home::now_secs();
-                store
-                    .tab_close_remembered(ws, tab.id, &[], now, None)
-                    .unwrap();
-            }
-        }
-    });
-    far.app.update_in(&mut far.vcx, |app, window, cx| {
+fn a_reopen_answered_after_the_window_moved_on_goes_back_to_its_workspace(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[DB], one_open_and_one_closed);
+    far.settle();
+    let ws = far.machine_ws;
+    let closed = far.store.workspace(ws).unwrap().closed[0].tab.clone();
+    let from = far.app.update_in(&mut far.vcx, |app, window, cx| {
+        let from = app.workspace;
         app.reopen_closed_tab(window, cx);
-        app.workspace = WorkspaceId::new();
+        app.switch_workspace(None, window, cx);
+        assert_ne!(app.workspace, from);
+        from
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !far
-        .store
-        .workspace(far.machine_ws)
-        .unwrap()
-        .closed
-        .is_empty()
-    {
-        assert!(Instant::now() < deadline);
-        far.vcx.run_until_parked();
-    }
+    let store = far.store.clone();
+    far.until("it is back on the machine", |_, _| {
+        let now = store.workspace(ws).unwrap();
+        now.closed.is_empty() && now.tabs.last().unwrap().root == closed.root
+    });
+    assert_eq!(far.tree()[1..], [closed.clone()], "whole, under its name");
+    assert_eq!(far.recorded(WEB).as_deref(), Some("web.example.com"));
+    let shell = far.store.pane(SHELL).unwrap();
+    assert_eq!(shell.cwd.as_deref(), Some("/srv"));
+    let host = far.host;
+    far.app.read_with(&far.vcx, |app, cx| {
+        assert_eq!((app.tabs.len(), app.closed.len()), (0, 0));
+        let machine = MachineMirrors::machine(cx, host).unwrap();
+        let known = &machine.workspaces.iter().find(|w| w.id == ws).unwrap().tabs;
+        assert_eq!(known.last(), Some(&closed));
+    });
+    far.assert_only_attached();
+
+    far.app.update_in(&mut far.vcx, |app, window, cx| {
+        app.switch_workspace(Some(from), window, cx)
+    });
+    far.until("whoever goes back finds it", |app, cx| {
+        let slots = app.tabs.iter().flat_map(|tab| tab.pane.leaves());
+        let said: Vec<_> = slots.map(|s| describe(&s, cx)).collect();
+        said == ["12: ready", "9000: ready", "11: ssh not running"]
+    });
+    assert_eq!(far.daemon.dialled(), [""; 0]);
+}
+
+/// The window can be back by then, or another one can be there.
+#[gpui::test]
+fn a_tab_that_goes_back_to_its_workspace_is_shown_there(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], one_open_and_one_closed);
+    far.settle();
+    let (ws, now) = (far.machine_ws, crate::ui::home::now_secs());
+    let (reopened, _) = far.store.tab_reopen(ws, None, now, None).unwrap();
+    let (host, here) = (
+        far.host,
+        far.app.read_with(&far.vcx, |app, _| app.workspace),
+    );
+    far.vcx.cx.update(|cx| {
+        let client = tree_sync::control_for(cx, host).unwrap();
+        tree_sync::put_back_on_machine(cx, client, host, (here, ws), reopened.unwrap());
+    });
+    far.until("it is on screen", |app, cx| {
+        let slots = app.tabs.iter().flat_map(|tab| tab.pane.leaves());
+        let said: Vec<_> = slots.map(|s| describe(&s, cx)).collect();
+        said == ["12: ready", "10: ready", "11: ready"]
+    });
+    far.assert_only_attached();
+}
+
+/// What the next workspace has closed is no answer to what was asked in this one.
+#[gpui::test]
+fn a_reopen_answered_with_nothing_reopens_nothing_elsewhere(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], split_and_ssh_tab);
+    far.settle();
+    far.app.update_in(&mut far.vcx, |app, window, cx| {
+        let mut st = tab_to_session(&app.tabs[0], cx);
+        st.tree_id = None;
+        app.reopen_closed_tab(window, cx);
+        app.switch_workspace(None, window, cx);
+        app.remember_closed_here(st);
+    });
     far.vcx.run_until_parked();
+    far.app.read_with(&far.vcx, |app, _| {
+        assert_eq!((app.tabs.len(), app.closed.len()), (0, 1));
+    });
     far.assert_only_attached();
 }
 

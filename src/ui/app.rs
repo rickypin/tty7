@@ -2940,14 +2940,15 @@ impl Tty7App {
             self.reopen_closed_here(window, cx);
             return;
         };
-        let host = WorkspaceStore::host_of(cx, self.workspace);
+        let asked_from = self.workspace;
+        let host = WorkspaceStore::host_of(cx, asked_from);
         cx.spawn_in(window, async move |this, cx| {
             // The close being undone may still be queued for the machine.
             // Asking before it lands would reopen the tab closed before it.
             for _ in 0..REOPEN_SETTLE_POLLS {
                 let settled = this
-                    .update(cx, |app, cx| {
-                        crate::ui::tree_sync::tree_ops_settled(cx, app.workspace)
+                    .update(cx, |_, cx| {
+                        crate::ui::tree_sync::tree_ops_settled(cx, asked_from)
                     })
                     .unwrap_or(true);
                 if settled {
@@ -2955,10 +2956,11 @@ impl Tty7App {
                 }
                 cx.background_executor().timer(REOPEN_SETTLE_POLL).await;
             }
+            let asked = client.clone();
             let answer = cx
                 .background_executor()
                 .spawn(async move {
-                    client.call(tty7_core::daemon::control::ControlRequest::TabReopen {
+                    asked.call(tty7_core::daemon::control::ControlRequest::TabReopen {
                         workspace: machine_ws,
                         tab: None,
                     })
@@ -2966,12 +2968,24 @@ impl Tty7App {
                 .await;
             let _ = this.update_in(cx, |app, window, cx| {
                 use tty7_core::daemon::control::ReplyOk;
+                if let Ok(ReplyOk::ReopenedTab(Some(reopened))) = &answer {
+                    crate::ui::machine_mirror::MachineMirrors::note_reopened(
+                        cx, host, machine_ws, reopened,
+                    );
+                }
+                // What was asked for is not this workspace's, and an answer
+                // without a tab says nothing about it.
+                if app.workspace != asked_from {
+                    if let Ok(ReplyOk::ReopenedTab(Some(reopened))) = answer {
+                        let asked_of = (asked_from, machine_ws);
+                        crate::ui::tree_sync::put_back_on_machine(
+                            cx, client, host, asked_of, *reopened,
+                        );
+                    }
+                    return;
+                }
                 match answer {
                     Ok(ReplyOk::ReopenedTab(Some(reopened))) => {
-                        use crate::ui::machine_mirror::MachineMirrors;
-                        MachineMirrors::note_reopened(cx, host, machine_ws, &reopened);
-                        // Whose tab it is was settled when it was asked for: the
-                        // window may be on another machine by now.
                         let st = crate::ui::tree_sync::session_tab_from_reopened(host, &reopened);
                         if let Err(st) = app.put_back_closed_tab(st, window, cx) {
                             // The entry is off the machine's list now; keep it

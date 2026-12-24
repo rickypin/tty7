@@ -266,6 +266,57 @@ pub(crate) fn session_tab_from_reopened(
     closed_session_tab(host, &reopened.tab, &reopened.panes)
 }
 
+/// Puts a tab the machine handed back into the workspace it was asked of, over
+/// there: the window that asked is on another one by the time it comes.
+pub(crate) fn put_back_on_machine(
+    cx: &mut App,
+    client: Arc<ControlClient>,
+    host: HostId,
+    (client_ws, machine_ws): (WorkspaceId, WorkspaceId),
+    reopened: tty7_core::core::machine::ReopenedTab,
+) {
+    let (tab, panes) = (reopened.tab, reopened.panes);
+    let layout = session_pane_from_node(host, &tab.root, &panes);
+    let Some(root) = desired_node_from_session(&layout, !host.is_local()) else {
+        return;
+    };
+    let mut want = [DesiredTab {
+        id: tab.id,
+        name: tab.name.clone(),
+        group: tab.group,
+        last_auto: tab.last_auto.clone(),
+        root,
+        hibernated: tab.hibernated,
+    }];
+    keep_ssh_records(&mut want, &panes);
+    let mut ops = Vec::new();
+    let last = usize::MAX;
+    create_tab(
+        machine_ws,
+        &mut WsMirror::default(),
+        last,
+        &want[0],
+        &mut ops,
+    );
+    cx.spawn(async move |cx| {
+        let send = async move { ops.into_iter().try_for_each(|op| client.call(op).map(drop)) };
+        if let Err(e) = cx.background_executor().spawn(send).await {
+            log::warn!("could not put a reopened tab back on its machine: {e}");
+            return;
+        }
+        cx.update(|cx| {
+            // Whoever makes a change is left out of what the machine says of it.
+            let delta = LayoutDelta::TabCreated { at: last, tab };
+            let key = machine_ws.to_string();
+            crate::ui::machine_mirror::MachineMirrors::apply_delta(cx, host, &key, &delta);
+            if crate::ui::windows::WindowRegistry::app_for(cx, client_ws).is_some() {
+                resync_window_from_tree(cx, client_ws);
+            }
+        });
+    })
+    .detach();
+}
+
 fn closed_session_tab(host: HostId, tab: &TreeTab, panes: &[PaneRecord]) -> SessionTab {
     SessionTab {
         name: tab.name.clone(),
