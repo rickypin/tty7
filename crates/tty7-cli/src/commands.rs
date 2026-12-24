@@ -5844,38 +5844,42 @@ mod tests {
         assert!(backend.sent.is_empty());
     }
 
+    fn repo_in(dir: &std::path::Path) -> std::path::PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let mut git = std::process::Command::new("git");
+            let ran = git.arg("-C").arg(&repo).args(args).status().unwrap();
+            assert!(ran.success(), "{args:?}");
+        }
+        repo
+    }
+
+    fn worktree_in(repo: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let host = tty7_core::host::local::LocalHost::new();
+        let request = tty7_core::core::worktree::WorktreeRequest {
+            name: name.into(),
+            branch: name.into(),
+            base: "HEAD".into(),
+        };
+        tty7_core::core::worktree::create(&*host, repo, &request)
+            .unwrap()
+            .path
+    }
+
     /// A pane tells the path its shell went by. Through a link, that is not
     /// the one git has for the worktree.
     #[cfg(unix)]
     #[test]
     fn worktree_rm_finds_the_pane_that_came_in_through_a_link() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let repo_arg = repo.to_str().unwrap();
-        for args in [
-            &["init", "-q", repo_arg][..],
-            &["-C", repo_arg, "config", "user.name", "t"],
-            &["-C", repo_arg, "config", "user.email", "t@example.com"],
-            &[
-                "-C",
-                repo_arg,
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        ] {
-            let mut git = std::process::Command::new("git");
-            assert!(git.args(args).status().unwrap().success(), "{args:?}");
-        }
-        let host = tty7_core::host::local::LocalHost::new();
-        let request = tty7_core::core::worktree::WorktreeRequest {
-            name: "quiet-otter".into(),
-            branch: "quiet-otter".into(),
-            base: "HEAD".into(),
-        };
-        let wt = tty7_core::core::worktree::create(&*host, &repo, &request).unwrap();
+        let repo = repo_in(dir.path());
+        let path = worktree_in(&repo, "quiet-otter");
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&repo, &link).unwrap();
 
@@ -5884,12 +5888,34 @@ mod tests {
             cwd: Some(link.join(".tty7/worktrees/quiet-otter")),
             ..pane_info(5, None)
         }];
-        let rm = ["tty7", "worktree", "rm", "quiet-otter", "--repo", repo_arg];
+        let repo = repo.to_str().unwrap();
+        let rm = ["tty7", "worktree", "rm", "quiet-otter", "--repo", repo];
         let refused = execute(cli(&rm), &Context::default(), &mut backend)
             .unwrap_err()
             .to_string();
         assert!(refused.contains("%5 still working in"), "{refused}");
-        assert!(wt.path.exists());
+        assert!(path.exists());
         assert!(backend.killed.is_empty());
+    }
+
+    #[test]
+    fn worktree_rm_says_where_it_put_the_last_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_in(dir.path());
+        let repo_arg = repo.to_str().unwrap();
+        for snapshot in [
+            "refs/tty7/trash/quiet-otter",
+            "refs/tty7/trash/quiet-otter@2",
+        ] {
+            worktree_in(&repo, "quiet-otter");
+            let rm = ["tty7", "worktree", "rm", "quiet-otter", "--repo", repo_arg];
+            let out = execute(cli(&rm), &Context::default(), &mut mock()).unwrap();
+            let Outcome::Report(report) = out else {
+                panic!("a report")
+            };
+            assert_eq!(report.json["snapshot"], snapshot);
+            let said = format!("last state in {snapshot}");
+            assert!(report.human.ends_with(&said), "{}", report.human);
+        }
     }
 }

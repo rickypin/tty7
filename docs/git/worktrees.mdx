@@ -119,6 +119,11 @@ change can come back:
 git checkout refs/tty7/trash/<name> -- .
 ```
 
+A name you use again does not cost you what it left before: the next snapshots
+are `<name>@2`, `<name>@3` and so on. The notification after a removal, and
+`tty7 worktree rm`, say which ref it was, and
+`git for-each-ref refs/tty7/trash` lists them all.
+
 The snapshot holds the files as they are. A version that is only staged, with
 the file changed again since, is not kept.
 

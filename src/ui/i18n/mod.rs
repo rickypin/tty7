@@ -1739,6 +1739,7 @@ l10n_keys! {
     AppWorktreeSetupSkip,
     AppWorktreeNotCarried,
     AppWorktreeRemovedBranchKept,
+    AppWorktreeRemovedSnapshot,
     AppControlCharacterNotTyped,
     AppPaneNoCodingAgent,
     AppForkNoCommand,

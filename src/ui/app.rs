@@ -6786,14 +6786,7 @@ impl Tty7App {
                             },
                             move |_this, result, window, cx| match result {
                                 Ok(removed) => window.push_notification(
-                                    t_fmt(
-                                        if removed.branch_kept {
-                                            L10nKey::AppWorktreeRemovedBranchKept
-                                        } else {
-                                            L10nKey::AppWorktreeRemoved
-                                        },
-                                        &[("branch", &branch)],
-                                    ),
+                                    crate::ui::worktree_prompt::removed_notice(&removed, &branch),
                                     cx,
                                 ),
                                 Err(e) => window.push_notification(e.notice(&branch), cx),

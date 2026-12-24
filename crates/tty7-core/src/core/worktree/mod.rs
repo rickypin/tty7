@@ -8,11 +8,14 @@
 //! - **Remove** files a snapshot of the checkout, uncommitted work included,
 //!   under `refs/tty7/trash/<name>` before deleting anything, so even "Discard
 //!   Changes & Remove" can be undone with `git checkout refs/tty7/trash/<name>`.
+//!   A name that was used before has a snapshot there already, which is never
+//!   overwritten: the next ones are `<name>@2`, `<name>@3` ([`Removed`] says).
 //!   Work a snapshot cannot hold stops the removal ([`survey`]). Files git
 //!   ignores do not: they go, and the user is told which.
-//! - **Names** are never reused: that snapshot ref retires the name. An agent
-//!   keys its session history by directory, and a new worktree at an old path
-//!   would open onto another task's conversations.
+//! - **Names** that tty7 picks are never reused: that snapshot ref retires the
+//!   name. An agent keys its session history by directory, and a new worktree
+//!   at an old path would open onto another task's conversations. A name that
+//!   is typed in can be an old one.
 
 pub mod include;
 pub mod setup;
@@ -292,9 +295,9 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
     })
 }
 
-/// File the checkout's state under [`TRASH_REFS`]`/<name>`: its commit, or a
+/// File the checkout's state under [`TRASH_REFS`]: its commit, or a
 /// stash-shaped commit on top of it when there are changes, untracked files
-/// included.
+/// included. Returns the ref.
 fn snapshot(host: &dyn Host, wt: &ManagedWorktree, now: &Survey) -> Result<String, String> {
     let name = wt
         .path
@@ -343,9 +346,47 @@ fn snapshot(host: &dyn Host, wt: &ManagedWorktree, now: &Survey) -> Result<Strin
     } else {
         head()?
     };
-    let refname = format!("{TRASH_REFS}/{name}");
-    git(host, &wt.main_root, &["update-ref", &refname, &commit])?;
-    Ok(refname)
+    let taken = retired(host, &wt.main_root);
+    file(host, &wt.main_root, &name, &commit, &taken)
+}
+
+/// Point a new ref at `commit`: `<name>`, or `<name>@2` and so on where that
+/// is one of `taken`. A ref that is there can be all that is left of somebody's
+/// work, and `taken` is only what was there a moment ago, so git is told as
+/// well that there must be none: that is what the empty old value says.
+fn file(
+    host: &dyn Host,
+    main_root: &Path,
+    name: &str,
+    commit: &str,
+    taken: &[String],
+) -> Result<String, String> {
+    let mut nth = 1;
+    loop {
+        let name = match nth {
+            1 => name.to_string(),
+            _ => format!("{name}@{nth}"),
+        };
+        nth += 1;
+        if taken.contains(&name) {
+            continue;
+        }
+        let refname = format!("{TRASH_REFS}/{name}");
+        let Err(e) = git(host, main_root, &["update-ref", &refname, commit, ""]) else {
+            return Ok(refname);
+        };
+        // Taken since, or by a name that differs in case alone where the file
+        // system does not tell those apart.
+        if git(
+            host,
+            main_root,
+            &["rev-parse", "--verify", "--quiet", &refname],
+        )
+        .is_err()
+        {
+            return Err(e);
+        }
+    }
 }
 
 /// One checkout of a repo, as `git worktree list` knows it.
@@ -1097,6 +1138,59 @@ mod tests {
         assert_eq!(show("a.txt").unwrap(), "changed");
         assert_eq!(show("new.txt").unwrap(), "untracked");
         assert_eq!(retired(&*h, &repo), ["snap-wt"]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_name_used_again_keeps_every_snapshot_it_left() {
+        let h = h();
+        let repo = temp_repo("again");
+        let mut kept = Vec::new();
+        for text in ["first", "second", "third"] {
+            let wt = create(&*h, &repo, &req("again-wt")).unwrap();
+            std::fs::write(wt.path.join("a.txt"), text).unwrap();
+            let wt = managed(&*h, &wt.path).unwrap();
+            kept.push((remove(&*h, &wt, true).unwrap().snapshot.unwrap(), text));
+        }
+        // One with nothing to save files its commit all the same.
+        let wt = create(&*h, &repo, &req("again-wt")).unwrap();
+        let wt = managed(&*h, &wt.path).unwrap();
+        kept.push((remove(&*h, &wt, false).unwrap().snapshot.unwrap(), "a"));
+        let refs: Vec<_> = kept.iter().map(|(at, _)| at.as_str()).collect();
+        assert_eq!(
+            refs,
+            [
+                "refs/tty7/trash/again-wt",
+                "refs/tty7/trash/again-wt@2",
+                "refs/tty7/trash/again-wt@3",
+                "refs/tty7/trash/again-wt@4",
+            ]
+        );
+        for (at, text) in kept {
+            sh(&repo, &["git", "checkout", "-q", &at, "--", "."]);
+            assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), text);
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// As when two removals run at once: both looked before either filed.
+    #[test]
+    fn a_snapshot_filed_since_the_look_is_not_overwritten() {
+        let h = h();
+        let repo = temp_repo("race");
+        let first = git(&*h, &repo, &["rev-parse", "HEAD"]).unwrap();
+        sh(&repo, &["git", "commit", "-q", "--allow-empty", "-m", "2"]);
+        let second = git(&*h, &repo, &["rev-parse", "HEAD"]).unwrap();
+        for (commit, filed) in [(&first, "race-wt"), (&second, "race-wt@2")] {
+            let at = file(&*h, &repo, "race-wt", commit, &[]).unwrap();
+            assert_eq!(at, format!("refs/tty7/trash/{filed}"));
+        }
+        for (commit, filed) in [(first, "race-wt"), (second, "race-wt@2")] {
+            let at = format!("refs/tty7/trash/{filed}");
+            assert_eq!(git(&*h, &repo, &["rev-parse", &at]).unwrap(), commit);
+        }
+        // A name git takes for no ref has no next one either.
+        assert!(file(&*h, &repo, "race..wt", "HEAD", &[]).is_err());
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -49,19 +49,14 @@ struct Created {
 /// What the offer to remove a closed tab's worktree says is in it.
 pub(crate) fn removal_detail(wt: &ManagedWorktree) -> String {
     let path = wt.path.display().to_string();
-    let name = wt
-        .path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut detail = if wt.dirty {
-        t_fmt(
-            L10nKey::AppWorktreeRemoveDetailDirty,
-            &[("path", &path), ("name", &name)],
-        )
-    } else {
-        t_fmt(L10nKey::AppWorktreeRemoveDetailClean, &[("path", &path)])
-    };
+    let mut detail = t_fmt(
+        if wt.dirty {
+            L10nKey::AppWorktreeRemoveDetailDirty
+        } else {
+            L10nKey::AppWorktreeRemoveDetailClean
+        },
+        &[("path", &path)],
+    );
     if wt.ignored.total > 0 {
         detail.push('\n');
         detail.push_str(&t_fmt(
@@ -83,6 +78,27 @@ pub(crate) fn kept_notice(wt: &ManagedWorktree) -> Option<String> {
             ],
         )
     })
+}
+
+/// What is said of a removal that went through. Only now is it known which ref
+/// has the checkout's last state.
+pub(crate) fn removed_notice(removed: &Removed, branch: &str) -> String {
+    let mut said = t_fmt(
+        if removed.branch_kept {
+            L10nKey::AppWorktreeRemovedBranchKept
+        } else {
+            L10nKey::AppWorktreeRemoved
+        },
+        &[("branch", branch)],
+    );
+    if let Some(snapshot) = &removed.snapshot {
+        said.push('\n');
+        said.push_str(&t_fmt(
+            L10nKey::AppWorktreeRemovedSnapshot,
+            &[("ref", snapshot)],
+        ));
+    }
+    said
 }
 
 /// The pauses in which a pane that is being closed gets to leave its machine's
@@ -619,6 +635,8 @@ mod tests {
                 let bare = removal_detail(&wt);
                 assert!(bare.contains("quiet-otter"), "{bare}");
                 assert_eq!(bare.lines().count(), 1, "{bare}");
+                assert_eq!(bare.contains("refs/tty7/trash"), dirty, "{bare}");
+                assert!(!bare.contains("refs/tty7/trash/"), "not known yet: {bare}");
                 wt.ignored = Ignored {
                     named: vec![".env".into(), "x.db".into(), "target/".into()],
                     total: 5,
@@ -646,6 +664,27 @@ mod tests {
         let host = tty7_core::host::local::LocalHost::new();
         let dir = tempfile::tempdir().unwrap();
         assert!(vacated(&*host, dir.path(), &[], None).is_err());
+    }
+
+    #[test]
+    fn a_removed_worktree_says_where_its_last_state_is() {
+        let at = "refs/tty7/trash/quiet-otter@2";
+        let mut removed = Removed {
+            snapshot: Some(at.into()),
+            branch_kept: false,
+            ignored: Ignored::default(),
+        };
+        for lang in SUPPORTED_LANGUAGES {
+            set_locale(lang.code);
+            for branch_kept in [false, true] {
+                removed.branch_kept = branch_kept;
+                let said = removed_notice(&removed, "otter");
+                assert!(said.contains("otter") && said.contains(at), "{said}");
+                assert!(!said.contains('{'), "{said}");
+            }
+        }
+        removed.snapshot = None;
+        assert_eq!(removed_notice(&removed, "otter").lines().count(), 1);
     }
 
     #[test]

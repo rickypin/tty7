@@ -2261,7 +2261,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "Не удалось прочитать config.json. tty7 сохранил действующие настройки и оставил файл без изменений. После исправления прав или содержимого tty7 перечитает файл. Сохранение настройки до исправления перезапишет его."
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
-            "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в refs/tty7/trash/{name}."
+            "В worktree закрытой вкладки по пути {path} есть незакоммиченные изменения. Перед удалением они сохранятся в ссылке под refs/tty7/trash."
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
             "В worktree закрытой вкладки по пути {path} нет незакоммиченных изменений."
@@ -2314,6 +2314,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppWorktreeRemovedBranchKept => {
             "Worktree удалён, ветка «{branch}» с невлитыми коммитами сохранена"
         }
+        L10nKey::AppWorktreeRemovedSnapshot => "Его последнее состояние — в {ref}",
         L10nKey::AppControlCharacterNotTyped => {
             "Не введено в оболочку: в тексте есть управляющий символ, например табуляция"
         }
