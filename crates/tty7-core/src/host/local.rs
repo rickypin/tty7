@@ -10,6 +10,8 @@ use notify::{RecursiveMode, Watcher};
 use crate::core::git;
 use crate::core::gitignore::GitignoreChain;
 use crate::core::regular_file;
+#[cfg(unix)]
+use crate::host::attributes;
 use crate::host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, MTime, Meta, Output,
     SearchHit, SharedHost, ShellInventory, WatchHandle, WatchSub, guard_off_ui,
@@ -494,6 +496,9 @@ impl Host for LocalHost {
 ///   old content, while an in-place write reaches all of them.
 /// - (Unix) `p` belongs to another user. The new file would belong to us, so
 ///   a root-run save of someone else's file would hand it to root.
+/// - (Unix) The new file cannot be given the group, the mode, the access
+///   control list and the extended attributes of `p` — a group we are not in,
+///   say. Others would lose the file, or get to read it. See [`attributes`].
 /// - The temp file cannot be created, typically because the directory is not
 ///   writable while the file is. If the directory is missing altogether the
 ///   in-place write fails too, with the same `NotFound` as before.
@@ -516,18 +521,17 @@ fn write_replacing(
     {
         return fs::write(p, bytes);
     }
-    let Some((tmp_path, mut tmp)) = create_temp_beside(p) else {
+    let Some((tmp_path, mut tmp)) = create_temp_beside(p, existing.is_some()) else {
         return fs::write(p, bytes);
     };
+    // A new file keeps the umask-derived mode it was created with, which is
+    // what `fs::write` would have given it; an existing one keeps all it has.
+    let can_replace = existing
+        .as_ref()
+        .is_none_or(|md| take_on(p, md, &tmp).is_ok());
     // From here on every early return must take the temp file with it, or a
     // failed save would litter the user's directory with `.tty7-….tmp` files.
     let staged = (|| {
-        // A new file keeps the umask-derived mode it was created with, which
-        // is what `fs::write` would have given it; an existing one keeps its
-        // own.
-        if let Some(md) = &existing {
-            tmp.set_permissions(md.permissions())?;
-        }
         fill(&mut tmp)?;
         // Without this the rename can reach the disk before the data does,
         // and a power cut leaves an empty file under the old name.
@@ -540,6 +544,13 @@ fn write_replacing(
     if let Err(e) = staged {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
+    }
+    if !can_replace {
+        // Only now: the content was just written out in full, so a disk that is
+        // full has most likely been found out. Not for certain, because others
+        // can take the room before it is written again.
+        let _ = fs::remove_file(&tmp_path);
+        return fs::write(p, bytes);
     }
     if let Err(e) = fs::rename(&tmp_path, p) {
         let _ = fs::remove_file(&tmp_path);
@@ -581,22 +592,44 @@ fn replace_is_invisible(md: &fs::Metadata) -> bool {
     }
 }
 
+/// Makes `tmp`, still empty, what the file at `p` is apart from its content, or
+/// fails if it cannot — see [`write_replacing`].
+fn take_on(p: &Path, md: &fs::Metadata, tmp: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = md;
+        attributes::take_on(p, tmp)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        tmp.set_permissions(md.permissions())
+    }
+}
+
 /// Creates a fresh hidden file next to `p` to stage its new content in. It has
 /// to be in the same directory, since a rename across filesystems is not
 /// atomic (and fails outright), and it must be new, so two saves racing each
 /// other — or a leftover from a crash — can never share one.
-fn create_temp_beside(p: &Path) -> Option<(PathBuf, fs::File)> {
+///
+/// A `private` one is nobody else's to open, on Unix: for replacing a file that
+/// may be open to fewer people than a new one.
+fn create_temp_beside(p: &Path, private: bool) -> Option<(PathBuf, fs::File)> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = p.parent()?;
     let name = p.file_name()?.to_string_lossy();
     for _ in 0..8 {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.tty7-{}-{n}.tmp", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match open.open(&tmp) {
             Ok(f) => return Some((tmp, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -1077,6 +1110,31 @@ mod tests {
         assert_eq!(names_in(tmp.path()), vec!["doc.txt"]);
     }
 
+    /// Writing in place truncates first, so a disk that is already full has to
+    /// be found out before.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_replaced_survives_a_full_disk_too() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes nothing and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root reads through any mode, and the file is replaced.
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let f = tmp.path().join("doc.txt");
+        fs::write(&f, b"precious").unwrap();
+        // What cannot be read cannot be copied.
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o200)).unwrap();
+        let saved = write_replacing(&f, b"new content", &mut |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o7777, 0o600);
+            Err(io::Error::other("disk full"))
+        });
+        assert_eq!(saved.unwrap_err().to_string(), "disk full");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"precious");
+        assert_eq!(names_in(tmp.path()), vec!["doc.txt"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_save_keeps_the_files_mode() {
@@ -1093,6 +1151,16 @@ mod tests {
             0o750
         );
         assert_eq!(fs::read(&f).unwrap(), b"#!/bin/sh\necho hi\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_to_replace_a_file_is_nobody_elses_until_it_is_like_that_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_, staged) = create_temp_beside(&tmp.path().join("doc.txt"), true).unwrap();
+        let mode = staged.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
     }
 
     #[cfg(unix)]
