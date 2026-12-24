@@ -936,14 +936,19 @@ impl RemoteTerminal {
     /// is what makes a relink's failure classifiable: fire-and-forget handed
     /// a "no such pane" refusal to the reader thread, which could only die
     /// with it — indistinguishable from the link dropping again.
+    ///
+    /// `wanted` is asked once the way there is open, which can take long: the
+    /// `Attach` takes the pane from whoever has it by then.
     pub fn open_relink(
         route: &PaneRoute,
         pane_id: u64,
         size: TermSize,
         cell_w: u16,
         cell_h: u16,
+        wanted: impl FnOnce() -> bool,
     ) -> anyhow::Result<(Stream, Vec<u8>)> {
         let mut stream = connect_routed(route)?;
+        anyhow::ensure!(wanted(), "nobody wants the pane back any more");
         ClientMsg::Attach {
             pane_id,
             size: win_size(size, cell_w, cell_h),
@@ -2339,10 +2344,16 @@ impl RemoteTerminal {
     }
 
     pub fn kill_pane_on(route: &PaneRoute, pane_id: u64) {
-        if let Ok(mut stream) = connect_routed(route) {
-            let _ = ClientMsg::Kill { pane_id }.encode(&mut stream);
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-        }
+        let _ = Self::try_kill_pane_on(route, pane_id);
+    }
+
+    /// [`Self::kill_pane_on`] for a caller who has to know that the pane's
+    /// daemon was there to be told.
+    pub fn try_kill_pane_on(route: &PaneRoute, pane_id: u64) -> anyhow::Result<()> {
+        let mut stream = connect_routed(route)?;
+        ClientMsg::Kill { pane_id }.encode(&mut stream)?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        Ok(())
     }
 
     pub fn ensure_loopback_forward(

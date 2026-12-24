@@ -1075,6 +1075,7 @@ fn dial_local_daemon(expected: Option<String>) -> RelinkDialer {
                     size,
                     cell_w,
                     cell_h,
+                    || true,
                 )
             },
         )
