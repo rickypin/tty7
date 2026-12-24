@@ -251,14 +251,14 @@ pub(crate) fn in_this_window(
 }
 
 /// Tell the user that the server did not say that `left` have ended. Whoever
-/// goes on knows what may be left; whoever does not still has the tabs. Returns
-/// once it is asked, with whether to go on, and `None` when the window is gone:
-/// its tabs are too.
+/// goes on, which is answer 0, knows what may be left; whoever does not still
+/// has the tabs. Returns once it is asked, with the answer that is to come, and
+/// `None` when the window is gone: its tabs are too.
 async fn ask_about_ssh_left(
     left: &[SshSession],
     window: AnyWindowHandle,
     cx: &mut AsyncApp,
-) -> Option<Task<bool>> {
+) -> Option<Task<Option<usize>>> {
     // One raised meanwhile goes first: a second one would answer it with
     // nothing.
     while window
@@ -284,7 +284,7 @@ async fn ask_about_ssh_left(
                 &crate::ui::confirm_answers(t(L10nKey::SshLeaveGoOnAnyway), t(L10nKey::Cancel)),
                 cx,
             );
-            cx.spawn(async move |_| matches!(answer.await, Ok(0)))
+            cx.spawn(async move |_| answer.await.ok())
         })
         .ok()
 }
@@ -507,10 +507,14 @@ impl Tty7App {
                 under_way.retain(|window| !held.contains(window));
             });
             let goes_on = match asked {
-                Some(answer) => {
-                    agreed.given_up.extend(left);
-                    answer.await
-                }
+                Some(answer) => match answer.await {
+                    Some(answer) => {
+                        agreed.given_up.extend(left);
+                        answer == 0
+                    }
+                    // Not answered. That can be the window, gone after all.
+                    None => window.update(cx, |_, _, _| ()).is_err(),
+                },
                 None => true,
             };
             cx.update(|cx| {

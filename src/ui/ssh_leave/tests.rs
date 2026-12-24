@@ -134,6 +134,11 @@ fn until(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppC
     }
 }
 
+fn is_in_front(win: &mut Win) -> bool {
+    win.vcx
+        .update(|window, cx| cx.active_window() == Some(window.window_handle()))
+}
+
 /// The question that is up: its title and what it says.
 fn asked(cx: &mut TestAppContext) -> (String, String) {
     cx.run_until_parked();
@@ -262,7 +267,7 @@ fn going_to_a_tab_elsewhere_waits_for_the_answer(cx: &mut TestAppContext) {
 fn going_to_a_tab_goes_to_the_window_that_has_it(cx: &mut TestAppContext) {
     launch(cx, false);
     let _daemon = FakeDaemon::running(&[SSH]);
-    let [mut win, other] = windows(cx, [true, false]);
+    let [mut win, mut other] = windows(cx, [true, false]);
     let _stream = ssh_tab(&mut win, SSH);
     let (from, others) = (workspace_of(&win), workspace_of(&other));
     let elsewhere = cx.update(|cx| WorkspaceStore::claim(cx, None));
@@ -273,6 +278,7 @@ fn going_to_a_tab_goes_to_the_window_that_has_it(cx: &mut TestAppContext) {
     cx.update(|cx| WindowRegistry::rebind(cx, others, elsewhere));
     answer(cx, END);
     until(cx, "it goes there", |_| other.waits_for_a_tab());
+    assert!(is_in_front(&mut other));
     assert!(!win.waits_for_a_tab());
     assert_eq!(workspace_of(&win), from);
 }
@@ -537,11 +543,7 @@ fn a_stop_from_another_window_asks_in_theirs(cx: &mut TestAppContext) {
     let is_open =
         |cx: &mut TestAppContext| cx.update(|cx| WindowRegistry::window_for(cx, doomed).is_some());
     stop(cx);
-    let front = cx.update(|cx| cx.active_window()).map(|w| w.window_id());
-    let window = there
-        .vcx
-        .update(|window, _| window.window_handle().window_id());
-    assert_eq!(front, Some(window), "it comes forward to ask");
+    assert!(is_in_front(&mut there), "it comes forward to ask");
     answer(cx, CANCEL);
     assert!(is_open(cx) && daemon.runs(SSH));
     stop(cx);
@@ -1048,6 +1050,30 @@ fn a_quit_goes_on_without_the_window_it_began_in(cx: &mut TestAppContext) {
     assert!(left(cx));
 }
 
+/// Also when that window is telling which sessions may be left.
+#[gpui::test]
+fn a_quit_goes_on_without_the_window_that_was_telling(cx: &mut TestAppContext) {
+    launch(cx, false);
+    cx.update(crate::ui::prompt::install);
+    let daemon = FakeDaemon::running(&[SSH]);
+    daemon.never_ends(SSH);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut one, mut two] = windows(cx, [true, true]);
+    let _stream = ssh_tab_of(&mut two, SSH, spec);
+    let tells = |win: &mut Win| {
+        win.vcx
+            .update(|window, cx| crate::ui::prompt::is_open_in(window, cx))
+    };
+    starts_to_quit(&mut one);
+    until(cx, "it tells", |_| tells(&mut one));
+    assert!(!tells(&mut two));
+    one.vcx.update(|window, _| window.remove_window());
+    until(cx, "the other one tells", |_| tells(&mut two));
+    assert!(!left(cx));
+    two.vcx.simulate_keystrokes("enter");
+    until(cx, "the app quits", |cx| left(cx));
+}
+
 /// What was asked for in no window's name is not lost to one that is busy.
 #[gpui::test]
 fn a_quit_waits_for_the_sessions_another_window_is_ending(cx: &mut TestAppContext) {
@@ -1174,12 +1200,14 @@ fn a_workspace_opened_elsewhere_while_it_asks_is_shown_there(cx: &mut TestAppCon
     asked(cx);
     open(&mut other);
     let shown = workspace_of(&other);
+    assert!(is_in_front(&mut win), "it asks");
     answer(cx, END);
     until(cx, "the session ends", |_| {
         win.app
             .read_with(&win.vcx, |app, cx| app.ssh_only_here(cx).is_empty())
     });
     assert_eq!(workspace_of(&win), from);
+    assert!(is_in_front(&mut other));
     let windows = cx.update(WindowRegistry::open_windows);
     assert_eq!(windows.iter().filter(|(ws, _)| *ws == shown).count(), 1);
 }
