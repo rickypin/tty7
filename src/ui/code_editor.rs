@@ -281,8 +281,8 @@ pub(crate) enum AfterUnsaved {
 }
 
 /// Saves that something is waiting on: once every buffer in `ids` has landed
-/// clean, `then` runs. Any one of them failing drops the wait, and with it
-/// the close it would have carried out.
+/// clean, `then` runs. Any one of them failing, or edited again, drops the
+/// wait, and with it the close it would have carried out.
 struct SaveWaiter {
     ids: Vec<BufferId>,
     then: AfterUnsaved,
@@ -2717,6 +2717,16 @@ impl Tty7App {
         let (ready, waiting): (Vec<SaveWaiter>, Vec<SaveWaiter>) =
             std::mem::take(&mut self.editor.waiters)
                 .into_iter()
+                // Edited while it was being written, or while another was: no
+                // save of that text is on its way, and the next one can come
+                // hours later, meant for nothing but the file. A file without
+                // a name yet is still being asked for one.
+                .filter(|w| {
+                    !w.ids.iter().any(|id| {
+                        self.buffer(*id)
+                            .is_some_and(|f| f.dirty && !f.saving && f.untitled.is_none())
+                    })
+                })
                 .partition(|w| {
                     w.ids.iter().all(|id| {
                         self.buffer(*id)
@@ -4281,6 +4291,126 @@ mod save_bar_gpui_tests {
             assert!(std::time::Instant::now() < deadline, "{what}");
             std::thread::sleep(std::time::Duration::from_millis(10));
             vcx.run_until_parked();
+        }
+    }
+}
+
+/// A close that waits for files to be saved, when they are edited again before
+/// the last of them has landed.
+#[cfg(test)]
+mod edited_while_saving_gpui_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+
+    use super::nav::gpui_tests::open_rs;
+    use super::*;
+    use crate::ui::app::quit_gpui_tests::{Win, launch};
+    use crate::ui::app::test_window::harness_with_tabs;
+    use crate::ui::windows::confirm_and_stop;
+    use crate::ui::windows::end_workspace_gpui_tests::{
+        has_window, is_open, press, two_windows, window_id, workspace_of,
+    };
+
+    fn wait_until(win: &mut Win, what: &str, done: impl Fn(&Tty7App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !win.app.read_with(&win.vcx, |app, _| done(app)) {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+            win.vcx.run_until_parked();
+        }
+        win.vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_file_edited_while_it_is_saved_ends_the_stop_that_waited(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let [mut here, mut there] = two_windows(cx, Some(&path));
+        let (doomed, window) = (workspace_of(&there), window_id(&mut there));
+        let id = there
+            .app
+            .read_with(&there.vcx, |app, _| app.editor.buffers[0].id());
+
+        // Typed as soon as the write has been handed over, and so before
+        // anything can hear that it is done.
+        let typed = Rc::new(Cell::new(false));
+        there.vcx.update(|window, cx| {
+            let typed = typed.clone();
+            window
+                .observe(&there.app, cx, move |app, window, cx| {
+                    let saving = app.read(cx).buffer(id).filter(|f| f.saving);
+                    if let Some(input) = saving.map(|f| f.input.clone())
+                        && !typed.replace(true)
+                    {
+                        replace_buffer_text(&input, "typed since\n", window, cx);
+                    }
+                })
+                .detach();
+        });
+        press(&mut here, doomed, confirm_and_stop);
+        cx.simulate_prompt_answer(t(L10nKey::Save));
+        cx.run_until_parked();
+        assert!(typed.get(), "the save never began");
+        wait_until(&mut there, "the save never landed", |app| {
+            !app.buffer(id).unwrap().saving
+        });
+        assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
+        assert!(is_open(cx, doomed), "the text typed since was not saved");
+
+        // An ordinary save, some time later.
+        there.app.update_in(&mut there.vcx, |app, window, cx| {
+            assert!(app.buffer(id).unwrap().dirty);
+            app.editor_save_file(id, false, false, window, cx);
+        });
+        wait_until(&mut there, "the second save never landed", |app| {
+            app.buffer(id).is_none_or(|f| !f.saving)
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed since\n");
+        assert!(is_open(cx, doomed), "a save stopped the workspace");
+        assert!(has_window(cx, window));
+        there.app.read_with(&there.vcx, |app, _| {
+            assert_eq!(app.tabs.len(), 1, "and its shell is there");
+            assert!(!app.buffer(id).unwrap().dirty);
+        });
+    }
+
+    /// Of two files, one is edited again after its own save, while the other's
+    /// is still under way.
+    #[gpui::test]
+    fn only_a_file_no_save_is_coming_for_ends_the_wait(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        for (saving, untitled, waits) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(1), true),
+        ] {
+            let ids = ["/saving/a.rs", "/saving/b.rs"].map(|path| open_rs(&app, &mut vcx, path));
+            app.update_in(&mut vcx, |app, window, cx| {
+                let then = AfterUnsaved::CloseFiles(app.tabs[0].tree_id.get(), ids.to_vec());
+                app.editor.waiters.push(SaveWaiter {
+                    ids: ids.to_vec(),
+                    then,
+                });
+                let f = app.buffer_mut(ids[0]).unwrap();
+                (f.dirty, f.saving, f.untitled) = (true, saving, untitled);
+                app.editor_saves_landed(window, cx);
+                assert_eq!(app.editor.waiters.len(), usize::from(waits));
+
+                let f = app.buffer_mut(ids[0]).unwrap();
+                (f.dirty, f.saving, f.untitled) = (false, false, None);
+                app.editor_saves_landed(window, cx);
+                assert!(app.editor.waiters.is_empty());
+                assert_eq!(ids.map(|id| app.buffer(id).is_none()), [waits; 2]);
+                for id in ids {
+                    app.editor_drop_buffer(id, cx);
+                }
+            });
         }
     }
 }

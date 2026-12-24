@@ -798,9 +798,10 @@ fn confirm_destructive(
 /// Stop or delete `workspace` with `end`, once the unsaved files its window
 /// would take along have been asked about.
 ///
-/// The last question before it, so that saying no to either one leaves
-/// everything as it was, the files included. Deferred: the answer comes inside
-/// the update of the very window that is to close.
+/// The last question before it, so that no file is discarded for an end that is
+/// then called off over the shells. A file edited since brings the question
+/// back, and what was discarded by then stays discarded. Deferred: the answer
+/// comes inside the update of the very window that is to close.
 pub(crate) fn end_workspace(cx: &mut App, workspace: WorkspaceId, end: fn(&mut App, WorkspaceId)) {
     cx.defer(move |cx| {
         if !ask_about_files_in(cx, workspace, end) {
@@ -1662,7 +1663,7 @@ mod tests {
 
 /// Stopping or deleting a workspace whose window holds unsaved files.
 #[cfg(test)]
-mod end_workspace_gpui_tests {
+pub(crate) mod end_workspace_gpui_tests {
     use super::*;
     use crate::core::session::{WindowView, WindowViews};
     use crate::ui::app::quit_gpui_tests::{Asked, Win, launch, open_window};
@@ -1672,7 +1673,7 @@ mod end_workspace_gpui_tests {
 
     /// Two windows, the second with a file nobody has saved, on workspaces
     /// whose machine says that nothing runs in them.
-    fn two_windows(cx: &mut TestAppContext, file: Option<&std::path::Path>) -> [Win; 2] {
+    pub(crate) fn two_windows(cx: &mut TestAppContext, file: Option<&std::path::Path>) -> [Win; 2] {
         let mut wins = [open_window(cx), open_window(cx)];
         known_to_the_machine(cx, &wins);
         wins[1].edit(file);
@@ -1711,12 +1712,16 @@ mod end_workspace_gpui_tests {
         });
     }
 
-    fn workspace_of(win: &Win) -> WorkspaceId {
+    pub(crate) fn workspace_of(win: &Win) -> WorkspaceId {
         win.app.read_with(&win.vcx, |app, _| app.workspace)
     }
 
     /// Ask for the end of `workspace` in `win`, as its switcher does.
-    fn press(win: &mut Win, workspace: WorkspaceId, ask: fn(&mut App, &mut Window, WorkspaceId)) {
+    pub(crate) fn press(
+        win: &mut Win,
+        workspace: WorkspaceId,
+        ask: fn(&mut App, &mut Window, WorkspaceId),
+    ) {
         win.vcx.update(|window, cx| ask(cx, window, workspace));
         win.vcx.run_until_parked();
     }
@@ -1726,7 +1731,18 @@ mod end_workspace_gpui_tests {
             .read_with(&win.vcx, |app, _| app.editor_unsaved().len())
     }
 
-    fn is_open(cx: &mut TestAppContext, workspace: WorkspaceId) -> bool {
+    pub(crate) fn window_id(win: &mut Win) -> gpui::WindowId {
+        win.vcx
+            .update(|window, _| window.window_handle().window_id())
+    }
+
+    /// Whether that window is there at all, whatever [`is_open`] has on record.
+    pub(crate) fn has_window(cx: &mut TestAppContext, window: gpui::WindowId) -> bool {
+        cx.run_until_parked();
+        cx.update(|cx| cx.windows().iter().any(|w| w.window_id() == window))
+    }
+
+    pub(crate) fn is_open(cx: &mut TestAppContext, workspace: WorkspaceId) -> bool {
         cx.run_until_parked();
         cx.update(|cx| {
             WindowRegistry::window_for(cx, workspace).is_some()
@@ -1783,7 +1799,7 @@ mod end_workspace_gpui_tests {
     fn discarding_the_file_carries_the_stop_on(cx: &mut TestAppContext) {
         launch(cx, false);
         let [mut here, mut there] = two_windows(cx, None);
-        let doomed = workspace_of(&there);
+        let (doomed, window) = (workspace_of(&there), window_id(&mut there));
         press(&mut here, doomed, confirm_and_stop);
         // A file edited since is asked about in its turn.
         there.app.update_in(&mut there.vcx, |app, window, cx| {
@@ -1803,6 +1819,7 @@ mod end_workspace_gpui_tests {
             assert_eq!(cx.has_pending_prompt(), left == 1);
         }
         assert!(!is_open(cx, doomed), "the stop went no further");
+        assert!(!has_window(cx, window), "its window is still there");
         assert!(
             cx.update(|cx| WorkspaceStore::all(cx).get(doomed).is_some()),
             "stopped, not deleted"
@@ -1818,7 +1835,7 @@ mod end_workspace_gpui_tests {
         let path = dir.path().join("notes.txt");
         std::fs::write(&path, "one\n").unwrap();
         let [_here, mut there] = two_windows(cx, Some(&path));
-        let doomed = workspace_of(&there);
+        let (doomed, window) = (workspace_of(&there), window_id(&mut there));
 
         // From the window's own menu this time.
         press(&mut there, doomed, confirm_and_delete);
@@ -1839,6 +1856,7 @@ mod end_workspace_gpui_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!is_open(cx, doomed));
+        assert!(!has_window(cx, window), "its window is still there");
         assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
     }
 
