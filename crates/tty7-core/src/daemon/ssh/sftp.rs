@@ -1000,7 +1000,9 @@ async fn run_transfer(sftp: Arc<Sftp>, spec: SftpTransferSpec, job: Arc<Job>) {
     };
     match result {
         Ok(()) => job.finish(),
-        Err(_) if job.is_cancelled() => job.mark_cancelled(),
+        // Only what the cancel itself ended: an upload can fail after it in a
+        // way that leaves something to be told.
+        Err(e) if job.is_cancelled() && e == cancelled() => job.mark_cancelled(),
         Err(e) => job.fail(e),
     }
 }
@@ -1132,9 +1134,9 @@ async fn upload(sftp: &Sftp, spec: &SftpTransferSpec, job: &Job) -> Result<(), S
             }
             if let Err(e) = sftp.create_dir(rpath.clone()).await {
                 // Usually because there is one already, and then what is in
-                // the two is merged.
+                // the two is merged. Not every server says what is there.
                 match sftp.metadata(rpath.clone()).await {
-                    Ok(there) if there.file_type().is_dir() => {}
+                    Ok(there) if matches!(type_bits(&there), 0 | 0o040000) => {}
                     Ok(_) => {
                         return Err(format!(
                             "{rpath} is not a folder on the server, and a folder cannot replace it"
@@ -1190,15 +1192,8 @@ async fn upload_file(sftp: &Sftp, lpath: &Path, rpath: &str, job: &Job) -> Resul
         .open_with_flags_and_attributes(temp.clone(), flags, attrs)
         .await
         .map_err(|e| format!("open remote temp {temp}: {e}"))?;
-    let ready = async {
-        write_upload(&mut local, remote, replaced.as_ref(), job).await?;
-        match &replaced {
-            Some(before) => match_replaced(sftp, &temp, &target, before).await,
-            None => Ok(()),
-        }
-    }
-    .await;
-    if let Err(e) = ready {
+    let replaces = replaced.as_ref().map(|before| (target.as_str(), before));
+    if let Err(e) = write_upload(sftp, &mut local, remote, &temp, replaces, job).await {
         discard(sftp, &temp).await;
         return Err(e);
     }
@@ -1227,9 +1222,14 @@ fn mode_bits(attrs: &FileAttributes) -> Option<u32> {
     attrs.permissions.map(|mode| mode & 0o7777)
 }
 
+/// The type part of a mode. Zero when the server does not say.
+fn type_bits(attrs: &FileAttributes) -> u32 {
+    attrs.permissions.unwrap_or(0) & 0o170000
+}
+
 /// A regular file, or something the server gives no type for.
 fn is_plain_file(attrs: &FileAttributes) -> bool {
-    matches!(attrs.permissions.unwrap_or(0) & 0o170000, 0 | 0o100000)
+    matches!(type_bits(attrs), 0 | 0o100000)
 }
 
 /// Where the link at `link` points, given the text it holds.
@@ -1300,15 +1300,18 @@ async fn upload_target(
     Ok((path, Some(attrs)))
 }
 
-/// Copies `local` into the open temporary file and closes it.
+/// Copies `local` into the open temporary file, makes it match the one at the
+/// path in `replaces`, and closes it.
 async fn write_upload(
+    sftp: &SftpSession,
     local: &mut tokio::fs::File,
     mut remote: RemoteFile,
-    replaced: Option<&FileAttributes>,
+    temp: &str,
+    replaces: Option<(&str, &FileAttributes)>,
     job: &Job,
 ) -> Result<(), String> {
-    if let Some(mode) = replaced.and_then(mode_bits) {
-        keep_private(&remote, mode).await?;
+    if let Some(mode) = replaces.and_then(|(_, before)| mode_bits(before)) {
+        keep_private(sftp, &remote, temp, mode).await?;
     }
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -1329,6 +1332,9 @@ async fn write_upload(
         .flush()
         .await
         .map_err(|e| format!("write remote: {e}"))?;
+    if let Some((target, before)) = replaces {
+        match_replaced(sftp, &remote, target, before).await?;
+    }
     remote
         .shutdown()
         .await
@@ -1338,18 +1344,28 @@ async fn write_upload(
 /// Refuses to go on when the temporary file is open to others in a way the one
 /// it is to replace is not. [`PRIVATE_MODE`] went out with the open, but a
 /// server is free to ignore that.
-async fn keep_private(remote: &RemoteFile, replaced_mode: u32) -> Result<(), String> {
-    let too_open = async || match remote.metadata().await {
+async fn keep_private(
+    sftp: &SftpSession,
+    remote: &RemoteFile,
+    temp: &str,
+    replaced_mode: u32,
+) -> Result<(), String> {
+    let too_open = |attrs: Result<FileAttributes, SftpError>| match attrs {
         Ok(attrs) => Ok(mode_bits(&attrs).is_some_and(|mode| mode & 0o077 & !replaced_mode != 0)),
         Err(e) => Err(format!("check the remote temp: {e}")),
     };
-    if !too_open().await? {
+    if !too_open(remote.metadata().await)? {
         return Ok(());
     }
     let mut attrs = FileAttributes::empty();
     attrs.permissions = Some(PRIVATE_MODE);
     let _ = remote.set_metadata(attrs).await;
-    match too_open().await? {
+    if !too_open(remote.metadata().await)? {
+        return Ok(());
+    }
+    // OpenSSH on Windows says the same of every open file. Asked by path, as
+    // the file to be replaced was, it says what others may do.
+    match too_open(sftp.symlink_metadata(temp.to_string()).await)? {
         true => Err(
             "the server gives others access to the upload that they do not have to the file it \
              replaces, which was left as it is"
@@ -1361,9 +1377,12 @@ async fn keep_private(remote: &RemoteFile, replaced_mode: u32) -> Result<(), Str
 
 /// Gives the finished upload the owner, group and mode of the file it is to
 /// replace. Only the mode has to succeed: giving a file away takes root.
+///
+/// All of it on the open file. Its path may by now lead somewhere else, if
+/// others can write to the folder, and root would give that file away.
 async fn match_replaced(
     sftp: &SftpSession,
-    temp: &str,
+    upload: &RemoteFile,
     target: &str,
     before: &FileAttributes,
 ) -> Result<(), String> {
@@ -1382,19 +1401,19 @@ async fn match_replaced(
     let Some(mode) = mode_bits(&now) else {
         return Ok(());
     };
-    let own = sftp
-        .metadata(temp.to_string())
+    let own = upload
+        .metadata()
         .await
-        .map_err(|e| format!("look at {temp}: {e}"))?;
+        .map_err(|e| format!("check the remote temp: {e}"))?;
     let mut same_uid = own.uid == now.uid;
     let mut same_gid = own.gid == now.gid;
     if !(same_uid && same_gid) {
-        if set_owner(sftp, temp, now.uid, now.gid).await {
+        if set_owner(upload, now.uid, now.gid).await {
             (same_uid, same_gid) = (true, true);
         } else if !same_uid && !same_gid {
             // The two go in one request, and a member of the group may still
             // set that half.
-            same_gid = set_owner(sftp, temp, own.uid, now.gid).await;
+            same_gid = set_owner(upload, own.uid, now.gid).await;
         }
     }
     // Last, since a change of owner clears the setuid and setgid bits.
@@ -1408,10 +1427,10 @@ async fn match_replaced(
     }
     let mut attrs = FileAttributes::empty();
     attrs.permissions = Some(mode);
-    if let Err(e) = sftp.set_metadata(temp.to_string(), attrs).await {
+    if let Err(e) = upload.set_metadata(attrs).await {
         // No loss where the server has no modes to set and reports one for
         // every file.
-        let has = sftp.metadata(temp.to_string()).await;
+        let has = upload.metadata().await;
         if has.ok().as_ref().and_then(mode_bits) != Some(mode) {
             return Err(format!(
                 "could not give the upload the permissions of {target}, which was left as it is: {e}"
@@ -1421,11 +1440,11 @@ async fn match_replaced(
     Ok(())
 }
 
-async fn set_owner(sftp: &SftpSession, path: &str, uid: Option<u32>, gid: Option<u32>) -> bool {
+async fn set_owner(upload: &RemoteFile, uid: Option<u32>, gid: Option<u32>) -> bool {
     let mut attrs = FileAttributes::empty();
     attrs.uid = uid;
     attrs.gid = gid;
-    sftp.set_metadata(path.to_string(), attrs).await.is_ok()
+    upload.set_metadata(attrs).await.is_ok()
 }
 
 /// What is left of `mode` on a file that did not get its owner or group back.
@@ -1449,9 +1468,12 @@ fn mode_for(mode: u32, same_uid: bool, same_gid: bool) -> u32 {
 async fn discard(sftp: &SftpSession, temp: &str) {
     if let Err(e @ SftpError::Status(_)) = sftp.remove_file(temp.to_string()).await
         && !is_missing(&e)
+        && let Ok(there) = sftp.symlink_metadata(temp.to_string()).await
+        && there.file_type().is_file()
     {
         // Windows does not delete a read-only file, which it has become if
-        // the one it was to replace is.
+        // the one it was to replace is. The upload is closed by now, so this
+        // goes by its path, and not through a link put there since.
         let mut attrs = FileAttributes::empty();
         attrs.permissions = Some(PRIVATE_MODE);
         if sftp.set_metadata(temp.to_string(), attrs).await.is_ok() {
@@ -1513,13 +1535,21 @@ async fn replace_by_deleting(sftp: &SftpSession, temp: &str, target: &str) -> Re
         discard(sftp, &upload).await;
         return Err(format!("rename failed: {refused}"));
     }
+    let mut at = upload.clone();
     let lost = match sftp.remove_file(target.to_string()).await {
         Ok(()) => match rename(&upload, target).await {
             Ok(()) => return Ok(()),
-            Err(e) => format!(
+            Err(e @ SftpError::Status(_)) => format!(
                 "{target} was deleted to make room for the upload, which then could not be \
                  renamed into place ({e})"
             ),
+            Err(e) => {
+                at = format!("{target} or as {upload}");
+                format!(
+                    "{target} was deleted to make room for the upload, and the server did not \
+                     say whether it renamed that into place ({e})"
+                )
+            }
         },
         Err(e @ SftpError::Status(_)) => {
             discard(sftp, &upload).await;
@@ -1529,7 +1559,7 @@ async fn replace_by_deleting(sftp: &SftpSession, temp: &str, target: &str) -> Re
             "the server did not say whether it deleted {target} to make room for the upload ({e})"
         ),
     };
-    let error = format!("{lost}. The uploaded file is on the server as {upload}");
+    let error = format!("{lost}. The uploaded file is on the server as {at}");
     log::error!("sftp upload: {error}");
     Err(error)
 }

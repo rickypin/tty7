@@ -28,15 +28,6 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    fn attrs(&self) -> FileAttributes {
-        let mut attrs = FileAttributes::empty();
-        attrs.size = Some(self.data.len() as u64);
-        attrs.uid = Some(self.uid);
-        attrs.gid = Some(self.gid);
-        attrs.permissions = Some(self.mode);
-        attrs
-    }
-
     fn is(&self, kind: u32) -> bool {
         self.mode & FMT == kind
     }
@@ -65,6 +56,15 @@ pub(crate) struct Tree {
     pub(crate) honors_open_mode: bool,
     /// Off for a server with no modes to set.
     pub(crate) can_chmod: bool,
+    /// Off for a server that leaves modes, and with them types, out of what it
+    /// says about a file.
+    pub(crate) tells_modes: bool,
+    /// For OpenSSH on Windows. It has access lists, which a new file gets from
+    /// its folder (here one that lets others read) and an upload cannot set;
+    /// a chmod only turns read-only on and off, and what is read-only is not
+    /// deleted. A path's mode says what the list gives others, an open file's
+    /// is one of two and says nothing of it.
+    pub(crate) windows: bool,
     /// Every request, in order: its name and the paths it was about.
     pub(crate) requests: Vec<String>,
     /// The states a temporary upload file has been in, contents and all, as
@@ -73,6 +73,15 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    fn attrs(&self, node: &Node) -> FileAttributes {
+        let mut attrs = FileAttributes::empty();
+        attrs.size = Some(node.data.len() as u64);
+        attrs.uid = Some(node.uid);
+        attrs.gid = Some(node.gid);
+        attrs.permissions = self.tells_modes.then_some(node.mode);
+        attrs
+    }
+
     fn put(&mut self, path: &str, node: Node) {
         self.next += 1;
         self.nodes.insert(self.next, node);
@@ -167,6 +176,15 @@ impl Tree {
     fn setstat(&mut self, id: u64, attrs: FileAttributes) -> Result<(), StatusCode> {
         let (uid, gids, can_chmod) = (self.uid, self.gids.clone(), self.can_chmod);
         let node = self.nodes.get_mut(&id).unwrap();
+        if self.windows {
+            if let Some(mode) = attrs.permissions {
+                node.mode = node.mode & !0o200 | mode & 0o200;
+            }
+            return match attrs.uid.or(attrs.gid) {
+                Some(_) => Err(StatusCode::OpUnsupported),
+                None => Ok(()),
+            };
+        }
         if let Some(mode) = attrs.permissions {
             if !can_chmod {
                 return Err(StatusCode::OpUnsupported);
@@ -230,6 +248,8 @@ impl RemoteFiles {
             posix_rename: true,
             honors_open_mode: true,
             can_chmod: true,
+            tells_modes: true,
+            windows: false,
             requests: Vec::new(),
             temps: Vec::new(),
         };
@@ -412,7 +432,10 @@ impl russh_sftp::server::Handler for RemoteFiles {
                     return Err(StatusCode::NoSuchFile);
                 }
                 let asked = attrs.permissions.filter(|_| tree.honors_open_mode);
-                let mode = asked.unwrap_or(0o666) & 0o7777 & !0o022;
+                let mode = match tree.windows {
+                    true => 0o604,
+                    false => asked.unwrap_or(0o666) & 0o7777 & !0o022,
+                };
                 let owner = (tree.uid, tree.gids[0]);
                 tree.add_file(&path, mode, owner, "");
             }
@@ -447,7 +470,7 @@ impl russh_sftp::server::Handler for RemoteFiles {
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
         self.serve(format!("lstat {path}"), |tree| {
-            let attrs = tree.node(&path, false)?.attrs();
+            let attrs = tree.attrs(&tree.nodes[&tree.id(&path, false)?]);
             Ok(Attrs { id, attrs })
         })
         .await
@@ -455,7 +478,7 @@ impl russh_sftp::server::Handler for RemoteFiles {
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
         self.serve(format!("stat {path}"), |tree| {
-            let attrs = tree.node(&path, true)?.attrs();
+            let attrs = tree.attrs(&tree.nodes[&tree.id(&path, true)?]);
             Ok(Attrs { id, attrs })
         })
         .await
@@ -463,7 +486,12 @@ impl russh_sftp::server::Handler for RemoteFiles {
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
         self.serve(format!("fstat {handle}"), |tree| {
-            let attrs = tree.nodes[&handle.parse().unwrap()].attrs();
+            let node = &tree.nodes[&handle.parse().unwrap()];
+            let mut attrs = tree.attrs(node);
+            if tree.windows {
+                let writable = node.mode & 0o200 != 0;
+                attrs.permissions = Some(REG | if writable { 0o666 } else { 0o444 });
+            }
             Ok(Attrs { id, attrs })
         })
         .await
@@ -498,8 +526,12 @@ impl russh_sftp::server::Handler for RemoteFiles {
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, StatusCode> {
         self.serve(format!("remove {filename}"), |tree| {
             let path = tree.resolve(&filename, false)?;
-            if tree.node(&path, false)?.is(DIR) {
+            let node = tree.node(&path, false)?;
+            if node.is(DIR) {
                 return Err(StatusCode::Failure);
+            }
+            if node.mode & 0o200 == 0 && tree.windows {
+                return Err(StatusCode::PermissionDenied);
             }
             tree.names.remove(&path);
             Ok(ok(id))

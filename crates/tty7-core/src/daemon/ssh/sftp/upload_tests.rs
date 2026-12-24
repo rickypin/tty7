@@ -136,6 +136,89 @@ async fn a_server_without_modes_takes_an_upload_only_if_it_exposes_nothing() {
     }
 }
 
+/// Windows, where what a path and an open file say of the same file's mode has
+/// little in common.
+#[tokio::test]
+async fn an_upload_to_windows_is_refused_only_where_the_folder_exposes_it() {
+    for files in both_kinds() {
+        files.tree().windows = true;
+        files.file("/srv/open", 0o604, ME, "old");
+        upload_text(&files, "/srv/open", "new").await.unwrap();
+        assert_eq!(files.text("/srv/open"), "new");
+
+        files.tree().temps.clear();
+        files.file("/srv/key", 0o600, ME, "old");
+        let err = upload_text(&files, "/srv/key", "secret").await.unwrap_err();
+        assert!(err.contains("gives others access"), "{err}");
+        assert!(temps_with_contents(&files).is_empty(), "nothing was sent");
+        assert_eq!(files.text("/srv/key"), "old");
+        assert_eq!(files.names(), ["/srv/key", "/srv/open"]);
+    }
+}
+
+/// Whoever may write to the folder may also put a link where the upload is.
+/// Root following it would hand them the file it leads to.
+#[tokio::test]
+async fn an_upload_swapped_for_a_link_changes_nothing_at_its_other_end() {
+    // Before the attributes are set, and once the upload is closed.
+    for moment in ["lstat /srv/f", "close "] {
+        for files in both_kinds() {
+            {
+                let mut tree = files.tree();
+                (tree.uid, tree.gids) = (ROOT.0, vec![ROOT.1]);
+            }
+            files.file("/srv/f", 0o666, ALICE, "old");
+            files.file("/srv/secret", 0o600, ROOT, "secret");
+            let secret = files.at("/srv/secret");
+            swap_upload_for_link(&files, moment, "/srv/secret", |_| None);
+            let _ = upload_text(&files, "/srv/f", "new").await;
+            assert_eq!(files.text("/srv/f"), "/srv/secret", "never swapped");
+            assert_eq!(files.at("/srv/secret"), secret, "swapped at {moment}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cleaning_up_after_a_swapped_upload_changes_nothing_either() {
+    let files = RemoteFiles::new();
+    files.file("/srv/f", 0o644, ME, "old");
+    files.file("/srv/other", 0o644, ME, "other");
+    let other = files.at("/srv/other");
+    swap_upload_for_link(&files, "posix-rename ", "/srv/other", |request| {
+        (request.starts_with("posix-rename ") || request.starts_with("remove "))
+            .then_some(Answer::Refuse(StatusCode::PermissionDenied))
+    });
+    upload_text(&files, "/srv/f", "new").await.unwrap_err();
+    assert_eq!(files.at("/srv/other"), other);
+    assert_eq!(files.requests("remove"), 1, "tried, and refused");
+}
+
+/// Puts a link to `to` in the place of the upload at the first request after
+/// its contents that starts with `moment`, and answers as `answer` says.
+fn swap_upload_for_link(
+    files: &RemoteFiles,
+    moment: &'static str,
+    to: &'static str,
+    answer: impl Fn(&str) -> Option<Answer> + Send + 'static,
+) {
+    let mut temp = None;
+    let mut written = false;
+    files.on_request(move |request, tree| {
+        if let Some(path) = request.strip_prefix("open ") {
+            temp = Some(path.to_string());
+        }
+        written |= request.starts_with("write ");
+        if written
+            && request.starts_with(moment)
+            && let Some(temp) = temp.take()
+        {
+            tree.unlink(&temp);
+            tree.add_link(&temp, to);
+        }
+        answer(request)
+    });
+}
+
 #[tokio::test]
 async fn a_mode_that_cannot_be_given_back_leaves_the_file_alone() {
     for files in both_kinds() {
@@ -426,6 +509,57 @@ async fn an_upload_that_is_the_only_copy_is_kept_and_named() {
     assert_eq!(files.mode(&kept), 0o600);
 }
 
+/// The rename may have been done and only its answer lost.
+#[tokio::test]
+async fn a_last_rename_that_is_never_answered_names_both_places() {
+    let files = RemoteFiles::new();
+    files.tree().posix_rename = false;
+    files.file("/srv/f", 0o600, ME, "old");
+    let mut deleted = false;
+    files.on_request(move |request, _| {
+        deleted |= request == "remove /srv/f";
+        (deleted && request.starts_with("rename ")).then_some(Answer::Silence)
+    });
+    let err = upload_text(&files, "/srv/f", "new").await.unwrap_err();
+    assert!(err.contains("did not say whether"), "{err}");
+    let kept = kept_upload(&err);
+    assert_eq!(files.text(&kept), "new");
+    assert!(err.contains(&format!("as /srv/f or as {kept}")), "{err}");
+}
+
+/// Reported as cancelled, nobody would be told where the only copy is.
+#[tokio::test]
+async fn a_cancel_does_not_hide_where_the_only_copy_is() {
+    let files = RemoteFiles::new();
+    files.tree().posix_rename = false;
+    files.file("/srv/f", 0o600, ME, "old");
+    let job = upload_job();
+    let cancelled = Arc::clone(&job);
+    let mut deleted = false;
+    files.on_request(move |request, _| {
+        if request == "remove /srv/f" {
+            deleted = true;
+            cancelled.cancel.store(true, Ordering::SeqCst);
+        }
+        (deleted && request.starts_with("rename ")).then_some(Answer::Refuse(StatusCode::Failure))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    std::fs::write(&local, "new").unwrap();
+    let (sftp, _sshd) = session(&files).await;
+    let spec = SftpTransferSpec {
+        pane_id: 1,
+        kind: SftpTransferKind::Upload,
+        local,
+        remote: "/srv/f".to_string(),
+        recursive: false,
+    };
+    run_transfer(sftp, spec, Arc::clone(&job)).await;
+    let end = job.snapshot();
+    assert_eq!(end.state, SftpJobState::Error);
+    assert_eq!(files.text(&kept_upload(&end.error.unwrap())), "new");
+}
+
 /// The link goes down with the delete on its way: whether the file is gone is
 /// not known, so the upload is not called spare.
 #[tokio::test]
@@ -547,6 +681,22 @@ async fn a_folder_is_merged_into_the_one_there() {
         assert_eq!(files.mode("/srv/up/inner/f"), 0o600);
         assert_eq!(files.text("/srv/up/inner/other"), "stays");
         assert_eq!(files.names().len(), 4, "{:?}", files.names());
+    }
+}
+
+/// Nothing says that what is there is a folder, nor that it is not.
+#[tokio::test]
+async fn a_folder_is_merged_where_the_server_tells_no_types() {
+    for files in both_kinds() {
+        files.tree().tells_modes = false;
+        files.dir("/srv/up");
+        files.file("/srv/up/other", 0o644, ME, "stays");
+        let local = local_folder();
+        upload_path(&files, &local.path().join("up"), "/srv/up")
+            .await
+            .unwrap();
+        assert_eq!(files.text("/srv/up/inner/f"), "new");
+        assert_eq!(files.text("/srv/up/other"), "stays");
     }
 }
 
