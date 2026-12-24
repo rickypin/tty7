@@ -2047,7 +2047,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "config.json could not be read. tty7 kept the settings it is running on and left the file exactly as it is. Fix its permissions or contents and tty7 reloads; saving a setting first overwrites it."
         }
         L10nKey::AppWorktreeRemoveDetailDirty => {
-            "The closed tab's worktree at {path} has uncommitted changes. They are saved to refs/tty7/trash/{name} before anything is deleted."
+            "The closed tab's worktree at {path} has uncommitted changes. They are saved in a ref under refs/tty7/trash before anything is deleted."
         }
         L10nKey::AppWorktreeRemoveDetailClean => {
             "The closed tab's worktree at {path} has no uncommitted changes."
@@ -2057,6 +2057,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::AppWorktreeKept => {
             "Kept worktree \"{branch}\": removing it would lose work that cannot be saved — {paths}"
+        }
+        L10nKey::AppWorktreeKeptInUse => {
+            "Kept worktree \"{branch}\": a terminal is working in it now"
+        }
+        L10nKey::AppWorktreeKeptUnsure => {
+            "Kept worktree \"{branch}\": could not tell whether a terminal is working in it — {error}"
         }
         L10nKey::AppWorktreeRemoveTitle => "Remove worktree \"{branch}\"?",
         L10nKey::AppWorktreeDiscardAndRemove => "Discard Changes & Remove",
@@ -2096,6 +2102,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppWorktreeRemovedBranchKept => {
             "Removed worktree; kept branch \"{branch}\", which has unmerged commits"
         }
+        L10nKey::AppWorktreeRemovedSnapshot => "Its last state is in {ref}",
         L10nKey::AppControlCharacterNotTyped => {
             "Not typed into the shell: the text has a control character in it, such as a tab"
         }

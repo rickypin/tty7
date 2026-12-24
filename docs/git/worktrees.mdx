@@ -104,6 +104,13 @@ Closing a worktree tab offers to remove the worktree with it:
 - **Dirty tree** — the dialog says so, and removing requires the explicit
   *Discard Changes & Remove*.
 
+A worktree somebody is still in is not offered: any pane that machine is
+running with its directory in there counts, whether another window shows it, an
+agent works in it or no window has it. Nor is one on a machine that does not
+answer. tty7 looks again when you agree to the removal: if a pane has moved in
+since, or the machine cannot say, the worktree stays and a notification tells
+you.
+
 Before anything is deleted, the checkout's state — uncommitted and untracked
 files included — is saved under `refs/tty7/trash/<name>`. Even a discarded
 change can come back:
@@ -111,6 +118,16 @@ change can come back:
 ```bash
 git checkout refs/tty7/trash/<name> -- .
 ```
+
+A name you use again does not cost you what it left before: the next snapshots
+are `<name>@2`, `<name>@3` and so on. The notification after a removal, and
+`tty7 worktree rm`, say which ref it was, and
+`git for-each-ref refs/tty7/trash` lists them all.
+
+If the state cannot be saved, because the worktree's name makes no valid ref
+for one, a worktree with uncommitted changes is kept, and so is one on a commit
+that no branch or other ref has. Any other is removed without a snapshot, and
+no ref is named: what was in it is committed.
 
 The snapshot holds the files as they are. A version that is only staged, with
 the file changed again since, is not kept.

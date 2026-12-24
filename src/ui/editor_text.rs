@@ -294,6 +294,31 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// A buffer's text the way a save hands it to [`encode`]: a `\r\n` is a line
+/// break like any other, so it becomes `\n` and is written as the file's own. A
+/// lone `\r` stays.
+///
+/// Buffers do hold `\r\n`: pasted text brings its own, and [`decode`] leaves
+/// those of a file that is mostly LF. Whether a buffer has unsaved edits is
+/// decided on this text too. Compared as it stands, one that was just saved
+/// would still not match what was written.
+///
+/// Takes the text in the pieces a rope keeps it in, which may split a `\r\n`.
+pub(crate) fn text_to_save<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    let mut pieces = chunks
+        .flat_map(|chunk| chunk.split_inclusive('\r'))
+        .peekable();
+    std::iter::from_fn(move || {
+        let piece = pieces.next()?;
+        Some(match piece.strip_suffix('\r') {
+            Some(body) if pieces.peek().is_some_and(|next| next.starts_with('\n')) => body,
+            _ => piece,
+        })
+    })
+}
+
 /// Writes editor text back in the file's original format: `\n` becomes `\r\n`
 /// for a CRLF file, the BOM is restored, and the text is encoded in the
 /// original encoding.
@@ -937,6 +962,25 @@ mod tests {
         let decoded = round_trips(b"a\nb\nc\r\nd");
         assert_eq!(decoded.format.line_ending, LineEnding::Lf);
         assert_eq!(decoded.text, "a\nb\nc\r\nd");
+    }
+
+    #[test]
+    fn the_text_to_save_has_one_kind_of_line_break_however_it_is_split() {
+        for text in [
+            "",
+            "a\r\nb\nc\r\n",
+            "\r\n\r\n",
+            "a\rb\r",
+            "a\r\r\nb",
+            "中\r\n文",
+        ] {
+            let whole = text.replace("\r\n", "\n");
+            for at in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                let (a, b) = text.split_at(at);
+                let saved: String = text_to_save([a, "", b].into_iter()).collect();
+                assert_eq!(saved, whole, "{text:?} split at {at}");
+            }
+        }
     }
 
     #[test]
