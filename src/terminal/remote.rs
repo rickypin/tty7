@@ -2345,6 +2345,46 @@ impl RemoteTerminal {
         }
     }
 
+    /// End panes of this computer's daemon, and say which of them it still
+    /// had, or could not be asked about, once a few seconds were up.
+    ///
+    /// A kill has no answer, so the list that no longer has the pane is one.
+    /// With nobody listening there is no daemon, and so no pane either.
+    pub fn end_local_panes(panes: &[u64]) -> Vec<u64> {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+        for pane_id in panes.iter().copied() {
+            // Not waiting to connect either: the caller goes nowhere until
+            // this returns.
+            let told = connected(transport::connect_now()).and_then(|mut stream| {
+                ClientMsg::Kill { pane_id }.encode(&mut stream)?;
+                Ok(stream.shutdown(std::net::Shutdown::Write)?)
+            });
+            if let Err(e) = told {
+                log::warn!("could not tell the daemon to end pane {pane_id}: {e:#}");
+            }
+        }
+        let given_up = std::time::Instant::now() + PATIENCE;
+        loop {
+            let left: Vec<u64> = match Self::list_local_panes_in_time() {
+                Ok(listed) => panes
+                    .iter()
+                    .copied()
+                    .filter(|pane| listed.iter().any(|p| p.alive && p.pane_id == *pane))
+                    .collect(),
+                Err(e) if daemon_not_listening(&e) => Vec::new(),
+                Err(e) => {
+                    log::warn!("could not confirm that panes {panes:?} ended: {e:#}");
+                    return panes.to_vec();
+                }
+            };
+            if left.is_empty() || std::time::Instant::now() >= given_up {
+                return left;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub fn ensure_loopback_forward(
         pane_id: u64,
         remote_host: &str,

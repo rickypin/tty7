@@ -10,6 +10,7 @@ use crate::core::session::{WorkspaceId, WorkspaceStore};
 use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
+use crate::ui::ssh_leave::Agreed;
 
 const CASCADE_STEP: f32 = 28.0;
 
@@ -205,7 +206,8 @@ impl WindowRegistry {
 pub(crate) enum ServerAtQuit {
     /// Stop it, once the user has agreed to end what runs in the shells.
     Stop,
-    /// Leave it as it is. Only files with unsaved edits are asked about.
+    /// Leave it as it is. Only files with unsaved edits are asked about, and
+    /// SSH sessions that no window could show again.
     Leave,
     /// Leave it as it is too, and start the installer of the update that is
     /// ready before going.
@@ -222,8 +224,18 @@ pub(crate) fn quit(cx: &mut App, server: ServerAtQuit) {
 
 /// Take a quit on in `workspace`'s window, or in another if that one is gone.
 pub(crate) fn quit_through(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) {
+    quit_through_agreed(cx, workspace, server, Agreed::default());
+}
+
+/// The same, the SSH sessions in `agreed` having been asked about.
+pub(crate) fn quit_through_agreed(
+    cx: &mut App,
+    workspace: WorkspaceId,
+    server: ServerAtQuit,
+    agreed: Agreed,
+) {
     cx.defer(move |cx| {
-        if !ask_in(cx, workspace, server) {
+        if !ask_in(cx, workspace, server, agreed) {
             quit_in_any(cx, server);
         }
     });
@@ -257,7 +269,7 @@ fn quit_in_any(cx: &mut App, server: ServerAtQuit) {
 /// nothing more to do. Not for calling from inside a window's update.
 fn ask_to_quit(cx: &mut App, server: ServerAtQuit) -> bool {
     while let Some(workspace) = WindowRegistry::most_recent(cx) {
-        if ask_in(cx, workspace, server) {
+        if ask_in(cx, workspace, server, Agreed::default()) {
             return true;
         }
     }
@@ -266,13 +278,15 @@ fn ask_to_quit(cx: &mut App, server: ServerAtQuit) -> bool {
 
 /// A window that cannot be asked in is dropped from the registry: kept, it
 /// would be asked first by every later quit, and none would get past it.
-fn ask_in(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) -> bool {
+fn ask_in(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit, agreed: Agreed) -> bool {
     let window = WindowRegistry::window_for(cx, workspace);
     let app = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade());
     if let (Some(window), Some(app)) = (window, app)
         && window
             .update(cx, |_, window, cx| {
-                app.update(cx, |app, cx| app.ask_to_quit(server, window, cx))
+                app.update(cx, |app, cx| {
+                    app.ask_to_quit_agreed(server, agreed, window, cx)
+                })
             })
             .is_ok()
     {
@@ -790,6 +804,8 @@ fn confirm_destructive(
         }
 
         let detail = destructive_detail(live, verb);
+        let (detail, agreed) =
+            cx.update(|cx| crate::ui::ssh_leave::noted_for(cx, workspace, detail));
         let verb_key = if verb == "Delete" {
             L10nKey::WindowDelete
         } else {
@@ -813,7 +829,7 @@ fn confirm_destructive(
         };
 
         if let Ok(0) = answer.await {
-            cx.update(|cx| end_workspace(cx, workspace, act));
+            cx.update(|cx| end_workspace_agreed(cx, workspace, act, agreed));
         }
     })
     .detach();
@@ -827,8 +843,21 @@ fn confirm_destructive(
 /// back, and what was discarded by then stays discarded. Deferred: the answer
 /// comes inside the update of the very window that is to close.
 pub(crate) fn end_workspace(cx: &mut App, workspace: WorkspaceId, end: fn(&mut App, WorkspaceId)) {
+    end_workspace_agreed(cx, workspace, end, Agreed::default());
+}
+
+/// The same, the SSH sessions in `agreed` having been asked about. Those are
+/// ended here: they are not the workspace's, so `end` knows nothing of them.
+pub(crate) fn end_workspace_agreed(
+    cx: &mut App,
+    workspace: WorkspaceId,
+    end: fn(&mut App, WorkspaceId),
+    agreed: Agreed,
+) {
     cx.defer(move |cx| {
-        if !ask_about_files_in(cx, workspace, end) {
+        if !ask_about_files_in(cx, workspace, end)
+            && !crate::ui::ssh_leave::ends_first_in(cx, workspace, end, agreed)
+        {
             end(cx, workspace);
         }
     });
@@ -860,15 +889,15 @@ fn ask_about_files_in(
                 }
                 cx.activate(true);
                 window.activate_window();
+                let then = app.and_ending_ssh(
+                    crate::ui::ssh_leave::Leaves::ThisWindow,
+                    crate::ui::code_editor::AfterUnsaved::EndWorkspace(workspace, end),
+                    cx,
+                );
                 // As for a quit: a question that is up there goes first, and
                 // one raised over it would answer it with nothing.
                 crate::ui::prompt::is_open_in(window, cx)
-                    || app.editor_guard_unsaved(
-                        unsaved,
-                        crate::ui::code_editor::AfterUnsaved::EndWorkspace(workspace, end),
-                        window,
-                        cx,
-                    )
+                    || app.editor_guard_unsaved(unsaved, then, window, cx)
             })
         })
         .unwrap_or(false)

@@ -3485,7 +3485,12 @@ impl Tty7App {
                 self.insert_tab_from_tree((*at).min(self.tabs.len()), tab, window, cx)
             }
             LayoutDelta::TabClosed { tab } => {
-                if let Some(index) = index_of(&self.tabs, *tab) {
+                if let Some(index) = index_of(&self.tabs, *tab)
+                    && self.keep_ssh_of_closed_tab(index, cx)
+                {
+                    self.maximized = None;
+                    self.focus_active(window, cx);
+                } else if let Some(index) = index_of(&self.tabs, *tab) {
                     let active_id = self.tabs.get(self.active).map(|t| t.tree_id.get());
                     self.tabs.remove(index);
                     self.active = active_id

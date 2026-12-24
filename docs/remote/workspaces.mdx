@@ -114,6 +114,28 @@ and that attempt installs without asking again.
 A workspace another client has claimed says so by name rather than fighting
 over it.
 
+## SSH tabs in a remote workspace's window
+
+An [SSH tab](/remote/ssh) you open in a remote workspace's window still runs
+from this computer. The machine that keeps the workspace knows nothing of it, so
+the tab is there only while that window shows that workspace. In one of this
+computer's own workspaces an SSH tab is part of the workspace, and stays up like
+any other.
+
+tty7 therefore asks before the window switches to another workspace or closes,
+before the workspace is stopped or deleted, and before the app quits. The
+question names the machines and how many sessions would be lost. **End and
+Continue** ends them, with whatever runs in them and their port forwards;
+**Cancel** changes nothing. Where something has to be confirmed anyway, such as
+unsaved files, stopping running shells or quitting, that question names the
+sessions instead of a second one following it. If the server on this computer
+does not confirm that a session ended, tty7 says which one before it goes on.
+
+It asks whatever `confirm_close` and `ssh_warn_on_close` are set to: those are
+about closing a tab. The sessions of a saved host with
+[`warn_on_close`](/reference/configuration#ssh) set to `false` are ended without
+asking.
+
 ## Deleting a profile
 
 Deleting an SSH profile forgets every local workspace entry that connected

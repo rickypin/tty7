@@ -1388,16 +1388,14 @@ impl Tty7App {
             (Some(name), form.chosen.clone())
         };
         match chosen {
-            None => {
-                self.close_switcher(window, cx);
-                self.switch_workspace(None, window, cx);
-                self.name_fresh_workspace(name, window, cx);
-            }
+            None => self.once_ssh_has_ended(window, cx, move |this, window, cx| {
+                this.close_switcher(window, cx);
+                this.switch_workspace(None, window, cx);
+                this.name_fresh_workspace(name, window, cx);
+            }),
             Some(choice) => match remote_connect::HostLinks::home(cx, choice.target.host_id()) {
                 Some(home) => {
-                    self.close_switcher(window, cx);
-                    self.create_remote_workspace(choice.target.clone(), home, window, cx);
-                    self.name_fresh_workspace(name, window, cx);
+                    self.enter_new_remote_workspace(choice.target, home, name, window, cx)
                 }
                 None => {
                     self.pending_create = Some(PendingCreate {
@@ -1729,6 +1727,16 @@ impl Tty7App {
         // else comes here, the same as picking the workspace itself.
         if crate::ui::windows::WindowRegistry::window_for(cx, ws).is_some() {
             crate::ui::windows::open_at_tab(cx, ws, tab);
+            return;
+        }
+        let leaves = crate::ui::ssh_leave::Leaves::ThisWindow;
+        if self.ends_ssh_first(
+            leaves,
+            Default::default(),
+            window,
+            cx,
+            move |this, window, cx| this.go_to_tab(ws, tab, false, window, cx),
+        ) {
             return;
         }
         self.switch_workspace(Some(ws), window, cx);

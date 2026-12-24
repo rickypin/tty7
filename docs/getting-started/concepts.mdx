@@ -61,7 +61,9 @@ Closing the window leaves that server running, and tty7 in the tray. Your build
 keeps building, your agent keeps working, your SSH session stays up. Open a
 window again and it reattaches to exactly what was there. With the
 [tray icon](/agents/status#the-tray-icon) off, closing the last window ends the
-app, and the server still runs.
+app, and the server still runs. The one exception is an SSH tab in the window of
+a workspace on another machine: tty7
+[asks, and ends it](/remote/workspaces#ssh-tabs-in-a-remote-workspaces-window).
 
 If you would rather start clean, turn off **Settings → General → Restore last
 layout**: tty7 then starts in a new workspace. That ends nothing. What was

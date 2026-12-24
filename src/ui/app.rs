@@ -2026,13 +2026,7 @@ impl Tty7App {
             // Unsaved editor buffers hold the window open until the question
             // about them is answered; the answer closes it.
             let asked = app.update(cx, |app, cx| {
-                let unsaved = app.editor_unsaved();
-                app.editor_guard_unsaved(
-                    unsaved,
-                    crate::ui::code_editor::AfterUnsaved::CloseWindow,
-                    window,
-                    cx,
-                )
+                app.close_waits_for_an_answer(Default::default(), window, cx)
             });
             if asked {
                 return false;
@@ -2131,14 +2125,35 @@ impl Tty7App {
         }
     }
 
-    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether something in the window has to be asked about, or ended, before
+    /// it can close. That closes it then.
+    fn close_waits_for_an_answer(
+        &mut self,
+        agreed: crate::ui::ssh_leave::Agreed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::ui::code_editor::AfterUnsaved;
+        use crate::ui::ssh_leave::Leaves;
+
         let unsaved = self.editor_unsaved();
-        if self.editor_guard_unsaved(
-            unsaved,
-            crate::ui::code_editor::AfterUnsaved::CloseWindow,
-            window,
-            cx,
-        ) {
+        let then = self.and_ending_ssh(Leaves::ThisWindow, AfterUnsaved::CloseWindow, cx);
+        self.editor_guard_unsaved(unsaved, then, window, cx)
+            || self.ends_ssh_first(Leaves::ThisWindow, agreed, window, cx, Self::close_window)
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_window_agreed(Default::default(), window, cx);
+    }
+
+    /// Close the window, the SSH sessions in `agreed` having been asked about.
+    pub(crate) fn close_window_agreed(
+        &mut self,
+        agreed: crate::ui::ssh_leave::Agreed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_waits_for_an_answer(agreed, window, cx) {
             return;
         }
         self.prepare_window_close(cx);
@@ -2250,6 +2265,22 @@ impl Tty7App {
         if id == Some(previous) {
             return;
         }
+        let leaves = crate::ui::ssh_leave::Leaves::ThisWindow;
+        if self.ends_ssh_first(
+            leaves,
+            Default::default(),
+            window,
+            cx,
+            move |app, window, cx| {
+                match id {
+                    // It may have got a window of its own by now.
+                    Some(id) => app.reveal_workspace(id, window, cx),
+                    None => app.switch_workspace(None, window, cx),
+                }
+            },
+        ) {
+            return;
+        }
         // Anything parked for the workspace we are leaving is now meaningless.
         self.pending_tab = None;
         if self.tabs.is_empty() && crate::ui::tree_sync::workspace_is_disposable(cx, previous) {
@@ -2295,6 +2326,7 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let previous_host = self.spawn_host(cx);
+        let rebuilds = self.workspace == id;
         self.workspace = id;
         self.rebind_host(previous_host, cx);
         self.refresh_shells(cx);
@@ -2318,8 +2350,15 @@ impl Tty7App {
                 cx,
             );
         }
+        // The same workspace again, from its machine's account of it: nobody
+        // closed the SSH tabs, which that account leaves out.
+        let kept = match rebuilds {
+            true => self.take_ssh_tabs(cx),
+            false => Vec::new(),
+        };
         self.tabs = tabs;
         self.active = active;
+        self.put_back_ssh_tabs(kept);
         self.main_selection = MainSelection::Tab;
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
@@ -3211,12 +3250,31 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ask_to_quit_agreed(server, Default::default(), window, cx);
+    }
+
+    /// The same, the SSH sessions in `agreed` having been asked about.
+    pub(crate) fn ask_to_quit_agreed(
+        &mut self,
+        server: crate::ui::windows::ServerAtQuit,
+        agreed: crate::ui::ssh_leave::Agreed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::ssh_leave::Leaves;
         use crate::ui::windows::ServerAtQuit;
 
         let unsaved = self.editor_unsaved();
         let elsewhere = self.other_window_to_quit_through(server, cx);
         if server != ServerAtQuit::Stop && unsaved.is_empty() && elsewhere.is_none() {
-            crate::ui::windows::finish(cx, server);
+            // Last, so that no session is ended for a quit that is then called
+            // off over a file.
+            let go_on = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                app.ask_to_quit(server, window, cx)
+            };
+            if !self.ends_ssh_first(Leaves::Every, agreed, window, cx, go_on) {
+                crate::ui::windows::finish(cx, server);
+            }
             return;
         }
         cx.activate(true);
@@ -3231,22 +3289,24 @@ impl Tty7App {
         // holds them. Quitting ends every window, so another window's
         // buffers count as much as this one's: hand the quit over to it, and
         // it asks about its own before carrying the quit on.
-        if self.editor_guard_unsaved(
-            unsaved,
-            crate::ui::code_editor::AfterUnsaved::Quit(server),
-            window,
-            cx,
-        ) {
+        let then = crate::ui::code_editor::AfterUnsaved::Quit(server);
+        let then = match server {
+            // Asked about along with the server, which ends them itself.
+            ServerAtQuit::Stop => then,
+            _ => self.and_ending_ssh(Leaves::Every, then, cx),
+        };
+        if self.editor_guard_unsaved(unsaved, then, window, cx) {
             return;
         }
         if let Some(elsewhere) = elsewhere {
             crate::ui::windows::quit_through(cx, elsewhere, server);
             return;
         }
+        let body = self.noting_every_ssh(t(crate::ui::i18n::L10nKey::QuitStopServerBody), cx);
         let answer = window.prompt(
             PromptLevel::Warning,
             t(crate::ui::i18n::L10nKey::QuitStopServerTitle),
-            Some(t(crate::ui::i18n::L10nKey::QuitStopServerBody)),
+            Some(&body),
             &crate::ui::confirm_answers(
                 t(crate::ui::i18n::L10nKey::QuitAndStop),
                 t(crate::ui::i18n::L10nKey::Cancel),
@@ -11841,7 +11901,10 @@ fn native_ssh_pane_alive(
     alive.is_some_and(|alive| alive.contains_key(&id))
 }
 
-fn leaf_shares_the_window_daemon(window_is_remote: bool, leaf_is_native_ssh: bool) -> bool {
+pub(crate) fn leaf_shares_the_window_daemon(
+    window_is_remote: bool,
+    leaf_is_native_ssh: bool,
+) -> bool {
     !(window_is_remote && leaf_is_native_ssh)
 }
 
@@ -14863,7 +14926,7 @@ mod worktree_in_use_gpui_tests {
 /// The daemon is played by a thread on this process's own scratch endpoint,
 /// so what is asserted is what a machine would be left running.
 #[cfg(test)]
-mod unplaced_pane_gpui_tests {
+pub(crate) mod unplaced_pane_gpui_tests {
     use super::test_window::harness;
     use super::{Tab, Tty7App, new_terminal};
     use crate::core::session::{
@@ -14897,6 +14960,8 @@ mod unplaced_pane_gpui_tests {
         /// How many more kills do not.
         unheard_kills: u32,
         killed: Vec<u64>,
+        /// Panes no kill ends.
+        unending: BTreeSet<u64>,
         /// The directories its panes are in.
         cwds: BTreeMap<u64, PathBuf>,
         /// How many more lists still have the panes killed before them.
@@ -14908,14 +14973,14 @@ mod unplaced_pane_gpui_tests {
         open: u32,
     }
 
-    pub(super) struct FakeDaemon {
+    pub(crate) struct FakeDaemon {
         machine: Arc<Mutex<Machine>>,
         /// The endpoint is the process's, so one test at a time serves it.
         _seat: MutexGuard<'static, ()>,
     }
 
     impl FakeDaemon {
-        pub(super) fn running(panes: &[u64]) -> Self {
+        pub(crate) fn running(panes: &[u64]) -> Self {
             static SEAT: Mutex<()> = Mutex::new(());
             let seat = SEAT.lock().unwrap_or_else(|e| e.into_inner());
             crate::core::config::pin_test_config_dir();
@@ -14980,8 +15045,17 @@ mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().lingering = lists;
         }
 
-        pub(super) fn leave_lists_unanswered(&self) {
+        pub(crate) fn leave_lists_unanswered(&self) {
             self.machine.lock().unwrap().silent = true;
+        }
+
+        /// `pane` goes on whatever it is told.
+        pub(crate) fn never_ends(&self, pane: u64) {
+            self.machine.lock().unwrap().unending.insert(pane);
+        }
+
+        pub(crate) fn runs(&self, pane: u64) -> bool {
+            self.machine.lock().unwrap().running.contains(&pane)
         }
 
         /// How often it was asked what it runs.
@@ -15077,6 +15151,7 @@ mod unplaced_pane_gpui_tests {
                     DaemonMsg::Spawned { pane_id }.encode(&mut stream)?;
                 }
                 ClientMsg::Kill { .. } if machine.unheard_kills > 0 => machine.unheard_kills -= 1,
+                ClientMsg::Kill { pane_id } if machine.unending.contains(&pane_id) => {}
                 ClientMsg::Kill { pane_id } => {
                     machine.running.remove(&pane_id);
                     machine.killed.push(pane_id);
@@ -15520,6 +15595,12 @@ pub(crate) mod quit_gpui_tests {
                 self.vcx.simulate_input("draft");
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        /// Whether it is to go to a tab that is still to come.
+        pub(crate) fn waits_for_a_tab(&self) -> bool {
+            let app = &self.app;
+            app.read_with(&self.vcx, |app, _| app.pending_tab.is_some())
         }
 
         fn quit(&mut self) {
