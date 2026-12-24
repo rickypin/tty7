@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, BorrowAppContext as _};
 
 use crate::core::session::{WindowView, WorkspaceId, WorkspaceStore};
+use crate::daemon::protocol::PaneInfo;
 use crate::terminal::{PaneRoute, RemoteTerminal};
 use crate::ui::host_ops::{HostId, InFlight};
 
@@ -201,6 +202,55 @@ fn query_control(client: &tty7_core::daemon::control::ControlClient) -> Option<H
     }
 }
 
+/// Where to ask a machine for every pane it is running, one that no workspace
+/// holds included, and the directory each of them is in.
+pub(crate) enum PaneLister {
+    Here,
+    Linked(std::sync::Arc<tty7_core::daemon::control::ControlClient>),
+}
+
+impl PaneLister {
+    /// `None` while there is no link to the machine.
+    pub(crate) fn of(cx: &mut App, host: HostId) -> Option<PaneLister> {
+        if host.is_local() {
+            return Some(PaneLister::Here);
+        }
+        let link = crate::ui::remote_connect::HostLinks::get(cx, host)?;
+        Some(PaneLister::Linked(std::sync::Arc::clone(link.client())))
+    }
+
+    /// The daemon's answer of now. Waits for it, so not on the UI thread; a
+    /// daemon that does not answer in time is an error.
+    pub(crate) fn list(&self) -> Result<Vec<PaneInfo>, String> {
+        use tty7_core::daemon::control::{ControlRequest, ReplyOk};
+        match self {
+            PaneLister::Here => {
+                RemoteTerminal::list_local_panes_in_time().map_err(|e| e.to_string())
+            }
+            PaneLister::Linked(client) => match client.call(ControlRequest::MachineGet) {
+                Ok(ReplyOk::MachineTree(machine)) => Ok(running_panes(*machine)),
+                Ok(other) => Err(format!("unexpected reply to MachineGet: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            },
+        }
+    }
+}
+
+fn running_panes(machine: crate::core::machine::Machine) -> Vec<PaneInfo> {
+    machine
+        .panes
+        .into_iter()
+        .map(|p| PaneInfo {
+            pane_id: p.id,
+            cwd: p.cwd.map(Into::into),
+            title: p.title,
+            osc_title: p.osc_title,
+            alive: p.live,
+            owner: None,
+        })
+        .collect()
+}
+
 fn live_panes(machine: &crate::core::machine::Machine) -> HashSet<u64> {
     machine
         .panes
@@ -247,6 +297,65 @@ mod tests {
             panes: vec![running, exited],
         };
         assert_eq!(live_panes(&machine), HashSet::from([3]));
+    }
+
+    /// Over the link of a remote machine: a pane no workspace holds is in the
+    /// list, and each says where it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_machine_lists_every_pane_it_runs() {
+        use crate::daemon::protocol::PaneProcs;
+        use std::sync::Arc;
+        use tty7_core::daemon::control::{ControlClient, ControlHello, PaneAgentState};
+        use tty7_core::host::local::LocalHost;
+        use tty7_core::host::server::{PaneDirectory, Services, serve_with};
+
+        struct Two;
+        impl PaneDirectory for Two {
+            fn pane_count(&self) -> u64 {
+                2
+            }
+            fn panes(&self) -> Vec<PaneInfo> {
+                [(7, true), (8, false)]
+                    .map(|(pane_id, alive)| PaneInfo {
+                        pane_id,
+                        cwd: Some("/repo/wt".into()),
+                        title: "sh".into(),
+                        osc_title: None,
+                        alive,
+                        owner: None,
+                    })
+                    .into()
+            }
+            fn agent_states(&self) -> Vec<PaneAgentState> {
+                Vec::new()
+            }
+            fn pane_procs(&self, _: u64) -> PaneProcs {
+                PaneProcs::default()
+            }
+            fn hibernate_pane(&self, _: u64) {}
+            fn close_pane(&self, _: u64) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::core::machine::MachineStore::open(dir.path().join("machine.json"));
+        let mut services = Services::with_machine(store);
+        services.panes = Some(Arc::new(Two));
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_with(server, LocalHost::new(), services);
+        });
+        let hello = ControlHello::gui("tok", "test");
+        let client = ControlClient::over_unix(client, &hello, Box::new(|_| {})).unwrap();
+
+        let mut listed = PaneLister::Linked(Arc::new(client)).list().unwrap();
+        listed.sort_by_key(|p| p.pane_id);
+        let told: Vec<_> = listed
+            .iter()
+            .map(|p| (p.pane_id, p.cwd.as_deref(), p.alive))
+            .collect();
+        let cwd = Some(std::path::Path::new("/repo/wt"));
+        assert_eq!(told, [(7, cwd, true), (8, cwd, false)]);
     }
 
     #[test]
