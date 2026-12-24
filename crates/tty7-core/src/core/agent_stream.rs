@@ -1405,6 +1405,14 @@ fn process_claude_result(
     value: &Value,
     out: &mut Vec<AgentStreamEvent>,
 ) {
+    // Claude writes none for a subagent. One that says so is not the end of the
+    // main session's turn in any case.
+    if !matches!(
+        claude_record_target(state, value),
+        ClaudeTargetDecision::Main
+    ) {
+        return;
+    }
     let subtype = get_str(value, &["subtype"]);
     let is_error = get_bool(value, &["is_error", "isError"]).unwrap_or(false)
         || subtype.is_some_and(|subtype| {
@@ -1423,6 +1431,7 @@ fn process_claude_result(
         && state.last_reply.as_ref() != Some(&text)
     {
         state.turn_had_reply = true;
+        state.last_reply = Some(text.clone());
         state.last_prompt = None;
         emit_main(common, AgentSessionEventKind::Reply { text }, out);
     }
@@ -3048,6 +3057,57 @@ mod tests {
                 AgentSessionEventKind::TurnDone,
             ]
         );
+    }
+
+    #[test]
+    fn claude_result_that_repeats_an_earlier_result_is_not_another_reply() {
+        let records = concat!(
+            r#"{"type":"result","result":"Yes."}"#,
+            "\n",
+            r#"{"type":"result","result":"Yes."}"#,
+            "\n",
+        );
+        let mut adapter = AgentStreamAdapter::claude();
+        let events = replay(&mut adapter, records.as_bytes(), 9);
+        assert_eq!(
+            main_events(&events),
+            vec![
+                reply("Yes."),
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::TurnDone,
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_result_that_comes_from_a_tool_use_does_not_end_the_main_turn() {
+        // The subagent of the first is known, that of the second is not.
+        let records = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Agent","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"task_started","tool_use_id":"tool-1","task_id":"agent-1"}"#,
+            "\n",
+            r#"{"type":"result","parent_tool_use_id":"tool-1","result":"Theirs."}"#,
+            "\n",
+            r#"{"type":"result","parent_tool_use_id":"tool-2","is_error":true,"result":"Theirs."}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"result","parent_tool_use_id":null,"result":"Ours."}"#,
+            "\n",
+        );
+        let mut adapter = AgentStreamAdapter::claude();
+        let events = replay(&mut adapter, records.as_bytes(), 9);
+        assert_eq!(
+            main_events(&events),
+            vec![
+                activity(ActivityPhase::Start, "Agent", ""),
+                activity(ActivityPhase::End, "Agent", "ok"),
+                reply("Ours."),
+                AgentSessionEventKind::TurnDone,
+            ]
+        );
+        assert_eq!(subagent_events(&events, "agent-1"), vec![]);
     }
 
     #[test]
