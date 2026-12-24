@@ -646,18 +646,19 @@ fn a_question_asked_twice_is_one_request() {
     agent.starts(C);
     agent.ends(B);
     agent.can_be_answered("ask-1");
-    // The daemon reads the kind of wait off the event.
-    let second = ask(&agent, "permission-request", "made-up", "ask-2");
+    let second = ask(&agent, "permission-request", "made-up", "ask-2").unwrap();
     assert_eq!(told(&first), Some(None), "it is the same question");
-    assert!(
-        second.is_none(),
-        "as before: {second:?}",
-        second = second.is_some()
-    );
     agent.shows("ask-2");
     agent.ends(C);
     agent.shows("ask-2");
-    agent.ends(Call("toolu_q", "AskUserQuestion", ""));
+    // Claude has the question up by now, and there is no answer to approve it
+    // with.
+    assert!(matches!(
+        agent.decide("ask-2", ALLOW),
+        Err(AgentSessionError::InvalidInput(_))
+    ));
+    agent.decide("ask-2", DENY).unwrap();
+    assert_eq!(told(&second), Some(Some(DENY)));
     agent.works();
 }
 

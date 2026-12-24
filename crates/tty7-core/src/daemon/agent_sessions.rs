@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::agent_hook_route::{
     AskedCall, HookChildRoute, HookEventName, HookLaunch, HookPayload, HookSessionPlan,
-    plan_hook_session,
+    plan_hook_session, waiting_kind,
 };
 use crate::core::agent_input::{
     AGENT_SESSION_INPUT_PROTOCOL_VERSION, AgentSessionInputAck, AgentSessionInputCapabilityAck,
@@ -2616,8 +2616,8 @@ impl AgentSessionRegistry {
             return None;
         }
         let kind = match payload.event {
-            HookEventName::PermissionRequest => WaitingKind::Permission,
-            HookEventName::QuestionAsked => WaitingKind::Question,
+            HookEventName::PermissionRequest => waiting_kind(payload, WaitingKind::Permission),
+            HookEventName::QuestionAsked => waiting_kind(payload, WaitingKind::Question),
             _ => return None,
         };
         let request_id = payload.request_id.as_deref()?;
@@ -2627,7 +2627,12 @@ impl AgentSessionRegistry {
         if !self.ensure_decision_capability(session_id) {
             return None;
         }
-        let operation = payload.operation.clone();
+        // Claude asks for permission to ask a question once it has put the
+        // question up. To allow that is to answer it, and there is no answer
+        // here to pass on, so only a refusal is taken.
+        let answers_it =
+            payload.event == HookEventName::PermissionRequest && kind == WaitingKind::Question;
+        let operation = payload.operation.clone().filter(|_| !answers_it);
         self.begin_decision_wait(session_id, request_id, kind, operation, pane_id, pid, 0)
     }
 

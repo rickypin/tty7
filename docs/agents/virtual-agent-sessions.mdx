@@ -812,6 +812,11 @@ is held. Codex's subagents are not: they ask in Codex's own window. Neither are
 sessions started through `tty7 trace`, whose hooks are off, nor Pi and the other
 agents; their requests are shown and have no buttons.
 
+Claude reports a question twice: before the call, and as a request for permission
+once the question is up in its window. The second takes the place of the first.
+To allow that one would be to answer the question, and tty7 has no answer to pass
+on, so it comes without an operation and only Deny works.
+
 Allow approves the agent's whole tool call. So the page shows the whole of it, in
 its own box above the buttons, and Allow works only then. This is the
 **operation**, which the hook makes from the tool's input:

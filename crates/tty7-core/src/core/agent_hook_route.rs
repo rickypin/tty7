@@ -830,8 +830,18 @@ fn asked_call(payload: &HookPayload) -> Option<AskedCall> {
     })
 }
 
+/// What a request is, for the row that shows it and for the hook that waits for
+/// the answer alike. What is asked says it, and not the event: Claude reports a
+/// question as a request for permission as well.
+pub fn waiting_kind(payload: &HookPayload, otherwise: WaitingKind) -> WaitingKind {
+    match payload.prompt.as_ref().map(|prompt| &prompt.kind) {
+        Some(AgentPromptKind::Question { .. }) => WaitingKind::Question,
+        Some(AgentPromptKind::Permission { .. }) => WaitingKind::Permission,
+        None => otherwise,
+    }
+}
+
 fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessionEventKind {
-    let mut kind = default_kind;
     let mut summary = None;
     let mut fallback_tool = None;
     // The bridge's opaque decision id wins over the prompt id (which can be a
@@ -843,7 +853,6 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
         }
         match &prompt.kind {
             AgentPromptKind::Question { questions } => {
-                kind = WaitingKind::Question;
                 summary = questions.first().map(|question| question.text.clone());
             }
             AgentPromptKind::Permission {
@@ -851,7 +860,6 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
                 summary: prompt_summary,
                 ..
             } => {
-                kind = WaitingKind::Permission;
                 if !prompt_summary.trim().is_empty() {
                     summary = Some(prompt_summary.clone());
                 } else if !tool.trim().is_empty() {
@@ -870,7 +878,7 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
         .map(|id| normalize_request_id(&id))
         .filter(|id| !id.is_empty());
     AgentSessionEventKind::Waiting {
-        kind,
+        kind: waiting_kind(payload, default_kind),
         summary,
         request_id,
     }
