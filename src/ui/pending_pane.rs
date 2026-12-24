@@ -22,6 +22,10 @@ pub struct PendingSpawn {
     /// Only `restore_pane` will do: an SSH pane of the machine's own, which
     /// nothing here can start again and no shell may stand in for.
     pub attach_only: bool,
+    /// The host of an SSH pane this computer connects itself, whatever machine
+    /// the window is on (`workspace` is none then). `restore_pane` is the pane it
+    /// was, if the window's layout has it.
+    pub ssh: Option<Box<crate::daemon::protocol::NativeSshSpec>>,
     pub shell: Option<ShellSpec>,
     pub agent: Option<crate::core::cli_agent::CLIAgent>,
     pub agent_session_id: Option<String>,
@@ -97,6 +101,12 @@ fn auto_retry_delay(restores: bool, made: u32) -> Option<Duration> {
 impl EventEmitter<RetryRequested> for PendingPane {}
 
 impl PendingPane {
+    /// Whether the pane is one of this computer's daemon, and not of another
+    /// machine the window is on.
+    pub fn is_here(&self) -> bool {
+        self.spawn.workspace.is_none()
+    }
+
     pub fn new(
         machine: impl Into<SharedString>,
         spawn: PendingSpawn,

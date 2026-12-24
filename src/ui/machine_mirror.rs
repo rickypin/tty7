@@ -328,6 +328,16 @@ impl MachineMirrors {
         Some(record.ssh_spec.is_some())
     }
 
+    /// How `host`'s tree has SSH pane `pane` down as connected.
+    pub fn ssh_spec_of(
+        cx: &App,
+        host: HostId,
+        pane: u64,
+    ) -> Option<Box<crate::daemon::protocol::NativeSshSpec>> {
+        let panes = &Self::machine(cx, host)?.panes;
+        panes.iter().find(|p| p.id == pane)?.ssh_spec.clone()
+    }
+
     /// Records for the panes this window itself seeded into the machine.
     ///
     /// A window is left out of the deltas its own ops raise, and `TabCreated`

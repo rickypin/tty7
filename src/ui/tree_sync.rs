@@ -649,19 +649,17 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
 /// Whether every pane of a remote window's tab lives in this computer's daemon.
 fn every_leaf_is_here(pane: &Pane, cx: &App) -> bool {
     match pane {
-        Pane::Leaf(PaneSlot::Ready(view)) => view.read(cx).host_id().is_local(),
-        Pane::Leaf(PaneSlot::Connecting(_)) | Pane::Empty => false,
+        Pane::Leaf(slot) => slot.is_here(cx),
+        Pane::Empty => false,
         Pane::Split { a, b, .. } => every_leaf_is_here(a, cx) && every_leaf_is_here(b, cx),
     }
 }
 
 fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNode> {
     match pane {
+        Pane::Leaf(slot) if remote_window && slot.is_here(cx) => None,
         Pane::Leaf(PaneSlot::Ready(view)) => {
             let view = view.read(cx);
-            if remote_window && view.host_id().is_local() {
-                return None;
-            }
             let agent = view.agent().map(|agent| {
                 let session = view.agent_session();
                 AgentFacts {
@@ -705,7 +703,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
                         .working_directory
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned()),
-                    ssh_spec: None,
+                    ssh_spec: spawn.ssh.clone(),
                     agent,
                     shell: spawn.shell.clone(),
                 },
@@ -3724,6 +3722,9 @@ impl Tty7App {
             return true;
         }
         let mut existing = HashMap::new();
+        if !self.attach_all_but_shells(&tab.root, &mut existing, window, cx) {
+            return false;
+        }
         let Some(pane) = self.build_pane_from_tree(&tab.root, &mut existing, window, cx) else {
             return false;
         };
@@ -3748,17 +3749,20 @@ impl Tty7App {
         let mut existing: HashMap<u64, PaneSlot> = HashMap::new();
         let mut ssh_slots: Vec<PaneSlot> = Vec::new();
         for slot in self.tabs[index].pane.leaves() {
+            if remote && slot.is_here(cx) {
+                ssh_slots.push(slot);
+                continue;
+            }
             let id = match &slot {
-                PaneSlot::Ready(view) if remote && view.read(cx).host_id().is_local() => {
-                    ssh_slots.push(slot);
-                    continue;
-                }
                 PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
                 PaneSlot::Connecting(pending) => pending.read(cx).spawn.restore_pane,
             };
             if let Some(id) = id {
                 existing.insert(id, slot);
             }
+        }
+        if !self.attach_all_but_shells(&tab.root, &mut existing, window, cx) {
+            return false;
         }
         let Some(pane) = self.build_pane_from_tree(&tab.root, &mut existing, window, cx) else {
             return false;
@@ -3774,6 +3778,41 @@ impl Tty7App {
             *gui.auto_group.borrow_mut() = tab.last_auto.clone();
         }
         self.maximized = None;
+        true
+    }
+
+    /// In a window of this computer, attaches to the panes under `node` it has not
+    /// got yet and that are not known to be shells. `false` when one of them is
+    /// over: a shell must not stand in for it if it was an SSH pane, and a delta
+    /// does not always say. As for a sleeping tab, the restore that follows does
+    /// what is right for each. Nothing has been started by then.
+    fn attach_all_but_shells(
+        &self,
+        node: &PaneNode,
+        existing: &mut HashMap<u64, PaneSlot>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        use crate::ui::machine_mirror::MachineMirrors;
+        if self.window_workspace(cx).is_some() {
+            return true;
+        }
+        for pane in node.pane_ids() {
+            if existing.contains_key(&pane)
+                || MachineMirrors::pane_is_ssh(cx, HostId::LOCAL, pane) == Some(false)
+            {
+                continue;
+            }
+            let ssh = MachineMirrors::ssh_spec_of(cx, HostId::LOCAL, pane);
+            let owner = Some(self.workspace);
+            match crate::ui::app::attach_here(pane, owner, ssh, self.font_size, window, cx) {
+                Ok(view) => existing.insert(pane, PaneSlot::Ready(view)),
+                Err(e) => {
+                    log::info!("pane {pane} from a delta could not be attached to: {e:#}");
+                    return false;
+                }
+            };
+        }
         true
     }
 
@@ -3809,6 +3848,7 @@ impl Tty7App {
                     );
                     return Some(Pane::Leaf(slot));
                 }
+                // Here only for a shell: see `attach_all_but_shells`.
                 match crate::ui::app::new_terminal(
                     workspace,
                     Some(self.workspace),

@@ -3810,6 +3810,7 @@ mod selection_gpui_tests {
                         working_directory: None,
                         restore_pane: None,
                         attach_only: false,
+                        ssh: None,
                         shell: None,
                         agent: None,
                         agent_session_id: None,

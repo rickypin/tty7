@@ -3404,8 +3404,8 @@ pub(crate) fn panes_of(
     app.read(cx).panes()
 }
 
-/// The slots of `workspace`'s window whose panes have not come up. In a window
-/// on another machine they are all that machine's.
+/// The slots of `workspace`'s window for panes of the machine it is on that have
+/// not come up.
 fn pending_panes_of(
     cx: &mut gpui::App,
     workspace: WorkspaceId,
@@ -3420,6 +3420,7 @@ fn pending_panes_of(
             crate::ui::pane::PaneSlot::Connecting(pending) => Some(pending),
             crate::ui::pane::PaneSlot::Ready(_) => None,
         })
+        .filter(|pending| !pending.read(cx).is_here())
         .collect()
 }
 

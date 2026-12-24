@@ -51,6 +51,15 @@ impl PaneSlot {
         }
     }
 
+    /// Whether the pane is one of this computer's daemon, whatever machine the
+    /// window is on.
+    pub fn is_here(&self, cx: &App) -> bool {
+        match self {
+            PaneSlot::Ready(v) => v.read(cx).host_id().is_local(),
+            PaneSlot::Connecting(v) => v.read(cx).is_here(),
+        }
+    }
+
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         match self {
             PaneSlot::Ready(v) => v.read(cx).focus_handle.contains_focused(window, cx),

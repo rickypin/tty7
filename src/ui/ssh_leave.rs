@@ -151,7 +151,7 @@ fn machines(sessions: &[SshSession], listed: usize) -> String {
 }
 
 /// The name a connection goes by, and its address where that says more.
-fn machine_of(spec: &crate::daemon::protocol::NativeSshSpec) -> String {
+pub(crate) fn machine_of(spec: &crate::daemon::protocol::NativeSshSpec) -> String {
     let address = tty7_core::core::ssh_profile::SshProfile {
         host: spec.host.clone(),
         user: spec.user.clone(),
@@ -641,11 +641,10 @@ pub(crate) struct KeptTab {
 /// the window's machine does not know of, and how many others there are. SSH
 /// panes of the machine's own are among the others.
 fn ssh_panes_in(pane: &Pane, remote: bool, cx: &App) -> (Vec<PaneSlot>, usize) {
-    let (ssh, others): (Vec<_>, Vec<_>) = pane.leaves().into_iter().partition(|slot| {
-        slot.terminal().is_some_and(|view| {
-            !leaf_shares_the_window_daemon(remote, view.read(cx).host_id().is_local())
-        })
-    });
+    let (ssh, others): (Vec<_>, Vec<_>) = pane
+        .leaves()
+        .into_iter()
+        .partition(|slot| !leaf_shares_the_window_daemon(remote, slot.is_here(cx)));
     (ssh, others.len())
 }
 

@@ -2688,6 +2688,12 @@ impl TerminalView {
         self.ssh_spec.clone()
     }
 
+    /// For an SSH pane that was attached to: its daemon does not say how it was
+    /// connected.
+    pub(crate) fn set_ssh_spec(&mut self, spec: Box<crate::daemon::protocol::NativeSshSpec>) {
+        self.ssh_spec = Some(spec);
+    }
+
     pub fn ssh_phase(&self) -> Option<crate::daemon::protocol::SshPhase> {
         self.terminal.ssh_phase()
     }
