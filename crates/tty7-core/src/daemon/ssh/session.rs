@@ -207,6 +207,11 @@ impl CommandChannel {
             runtime: tokio::runtime::Handle::current(),
         }
     }
+
+    /// The channel itself, for a holder that closes it from here on.
+    pub(super) fn into_inner(mut self) -> Channel<Msg> {
+        self.channel.take().expect("held until drop")
+    }
 }
 
 impl std::ops::Deref for CommandChannel {

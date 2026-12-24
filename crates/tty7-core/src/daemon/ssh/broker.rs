@@ -59,6 +59,11 @@ impl PromptBroker {
         }
     }
 
+    /// Takes every question still out as cancelled.
+    pub(super) fn cancel_pending(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+
     pub async fn prompt(&self, kind: AuthPromptKind) -> AuthResponse {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();

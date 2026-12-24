@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -488,19 +489,64 @@ impl ForwardEntry {
     }
 }
 
+/// A pane, for whatever is being set up for it: open until
+/// [`SshForwardRegistry::teardown_pane`].
+pub struct OpenPane(tokio::sync::watch::Receiver<()>);
+
+impl OpenPane {
+    pub fn is_closed(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    /// Returns once the pane is closed.
+    pub async fn closed(&self) {
+        let mut open = self.0.clone();
+        while open.changed().await.is_ok() {}
+    }
+}
+
 #[derive(Default)]
 pub struct SshForwardRegistry {
+    /// The panes that can have forwards, each with the sender its
+    /// [`OpenPane`] watches. Whether a pane is closed is decided under this
+    /// lock alone, and it is taken before `owners`.
+    panes: Mutex<HashMap<u64, tokio::sync::watch::Sender<()>>>,
     owners: Mutex<HashMap<ForwardOwner, Vec<ForwardEntry>>>,
     next_id: AtomicU64,
 }
 
 impl SshForwardRegistry {
+    pub fn open_pane(&self, pane_id: u64) -> OpenPane {
+        let (open, watch) = tokio::sync::watch::channel(());
+        self.panes.lock().unwrap().insert(pane_id, open);
+        OpenPane(watch)
+    }
+
+    /// Puts a forward that has been started in the list. A pane that was
+    /// closed meanwhile takes none: nobody would ever stop it, so what stops
+    /// it is handed back.
+    fn file(&self, owner: &ForwardOwner, entry: ForwardEntry) -> Option<ForwardCancel> {
+        let panes = self.panes.lock().unwrap();
+        if let ForwardOwner::Pane(id) = owner
+            && !panes.contains_key(id)
+        {
+            return Some(entry.cancel);
+        }
+        self.owners
+            .lock()
+            .unwrap()
+            .entry(owner.clone())
+            .or_default()
+            .push(entry);
+        None
+    }
+
     pub async fn establish(
         &self,
         pane_id: u64,
         conn: Arc<SshConnection>,
         rule: &SshForwardRule,
-    ) -> ManagedForward {
+    ) -> Option<ManagedForward> {
         self.establish_owned(&ForwardOwner::Pane(pane_id), pane_id, conn, rule)
             .await
     }
@@ -531,8 +577,18 @@ impl SshForwardRegistry {
         .await
     }
 
-    pub async fn teardown_pane(&self, pane_id: u64) {
-        self.teardown_owned(&ForwardOwner::Pane(pane_id)).await;
+    /// Closes the pane, before this returns: nothing more is started for it.
+    /// The future stops the forwards it had.
+    pub fn teardown_pane(&self, pane_id: u64) -> impl Future<Output = ()> + Send + use<> {
+        let entries = {
+            let mut panes = self.panes.lock().unwrap();
+            panes.remove(&pane_id);
+            self.owners
+                .lock()
+                .unwrap()
+                .remove(&ForwardOwner::Pane(pane_id))
+        };
+        Self::cancel_all(entries)
     }
 
     pub async fn establish_workspace(
@@ -541,7 +597,7 @@ impl SshForwardRegistry {
         view_pane: u64,
         conn: Arc<SshConnection>,
         rule: &SshForwardRule,
-    ) -> ManagedForward {
+    ) -> Option<ManagedForward> {
         self.establish_owned(&ForwardOwner::Workspace(workspace), view_pane, conn, rule)
             .await
     }
@@ -583,13 +639,14 @@ impl SshForwardRegistry {
             .await;
     }
 
+    /// `None` when the owner was closed before the forward was up.
     async fn establish_owned(
         &self,
         owner: &ForwardOwner,
         view_pane: u64,
         conn: Arc<SshConnection>,
         rule: &SshForwardRule,
-    ) -> ManagedForward {
+    ) -> Option<ManagedForward> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (bind_port, status, cancel) = if rule.enabled {
             self.start(&conn, rule, false).await
@@ -611,13 +668,11 @@ impl SshForwardRegistry {
             enabled: rule.enabled,
         };
         let managed = entry.to_managed(view_pane);
-        self.owners
-            .lock()
-            .unwrap()
-            .entry(owner.clone())
-            .or_default()
-            .push(entry);
-        managed
+        if let Some(cancel) = self.file(owner, entry) {
+            Self::cancel(cancel).await;
+            return None;
+        }
+        Some(managed)
     }
 
     fn list_owned(&self, owner: &ForwardOwner, view_pane: u64) -> Vec<ManagedForward> {
@@ -784,6 +839,10 @@ impl SshForwardRegistry {
 
     async fn teardown_owned(&self, owner: &ForwardOwner) {
         let entries = self.owners.lock().unwrap().remove(owner);
+        Self::cancel_all(entries).await;
+    }
+
+    async fn cancel_all(entries: Option<Vec<ForwardEntry>>) {
         for entry in entries.into_iter().flatten() {
             Self::cancel(entry.cancel).await;
         }
@@ -1071,12 +1130,10 @@ impl SshForwardRegistry {
             auto_local: true,
             enabled: true,
         };
-        self.owners
-            .lock()
-            .unwrap()
-            .entry(owner.clone())
-            .or_default()
-            .push(entry);
+        if let Some(cancel) = self.file(owner, entry) {
+            Self::cancel(cancel).await;
+            return Err(io::Error::other("the pane was closed"));
+        }
         Ok(LoopbackForward {
             local_port: bind_port,
         })

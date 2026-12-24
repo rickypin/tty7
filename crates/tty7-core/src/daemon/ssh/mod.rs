@@ -41,7 +41,7 @@ use crate::daemon::router::{RouteChannel, RouteSetup};
 use crate::daemon::shell_integration::remote;
 
 use auth::AuthLimits;
-use forward::RemoteForwardTable;
+use forward::{OpenPane, RemoteForwardTable};
 use handler::ClientHandler;
 use session::drive_channel;
 
@@ -185,10 +185,10 @@ impl SshManager {
         self.forwards.list(pane_id)
     }
 
-    pub fn teardown_pane_forwards(&'static self, pane_id: u64) {
-        self.runtime.spawn(async move {
-            self.forwards.teardown_pane(pane_id).await;
-        });
+    /// The pane is closed: ends the dial still under way for it, and stops
+    /// its forwards. Nothing is started for it once this returns.
+    pub fn close_pane(&self, pane_id: u64) {
+        self.runtime.spawn(self.forwards.teardown_pane(pane_id));
     }
 
     pub fn ensure_loopback_forward(
@@ -225,10 +225,12 @@ impl SshManager {
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
         conn_slot: SharedConnection,
     ) {
+        let pane = self.forwards.open_pane(pane_id);
         self.runtime.spawn(async move {
             if let Err(reason) = self
                 .run_session(
                     pane_id,
+                    &pane,
                     &spec,
                     remote_start_dir.as_deref(),
                     size,
@@ -294,6 +296,7 @@ impl SshManager {
     async fn run_session(
         &'static self,
         pane_id: u64,
+        pane: &OpenPane,
         spec: &NativeSshSpec,
         remote_start_dir: Option<&str>,
         size: WinSize,
@@ -304,25 +307,27 @@ impl SshManager {
     ) -> Result<(), String> {
         broker.status(SshPhase::Connecting);
 
-        let (mut conn, reused) = self
-            .open_connection(spec, broker)
-            .await
-            .map_err(|e| format!("{e}"))?;
+        let Some(dialled) = self.dial_for(pane, spec, broker).await else {
+            return Ok(());
+        };
+        let (mut conn, reused) = dialled?;
 
         *conn_slot.lock().unwrap() = Arc::downgrade(&conn);
 
         broker.status(SshPhase::Connected);
 
-        let mut channel = conn.open_session_channel().await;
+        // Closed on every way out of the setup below, which can be on a
+        // connection other panes use.
+        let mut channel = conn.open_command_channel().await;
         let mut retries = 0;
         while channel.is_err() && conn.is_saturated() && reused && retries < MAX_SATURATED_RETRIES {
             retries += 1;
-            (conn, _) = self
-                .open_connection(spec, broker)
-                .await
-                .map_err(|e| format!("{e}"))?;
+            let Some(dialled) = self.dial_for(pane, spec, broker).await else {
+                return Ok(());
+            };
+            (conn, _) = dialled?;
             *conn_slot.lock().unwrap() = Arc::downgrade(&conn);
-            channel = conn.open_session_channel().await;
+            channel = conn.open_command_channel().await;
         }
         let channel = match channel {
             Ok(channel) => channel,
@@ -345,20 +350,25 @@ impl SshManager {
                 // connection kills all of them together — and the slot is the
                 // only thing that stops each of them dialling, and prompting,
                 // on its own.
-                let (fresh, _) = self
-                    .open_connection(spec, broker)
-                    .await
-                    .map_err(|e| format!("{e}"))?;
-                conn = fresh;
+                let Some(dialled) = self.dial_for(pane, spec, broker).await else {
+                    return Ok(());
+                };
+                (conn, _) = dialled?;
                 *conn_slot.lock().unwrap() = Arc::downgrade(&conn);
-                conn.open_session_channel()
+                conn.open_command_channel()
                     .await
                     .map_err(|e| format!("open shell channel failed: {e}"))?
             }
             Err(e) => return Err(format!("open shell channel failed: {e}")),
         };
 
+        // The steps below are finished and then found to be too late, not cut
+        // short: a forward or a channel the server has been asked for would be
+        // left open on a connection others may use.
         for rule in &spec.forwards {
+            if pane.is_closed() {
+                return Ok(());
+            }
             self.forwards.establish(pane_id, conn.clone(), rule).await;
         }
 
@@ -391,6 +401,9 @@ impl SshManager {
             true => self.remote_bootstrap(&conn, remote_start_dir).await,
             false => None,
         };
+        if pane.is_closed() {
+            return Ok(());
+        }
         match bootstrap {
             Some(script) => channel
                 .exec(true, script)
@@ -405,11 +418,33 @@ impl SshManager {
         for line in &spec.login_script {
             let mut bytes = line.clone().into_bytes();
             bytes.push(b'\n');
-            let _ = channel.data(&bytes[..]).await;
+            tokio::select! {
+                biased;
+                () = pane.closed() => return Ok(()),
+                _ = channel.data(&bytes[..]) => {}
+            }
         }
 
-        drive_channel(channel, data_tx, cmd_rx, conn).await;
+        drive_channel(channel.into_inner(), data_tx, cmd_rx, conn).await;
         Ok(())
+    }
+
+    /// A connection for `pane`, or `None` when it is closed first. The dial is
+    /// dropped then, and the host with it: a pane in line for the same host
+    /// dials for itself.
+    async fn dial_for(
+        &self,
+        pane: &OpenPane,
+        spec: &NativeSshSpec,
+        broker: &Arc<PromptBroker>,
+    ) -> Option<Result<(Arc<SshConnection>, bool), String>> {
+        tokio::select! {
+            biased;
+            () = pane.closed() => None,
+            dialled = self.open_connection(spec, broker) => {
+                Some(dialled.map_err(|e| format!("{e}")))
+            }
+        }
     }
 
     pub async fn open_remote_link(
@@ -729,6 +764,7 @@ impl SshManager {
                 _ => None,
             };
 
+            let _questions = EndsWithDial(broker);
             let budget = spec
                 .connect_timeout_s
                 .filter(|v| *v > 0)
@@ -791,6 +827,17 @@ impl SshManager {
             }
             Ok((conn, false))
         })
+    }
+}
+
+/// Takes back what a dial asked when the dial ends without an answer. The
+/// question about the host key is asked by the session task russh spawned,
+/// which outlives a dropped dial and holds the connection open while it waits.
+struct EndsWithDial<'a>(&'a PromptBroker);
+
+impl Drop for EndsWithDial<'_> {
+    fn drop(&mut self) {
+        self.0.cancel_pending();
     }
 }
 

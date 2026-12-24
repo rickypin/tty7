@@ -1,5 +1,6 @@
-//! What a dial does when something it waits on never answers: it ends, and
-//! lets go of the host for whoever is next in line.
+//! What a dial does when something it waits on never answers, or when the pane
+//! it is for is closed: it ends, and lets go of the host for whoever is next in
+//! line.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,8 @@ struct Plan {
     /// What it takes to get in. Nothing at all when both are `None`.
     password: Option<&'static str>,
     key: Option<PublicKey>,
+    /// Room for this much input on each channel, and never for more.
+    window: Option<u32>,
 }
 
 /// What the server has seen so far, in order.
@@ -63,6 +66,9 @@ struct Seen {
     /// Connections taken, and how many of them the client has closed.
     taken: AtomicUsize,
     closed: AtomicUsize,
+    /// What the server does not answer for now: `"open"`, `"exec"`.
+    held: Mutex<Option<&'static str>>,
+    let_go: tokio::sync::Notify,
 }
 
 impl Seen {
@@ -81,6 +87,31 @@ impl Seen {
     fn closed(&self) -> usize {
         self.closed.load(Ordering::SeqCst)
     }
+
+    fn count(&self, event: &str) -> usize {
+        self.events().iter().filter(|e| *e == event).count()
+    }
+
+    /// Notes that `event` was asked for, and returns when it is not held.
+    async fn asked_for(&self, event: &'static str) {
+        self.note(event);
+        loop {
+            let let_go = self.let_go.notified();
+            if *self.held.lock().unwrap() != Some(event) {
+                return;
+            }
+            let_go.await;
+        }
+    }
+
+    fn hold(&self, event: &'static str) {
+        *self.held.lock().unwrap() = Some(event);
+    }
+
+    fn release(&self) {
+        *self.held.lock().unwrap() = None;
+        self.let_go.notify_waiters();
+    }
 }
 
 /// A server on a loopback port.
@@ -93,6 +124,7 @@ impl Host {
     async fn start(plan: Plan) -> Host {
         let seen = Arc::new(Seen::default());
         let config = Arc::new(russh::server::Config {
+            window_size: plan.window.unwrap_or(1 << 20),
             inactivity_timeout: None,
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
@@ -111,6 +143,7 @@ impl Host {
                     mute: nth < plan.mute,
                     plan: plan.clone(),
                     seen: Arc::clone(&taking),
+                    channels: Vec::new(),
                 };
                 let stream = relayed(socket, Arc::clone(&taking));
                 let config = Arc::clone(&config);
@@ -160,6 +193,7 @@ struct Sshd {
     mute: bool,
     plan: Plan,
     seen: Arc<Seen>,
+    channels: Vec<Channel<Msg>>,
 }
 
 impl Sshd {
@@ -210,6 +244,74 @@ impl russh::server::Handler for Sshd {
             true => Ok(Auth::Accept),
             false => Ok(Self::reject()),
         }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.asked_for("open").await;
+        self.channels.push(channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    /// Only ever the question about the far shell, left without an answer.
+    async fn exec_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.asked_for("exec").await;
+        session.channel_success(channel)?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: russh::ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note("shell");
+        session.channel_success(channel)
+    }
+
+    async fn data(
+        &mut self,
+        _channel: russh::ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note(format!(
+            "typed {}",
+            String::from_utf8_lossy(data).trim_end()
+        ));
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        _channel: russh::ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note("channel closed");
+        Ok(())
+    }
+
+    /// Granted, though nothing is ever sent through it.
+    async fn tcpip_forward(
+        &mut self,
+        _address: &str,
+        _port: &mut u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.seen.note("remote forward");
+        Ok(true)
     }
 
     /// The jump host's half: a real connection to the target.
@@ -664,6 +766,410 @@ mod agent {
                 .await
                 .expect("the next in line gets in");
             failure(first.await.unwrap());
+        });
+    }
+}
+
+/// The pane a dial is for is closed before the shell is up.
+mod closed_pane {
+    use super::*;
+    use crate::daemon::protocol::{SshForwardKind, SshForwardRule};
+
+    const SIZE: WinSize = WinSize {
+        cols: 80,
+        rows: 24,
+        cell_w: 8,
+        cell_h: 17,
+    };
+
+    /// A local port nothing listens on.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn is_free(port: u16) -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    }
+
+    /// Waited for, since another process may hold the port for a moment.
+    async fn nothing_listens(port: u16) {
+        until("the forward's port is free", || is_free(port)).await;
+    }
+
+    /// A profile with a forward each way, the local one on `port`, and a login
+    /// script, whose shell is started without asking about it first.
+    fn with_extras(host: &Host, port: u16) -> NativeSshSpec {
+        let mut spec = host.spec();
+        spec.shell_integration = false;
+        spec.login_script = vec!["echo hello".into()];
+        let local = SshForwardRule {
+            kind: SshForwardKind::Local,
+            bind_host: "127.0.0.1".into(),
+            bind_port: port,
+            target_host: "127.0.0.1".into(),
+            target_port: 9,
+            description: None,
+            enabled: true,
+        };
+        let remote = SshForwardRule {
+            kind: SshForwardKind::Remote,
+            ..local.clone()
+        };
+        spec.forwards = vec![local, remote];
+        spec
+    }
+
+    /// A pane's session on a manager of the test's own, without the pane.
+    struct Session {
+        id: u64,
+        mgr: &'static SshManager,
+        run: tokio::task::JoinHandle<Result<(), String>>,
+        conn: SharedConnection,
+        _bridge: (
+            session::SshReader,
+            session::SshWriter,
+            Arc<SshSessionHandle>,
+        ),
+    }
+
+    impl Session {
+        fn start(mgr: &'static SshManager, id: u64, spec: NativeSshSpec) -> Session {
+            Self::asking(mgr, id, spec, nobody())
+        }
+
+        fn asking(
+            mgr: &'static SshManager,
+            id: u64,
+            spec: NativeSshSpec,
+            broker: Arc<PromptBroker>,
+        ) -> Session {
+            let bridge = session::make_bridge();
+            let conn = SharedConnection::default();
+            let pane = mgr.forwards.open_pane(id);
+            let run = mgr.runtime.spawn({
+                let conn = Arc::clone(&conn);
+                async move {
+                    mgr.run_session(
+                        id,
+                        &pane,
+                        &spec,
+                        None,
+                        SIZE,
+                        &broker,
+                        bridge.data_tx,
+                        bridge.cmd_rx,
+                        &conn,
+                    )
+                    .await
+                }
+            });
+            Session {
+                id,
+                mgr,
+                run,
+                conn,
+                _bridge: (bridge.reader, bridge.writer, bridge.handle),
+            }
+        }
+
+        /// Closes the pane and nothing else: the bridge, as a pane that is
+        /// still held somewhere would keep it, stays up.
+        fn close(&self) {
+            self.mgr.close_pane(self.id);
+        }
+
+        async fn ended(self) {
+            tokio::time::timeout(TOO_LONG, self.run)
+                .await
+                .expect("the session went on after its pane was closed")
+                .unwrap()
+                .expect("a pane that is closed is no failure");
+        }
+
+        fn connection(&self) -> Option<Arc<SshConnection>> {
+            self.conn.lock().unwrap().upgrade()
+        }
+    }
+
+    /// Waits until `n` dials hold or wait for the lock of `spec`'s host.
+    async fn in_line(mgr: &SshManager, spec: &NativeSshSpec, n: usize) {
+        let key = ConnectionKey::from_spec(spec);
+        until("the dials are in line", || {
+            // One count is the map's own, and each dial has another.
+            let conns = mgr.conns.lock().unwrap();
+            conns.get(&key).map(Arc::strong_count) == Some(1 + n)
+        })
+        .await;
+    }
+
+    /// Through the pane itself, as the daemon closes one: `close`, with the
+    /// pane still held, not its drop.
+    #[test]
+    fn closing_a_pane_ends_its_dial() {
+        let mgr = SshManager::global();
+        let host = mgr.runtime.block_on(Host::start(Plan {
+            mute: 1,
+            ..Plan::default()
+        }));
+        let port = free_port();
+        let pane = crate::daemon::pane::DaemonPane::spawn_native_ssh(
+            71,
+            SIZE,
+            Box::new(with_extras(&host, port)),
+            None,
+            || {},
+        )
+        .expect("spawn the pane");
+        mgr.runtime
+            .block_on(until("the dial is under way", || host.seen.taken() == 1));
+        pane.close();
+        mgr.runtime.block_on(async {
+            until("the connection is closed", || host.seen.closed() == 1).await;
+            until("the host is free", || every_host_is_free(mgr)).await;
+            nothing_listens(port).await;
+        });
+        assert!(mgr.list_forwards(71).is_empty());
+        drop(pane);
+    }
+
+    /// The connection is up and the shell is being opened. What is left of the
+    /// setup used to run to the end: the forwards, the shell, and the script in
+    /// it, with nobody to end any of them.
+    #[test]
+    fn a_pane_closed_while_its_shell_opens_starts_nothing() {
+        let mgr = SshManager::global();
+        let host = mgr.runtime.block_on(Host::start(Plan::default()));
+        host.seen.hold("open");
+        let port = free_port();
+        let pane = crate::daemon::pane::DaemonPane::spawn_native_ssh(
+            72,
+            SIZE,
+            Box::new(with_extras(&host, port)),
+            None,
+            || {},
+        )
+        .expect("spawn the pane");
+        mgr.runtime.block_on(until("the shell is being opened", || {
+            host.seen.count("open") == 1
+        }));
+        pane.close();
+        host.seen.release();
+        mgr.runtime.block_on(async {
+            until("nothing holds the connection", || host.seen.closed() == 1).await;
+            nothing_listens(port).await;
+        });
+        let events = host.seen.events();
+        assert!(
+            !events.iter().any(|e| e == "remote forward" || e == "shell"),
+            "{events:?}"
+        );
+        assert!(mgr.list_forwards(72).is_empty());
+        drop(pane);
+    }
+
+    #[test]
+    fn a_pane_in_line_for_its_host_can_be_closed() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan {
+                mute: 1,
+                ..Plan::default()
+            })
+            .await;
+            let first = Session::start(mgr, 1, host.spec());
+            until("the first dial holds the host", || host.seen.taken() == 1).await;
+            let second = Session::start(mgr, 2, host.spec());
+            in_line(mgr, &host.spec(), 2).await;
+
+            second.close();
+            second.ended().await;
+            assert_eq!(host.seen.taken(), 1, "it never dialled");
+            assert!(!first.run.is_finished(), "the first is still at it");
+            first.close();
+            first.ended().await;
+        });
+    }
+
+    #[test]
+    fn the_next_in_line_gets_in_when_the_pane_that_dials_is_closed() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan {
+                mute: 1,
+                ..Plan::default()
+            })
+            .await;
+            let first = Session::start(mgr, 1, host.spec());
+            until("the first dial holds the host", || host.seen.taken() == 1).await;
+            let second = Session::start(mgr, 2, host.spec());
+            in_line(mgr, &host.spec(), 2).await;
+
+            first.close();
+            first.ended().await;
+            until("the second is connected", || second.connection().is_some()).await;
+        });
+    }
+
+    /// Two panes on one connection, and one of them is closed while its shell
+    /// opens: the other notices nothing, and the server gets that session back.
+    #[test]
+    fn a_connection_others_use_outlives_a_pane_closed_on_it() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let port = free_port();
+            let stays = Session::start(mgr, 1, with_extras(&host, port));
+            until("the first pane has its shell", || {
+                host.seen.count("typed echo hello") == 1
+            })
+            .await;
+
+            host.seen.hold("open");
+            let goes = Session::start(mgr, 2, {
+                let mut spec = host.spec();
+                spec.shell_integration = false;
+                spec
+            });
+            until("the second is being opened", || {
+                host.seen.count("open") == 2
+            })
+            .await;
+            goes.close();
+            host.seen.release();
+            goes.ended().await;
+            until("the server has its session back", || {
+                host.seen.count("channel closed") == 1
+            })
+            .await;
+
+            assert_eq!((host.seen.taken(), host.seen.closed()), (1, 0));
+            assert!(stays.connection().is_some_and(|conn| conn.is_alive()));
+            assert!(!stays.run.is_finished());
+            assert_eq!(mgr.list_forwards(1).len(), 2);
+            assert!(!is_free(port), "its forward still listens");
+        });
+    }
+
+    /// The far shell is asked what it is between the forwards and the shell.
+    #[test]
+    fn a_pane_closed_while_the_far_shell_is_asked_about_gets_none() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            host.seen.hold("exec");
+            let pane = Session::start(mgr, 1, {
+                let mut spec = with_extras(&host, free_port());
+                spec.shell_integration = true;
+                spec
+            });
+            until("the far shell is asked about", || {
+                host.seen.count("exec") == 1
+            })
+            .await;
+            pane.close();
+            host.seen.release();
+            pane.ended().await;
+            until("nothing holds the connection", || host.seen.closed() == 1).await;
+            assert_eq!(host.seen.count("shell"), 0, "{:?}", host.seen.events());
+        });
+    }
+
+    /// A far side that takes no input holds the login script up for as long as
+    /// it likes; closing the pane ends that too.
+    #[test]
+    fn a_pane_closed_in_its_login_script_leaves_the_rest_of_it() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan {
+                window: Some(0),
+                ..Plan::default()
+            })
+            .await;
+            let pane = Session::start(mgr, 1, with_extras(&host, free_port()));
+            until("the shell is up", || host.seen.count("shell") == 1).await;
+            pane.close();
+            pane.ended().await;
+            until("nothing holds the connection", || host.seen.closed() == 1).await;
+            assert!(
+                !host.seen.events().iter().any(|e| e.starts_with("typed")),
+                "{:?}",
+                host.seen.events()
+            );
+        });
+    }
+
+    /// The question about the host key is asked from russh's own task, which
+    /// does not end with the dial.
+    #[test]
+    fn a_pane_closed_at_the_host_key_question_closes_the_connection() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let mut spec = host.spec();
+            spec.verify_host_keys = true;
+            let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let broker = PromptBroker::new(Box::new(move |msg| {
+                if let crate::daemon::protocol::DaemonMsg::AuthPrompt { prompt, .. } = msg {
+                    let _ = ask.send(prompt);
+                }
+                true
+            }));
+            let pane = Session::asking(mgr, 1, spec, broker);
+            let prompt = asked.recv().await.expect("a question");
+            assert!(
+                matches!(prompt, AuthPromptKind::HostKeyUnknown { .. }),
+                "{prompt:?}"
+            );
+            pane.close();
+            pane.ended().await;
+            until("the connection is closed", || host.seen.closed() == 1).await;
+        });
+    }
+
+    /// Asked for by a request that found the pane open, and up only after it
+    /// was closed.
+    #[test]
+    fn a_forward_that_is_up_after_its_pane_closed_is_stopped() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let port = free_port();
+            let rule = &with_extras(&host, port).forwards[0];
+            let forwards = &mgr.forwards;
+
+            let _pane = forwards.open_pane(1);
+            forwards
+                .establish(1, conn.clone(), rule)
+                .await
+                .expect("the pane is open");
+            assert!(!is_free(port));
+            forwards.teardown_pane(1).await;
+            nothing_listens(port).await;
+
+            assert!(
+                forwards.establish(1, conn.clone(), rule).await.is_none(),
+                "nothing is started for a pane that is closed"
+            );
+            nothing_listens(port).await;
+            forwards
+                .ensure_loopback(1, conn.clone(), "", "127.0.0.1", port)
+                .await
+                .expect_err("nor a loopback forward");
+            nothing_listens(port).await;
+            assert!(forwards.list(1).is_empty());
+
+            // A workspace's forwards belong to no pane.
+            let workspace = crate::core::session::WorkspaceId::new();
+            forwards
+                .establish_workspace(workspace, 1, conn, rule)
+                .await
+                .expect("the workspace takes it whatever became of the pane");
+            forwards.teardown_workspace(workspace).await;
         });
     }
 }
