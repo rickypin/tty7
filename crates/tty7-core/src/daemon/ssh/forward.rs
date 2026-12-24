@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -135,7 +135,37 @@ where
 
 #[derive(Clone, Default)]
 pub struct RemoteForwardTable {
-    inner: Arc<Mutex<HashMap<(String, u16), (String, u16)>>>,
+    inner: Arc<Mutex<HashMap<(String, u16), RemoteForward>>>,
+}
+
+struct RemoteForward {
+    target: (String, u16),
+    /// Off once whoever asked for the forward has gone without it. The port
+    /// is still taken then, for as long as the server may have it open, but
+    /// nobody gets in by it.
+    wanted: Arc<AtomicBool>,
+}
+
+/// Held by whoever asked for a forward until it is told that it has it.
+/// Dropped before that, it ends what [`RemoteForward::wanted`] stands for.
+#[must_use]
+pub(super) struct Asker {
+    wanted: Arc<AtomicBool>,
+    told: bool,
+}
+
+impl Asker {
+    pub(super) fn told(mut self) {
+        self.told = true;
+    }
+}
+
+impl Drop for Asker {
+    fn drop(&mut self) {
+        if !self.told {
+            self.wanted.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl RemoteForwardTable {
@@ -145,17 +175,24 @@ impl RemoteForwardTable {
         bind_port: u16,
         target_host: &str,
         target_port: u16,
-    ) -> bool {
+    ) -> Option<Asker> {
         match self
             .inner
             .lock()
             .unwrap()
             .entry((bind_host.to_string(), bind_port))
         {
-            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((target_host.to_string(), target_port));
-                true
+                let wanted = Arc::new(AtomicBool::new(true));
+                v.insert(RemoteForward {
+                    target: (target_host.to_string(), target_port),
+                    wanted: Arc::clone(&wanted),
+                });
+                Some(Asker {
+                    wanted,
+                    told: false,
+                })
             }
         }
     }
@@ -167,10 +204,15 @@ impl RemoteForwardTable {
             .remove(&(bind_host.to_string(), bind_port));
     }
 
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
     pub(super) fn rekey(&self, bind_host: &str, from_port: u16, to_port: u16) {
         let mut map = self.inner.lock().unwrap();
-        if let Some(target) = map.remove(&(bind_host.to_string(), from_port)) {
-            map.insert((bind_host.to_string(), to_port), target);
+        if let Some(forward) = map.remove(&(bind_host.to_string(), from_port)) {
+            map.insert((bind_host.to_string(), to_port), forward);
         }
     }
 
@@ -179,13 +221,15 @@ impl RemoteForwardTable {
         connected_address: &str,
         connected_port: u16,
     ) -> Option<(String, u16)> {
+        let wanted = |f: &RemoteForward| f.wanted.load(Ordering::Acquire);
         let map = self.inner.lock().unwrap();
-        if let Some(t) = map.get(&(connected_address.to_string(), connected_port)) {
-            return Some(t.clone());
+        if let Some(f) = map.get(&(connected_address.to_string(), connected_port)) {
+            return wanted(f).then(|| f.target.clone());
         }
+        // One that is not wanted counts here: it may be the one this came in by.
         let mut same_port = map.iter().filter(|((_, p), _)| *p == connected_port);
         match (same_port.next(), same_port.next()) {
-            (Some((_, t)), None) => Some(t.clone()),
+            (Some((_, f)), None) if wanted(f) => Some(f.target.clone()),
             _ => None,
         }
     }
@@ -885,7 +929,7 @@ impl SshForwardRegistry {
                 bind_port,
             } => {
                 if let Some(conn) = conn.upgrade() {
-                    conn.cancel_remote_forward(&bind_host, bind_port).await;
+                    conn.withdraw_remote_forward(&bind_host, bind_port).await;
                 }
             }
             ForwardCancel::None => {}
@@ -1064,7 +1108,7 @@ impl SshForwardRegistry {
             Err(e) => (
                 rule.bind_port,
                 Arc::new(Mutex::new(ForwardStatus::Error(format!(
-                    "remote forward request denied: {e}"
+                    "remote forward request failed: {e}"
                 )))),
                 ForwardCancel::None,
             ),
@@ -1380,7 +1424,8 @@ mod tests {
     #[test]
     fn remote_forward_table_lookup() {
         let table = RemoteForwardTable::default();
-        table.register("localhost", 9000, "127.0.0.1", 3000);
+        let asker = table.register("localhost", 9000, "127.0.0.1", 3000);
+        asker.expect("the port is free").told();
         assert_eq!(
             table.lookup("localhost", 9000),
             Some(("127.0.0.1".to_string(), 3000))
@@ -1653,13 +1698,42 @@ mod tests {
     #[test]
     fn remote_forward_table_rekey() {
         let table = RemoteForwardTable::default();
-        table.register("", 0, "127.0.0.1", 3000);
+        let asker = table.register("", 0, "127.0.0.1", 3000);
+        asker.expect("the port is free").told();
         table.rekey("", 0, 40000);
         assert_eq!(
             table.lookup("", 40000),
             Some(("127.0.0.1".to_string(), 3000))
         );
         assert_eq!(table.lookup("", 0), None);
+    }
+
+    /// The port may be open over there all the same, so it stays taken.
+    #[test]
+    fn a_remote_forward_nobody_waits_for_keeps_its_port_and_lets_nobody_in() {
+        let table = RemoteForwardTable::default();
+        let asker = table.register("", 0, "127.0.0.1", 3000);
+        let asker = asker.expect("the port is free");
+        let target = Some(("127.0.0.1".to_string(), 3000));
+        assert_eq!(table.lookup("", 0), target, "it is waited for");
+        drop(asker);
+        table.rekey("", 0, 4022);
+        for address in ["", "127.0.0.1"] {
+            assert_eq!(table.lookup(address, 4022), None, "{address:?}");
+        }
+        assert!(table.register("", 4022, "127.0.0.1", 22).is_none());
+
+        // Nor does anybody who comes in by it get to where another on that port
+        // goes, which has only those that are surely its own.
+        let other = table.register("localhost", 4022, "127.0.0.1", 22);
+        other.expect("another address").told();
+        let target = Some(("127.0.0.1".to_string(), 22));
+        assert_eq!(table.lookup("localhost", 4022), target);
+        for address in ["", "127.0.0.1"] {
+            assert_eq!(table.lookup(address, 4022), None, "{address:?}");
+        }
+        table.unregister("", 4022);
+        assert_eq!(table.lookup("127.0.0.1", 4022), target);
     }
 
     fn push_disabled(

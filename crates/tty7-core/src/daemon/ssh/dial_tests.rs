@@ -30,6 +30,9 @@ const FAR: AuthLimits = AuthLimits {
 
 const SOON: Duration = Duration::from_millis(400);
 
+/// The port a server forwards when the choice is its own.
+const ITS_CHOICE: u16 = 40123;
+
 fn manager(auth_limits: AuthLimits) -> &'static SshManager {
     Box::leak(Box::new(SshManager {
         runtime: tokio::runtime::Builder::new_multi_thread()
@@ -67,7 +70,7 @@ struct Seen {
     taken: AtomicUsize,
     closed: AtomicUsize,
     /// What the server does not answer for now: `"open"`, `"exec"`,
-    /// `"tunnel"`, `"withdrawn"`.
+    /// `"tunnel"`, `"remote forward"`, `"withdrawn"`.
     held: Mutex<Option<&'static str>>,
     let_go: tokio::sync::Notify,
     /// The connection a remote forward was last asked for on.
@@ -310,22 +313,39 @@ impl russh::server::Handler for Sshd {
     async fn tcpip_forward(
         &mut self,
         _address: &str,
-        _port: &mut u32,
+        port: &mut u32,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        if *port == 0 {
+            *port = u32::from(ITS_CHOICE);
+        }
         *self.seen.forwarding.lock().unwrap() = Some(session.handle());
-        self.seen.note("remote forward");
+        self.seen.asked_for("remote forward").await;
         Ok(true)
     }
 
+    /// The port is open until this is answered, and somebody comes in by it.
     async fn cancel_tcpip_forward(
         &mut self,
-        _address: &str,
-        _port: u32,
-        _session: &mut Session,
+        address: &str,
+        port: u32,
+        session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        self.seen.note(format!("stop {address}:{port}"));
+        session.channel_open_forwarded_tcpip(address, port, "", 0)?;
         self.seen.asked_for("withdrawn").await;
         Ok(true)
+    }
+
+    async fn channel_open_confirmation(
+        &mut self,
+        _id: russh::ChannelId,
+        _max_packet_size: u32,
+        _window_size: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note("let in");
+        Ok(())
     }
 
     /// The jump host's half: a real connection to the target.
@@ -1359,6 +1379,185 @@ mod closed_pane {
                 assert_eq!(target.seen.closed(), 0, "the tunnel is still up");
                 drop(rides);
             }
+        });
+    }
+}
+
+/// A server that does not answer when it is asked to forward a port, or to stop
+/// doing so. A window waits for the reply to either.
+mod unanswered_forward {
+    use super::*;
+    use crate::daemon::protocol::{ForwardStatus, SshForwardKind};
+
+    fn far_port() -> SshForwardRule {
+        SshForwardRule {
+            kind: SshForwardKind::Remote,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 4022,
+            target_host: "127.0.0.1".into(),
+            target_port: 22,
+            description: None,
+            enabled: true,
+        }
+    }
+
+    async fn in_time<T>(what: &str, answer: impl Future<Output = T>) -> T {
+        match tokio::time::timeout(TOO_LONG, answer).await {
+            Ok(answer) => answer,
+            Err(_) => panic!("still waiting: {what}"),
+        }
+    }
+
+    /// Puts `far_port` up on pane 1.
+    async fn add(mgr: &SshManager, conn: &Arc<SshConnection>) -> ManagedForward {
+        in_time(
+            "adding the forward",
+            mgr.forwards.establish(1, Arc::clone(conn), &far_port()),
+        )
+        .await
+        .expect("the pane is open")
+    }
+
+    fn why_not(forward: &ManagedForward) -> &str {
+        match &forward.status {
+            ForwardStatus::Error(why) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The wait ends, with the reason on the forward. A yes that comes after
+    /// that is taken back: nobody would know of the port the server opened. A
+    /// second request before then is refused, and one after it works.
+    #[test]
+    fn adding_one_ends_and_a_late_yes_is_taken_back() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let _pane = mgr.forwards.open_pane(1);
+            host.seen.hold("remote forward");
+
+            let first = add(mgr, &conn).await;
+            assert!(why_not(&first).contains("did not answer"), "{first:?}");
+            let again = add(mgr, &conn).await;
+            assert!(why_not(&again).contains("earlier request"), "{again:?}");
+            assert_eq!(host.seen.count("remote forward"), 1);
+            assert!(conn.is_alive(), "a slow answer is no dead connection");
+
+            host.seen.release();
+            until("the late yes is taken back", || {
+                host.seen.count("withdrawn") == 1
+            })
+            .await;
+            let port_is_free = || conn.forwards_of_the_server().len() == 0;
+            until("the port can be asked for again", port_is_free).await;
+            assert_eq!(host.seen.count("stop 127.0.0.1:4022"), 1);
+            let third = add(mgr, &conn).await;
+            assert_eq!(third.status, ForwardStatus::Listening);
+            assert_eq!(host.seen.count("withdrawn"), 1);
+            // It has answered since, so it knows what became of this one.
+            assert_eq!(host.seen.count("let in"), 0, "a forward given up");
+        });
+    }
+
+    /// The same for a pane that is closed while the server is being asked.
+    #[test]
+    fn one_that_nobody_waits_for_any_more_is_taken_back() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let _pane = mgr.forwards.open_pane(1);
+            host.seen.hold("remote forward");
+            let adding = tokio::spawn({
+                let conn = Arc::clone(&conn);
+                async move { mgr.forwards.establish(1, conn, &far_port()).await }
+            });
+            until("the server is asked", || {
+                host.seen.count("remote forward") == 1
+            })
+            .await;
+            adding.abort();
+            assert!(adding.await.unwrap_err().is_cancelled());
+
+            host.seen.release();
+            until("the server is told to stop", || {
+                host.seen.count("withdrawn") == 1
+            })
+            .await;
+            assert!(conn.is_alive());
+        });
+    }
+
+    /// The yes has arrived, and whom it is for goes before looking at it.
+    /// There is one thread, so nothing happens while this does not wait.
+    #[tokio::test]
+    async fn one_that_nobody_takes_is_taken_back() {
+        let host = Host::start(Plan::default()).await;
+        let mgr = manager(FAR);
+        let conn = dial(mgr, &host.spec()).await.expect("connect");
+        let mut adding = Box::pin(conn.add_remote_forward("127.0.0.1", 0, "127.0.0.1", 22));
+        tokio::select! {
+            biased;
+            up = &mut adding => panic!("{up:?} before the server was asked"),
+            () = std::future::ready(()) => {}
+        }
+        let known = conn.forwards_of_the_server();
+        let gets_in = || known.lookup("127.0.0.1", ITS_CHOICE).is_some();
+        // Known by its port as the answer is handed over.
+        until("the answer", gets_in).await;
+        drop(adding);
+        assert!(!gets_in(), "nobody has this forward");
+
+        until("the port is free", || known.len() == 0).await;
+        assert_eq!(host.seen.count(&format!("stop 127.0.0.1:{ITS_CHOICE}")), 1);
+        assert!(conn.is_alive());
+    }
+
+    /// The question stays open on the connection, and does not keep it up.
+    #[test]
+    fn an_open_question_lets_go_of_the_connection() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let _pane = mgr.forwards.open_pane(1);
+            host.seen.hold("remote forward");
+            add(mgr, &conn).await;
+            drop(conn);
+            until("the connection is closed", || host.seen.closed() == 1).await;
+        });
+    }
+
+    #[test]
+    fn removing_one_ends_and_the_list_is_without_it() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let _pane = mgr.forwards.open_pane(1);
+            let up = add(mgr, &conn).await;
+            host.seen.hold("withdrawn");
+            let left = in_time("removing it", mgr.forwards.remove(1, up.id)).await;
+            assert_eq!(left, []);
+            until("the server was told", || host.seen.count("withdrawn") == 1).await;
+        });
+    }
+
+    #[test]
+    fn switching_one_off_ends_and_it_is_off() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let _pane = mgr.forwards.open_pane(1);
+            let up = add(mgr, &conn).await;
+            host.seen.hold("withdrawn");
+            let off = mgr
+                .forwards
+                .set_enabled(1, Some(Arc::clone(&conn)), up.id, false);
+            let list = in_time("switching it off", off).await.expect("it is there");
+            assert!(matches!(&list[..], [f] if !f.enabled), "{list:?}");
         });
     }
 }

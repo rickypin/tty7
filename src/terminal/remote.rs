@@ -2676,43 +2676,53 @@ impl RemoteTerminal {
         query(pane_id).unwrap_or_else(|e| Err(e.to_string()))
     }
 
-    /// `None` when the request never got a list back — which is not the same
-    /// as getting an empty one, because only the caller of a *failed* request
-    /// still has to keep showing what it had.
-    pub fn add_forward(pane_id: u64, rule: SshForwardRule) -> Option<Vec<ManagedForward>> {
-        fn query(pane_id: u64, rule: SshForwardRule) -> anyhow::Result<Vec<ManagedForward>> {
-            let mut stream = connect()?;
-            ClientMsg::AddForward { pane_id, rule }.encode(&mut stream)?;
-            match DaemonMsg::read(&mut stream)? {
-                DaemonMsg::ForwardList(list) => Ok(list),
-                DaemonMsg::Error(msg) => Err(anyhow::anyhow!(msg)),
-                other => Err(anyhow::anyhow!("unexpected reply to AddForward: {other:?}")),
-            }
+    /// How long the daemon has for a change to a pane's forwards. It gives the
+    /// SSH server 15 s of them, and what it answers then says more than this
+    /// running out.
+    #[cfg(not(test))]
+    const FORWARD_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+    /// A list needs nobody but the daemon.
+    #[cfg(not(test))]
+    const FORWARD_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    #[cfg(test)]
+    const FORWARD_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    #[cfg(test)]
+    const FORWARD_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn ask_for_forwards(
+        msg: ClientMsg,
+        wait: std::time::Duration,
+        what: &str,
+    ) -> anyhow::Result<Vec<ManagedForward>> {
+        let mut stream = connected(transport::connect_now())?;
+        let _ = stream.set_read_timeout(Some(wait));
+        msg.encode(&mut stream)?;
+        match DaemonMsg::read(&mut stream)? {
+            DaemonMsg::ForwardList(list) => Ok(list),
+            DaemonMsg::Error(msg) => Err(anyhow::anyhow!(msg)),
+            other => Err(anyhow::anyhow!("unexpected reply to {what}: {other:?}")),
         }
-        query(pane_id, rule)
-            .inspect_err(|e| log::warn!("AddForward failed: {e}"))
-            .ok()
     }
 
-    /// `None` when the request never got a list back — see `add_forward`.
-    pub fn remove_forward(pane_id: u64, forward_id: u64) -> Option<Vec<ManagedForward>> {
-        fn query(pane_id: u64, forward_id: u64) -> anyhow::Result<Vec<ManagedForward>> {
-            let mut stream = connect()?;
+    /// The pane's forwards with `rule` among them, whether it could be put up
+    /// or not. Blocks for as long as the SSH server takes, as the two below do.
+    pub fn add_forward(pane_id: u64, rule: SshForwardRule) -> anyhow::Result<Vec<ManagedForward>> {
+        Self::ask_for_forwards(
+            ClientMsg::AddForward { pane_id, rule },
+            Self::FORWARD_CHANGE_TIMEOUT,
+            "AddForward",
+        )
+    }
+
+    pub fn remove_forward(pane_id: u64, forward_id: u64) -> anyhow::Result<Vec<ManagedForward>> {
+        Self::ask_for_forwards(
             ClientMsg::RemoveForward {
                 pane_id,
                 forward_id,
-            }
-            .encode(&mut stream)?;
-            match DaemonMsg::read(&mut stream)? {
-                DaemonMsg::ForwardList(list) => Ok(list),
-                other => Err(anyhow::anyhow!(
-                    "unexpected reply to RemoveForward: {other:?}"
-                )),
-            }
-        }
-        query(pane_id, forward_id)
-            .inspect_err(|e| log::warn!("RemoveForward failed: {e}"))
-            .ok()
+            },
+            Self::FORWARD_CHANGE_TIMEOUT,
+            "RemoveForward",
+        )
     }
 
     /// The list after switching one forward on or off, or why it was not
@@ -2722,20 +2732,15 @@ impl RemoteTerminal {
         forward_id: u64,
         enabled: bool,
     ) -> anyhow::Result<Vec<ManagedForward>> {
-        let mut stream = connect()?;
-        ClientMsg::SetForwardEnabled {
-            pane_id,
-            forward_id,
-            enabled,
-        }
-        .encode(&mut stream)?;
-        match DaemonMsg::read(&mut stream)? {
-            DaemonMsg::ForwardList(list) => Ok(list),
-            DaemonMsg::Error(msg) => Err(anyhow::anyhow!(msg)),
-            other => Err(anyhow::anyhow!(
-                "unexpected reply to SetForwardEnabled: {other:?}"
-            )),
-        }
+        Self::ask_for_forwards(
+            ClientMsg::SetForwardEnabled {
+                pane_id,
+                forward_id,
+                enabled,
+            },
+            Self::FORWARD_CHANGE_TIMEOUT,
+            "SetForwardEnabled",
+        )
     }
 
     pub fn list_forwards(pane_id: u64) -> Vec<ManagedForward> {
@@ -2744,19 +2749,24 @@ impl RemoteTerminal {
 
     /// The pane's forwards, or `None` when the daemon did not answer.
     pub fn try_list_forwards(pane_id: u64) -> Option<Vec<ManagedForward>> {
-        fn query(pane_id: u64) -> anyhow::Result<Vec<ManagedForward>> {
-            let mut stream = connect()?;
-            ClientMsg::ListForwards { pane_id }.encode(&mut stream)?;
-            match DaemonMsg::read(&mut stream)? {
-                DaemonMsg::ForwardList(list) => Ok(list),
-                other => Err(anyhow::anyhow!(
-                    "unexpected reply to ListForwards: {other:?}"
-                )),
-            }
-        }
-        query(pane_id)
-            .inspect_err(|e| log::debug!("listing forwards of pane {pane_id} failed: {e}"))
-            .ok()
+        Self::ask_for_forwards(
+            ClientMsg::ListForwards { pane_id },
+            Self::FORWARD_LIST_TIMEOUT,
+            "ListForwards",
+        )
+        .inspect_err(|e| log::debug!("listing forwards of pane {pane_id} failed: {e}"))
+        .ok()
+    }
+
+    /// The forwards of a workspace after `req`, which is about them. For the
+    /// same time as a pane's: see [`Self::add_forward`] and
+    /// [`Self::try_list_forwards`].
+    pub fn workspace_forwards(req: WorkspaceRequest) -> anyhow::Result<Vec<ManagedForward>> {
+        let wait = match req.op {
+            WorkspaceOp::ListForwards => Self::FORWARD_LIST_TIMEOUT,
+            _ => Self::FORWARD_CHANGE_TIMEOUT,
+        };
+        Self::ask_for_forwards(ClientMsg::OnWorkspace(Box::new(req)), wait, "OnWorkspace")
     }
 
     const WORKSPACE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
