@@ -109,10 +109,11 @@ pub struct ManagedWorktree {
     pub blocked: Vec<Blocker>,
 }
 
-/// The tty7 worktree `cwd` is in, if it is in one.
+/// The tty7 worktree `cwd` is in, if it is in one. Nobody has to have asked
+/// for it, see [`crate::core::git::unasked`].
 pub fn managed(host: &dyn Host, cwd: &Path) -> Option<ManagedWorktree> {
     let (path, branch, main_root) = locate(host, cwd)?;
-    looked_over(host, path, branch, main_root)
+    looked_over(host, path, branch, main_root, false)
         .inspect_err(|e| log::warn!("{e}"))
         .ok()
 }
@@ -122,8 +123,9 @@ fn looked_over(
     path: PathBuf,
     branch: String,
     main_root: PathBuf,
+    asked: bool,
 ) -> Result<ManagedWorktree, String> {
-    let found = survey::survey(host, &path, false)
+    let found = survey::survey(host, &path, asked, false)
         .map_err(|e| format!("cannot look {} over: {e}", path.display()))?;
     Ok(ManagedWorktree {
         path,
@@ -249,7 +251,7 @@ pub fn check_removal(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Resu
 }
 
 fn last_look(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Survey, String> {
-    let now = survey::survey(host, &wt.path, true)
+    let now = survey::survey(host, &wt.path, true, true)
         .map_err(|e| format!("could not look the worktree over, so nothing was removed: {e}"))?;
     if !now.blocked.is_empty() {
         return Err(format!(
@@ -470,7 +472,7 @@ pub fn find(host: &dyn Host, cwd: &Path, target: &str) -> Result<ManagedWorktree
     }
     let (path, branch, main_root) = locate(host, &path)
         .ok_or_else(|| format!("{} is not a worktree tty7 made", path.display()))?;
-    looked_over(host, path, branch, main_root)
+    looked_over(host, path, branch, main_root, true)
 }
 
 /// Names removed worktrees left behind.
@@ -1517,6 +1519,27 @@ mod tests {
 
         remove(&*h, &m, true).unwrap();
         assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A tab that closes has its worktree looked over, a removal is asked for.
+    #[test]
+    fn a_filter_of_the_repository_only_runs_for_a_removal() {
+        let repo = temp_repo("filter");
+        let wt = create(&*h(), &repo, &req("filter-wt")).unwrap().path;
+        let mark = repo.join(".git/ran");
+        let filter = format!("echo x >'{}'; cat", plain(&mark).display()).replace('\\', "/");
+        sh(&repo, &["git", "config", "filter.f.clean", &filter]);
+        std::fs::write(repo.join(".git/info/attributes"), "* filter=f\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "b").unwrap();
+        let ran = || std::fs::remove_file(&mark).is_ok();
+
+        assert!(managed(&*h(), &wt).unwrap().dirty);
+        assert!(!ran(), "nobody asked");
+        let found = find(&*h(), &repo, wt.to_str().unwrap()).unwrap();
+        assert!(ran(), "looked for by name");
+        check_removal(&*h(), &found, true).unwrap();
+        assert!(ran(), "about to be removed");
         let _ = std::fs::remove_dir_all(&repo);
     }
 

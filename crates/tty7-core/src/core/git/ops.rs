@@ -1356,6 +1356,21 @@ mod tests {
         }
     }
 
+    /// A hook, a filter or a transport left out of one of these would be the
+    /// user's work done wrong.
+    #[test]
+    fn every_operation_runs_as_the_repository_is_configured() {
+        for op in every_op() {
+            for argv in [born(), unborn()].iter().flat_map(|head| op.commands(head)) {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                // No directory to read a configuration in, either.
+                let run = crate::core::git::unasked::guard(Path::new(""), &argv).unwrap();
+                assert_eq!(run.args, argv);
+                assert_eq!(run.env, []);
+            }
+        }
+    }
+
     #[test]
     fn validation_rejects_names_that_git_would_read_as_something_else() {
         let bad_branches = [

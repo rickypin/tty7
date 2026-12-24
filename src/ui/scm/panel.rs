@@ -1310,11 +1310,7 @@ impl Tty7App {
                 // answer is what everything else is keyed by, it is the same
                 // for every pane in the tree, and it is a ref lookup rather
                 // than a walk of the working tree.
-                tty7_core::core::git::git(
-                    h,
-                    &dir,
-                    &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-                )
+                tty7_core::core::git::git(h, &dir, &["rev-parse", "--show-toplevel"])
             },
             move |this, out, cx| {
                 this.scm.root_lookups.remove(&key);
@@ -1326,10 +1322,7 @@ impl Tty7App {
                 // from it on that box. See `tty7_core::core::path_spelling`.
                 let root = out
                     .as_deref()
-                    .and_then(|s| s.lines().next())
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(|l| tty7_core::core::path_spelling::spelling_on_buf(id, l));
+                    .and_then(|s| tty7_core::core::git::only_path(id, s));
                 this.scm.roots.insert(key, (Instant::now(), root));
                 cx.notify();
             },
@@ -1463,6 +1456,7 @@ impl Tty7App {
         let id = host.id();
         cx.default_global::<crate::terminal::git_data::ScmData>()
             .forget_failure(id, &root);
+        self.scm_note_asked(id, &root, cx);
         self.scm.probe_attempt.remove(&(id, root.clone()));
         self.scm_refresh(host, root, cx);
         cx.notify();

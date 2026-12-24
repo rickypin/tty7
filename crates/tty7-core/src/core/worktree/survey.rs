@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use super::include::join_rel;
 use super::{git, list};
 use crate::core::git::diff::unquote_path;
+use crate::core::git::unasked::asked_if;
 use crate::host::Host;
 
 /// Settings that would change what a deletion is decided on, for each git
@@ -116,11 +117,18 @@ pub(super) struct Survey {
 
 /// Look `root` over. With `reveal`, changes the index was told to hide are
 /// brought to light first. That writes the index, so it is for a checkout
-/// about to be deleted and not for one only being asked about.
-pub(super) fn survey(host: &dyn Host, root: &Path, reveal: bool) -> Result<Survey, String> {
+/// about to be deleted and not for one only being asked about. `asked` is
+/// whether the user asked at all, see [`crate::core::git::unasked`].
+pub(super) fn survey(
+    host: &dyn Host,
+    root: &Path,
+    asked: bool,
+    reveal: bool,
+) -> Result<Survey, String> {
     let mut look = Look {
         host,
         root,
+        asked,
         reveal,
         probes: REMOTE_PROBES,
         files: Vec::new(),
@@ -165,6 +173,7 @@ pub(super) fn survey(host: &dyn Host, root: &Path, reveal: bool) -> Result<Surve
 struct Look<'a> {
     host: &'a dyn Host,
     root: &'a Path,
+    asked: bool,
     reveal: bool,
     probes: usize,
     files: Vec<String>,
@@ -194,16 +203,19 @@ impl Look<'_> {
         lines(
             host,
             dir,
-            &[
-                "status",
-                "--porcelain",
-                // Every new file by name, which leaves a `/` at the end for
-                // one thing only: a repository, which git does not enter.
-                "--untracked-files=all",
-                // A directory that matches a pattern is not entered either.
-                "--ignored=matching",
-                "--ignore-submodules=none",
-            ],
+            &asked_if(
+                self.asked,
+                &[
+                    "status",
+                    "--porcelain",
+                    // Every new file by name, which leaves a `/` at the end for
+                    // one thing only: a repository, which git does not enter.
+                    "--untracked-files=all",
+                    // A directory that matches a pattern is not entered either.
+                    "--ignored=matching",
+                    "--ignore-submodules=none",
+                ],
+            ),
             &mut |line| {
                 let (Some(code), Some(path)) = (line.get(..2), line.get(3..)) else {
                     return;
@@ -458,7 +470,7 @@ fn lines(
         // A stream has no stderr. Ask again for what was wrong.
         Ok(_) => Err(git(host, dir, &pinned)
             .err()
-            .unwrap_or_else(|| format!("git {} failed in {}", args[0], dir.display()))),
+            .unwrap_or_else(|| format!("git {} failed in {}", args.join(" "), dir.display()))),
         Err(e) => Err(format!("failed to run git: {e}")),
     }
 }
