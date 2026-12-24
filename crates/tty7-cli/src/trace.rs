@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -199,12 +200,6 @@ struct TraceStarted {
 enum TraceStreamMsg {
     Events(Vec<AgentStreamEvent>),
     ReadError(String),
-    /// Nobody reads the stdout of `trace` any more, and so nobody reads that of
-    /// the child.
-    ReaderGone,
-    /// The output did not all get out, for another reason. The child is still
-    /// read, or it would be ended by that.
-    OutputLost,
 }
 
 /// Reports adapter output for one trace invocation: metadata updates on the
@@ -216,13 +211,13 @@ struct TraceReporter {
     resumable: bool,
     subagents: HashMap<String, Option<AgentSessionId>>,
     completed_subagents: std::collections::HashSet<String>,
-    errors: Vec<String>,
+    errors: Arc<Diagnostics>,
     enabled: bool,
     main_ended: bool,
 }
 
 impl TraceReporter {
-    fn new(started: TraceStarted, resumable: bool) -> Self {
+    fn new(started: TraceStarted, resumable: bool, errors: Arc<Diagnostics>) -> Self {
         Self {
             main_id: started.id,
             placement: started.placement,
@@ -230,7 +225,7 @@ impl TraceReporter {
             resumable,
             subagents: HashMap::new(),
             completed_subagents: std::collections::HashSet::new(),
-            errors: Vec::new(),
+            errors,
             enabled: true,
             main_ended: false,
         }
@@ -543,18 +538,17 @@ pub(crate) fn trace(
             .env(AGENT_SESSION_INPUT_ENV, "1")
             .env(AGENT_SESSION_INPUT_QUEUE_DIR_ENV, queue_dir);
     }
+    let diagnostics = Arc::new(Diagnostics::new(&selection, json_mode, quiet));
     let signals = Signals::catch();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             signals.release();
-            let errors = vec![format!("could not run {program}: {error}")];
-            let message = errors[0].clone();
             // The successful path reports Start after spawning so child output
             // is never delayed by the daemon. If spawn itself failed there is
             // no child to delay, so still record the attempt when the daemon
             // accepts it; reporting remains fail-open and silent.
-            let session_id = match report_trace_start_with_context_and_id(
+            if let Ok(started) = report_trace_start_with_context_and_id(
                 &args,
                 parent.as_ref(),
                 &selection,
@@ -564,66 +558,70 @@ pub(crate) fn trace(
                 backend,
                 Some(trace_session_id),
             ) {
-                Ok(started) => {
-                    let _ = report_trace_end(backend, started.id, SessionOutcome::Failed);
-                    Some(started.id)
-                }
-                Err(_) => None,
-            };
-            emit_diagnostics(json_mode, quiet, &selection, session_id, &errors);
-            if !json_mode {
-                eprintln!("tty7: trace: {message}");
+                let _ = report_trace_end(backend, started.id, SessionOutcome::Failed);
+                diagnostics.reported_as(started.id);
             }
+            diagnostics.complain(format!("could not run {program}: {error}"));
+            diagnostics.emit();
             return Ok(Outcome::Exit(127, empty_report()));
         }
     };
 
     let child_stdout = child.stdout.take();
-    let child = Watch::new(child, signals);
+    let child = Watch::new(child, signals, {
+        let (diagnostics, program) = (diagnostics.clone(), program.clone());
+        move |pid| {
+            if crate::stdio::can_complain() {
+                diagnostics.runs_on(&program, pid);
+            }
+        }
+    });
 
     // Start the tee before reporting Start: the child's stdout is forwarded
     // by this thread immediately, even if the daemon is slow or unreachable.
     let mut reader = None;
     if let Some(kind) = stream_kind {
-        let mut stdout = child_stdout.expect("piped child stdout is present");
+        let mut stdout = Some(child_stdout.expect("piped child stdout is present"));
         let (tx, rx) = mpsc::sync_channel::<TraceStreamMsg>(TRACE_EVENT_CHANNEL_CAPACITY);
         // Not the thread's own: what the child started can keep the thread
         // reading after the child has ended.
         let adapter = Arc::new(Mutex::new(AgentStreamAdapter::new(kind)));
         let feeds = adapter.clone();
+        let output = child.output();
         let handle = thread::Builder::new()
             .name("tty7-trace-tee".into())
             .spawn(move || {
                 let mut buf = [0u8; TEE_CHUNK_BYTES];
                 let mut lost = false;
-                loop {
-                    match stdout.read(&mut buf) {
+                while let Some(from) = &mut stdout {
+                    match from.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let wrote = match lost {
                                 false => crate::stdio::try_out(&buf[..n]),
                                 true => Ok(()),
                             };
+                            match wrote {
+                                Ok(()) => {}
+                                // The child finds out when it writes again, as
+                                // it would with nothing in between. At once,
+                                // since what follows can wait for the server.
+                                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                                    output.reader_gone.store(true, Ordering::SeqCst);
+                                    stdout = None;
+                                }
+                                // Still read, or the child would be ended.
+                                Err(error) => {
+                                    lost = true;
+                                    output.lost.store(true, Ordering::SeqCst);
+                                    eprintln!("tty7: writing to stdout: {error}");
+                                }
+                            }
                             let events = lock(&feeds).feed(&buf[..n]);
                             if !events.is_empty()
                                 && tx.send(TraceStreamMsg::Events(events)).is_err()
                             {
                                 break;
-                            }
-                            match wrote {
-                                Ok(()) => {}
-                                // The child finds out when it writes again, as
-                                // it would with nothing in between.
-                                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-                                    drop(stdout);
-                                    let _ = tx.send(TraceStreamMsg::ReaderGone);
-                                    break;
-                                }
-                                Err(error) => {
-                                    eprintln!("tty7: writing to stdout: {error}");
-                                    lost = true;
-                                    let _ = tx.send(TraceStreamMsg::OutputLost);
-                                }
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -638,7 +636,6 @@ pub(crate) fn trace(
         reader = Some((rx, handle, adapter));
     }
 
-    let mut errors = Vec::new();
     let started = match report_trace_start_with_context_and_id(
         &args,
         parent.as_ref(),
@@ -649,19 +646,21 @@ pub(crate) fn trace(
         backend,
         Some(trace_session_id),
     ) {
-        Ok(started) => Some(started),
+        Ok(started) => {
+            diagnostics.reported_as(started.id);
+            Some(started)
+        }
         Err(error) => {
             if error.kind == TraceStartErrorKind::Flag && !json_mode && !quiet {
                 eprintln!("tty7: trace: {}", error.message);
             }
-            errors.push(error.message);
+            diagnostics.push(error.message);
             None
         }
     };
-    let mut reporter = started.map(|started| TraceReporter::new(started, args.resumable));
+    let mut reporter =
+        started.map(|started| TraceReporter::new(started, args.resumable, diagnostics.clone()));
 
-    let mut reader_gone = false;
-    let mut output_lost = false;
     let mut adapter = None;
     let ended = match reader {
         Some((rx, handle, shared_adapter)) => {
@@ -672,6 +671,7 @@ pub(crate) fn trace(
                 if ended.is_none() {
                     ended = child.ended();
                 }
+                let mut idle = false;
                 if !channel_done {
                     match rx.recv_timeout(CHILD_POLL) {
                         Ok(TraceStreamMsg::Events(events)) => {
@@ -682,15 +682,11 @@ pub(crate) fn trace(
                             }
                         }
                         Ok(TraceStreamMsg::ReadError(message)) => {
-                            if let Some(reporter) = reporter.as_mut() {
-                                reporter
-                                    .errors
-                                    .push(format!("reading child stdout: {message}"));
+                            if reporter.is_some() {
+                                diagnostics.push(format!("reading child stdout: {message}"));
                             }
                         }
-                        Ok(TraceStreamMsg::ReaderGone) => reader_gone = true,
-                        Ok(TraceStreamMsg::OutputLost) => output_lost = true,
-                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Timeout) => idle = true,
                         Err(RecvTimeoutError::Disconnected) => channel_done = true,
                     }
                 } else if ended.is_none() {
@@ -699,12 +695,12 @@ pub(crate) fn trace(
                 match &ended {
                     None => {}
                     Some(Ended::NotYet { .. }) => break,
-                    Some(_) if channel_done || child.output_is_late() => break,
+                    Some(_) if channel_done || child.output_is_late(idle) => break,
                     Some(_) => {}
                 }
             }
             if channel_done && handle.join().is_err() {
-                errors.push("trace stdout reader stopped unexpectedly".to_string());
+                diagnostics.push("trace stdout reader stopped unexpectedly".to_string());
                 adapter = None;
             }
             ended.expect("the loop ends with the child")
@@ -712,20 +708,9 @@ pub(crate) fn trace(
         None => child.wait(),
     };
 
-    let (exit_code, outcome, complaint) = match &ended {
-        Ended::With(status) => (exit_code(*status), outcome_from_exit_status(*status), None),
-        Ended::Unknown(error) => (
-            1,
-            SessionOutcome::Unknown,
-            Some(format!("waiting for {program}: {error}")),
-        ),
-        Ended::NotYet { pid, .. } => (
-            1,
-            SessionOutcome::Unknown,
-            Some(format!(
-                "{program} has not stopped (pid {pid}) and is left running"
-            )),
-        ),
+    let outcome = match &ended {
+        Ended::With(status) => outcome_from_exit_status(*status),
+        Ended::Unknown(_) | Ended::NotYet { .. } => SessionOutcome::Unknown,
     };
     if let Some(reporter) = reporter.as_mut() {
         if let Some(adapter) = adapter {
@@ -738,50 +723,18 @@ pub(crate) fn trace(
             reporter.report_end(backend, reporter.main_id, outcome);
         }
     }
-    errors.extend(complaint.clone());
-    if let Some(reporter) = reporter.as_ref() {
-        errors.extend(reporter.errors.iter().cloned());
+    match &ended {
+        Ended::With(_) => {}
+        Ended::Unknown(error) => diagnostics.complain(format!("waiting for {program}: {error}")),
+        // Said by now, if stderr could be written at once.
+        Ended::NotYet { pid, .. } => diagnostics.runs_on(&program, *pid),
     }
-    emit_diagnostics(
-        json_mode,
-        quiet,
-        &selection,
-        reporter.as_ref().map(|reporter| reporter.main_id),
-        &errors,
-    );
-    if let Some(complaint) = complaint
-        && !json_mode
-    {
-        eprintln!("tty7: trace: {complaint}");
-    }
-    child.end_of_signal(&ended);
-    if reader_gone && ends_with_its_reader(&ended) {
-        crate::stdio::reader_gone();
-    }
-    let exit_code = match exit_code {
-        0 if output_lost => 1,
-        code => code,
-    };
-    Ok(Outcome::Exit(exit_code, empty_report()))
+    diagnostics.emit();
+    Ok(Outcome::Exit(child.pass_on(&ended), empty_report()))
 }
 
-fn lock(adapter: &Mutex<AgentStreamAdapter>) -> std::sync::MutexGuard<'_, AgentStreamAdapter> {
-    adapter.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Whether the child ended for want of a reader, so that `trace` ends as every
-/// other verb does then. Windows has nothing to tell it by.
-fn ends_with_its_reader(ended: &Ended) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        matches!(ended, Ended::With(status) if status.signal() == Some(libc::SIGPIPE))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = ended;
-        true
-    }
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn empty_report() -> Report {
@@ -966,25 +919,83 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
     1
 }
 
-fn emit_diagnostics(
+/// What went wrong, for one object on stderr with `--json`. Shared, since the
+/// thread that waits for the child has to have its say while the server holds
+/// the others up.
+struct Diagnostics {
     json_mode: bool,
     quiet: bool,
-    selection: &TraceSelection,
+    selection: TraceSelection,
+    noted: Mutex<Noted>,
+}
+
+#[derive(Default)]
+struct Noted {
     session_id: Option<AgentSessionId>,
-    errors: &[String],
-) {
-    if !json_mode || quiet || errors.is_empty() {
-        return;
+    errors: Vec<String>,
+    runs_on: bool,
+    emitted: bool,
+}
+
+impl Diagnostics {
+    fn new(selection: &TraceSelection, json_mode: bool, quiet: bool) -> Self {
+        Self {
+            json_mode,
+            quiet,
+            selection: selection.clone(),
+            noted: Mutex::default(),
+        }
     }
-    let value = json!({
-        "kind": "trace",
-        "agent": selection.agent,
-        "adapter": selection.adapter.as_str(),
-        "session_id": session_id.map(|id| id.to_string()),
-        "reported": session_id.is_some(),
-        "errors": errors,
-    });
-    eprintln!("{value}");
+
+    fn reported_as(&self, id: AgentSessionId) {
+        lock(&self.noted).session_id = Some(id);
+    }
+
+    fn push(&self, error: String) {
+        lock(&self.noted).errors.push(error);
+    }
+
+    #[cfg(test)]
+    fn noted(&self) -> Vec<String> {
+        lock(&self.noted).errors.clone()
+    }
+
+    /// Without `--json`, says it at once.
+    fn complain(&self, message: String) {
+        if !self.json_mode {
+            eprintln!("tty7: trace: {message}");
+        }
+        self.push(message);
+    }
+
+    /// Says that the child is left running, once, and not only when all else is
+    /// done, which the server may never let happen.
+    fn runs_on(&self, program: &str, pid: u32) {
+        if !std::mem::replace(&mut lock(&self.noted).runs_on, true) {
+            self.complain(format!(
+                "{program} has not stopped (pid {pid}) and is left running"
+            ));
+            self.emit();
+        }
+    }
+
+    /// Writes the object, unless there is nothing in it or it is out already.
+    fn emit(&self) {
+        let mut noted = lock(&self.noted);
+        if !self.json_mode || self.quiet || noted.errors.is_empty() || noted.emitted {
+            return;
+        }
+        noted.emitted = true;
+        let value = json!({
+            "kind": "trace",
+            "agent": self.selection.agent,
+            "adapter": self.selection.adapter.as_str(),
+            "session_id": noted.session_id.map(|id| id.to_string()),
+            "reported": noted.session_id.is_some(),
+            "errors": noted.errors,
+        });
+        eprintln!("{value}");
+    }
 }
 
 #[cfg(test)]
@@ -1500,7 +1511,14 @@ mod tests {
             placement,
             identity: identity.normalize().unwrap(),
         };
-        (TraceReporter::new(started, true), id)
+        (
+            TraceReporter::new(
+                started,
+                true,
+                Arc::new(Diagnostics::new(selection, true, true)),
+            ),
+            id,
+        )
     }
 
     #[test]
@@ -1606,7 +1624,7 @@ mod tests {
                 outcome: SessionOutcome::Succeeded,
             }),
         );
-        assert!(reporter.errors.is_empty(), "{:?}", reporter.errors);
+        assert_eq!(reporter.errors.noted(), [""; 0]);
 
         let calls = &backend.control_calls;
         assert_eq!(calls.len(), 7, "{calls:?}");
@@ -1784,7 +1802,7 @@ mod tests {
                 },
             },
         );
-        assert!(reporter.errors.is_empty(), "{:?}", reporter.errors);
+        assert_eq!(reporter.errors.noted(), [""; 0]);
         let starts: Vec<&AgentSessionIdentity> = backend
             .control_calls
             .iter()
@@ -1820,7 +1838,7 @@ mod tests {
             &mut backend,
             AgentStreamEvent::main(AgentSessionEventKind::Prompt { text: "hi".into() }),
         );
-        assert!(!reporter.errors.is_empty());
+        assert!(!reporter.errors.noted().is_empty());
         assert!(!reporter.enabled);
         let before = backend.control_calls.len();
         reporter.handle_event(

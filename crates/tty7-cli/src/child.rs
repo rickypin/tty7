@@ -11,8 +11,9 @@
 //!   sent, for Ctrl-C, went to the child as well, and is not.
 //! - `trace` goes on waiting, for as long as the child takes.
 //! - A further one, a second or more after the first, says that the child does
-//!   not stop. If it has not ended a second after that, `trace` ends without it.
-//! - Once the child has ended, `trace` has five seconds for what is left to do,
+//!   not stop. If it has not ended a second after that, `trace` goes on without
+//!   it, and says so.
+//! - Once that is settled, `trace` has five seconds for what is left to do,
 //!   whatever the server does, and a further signal ends that too.
 //!
 //! One that was ignored when `trace` was started, as `nohup` has it, stays
@@ -22,6 +23,7 @@
 //! Windows has no such signals. Ctrl-C ends `trace` at once there.
 
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use imp::{Signals, Watch};
 
@@ -39,13 +41,63 @@ pub(crate) enum Ended {
     },
 }
 
+/// What became of the output of the child, where `trace` passes it on. Not in
+/// what the thread that does so has to report: that can be held up.
+#[derive(Default)]
+pub(crate) struct Output {
+    /// Nobody reads the stdout of `trace` any more, and so nobody reads that of
+    /// the child.
+    pub(crate) reader_gone: AtomicBool,
+    /// It did not all get out, for another reason.
+    pub(crate) lost: AtomicBool,
+}
+
+impl Ended {
+    /// Ends `trace` as the child ended, if that was by a signal which is for
+    /// `trace` as well. Otherwise says the exit code that it ends with.
+    ///
+    /// `got` is what came for `trace`. A child that one of those ended ends
+    /// `trace` in the same way, and not with an exit code. A shell reports both
+    /// alike, but a script that is run by bash stops at Ctrl-C only if what it
+    /// waited for was ended by that signal.
+    fn pass_on(&self, got: &[i32], output: &Output) -> i32 {
+        let reader_gone = output.reader_gone.load(Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            let its_end = match self {
+                Ended::With(status) => status.signal(),
+                Ended::Unknown(_) => None,
+                Ended::NotYet { signal, .. } => imp::end_of(*signal),
+            };
+            match its_end {
+                Some(signal) if got.contains(&signal) => imp::end_of(signal),
+                Some(libc::SIGPIPE) if reader_gone => crate::stdio::reader_gone(),
+                _ => {}
+            }
+        }
+        // Nothing tells there why the child ended.
+        #[cfg(not(unix))]
+        if reader_gone {
+            crate::stdio::reader_gone();
+        }
+        let _ = got;
+        match self {
+            Ended::With(status) => match crate::trace::exit_code(*status) {
+                0 if output.lost.load(Ordering::SeqCst) => 1,
+                code => code,
+            },
+            _ => 1,
+        }
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::io;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixDatagram;
-    use std::os::unix::process::ExitStatusExt as _;
-    use std::process::{Child, ExitStatus};
+    use std::process::Child;
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -53,7 +105,7 @@ mod imp {
     use signal_hook::low_level::emulate_default_handler;
     use signal_hook_registry::register_sigaction;
 
-    use super::Ended;
+    use super::{Ended, Output};
 
     /// A signal sooner than this after the first belongs to the same request:
     /// `timeout` signals its child and then the group of its child, and a
@@ -65,9 +117,12 @@ mod imp {
     /// How long the rest may take once the child has ended: as long as the
     /// server has to answer one report.
     const FINISH_WITHIN: Duration = Duration::from_secs(5);
-    /// How long the output of a child that was told to stop is still read once
-    /// the child has ended. What it started may hold its stdout open.
+    /// How much of that is for output that may still come. What the child
+    /// started may hold its stdout open.
     const OUTPUT_WITHIN: Duration = Duration::from_secs(1);
+    /// How much of it is for output at all, so that one that never stops leaves
+    /// time to end the session.
+    const ALL_OUTPUT_WITHIN: Duration = Duration::from_secs(3);
     /// How often a child is looked at that no signal has told of.
     const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
@@ -211,22 +266,25 @@ mod imp {
     }
 
     /// Ends this process as `signal` ends one that does not catch it.
-    fn end_of(signal: c_int) -> ! {
+    pub(super) fn end_of(signal: c_int) -> ! {
         let _ = emulate_default_handler(signal);
         std::process::exit(128 + signal)
     }
 
     #[derive(Default)]
     struct State {
-        ended: Option<(Ended, Instant)>,
+        ended: Option<Ended>,
         /// What came for `trace`, as far as it was caught.
         signals: Vec<c_int>,
+        /// From when on the time for the rest runs, if it does.
+        finishing: Option<Instant>,
     }
 
     #[derive(Default)]
     struct Shared {
         state: Mutex<State>,
         has_ended: Condvar,
+        output: Arc<Output>,
     }
 
     impl Shared {
@@ -241,33 +299,24 @@ mod imp {
             }
         }
 
-        fn end(&self, ended: Ended) {
-            self.state().ended = Some((ended, Instant::now()));
+        fn end(&self, ended: Ended, finishing: Option<Instant>) {
+            let mut state = self.state();
+            state.ended = Some(ended);
+            state.finishing = finishing;
             self.has_ended.notify_all();
         }
 
-        /// The signal that ended the child, if it came for `trace` as well:
-        /// then `trace` ends of it too, and not with an exit code. A shell
-        /// reports both alike, but a script that is run by bash stops at
-        /// Ctrl-C only if what it waited for was ended by that signal.
-        fn shared_end(&self, status: ExitStatus) -> Option<c_int> {
-            status
-                .signal()
-                .filter(|signal| self.state().signals.contains(signal))
+        /// See [`Ended::pass_on`].
+        fn pass_on(&self, ended: &Ended) -> i32 {
+            let got = self.state().signals.clone();
+            ended.pass_on(&got, &self.output)
         }
 
-        /// Ends this process as the thread that waits for the child would have
-        /// it, whatever it is doing.
+        /// Ends this process, whatever its other threads are doing, as it would
+        /// have ended after that.
         fn leave(&self) -> ! {
             let ended = self.state().ended.clone();
-            match ended {
-                Some((Ended::With(status), _)) => match self.shared_end(status) {
-                    Some(signal) => end_of(signal),
-                    None => std::process::exit(crate::trace::exit_code(status)),
-                },
-                Some((Ended::NotYet { signal, .. }, _)) => end_of(signal),
-                Some((Ended::Unknown(_), _)) | None => std::process::exit(1),
-            }
+            std::process::exit(ended.map_or(1, |ended| self.pass_on(&ended)))
         }
     }
 
@@ -276,13 +325,19 @@ mod imp {
     pub(crate) struct Watch(Arc<Shared>);
 
     impl Watch {
-        pub(crate) fn new(child: Child, signals: Signals) -> Watch {
+        /// `runs_on` is told of a child that is left running, with its pid, as
+        /// soon as that is so. It is not to wait for anything.
+        pub(crate) fn new(
+            child: Child,
+            signals: Signals,
+            runs_on: impl Fn(u32) + Send + 'static,
+        ) -> Watch {
             let shared = Arc::new(Shared::default());
             let watch = Watch(shared.clone());
             std::thread::Builder::new()
                 .name("tty7-trace-child".into())
                 .spawn(move || match signals.0 {
-                    Some(caught) => follow(child, &caught, &shared),
+                    Some(caught) => follow(child, &caught, &shared, &runs_on),
                     None => wait(child, &shared),
                 })
                 .expect("spawn the thread that waits for the child");
@@ -290,14 +345,17 @@ mod imp {
         }
 
         pub(crate) fn ended(&self) -> Option<Ended> {
-            let state = self.0.state();
-            state.ended.as_ref().map(|(ended, _)| ended.clone())
+            self.0.state().ended.clone()
+        }
+
+        pub(crate) fn output(&self) -> Arc<Output> {
+            self.0.output.clone()
         }
 
         pub(crate) fn wait(&self) -> Ended {
             let mut state = self.0.state();
             loop {
-                if let Some((ended, _)) = &state.ended {
+                if let Some(ended) = &state.ended {
                     return ended.clone();
                 }
                 state = self
@@ -308,37 +366,50 @@ mod imp {
             }
         }
 
-        /// Whether to give up on output that may still come, although the
-        /// child has ended.
-        pub(crate) fn output_is_late(&self) -> bool {
-            let state = self.0.state();
-            !state.signals.is_empty()
-                && matches!(&state.ended, Some((_, at)) if at.elapsed() >= OUTPUT_WITHIN)
+        /// Whether to give up on the output of a child that has ended. `idle`
+        /// says that none is there just now.
+        pub(crate) fn output_is_late(&self, idle: bool) -> bool {
+            let within = if idle {
+                OUTPUT_WITHIN
+            } else {
+                ALL_OUTPUT_WITHIN
+            };
+            let finishing = self.0.state().finishing;
+            finishing.is_some_and(|from| from.elapsed() >= within)
         }
 
-        /// Ends `trace` of a signal, if that is how it is to end. Otherwise it
-        /// ends with the exit code of the child.
-        pub(crate) fn end_of_signal(&self, ended: &Ended) {
-            match ended {
-                Ended::With(status) => {
-                    if let Some(signal) = self.0.shared_end(*status) {
-                        end_of(signal);
-                    }
-                }
-                Ended::NotYet { signal, .. } => end_of(*signal),
-                Ended::Unknown(_) => {}
-            }
+        /// See [`Ended::pass_on`].
+        pub(crate) fn pass_on(&self, ended: &Ended) -> i32 {
+            self.0.pass_on(ended)
         }
     }
 
     fn wait(mut child: Child, shared: &Shared) {
-        shared.end(match child.wait() {
+        let ended = match child.wait() {
             Ok(status) => Ended::With(status),
             Err(error) => Ended::Unknown(error.to_string()),
-        });
+        };
+        shared.end(ended, None);
     }
 
-    fn follow(mut child: Child, caught: &Caught, shared: &Shared) {
+    /// Makes the end of the child known, and before that the signals that came
+    /// by then: how `trace` ends depends on them, and it can end at once. Says
+    /// from when on the time for the rest runs, if it does.
+    fn settle(ended: Ended, mut asked: bool, caught: &Caught, shared: &Shared) -> Option<Instant> {
+        let _ = caught.notes.set_nonblocking(true);
+        while let Some([signal, _]) = next_note(&caught.notes) {
+            if signal != SIGCHLD {
+                shared.came(signal);
+                asked = true;
+            }
+        }
+        let _ = caught.notes.set_nonblocking(false);
+        let finishing = asked.then(Instant::now);
+        shared.end(ended, finishing);
+        finishing
+    }
+
+    fn follow(mut child: Child, caught: &Caught, shared: &Shared, runs_on: &impl Fn(u32)) {
         // Not before the child was started, which gets an ignored `SIGCHLD`
         // from whoever ran `trace`, but not a caught one.
         let _ = note(SIGCHLD, &caught.handler);
@@ -361,15 +432,16 @@ mod imp {
                             pid: child.id(),
                             signal,
                         }),
-                    Err(error) => {
-                        let _ = child.kill();
-                        Some(Ended::Unknown(error.to_string()))
-                    }
+                    // It has been reaped, by the kernel if `trace` was started
+                    // with `SIGCHLD` ignored. The pid can be another's by now.
+                    Err(error) => Some(Ended::Unknown(error.to_string())),
                 };
                 if let Some(ended) = ended {
                     over = true;
-                    shared.end(ended);
-                    asked = asked.map(|_| Instant::now());
+                    if let Ended::NotYet { pid, .. } = &ended {
+                        runs_on(*pid);
+                    }
+                    asked = settle(ended, asked.is_some(), caught, shared);
                     finish = asked.map(|at| at + FINISH_WITHIN);
                 }
             }
@@ -399,7 +471,11 @@ mod imp {
                 if again {
                     shared.leave();
                 }
-                finish.get_or_insert_with(|| Instant::now() + FINISH_WITHIN);
+                if finish.is_none() {
+                    let now = Instant::now();
+                    shared.state().finishing = Some(now);
+                    finish = Some(now + FINISH_WITHIN);
+                }
                 continue;
             }
             let pid = child.id() as pid_t;
@@ -466,14 +542,42 @@ mod imp {
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Whoever sees that the child has ended can end `trace` at once.
+        #[test]
+        fn signals_that_came_first_are_known_with_the_end_of_the_child() {
+            let (notes, handler) = pair().expect("a pair of sockets");
+            for signal in [SIGCHLD, SIGINT, SIGTERM] {
+                let note = [signal, 0].map(c_int::to_ne_bytes).concat();
+                handler.send(&note).expect("hand a signal on");
+            }
+            let caught = Caught {
+                notes,
+                handler,
+                signals: Vec::new(),
+            };
+            let shared = Shared::default();
+            let finishing = settle(Ended::Unknown("".into()), false, &caught, &shared);
+            let state = shared.state();
+            assert!(state.ended.is_some());
+            assert_eq!(state.signals, [SIGINT, SIGTERM]);
+            assert!(finishing.is_some());
+            assert_eq!(state.finishing, finishing);
+        }
+    }
 }
 
 #[cfg(not(unix))]
 mod imp {
     use std::cell::RefCell;
     use std::process::Child;
+    use std::sync::Arc;
 
-    use super::Ended;
+    use super::{Ended, Output};
 
     pub(crate) struct Signals;
 
@@ -485,11 +589,15 @@ mod imp {
         pub(crate) fn release(self) {}
     }
 
-    pub(crate) struct Watch(RefCell<Child>);
+    pub(crate) struct Watch(RefCell<Child>, Arc<Output>);
 
     impl Watch {
-        pub(crate) fn new(child: Child, _: Signals) -> Watch {
-            Watch(RefCell::new(child))
+        pub(crate) fn new(child: Child, _: Signals, _: impl Fn(u32) + Send + 'static) -> Watch {
+            Watch(RefCell::new(child), Arc::default())
+        }
+
+        pub(crate) fn output(&self) -> Arc<Output> {
+            self.1.clone()
         }
 
         pub(crate) fn ended(&self) -> Option<Ended> {
@@ -510,10 +618,12 @@ mod imp {
             }
         }
 
-        pub(crate) fn output_is_late(&self) -> bool {
+        pub(crate) fn output_is_late(&self, _: bool) -> bool {
             false
         }
 
-        pub(crate) fn end_of_signal(&self, _: &Ended) {}
+        pub(crate) fn pass_on(&self, ended: &Ended) -> i32 {
+            ended.pass_on(&[], &self.1)
+        }
     }
 }

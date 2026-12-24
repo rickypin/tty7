@@ -312,9 +312,11 @@ exit code. On Unix a signalled child exits `128+signal` and ends `cancelled`.
 On Unix, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT are for the child: `trace` sees to
 it that the child gets them, waits for it to end, ends the session, and exits as
 the child did. If the child does not stop, signal again after a second or more:
-`trace` then leaves a second later at most, says that the child is still running,
-and the session ends as `unknown`. On Windows, Ctrl-C ends `trace` at once and
-the session is not ended.
+the child has one more second then, after which `trace` says that it is still
+running and leaves it, and the session ends as `unknown`. Once that is settled,
+or the child has ended, `trace` takes up to five seconds to finish if the server
+is slow or does not answer; one more signal, a second or more later, ends it at
+once. On Windows, Ctrl-C ends `trace` at once and the session is not ended.
 
 A Pi, Oh My Pi or Prime Agent with the tty7 extension also gets an input
 channel, by which the session's page in the app sends it messages. The child

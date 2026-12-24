@@ -14,7 +14,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tty7_core::core::agent_session::{AgentSessionId, SessionOutcome};
+use tty7_core::core::agent_session::{AgentSessionEventKind, AgentSessionId, SessionOutcome};
 use tty7_core::core::machine::{Machine, Workspace};
 use tty7_core::daemon::control::{
     AgentSessionReport, AgentSessionReportAck, CONTROL_VERSION, ControlClientMsg, ControlHelloOk,
@@ -27,18 +27,30 @@ const PATIENCE: Duration = Duration::from_secs(40);
 /// Past the time in which a further signal counts as the same request to stop.
 const A_WHILE: Duration = Duration::from_millis(1300);
 
-/// From when on the server takes what it is sent and says nothing.
+/// How long [`Silent::AtTheFirstEvent`] lasts: past the time for which output is
+/// read that may still come once the child has ended.
+const HOLD: Duration = Duration::from_secs(2);
+
+/// When the server takes what it is sent and says nothing.
 #[derive(Clone, Copy, PartialEq)]
 enum Silent {
     Never,
+    /// For [`HOLD`], and then it goes on.
+    AtTheFirstEvent,
     AfterTheStart,
     FromTheBeginning,
+}
+
+#[derive(Default)]
+struct Seen {
+    greeted: bool,
+    reports: Vec<AgentSessionReport>,
 }
 
 struct Server {
     dir: tempfile::TempDir,
     workspace: String,
-    reports: Arc<(Mutex<Vec<AgentSessionReport>>, Condvar)>,
+    seen: Arc<(Mutex<Seen>, Condvar)>,
 }
 
 impl Server {
@@ -52,15 +64,15 @@ impl Server {
         };
         let server = Server {
             workspace: machine.workspaces[0].id.to_string(),
-            reports: Arc::default(),
+            seen: Arc::default(),
             dir,
         };
         let listener = UnixListener::bind(server.dir.path().join("control.sock")).expect("bind");
-        let reports = server.reports.clone();
+        let seen = server.seen.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (machine, reports) = (machine.clone(), reports.clone());
-                std::thread::spawn(move || serve(stream, silent, &machine, &reports));
+                let (machine, seen) = (machine.clone(), seen.clone());
+                std::thread::spawn(move || serve(stream, silent, &machine, &seen));
             }
         });
         server
@@ -111,23 +123,35 @@ impl Server {
     }
 
     fn reported<T>(&self, what: &str, find: impl Fn(&AgentSessionReport) -> Option<T>) -> T {
-        let (reports, changed) = &*self.reports;
-        let (reports, _) = changed
-            .wait_timeout_while(reports.lock().unwrap(), PATIENCE, |reports| {
-                !reports.iter().any(|report| find(report).is_some())
-            })
+        self.saw(what, |seen| seen.reports.iter().find_map(&find))
+    }
+
+    fn saw<T>(&self, what: &str, find: impl Fn(&Seen) -> Option<T>) -> T {
+        let (seen, changed) = &*self.seen;
+        let (seen, _) = changed
+            .wait_timeout_while(seen.lock().unwrap(), PATIENCE, |seen| find(seen).is_none())
             .unwrap();
-        reports
-            .iter()
-            .find_map(find)
-            .unwrap_or_else(|| panic!("never told of {what}: {reports:?}"))
+        find(&seen).unwrap_or_else(|| panic!("never told of {what}: {:?}", seen.reports))
     }
 
     fn has_an_end(&self) -> bool {
-        let reports = self.reports.0.lock().unwrap();
-        reports
+        let seen = self.seen.0.lock().unwrap();
+        seen.reports
             .iter()
             .any(|report| matches!(report, AgentSessionReport::End { .. }))
+    }
+
+    /// The prompts there were, as [`SAYS`] makes them.
+    fn prompts(&self) -> Vec<String> {
+        let seen = self.seen.0.lock().unwrap();
+        let text = |report: &AgentSessionReport| match report {
+            AgentSessionReport::Event {
+                event: AgentSessionEventKind::Prompt { text },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        };
+        seen.reports.iter().filter_map(text).collect()
     }
 }
 
@@ -135,11 +159,13 @@ fn serve(
     mut stream: UnixStream,
     silent: Silent,
     machine: &Machine,
-    reports: &(Mutex<Vec<AgentSessionReport>>, Condvar),
+    (seen, changed): &(Mutex<Seen>, Condvar),
 ) {
     let Ok(ControlClientMsg::Hello(_)) = ControlClientMsg::read(&mut stream) else {
         return;
     };
+    seen.lock().unwrap().greeted = true;
+    changed.notify_all();
     if silent == Silent::FromTheBeginning {
         let _ = ControlClientMsg::read(&mut stream);
         return;
@@ -156,6 +182,7 @@ fn serve(
     if hello.encode(&mut stream).is_err() {
         return;
     }
+    let mut held = false;
     while let Ok(message) = ControlClientMsg::read(&mut stream) {
         let ControlClientMsg::Request { req_id, req } = message else {
             continue;
@@ -167,10 +194,16 @@ fn serve(
                     AgentSessionReport::Start { id, .. } => Some(*id),
                     _ => None,
                 };
-                reports.0.lock().unwrap().push(report);
-                reports.1.notify_all();
-                if start.is_none() && silent == Silent::AfterTheStart {
-                    continue;
+                seen.lock().unwrap().reports.push(report);
+                changed.notify_all();
+                match silent {
+                    _ if start.is_some() => {}
+                    Silent::AfterTheStart => continue,
+                    Silent::AtTheFirstEvent if !held => {
+                        held = true;
+                        std::thread::sleep(HOLD);
+                    }
+                    _ => {}
                 }
                 ReplyOk::AgentSessionReport(AgentSessionReportAck {
                     id: start.flatten().unwrap_or_else(AgentSessionId::new),
@@ -195,6 +228,7 @@ fn serve(
 struct Traced {
     child: Child,
     out: BufReader<Box<dyn Read>>,
+    reaped: bool,
 }
 
 impl Traced {
@@ -212,6 +246,7 @@ impl Traced {
         Traced {
             child,
             out: BufReader::new(out),
+            reaped: false,
         }
     }
 
@@ -261,7 +296,13 @@ impl Traced {
 
     fn status(mut self) -> ExitStatus {
         self.over();
+        self.reap()
+    }
+
+    /// Ends the group first: once `trace` is reaped, its pid can be another's.
+    fn reap(&mut self) -> ExitStatus {
         self.end_what_is_left();
+        self.reaped = true;
         self.child.wait().expect("reap trace")
     }
 
@@ -269,6 +310,7 @@ impl Traced {
         unsafe { libc::killpg(self.pid(), libc::SIGKILL) };
     }
 
+    /// All that was said on stderr, by the child too.
     fn complaint(&mut self) -> String {
         let mut said = String::new();
         let mut stderr = self.child.stderr.take().expect("piped stderr");
@@ -279,9 +321,8 @@ impl Traced {
 
 impl Drop for Traced {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            self.end_what_is_left();
-            let _ = self.child.wait();
+        if !self.reaped {
+            self.reap();
         }
     }
 }
@@ -291,6 +332,16 @@ impl Drop for Traced {
 /// all of it before it looks at its traps.
 fn waits(traps: &str) -> String {
     format!("{traps}; echo ready; while :; do sleep 0.05; done")
+}
+
+/// `say TEXT`: one line of Pi's stream, a prompt.
+const SAYS: &str = r#"
+    say() { echo "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":\"$1\"}}"; }
+"#;
+
+/// Whether there is such a process. One that nobody has reaped counts.
+fn is_there(pid: libc::pid_t) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[test]
@@ -353,7 +404,7 @@ fn a_child_that_takes_its_time_to_stop_is_waited_for() {
 
 #[test]
 fn a_second_signal_ends_the_wait_for_a_child_that_does_not_stop() {
-    for options in [&[][..], &["--adapter", "pi"]] {
+    for options in [&[][..], &["--adapter", "pi"], &["--json"]] {
         let server = Server::new(Silent::Never);
         let mut traced = server.start(options, "trap '' INT; echo ready; echo $$; sleep 60");
         let child: libc::pid_t = traced.line().parse().expect("the pid of the child");
@@ -364,9 +415,10 @@ fn a_second_signal_ends_the_wait_for_a_child_that_does_not_stop() {
 
         traced.signal_the_group(libc::SIGINT);
         assert!(traced.over() < Duration::from_secs(5), "{options:?}");
-        assert_eq!(unsafe { libc::kill(child, 0) }, 0, "the child is let be");
+        assert!(is_there(child), "the child is let be");
         traced.end_what_is_left();
         let said = traced.complaint();
+        assert_eq!(said.lines().count(), 1, "{said}");
         assert!(said.contains(&format!("(pid {child})")), "{said}");
         let status = traced.status();
         assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
@@ -479,6 +531,142 @@ fn a_server_that_says_nothing_does_not_keep_trace() {
     }
 }
 
+/// Whoever told it to stop learns what runs on, whatever the server does.
+#[test]
+fn a_child_that_is_left_running_is_told_of_without_the_server() {
+    for silent in [Silent::AfterTheStart, Silent::FromTheBeginning] {
+        for json in [false, true] {
+            let server = Server::new(silent);
+            let options = ["--adapter", "pi", "--json"];
+            let mut traced = server.start(
+                &options[..if json { 3 } else { 2 }],
+                "trap '' TERM; echo ready; echo $$; exec sleep 60",
+            );
+            let child: libc::pid_t = traced.line().parse().expect("the pid of the child");
+            traced.signal(libc::SIGTERM);
+            std::thread::sleep(A_WHILE);
+            traced.signal(libc::SIGTERM);
+            // Told of before anything else, so before the third one.
+            std::thread::sleep(A_WHILE + Duration::from_secs(1));
+            traced.signal(libc::SIGTERM);
+            assert!(traced.over() < Duration::from_secs(2), "json: {json}");
+            assert!(is_there(child));
+            traced.end_what_is_left();
+            let said = traced.complaint();
+            assert_eq!(said.lines().count(), 1, "{said}");
+            assert!(said.contains(&format!("(pid {child})")), "{said}");
+            if json {
+                let said: serde_json::Value = serde_json::from_str(&said).expect("JSON");
+                assert_eq!(said["reported"], silent == Silent::AfterTheStart, "{said}");
+            }
+            let status = traced.status();
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        }
+    }
+}
+
+/// Nobody reads what `trace` says. That keeps neither the end of the session
+/// back nor `trace`.
+#[test]
+fn a_complaint_that_nobody_reads_does_not_keep_trace() {
+    let (unread, mut full) = std::io::pipe().expect("a pipe");
+    unsafe { libc::fcntl(full.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    for size in [4096, 1] {
+        while full.write(&[b' '; 4096][..size]).is_ok() {}
+    }
+    unsafe { libc::fcntl(full.as_raw_fd(), libc::F_SETFL, 0) };
+
+    let server = Server::new(Silent::Never);
+    let mut cmd = server.trace(&[], "trap '' TERM; echo ready; exec sleep 60");
+    cmd.stderr(full);
+    let traced = Traced::new(cmd).ready();
+    traced.signal(libc::SIGTERM);
+    std::thread::sleep(A_WHILE);
+    traced.signal(libc::SIGTERM);
+    assert_eq!(server.outcome(), SessionOutcome::Unknown);
+    let status = traced.status();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    drop(unread);
+}
+
+/// Time runs out for output that may still come, and not for what is read.
+#[test]
+fn what_the_child_said_last_is_told_by_a_slow_server_too() {
+    let server = Server::new(Silent::AtTheFirstEvent);
+    let last = "for i in 1 2 3 4 5; do say $i; sleep 0.05; done; exit 7";
+    let traced = server.start(
+        &["--adapter", "pi"],
+        &format!("{SAYS}{}", waits(&format!("trap '{last}' TERM"))),
+    );
+    traced.signal(libc::SIGTERM);
+    assert_eq!(traced.status().code(), Some(7));
+    assert_eq!(server.prompts(), ["1", "2", "3", "4", "5"]);
+    assert_eq!(server.outcome(), SessionOutcome::Failed);
+}
+
+/// The time that is left is for the end of the session too.
+#[test]
+fn what_the_child_leaves_behind_can_go_on_writing() {
+    let server = Server::new(Silent::Never);
+    let writes = "i=0; while :; do i=$((i+1)); say $i; done";
+    let mut cmd = server.trace(
+        &["--adapter", "pi"],
+        &format!(
+            "{SAYS} trap '' TERM; ({writes}) & {}",
+            waits("trap 'exit 7' TERM")
+        ),
+    );
+    cmd.stdout(Stdio::null());
+    let traced = Traced::new(cmd);
+    server.reported("some output", |report| {
+        matches!(report, AgentSessionReport::Event { .. }).then_some(())
+    });
+    traced.signal(libc::SIGTERM);
+    assert_eq!(traced.status().code(), Some(7));
+    assert!(server.has_an_end());
+}
+
+/// The time that runs out in a request does not change what `trace` says.
+#[test]
+fn a_server_that_says_nothing_does_not_change_how_trace_ends() {
+    // Told twice, so that it does not take all of its time.
+    let stop = |traced: &Traced| {
+        traced.signal(libc::SIGTERM);
+        std::thread::sleep(A_WHILE);
+        traced.signal(libc::SIGTERM);
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let server = Server::new(Silent::FromTheBeginning);
+        let script = waits("trap 'exit 0' TERM");
+        let mut cmd = server.trace(&["--adapter", "pi"], &script);
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        cmd.stdout(full.expect("open /dev/full"));
+        let mut traced = Traced::new(cmd);
+        let mut said = String::new();
+        let stderr = traced.child.stderr.take().expect("piped stderr");
+        BufReader::new(stderr).read_line(&mut said).expect("stderr");
+        assert!(said.contains("writing to stdout"), "{said}");
+        stop(&traced);
+        assert_eq!(traced.status().code(), Some(1));
+    }
+
+    let server = Server::new(Silent::FromTheBeginning);
+    let mut traced = server.start(
+        &["--adapter", "pi"],
+        "echo ready; echo $$; while :; do sleep 0.05; echo more; done",
+    );
+    let child: libc::pid_t = traced.line().parse().expect("the pid of the child");
+    traced.out = BufReader::new(Box::new(std::io::empty()));
+    while is_there(child) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop(&traced);
+    let status = traced.status();
+    assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
+}
+
 /// Something the child started can outlive it with its stdout open.
 #[test]
 fn what_the_child_leaves_behind_does_not_keep_a_trace_that_was_told_to_stop() {
@@ -491,6 +679,23 @@ fn what_the_child_leaves_behind_does_not_keep_a_trace_that_was_told_to_stop() {
     assert!(traced.over() < Duration::from_secs(5));
     assert_eq!(server.outcome(), SessionOutcome::Failed);
     assert_eq!(traced.status().code(), Some(7));
+}
+
+/// The same with a signal that comes only once the child has ended.
+#[test]
+fn what_the_child_leaves_behind_does_not_keep_a_trace_that_is_told_to_stop_later() {
+    let server = Server::new(Silent::Never);
+    let mut traced = server.start(
+        &["--adapter", "pi"],
+        "sleep 60 & echo ready; echo $$; exit 7",
+    );
+    let child: libc::pid_t = traced.line().parse().expect("the pid of the child");
+    while is_there(child) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    traced.signal(libc::SIGINT);
+    assert_eq!(traced.status().code(), Some(7));
+    assert!(server.has_an_end());
 }
 
 /// Without a signal it is all read, as long as that takes.
@@ -523,6 +728,33 @@ fn a_reader_that_is_gone_does_not_end_trace_before_the_child() {
     let (status, outcome) = gone(&format!("echo ready; {writes}"));
     assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
     assert_eq!(outcome, SessionOutcome::Cancelled);
+}
+
+/// With as much read as `trace` keeps for the server, which does not answer.
+#[test]
+fn a_child_hears_of_the_reader_that_is_gone_without_the_server() {
+    let server = Server::new(Silent::FromTheBeginning);
+    let mut cmd = server.trace(
+        &["--adapter", "pi"],
+        &format!("{SAYS} echo ready; echo $$; while read -r n; do say $n; done"),
+    );
+    cmd.stdin(Stdio::piped());
+    let mut traced = Traced::new(cmd).ready();
+    let child: libc::pid_t = traced.line().parse().expect("the pid of the child");
+    let mut stdin = traced.child.stdin.take().expect("piped stdin");
+    // `TRACE_EVENT_CHANNEL_CAPACITY`. Each is read by itself, since the next
+    // one is written only once it is out.
+    for n in 0..64 {
+        writeln!(stdin, "{n}").expect("ask for a line");
+        assert!(traced.line().contains(&format!("\"{n}\"")));
+    }
+    traced.out = BufReader::new(Box::new(std::io::empty()));
+    let from = Instant::now();
+    while is_there(child) {
+        assert!(from.elapsed() < Duration::from_secs(10), "it still writes");
+        let _ = writeln!(stdin, "more");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -558,9 +790,8 @@ fn a_command_that_could_not_be_started_leaves_signals_as_they_were() {
     cmd.args(["trace", "--workspace", &server.workspace, "--"])
         .arg(server.dir.path().join("no-such-program"));
     let traced = Traced::new(cmd);
-    // It is asking the server by now, which does not answer.
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(!traced.is_over());
+    // It asks the server, which does not answer, only once there is no child.
+    server.saw("the attempt", |seen| seen.greeted.then_some(()));
     traced.signal(libc::SIGTERM);
     assert!(traced.over() < Duration::from_secs(1));
     let status = traced.status();

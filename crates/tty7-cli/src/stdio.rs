@@ -69,6 +69,25 @@ pub fn complain(message: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
+/// Whether [`complain`] would not have to wait for somebody to read.
+#[cfg(unix)]
+pub fn can_complain() -> bool {
+    let mut stderr = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one structure, which outlives the call. An error counts as ready,
+    // since the write then fails at once.
+    unsafe { libc::poll(&mut stderr, 1, 0) > 0 }
+}
+
+/// Not known there.
+#[cfg(not(unix))]
+pub fn can_complain() -> bool {
+    false
+}
+
 /// Write to stdout, leaving quietly if the reader has hung up.
 ///
 /// Exiting from this depth is deliberate — it is what the signal does on Unix,

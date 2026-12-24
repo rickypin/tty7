@@ -1289,12 +1289,16 @@ Behavior:
   ignored. One that a process sent is passed on to the child; one that the
   terminal sent, for Ctrl-C, has reached the child already. `trace` then waits
   for the child as long as it takes, reports `End`, and exits as above.
-  - A further signal, a second or more after the first, ends the wait: if the
-    child has not ended a second later, `trace` says so on stderr, reports `End`
-    with `unknown`, and leaves the child running.
-  - Once the child has ended, a `trace` that got a signal takes five seconds at
-    most for its last reports, also if the server does not answer, and reads the
-    child's stdout for one second more if something else still holds it open.
+  - A further signal, a second or more after the first, ends the wait. The child
+    gets it too, and has one more second to end. If it does not, `trace` says so
+    on stderr, before anything else (not with both `--json` and `--quiet`),
+    reports `End` with `unknown`, and leaves the child running.
+  - After that, or once the child has ended, a `trace` that got a signal takes
+    five seconds at most for its last reports, also if the server does not
+    answer. Of the stdout of a child that has ended it reports all that is there
+    already, for three of these seconds at most, and waits one second for more
+    if something else still holds it open.
+  - The exit is the same whether `trace` finishes or its time runs out.
   - A process that signals the whole process group reaches the child twice.
 - On Windows, Ctrl-C ends `trace` at once, and `End` is not reported.
 - With an adapter, a reader of `trace`'s stdout that goes away (`| head -1`)
