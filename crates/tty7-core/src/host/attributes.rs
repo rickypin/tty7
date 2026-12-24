@@ -462,10 +462,11 @@ mod tests {
         assert!(alike());
 
         if let Some(gid) = another_group(&a) {
-            let own = std::fs::metadata(&b).unwrap().gid();
             std::os::unix::fs::chown(&b, None, Some(gid)).unwrap();
             assert!(!alike(), "the group");
-            std::os::unix::fs::chown(&b, None, Some(own)).unwrap();
+            // Not back to what it was: on macOS a file gets the group of its
+            // directory, which can be one that we are not in.
+            std::os::unix::fs::chown(&a, None, Some(gid)).unwrap();
             assert!(alike());
         }
 
@@ -502,6 +503,8 @@ mod tests {
         assert_eq!(attributes(&path).contains_key(NOTE), marked);
     }
 
+    /// Not on macOS, where a pipe takes attributes like any other file.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_file_that_did_not_get_an_attribute_is_never_opened_to_others() {
         use std::os::unix::ffi::OsStrExt as _;
