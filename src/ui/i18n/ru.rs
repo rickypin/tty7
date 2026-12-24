@@ -1514,7 +1514,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspEditNothingChanged => "Ничего не изменено.",
         L10nKey::LspEditChangedFiles => "Изменены: {files}",
         L10nKey::LspEditUnchangedFiles => "Не изменены: {files}",
-        L10nKey::LspEditFileChanged => "{path}: файл изменился после запроса.",
+        L10nKey::LspEditFileChanged => "{path}: файл мог измениться после запроса.",
         L10nKey::LspEditMismatch => {
             "{path}: содержимое не то, на которое рассчитывал языковой сервер. Откройте файл и повторите попытку."
         }

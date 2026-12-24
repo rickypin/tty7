@@ -296,11 +296,11 @@ impl Tty7App {
             .word_range(offset)
             .map(|r| text.slice(r).to_string())
             .unwrap_or_default();
-        // Every open buffer as the server sees it now, and the time: the answer
+        // Every open file as the server sees it now, and the time: the answer
         // is applied only if nothing it touches has changed by then.
         let baseline = Baseline {
             old_name: Some(old_name.clone()),
-            ..LspStore::snapshot(cx)
+            ..LspStore::snapshot(&doc.client, cx)
         };
         let request = doc
             .client

@@ -70,6 +70,23 @@ fn a_workspace_edit_is_grouped_by_file_from_either_shape() {
     ];
     let files = operations(ops.clone()).unwrap();
     assert_eq!(files.len(), 1, "edits to one file are merged");
+    let versions = |a, b| {
+        let mut ops = ops.clone();
+        for (op, version) in ops.iter_mut().zip([a, b]) {
+            let DocumentChangeOperation::Edit(edit) = op else {
+                unreachable!()
+            };
+            edit.text_document.version = version;
+        }
+        operations(ops).map(|files| files[0].1)
+    };
+    assert!(matches!(versions(None, Some(2)), Ok(Some(2))));
+    assert!(matches!(versions(Some(2), None), Ok(Some(2))));
+    assert!(matches!(versions(Some(2), Some(2)), Ok(Some(2))));
+    assert!(
+        matches!(versions(Some(2), Some(1)), Err(Refusal::Mismatch(_))),
+        "they are for two texts"
+    );
     ops.insert(
         1,
         DocumentChangeOperation::Op(ResourceOp::Create(lsp_types::CreateFile {
@@ -303,8 +320,12 @@ mod harness {
 
         /// Answers the request `asked`, one of [`Self::next`].
         pub(super) fn answer(&mut self, asked: &Value, result: Value) {
+            self.respond(asked, Ok(result));
+        }
+
+        pub(super) fn respond(&mut self, asked: &Value, result: Result<Value, ResponseError>) {
             use std::io::Write as _;
-            let answer = crate::ui::lsp::rpc::response(asked["id"].clone(), Ok(result));
+            let answer = crate::ui::lsp::rpc::response(asked["id"].clone(), result);
             self.to_client
                 .write_all(&crate::ui::lsp::rpc::encode(&answer))
                 .unwrap();
@@ -357,6 +378,17 @@ mod harness {
             name: "rust-analyzer",
             root: test_path("/tmp/tty7-lsp-test"),
         }
+    }
+
+    pub(super) fn client(cx: &mut TestAppContext) -> Arc<LspClient> {
+        cx.update(|cx| cx.global::<LspStore>().servers[&key()].client.clone())
+            .unwrap()
+    }
+
+    /// What a request to the server that goes out now is measured against.
+    pub(super) fn snapshot(cx: &mut TestAppContext) -> Baseline {
+        let client = client(cx);
+        cx.update(|cx| LspStore::snapshot(&client, cx))
     }
 
     /// Opens `owner`'s text as the document at `path` with a new server.
@@ -509,7 +541,7 @@ async fn a_workspace_edit_for_a_changed_buffer_is_not_applied(cx: &mut gpui::Tes
         apply_workspace_edit(edit, Encoding::Utf16, baseline, cx)
     };
 
-    let baseline = cx.update(|cx| LspStore::snapshot(cx));
+    let baseline = harness::snapshot(cx);
     // Typed in after the request went out.
     s.window
         .update(cx, |state, window, cx| {
@@ -523,7 +555,8 @@ async fn a_workspace_edit_for_a_changed_buffer_is_not_applied(cx: &mut gpui::Tes
         "fn foo() { typed }\n"
     );
 
-    let baseline = cx.update(|cx| LspStore::snapshot(cx));
+    cx.update(|cx| LspStore::update(cx, |store, cx| store.flush_from_owner(&s.path, cx)));
+    let baseline = harness::snapshot(cx);
     let outcome = cx.update(|cx| rename(cx, baseline)).await;
     assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
     assert_eq!(
@@ -671,7 +704,7 @@ mod closed_files {
         let a = p.file("a.rs", "\u{feff}fn foo() {}\r\n");
         let b = p.file("b.rs", "fn foo() {}\n");
         age();
-        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let baseline = harness::snapshot(cx);
         let outcome = rename(&[&a, &p.s.path, &b], baseline, cx).await;
         assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
         assert_eq!(read(&a), "\u{feff}fn bar() {}\r\n");
@@ -696,7 +729,7 @@ mod closed_files {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         age();
 
-        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let baseline = harness::snapshot(cx);
         // The server knows one file by two names.
         let outcome = rename(&[&script, &shared, &link, &real], baseline, cx).await;
         assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
@@ -726,7 +759,7 @@ mod closed_files {
 
         // Written after the request went out, with the old name still in place.
         age();
-        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let baseline = harness::snapshot(cx);
         p.file("bad.rs", "fn foo() { agent }\n");
         let outcome = rename(&files, baseline, cx).await;
         assert!(
@@ -739,7 +772,7 @@ mod closed_files {
         // Written before, and the server had not noticed.
         p.file("bad.rs", "// agent\nfn foo() {}\n");
         age();
-        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let baseline = harness::snapshot(cx);
         let outcome = rename(&files, baseline, cx).await;
         assert!(
             matches!(&outcome, Outcome::Refused(Refusal::Mismatch(f)) if *f == real_bad),
@@ -754,7 +787,7 @@ mod closed_files {
         permissions.set_readonly(true);
         std::fs::set_permissions(&bad, permissions).unwrap();
         age();
-        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let baseline = harness::snapshot(cx);
         let outcome = rename(&files, baseline, cx).await;
         assert!(
             matches!(&outcome, Outcome::Refused(Refusal::Io(f, _)) if *f == real_bad),
@@ -767,7 +800,7 @@ mod closed_files {
         let latin = p.dir.path().join("latin.rs");
         std::fs::write(&latin, b"fn foo() {} // caf\xe9\n").unwrap();
         age();
-        let baseline = cx.update(|cx| LspStore::snapshot(cx));
+        let baseline = harness::snapshot(cx);
         let outcome = rename(&[&good, &latin], baseline, cx).await;
         assert!(
             matches!(&outcome, Outcome::Refused(Refusal::NotUtf8(_))),
@@ -866,6 +899,11 @@ mod closed_files {
 
     /// The server asks for `edit` itself; what it is answered.
     fn applied(p: &mut Project, edit: WorkspaceEdit, cx: &mut TestAppContext) -> Value {
+        ask(edit, cx);
+        answered(p, cx)
+    }
+
+    fn ask(edit: WorkspaceEdit, cx: &mut TestAppContext) {
         let request = ServerEvent::Request {
             id: json!(7),
             method: "workspace/applyEdit".into(),
@@ -876,6 +914,9 @@ mod closed_files {
                 store.handle_event(&harness::key(), 1, request, cx)
             })
         });
+    }
+
+    fn answered(p: &mut Project, cx: &mut TestAppContext) -> Value {
         let answered = std::thread::scope(|scope| {
             let server = &mut p.s.server;
             let answer = scope.spawn(move || {
@@ -942,6 +983,103 @@ mod closed_files {
         assert_eq!(p.open_text(cx), text.to_string());
         assert_eq!(applied(&mut p, version(1), cx)["applied"], true);
         assert_eq!(p.open_text(cx), "fn bar() {}\n// typed\n");
+    }
+
+    /// The same for an answer to a request, whether or not it says which
+    /// version it is for.
+    #[gpui::test]
+    async fn an_answer_for_an_older_text_of_an_open_file_is_not_applied(cx: &mut TestAppContext) {
+        let p = Project::new(cx);
+        let open = p.s.path.clone();
+        let renamed = async |version, baseline, cx: &mut TestAppContext| {
+            let mut edit = renaming(&[&open]);
+            let Some(DocumentChanges::Edits(edits)) = &mut edit.document_changes else {
+                unreachable!()
+            };
+            edits[0].text_document.version = version;
+            cx.update(|cx| apply_workspace_edit(edit, Encoding::Utf16, baseline, cx))
+                .await
+        };
+
+        // The request goes out before the last change has been sent.
+        let text = Rope::from("fn foo() {}\n// typed\n");
+        p.s.window
+            .update(cx, |state, window, cx| {
+                state.set_value(text.to_string(), window, cx)
+            })
+            .unwrap();
+        let baseline = harness::snapshot(cx);
+        cx.update(|cx| LspStore::update(cx, |store, _| store.flush_text(&open, &text)));
+        let outcome = renamed(None, baseline, cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Changed(f)) if *f == open),
+            "{outcome:?}"
+        );
+        assert_eq!(p.open_text(cx), text.to_string());
+
+        let baseline = harness::snapshot(cx);
+        let outcome = renamed(Some(0), baseline, cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Changed(f)) if *f == open),
+            "{outcome:?}"
+        );
+        assert_eq!(p.open_text(cx), text.to_string());
+
+        // gopls puts 0 for what it does not have open itself.
+        let own = cx.update(|cx| {
+            let doc = cx.global_mut::<LspStore>().docs.get_mut(&open).unwrap();
+            let other = ServerKey {
+                name: "gopls",
+                ..harness::key()
+            };
+            std::mem::replace(&mut doc.server, other)
+        });
+        let baseline = harness::snapshot(cx);
+        cx.update(|cx| {
+            let doc = cx.global_mut::<LspStore>().docs.get_mut(&open).unwrap();
+            doc.server = own;
+        });
+        let outcome = renamed(Some(0), baseline, cx).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(p.open_text(cx), "fn bar() {}\n// typed\n");
+    }
+
+    /// It is not taken for a closed file then, with what is on disk in place of
+    /// what the server was sent.
+    #[gpui::test]
+    fn an_edit_is_not_made_to_a_file_that_was_closed_since(cx: &mut TestAppContext) {
+        let mut p = Project::new(cx);
+        let path = p.file("open.rs", "fn foo() {}\n").canonicalize().unwrap();
+        p.s.server = harness::serve(&p.s.owner, p.s.window.into(), &path, cx);
+        age();
+        ask(renaming(&[&path]), cx);
+        cx.update(|cx| LspStore::update(cx, |store, cx| store.close_doc(&path, cx)));
+        assert_eq!(answered(&mut p, cx)["applied"], false);
+        assert_eq!(read(&path), "fn foo() {}\n");
+    }
+
+    #[test]
+    fn edits_to_one_file_under_two_names_have_to_be_for_one_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.rs");
+        std::fs::write(&file, "fn foo() {}\n").unwrap();
+        let again = dir
+            .path()
+            .join(".")
+            .join("..")
+            .join(dir.path().file_name().unwrap());
+        let again = again.join("file.rs");
+        let targets = |a, b| {
+            let edits = |path: &Path| workspace_edit_files(renaming(&[path])).unwrap().remove(0).2;
+            let one = (path_to_uri(&file).unwrap(), a, edits(&file));
+            let other = (path_to_uri(&again).unwrap(), b, edits(&file));
+            apply::targets(vec![one, other], &Default::default())
+        };
+        assert_eq!(targets(Some(1), None).unwrap().len(), 1);
+        assert!(matches!(
+            targets(Some(1), Some(2)),
+            Err(Refusal::Mismatch(_))
+        ));
     }
 
     /// typescript-language-server makes the file it moves code to, empty, and
@@ -1060,6 +1198,38 @@ mod closed_files {
             assert_eq!(p.noticed(cx), 1);
         }
         assert_eq!(read(&closed), "fn bar() { agent }\n");
+    }
+
+    /// What the server asks for once it has answered the command is not
+    /// measured against that menu any more.
+    #[gpui::test]
+    fn a_command_that_was_answered_is_over(cx: &mut TestAppContext) {
+        let mut p = Project::new(cx);
+        let closed = p.file("closed.rs", "fn fob() {}\n");
+        let fix = json!({ "title": "Fix", "command": { "title": "Fix", "command": "fix" } });
+        for result in [Ok(Value::Null), Err(ResponseError::method_not_found("fix"))] {
+            let done = pick(&mut p, fix.clone(), || {}, cx);
+            cx.run_until_parked();
+            let asked = p.s.server.next();
+            p.s.server.respond(&asked, result);
+            wait(cx, |_| done.get().then_some(()));
+            p.file("closed.rs", "fn foo() {}\n");
+            age();
+            let answer = applied(&mut p, renaming(&[&closed]), cx);
+            assert_eq!(answer, json!({ "applied": true }));
+            assert_eq!(read(&closed), "fn bar() {}\n");
+        }
+
+        // Another one has gone out by the time the first is answered.
+        let done = pick(&mut p, fix, || {}, cx);
+        cx.run_until_parked();
+        let asked = p.s.server.next();
+        let (client, newer) = (harness::client(cx), SystemTime::now());
+        cx.update(|cx| LspStore::command_goes_out(&client, newer, cx));
+        p.s.server.answer(&asked, Value::Null);
+        wait(cx, |_| done.get().then_some(()));
+        let server = |cx: &App| cx.global::<LspStore>().servers[&harness::key()].command_asked;
+        assert_eq!(cx.update(|cx| server(cx)), Some(newer));
     }
 
     /// F2 in the real editor: the name that was under the cursor is what has to

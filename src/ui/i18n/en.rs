@@ -1397,7 +1397,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspEditNothingChanged => "Nothing was changed.",
         L10nKey::LspEditChangedFiles => "Changed: {files}",
         L10nKey::LspEditUnchangedFiles => "Not changed: {files}",
-        L10nKey::LspEditFileChanged => "{path} has changed since this was asked for.",
+        L10nKey::LspEditFileChanged => "{path} may have changed since this was asked for.",
         L10nKey::LspEditMismatch => {
             "{path} is not what the language server took it for. Open it and try again."
         }

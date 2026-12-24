@@ -1461,7 +1461,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspEditNothingChanged => "何も変更していません。",
         L10nKey::LspEditChangedFiles => "変更済み: {files}",
         L10nKey::LspEditUnchangedFiles => "未変更: {files}",
-        L10nKey::LspEditFileChanged => "{path} はリクエストの後に変更されています。",
+        L10nKey::LspEditFileChanged => "{path} はリクエストの後に変更された可能性があります。",
         L10nKey::LspEditMismatch => {
             "{path} の内容が言語サーバーの想定と異なります。ファイルを開いてからやり直してください。"
         }

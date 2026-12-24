@@ -26,6 +26,7 @@ use lsp_types::{
 
 use super::apply::{self, Baseline, Outcome};
 use super::convert::{self, Encoding};
+use super::rpc::ResponseError;
 use super::{DocContext, Freshen, LspStore};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t};
@@ -455,7 +456,7 @@ impl CodeActionProvider for LspProvider {
         if doc.caps.code_action_provider.is_none() {
             return not_available();
         }
-        *self.actions_baseline.borrow_mut() = Some(LspStore::snapshot(cx));
+        *self.actions_baseline.borrow_mut() = Some(LspStore::snapshot(&doc.client, cx));
         let lsp_range = convert::offsets_to_lsp_range(&text, range, doc.encoding);
         // The diagnostics the range touches, which is what turns a server's
         // quick fixes on.
@@ -524,11 +525,7 @@ impl CodeActionProvider for LspProvider {
             .actions_baseline
             .borrow_mut()
             .take()
-            .unwrap_or(Baseline {
-                texts: Some(Default::default()),
-                asked: std::time::UNIX_EPOCH,
-                old_name: None,
-            });
+            .unwrap_or_else(Baseline::nothing_known);
         let asked = baseline.asked;
         let client = doc.client.clone();
         let (encoding, root) = (doc.encoding, doc.root.clone());
@@ -558,7 +555,7 @@ impl CodeActionProvider for LspProvider {
             if let Some(command) = action.command {
                 gpui::AsyncApp::update(cx, |cx| LspStore::command_goes_out(&client, asked, cx));
                 // Whatever this changes comes back as `workspace/applyEdit`.
-                client
+                let answer = client
                     .request::<lsp_types::request::ExecuteCommand>(
                         lsp_types::ExecuteCommandParams {
                             command: command.command,
@@ -566,7 +563,16 @@ impl CodeActionProvider for LspProvider {
                             work_done_progress_params: Default::default(),
                         },
                     )
-                    .await?;
+                    .await;
+                // One that has only not answered in time can still be at it.
+                let answered = match &answer {
+                    Ok(_) => true,
+                    Err(e) => e.is::<ResponseError>(),
+                };
+                if answered {
+                    gpui::AsyncApp::update(cx, |cx| LspStore::command_answered(&client, asked, cx));
+                }
+                answer?;
             }
             Ok(())
         })

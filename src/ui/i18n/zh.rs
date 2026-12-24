@@ -1305,7 +1305,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspEditNothingChanged => "没有改动任何文件。",
         L10nKey::LspEditChangedFiles => "已改：{files}",
         L10nKey::LspEditUnchangedFiles => "未改：{files}",
-        L10nKey::LspEditFileChanged => "{path} 在发出请求之后被改过。",
+        L10nKey::LspEditFileChanged => "{path} 在发出请求之后可能被改过。",
         L10nKey::LspEditMismatch => "{path} 的内容和语言服务器以为的不一样。请打开它再试一次。",
         L10nKey::LspEditFileOperation => {
             "这次改动还要创建、重命名或删除文件，tty7 不替语言服务器做这些。"

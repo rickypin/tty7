@@ -105,10 +105,17 @@ struct Server {
     encoding: Encoding,
     crashes: Vec<Instant>,
     idle_seq: u64,
-    /// When the menu was filled that the last command came from: the server
-    /// may have worked out then what that command asks to have edited.
+    /// When the menu was filled that the command it is at work on came from: it
+    /// may have worked out then what it asks to have edited. `None` once it has
+    /// answered the command.
     command_asked: Option<SystemTime>,
     _tasks: Vec<gpui::Task<()>>,
+}
+
+impl Server {
+    fn is_behind(&self, client: &Arc<LspClient>) -> bool {
+        self.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, client))
+    }
 }
 
 struct Doc {
@@ -943,11 +950,10 @@ impl LspStore {
                         match serde_json::from_value::<lsp_types::ApplyWorkspaceEditParams>(params)
                         {
                             Ok(params) => {
-                                let baseline = Baseline {
-                                    texts: None,
-                                    asked: server.command_asked.unwrap_or_else(SystemTime::now),
-                                    old_name: None,
-                                };
+                                let mut baseline = self.baseline(&client, cx);
+                                if let Some(asked) = server.command_asked {
+                                    baseline.asked = asked;
+                                }
                                 let applying = apply_workspace_edit(
                                     params.edit,
                                     server.encoding,
@@ -1345,17 +1351,13 @@ async fn apply_files(
     cx: &mut AsyncApp,
 ) -> Result<Outcome, Refusal> {
     let files = workspace_edit_files(edit)?;
-    let docs = cx.update(|cx| {
-        cx.try_global::<LspStore>()
-            .map(|store| store.docs.keys().cloned().collect())
-            .unwrap_or_default()
-    });
+    let docs = baseline.texts.keys().cloned().collect();
     let targets = on_disk(move || apply::targets(files, &docs)).await??;
     let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
 
     let texts = cx.update(|cx| {
         let texts = LspStore::texts_of(&paths, cx);
-        match stale_target(&targets, &texts, &baseline, cx) {
+        match stale_target(&targets, &texts, &baseline) {
             Some(path) => Err(Refusal::Changed(path)),
             None => Ok(texts),
         }
@@ -1481,18 +1483,42 @@ pub(crate) fn first_stale(
 }
 
 impl LspStore {
-    /// How things are right now, for the answer to a request that goes out
-    /// next to be measured against.
-    pub(crate) fn snapshot(cx: &App) -> Baseline {
-        let paths: Vec<PathBuf> = cx
-            .try_global::<LspStore>()
-            .map(|store| store.docs.keys().cloned().collect())
-            .unwrap_or_default();
-        Baseline {
-            texts: Some(Self::texts_of(&paths, cx)),
-            asked: SystemTime::now(),
-            old_name: None,
+    /// How things are right now, for the answer to a request that goes out next
+    /// to the server behind `client` to be measured against.
+    pub(crate) fn snapshot(client: &Arc<LspClient>, cx: &App) -> Baseline {
+        match cx.try_global::<LspStore>() {
+            Some(store) => store.baseline(client, cx),
+            None => Baseline::nothing_known(),
         }
+    }
+
+    /// A buffer that has changed in the last moment may hold what the server has
+    /// not been sent yet. It is the text it has that counts: the buffer is then
+    /// one that changed since.
+    fn baseline(&self, client: &Arc<LspClient>, cx: &App) -> Baseline {
+        let mut baseline = Baseline {
+            asked: SystemTime::now(),
+            ..Baseline::nothing_known()
+        };
+        for (path, doc) in &self.docs {
+            let Some(owner) = doc.owner.upgrade() else {
+                continue;
+            };
+            let its_own = self
+                .servers
+                .get(&doc.server)
+                .is_some_and(|server| server.is_behind(client));
+            let text = if its_own {
+                baseline.versions.insert(path.clone(), doc.version);
+                doc.sent.clone()
+            } else {
+                Some(owner.read(cx).text().clone())
+            };
+            if let Some(text) = text {
+                baseline.texts.insert(path.clone(), text);
+            }
+        }
+        baseline
     }
 
     /// What those of `paths` that are open hold in their buffers.
@@ -1521,46 +1547,44 @@ impl LspStore {
     /// The server behind `client` is about to be sent a command from a menu
     /// filled at `asked`. What it changes comes back as `workspace/applyEdit`.
     pub(crate) fn command_goes_out(client: &Arc<LspClient>, asked: SystemTime, cx: &mut App) {
-        let server = try_store_mut(cx).and_then(|store| {
-            store
-                .servers
-                .values_mut()
-                .find(|s| s.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)))
-        });
-        if let Some(server) = server {
+        if let Some(server) = Self::server_behind(client, cx) {
             server.command_asked = Some(asked);
         }
     }
+
+    /// It has answered that command: what it asks for from now on is not part
+    /// of it, unless another one has gone out since.
+    pub(crate) fn command_answered(client: &Arc<LspClient>, asked: SystemTime, cx: &mut App) {
+        if let Some(server) = Self::server_behind(client, cx) {
+            server.command_asked.take_if(|current| *current == asked);
+        }
+    }
+
+    fn server_behind<'a>(client: &Arc<LspClient>, cx: &'a mut App) -> Option<&'a mut Server> {
+        let mut servers = try_store_mut(cx)?.servers.values_mut();
+        servers.find(|server| server.is_behind(client))
+    }
 }
 
-/// The first open file among `targets` whose buffer does not hold what
-/// `baseline` says, `now` being what they hold.
-///
-/// Without texts to compare with, what the server last heard has to be what the
-/// buffer holds, and the version it gave, if any, the one it was told then: an
-/// edit it sent before the last change got to it is for an older text. A closed
-/// file's version says nothing, and gopls puts 0 there.
+/// The first open file among `targets` that is not as the server took it to be
+/// at `baseline`, `now` being what the buffers hold: another text, opened or
+/// closed since, or an edit for another version of it.
 fn stale_target(
     targets: &[Target],
     now: &HashMap<PathBuf, Rope>,
     baseline: &Baseline,
-    cx: &App,
 ) -> Option<PathBuf> {
-    let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
-    if let Some(texts) = &baseline.texts {
-        return first_stale(&paths, now, texts);
+    let other_version = targets.iter().find(|target| {
+        let ours = baseline.versions.get(&target.path);
+        target
+            .version
+            .is_some_and(|theirs| ours.is_some_and(|ours| *ours != theirs))
+    });
+    if let Some(target) = other_version {
+        return Some(target.path.clone());
     }
-    let store = cx.try_global::<LspStore>()?;
-    let heard = targets
-        .iter()
-        .filter(|t| now.contains_key(&t.path))
-        .filter_map(|t| {
-            let doc = store.docs.get(&t.path)?;
-            let current = !doc.dirty && t.version.is_none_or(|v| v == doc.version);
-            Some((t.path.clone(), doc.sent.clone().filter(|_| current)?))
-        })
-        .collect();
-    first_stale(&paths, now, &heard)
+    let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+    first_stale(&paths, now, &baseline.texts)
 }
 
 /// A workspace edit's text edits, file by file, with the version of the
@@ -1571,12 +1595,17 @@ pub(crate) fn workspace_edit_files(
 ) -> Result<Vec<(Uri, Option<i32>, Vec<lsp_types::TextEdit>)>, Refusal> {
     use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf, TextDocumentEdit};
     let mut out: Vec<(Uri, Option<i32>, Vec<lsp_types::TextEdit>)> = Vec::new();
-    let mut push = |uri: Uri, version: Option<i32>, edits: Vec<lsp_types::TextEdit>| match out
-        .iter_mut()
-        .find(|(u, ..)| *u == uri)
-    {
-        Some((_, _, existing)) => existing.extend(edits),
-        None => out.push((uri, version, edits)),
+    let mut push = |uri: Uri, version: Option<i32>, edits: Vec<lsp_types::TextEdit>| {
+        let Some((_, same, existing)) = out.iter_mut().find(|(u, ..)| *u == uri) else {
+            out.push((uri, version, edits));
+            return Ok(());
+        };
+        if !apply::same_version(same, version) {
+            let path = uri_to_path(&uri).unwrap_or_else(|| uri.as_str().into());
+            return Err(Refusal::Mismatch(path));
+        }
+        existing.extend(edits);
+        Ok(())
     };
     let mut push_document = |e: TextDocumentEdit| {
         let edits = e.edits.into_iter().map(|e| match e {
@@ -1587,14 +1616,14 @@ pub(crate) fn workspace_edit_files(
             e.text_document.uri,
             e.text_document.version,
             edits.collect(),
-        );
+        )
     };
     match edit.document_changes {
-        Some(DocumentChanges::Edits(edits)) => edits.into_iter().for_each(push_document),
+        Some(DocumentChanges::Edits(edits)) => edits.into_iter().try_for_each(push_document)?,
         Some(DocumentChanges::Operations(ops)) => {
             for op in ops {
                 match op {
-                    DocumentChangeOperation::Edit(e) => push_document(e),
+                    DocumentChangeOperation::Edit(e) => push_document(e)?,
                     DocumentChangeOperation::Op(_) => return Err(Refusal::FileOperation),
                 }
             }
@@ -1603,7 +1632,7 @@ pub(crate) fn workspace_edit_files(
             let mut changes: Vec<_> = edit.changes.unwrap_or_default().into_iter().collect();
             changes.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
             for (uri, edits) in changes {
-                push(uri, None, edits);
+                push(uri, None, edits)?;
             }
         }
     }

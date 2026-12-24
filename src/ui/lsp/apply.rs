@@ -28,14 +28,28 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 /// How things were when the request went out that an edit is the answer to.
 pub(crate) struct Baseline {
-    /// What every open document held ([`super::LspStore::snapshot`]). `None`
-    /// for an edit the server asks for itself: the text it last heard is the
-    /// measure then.
-    pub(crate) texts: Option<HashMap<PathBuf, Rope>>,
+    /// What the server took every open document to hold: the text it was last
+    /// sent, or what the buffer held if it is not a document of this server.
+    pub(crate) texts: HashMap<PathBuf, Rope>,
+    /// The versions this server had been told, of its own documents. What it
+    /// gives for others says nothing: gopls puts 0 there.
+    pub(crate) versions: HashMap<PathBuf, i32>,
     /// When that was: a file that is not open must not have been written since.
     pub(crate) asked: SystemTime,
     /// For a rename, the name that is replaced.
     pub(crate) old_name: Option<String>,
+}
+
+impl Baseline {
+    /// With nothing to vouch for any file, every edit is refused.
+    pub(crate) fn nothing_known() -> Self {
+        Self {
+            texts: HashMap::new(),
+            versions: HashMap::new(),
+            asked: SystemTime::UNIX_EPOCH,
+            old_name: None,
+        }
+    }
 }
 
 /// What became of an edit.
@@ -158,7 +172,7 @@ pub(super) struct Target {
     pub(super) edits: Vec<TextEdit>,
 }
 
-/// The files of an edit, each once, under the path its buffer has if it is one
+/// The files of an edit, each once, under the path its buffer had if it is one
 /// of `open`, and otherwise the real one: a write through a symlink would not
 /// go by the same rules as the editor's, which opens the file behind it.
 pub(super) fn targets(
@@ -178,18 +192,30 @@ pub(super) fn targets(
         {
             path = real;
         }
-        match out.iter_mut().find(|t| t.path == path) {
-            // A server that knows a file by two names edits it under both.
-            Some(same) if same.edits == edits => {}
-            Some(same) => same.edits.extend(edits),
-            None => out.push(Target {
+        let Some(same) = out.iter_mut().find(|t| t.path == path) else {
+            out.push(Target {
                 path,
                 version,
                 edits,
-            }),
+            });
+            continue;
+        };
+        if !same_version(&mut same.version, version) {
+            return Err(Refusal::Mismatch(path));
+        }
+        // A server that knows a file by two names edits it under both.
+        if same.edits != edits {
+            same.edits.extend(edits);
         }
     }
     Ok(out)
+}
+
+/// Whether two lots of edits to one file can be for one text: not if both give
+/// a version of it and they differ. `version` is then the one either gave.
+pub(super) fn same_version(version: &mut Option<i32>, other: Option<i32>) -> bool {
+    *version = version.or(other);
+    other.is_none_or(|other| *version == Some(other))
 }
 
 /// A closed file whose edit fits it.
@@ -399,7 +425,7 @@ mod tests {
             fix("a\r\nb\n", &import).as_deref(),
             Some("use x;\na\r\nb\n")
         );
-        let whole = [edit((0, 0), (9, 0), "\u{feff}A\r\nB\n")];
+        let whole = [edit((0, 0), (3, 0), "\u{feff}A\r\nB\n")];
         assert_eq!(
             fix("\u{feff}a\r\nb\n", &whole).as_deref(),
             Some("\u{feff}A\r\nB\n")

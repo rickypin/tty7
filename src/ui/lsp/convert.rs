@@ -176,7 +176,8 @@ pub(crate) fn edits_to_editor(rope: &Rope, edits: &[TextEdit], enc: Encoding) ->
 /// Where each of `edits` goes in `text`, a file with no buffer open, in the
 /// order they come there. `None` unless every one names a place `text` has: a
 /// line past the last, a column past the end of its line or half way into a
-/// character, and edits that overlap mean the server had another text.
+/// character, and edits that overlap mean the server had another text. An edit
+/// of the whole file may end at the line after the last.
 ///
 /// `bom_columns` is what the server counts on the first line for a byte order
 /// mark that `text` comes without.
@@ -208,9 +209,11 @@ pub(crate) fn locate_edits<'a>(
     let mut located = Vec::with_capacity(edits.len());
     for edit in edits {
         let (start, end) = (edit.range.start, edit.range.end);
-        // The usual way to replace a whole document is to end somewhere past
-        // it, which leaves no doubt about where.
-        let whole = start == Position::new(0, 0) && end.line as usize >= starts.len();
+        // One that replaces a whole document often ends at the start of the line
+        // after its last, whether or not that has a line break, or at a line no
+        // file has. Any other end past the last line is that of a longer file.
+        let after = Position::new(starts.len() as u32, 0);
+        let whole = start == Position::new(0, 0) && (end == after || end.line >= i32::MAX as u32);
         let range = if whole {
             0..text.len()
         } else {
@@ -472,8 +475,15 @@ mod tests {
         );
         // Between the two halves of a line break is the end of the line.
         assert_eq!(fits(&[edit(0, 3, 0, 5, "")]).as_deref(), Some("a🎉\r\nc"));
-        // All of it, however far the end is off.
-        assert_eq!(fits(&[edit(0, 0, 99, 0, "x")]).as_deref(), Some("x"));
+        // All of it, and what was the start of a longer file.
+        for (line, col) in [(2, 0), (i32::MAX as u32, 0), (u32::MAX, u32::MAX)] {
+            let whole = fits(&[edit(0, 0, line, col, "x")]);
+            assert_eq!(whole.as_deref(), Some("x"), "{line}:{col}");
+        }
+        for (line, col) in [(2, 1), (3, 0), (99, 0)] {
+            let start = fits(&[edit(0, 0, line, col, "x")]);
+            assert_eq!(start, None, "{line}:{col}");
+        }
     }
 
     #[test]
