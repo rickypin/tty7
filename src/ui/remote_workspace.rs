@@ -675,7 +675,7 @@ impl Tty7App {
             // Server button, which is the one thing that could have fixed it.
             remote_connect::clear_install_progress(host_id);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_connect(result, window, cx)
+                this.connect_came_back(host_id, result, window, cx)
             });
         })
         .detach();
@@ -706,6 +706,20 @@ impl Tty7App {
             }
         })
         .detach();
+    }
+
+    /// The window may be connecting to another machine by the time an attempt
+    /// ends, and the result says nothing about that one.
+    fn connect_came_back(
+        &mut self,
+        host: HostId,
+        result: Result<remote_connect::Connected, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connecting_to(host) {
+            self.finish_connect(result, window, cx);
+        }
     }
 
     fn finish_connect(
@@ -926,6 +940,12 @@ impl Tty7App {
     /// This window is connecting to `host` from the switcher.
     pub(crate) fn connecting_to(&self, host: HostId) -> bool {
         matches!(&self.connect, Some(ConnectFlow::Connecting { choice }) if choice.target.host_id() == host)
+    }
+
+    /// The user has asked this window for something on `host` that is under
+    /// way: to connect to it, or to restart or replace its server.
+    fn busy_with(&self, host: HostId) -> bool {
+        self.connecting_to(host) || self.restarting_servers.contains(&host)
     }
 
     pub(crate) fn prompt_remote_daemon_mismatch(window: &mut Window, cx: &mut Context<Self>) {
@@ -1234,11 +1254,12 @@ impl Tty7App {
     }
 
     fn watch_for_restart_consent(
-        &self,
+        &mut self,
         host: HostId,
         running: Arc<std::sync::atomic::AtomicBool>,
         cx: &mut Context<Self>,
     ) {
+        self.restarting_servers.push(host);
         cx.spawn(async move |this, cx| {
             let mut painted: Option<crate::daemon::install::InstallPhase> = None;
             while running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1252,6 +1273,12 @@ impl Tty7App {
                     .timer(Duration::from_millis(100))
                     .await;
             }
+            let _ = this.update(cx, |this, _| {
+                let servers = &mut this.restarting_servers;
+                if let Some(ix) = servers.iter().position(|h| *h == host) {
+                    servers.remove(ix);
+                }
+            });
         })
         .detach();
     }
@@ -2910,17 +2937,37 @@ pub(crate) enum SheetOutcome {
     Lost,
 }
 
+/// The window that is asked whatever connecting to `host` has to ask, and
+/// whether the user is waiting there for just that: the one busy with the
+/// machine from the switcher, or else one a workspace on it is open in.
+fn window_to_ask(
+    cx: &mut gpui::App,
+    host: HostId,
+) -> Option<(gpui::AnyWindowHandle, gpui::Entity<Tty7App>, bool)> {
+    use crate::ui::windows::WindowRegistry;
+    if !cx.has_global::<WindowRegistry>() {
+        return None;
+    }
+    let busy = WindowRegistry::open_windows(cx)
+        .into_iter()
+        .find(|(_, app)| {
+            app.upgrade()
+                .is_some_and(|app| app.read(cx).busy_with(host))
+        })
+        .map(|(workspace, _)| workspace);
+    let workspace = busy.or_else(|| {
+        workspaces_on(cx, host)
+            .into_iter()
+            .map(|(workspace, _)| workspace)
+            .find(|workspace| WindowRegistry::window_for(cx, *workspace).is_some())
+    })?;
+    let handle = WindowRegistry::window_for(cx, workspace)?;
+    let app = WindowRegistry::app_for(cx, workspace)?.upgrade()?;
+    Some((handle, app, busy.is_some()))
+}
+
 fn raise_auth_sheet(cx: &mut gpui::App, pending: remote_connect::PendingAuth) -> SheetOutcome {
-    let host = pending.host;
-    let Some((workspace, _)) = workspaces_on(cx, host).into_iter().next() else {
-        return SheetOutcome::GiveBack(pending);
-    };
-    let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace) else {
-        return SheetOutcome::GiveBack(pending);
-    };
-    let Some(app) =
-        crate::ui::windows::WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade())
-    else {
+    let Some((handle, app, _)) = window_to_ask(cx, pending.host) else {
         return SheetOutcome::GiveBack(pending);
     };
     handle
@@ -2930,9 +2977,8 @@ fn raise_auth_sheet(cx: &mut gpui::App, pending: remote_connect::PendingAuth) ->
         .unwrap_or(SheetOutcome::Lost)
 }
 
-/// Puts each install waiting to be confirmed to someone: in the window
-/// connecting to its machine from the switcher, or else one its machine's
-/// workspace is open in. One that has a prompt or a sheet up already, or no
+/// Puts each install waiting to be confirmed to someone, in the window
+/// [`window_to_ask`] finds. One that has a prompt or a sheet up already, or no
 /// window at all, leaves the request where it was until the attempt behind
 /// it stops waiting.
 ///
@@ -2959,33 +3005,7 @@ fn raise_install_consent(
     cx: &mut gpui::App,
     pending: remote_connect::PendingInstall,
 ) -> Option<remote_connect::PendingInstall> {
-    if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
-        return Some(pending);
-    }
-    let host = pending.host;
-    let connecting = crate::ui::windows::WindowRegistry::open_windows(cx)
-        .into_iter()
-        .find(|(_, app)| {
-            app.upgrade()
-                .is_some_and(|app| app.read(cx).connecting_to(host))
-        })
-        .map(|(workspace, _)| workspace);
-    let Some(workspace) = connecting.or_else(|| {
-        workspaces_on(cx, host)
-            .into_iter()
-            .map(|(workspace, _)| workspace)
-            .find(|workspace| {
-                crate::ui::windows::WindowRegistry::window_for(cx, *workspace).is_some()
-            })
-    }) else {
-        return Some(pending);
-    };
-    let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace) else {
-        return Some(pending);
-    };
-    let Some(app) =
-        crate::ui::windows::WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade())
-    else {
+    let Some((handle, app, asked)) = window_to_ask(cx, pending.host) else {
         return Some(pending);
     };
     let mut pending = Some(pending);
@@ -2997,7 +3017,6 @@ fn raise_install_consent(
             return;
         }
         if let Some(pending) = pending.take() {
-            let asked = connecting.is_some();
             app.update(cx, |app, cx| {
                 app.prompt_install_consent(pending, asked, window, cx)
             });
@@ -5584,5 +5603,222 @@ mod tests {
             }
         }
         assert!(saw_dismiss, "dismiss recovers after reconnect and sync");
+    }
+
+    /// Which window a machine's own questions come up in, and how long they
+    /// keep the one sheet there is.
+    mod machine_questions {
+        use super::*;
+        use crate::daemon::protocol::{AuthPromptKind, AuthResponse};
+        use crate::ui::ssh_prompt::test_questions::{password, submit};
+        use gpui::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+        use std::thread::JoinHandle;
+
+        /// An attempt on `name` asks, on a thread of its own as they all do.
+        fn attempt_asks(name: &str, prompt: AuthPromptKind) -> JoinHandle<AuthResponse> {
+            let route = crate::daemon::router::RouteTarget::Wsl {
+                distro: name.to_string(),
+            };
+            remote_connect::note_origin(&route, &resolvable_machine(name).1);
+            std::thread::spawn(move || {
+                use crate::daemon::router::RouteAuthResponder as _;
+                remote_connect::GuiRouteAuth.respond(&route, &prompt)
+            })
+        }
+
+        fn answer(attempt: JoinHandle<AuthResponse>, why: &str) -> AuthResponse {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !attempt.is_finished() {
+                assert!(Instant::now() < deadline, "{why}: still waiting");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            attempt.join().unwrap()
+        }
+
+        fn connect(app: &Entity<Tty7App>, name: &str, cx: &mut TestAppContext) {
+            let choice = remote_connect::HostChoice {
+                target: resolvable_machine(name).1,
+                label: name.into(),
+                detail: String::new(),
+            };
+            app.update(cx, |app, cx| {
+                app.connect = Some(ConnectFlow::Connecting { choice });
+                cx.notify();
+            });
+        }
+
+        fn sheet_drawn(
+            window: AnyWindowHandle,
+            app: &Entity<Tty7App>,
+            cx: &mut TestAppContext,
+        ) -> bool {
+            window
+                .update(cx, |_, window, cx| {
+                    app.read(cx).ssh_sheet_is_drawn(window, cx)
+                })
+                .unwrap()
+        }
+
+        /// The pump, until the sheet is up in `window`.
+        fn pump_until_drawn(
+            window: AnyWindowHandle,
+            app: &Entity<Tty7App>,
+            cx: &mut TestAppContext,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.update(pump_auth_sheets);
+                cx.run_until_parked();
+                if sheet_drawn(window, app, cx) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no sheet came up");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn open_switcher(app: &Entity<Tty7App>, window: AnyWindowHandle, cx: &mut TestAppContext) {
+            let app = app.clone();
+            window
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| app.open_switcher(window, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// tty7-kut.32. No workspace of the machine is open anywhere before the
+        /// first connect to it, and that is the window that has to ask.
+        #[gpui::test]
+        fn a_first_connect_asks_in_the_window_that_connects(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (other, other_app) = consent_window(cx, None);
+            let (window, app) = consent_window(cx, None);
+            open_switcher(&app, window, cx);
+            connect(&app, "first-box", cx);
+
+            let attempt = attempt_asks("first-box", password("first-box"));
+            pump_until_drawn(window, &app, cx);
+            assert!(!sheet_drawn(other, &other_app, cx));
+
+            let mut vcx = VisualTestContext::from_window(window, cx);
+            vcx.simulate_input("alpha");
+            submit(&mut vcx);
+            assert_eq!(
+                answer(attempt, "the password was typed"),
+                AuthResponse::Secret("alpha".into())
+            );
+
+            vcx.simulate_keystrokes("escape");
+            app.read_with(&vcx, |app, _| {
+                assert!(
+                    app.switcher.is_none(),
+                    "the switcher has the keyboard again"
+                )
+            });
+        }
+
+        #[gpui::test]
+        fn closing_a_first_connects_sheet_ends_the_wait_at_once(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            open_switcher(&app, window, cx);
+            connect(&app, "unknown-box", cx);
+
+            let attempt = attempt_asks("unknown-box", password("unknown-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(
+                answer(attempt, "the sheet was closed"),
+                AuthResponse::Cancelled
+            );
+
+            let attempt = attempt_asks(
+                "unknown-box",
+                AuthPromptKind::HostKeyUnknown {
+                    host: "unknown-box".into(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".into(),
+                    fingerprint_sha256: "SHA256:zzz".into(),
+                    previously_known_as: None,
+                },
+            );
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(
+                answer(attempt, "the key was not trusted"),
+                AuthResponse::HostKeyDecision {
+                    accept: false,
+                    remember: false
+                }
+            );
+            app.read_with(cx, |app, _| assert!(app.switcher.is_some()));
+        }
+
+        /// The same window an install is confirmed in: the one connecting,
+        /// ahead of one with a workspace on the machine.
+        #[gpui::test]
+        fn a_password_is_asked_where_an_install_would_be(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (_, workspace) = workspace_on(cx, "shared-box");
+            let (on_the_machine, on_the_machine_app) = consent_window(cx, Some(workspace));
+            let (connecting, connecting_app) = consent_window(cx, None);
+            connect(&connecting_app, "shared-box", cx);
+
+            let attempt = attempt_asks("shared-box", password("shared-box"));
+            pump_until_drawn(connecting, &connecting_app, cx);
+            assert!(!sheet_drawn(on_the_machine, &on_the_machine_app, cx));
+            VisualTestContext::from_window(connecting, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+
+            connecting_app.update(cx, |app, _| app.connect = None);
+            let attempt = attempt_asks("shared-box", password("shared-box"));
+            pump_until_drawn(on_the_machine, &on_the_machine_app, cx);
+            VisualTestContext::from_window(on_the_machine, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+        }
+
+        /// tty7's server on a machine can be updated from the switcher with no
+        /// workspace of the machine open.
+        #[gpui::test]
+        fn a_password_is_asked_in_the_window_updating_the_server(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            let host = resolvable_machine("old-box").0;
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            app.update(cx, |app, cx| {
+                app.watch_for_restart_consent(host, running.clone(), cx)
+            });
+
+            let attempt = attempt_asks("old-box", password("old-box"));
+            pump_until_drawn(window, &app, cx);
+            VisualTestContext::from_window(window, cx).simulate_keystrokes("escape");
+            assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
+
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| assert!(!app.busy_with(host)));
+        }
+
+        #[gpui::test]
+        fn a_connect_moved_on_from_does_not_end_the_next_one(cx: &mut TestAppContext) {
+            consent_app(cx, false);
+            let (window, app) = consent_window(cx, None);
+            connect(&app, "second-box", cx);
+            let came_back = |name: &str, cx: &mut TestAppContext| {
+                let host = resolvable_machine(name).0;
+                window
+                    .update(cx, |_, window, cx| {
+                        app.update(cx, |app, cx| {
+                            app.connect_came_back(host, Err("declined".into()), window, cx);
+                            matches!(app.connect, Some(ConnectFlow::Failed { .. }))
+                        })
+                    })
+                    .unwrap()
+            };
+            assert!(!came_back("first-box", cx));
+            assert!(came_back("second-box", cx));
+        }
     }
 }

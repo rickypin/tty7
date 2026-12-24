@@ -310,6 +310,8 @@ pub(crate) struct SshPromptState {
     waiting: Vec<WaitingQuestion>,
     /// When a sheet last went away under someone typing in it.
     cut_short: Option<Instant>,
+    /// What had the keyboard when a machine's sheet came up.
+    came_from: Option<FocusHandle>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -328,6 +330,7 @@ impl SshPromptState {
             routed_host: None,
             waiting: Vec::new(),
             cut_short: None,
+            came_from: None,
             focus_handle: cx.focus_handle(),
             _subs: Vec::new(),
         }
@@ -495,7 +498,7 @@ impl Tty7App {
         }
         match &self.ssh_prompt.pane {
             None if self.ssh_prompt.model.is_none() && had_keyboard => {
-                self.focus_active(window, cx)
+                self.leave_ssh_sheet(window, cx)
             }
             // Back in the pane, by a click or by its tab coming to the front:
             // what is typed next is the answer.
@@ -503,6 +506,17 @@ impl Tty7App {
                 self.focus_ssh_sheet(window, cx)
             }
             _ => {}
+        }
+    }
+
+    /// The last sheet is gone, and what had the keyboard before it has it
+    /// again: the switcher, say, if it is still open under it.
+    fn leave_ssh_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let came_from = self.ssh_prompt.came_from.take();
+        let under = self.switcher.is_some() || self.search.is_some();
+        match came_from.filter(|_| under || self.worktree_prompt.is_some()) {
+            Some(field) => window.focus(&field, cx),
+            None => self.focus_active(window, cx),
         }
     }
 
@@ -547,6 +561,7 @@ impl Tty7App {
         self.ssh_prompt._subs = subs;
         self.ssh_prompt.routed_host = Some(pending.host);
         self.ssh_prompt.routed = Some(pending);
+        self.ssh_prompt.came_from = window.focused(cx);
         self.focus_raised_sheet(window, cx);
         cx.notify();
         SheetOutcome::Raised
@@ -596,7 +611,7 @@ impl Tty7App {
             }
     }
 
-    fn ssh_sheet_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn ssh_sheet_has_keyboard(&self, window: &Window, cx: &App) -> bool {
         self.ssh_prompt.model.is_some()
             && (self.ssh_prompt.focus_handle.contains_focused(window, cx)
                 || self

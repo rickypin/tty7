@@ -1240,6 +1240,8 @@ pub struct Tty7App {
     pub(crate) group_rename: Option<GroupRename>,
     window_title: std::cell::RefCell<String>,
     pub(crate) connect: Option<crate::ui::remote_workspace::ConnectFlow>,
+    /// The machines whose server this window is restarting or replacing.
+    pub(crate) restarting_servers: Vec<tty7_core::host::HostId>,
     pub(crate) switcher: Option<crate::ui::switcher::Switcher>,
     pub(crate) host_snapshots: std::collections::HashMap<
         crate::ui::host_registry::HostId,
@@ -1935,6 +1937,7 @@ impl Tty7App {
             group_rename: None,
             window_title: std::cell::RefCell::new(String::new()),
             connect: None,
+            restarting_servers: Vec::new(),
             switcher: None,
             host_snapshots: std::collections::HashMap::new(),
             remote_host_errors: std::collections::HashMap::new(),
@@ -10877,6 +10880,14 @@ impl Render for Tty7App {
         let bg_image = window_background_image_layer(cx);
         let settings_bg = crate::ui::theme::overlay_background(cx);
 
+        // A machine can ask over the switcher that is connecting to it. Opened
+        // over a sheet, the switcher and the palette take the keyboard and go
+        // on top, as before.
+        let ssh_prompt = self.render_ssh_prompt_overlay(window, cx);
+        let (ssh_prompt_on_top, ssh_prompt) = match self.ssh_sheet_has_keyboard(window, cx) {
+            true => (ssh_prompt, None),
+            false => (None, ssh_prompt),
+        };
         let settings_overlay =
             (self.settings.is_some() && self.settings_window.is_none()).then(|| {
                 div()
@@ -11376,11 +11387,10 @@ impl Render for Tty7App {
                 // of them: nothing in the window can proceed until the password
                 // is answered, so the scrim has to cover the whole window and
                 // not stop at the terminal area.
-                .when_some(self.render_ssh_prompt_overlay(window, cx), |this, el| {
-                    this.child(el)
-                })
+                .when_some(ssh_prompt, |this, el| this.child(el))
                 .children(self.render_switcher(window, cx))
                 .when_some(self.search.clone(), |this, search| this.child(search))
+                .when_some(ssh_prompt_on_top, |this, el| this.child(el))
                 .children(gpui_component::Root::render_notification_layer(window, cx));
         let root = Self::with_editor_text_commands(root, cx);
 
