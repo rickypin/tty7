@@ -12,7 +12,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,10 @@ const PAIRING_FILE: &str = "pairing.json";
 const ADDR_FILE: &str = "addr.json";
 const LOCK_FILE: &str = "serve.lock";
 const PORT_FILE: &str = "port";
+
+/// The fewest characters of a phone's id that stand for it, as with the ids
+/// the `tty7` CLI takes. `tty7-gateway devices` prints twelve.
+const MIN_ID_PREFIX: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -151,13 +155,21 @@ impl State {
         read_json(&self.dir.join(DEVICES_FILE)).map(Option::unwrap_or_default)
     }
 
+    /// Whether a phone may open something: only one that is plainly on the
+    /// device list.
     pub fn is_paired(&self, id: &str) -> bool {
+        self.on_list(id).unwrap_or(false)
+    }
+
+    /// Whether `id` is on the device list, or `None` when there is no telling:
+    /// the list could not be read, or is not there. Unpairing the last phone
+    /// leaves an empty list, never none.
+    pub fn on_list(&self, id: &str) -> Option<bool> {
         // Read from disk every time rather than cached: `revoke` runs in
-        // another process, and it has to cut a phone off at its next stream,
-        // not at the gateway's next restart.
-        self.devices()
-            .map(|devices| devices.iter().any(|d| d.id == id))
-            .unwrap_or(false)
+        // another process, and it has to cut a phone off now, not at the
+        // gateway's next restart.
+        let devices: Vec<Device> = read_json(&self.dir.join(DEVICES_FILE)).ok().flatten()?;
+        Some(devices.iter().any(|d| d.id == id))
     }
 
     pub fn add_device(&self, id: &str, name: &str) -> Result<()> {
@@ -172,12 +184,17 @@ impl State {
     }
 
     /// Removes every device whose id starts with `needle` or whose name is
-    /// `needle`, returning what went.
+    /// `needle`, returning what went. A blank one, which is what a script's
+    /// unset variable leaves, is an error: every id starts with it.
     pub fn revoke(&self, needle: &str) -> Result<Vec<Device>> {
+        if needle.trim().is_empty() {
+            bail!("which phone to unpair is blank — `tty7-gateway devices` lists them");
+        }
+        let by_id = needle.len() >= MIN_ID_PREFIX;
         let (gone, kept): (Vec<Device>, Vec<Device>) = self
             .devices()?
             .into_iter()
-            .partition(|d| d.name == needle || d.id.starts_with(needle));
+            .partition(|d| d.name == needle || (by_id && d.id.starts_with(needle)));
         if !gone.is_empty() {
             write_json(&self.dir.join(DEVICES_FILE), &kept)?;
         }
@@ -463,6 +480,7 @@ mod tests {
         state.add_device("aaaa1111", "iPhone 17").unwrap();
         assert_eq!(state.devices().unwrap().len(), 2);
         assert!(state.is_paired("aaaa1111"));
+        assert_eq!(state.on_list("aaaa1111"), Some(true));
 
         let gone = state.revoke("aaaa").unwrap();
         assert_eq!(gone.len(), 1);
@@ -470,5 +488,40 @@ mod tests {
         assert!(!state.is_paired("aaaa1111"));
         assert_eq!(state.revoke("Pixel").unwrap().len(), 1);
         assert!(state.devices().unwrap().is_empty());
+        assert_eq!(state.on_list("aaaa1111"), Some(false), "said by a list");
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_says_nothing_of_a_phone() {
+        let (_tmp, state) = state();
+        assert_eq!(state.on_list("aaaa1111"), None, "none yet");
+        state.add_device("aaaa1111", "iPhone").unwrap();
+        fs::write(state.dir.join(DEVICES_FILE), b"[{").unwrap();
+        assert_eq!(state.on_list("aaaa1111"), None);
+        assert!(!state.is_paired("aaaa1111"), "and opens nothing to it");
+    }
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_or_a_stub_of_an_id_unpairs_nobody() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::open(tmp.path().join("mobile")).unwrap();
+        state.add_device("aaaa1111", "iPhone").unwrap();
+        state.add_device("abbb2222", "").unwrap();
+        for blank in ["", " "] {
+            assert!(state.revoke(blank).is_err(), "{blank:?}");
+        }
+        for stub in ["a", "aaa"] {
+            assert!(state.revoke(stub).unwrap().is_empty(), "{stub}");
+        }
+        assert_eq!(state.devices().unwrap().len(), 2);
+
+        state.add_device("cccc3333", "me").unwrap();
+        assert_eq!(state.revoke("me").unwrap().len(), 1, "a short name is one");
+        assert_eq!(state.revoke("aaaa").unwrap().len(), 1);
     }
 }

@@ -109,7 +109,10 @@ fn apply_reloaded_config(
     load: (Config, crate::core::config::LoadOutcome),
     announced: &mut bool,
 ) -> bool {
-    let (config, outcome) = load;
+    let (mut config, outcome) = load;
+    // Ahead of the branches, because the hosts have a file of their own: either
+    // of the two can be broken while the other has just been edited.
+    take_in_servers(cx, &mut config);
     if outcome.failed() {
         // Keep the settings the app is running on: swapping the stand-in
         // defaults in would flash the whole UI onto defaults, and the load
@@ -170,6 +173,34 @@ fn apply_reloaded_config(
     }
     cx.refresh_windows();
     rebound
+}
+
+/// The saved hosts' part of a reload, for whatever became of `config.json`.
+///
+/// While their file is broken `config` is given the hosts the app is running
+/// on. That is said once for each thing found wrong with it, and taken back
+/// when the file loads again: this runs on every write under the config
+/// directory, and most of those have nothing to do with the hosts.
+fn take_in_servers(cx: &mut App, config: &mut Config) {
+    use crate::ui::i18n::L10nKey;
+
+    let running = cx.global_mut::<Config>();
+    if config.servers_error.is_some() {
+        config.ssh_profiles = running.ssh_profiles.clone();
+        config.ssh_profile_frecency = running.ssh_profile_frecency.clone();
+    } else {
+        running.ssh_profiles = config.ssh_profiles.clone();
+        running.ssh_profile_frecency = config.ssh_profile_frecency.clone();
+    }
+    if running.servers_error == config.servers_error {
+        return;
+    }
+    running.servers_error = config.servers_error.clone();
+    if config.servers_error.is_some() {
+        crate::ui::servers_error::announce(L10nKey::ServersBrokenReload, cx);
+    } else {
+        crate::ui::servers_error::withdraw(cx);
+    }
 }
 
 fn is_theme_file(p: &std::path::Path) -> bool {
@@ -828,6 +859,7 @@ fn main() {
         if config_outcome.failed() {
             notify_config_load_failed(cx, config_outcome, true);
         }
+        crate::ui::servers_error::announce(crate::ui::i18n::L10nKey::ServersBrokenStartup, cx);
     });
 }
 

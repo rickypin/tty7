@@ -4484,7 +4484,7 @@ impl Tty7App {
             Ok(list) => {
                 self.loopback_panel.managed = list;
                 if let Some(forward) = forward {
-                    self.remember_forward_enabled(pane_id, &forward, enabled, cx);
+                    self.remember_forward_enabled(pane_id, &forward, enabled, window, cx);
                 }
             }
             Err(e) => {
@@ -4508,6 +4508,7 @@ impl Tty7App {
         pane_id: u64,
         forward: &crate::daemon::protocol::ManagedForward,
         enabled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let profile_id = self
@@ -4531,6 +4532,9 @@ impl Tty7App {
         let Some(idx) = saved else {
             return;
         };
+        if !self.can_change_hosts(window, cx) {
+            return;
+        }
         self.update_config(cx, |cfg| {
             if let Some(rule) = cfg
                 .ssh_profiles
@@ -8441,7 +8445,7 @@ impl Tty7App {
         self.open_settings_window_then(window, cx, None);
     }
 
-    fn open_settings_window_then(
+    pub(crate) fn open_settings_window_then(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -8617,7 +8621,6 @@ impl Tty7App {
             ssh_form: None,
             ssh_open: None,
             ssh_show_all: false,
-            ssh_confirm_remove: false,
             ssh_copied: None,
             mobile_pairing: None,
             mobile_paired: None,
@@ -14281,6 +14284,61 @@ mod ssh_rebuild_gpui_tests {
     }
 }
 
+/// Switching a forward of a saved host on or off is kept with the host, which
+/// is not possible while the file the hosts are in is broken.
+#[cfg(test)]
+mod broken_servers_file_forward_tests {
+    use super::*;
+    use crate::core::ssh_profile::{ForwardRule, SshProfile};
+    use crate::daemon::protocol::{ForwardStatus, ManagedForward};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn a_forward_is_not_said_to_be_remembered_while_it_cannot_be(cx: &mut TestAppContext) {
+        let (app, mut vcx) = super::test_window::harness(cx);
+        let mut rule = ForwardRule::default();
+        rule.bind.port = 8080;
+        rule.target.host = "10.0.0.5".into();
+        rule.target.port = 80;
+        let live = crate::ui::ssh_connect::map_forward(&rule);
+        let forward = ManagedForward {
+            id: 1,
+            pane_id: 1,
+            kind: live.kind,
+            bind_host: live.bind_host,
+            bind_port: live.bind_port,
+            target_host: live.target_host,
+            target_port: live.target_port,
+            description: None,
+            status: ForwardStatus::Listening,
+            enabled: true,
+        };
+        let mut web = SshProfile::new("web");
+        web.forwards = vec![rule];
+        let id = web.id;
+        let _stream = app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = vec![web];
+            let (view, stream) =
+                crate::terminal::view::quiet_test_ssh_pane_of(1, Some(id), window, cx);
+            app.tabs.push(Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+            stream
+        });
+        for (error, enabled, toasts) in [(Some("at line 3".to_string()), true, 1), (None, false, 0)]
+        {
+            app.update_in(&mut vcx, |app, window, cx| {
+                use gpui_component::WindowExt as _;
+                cx.global_mut::<Config>().servers_error = error;
+                app.remember_forward_enabled(1, &forward, false, window, cx);
+                let saved = &cx.global::<Config>().ssh_profiles[0].forwards[0];
+                assert_eq!(saved.enabled, enabled);
+                assert_eq!(window.notifications(cx).len(), toasts);
+                window.clear_notifications(cx);
+            });
+        }
+    }
+}
+
 /// Every way this window has of dialling a saved host refuses one whose jump
 /// host is gone, and dials it through the jump again once it is back.
 #[cfg(test)]
@@ -14446,7 +14504,9 @@ mod missing_jump_gpui_tests {
         let (app, mut vcx, _, bastion, _stream) = window_on_web(cx);
         let _shell = app.update_in(&mut vcx, |app, window, cx| {
             // The one login that asks the keychain, once.
-            cx.global_mut::<Config>().ssh_profiles[0].auth = AuthMode::Password;
+            let web = &mut cx.global_mut::<Config>().ssh_profiles[0];
+            web.auth = AuthMode::Password;
+            web.user = crate::core::keychain::another_user();
             let (shell, stream) = crate::terminal::view::quiet_test_pane(2, window, cx);
             let web = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
             let shell = Pane::leaf(PaneSlot::Ready(shell));
@@ -14863,7 +14923,7 @@ mod worktree_in_use_gpui_tests {
 /// The daemon is played by a thread on this process's own scratch endpoint,
 /// so what is asserted is what a machine would be left running.
 #[cfg(test)]
-mod unplaced_pane_gpui_tests {
+pub(crate) mod unplaced_pane_gpui_tests {
     use super::test_window::harness;
     use super::{Tab, Tty7App, new_terminal};
     use crate::core::session::{
@@ -14891,6 +14951,8 @@ mod unplaced_pane_gpui_tests {
         running: BTreeSet<u64>,
         attached: Vec<u64>,
         detached: Vec<u64>,
+        /// The panes a question was answered to.
+        answered: Vec<u64>,
         started: u64,
         /// How many more connections do not get through to the machine.
         unreachable: u32,
@@ -14908,14 +14970,14 @@ mod unplaced_pane_gpui_tests {
         open: u32,
     }
 
-    pub(super) struct FakeDaemon {
+    pub(crate) struct FakeDaemon {
         machine: Arc<Mutex<Machine>>,
         /// The endpoint is the process's, so one test at a time serves it.
         _seat: MutexGuard<'static, ()>,
     }
 
     impl FakeDaemon {
-        pub(super) fn running(panes: &[u64]) -> Self {
+        pub(crate) fn running(panes: &[u64]) -> Self {
             static SEAT: Mutex<()> = Mutex::new(());
             let seat = SEAT.lock().unwrap_or_else(|e| e.into_inner());
             crate::core::config::pin_test_config_dir();
@@ -14967,6 +15029,16 @@ mod unplaced_pane_gpui_tests {
         /// How many panes it was asked to start.
         pub(super) fn started(&self) -> u64 {
             self.machine.lock().unwrap().started
+        }
+
+        /// The panes it was asked for, in the order they were asked for.
+        pub(crate) fn attached(&self) -> Vec<u64> {
+            self.machine.lock().unwrap().attached.clone()
+        }
+
+        /// The panes it was sent the answer to a question for.
+        pub(crate) fn answered(&self) -> Vec<u64> {
+            self.machine.lock().unwrap().answered.clone()
         }
 
         /// It runs `pane`, in `cwd`.
@@ -15082,6 +15154,7 @@ mod unplaced_pane_gpui_tests {
                     machine.killed.push(pane_id);
                 }
                 ClientMsg::Detach => machine.detached.extend(pane),
+                ClientMsg::AuthResponse { .. } => machine.answered.extend(pane),
                 _ => {}
             }
         }

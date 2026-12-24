@@ -1,6 +1,6 @@
 use std::io::{self, Read as _};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, PaneInfo, PaneProcs, ShellSpec, WinSize,
@@ -18,6 +18,12 @@ const AGENT_EVENT_REPLY_WAIT: Duration = Duration::from_secs(2);
 /// (default 60s); stay slightly past that so the daemon's own timeout answer
 /// arrives rather than a client-side socket timeout.
 const AGENT_DECISION_REPLY_WAIT: Duration = Duration::from_secs(65);
+
+/// How long [`PaneClient::end`] goes on asking whether a pane is gone. The
+/// questions themselves have no limit, as no request here has: a daemon that
+/// takes one and never answers is waited for.
+const END_WAIT: Duration = Duration::from_secs(5);
+const END_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, Default)]
 enum PaneEndpoint {
@@ -92,6 +98,38 @@ impl PaneClient {
     pub fn kill(&self, pane_id: u64) -> io::Result<()> {
         let mut stream = self.open()?;
         ClientMsg::Kill { pane_id }.encode(&mut stream)
+    }
+
+    /// Ends the pane that was started for `owner` as `pane_id`, and answers
+    /// once the daemon has let go of it: it does not answer a kill, so it is
+    /// asked for its panes until this one is not among them. What ran in the
+    /// pane is stopped right after that, and may be a moment longer about it.
+    ///
+    /// A daemon that was started again since gives its ids out anew. A pane of
+    /// that id which is not `owner`'s is therefore left alone, and is an error.
+    /// The kill itself goes by the id only, so a daemon that is replaced
+    /// between the look and the kill is not caught.
+    pub fn end(&self, pane_id: u64, owner: &str) -> io::Result<()> {
+        let until = Instant::now() + END_WAIT;
+        let mut told = false;
+        while let Some(pane) = self.list()?.into_iter().find(|p| p.pane_id == pane_id) {
+            if pane.owner.as_deref() != Some(owner) {
+                return Err(io::Error::other(format!(
+                    "pane {pane_id} is not known to be the one started for {owner}"
+                )));
+            }
+            if !told {
+                self.kill(pane_id)?;
+                told = true;
+            } else if Instant::now() >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("pane {pane_id} still runs {END_WAIT:?} after it was told to end"),
+                ));
+            }
+            std::thread::sleep(END_POLL);
+        }
+        Ok(())
     }
 
     /// Ask the daemon to become `exe` without stopping, keeping every pane.
@@ -837,5 +875,113 @@ mod tests {
             "broken connection errors and the hook returns to normal flow"
         );
         server.join().unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod end_tests {
+    use super::*;
+
+    /// Plays a daemon that has pane 1, and pane 7 of `owner` until it has
+    /// been told to end it and then asked for its panes `looks` more times.
+    /// It serves until the client is gone, and answers what it was told to
+    /// kill.
+    fn daemon(
+        owner: Option<&'static str>,
+        looks: usize,
+    ) -> (PaneClient, impl FnOnce() -> Vec<u64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("panes.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let served = std::thread::spawn(move || {
+            let mut killed = Vec::new();
+            let mut left = looks;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                match ClientMsg::read(&mut stream) {
+                    Ok(ClientMsg::Kill { pane_id }) => killed.push(pane_id),
+                    Ok(ClientMsg::List) => {
+                        let gone = !killed.is_empty() && left == 0;
+                        if !killed.is_empty() {
+                            left = left.saturating_sub(1);
+                        }
+                        let pane = |pane_id, owner: Option<&str>| PaneInfo {
+                            pane_id,
+                            cwd: None,
+                            title: String::new(),
+                            osc_title: None,
+                            alive: true,
+                            owner: owner.map(str::to_string),
+                        };
+                        let mut panes = vec![pane(1, Some("ws"))];
+                        if !gone {
+                            panes.push(pane(7, owner));
+                        }
+                        DaemonMsg::PaneList(panes).encode(&mut stream).unwrap();
+                    }
+                    // A connection that says nothing is the test's, done.
+                    Err(_) => return killed,
+                    Ok(other) => panic!("unexpected {other:?}"),
+                }
+            }
+        });
+        let client = PaneClient::at(&sock);
+        let killed = move || {
+            drop(std::os::unix::net::UnixStream::connect(&sock).unwrap());
+            drop(dir);
+            served.join().unwrap()
+        };
+        (client, killed)
+    }
+
+    #[test]
+    fn ending_a_pane_waits_until_the_daemon_no_longer_lists_it() {
+        let (client, killed) = daemon(Some("ws"), 3);
+        client.end(7, "ws").expect("the pane went");
+        assert!(client.list().unwrap().iter().all(|p| p.pane_id != 7));
+        assert_eq!(killed(), [7], "once, and no other");
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_by_itself_is_ended_already() {
+        let (client, killed) = daemon(Some("ws"), 0);
+        client.end(6, "ws").expect("there is none");
+        assert_eq!(killed(), [0; 0]);
+    }
+
+    /// The daemon was started again, or is too old to say whose a pane is.
+    #[test]
+    fn a_pane_of_that_id_that_is_not_the_owners_is_left_alone() {
+        for other in [Some("another"), None] {
+            let (client, killed) = daemon(other, 0);
+            assert!(client.end(7, "ws").is_err(), "{other:?}");
+            assert_eq!(killed(), [0; 0], "{other:?}");
+        }
+    }
+
+    /// The daemon took the kill and is gone before it says what became of it.
+    #[test]
+    fn a_kill_nobody_can_confirm_is_not_reported_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("panes.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(ClientMsg::read(&mut stream).unwrap(), ClientMsg::List);
+            let mine = PaneInfo {
+                pane_id: 7,
+                cwd: None,
+                title: String::new(),
+                osc_title: None,
+                alive: true,
+                owner: Some("ws".into()),
+            };
+            DaemonMsg::PaneList(vec![mine]).encode(&mut stream).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            ClientMsg::read(&mut stream).unwrap()
+        });
+        let client = PaneClient::at(&sock);
+        assert!(client.end(7, "ws").is_err());
+        assert_eq!(served.join().unwrap(), ClientMsg::Kill { pane_id: 7 });
     }
 }
