@@ -760,9 +760,10 @@ Routing rules:
    `session_id` creates/routes to a virtual child under `ParentRef::Pane(pane)`.
 
    The foreground agent pid is the leader of the terminal's foreground process
-   group. That is not the agent itself when a script starts it without `exec`,
-   or when `npx`, another Node launcher or a version manager's shim does: these
-   stay in front and wait for it. So a report belongs to the pane as well when
+   group, as the pane last saw it, or as it is when the report comes if its
+   command line names the agent that reports. That is not the agent itself when
+   a script starts it without `exec`, or when `npx`, another Node launcher or a
+   version manager's shim does: these stay in front and wait for it. So a report belongs to the pane as well when
    its `agent_pid`
    - is in that group, as it is when the report comes, and the command line of
      the leader names the same agent,

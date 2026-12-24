@@ -508,7 +508,9 @@ fn group_and_terminal(pid: u32) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "linux")]
 fn group_and_terminal(pid: u32) -> Option<(u32, u32)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name in it can be cut in the middle of a character.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
     let close = stat.rfind(')')?;
     let mut fields = stat[close + 1..].split_whitespace().skip(2);
     let group = fields.next()?.parse().ok()?;

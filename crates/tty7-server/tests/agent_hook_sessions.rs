@@ -2279,7 +2279,8 @@ done
 
     #[test]
     fn an_agent_started_by_a_script_that_is_already_noticed_is_the_panes_own() {
-        let script = r#"[[ -z $2 ]] || exec -a claude /bin/bash "$DIR/agent.sh" "$1"
+        let script = r#"[[ $2 = pi ]] && export PI=1
+[[ -z $2 ]] || exec -a "$2" /bin/bash "$DIR/agent.sh" "$1"
 agent $1
 exit $?"#;
         let mut pane = Wrapped::start(script, |_| {
@@ -2287,7 +2288,9 @@ exit $?"#;
         });
         // Typed at a prompt, so each gets a process group of its own.
         let cc = format!("/bin/bash {}", quote(&pane.dir.join("cc")));
-        let line = format!("{cc} main; {cc} again; {cc} direct exec > /dev/null\n");
+        let line = format!(
+            "{cc} main; {cc} again; {cc} direct claude > /dev/null; {cc} other pi; {cc} last\n"
+        );
         pane.daemon
             .panes()
             .send_input(pane.pane, line.as_bytes())
@@ -2317,6 +2320,22 @@ exit $?"#;
             "report session-start fourth\nreport prompt-submit fourth",
         );
         assert_eq!(pane.pane(), at_work("fourth"));
+
+        // Likewise when the one before was another kind of agent.
+        pane.run("direct", "over=1");
+        pane.run("other", "draws=1\nreport session-start fifth");
+        wait_until(
+            || pane.pane() == Some(("fifth".into(), AgentStatus::Idle)),
+            "the other agent in front of the pane",
+        );
+        // Quiet first, so that nobody is still looking at it when it is gone.
+        pane.run("other", "draws=");
+        pane.run("other", "over=1");
+        pane.run(
+            "last",
+            "report session-start sixth\nreport prompt-submit sixth",
+        );
+        assert_eq!(pane.pane(), at_work("sixth"));
         assert_eq!(pane.children(), []);
     }
 
