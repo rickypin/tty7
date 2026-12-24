@@ -1442,6 +1442,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSaveAs => "名前を付けて保存",
         L10nKey::EditorSaveAsAction => "名前を付けて保存…",
         L10nKey::EditorSaveAsPlaceholder => "保存先のフルパス",
+        L10nKey::EditorSaveAsHere => "このコンピュータに保存…",
         L10nKey::EditorReplaceExisting => "「{path}」はすでに存在します。置き換えますか？",
         L10nKey::EditorReplace => "置き換え",
         L10nKey::EditorNewFile => "新規ファイル",

@@ -1286,6 +1286,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSaveAs => "另存为",
         L10nKey::EditorSaveAsAction => "另存为…",
         L10nKey::EditorSaveAsPlaceholder => "要保存到的完整路径",
+        L10nKey::EditorSaveAsHere => "存到本机…",
         L10nKey::EditorReplaceExisting => "“{path}”已存在。要替换吗？",
         L10nKey::EditorReplace => "替换",
         L10nKey::EditorNewFile => "新建文件",

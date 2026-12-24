@@ -45,6 +45,18 @@ writes straight back over the same connection. Files the editor cannot hold —
 binary, or over its 4 MB limit — say so instead; right-click → **Download**
 for those.
 
+A file outlives the connection it was opened through. When the pane
+[reconnects](/remote/ssh#reconnecting), or another pane is connected to the same
+server, the file goes on over that one, and the next save still asks first if
+the file has changed on the server since it was last read. The same server means
+the same login, address, proxy and jump hosts, and a file never moves to any
+other. In the window of a remote workspace it stays with the pane it was opened
+through. Closing the last pane an unsaved file can be saved through asks what to
+do with it.
+
+With no connection left, **Save As…** still works: **On This Computer…**, next to
+the path, saves the file locally.
+
 ## Transferring
 
 | Direction | How |

@@ -1378,6 +1378,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorSaveAs => "Save as",
         L10nKey::EditorSaveAsAction => "Save As…",
         L10nKey::EditorSaveAsPlaceholder => "Full path to save to",
+        L10nKey::EditorSaveAsHere => "On This Computer…",
         L10nKey::EditorReplaceExisting => "\"{path}\" already exists. Replace it?",
         L10nKey::EditorReplace => "Replace",
         L10nKey::EditorNewFile => "New File",

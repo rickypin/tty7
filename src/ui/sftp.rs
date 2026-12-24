@@ -85,6 +85,10 @@ impl SftpRoute {
         }
     }
 
+    pub(crate) fn host_id(&self) -> crate::ui::host_ops::HostId {
+        crate::ui::host_ops::HostId::from_connection_key(&self.connection_key())
+    }
+
     fn workspace_op(
         &self,
         op: crate::daemon::protocol::WorkspaceOp,
@@ -798,7 +802,9 @@ impl Tty7App {
     /// means "a machine this window has a link to", and its entries are
     /// listed as machines and swept when no workspace is left holding one.
     /// An SFTP channel borrowed from a pane is neither, so the buffer holds
-    /// the host itself and stays saveable for as long as it is open.
+    /// the host itself. It is good for as long as the pane is connected; the
+    /// editor moves the buffer to the pane that comes after it (see
+    /// `code_editor::sftp_route`).
     ///
     /// [`Host`]: crate::ui::host_ops::Host
     fn sftp_editor_host(&self) -> Option<crate::ui::host_ops::SharedHost> {

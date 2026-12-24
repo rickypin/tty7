@@ -1495,6 +1495,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSaveAs => "Сохранить как",
         L10nKey::EditorSaveAsAction => "Сохранить как…",
         L10nKey::EditorSaveAsPlaceholder => "Полный путь для сохранения",
+        L10nKey::EditorSaveAsHere => "На этот компьютер…",
         L10nKey::EditorReplaceExisting => "«{path}» уже существует. Заменить?",
         L10nKey::EditorReplace => "Заменить",
         L10nKey::EditorNewFile => "Новый файл",
