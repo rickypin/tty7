@@ -19,7 +19,7 @@ const DATA_CHANNEL_DEPTH: usize = 16;
 /// How much input may wait for the channel to take it, before the shell is up
 /// too. A write for which there is no room blocks, as one to a pty does, so
 /// that the pane notices a host that takes nothing, and keeps the rest itself.
-const INPUT_ROOM: usize = 64 << 10;
+pub(super) const INPUT_ROOM: usize = 64 << 10;
 
 /// How long a connection the server refused a session on is passed over when
 /// the cache hands one out. Nothing tells us when one of its sessions closes,
@@ -241,12 +241,16 @@ pub async fn drive_channel(
         }
         true
     };
+    // Out here to outlive the write, see the end.
+    let mut writing = None::<Input>;
     // Never cut short but by the end of the session: how much of a write that
     // is given up has gone out, russh does not say.
     let input = async {
         let _ = to_shell.data(&login[..]).await;
-        while let Some(input) = waiting.recv().await {
-            let _ = to_shell.data(&input.bytes[..]).await;
+        while let Some(next) = waiting.recv().await {
+            let next = writing.insert(next);
+            let _ = to_shell.data(&next.bytes[..]).await;
+            writing = None;
         }
     };
     // Between two packets of a write, if one is under way: a new size takes up
@@ -271,16 +275,33 @@ pub async fn drive_channel(
             }
         }
     };
+    // In no fixed order: tokio lets a task do only so much in one turn, and
+    // whatever always came first could use that up every time.
+    let session = async {
+        tokio::select! {
+            ended = output => ended,
+            () = input => false,
+            () = resizes => false,
+            () = commands => false,
+        }
+    };
+    // But the pane's end goes before all of it, or a pane that is closed by
+    // now would still have its login script typed.
     let shell_ended = tokio::select! {
-        ended = output => ended,
-        () = input => false,
-        () = resizes => false,
-        () = commands => false,
+        biased;
         () = pane_closed => false,
+        ended = session => ended,
     };
 
-    // First, or a connection that is stuck handing over output nobody takes
-    // would not get to what follows.
+    // The pane first: what follows waits in line on a connection that may be
+    // stuck, and neither whoever types nor whoever reads is to wait with it.
+    // Input is refused before there is room again, or a write that waits for
+    // room would be told that it went in.
+    drop(cmd_rx);
+    drop((writing, waiting));
+    drop(data_tx);
+    // Then the connection, which may be stuck handing over output that nobody
+    // takes, and would not get to what follows.
     drop(from_shell);
     // What closing a terminal does to a shell. A channel close does it too,
     // but OpenSSH first waits for the program to read the input it has been
