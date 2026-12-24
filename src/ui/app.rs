@@ -4186,16 +4186,24 @@ impl Tty7App {
         self.update_config(cx, |cfg| cfg.ssh_warn_on_close = on);
     }
 
-    pub(crate) fn forward_route(&self, pane_id: u64, cx: &gpui::App) -> ForwardRoute {
-        let workspace = self
-            .tabs
-            .iter()
+    /// The pane the Ports panel means by `pane_id`. The panel is about the tab
+    /// in front, so that is looked in first: a window on another machine can
+    /// hold a pane of this computer's daemon and one of the machine's under the
+    /// same number.
+    fn pane_of_panel(&self, pane_id: u64, cx: &gpui::App) -> Option<Entity<TerminalView>> {
+        let front = self.tabs.get(self.active);
+        front
+            .into_iter()
+            .chain(&self.tabs)
             .flat_map(|tab| tab.pane.terminals())
-            .find_map(|leaf| {
-                let view = leaf.read(cx);
-                (view.pane_id == pane_id).then(|| view.workspace().cloned())?
-            });
-        ForwardRoute { pane_id, workspace }
+            .find(|leaf| leaf.read(cx).pane_id == pane_id)
+    }
+
+    pub(crate) fn forward_route(&self, pane_id: u64, cx: &gpui::App) -> ForwardRoute {
+        match self.pane_of_panel(pane_id, cx) {
+            Some(leaf) => leaf.read(cx).forward_route(),
+            None => ForwardRoute::new(pane_id, None),
+        }
     }
 
     pub(crate) fn refresh_managed_forwards(&mut self, pane_id: u64, cx: &mut Context<Self>) {
@@ -4511,13 +4519,8 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let profile_id = self
-            .tabs
-            .iter()
-            .flat_map(|tab| tab.pane.terminals())
-            .find_map(|leaf| {
-                let view = leaf.read(cx);
-                (view.pane_id == pane_id).then(|| view.ssh_spec()?.profile_id.clone())?
-            })
+            .pane_of_panel(pane_id, cx)
+            .and_then(|leaf| leaf.read(cx).ssh_spec()?.profile_id)
             .and_then(|id| uuid::Uuid::parse_str(&id).ok());
         let Some(profile_id) = profile_id else {
             return;

@@ -13,13 +13,13 @@ use crate::core::session::{
     RemoteRef, RemoteTarget, SessionPane, SshPane, WindowView, WindowViews, WorkspaceId,
     WorkspaceStore,
 };
-use crate::core::ssh_profile::{AuthMode, SshProfile};
+use crate::core::ssh_profile::{AuthMode, ForwardRule, SshProfile};
 use crate::daemon::protocol::{
-    DaemonMsg, NativeSshSpec, RemoteContext, RemoteKind, SshPhase,
+    DaemonMsg, ForwardStatus, ManagedForward, NativeSshSpec, RemoteContext, RemoteKind, SshPhase,
 };
 use crate::terminal::view::TerminalView;
 use crate::ui::host_registry::HostId;
-use crate::ui::pane::PaneSlot;
+use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::pending_pane::PendingState;
 use crate::ui::tree_sync;
 use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -805,6 +805,61 @@ fn this_computers_own_layout_is_connected_again_from_here(cx: &mut TestAppContex
             assert_eq!(views.len(), tab.pane.leaves().len());
             assert!(views.last().unwrap().read(cx).ssh_spec().is_some());
         }
+    });
+}
+
+/// The two daemons number their panes each on its own.
+#[gpui::test]
+fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestAppContext) {
+    let (app, mut vcx) = harness(cx);
+    let mut rule = ForwardRule::default();
+    rule.bind.port = 8080;
+    let live = crate::ui::ssh_connect::map_forward(&rule);
+    let forward = ManagedForward {
+        id: 1,
+        pane_id: 5,
+        kind: live.kind,
+        bind_host: live.bind_host,
+        bind_port: live.bind_port,
+        target_host: live.target_host,
+        target_port: live.target_port,
+        description: None,
+        status: ForwardStatus::Listening,
+        enabled: true,
+    };
+    let mut mine = SshProfile::new("mine");
+    mine.forwards = vec![rule];
+    let id = mine.id;
+    let remote = crate::terminal::PaneWorkspace {
+        workspace: WorkspaceId::new(),
+        target: RemoteTarget::direct("me", "dev.example.com", 22),
+        spec: Ok(spec("dev.example.com")),
+        label: None,
+        resize_echo: false,
+        size_lease: false,
+    };
+    let _streams = app.update_in(&mut vcx, |app, window, cx| {
+        cx.global_mut::<Config>().ssh_profiles = vec![mine];
+        let (theirs, a) = crate::terminal::view::quiet_test_pane(5, window, cx);
+        theirs.update(cx, |view, _| view.set_workspace(Some(remote)));
+        let (ours, b) = crate::terminal::view::quiet_test_ssh_pane_of(5, Some(id), window, cx);
+        for view in [theirs, ours] {
+            app.tabs.push(Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+        }
+        (a, b)
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        let saved = |cx: &gpui::App| cx.global::<Config>().ssh_profiles[0].forwards[0].enabled;
+
+        app.active = 0;
+        assert!(app.forward_route(5, cx).workspace.is_some());
+        app.remember_forward_enabled(5, &forward, false, window, cx);
+        assert!(saved(cx), "the machine's pane is on no host saved here");
+
+        app.active = 1;
+        assert!(app.forward_route(5, cx).workspace.is_none());
+        app.remember_forward_enabled(5, &forward, false, window, cx);
+        assert!(!saved(cx));
     });
 }
 
