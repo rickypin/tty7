@@ -1752,7 +1752,7 @@ impl Tty7App {
         );
     }
 
-    fn file_tree_delete(
+    pub(super) fn file_tree_delete(
         &mut self,
         path: PathBuf,
         is_dir: bool,
@@ -1809,8 +1809,8 @@ impl Tty7App {
                     window,
                     cx,
                     move |h| {
-                        let canon = h.canonicalize(&target).unwrap_or_else(|_| target.clone());
-                        h.remove(&target, is_dir).map(|()| canon)
+                        let gone = resolved_in_place(h, &target);
+                        h.remove(&target, is_dir).map(|()| gone)
                     },
                     move |app, result: std::io::Result<PathBuf>, window, cx| {
                         match result {
@@ -2833,6 +2833,17 @@ fn land_listing(
     children.insert(id, dir, entries);
     stale.remove(key);
     superseded
+}
+
+/// `path` with its directory resolved, for the editor, which keys its buffers
+/// on canonical paths, and its own name left as it is: `canonicalize` would
+/// follow a link to the file it points at, and that one is not being removed.
+fn resolved_in_place(h: &dyn tty7_core::host::Host, path: &Path) -> PathBuf {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    h.canonicalize(dir)
+        .map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
 }
 
 fn dirs_to_relist(paths: &HashSet<PathBuf>, show_hidden: bool) -> HashSet<&Path> {

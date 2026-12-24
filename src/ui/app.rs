@@ -3210,8 +3210,8 @@ impl Tty7App {
 
         let unsaved = self.editor_unsaved();
         let elsewhere = self.other_window_to_quit_through(server, cx);
-        if server == ServerAtQuit::Leave && unsaved.is_empty() && elsewhere.is_none() {
-            crate::ui::windows::leave(cx);
+        if server != ServerAtQuit::Stop && unsaved.is_empty() && elsewhere.is_none() {
+            crate::ui::windows::finish(cx, server);
             return;
         }
         cx.activate(true);
@@ -15454,7 +15454,7 @@ pub(crate) mod quit_gpui_tests {
         }
 
         /// Type a line nobody has saved: into `file`, or into a new one.
-        fn edit(&mut self, file: Option<&std::path::Path>) {
+        pub(crate) fn edit(&mut self, file: Option<&std::path::Path>) {
             let app = self.app.clone();
             self.vcx.update(|window, cx| {
                 window.activate_window();
