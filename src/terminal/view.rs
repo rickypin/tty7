@@ -524,11 +524,10 @@ pub struct TerminalView {
     /// the status moves on first.
     pending_finish_notice: Option<Task<()>>,
     agent_was_rich: bool,
+    /// Whether the pane's agent asked something of its own at the last look.
+    agent_asked: bool,
     agent_result_unread: bool,
     keep_unread_on_focus: bool,
-    /// Whether this view has seen its pane's agent status move at all. The
-    /// first move is where a rebuilt view consults [`AgentReadMarks`].
-    agent_status_seen: bool,
     git_status_cwd: Option<std::path::PathBuf>,
     last_agent_activity: u64,
     cmd: CmdEditor,
@@ -1063,6 +1062,8 @@ impl TerminalView {
     /// different number from `pane_id`, which the daemon assigns.
     fn notify_pane(&self, lead: Option<&str>, body: &str, cx: &mut Context<Self>) {
         let title = self.notification_title(lead, cx);
+        #[cfg(test)]
+        TOLD.with_borrow_mut(|told| told.push(body.to_string()));
         super::remote::notify_desktop_for_pane(Some(&title), body, Some(cx.entity_id()));
     }
 
@@ -2188,9 +2189,9 @@ impl TerminalView {
             agent_turn_started: None,
             pending_finish_notice: None,
             agent_was_rich: false,
+            agent_asked: false,
             agent_result_unread: false,
             keep_unread_on_focus: false,
-            agent_status_seen: false,
             git_status_cwd: None,
             last_agent_activity: 0,
             cmd: CmdEditor::new(),
@@ -2540,10 +2541,10 @@ impl TerminalView {
     }
 
     /// Leave what the reader has seen of this pane's agent where the pane's
-    /// next view will look for it — see [`AgentReadMarks`]. A mark left at any
-    /// status other than `Done` never vouches for a finished turn, but it still
-    /// records that this app was watching: a turn that was running when the
-    /// view went and finished before the next one came must badge.
+    /// next view will look for it — see [`AgentReadMarks`]. A mark left while a
+    /// turn runs never vouches for the end of it, which counts one more, but it
+    /// still records that this app was watching: a turn that was running when
+    /// the view went and finished before the next one came must badge.
     fn record_agent_read_mark(&self, turns: u64, cx: &mut App) {
         cx.default_global::<AgentReadMarks>().0.insert(
             (self.host_id, self.pane_id),
@@ -5099,20 +5100,11 @@ impl TerminalView {
         // mark knows more than the replay does, so the replay stays an edge and
         // the mark decides below: the same finished turn takes its badge back
         // as the reader left it, anything else is news (#870).
-        let adopted_baseline = match self.terminal.take_replayed_agent_status() {
-            Some(restored)
-                if !cx
-                    .try_global::<AgentReadMarks>()
-                    .is_some_and(|marks| marks.0.contains_key(&(self.host_id, self.pane_id))) =>
-            {
-                self.last_agent_status = restored;
-                self.agent_status_seen = true;
-                true
-            }
-            _ => false,
-        };
-
-        let session = self.terminal.agent_session();
+        let (session, replayed) = self.terminal.take_agent_session();
+        let adopted_baseline = replayed
+            && !cx
+                .try_global::<AgentReadMarks>()
+                .is_some_and(|marks| marks.0.contains_key(&(self.host_id, self.pane_id)));
         if session.as_ref().is_some_and(|s| s.rich) {
             self.agent_was_rich = true;
         }
@@ -5131,34 +5123,48 @@ impl TerminalView {
 
         let status = session.as_ref().map(|s| s.status);
         let turns = session.as_ref().map_or(0, |s| s.turns);
+        let asks = status == Some(AgentStatus::Waiting)
+            && session.as_ref().is_some_and(|s| s.prompt.is_some());
+        let asked = std::mem::replace(&mut self.agent_asked, asks);
         if adopted_baseline {
+            self.last_agent_status = status;
             // From here on this app is watching the pane, so a later rebuild
             // must find a mark rather than adopt its own replay.
             self.record_agent_read_mark(turns, cx);
+            return false;
         }
-        if status == self.last_agent_status {
+        // A pane that waits for a subagent goes on waiting when its own agent
+        // asks something as well. That is news all the same.
+        if status == self.last_agent_status && (asked || !asks) {
             return false;
         }
         let prev = std::mem::replace(&mut self.last_agent_status, status);
-        let first_sight = !std::mem::replace(&mut self.agent_status_seen, true);
-        self.pending_finish_notice = None;
         // tty7's own conclusion, not the agent's: the user interrupted the
         // turn, or it went silent. Neither is a result to announce.
         let inferred = session.as_ref().is_some_and(|s| s.inferred);
 
+        // The turn is over, and a subagent it left behind asks for something:
+        // the row of that one tells of it. What the reader has seen of the turn
+        // stays as it is, for when the pane is back to `Done`.
+        if inferred && status == Some(AgentStatus::Waiting) {
+            cx.notify();
+            return false;
+        }
+
         // A view built over a pane that already holds a finished turn sees
-        // `Done` arrive from nothing, the same as a turn finishing now. If the
-        // pane's previous view left a mark for this session at this turn count,
-        // it is the turn the reader was already shown: take their badge back as
-        // they left it instead of raising a new one (#870). A turn that
-        // finished after the old view went has no such mark, or a lower count.
-        if first_sight
-            && status == Some(AgentStatus::Done)
+        // `Done` arrive from nothing, the same as a turn finishing now, and so
+        // does one whose pane waited for a subagent since. If there is a mark
+        // for this session at this turn count, it is the turn the reader was
+        // already shown: take their badge back as they left it instead of
+        // raising a new one (#870). A turn that finished after the old view
+        // went has no such mark, or a lower count. A daemon that does not count
+        // is at none forever, and there only a mark left at `Done` will do.
+        if status == Some(AgentStatus::Done)
             && let Some(mark) = cx
                 .try_global::<AgentReadMarks>()
                 .and_then(|marks| marks.0.get(&(self.host_id, self.pane_id)))
                 .filter(|mark| {
-                    mark.status == Some(AgentStatus::Done)
+                    (turns != 0 || mark.status == Some(AgentStatus::Done))
                         && mark.session == self.last_agent_session
                         && mark.turns == turns
                 })
@@ -5170,6 +5176,7 @@ impl TerminalView {
             cx.notify();
             return false;
         }
+        self.pending_finish_notice = None;
 
         let turn_finished = status == Some(AgentStatus::Done) && prev != Some(AgentStatus::Done);
 
@@ -12079,6 +12086,12 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the notifications of the panes said.
+    static TOLD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// How often a link's line was lifted out of the grid.
 #[cfg(test)]
 mod link_line_probe {
@@ -12488,9 +12501,27 @@ mod gpui_tests {
         cx: &mut TestAppContext,
         daemon: &mut Stream,
     ) {
-        use crate::core::cli_agent::AgentSessionState;
+        report_agent_turn_as(status, turns, false, pane, cx, daemon)
+    }
 
-        let state = AgentSessionState {
+    fn report_agent_turn_as(
+        status: crate::core::cli_agent::AgentStatus,
+        turns: u64,
+        inferred: bool,
+        pane: &gpui::Entity<TerminalView>,
+        cx: &mut TestAppContext,
+        daemon: &mut Stream,
+    ) {
+        let state = agent_session(status, turns, inferred);
+        report_agent_session(state, pane, cx, daemon);
+    }
+
+    fn agent_session(
+        status: crate::core::cli_agent::AgentStatus,
+        turns: u64,
+        inferred: bool,
+    ) -> crate::core::cli_agent::AgentSessionState {
+        crate::core::cli_agent::AgentSessionState {
             status,
             message: None,
             session_id: Some("sid-abc".into()),
@@ -12499,11 +12530,19 @@ mod gpui_tests {
             cwd: None,
             activity: 0,
             turns,
-            inferred: false,
+            inferred,
             readout: Default::default(),
             since_ms: None,
             prompt: None,
-        };
+        }
+    }
+
+    fn report_agent_session(
+        state: crate::core::cli_agent::AgentSessionState,
+        pane: &gpui::Entity<TerminalView>,
+        cx: &mut TestAppContext,
+        daemon: &mut Stream,
+    ) {
         DaemonMsg::AgentStatus(Some(state.clone()))
             .encode(daemon)
             .unwrap();
@@ -12669,6 +12708,126 @@ mod gpui_tests {
             poll_unread(window, &after, cx),
             "rebuilding the pane is not reading it"
         );
+    }
+
+    /// A pane whose agent is done waits while a subagent that is left asks for
+    /// something, and is done again then: with no turn, the reader is told of
+    /// none, and has read what they had read.
+    #[gpui::test]
+    fn a_turn_is_not_news_again_after_a_subagent_asked(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::AgentStatus::{Done, Waiting, Working};
+
+        let (window, mut root_daemon) = harness(cx);
+        let root = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let (pane, mut daemon) = window
+            .update(cx, |_, window, cx| super::quiet_test_pane(5, window, cx))
+            .unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_handle.clone().focus(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Whether a notice of a finished turn is on its way, and whether the
+        // turn is unread.
+        let sees = |pane: &gpui::Entity<TerminalView>, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.poll_agent_status(true, window, cx);
+                    let told = pane.pending_finish_notice.is_some();
+                    (told, pane.agent_result_unread())
+                })
+            })
+            .unwrap()
+        };
+        for (pane, daemon, unread) in [(&pane, &mut daemon, true), (&root, &mut root_daemon, false)]
+        {
+            report_agent_turn(Working, 0, pane, cx, daemon);
+            assert_eq!(sees(pane, cx), (false, false));
+            report_agent_turn(Done, 1, pane, cx, daemon);
+            assert_eq!(sees(pane, cx), (true, unread));
+            for sent in [false, true] {
+                if sent {
+                    cx.update(|cx| pane.update(cx, |pane, _| pane.pending_finish_notice = None));
+                }
+                report_agent_turn_as(Waiting, 1, true, pane, cx, daemon);
+                assert_eq!(sees(pane, cx).0, !sent);
+                report_agent_turn(Done, 1, pane, cx, daemon);
+                assert_eq!(sees(pane, cx), (!sent, unread));
+            }
+
+            // The next turn ended while the pane showed the wait.
+            report_agent_turn_as(Waiting, 1, true, pane, cx, daemon);
+            sees(pane, cx);
+            report_agent_turn_as(Waiting, 2, true, pane, cx, daemon);
+            assert!(!sees(pane, cx).0);
+            report_agent_turn(Done, 2, pane, cx, daemon);
+            assert_eq!(sees(pane, cx), (true, unread));
+        }
+    }
+
+    /// The pane waits already, for a subagent whose row tells of it. Nothing
+    /// but the pane tells that its own agent needs the reader too.
+    #[gpui::test]
+    fn a_request_of_the_agent_is_news_while_a_subagent_asks(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::AgentStatus::{Done, Waiting};
+        use crate::core::cli_agent::{AgentPrompt, AgentPromptKind};
+
+        let (window, mut daemon) = harness(cx);
+        let pane = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let told = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                pane.update(cx, |pane, cx| pane.poll_agent_status(true, window, cx))
+            })
+            .unwrap();
+            super::TOLD.take()
+        };
+        report_agent_turn(Done, 1, &pane, cx, &mut daemon);
+        told(cx);
+        report_agent_turn_as(Waiting, 1, true, &pane, cx, &mut daemon);
+        assert_eq!(told(cx), [""; 0], "the row tells of it");
+        // The next turn is under way, and the subagent still asks.
+        report_agent_turn_as(Waiting, 1, false, &pane, cx, &mut daemon);
+        assert_eq!(told(cx), [""; 0]);
+        for asks in [true, false, true] {
+            let mut shown = agent_session(Waiting, 1, false);
+            shown.message = Some(if asks { "its own" } else { "the subagent's" }.into());
+            shown.prompt = asks.then(|| AgentPrompt {
+                id: "ask".into(),
+                kind: AgentPromptKind::Permission {
+                    tool: "Bash".into(),
+                    summary: "make".into(),
+                    detail: None,
+                },
+            });
+            report_agent_session(shown, &pane, cx, &mut daemon);
+            assert_eq!(told(cx), vec!["its own"; asks.into()]);
+            assert_eq!(told(cx), [""; 0], "said once");
+        }
+    }
+
+    /// Nor to an app that came when the subagent already asked.
+    #[gpui::test]
+    fn a_turn_from_before_the_app_is_no_news_after_a_subagent_asked(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::AgentStatus::{Done, Waiting};
+
+        crate::core::config::pin_test_config_dir();
+        let (window, _root_daemon) = harness(cx);
+        let (pane, mut daemon) = window
+            .update(cx, |_, window, cx| {
+                super::quiet_reattached_test_pane(2, window, cx)
+            })
+            .unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_handle.clone().focus(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        report_agent_turn_as(Waiting, 1, true, &pane, cx, &mut daemon);
+        assert!(!poll_unread(window, &pane, cx));
+        report_agent_turn(Done, 1, &pane, cx, &mut daemon);
+        assert!(!poll_unread(window, &pane, cx));
     }
 
     /// The badge answers "did the reader see this?", so it has to read the

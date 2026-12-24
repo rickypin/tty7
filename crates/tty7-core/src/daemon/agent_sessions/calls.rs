@@ -5,8 +5,9 @@
 //! nothing about a request that another one waits for. So a request stays open
 //! until its own call ends, or until a report says that the agent is past all
 //! of them. The hosts do not say when the user answers in the agent itself. An
-//! approval shows in the end of the call. A refusal shows in the next call: an
-//! agent makes that once it has the results of all that it made together.
+//! approval shows in the end of the call. A refusal shows in the end of all the
+//! calls that were made together, where the host reports that, or else in the
+//! next call: an agent makes that once it has the results of the ones before.
 //!
 //! Where it is not known which call a request or a report is about, any report
 //! of a call ends the request. That is wrong when the request is still open,
@@ -55,10 +56,13 @@ impl OpenCall {
 }
 
 #[derive(Default)]
-pub(super) struct OpenCalls {
+pub(in crate::daemon) struct OpenCalls {
     /// In the order they began, and the ones that ask after those, in the order
     /// they asked.
     open: Vec<OpenCall>,
+    /// The agent says when all that it made together is over, so a call that
+    /// begins before that was made together with the others, however late.
+    batches: bool,
     /// When a request was last answered here.
     answered_ms: Option<u64>,
 }
@@ -66,7 +70,7 @@ pub(super) struct OpenCalls {
 impl OpenCalls {
     /// Take in an event that the row took. `waiting` is what the row waits for
     /// after it, and `asks` the call that a hook said this is about.
-    pub(super) fn follow(
+    pub(in crate::daemon) fn follow(
         &mut self,
         event: &AgentSessionEventKind,
         asks: Option<&AskedCall>,
@@ -97,8 +101,21 @@ impl OpenCalls {
         }
     }
 
+    /// All that the agent made together is over, with what it asked about.
+    pub(in crate::daemon) fn batch_over(&mut self) {
+        self.open.clear();
+        self.batches = true;
+    }
+
+    /// Whether a call that begins now seems to be a later one than the calls
+    /// that ask, which says that nothing is asked about those any more.
+    pub(in crate::daemon) fn later_ones_begin(&self, now: u64) -> bool {
+        let asked_last = self.requests().map(|request| request.since_ms).max();
+        !self.batches && asked_last.is_some_and(|since| now.abs_diff(since) > MADE_TOGETHER_MS)
+    }
+
     /// The open request with this id.
-    pub(super) fn request(&self, request_id: &str) -> Option<&WaitingSummary> {
+    pub(in crate::daemon) fn request(&self, request_id: &str) -> Option<&WaitingSummary> {
         self.open.iter().find_map(|call| call.waits_for(request_id))
     }
 
@@ -133,8 +150,7 @@ impl OpenCalls {
     }
 
     fn begin(&mut self, id: String, tool: Option<String>, summary: String, now: u64) {
-        let asked_last = self.requests().map(|request| request.since_ms).max();
-        if asked_last.is_some_and(|since| now.abs_diff(since) > MADE_TOGETHER_MS) {
+        if self.later_ones_begin(now) {
             self.forget_requests();
         }
         self.open.retain(|call| call.id != id);

@@ -35,6 +35,8 @@ pub enum HookEventName {
     ToolStart,
     ToolEnd,
     ToolComplete,
+    /// All the calls that the agent made together have ended.
+    ToolBatchEnd,
     Notification,
     Stop,
     SessionEnd,
@@ -136,6 +138,8 @@ pub struct HookPayload {
     pub raw_event: String,
     pub session_id: Option<String>,
     pub message: Option<String>,
+    /// What a `Notification` of Claude's is about, where the hook says so.
+    pub notification_type: Option<String>,
     pub cwd: Option<String>,
     pub source: Option<String>,
     pub readout: AgentReadout,
@@ -192,6 +196,20 @@ impl HookPayload {
             _ => None,
         }
     }
+
+    /// Whether this is Claude saying that a request for permission is still
+    /// open. It says so some seconds after the request itself, which only an
+    /// older Claude does not report, and never for whom: a request of a
+    /// subagent reads as one of the main agent. A hook from before
+    /// `notification_type` is taken to say the same.
+    pub fn repeats_a_request(&self) -> bool {
+        self.agent == Some(CLIAgent::Claude)
+            && self.event == HookEventName::Notification
+            && self
+                .notification_type
+                .as_deref()
+                .is_none_or(|kind| kind == "permission_prompt")
+    }
 }
 
 fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -241,6 +259,7 @@ fn parse_event_name(raw: &str, value: &Value) -> HookEventName {
         "tool-start" | "tool_execution_start" => HookEventName::ToolStart,
         "tool-end" | "tool_execution_end" => HookEventName::ToolEnd,
         "tool-complete" => HookEventName::ToolComplete,
+        "tool-batch-end" => HookEventName::ToolBatchEnd,
         "notification" => HookEventName::Notification,
         "stop" | "agent_settled" => HookEventName::Stop,
         "session-end" | "session_shutdown" | "session-shutdown" => HookEventName::SessionEnd,
@@ -407,6 +426,7 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         raw_event,
         session_id,
         message,
+        notification_type: str_field(&value, &["notification_type"]).map(str::to_string),
         cwd,
         source,
         readout,
@@ -782,6 +802,9 @@ pub enum HookSessionPlan {
         outcome: SessionOutcome,
         reply: Option<String>,
     },
+    /// Every call the agent had under way is over, and what it asked about one
+    /// of them too. Not an event of its own: nothing of it is for the log.
+    CallsOver,
     /// Known/unknown sentinel with no virtual-session effect.
     Ignore,
 }
@@ -818,8 +841,18 @@ fn asked_call(payload: &HookPayload) -> Option<AskedCall> {
     })
 }
 
+/// What a request is, for the row that shows it and for the hook that waits for
+/// the answer alike. What is asked says it, and not the event: Claude reports a
+/// question as a request for permission as well.
+pub fn waiting_kind(payload: &HookPayload, otherwise: WaitingKind) -> WaitingKind {
+    match payload.prompt.as_ref().map(|prompt| &prompt.kind) {
+        Some(AgentPromptKind::Question { .. }) => WaitingKind::Question,
+        Some(AgentPromptKind::Permission { .. }) => WaitingKind::Permission,
+        None => otherwise,
+    }
+}
+
 fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessionEventKind {
-    let mut kind = default_kind;
     let mut summary = None;
     let mut fallback_tool = None;
     // The bridge's opaque decision id wins over the prompt id (which can be a
@@ -831,7 +864,6 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
         }
         match &prompt.kind {
             AgentPromptKind::Question { questions } => {
-                kind = WaitingKind::Question;
                 summary = questions.first().map(|question| question.text.clone());
             }
             AgentPromptKind::Permission {
@@ -839,7 +871,6 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
                 summary: prompt_summary,
                 ..
             } => {
-                kind = WaitingKind::Permission;
                 if !prompt_summary.trim().is_empty() {
                     summary = Some(prompt_summary.clone());
                 } else if !tool.trim().is_empty() {
@@ -858,7 +889,7 @@ fn waiting_event(payload: &HookPayload, default_kind: WaitingKind) -> AgentSessi
         .map(|id| normalize_request_id(&id))
         .filter(|id| !id.is_empty());
     AgentSessionEventKind::Waiting {
-        kind,
+        kind: waiting_kind(payload, default_kind),
         summary,
         request_id,
     }
@@ -911,6 +942,7 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
                 asks: None,
             }
         }
+        HookEventName::ToolBatchEnd => HookSessionPlan::CallsOver,
         HookEventName::PermissionRequest => HookSessionPlan::Events {
             events: vec![waiting_event(payload, WaitingKind::Permission)],
             create_if_missing: true,

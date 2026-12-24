@@ -73,6 +73,19 @@ Every tab chip and sidebar row carries a dot:
   <img src="/images/agent-status.webp" alt="Agent status dots" />
 </Frame>
 
+Claude Code can need your permission for several things at once and asks one
+after the other. The dot then stays amber until the last of them is settled. (Two
+for the very same command cannot be told apart and count as one.) It does not say
+when you approve something in its own window, so after that the dot changes once
+the command has run.
+
+When a subagent of Claude Code needs you, that shows at once on
+[the subagent's own row](/agents/virtual-agent-sessions), on the tab and in the
+tray. The dot follows some seconds later, when Claude says again that it needs
+you, also if the turn is over and the subagent runs in the background. Once no
+subagent asks any more, the dot is back to what the agent in the pane is at. If
+that is a turn that was done before, you are not told of it again.
+
 The same three states are what `tty7 agents` reports as `working` / `waiting` /
 `done`, and what [`tty7 wait`](/agents/orchestration) blocks on. A fourth state,
 `idle`, carries no dot — it is an agent that has not started a turn.

@@ -1138,7 +1138,9 @@ pub struct AgentSessionState {
     /// the user interrupted ([`Self::assume_interrupted`]) or one that went
     /// quiet for too long ([`Self::assume_stale`]). Cleared by the next real
     /// event, and a tool finishing after it proves the guess wrong and puts
-    /// the turn back on [`AgentStatus::Working`].
+    /// the turn back on [`AgentStatus::Working`]. Also a pane that waits for a
+    /// subagent while the turn of its own agent is over. A client announces
+    /// none of these.
     #[serde(default)]
     pub inferred: bool,
     /// The agent's settings as its hooks last described them. Only Claude
@@ -1264,6 +1266,19 @@ impl AgentSessionState {
             .map(|since| now_ms.saturating_sub(since) / 1000)
     }
 
+    /// What the agent asked is answered or given up, and the turn goes on.
+    /// Whether it did wait: not where only a desktop notification said so,
+    /// which can be about anything.
+    pub fn end_wait(&mut self) -> bool {
+        if !self.rich || self.status != AgentStatus::Waiting {
+            return false;
+        }
+        self.status = AgentStatus::Working;
+        self.message = None;
+        self.prompt = None;
+        true
+    }
+
     pub fn apply_event(&mut self, ev: &AgentEvent) {
         // Phase 2d hook events that only describe a child session must not
         // change the pane's own turn or readout.
@@ -1338,6 +1353,7 @@ impl AgentSessionState {
             }
             AgentEventKind::ToolStart
             | AgentEventKind::ToolEnd
+            | AgentEventKind::ToolBatchEnd
             | AgentEventKind::SubagentStart
             | AgentEventKind::SubagentStop
             | AgentEventKind::UiPromptStart
@@ -1369,6 +1385,9 @@ pub enum AgentEventKind {
     ToolComplete,
     ToolStart,
     ToolEnd,
+    /// All the calls the agent made together have ended, also the ones that
+    /// were refused and have no end of their own.
+    ToolBatchEnd,
     Notification,
     Stop,
     SessionEnd,
@@ -1384,11 +1403,14 @@ pub enum AgentEventKind {
 impl AgentEventKind {
     /// Events added for virtual-session hook reporting. The pane keeps its own
     /// turn state untouched when one of these arrives through the pane path.
+    /// One about calls can still end what the agent waits for
+    /// ([`AgentSessionState::end_wait`]), which takes knowing the calls.
     pub fn is_pane_noop(self) -> bool {
         matches!(
             self,
             AgentEventKind::ToolStart
                 | AgentEventKind::ToolEnd
+                | AgentEventKind::ToolBatchEnd
                 | AgentEventKind::SubagentStart
                 | AgentEventKind::SubagentStop
                 | AgentEventKind::UiPromptStart
@@ -1411,6 +1433,9 @@ pub struct AgentEvent {
     /// What a `PermissionRequest` or `QuestionAsked` asks, when the hook
     /// could tell (see [`crate::core::pending_prompt`]).
     pub prompt: Option<AgentPrompt>,
+    /// A `Stop` that is the user's doing: a request refused, or the turn
+    /// interrupted.
+    pub interrupted: bool,
 }
 
 pub fn parse_agent_event(payload: &[u8]) -> Option<AgentEvent> {
@@ -1471,6 +1496,8 @@ pub fn parse_agent_event_body(json: &[u8]) -> Option<AgentEvent> {
         readout: AgentReadout,
         #[serde(default, deserialize_with = "crate::core::pending_prompt::lenient")]
         prompt: Option<AgentPrompt>,
+        #[serde(default)]
+        interrupted: Option<serde_json::Value>,
     }
 
     let w: Wire = serde_json::from_slice(json).ok()?;
@@ -1485,6 +1512,8 @@ pub fn parse_agent_event_body(json: &[u8]) -> Option<AgentEvent> {
         source: nonempty(w.source),
         readout: w.readout,
         prompt: w.prompt,
+        interrupted: kind == AgentEventKind::Stop
+            && w.interrupted == Some(serde_json::Value::Bool(true)),
     })
 }
 
@@ -1505,6 +1534,7 @@ mod tests {
             source: None,
             readout,
             prompt: None,
+            interrupted: false,
         };
         state.apply_event(&event(AgentReadout {
             permission_mode: Some("plan".into()),
@@ -2101,6 +2131,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         s.apply_event(&ev(AgentEventKind::SessionStart, None, Some("sid-1")));
@@ -2166,6 +2197,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         });
         assert_eq!(s.status, AgentStatus::Idle);
         assert_eq!(s.message, None);
@@ -2184,6 +2216,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2220,6 +2253,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2284,6 +2318,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt,
+            interrupted: false,
         }
     }
 
@@ -2423,6 +2458,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2443,6 +2479,23 @@ mod tests {
 
         s.apply_event(&ev(AgentEventKind::ToolComplete));
         assert_eq!(s.status, AgentStatus::Working);
+    }
+
+    #[test]
+    fn only_a_wait_that_the_agent_reported_can_be_over() {
+        let mut s = AgentSessionState {
+            status: AgentStatus::Waiting,
+            message: Some("turn completed".into()),
+            ..AgentSessionState::default()
+        };
+        let notified = s.clone();
+        assert!(!s.end_wait());
+        assert_eq!(s, notified);
+
+        s.rich = true;
+        assert!(s.end_wait());
+        assert_eq!((s.status, &s.message), (AgentStatus::Working, &None));
+        assert!(!s.end_wait());
     }
 
     #[test]
@@ -2484,6 +2537,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2518,6 +2572,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();

@@ -22,15 +22,19 @@ use crate::daemon::protocol::{
 };
 use crate::daemon::{fs_calls, shell_integration};
 
+mod asks;
 mod cwd_check;
 mod input;
 mod rest;
+mod subagent_wait;
 
+use asks::{AgentAsks, Request};
 use cwd_check::CwdCheck;
 use input::PaneInput;
 #[cfg(unix)]
 pub(crate) use rest::ReaderHold;
 use rest::{Intake, ReaderRest};
+use subagent_wait::SubagentWait;
 
 #[cfg(windows)]
 fn default_prog() -> CommandBuilder {
@@ -936,6 +940,10 @@ struct PaneState {
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     agent_clock: AgentClock,
+    /// Not carried over a daemon handoff: from there on any call that ends
+    /// ends the wait, until the agent asks again.
+    asks: AgentAsks,
+    subagent_wait: Option<SubagentWait>,
     alive: bool,
     exit_code: Option<i32>,
     /// When a reattach last made the program on this pane repaint; see
@@ -2108,6 +2116,8 @@ impl DaemonPane {
                 agent_session: None,
                 agent_argv: None,
                 agent_clock: AgentClock::default(),
+                asks: AgentAsks::default(),
+                subagent_wait: None,
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
@@ -2309,7 +2319,7 @@ impl DaemonPane {
             agent: st.agent,
             agent_pid: st.agent_pid,
             agent_argv: st.agent_argv.clone(),
-            agent_session: st.agent_session.clone(),
+            agent_session: subagent_wait::to_hand_over(&st),
             head_modes: st.ring.head_modes.restore_bytes(),
         }))
     }
@@ -2407,6 +2417,8 @@ impl DaemonPane {
                 agent_session: carried.agent_session,
                 agent_argv: carried.agent_argv,
                 agent_clock: AgentClock::default(),
+                asks: AgentAsks::default(),
+                subagent_wait: None,
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
@@ -2476,6 +2488,8 @@ impl DaemonPane {
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
+            asks: AgentAsks::default(),
+            subagent_wait: None,
             alive: true,
             exit_code: None,
             last_redraw_nudge: None,
@@ -3072,9 +3086,23 @@ impl DaemonPane {
         agent_state_snapshot(&self.state.lock().unwrap())
     }
 
-    /// See [`expire_stale_agent`].
-    pub fn expire_stale_agent(&self) {
-        expire_stale_agent(&mut self.state.lock().unwrap(), std::time::Instant::now());
+    /// See [`expire_stale_agent`]. A turn that waits for a subagent is as quiet
+    /// as that one is while it waits for the user.
+    pub fn expire_stale_agent(
+        &self,
+        sessions: Option<&crate::daemon::agent_sessions::AgentSessionRegistry>,
+    ) {
+        // Not every change to a row is told of.
+        if let Some(sessions) = sessions {
+            self.end_subagent_wait(sessions);
+        }
+        let subagent_asks = sessions.is_some_and(|sessions| self.a_subagent_asks(sessions));
+        let mut st = self.state.lock().unwrap();
+        let now = std::time::Instant::now();
+        if subagent_asks {
+            st.agent_clock.last_event = Some(now);
+        }
+        expire_stale_agent(&mut st, now);
     }
 
     /// Apply an agent hook's report that came over the socket rather than
@@ -3274,8 +3302,21 @@ impl DaemonPane {
         {
             registry.end_finished_subagents(self.id, &payload);
         }
+        // Claude has said this already, and for whom. What it asked for itself
+        // the pane knows.
+        let repeated = payload.repeats_a_request()
+            && sessions.is_some_and(|registry| match (&route, &payload.session_id) {
+                (HookRoute::Pane, Some(session)) => registry.a_subagent_asks(self.id, session),
+                _ => registry.asks_already(&payload),
+            });
         match route {
             HookRoute::Ignore(_) => Ok(None),
+            HookRoute::Child(_) | HookRoute::Pane if repeated => {
+                if let Some(registry) = sessions {
+                    self.wait_for_subagent(&payload, registry);
+                }
+                Ok(None)
+            }
             HookRoute::Child(child) => {
                 // Codex's server goes on when the pane's process is gone, and so
                 // does a subagent that has a row there.
@@ -3352,16 +3393,18 @@ impl DaemonPane {
                         st.agent_process = Some(agent_pid);
                     }
                 }
-                self.apply_own_report(event, front)?;
+                self.apply_agent_report(event, Some(&payload), front)?;
                 describe_launched();
-                if !payload.decision_via_hook || broken {
-                    return Ok(None);
-                }
-                let Some(registry) = sessions else {
+                let Some(registry) = sessions.filter(|_| !broken) else {
                     return Ok(None);
                 };
-                let host = crate::host::local::LocalHost::shared();
-                match registry.apply_pane_hook_decision(self.id, &payload, pid, &*host) {
+                if let Err(error) = registry.follow_pane_hook(self.id, &payload) {
+                    log::debug!("pane {}: a row keeps its request: {error}", self.id);
+                }
+                if !payload.decision_via_hook {
+                    return Ok(None);
+                }
+                match registry.apply_pane_hook_decision(self.id, &payload, pid) {
                     Ok(pending) => Ok(pending),
                     Err(error) => {
                         log::debug!(
@@ -3390,14 +3433,16 @@ impl DaemonPane {
         &self,
         event: crate::core::cli_agent::AgentEvent,
     ) -> Result<(), String> {
-        self.apply_own_report(event, None)
+        self.apply_agent_report(event, None, None)
     }
 
-    /// [`Self::apply_reported_agent_event`], with what is in front of the pane
-    /// if that was looked up for the report.
-    fn apply_own_report(
+    /// [`Self::apply_reported_agent_event`], with the whole of the report that
+    /// `event` was read from, where that is at hand, and with what is in front of
+    /// the pane if that was looked up for the report.
+    fn apply_agent_report(
         &self,
         event: crate::core::cli_agent::AgentEvent,
+        hook: Option<&crate::core::agent_hook_route::HookPayload>,
         front: Option<ForegroundAgentProbe>,
     ) -> Result<(), String> {
         let (mut st, broken) = match self.state.lock() {
@@ -3424,7 +3469,7 @@ impl DaemonPane {
         {
             apply_foreground_probe(&mut st, front);
         }
-        apply_agent_signals(&mut st, vec![event], None);
+        apply_agent_signals(&mut st, vec![event], hook, None);
         let after = observed_facts(&st);
         drop(st);
         if !self.shutting_down.load(Ordering::SeqCst) && facts_changed(&before, &after) {
@@ -4848,7 +4893,7 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
             },
         );
     }
-    apply_agent_signals(st, signals.agent_events, signals.notification);
+    apply_agent_signals(st, signals.agent_events, None, signals.notification);
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -4912,9 +4957,12 @@ fn settle_interrupt(st: &mut PaneState, armed_at: u64) {
     if st.agent_clock.generation != armed_at || !st.alive {
         return;
     }
+    subagent_wait::lift(st);
     let Some(sess) = st.agent_session.as_mut().filter(|s| s.mid_turn()) else {
+        subagent_wait::lay(st);
         return;
     };
+    st.subagent_wait = None;
     let before = sess.status;
     sess.assume_interrupted();
     sess.note_transition(Some(before), unix_ms());
@@ -4952,26 +5000,25 @@ fn expire_stale_agent(st: &mut PaneState, now: std::time::Instant) {
     notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
 }
 
+/// `hook` is all of the one report that `events` then holds, when it did not come
+/// through the terminal, which gets less of it.
 fn apply_agent_signals(
     st: &mut PaneState,
     events: Vec<crate::core::cli_agent::AgentEvent>,
+    hook: Option<&crate::core::agent_hook_route::HookPayload>,
     notification: Option<String>,
 ) {
-    use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+    use crate::core::cli_agent::{AgentEventKind, AgentSessionState, AgentStatus};
 
     if events.is_empty() && notification.is_none() {
         return;
     }
-    let before = st.agent_session.clone();
+    let shown = st.agent_session.clone();
+    subagent_wait::lift(st);
+    let before = st.agent_session.as_ref().map(|s| s.status);
     let now_ms = unix_ms();
 
     for event in &events {
-        // Sentinels added for virtual-session children (tool start/end,
-        // subagent start/stop, UI prompt markers) leave the pane's own turn
-        // untouched when they take the pane path.
-        if event.kind.is_pane_noop() {
-            continue;
-        }
         // A hook names the agent that emitted it. Once this pane has a
         // foreground agent, a different one's session id must not land here:
         // omp forking with a Claude UUID is "session not found".
@@ -4980,9 +5027,43 @@ fn apply_agent_signals(
         {
             continue;
         }
+        let request = match hook {
+            Some(hook) => st.asks.follow(hook, now_ms),
+            None => {
+                st.asks.forget_calls();
+                Request::Unknown
+            }
+        };
+        // Sentinels added for virtual-session children (tool start/end,
+        // subagent start/stop, UI prompt markers) leave the pane's own turn
+        // untouched when they take the pane path, but for a request of the
+        // pane's that is over with them. They are no sign that a turn goes on
+        // which the user may just have interrupted.
+        if event.kind.is_pane_noop() {
+            if (request == Request::Over || event.kind == AgentEventKind::ToolBatchEnd)
+                && let Some(sess) = &mut st.agent_session
+                && sess.end_wait()
+            {
+                st.agent_clock.last_event = Some(std::time::Instant::now());
+            }
+            continue;
+        }
+        // Neither the turn nor what tty7 took for its end is there to interrupt.
+        if event.interrupted
+            && !st
+                .agent_session
+                .as_ref()
+                .is_some_and(|s| s.mid_turn() || s.inferred)
+        {
+            continue;
+        }
         if st.agent.is_none() && event.agent.is_some() {
             st.agent = event.agent;
             notify(st, DaemonMsg::Agent(st.agent));
+        }
+        // A subagent that asked can have gone with the turn, and not say so.
+        if event.interrupted {
+            st.subagent_wait = None;
         }
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
         st.agent_clock.last_event = Some(std::time::Instant::now());
@@ -4992,7 +5073,24 @@ fn apply_agent_signals(
             .agent_session
             .get_or_insert_with(AgentSessionState::default);
         let was = sess.status;
+        // A turn the user ended is nothing to announce, whoever says that it
+        // is over. When the agent does, a call that ends after that is a late
+        // report, and not a sign that the turn goes on.
+        let interrupted = event.interrupted || st.asks.interrupted;
+        if interrupted {
+            sess.inferred = false;
+        }
+        let asks = (sess.message.clone(), sess.prompt.clone());
         sess.apply_event(event);
+        if event.kind == AgentEventKind::ToolComplete
+            && request == Request::Open
+            && was == AgentStatus::Waiting
+        {
+            sess.status = was;
+            (sess.message, sess.prompt) = asks;
+        }
+        st.asks.interrupted = interrupted && sess.status == AgentStatus::Done;
+        sess.inferred |= st.asks.interrupted;
         sess.note_transition(Some(was), now_ms);
     }
 
@@ -5015,10 +5113,11 @@ fn apply_agent_signals(
 
     // The notification-only path, and a session this batch created.
     if let Some(sess) = st.agent_session.as_mut() {
-        sess.note_transition(before.as_ref().map(|b| b.status), now_ms);
+        sess.note_transition(before, now_ms);
     }
 
-    if st.agent_session != before {
+    subagent_wait::lay(st);
+    if st.agent_session != shown {
         notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
     }
 }
@@ -5228,6 +5327,10 @@ fn apply_agent(
     }
     // The session belongs to whoever was in the foreground. Switching from
     // Claude to omp (or back to the shell) must not keep the previous id.
+    if st.agent.is_some() || st.agent_session.is_some() {
+        st.asks = AgentAsks::default();
+        st.subagent_wait = None;
+    }
     if st.agent_session.is_some() {
         st.agent_session = None;
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
@@ -5800,6 +5903,9 @@ fn flooded_pane_size() -> WinSize {
     }
 }
 
+#[cfg(all(test, unix))]
+mod claude_waiting_tests;
+
 #[cfg(test)]
 mod tests {
 
@@ -6268,7 +6374,7 @@ mod tests {
     }
 
     /// The rows of a machine whose one workspace has pane 1.
-    fn sessions_of_pane_one() -> (
+    pub(super) fn sessions_of_pane_one() -> (
         tempfile::TempDir,
         Arc<crate::core::machine::MachineStore>,
         Arc<crate::daemon::agent_sessions::AgentSessionRegistry>,
@@ -8149,6 +8255,8 @@ mod tests {
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
+            asks: AgentAsks::default(),
+            subagent_wait: None,
             alive,
             exit_code: None,
             last_redraw_nudge: None,
@@ -8342,7 +8450,9 @@ mod tests {
                 source: None,
                 readout: Default::default(),
                 prompt: None,
+                interrupted: false,
             }],
+            None,
             None,
         );
         assert_ne!(st.agent_clock.generation, before);
@@ -8362,6 +8472,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
         let mut st = test_state(true);
         st.agent_session = Some(AgentSessionState {
@@ -8375,6 +8486,7 @@ mod tests {
                 event(AgentEventKind::PromptSubmit),
                 event(AgentEventKind::Stop),
             ],
+            None,
             None,
         );
         let sess = st.agent_session.as_ref().unwrap();

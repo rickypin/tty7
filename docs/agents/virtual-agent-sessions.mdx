@@ -655,10 +655,11 @@ stay unchanged in name, semantics, and truncation: `agent`, `event`,
 `is_sidechain`/`isSidechain`, `tool_name`, and `tool_summary`/`summary`
 (clipped). `before_agent_start` carries a clipped prompt (≤4096 bytes), and
 tool/reply summaries are clipped (≤512 bytes). Four more fields describe
-subagents and are used for nothing else:
+subagents, and but for `call` are used for nothing else:
 
 - `call`: an [`ActivityCall`](#normalized-events) for a tool report made by a
-  subagent.
+  subagent. From a Claude in the pane it has the `id` of the call, and `failed`
+  at its end, for [telling its calls apart](#several-calls-at-once).
 - `reply` (≤8192 bytes): what a subagent handed back when it finished, or what a
   turn of a Pi came to.
 - `launched`: `{agent_id, name, task, running, finished}`. For Claude it is in
@@ -677,13 +678,20 @@ subagent's or not: `{tool, text, complete}`, all that the request asks for. See
 
 They go to the daemon's socket only. The fallback that writes a report to the
 pane's terminal strips all five, and from a report with an `agent_id` the
-summaries as well; the failed call of a subagent is not written there at all,
-since the pane would take it for a call of its own. The reports of a Pi have no
+summaries as well. Three reports of Claude's are not written there at all: a
+failed call, which the pane would take for a call of its own that ended, the end
+of all calls, and the start of a call of its own. The reports of a Pi have no
 `agent_id` and keep their summaries there. A question or a permission request is
 written there, and so is the summary of a launch by the pane's own agent, which
 is the subagent's name: the pane shows both. A field that does not parse is left
-out and the rest of the report still counts. `build_hook_body` must pass the new
-fields through while keeping existing truncation and pane behavior intact.
+out and the rest of the report still counts.
+
+Two fields say more about a report of Claude's: `notification_type`, as Claude
+gives it, and `interrupted: true` in a `stop` that is the user's doing. See
+[the status of the pane](#the-status-of-a-claude-in-the-pane).
+
+`build_hook_body` must pass the new fields through while keeping existing
+truncation and pane behavior intact.
 Because the Pi/Claude hook templates and body fields change, bump the hooks
 outdated detection so an installed bridge from the previous template reports
 `Outdated` and reinstalls; template/state tests must pin that transition.
@@ -811,9 +819,18 @@ Routing rules:
    also how a subagent that outlives a daemon restart is found again. A late tool
    end reattaches nothing.
 
-A subagent's report leaves the status of its pane alone. It does count as a sign
+A subagent's report leaves the status of its pane alone, but for
+[the end of a wait](#a-pane-that-waits-for-a-subagent). It does count as a sign
 of life: a turn that waits for a subagent is not given up on as stale while the
-subagent reports.
+subagent reports, nor while a subagent of Claude's waits for the user.
+
+Some seconds after Claude asks for permission it sends a `Notification` of the
+type `permission_prompt` as well, without an `agent_id` also when a subagent
+asked. While a row of that session shows a request, such a `Notification` changes
+no row: the request itself was reported, and for whom. If a subagent is among
+those that ask, it has the pane wait for that one. If none is, it marks the pane
+as waiting for its own agent, as it always did; a Claude that reports no
+`PermissionRequest` has nothing else.
 
 ### Answering a request from tty7
 
@@ -823,6 +840,11 @@ Deny. Only Claude and Codex have such hooks, and only a report with a tool input
 is held. Codex's subagents are not: they ask in Codex's own window. Neither are
 sessions started through `tty7 trace`, whose hooks are off, nor Pi and the other
 agents; their requests are shown and have no buttons.
+
+Claude reports a question twice: before the call, and as a request for permission
+once the question is up in its window. The second takes the place of the first.
+To allow that one would be to answer the question, and tty7 has no answer to pass
+on, so it comes without an operation and only Deny works.
 
 Allow approves the agent's whole tool call. So the page shows the whole of it, in
 its own box above the buttons, and Allow works only then. This is the
@@ -882,27 +904,35 @@ it has read, in memory.
 ### Several calls at once
 
 An agent can make several tool calls together, and one of them can wait for the
-user while another ends. For a subagent of Claude or Codex the daemon keeps track
-of the calls that have started and not ended, by `call.id`. A `PermissionRequest`
-names no call, so it counts as one of the call that started last with the same
-tool and summary. While a request is open, a report of a call does this:
+user while another ends. For a subagent of Claude or Codex, and for a Claude in a
+pane, the daemon keeps track of the calls that have started and not ended, by
+`call.id`. A `PermissionRequest` names no call, so it counts as one of the call
+that started last with the same tool and summary. While a request is open, a
+report of a call does this:
 
 | Report | Effect on the request |
 |---|---|
 | The end of the call that asked | Over. |
 | The end of another call | None. If that one has the same tool and summary, the request is over: it can be the one that asked. Where both ask, both requests are. |
 | The start of a call, at most 3 seconds after the last request | None: it can have been made together with the one that asks. |
-| The start of a call later than that | Over: an agent makes its next calls when it has the results of the ones before. |
+| The start of a call later than that | Over: an agent makes its next calls when it has the results of the ones before. None once the session has reported an end of all calls: this one was then made together with the others, and was long in the writing. |
 | A call without an id, or the end of one whose start was not reported | Over. |
+| The end of all calls that were made together (Claude's `PostToolBatch`) | Over. |
 
 Every report of a call ends a request that no started call was found for, and one
-of any other session: of a Pi, of `tty7 trace`, or of the pane's own agent, whose
-calls are not reported when they start. A `Waiting` that is not about a call, as
-from a `Notification`, takes the place of all requests and ends them.
+of any other session: of a Pi, of `tty7 trace`, or of the pane's own agent where
+that is not Claude. A `Waiting` that is not about a call takes the place of all
+requests and ends them, but for the `Notification` that only
+[repeats one](#hook-ownership-routing).
+
+The end of all calls is no event: it ends a wait, adds nothing to the log, and
+does nothing to a session that does not wait.
 
 The hooks do not say when the user answers in the agent itself. After an approval
 there the session goes on waiting until the call ends, and after a refusal until a
-report from the table says that the request is over, or the turn ends.
+report from the table says that the request is over, or the turn ends. For Claude
+the end of all calls says it of a subagent's request, and `Interrupt` of one of
+the main agent, whose turn a refusal ends.
 
 Two calls can ask at the same time. The session shows the last request. The
 earlier one is still held, for what is left of its 60 seconds, and can be answered
@@ -920,6 +950,57 @@ An answer is for the request that it names and for no other. As the next request
 comes up where the last one was, the daemon refuses an answer within a second of
 one to another request that was open at the same time, with `invalid_input`, and
 goes on waiting: it can be what is left of a double click.
+
+### The status of a Claude in the pane
+
+The pane of a Claude follows the same table for the calls of its main agent, and
+a row that stands for that agent does too. The pane shows the request that was
+reported last. Claude puts its dialogs up one after the other in the order it
+asked, so the pane waits for as long as that one is open, and once it is over
+there is no other. One line of the table differs in the pane: the start of a later
+call does not end the wait, only its end does.
+
+- A failed call goes out as `tool-end`, and only ends the wait for a request of
+  its own. Like the start of a call and the end of all calls, it changes nothing
+  else about the pane.
+- `Interrupt`, which Claude reports when the user refuses a request of the main
+  agent or stops the turn with a key, goes out as `stop` with
+  `interrupted: true`. The turn is then done as one that tty7 itself took for
+  interrupted: `inferred` is set and no notification says that it finished. A
+  call that ends after that does not start the turn again. Without a turn it
+  changes nothing.
+
+#### A pane that waits for a subagent
+
+Claude puts the requests of its subagents up in the same window. So the pane
+waits for them too, from the `Notification` on that repeats one, and until no
+row of a subagent that its session has in this pane waits any more, however that came about: a
+report, an answer from the row's page, or the end of the row. This wait lies over
+the turn of the main agent.
+
+- What the main agent reports changes its turn beneath. The turn shows again when
+  the wait is over, with the `since_ms` and the `turns` that it has.
+- A request of the main agent comes first. The pane shows that one, and the wait
+  for the subagent when it is over. The status is `waiting` all along, so the
+  desktop app goes by the `prompt` to tell of such a request.
+- A turn that is done stays done beneath. The pane then waits with `inferred`
+  set: the desktop app neither tells of the wait, which the subagent's row does,
+  nor tells again that the turn has finished, whose `turns` it has seen. The phone
+  page is sent the status alone, and shows a card for each.
+- A turn that the user interrupts takes the wait with it, since Claude may not
+  report what becomes of the subagent. So does a change to another session.
+
+What the daemon knows of a pane's calls, and the turn beneath such a wait, is in
+memory and is not passed on when a new daemon takes over. Until the next request,
+any call that ends then ends a wait for the main agent, and a wait for a subagent
+lasts until the main agent reports something. If the turn beneath was over, the
+new daemon gets that turn instead of the wait. Mixed versions:
+
+| Older part | What happens |
+|---|---|
+| Hook, or the list of hooks that a running Claude started with | Without ids, any call that ends ends the wait. Without `PostToolBatch` and `Interrupt`, a refused request is over with the next call that ends, the next prompt, or the end of the turn. |
+| Client | It tells of a finished turn that a subagent asks for once more as waiting, and once more as finished after that. |
+| Daemon | It drops the end of all calls and the starts, and takes an `Interrupt` for the end of the turn, which it can then tell of as finished. Any call that ends ends the wait. A pane that waits for a subagent does so until its main agent reports something, and one whose turn is over does not wait for any. |
 
 ## Control protocol and feature negotiation
 
@@ -1563,6 +1644,11 @@ reported thread/session id.
   events route to the child virtual row as above; main-session events continue
   through the existing pane hook path unchanged. Hook messages/summaries are
   clipped; no transcript or raw tool input is sent.
+- `PostToolBatch` → `tool-batch-end`, without what it says of the calls and what
+  they returned. It is not reported when the hook's input cannot be read, as when
+  it was too long to take in whole. `Interrupt` → `stop` with
+  `interrupted: true`. Both are Claude's alone: Grok, which runs Claude's hooks
+  too, reports neither.
 - What a Claude subagent's page is made of:
   - `PostToolUse` of `Agent`/`Task` → `launched`: `agent_id` from
     `tool_response.agentId`, `name` from `description`, `task` from `prompt`,
@@ -1573,8 +1659,8 @@ reported thread/session id.
     `tool_use_id`, `tool_input.description`, `duration_ms`, and `failed` with
     `error` for the last one. A failure is sent as `tool-complete` with
     `call.failed`, so a daemon that does not know `call` still sees the call end.
-    `PostToolUseFailure` without an `agent_id` is dropped: the pane's status
-    never depended on it.
+    One without an `agent_id` is sent as `tool-end`, which leaves the pane's
+    status alone but for a request that the call made.
   - `SubagentStop.last_assistant_message`, or the message a subagent passes to
     `SubagentHandback` → `Reply`, once.
   - `Stop.background_tasks` without an `agent_id` → `background`: the `id` of
@@ -1688,7 +1774,9 @@ reported thread/session id.
   the parent pane itself is in `AgentStatus::Waiting` (handled by
   the parent's own notification path), newly waiting children do not add an
   extra system/tray notification; they only update the amber badges/attention
-  state. The parent pane's own `AgentStatus` and notification path stay
+  state. That does not hold for a parent that waits with `inferred` set, whose
+  turn is over: it has no notification of its own. The parent pane's own
+  `AgentStatus` and notification path stay
   unchanged. The parent tab shows an amber waiting indicator while any
   descendant waits and clears it when no descendant waits or the descendant
   ends. Clicking a notification/tray item opens the virtual detail view; it
