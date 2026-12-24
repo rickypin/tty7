@@ -2527,18 +2527,18 @@ fi
             if let Some(out) = run("pwsh", &["-NoProfile", "-NonInteractive"]) {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let lines: Vec<&str> = text.lines().collect();
-                assert_eq!(lines.first(), Some(&PROBE_MARKER), "{text:?}");
-                assert_eq!(lines.get(1), Some(&"__tty7_psedition=Core"), "{text:?}");
+                assert_eq!(lines.first(), Some(&PROBE_MARKER), "{out:?}");
+                assert_eq!(lines.get(1), Some(&"__tty7_psedition=Core"), "{out:?}");
                 let home = lines
                     .get(2)
                     .and_then(|l| l.strip_prefix(PS_HOME_KEY))
                     .unwrap_or_default();
                 assert!(
                     std::path::Path::new(home).join("pwsh").is_file(),
-                    "{home:?} is not pwsh's home ({text:?})"
+                    "{home:?} is not pwsh's home ({out:?})"
                 );
-                assert_eq!(parse_probe(&text), None);
-                assert!(!probe_answered_by_cmd(&text));
+                assert_eq!(parse_probe(&text), None, "{out:?}");
+                assert!(!probe_answered_by_cmd(&text), "{out:?}");
             }
         }
 
@@ -2657,6 +2657,11 @@ fi
 
         /// A throwaway home for a pwsh run, so no real profile is read, and
         /// a runtime directory of its own (see `pwsh_runtime_dir`).
+        ///
+        /// On GitHub's macOS runners pwsh now and then dies of a SIGSEGV as it
+        /// starts, with nothing written to either stream. Only the exit status
+        /// tells that from a script that printed nothing, so a test that runs
+        /// pwsh puts the whole `Output` in its messages.
         #[cfg(unix)]
         fn pwsh(home: &std::path::Path) -> std::process::Command {
             let mut cmd = std::process::Command::new("pwsh");
@@ -2699,22 +2704,17 @@ fi
             else {
                 return;
             };
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(
-                    b"Write-Output \"integrated=$env:TTY7_SHELL_INTEGRATION\"\n\
-                      Write-Output \"prompt=$((Get-Command prompt).ScriptBlock -match '133;A')\"\n\
-                      exit 7\n",
-                )
-                .unwrap();
+            let typed = child.stdin.take().unwrap().write_all(
+                b"Write-Output \"integrated=$env:TTY7_SHELL_INTEGRATION\"\n\
+                  Write-Output \"prompt=$((Get-Command prompt).ScriptBlock -match '133;A')\"\n\
+                  exit 7\n",
+            );
             let out = child.wait_with_output().expect("pwsh ran");
+            assert!(typed.is_ok(), "{typed:?}, {out:?}");
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(stdout.contains("integrated=1"), "{stdout}\n{stderr}");
-            assert!(stdout.contains("prompt=True"), "{stdout}\n{stderr}");
-            assert_eq!(out.status.code(), Some(7), "{stdout}\n{stderr}");
+            assert!(stdout.contains("integrated=1"), "{out:?}");
+            assert!(stdout.contains("prompt=True"), "{out:?}");
+            assert_eq!(out.status.code(), Some(7), "{out:?}");
         }
 
         /// The start directory line in a real pwsh: it lands in a directory
@@ -2744,13 +2744,10 @@ fi
                 assert!(out.status.success(), "{out:?}");
                 assert_eq!(
                     String::from_utf8_lossy(&out.stdout).trim_end(),
-                    want.to_str().unwrap()
+                    want.to_str().unwrap(),
+                    "{out:?}"
                 );
-                assert!(
-                    out.stderr.is_empty(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                assert!(out.stderr.is_empty(), "{out:?}");
             }
         }
     }

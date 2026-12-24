@@ -24,9 +24,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 /// The daemon either execs — in which case this socket dies and the read fails
 /// at once — or writes back why it did not. Neither takes long as a rule, but
 /// the daemon first waits for the panes that are being closed, for two seconds
-/// at most, and gives its mobile gateway three to stop. Giving up before it is
-/// done takes the old image, still answering, for a handoff that did not
-/// happen; so the timeout is well past that, and only here so a daemon that
+/// at most, gives its mobile gateway three to stop, and waits about three more
+/// for its readers and for filesystems to answer. Giving up before it is done
+/// takes the old image, still answering, for a handoff that did not happen; so
+/// the timeout is past what these add up to, and only here so a daemon that
 /// hangs mid-handoff does not hang the window with it.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after the endpoint disappears the daemon process itself gets to
@@ -1367,11 +1368,15 @@ fn handoff_closes_panes() -> bool {
 /// Every reason this can fail leaves the daemon serving: an older daemon that
 /// does not know the message, a platform with no `execve`, or a handoff the
 /// daemon refused (a broken pty pane among the reasons) leaves its panes as
-/// they were, and an `execve` that fails after the native-SSH panes were closed
-/// leaves only those closed. Callers that only want the daemon to be on the
+/// they were, and one that fails after the native-SSH panes were closed leaves
+/// only those closed. Callers that only want the daemon to be on the
 /// current build can fall back to [`restart`], which ends every pane. For
 /// broken panes, which the error names, closing them lets the handoff go ahead
-/// instead.
+/// instead. After an error with [`HANDOFF_WOULD_HANG`] in it, `restart` is no
+/// way out: it ends the panes, and can start nothing while the old daemon, held
+/// up as before, does not end.
+///
+/// [`HANDOFF_WOULD_HANG`]: crate::daemon::protocol::HANDOFF_WOULD_HANG
 pub fn hand_off() -> anyhow::Result<()> {
     use std::io::Write as _;
 

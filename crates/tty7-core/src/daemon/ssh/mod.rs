@@ -47,7 +47,7 @@ use crate::daemon::shell_integration::remote;
 use auth::AuthLimits;
 use forward::{OpenPane, RemoteForwardTable};
 use handler::ClientHandler;
-use session::drive_channel;
+use session::{CommandChannel, PaneCommands, drive_channel};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -226,12 +226,12 @@ impl SshManager {
         size: WinSize,
         broker: Arc<PromptBroker>,
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+        cmd_rx: PaneCommands,
         conn_slot: SharedConnection,
     ) {
         let pane = self.forwards.open_pane(pane_id);
         self.runtime.spawn(async move {
-            if let Err(reason) = self
+            if let Err((reason, data_tx)) = self
                 .run_session(
                     pane_id,
                     &pane,
@@ -239,7 +239,7 @@ impl SshManager {
                     remote_start_dir.as_deref(),
                     size,
                     &broker,
-                    data_tx.clone(),
+                    data_tx,
                     cmd_rx,
                     &conn_slot,
                 )
@@ -296,6 +296,9 @@ impl SshManager {
         }
     }
 
+    /// Starts the pane's shell and runs its channel to the end. Without a shell
+    /// `data_tx` comes back with the reason, to say it there. Nobody keeps it
+    /// otherwise: the pane has ended once it is gone.
     #[allow(clippy::too_many_arguments)]
     async fn run_session(
         &'static self,
@@ -306,13 +309,52 @@ impl SshManager {
         size: WinSize,
         broker: &Arc<PromptBroker>,
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+        cmd_rx: PaneCommands,
         conn_slot: &SharedConnection,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, tokio::sync::mpsc::Sender<Vec<u8>>)> {
+        let started = self
+            .start_shell(
+                pane_id,
+                pane,
+                spec,
+                remote_start_dir,
+                size,
+                broker,
+                conn_slot,
+            )
+            .await;
+        let (channel, conn) = match started {
+            Ok(Some(shell)) => shell,
+            Ok(None) => return Ok(()),
+            Err(reason) => return Err((reason, data_tx)),
+        };
+        let mut login = Vec::new();
+        for line in &spec.login_script {
+            login.extend_from_slice(line.as_bytes());
+            login.push(b'\n');
+        }
+        let channel = channel.into_inner();
+        drive_channel(channel, login, data_tx, cmd_rx, conn, pane.closed()).await;
+        Ok(())
+    }
+
+    /// A shell for `pane` and the connection it is on, or `None` when the pane
+    /// is closed first.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_shell(
+        &'static self,
+        pane_id: u64,
+        pane: &OpenPane,
+        spec: &NativeSshSpec,
+        remote_start_dir: Option<&str>,
+        size: WinSize,
+        broker: &Arc<PromptBroker>,
+        conn_slot: &SharedConnection,
+    ) -> Result<Option<(CommandChannel, Arc<SshConnection>)>, String> {
         broker.status(SshPhase::Connecting);
 
         let Some(dialled) = self.dial_for(pane, spec, broker).await else {
-            return Ok(());
+            return Ok(None);
         };
         let (mut conn, reused) = dialled?;
 
@@ -327,7 +369,7 @@ impl SshManager {
         while channel.is_err() && conn.is_saturated() && reused && retries < MAX_SATURATED_RETRIES {
             retries += 1;
             let Some(dialled) = self.dial_for(pane, spec, broker).await else {
-                return Ok(());
+                return Ok(None);
             };
             (conn, _) = dialled?;
             *conn_slot.lock().unwrap() = Arc::downgrade(&conn);
@@ -355,7 +397,7 @@ impl SshManager {
                 // only thing that stops each of them dialling, and prompting,
                 // on its own.
                 let Some(dialled) = self.dial_for(pane, spec, broker).await else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 (conn, _) = dialled?;
                 *conn_slot.lock().unwrap() = Arc::downgrade(&conn);
@@ -371,7 +413,7 @@ impl SshManager {
         // left open on a connection others may use.
         for rule in &spec.forwards {
             if pane.is_closed() {
-                return Ok(());
+                return Ok(None);
             }
             self.forwards.establish(pane_id, conn.clone(), rule).await;
         }
@@ -406,7 +448,7 @@ impl SshManager {
             false => None,
         };
         if pane.is_closed() {
-            return Ok(());
+            return Ok(None);
         }
         match bootstrap {
             Some(script) => channel
@@ -419,18 +461,7 @@ impl SshManager {
                 .map_err(|e| format!("shell request failed: {e}"))?,
         }
 
-        for line in &spec.login_script {
-            let mut bytes = line.clone().into_bytes();
-            bytes.push(b'\n');
-            tokio::select! {
-                biased;
-                () = pane.closed() => return Ok(()),
-                _ = channel.data(&bytes[..]) => {}
-            }
-        }
-
-        drive_channel(channel.into_inner(), data_tx, cmd_rx, conn).await;
-        Ok(())
+        Ok(Some((channel, conn)))
     }
 
     /// A connection for `pane`, or `None` when it is closed first. The dial is
