@@ -657,38 +657,42 @@ fn first_line(text: &str) -> Option<&str> {
 
 /// A row of the table fetch and push print, one per ref they moved:
 /// `   61bbb7a..47f9864  main -> origin/main`, ` * [new branch]  dev -> dev`.
-/// The rows of refs they did not move begin with `!`: see [`refused_ref`].
+/// The rows of refs they did not move are told apart by [`refused_ref`].
+///
+/// Down to the blanks, because a hook writes to the same stream, and what it
+/// says is not to be taken for one: `[blocked] lodash 4.0 -> 4.1`.
 fn is_ref_row(line: &str) -> bool {
-    let row = line.trim_start();
-    let row = row
-        .strip_prefix(['*', '+', '-', '=', 't'])
-        .map_or(row, str::trim_start);
     let moved = |word: &str| {
         word.contains("..") && word.bytes().all(|b| b == b'.' || b.is_ascii_hexdigit())
     };
-    line.contains(" -> ")
-        && (row.starts_with('[')
-            || row.split(' ').next().is_some_and(moved)
-            || line.trim_end().ends_with("-> FETCH_HEAD"))
+    let row = [" * ", " + ", " - ", " = ", " t ", "   "]
+        .iter()
+        .find_map(|flag| line.strip_prefix(flag));
+    row.is_some_and(|row| {
+        row.contains(" -> ")
+            && (row.starts_with('[')
+                || row.split(' ').next().is_some_and(moved)
+                || row.trim_end().ends_with("-> FETCH_HEAD"))
+    })
 }
 
 /// The row of a ref that was turned down, without its flag:
 /// `[rejected] main -> main (fetch first)`.
 fn refused_ref(line: &str) -> Option<String> {
-    let row = line.trim_start().strip_prefix("! [")?;
+    let row = line.strip_prefix(" ! [").filter(|r| r.contains(" -> "))?;
     let words: Vec<&str> = row.split_whitespace().collect();
     Some(format!("[{}", words.join(" ")))
 }
 
-/// The line that says why git failed, out of everything it printed.
+/// The line of stderr that says why git failed.
 ///
-/// Mostly that is the first one. Fetch, pull and push name the remote first
-/// though, and list the refs they moved, and only then come to what went wrong,
-/// with advice and warnings before it or after it. The line above the table is
-/// known by the table and not by its `To` or `From`, which git translates, and
-/// which can begin the sentence a hook has to say.
-fn reason(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+/// Mostly that is the first one, and where a hook or a server had something to
+/// say it is theirs. Fetch, pull and push name the remote before it, though,
+/// and list the refs they moved, and git has advice to give in between. The
+/// line above the table is known by the table and not by its `To` or `From`,
+/// which git translates, and which can begin the sentence a hook has to say.
+fn reason(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
     lines.iter().enumerate().find_map(|(i, line)| {
         let refused = refused_ref(line);
         if refused.is_some() {
@@ -697,18 +701,18 @@ fn reason(text: &str) -> Option<String> {
         let heads_a_table = lines
             .get(i + 1)
             .is_some_and(|next| is_ref_row(next) || refused_ref(next).is_some());
-        let said = line.trim();
-        let aside = [
-            "hint:",
-            "warning:",
-            "Warning:",
-            "Auto-merging ",
-            "Updating ",
-        ]
-        .iter()
-        .any(|prefix| said.starts_with(prefix));
-        (!heads_a_table && !aside && !is_ref_row(line)).then(|| said.to_string())
+        let aside = line.starts_with("hint:") || line.starts_with("Warning: Permanently added ");
+        (!heads_a_table && !aside && !is_ref_row(line)).then(|| line.trim().to_string())
     })
+}
+
+/// The same for stdout, which has it when a merge ends in a conflict. No hook
+/// writes there.
+fn reason_on_stdout(stdout: &str) -> Option<&str> {
+    let going_well =
+        |line: &str| line.starts_with("Auto-merging ") || line.starts_with("Updating ");
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.find(|line| !going_well(line))
 }
 
 /// The one line for the notification about a git that ran and failed.
@@ -725,11 +729,14 @@ fn failure_message(op: &GitOp, kind: GitOpErrorKind, stderr: &str, stdout: &str)
         }
         Some(line) => line,
         // Told on stdout, under a status listing that begins with the branch.
-        None if kind == GitOpErrorKind::NothingToCommit => fallback_message(kind).to_string(),
-        None => reason(stdout)
-            .or_else(|| first_line(stderr).map(str::to_string))
-            .or_else(|| first_line(stdout).map(str::to_string))
-            .unwrap_or_else(|| fallback_message(kind).to_string()),
+        None if stderr.is_empty() && kind == GitOpErrorKind::NothingToCommit => {
+            fallback_message(kind).to_string()
+        }
+        None => reason_on_stdout(stdout)
+            .or_else(|| first_line(stderr))
+            .or_else(|| first_line(stdout))
+            .unwrap_or(fallback_message(kind))
+            .to_string(),
     }
 }
 
@@ -1805,6 +1812,22 @@ mod tests {
                 "To push here, run the tests first",
             ),
             (
+                "Dependency policy violation\n\
+                 [blocked] lodash 4.0 -> 4.1\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "Dependency policy violation",
+            ),
+            (
+                "Updating protected branches is forbidden\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "Updating protected branches is forbidden",
+            ),
+            (
+                "Warning: 3 files have no license\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "Warning: 3 files have no license",
+            ),
+            (
                 "Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\n\
                  git@github.com: Permission denied (publickey).\n\
                  fatal: Could not read from remote repository.",
@@ -1839,6 +1862,16 @@ mod tests {
         assert_eq!(
             said(
                 &pull,
+                "hint: Diverging branches can't be fast-forwarded, you need to either:\n\
+                 fatal: Not possible to fast-forward, aborting.",
+                "",
+            ),
+            "fatal: Not possible to fast-forward, aborting.",
+            "again, with nothing left to fetch",
+        );
+        assert_eq!(
+            said(
+                &pull,
                 fetched,
                 "Auto-merging f\nCONFLICT (content): Merge conflict in f\n\
                  Automatic merge failed; fix conflicts and then commit the result.",
@@ -1861,6 +1894,15 @@ mod tests {
                 "On branch main\nnothing to commit, working tree clean"
             ),
             "nothing to commit",
+        );
+        assert_eq!(
+            said(
+                &commit("m"),
+                "warning: the message says there is nothing to commit",
+                ""
+            ),
+            "warning: the message says there is nothing to commit",
+            "a hook that stops a commit is not that",
         );
     }
 
