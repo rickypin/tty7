@@ -524,6 +524,8 @@ pub struct TerminalView {
     /// the status moves on first.
     pending_finish_notice: Option<Task<()>>,
     agent_was_rich: bool,
+    /// Whether the pane's agent asked something of its own at the last look.
+    agent_asked: bool,
     agent_result_unread: bool,
     keep_unread_on_focus: bool,
     git_status_cwd: Option<std::path::PathBuf>,
@@ -1060,6 +1062,8 @@ impl TerminalView {
     /// different number from `pane_id`, which the daemon assigns.
     fn notify_pane(&self, lead: Option<&str>, body: &str, cx: &mut Context<Self>) {
         let title = self.notification_title(lead, cx);
+        #[cfg(test)]
+        TOLD.with_borrow_mut(|told| told.push(body.to_string()));
         super::remote::notify_desktop_for_pane(Some(&title), body, Some(cx.entity_id()));
     }
 
@@ -2185,6 +2189,7 @@ impl TerminalView {
             agent_turn_started: None,
             pending_finish_notice: None,
             agent_was_rich: false,
+            agent_asked: false,
             agent_result_unread: false,
             keep_unread_on_focus: false,
             git_status_cwd: None,
@@ -5095,19 +5100,11 @@ impl TerminalView {
         // mark knows more than the replay does, so the replay stays an edge and
         // the mark decides below: the same finished turn takes its badge back
         // as the reader left it, anything else is news (#870).
-        let adopted_baseline = match self.terminal.take_replayed_agent_status() {
-            Some(restored)
-                if !cx
-                    .try_global::<AgentReadMarks>()
-                    .is_some_and(|marks| marks.0.contains_key(&(self.host_id, self.pane_id))) =>
-            {
-                self.last_agent_status = restored;
-                true
-            }
-            _ => false,
-        };
-
-        let session = self.terminal.agent_session();
+        let (session, replayed) = self.terminal.take_agent_session();
+        let adopted_baseline = replayed
+            && !cx
+                .try_global::<AgentReadMarks>()
+                .is_some_and(|marks| marks.0.contains_key(&(self.host_id, self.pane_id)));
         if session.as_ref().is_some_and(|s| s.rich) {
             self.agent_was_rich = true;
         }
@@ -5126,12 +5123,19 @@ impl TerminalView {
 
         let status = session.as_ref().map(|s| s.status);
         let turns = session.as_ref().map_or(0, |s| s.turns);
+        let asks = status == Some(AgentStatus::Waiting)
+            && session.as_ref().is_some_and(|s| s.prompt.is_some());
+        let asked = std::mem::replace(&mut self.agent_asked, asks);
         if adopted_baseline {
+            self.last_agent_status = status;
             // From here on this app is watching the pane, so a later rebuild
             // must find a mark rather than adopt its own replay.
             self.record_agent_read_mark(turns, cx);
+            return false;
         }
-        if status == self.last_agent_status {
+        // A pane that waits for a subagent goes on waiting when its own agent
+        // asks something as well. That is news all the same.
+        if status == self.last_agent_status && (asked || !asks) {
             return false;
         }
         let prev = std::mem::replace(&mut self.last_agent_status, status);
@@ -12082,6 +12086,12 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the notifications of the panes said.
+    static TOLD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// How often a link's line was lifted out of the grid.
 #[cfg(test)]
 mod link_line_probe {
@@ -12502,9 +12512,16 @@ mod gpui_tests {
         cx: &mut TestAppContext,
         daemon: &mut Stream,
     ) {
-        use crate::core::cli_agent::AgentSessionState;
+        let state = agent_session(status, turns, inferred);
+        report_agent_session(state, pane, cx, daemon);
+    }
 
-        let state = AgentSessionState {
+    fn agent_session(
+        status: crate::core::cli_agent::AgentStatus,
+        turns: u64,
+        inferred: bool,
+    ) -> crate::core::cli_agent::AgentSessionState {
+        crate::core::cli_agent::AgentSessionState {
             status,
             message: None,
             session_id: Some("sid-abc".into()),
@@ -12517,7 +12534,15 @@ mod gpui_tests {
             readout: Default::default(),
             since_ms: None,
             prompt: None,
-        };
+        }
+    }
+
+    fn report_agent_session(
+        state: crate::core::cli_agent::AgentSessionState,
+        pane: &gpui::Entity<TerminalView>,
+        cx: &mut TestAppContext,
+        daemon: &mut Stream,
+    ) {
         DaemonMsg::AgentStatus(Some(state.clone()))
             .encode(daemon)
             .unwrap();
@@ -12738,6 +12763,46 @@ mod gpui_tests {
             assert!(!sees(pane, cx).0);
             report_agent_turn(Done, 2, pane, cx, daemon);
             assert_eq!(sees(pane, cx), (true, unread));
+        }
+    }
+
+    /// The pane waits already, for a subagent whose row tells of it. Nothing
+    /// but the pane tells that its own agent needs the reader too.
+    #[gpui::test]
+    fn a_request_of_the_agent_is_news_while_a_subagent_asks(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::AgentStatus::{Done, Waiting};
+        use crate::core::cli_agent::{AgentPrompt, AgentPromptKind};
+
+        let (window, mut daemon) = harness(cx);
+        let pane = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let told = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                pane.update(cx, |pane, cx| pane.poll_agent_status(true, window, cx))
+            })
+            .unwrap();
+            super::TOLD.take()
+        };
+        report_agent_turn(Done, 1, &pane, cx, &mut daemon);
+        told(cx);
+        report_agent_turn_as(Waiting, 1, true, &pane, cx, &mut daemon);
+        assert_eq!(told(cx), [""; 0], "the row tells of it");
+        // The next turn is under way, and the subagent still asks.
+        report_agent_turn_as(Waiting, 1, false, &pane, cx, &mut daemon);
+        assert_eq!(told(cx), [""; 0]);
+        for asks in [true, false, true] {
+            let mut shown = agent_session(Waiting, 1, false);
+            shown.message = Some(if asks { "its own" } else { "the subagent's" }.into());
+            shown.prompt = asks.then(|| AgentPrompt {
+                id: "ask".into(),
+                kind: AgentPromptKind::Permission {
+                    tool: "Bash".into(),
+                    summary: "make".into(),
+                    detail: None,
+                },
+            });
+            report_agent_session(shown, &pane, cx, &mut daemon);
+            assert_eq!(told(cx), vec!["its own"; asks.into()]);
+            assert_eq!(told(cx), [""; 0], "said once");
         }
     }
 

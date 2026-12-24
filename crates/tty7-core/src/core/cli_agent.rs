@@ -1433,6 +1433,9 @@ pub struct AgentEvent {
     /// What a `PermissionRequest` or `QuestionAsked` asks, when the hook
     /// could tell (see [`crate::core::pending_prompt`]).
     pub prompt: Option<AgentPrompt>,
+    /// A `Stop` that is the user's doing: a request refused, or the turn
+    /// interrupted.
+    pub interrupted: bool,
 }
 
 pub fn parse_agent_event(payload: &[u8]) -> Option<AgentEvent> {
@@ -1493,6 +1496,8 @@ pub fn parse_agent_event_body(json: &[u8]) -> Option<AgentEvent> {
         readout: AgentReadout,
         #[serde(default, deserialize_with = "crate::core::pending_prompt::lenient")]
         prompt: Option<AgentPrompt>,
+        #[serde(default)]
+        interrupted: Option<serde_json::Value>,
     }
 
     let w: Wire = serde_json::from_slice(json).ok()?;
@@ -1507,6 +1512,8 @@ pub fn parse_agent_event_body(json: &[u8]) -> Option<AgentEvent> {
         source: nonempty(w.source),
         readout: w.readout,
         prompt: w.prompt,
+        interrupted: kind == AgentEventKind::Stop
+            && w.interrupted == Some(serde_json::Value::Bool(true)),
     })
 }
 
@@ -1527,6 +1534,7 @@ mod tests {
             source: None,
             readout,
             prompt: None,
+            interrupted: false,
         };
         state.apply_event(&event(AgentReadout {
             permission_mode: Some("plan".into()),
@@ -2123,6 +2131,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         s.apply_event(&ev(AgentEventKind::SessionStart, None, Some("sid-1")));
@@ -2188,6 +2197,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         });
         assert_eq!(s.status, AgentStatus::Idle);
         assert_eq!(s.message, None);
@@ -2206,6 +2216,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2242,6 +2253,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2306,6 +2318,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt,
+            interrupted: false,
         }
     }
 
@@ -2445,6 +2458,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2523,6 +2537,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();
@@ -2557,6 +2572,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
 
         let mut s = AgentSessionState::default();

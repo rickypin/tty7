@@ -3306,7 +3306,7 @@ impl DaemonPane {
         // the pane knows.
         let repeated = payload.repeats_a_request()
             && sessions.is_some_and(|registry| match (&route, &payload.session_id) {
-                (HookRoute::Pane, Some(session)) => registry.a_subagent_asks(session),
+                (HookRoute::Pane, Some(session)) => registry.a_subagent_asks(self.id, session),
                 _ => registry.asks_already(&payload),
             });
         match route {
@@ -5048,9 +5048,8 @@ fn apply_agent_signals(
             }
             continue;
         }
-        let interrupted = hook.is_some_and(|hook| hook.interrupted);
         // Neither the turn nor what tty7 took for its end is there to interrupt.
-        if interrupted
+        if event.interrupted
             && !st
                 .agent_session
                 .as_ref()
@@ -5063,7 +5062,7 @@ fn apply_agent_signals(
             notify(st, DaemonMsg::Agent(st.agent));
         }
         // A subagent that asked can have gone with the turn, and not say so.
-        if interrupted {
+        if event.interrupted {
             st.subagent_wait = None;
         }
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
@@ -5077,7 +5076,7 @@ fn apply_agent_signals(
         // A turn the user ended is nothing to announce, whoever says that it
         // is over. When the agent does, a call that ends after that is a late
         // report, and not a sign that the turn goes on.
-        let interrupted = interrupted || st.asks.interrupted;
+        let interrupted = event.interrupted || st.asks.interrupted;
         if interrupted {
             sess.inferred = false;
         }
@@ -8451,6 +8450,7 @@ mod tests {
                 source: None,
                 readout: Default::default(),
                 prompt: None,
+                interrupted: false,
             }],
             None,
             None,
@@ -8472,6 +8472,7 @@ mod tests {
             source: None,
             readout: Default::default(),
             prompt: None,
+            interrupted: false,
         };
         let mut st = test_state(true);
         st.agent_session = Some(AgentSessionState {

@@ -1240,13 +1240,19 @@ impl AgentSessionRegistry {
         .is_some()
     }
 
-    /// Whether a subagent of this session of Claude's waits for an answer.
-    pub fn a_subagent_asks(&self, session_id: &str) -> bool {
+    /// Whether a subagent of this session of Claude's waits for an answer in
+    /// this pane. Another pane can have the same session open.
+    pub fn a_subagent_asks(&self, pane: u64, session_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let trails = &inner.hook_trails;
         self.newest_row(|summary| {
             asks(summary)
                 && summary.agent == "claude"
                 && summary.external_id.as_deref() == Some(session_id)
                 && summary.external_sub_id.is_some()
+                && trails
+                    .get(&summary.id)
+                    .is_some_and(|trail| trail.pane == pane)
         })
         .is_some()
     }

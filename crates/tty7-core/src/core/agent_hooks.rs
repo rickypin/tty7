@@ -366,11 +366,9 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
     if matches!(event, INTERRUPTED | "tool-batch-end") && agent != "claude" {
         return None;
     }
-    // This one holds what every call returned. Cut short, it does not say whose
-    // calls are over.
-    if event == "tool-batch-end"
-        && serde_json::from_str::<serde::de::IgnoredAny>(stdin_json).is_err()
-    {
+    // This one holds what every call returned. If it cannot be read, being cut
+    // short, it does not say whose calls are over.
+    if event == "tool-batch-end" && serde_json::from_str::<serde_json::Value>(stdin_json).is_err() {
         return None;
     }
     // Antigravity has no turn-start event, only `PreInvocation` before every
@@ -8762,6 +8760,7 @@ mod claude_call_tests {
     use super::*;
     use crate::core::agent_hook_route::{HookEventName, HookPayload, parse_hook_payload};
     use crate::core::agent_session::ActivityCall;
+    use crate::core::cli_agent::{AgentEventKind, parse_agent_event_body};
     use serde_json::{Value, json};
 
     fn body(event: &str, input: &Value) -> String {
@@ -8823,14 +8822,30 @@ mod claude_call_tests {
         let batch = report("tool-batch-end", &input);
         assert_eq!(batch.event, HookEventName::ToolBatchEnd);
         assert!(!body("tool-batch-end", &input).contains("RAW_OUTPUT"));
-        let over = report("interrupted", &input);
-        assert_eq!((over.event, over.interrupted), (HookEventName::Stop, true));
-        assert!(!report("stop", &input).interrupted);
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        for unread in [
+            r#"{"agent_id":"a1","session_id":"main","tool_calls":[{"tool_na"#.to_string(),
+            format!(r#"{{"agent_id":"a1","session_id":"main","tool_calls":{deep}}}"#),
+        ] {
+            assert_eq!(effective_event("claude", "tool-batch-end", &unread), None);
+        }
         for event in ["tool-batch-end", "interrupted"] {
             assert_eq!(effective_event("grok", event, &input.to_string()), None);
         }
-        let cut = r#"{"agent_id":"a1","session_id":"main","tool_calls":[{"tool_na"#;
-        assert_eq!(effective_event("claude", "tool-batch-end", cut), None);
+    }
+
+    /// By the terminal as well, which is the only way from another host.
+    #[test]
+    fn a_turn_that_the_user_ended_says_so() {
+        let input = json!({ "session_id": "main", "source": "user" });
+        for (event, interrupted) in [("interrupted", true), ("stop", false)] {
+            let body = body(event, &input);
+            for body in [body.as_str(), &tty_body(event, &body).unwrap()] {
+                let told = parse_agent_event_body(body.as_bytes()).unwrap();
+                assert_eq!(told.kind, AgentEventKind::Stop);
+                assert_eq!(told.interrupted, interrupted, "{event}");
+            }
+        }
     }
 
     #[test]

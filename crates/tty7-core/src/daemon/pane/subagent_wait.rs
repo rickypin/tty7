@@ -139,7 +139,7 @@ impl DaemonPane {
             let session = st.agent_session.as_ref()?;
             session.session_id.clone()
         });
-        session.is_some_and(|session| sessions.a_subagent_asks(&session))
+        session.is_some_and(|session| sessions.a_subagent_asks(self.id, &session))
     }
 
     fn change_agent_session(&self, change: impl FnOnce(&mut PaneState)) {

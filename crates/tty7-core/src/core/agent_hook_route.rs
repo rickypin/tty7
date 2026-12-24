@@ -140,9 +140,6 @@ pub struct HookPayload {
     pub message: Option<String>,
     /// What a `Notification` of Claude's is about, where the hook says so.
     pub notification_type: Option<String>,
-    /// A `Stop` that is the user's doing: a request refused, or the turn
-    /// interrupted.
-    pub interrupted: bool,
     pub cwd: Option<String>,
     pub source: Option<String>,
     pub readout: AgentReadout,
@@ -418,8 +415,6 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         .get("background")
         .and_then(|background| HookBackground::deserialize(background).ok())
         .and_then(|background| background.normalized());
-    let interrupted =
-        event == HookEventName::Stop && value.get("interrupted") == Some(&Value::Bool(true));
     let reply = str_field(&value, &["reply"])
         .map(normalize_reply)
         .filter(|text| !text.trim().is_empty());
@@ -432,7 +427,6 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         session_id,
         message,
         notification_type: str_field(&value, &["notification_type"]).map(str::to_string),
-        interrupted,
         cwd,
         source,
         readout,

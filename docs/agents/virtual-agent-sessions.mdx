@@ -974,17 +974,19 @@ call does not end the wait, only its end does.
 
 Claude puts the requests of its subagents up in the same window. So the pane
 waits for them too, from the `Notification` on that repeats one, and until no
-row of a subagent of its session waits any more, however that came about: a
+row of a subagent that its session has in this pane waits any more, however that came about: a
 report, an answer from the row's page, or the end of the row. This wait lies over
 the turn of the main agent.
 
 - What the main agent reports changes its turn beneath. The turn shows again when
   the wait is over, with the `since_ms` and the `turns` that it has.
 - A request of the main agent comes first. The pane shows that one, and the wait
-  for the subagent when it is over.
+  for the subagent when it is over. The status is `waiting` all along, so the
+  desktop app goes by the `prompt` to tell of such a request.
 - A turn that is done stays done beneath. The pane then waits with `inferred`
-  set: a client neither tells of the wait, which the subagent's row does, nor
-  tells again that the turn has finished, whose `turns` it has seen.
+  set: the desktop app neither tells of the wait, which the subagent's row does,
+  nor tells again that the turn has finished, whose `turns` it has seen. The phone
+  page is sent the status alone, and shows a card for each.
 - A turn that the user interrupts takes the wait with it, since Claude may not
   report what becomes of the subagent. So does a change to another session.
 
@@ -1643,8 +1645,8 @@ reported thread/session id.
   through the existing pane hook path unchanged. Hook messages/summaries are
   clipped; no transcript or raw tool input is sent.
 - `PostToolBatch` → `tool-batch-end`, without what it says of the calls and what
-  they returned. It is not reported when the hook's input was too long to read
-  whole. `Interrupt` → `stop` with
+  they returned. It is not reported when the hook's input cannot be read, as when
+  it was too long to take in whole. `Interrupt` → `stop` with
   `interrupted: true`. Both are Claude's alone: Grok, which runs Claude's hooks
   too, reports neither.
 - What a Claude subagent's page is made of:

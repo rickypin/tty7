@@ -63,7 +63,7 @@ struct Claude {
     store: Arc<MachineStore>,
     /// Tells the pane of its rows, as the daemon does.
     follows: Option<AgentSessionActivitySubscription>,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl Drop for Claude {
@@ -75,8 +75,14 @@ impl Drop for Claude {
 impl Claude {
     fn new() -> Self {
         let (dir, store, sessions) = sessions_of_pane_one();
+        let mut claude = Self::in_pane(1, store, sessions);
+        claude._dir = Some(dir);
+        claude
+    }
+
+    fn in_pane(id: u64, store: Arc<MachineStore>, sessions: Arc<AgentSessionRegistry>) -> Self {
         let pane = DaemonPane::spawn(
-            1,
+            id,
             Some(PathBuf::from("/")),
             WinSize {
                 cols: 80,
@@ -109,7 +115,7 @@ impl Claude {
             sessions,
             store,
             follows: Some(follows),
-            _dir: dir,
+            _dir: None,
         }
     }
 
@@ -581,6 +587,22 @@ fn a_pane_does_not_wait_for_the_subagent_of_another_session() {
     assert_eq!(claude.status(), AgentStatus::Working);
 }
 
+/// Two of Claude can have the same session open, each with its own subagents.
+#[test]
+fn a_pane_does_not_wait_for_the_subagent_of_another_pane() {
+    let hooks = in_foreground("subagent");
+    let (first, _) = Claude::with_subagent_asking(&hooks);
+    let other = Claude::in_pane(2, first.store.clone(), first.sessions.clone());
+    other.says("UserPromptSubmit");
+    other.runs(&call("PreToolUse", "toolu_own", "make"));
+    other.runs(&call("PermissionRequest", "toolu_own", "make"));
+    other.runs(hooks.iter().find(|hook| is(hook, "Notification")).unwrap());
+    assert_eq!(other.status(), AgentStatus::Waiting);
+    other.runs(&call("PostToolUse", "toolu_own", "make"));
+    assert_eq!(other.status(), AgentStatus::Working);
+    first.assert_waits_for_subagent();
+}
+
 /// A Claude that does not know `PermissionRequest` says in no other way that it
 /// waits.
 #[test]
@@ -883,8 +905,9 @@ fn a_turn_is_not_given_up_while_its_subagent_asks() {
 
     // Without a word that this one asks no more. The turn has had no time to be
     // silent since.
-    let (mut claude, _) = Claude::with_subagent_asking(&hooks);
+    let mut claude = Claude::new();
     claude.follows = None;
+    claude.replay(&hooks, |hook| is(hook, "Notification"));
     end_row(&claude, claude.row(Some("a1")).id);
     claude.assert_waits_for_subagent();
     let long_ago = Instant::now().checked_sub(AGENT_STALE_AFTER * 2).unwrap();

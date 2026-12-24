@@ -18,7 +18,7 @@ use crate::terminal::prompt_reflow::{PromptBreak, PromptMark};
 
 use std::collections::VecDeque;
 
-use crate::core::cli_agent::{AgentSessionState, AgentStatus, CLIAgent};
+use crate::core::cli_agent::{AgentSessionState, CLIAgent};
 use crate::core::config::CursorStyle as ConfigCursorStyle;
 use crate::core::osc::{Note, NoteBudget, OscTokenizer, TitleEffect, TitleLifetime};
 use crate::daemon::protocol::{
@@ -2300,19 +2300,19 @@ impl RemoteTerminal {
         self.agent_session.lock().ok().and_then(|g| g.state.clone())
     }
 
-    /// The status the daemon replayed when this link attached, handed out once.
+    /// [`Self::agent_session`], and whether that is what the daemon replayed
+    /// when this link attached, which is said once.
     ///
-    /// `Some(status)` means what [`Self::agent_session`] reports right now is
-    /// stored state from before this client existed — the caller should take it
-    /// as its starting point, not as something that just happened. Answering
-    /// only once is what keeps the very next live transition an edge again.
-    pub fn take_replayed_agent_status(&self) -> Option<Option<AgentStatus>> {
-        let mut guard = self.agent_session.lock().ok()?;
-        if !guard.replayed {
-            return None;
-        }
-        guard.replayed = false;
-        Some(guard.state.as_ref().map(|s| s.status))
+    /// If so, it is stored state from before this client existed — the caller
+    /// should take it as its starting point, not as something that just
+    /// happened. Answering only once is what keeps the very next live
+    /// transition an edge again.
+    pub fn take_agent_session(&self) -> (Option<AgentSessionState>, bool) {
+        let Ok(mut guard) = self.agent_session.lock() else {
+            return (None, false);
+        };
+        let replayed = std::mem::take(&mut guard.replayed);
+        (guard.state.clone(), replayed)
     }
 
     pub fn zle_reading(&self) -> bool {
@@ -7728,8 +7728,8 @@ mod tests {
         let term =
             RemoteTerminal::from_stream_reattached(client_side, TermSize::new(80, 24)).unwrap();
         assert_eq!(
-            term.take_replayed_agent_status(),
-            None,
+            term.take_agent_session(),
+            (term.agent_session(), false),
             "nothing replayed until the frame actually arrives"
         );
 
@@ -7765,21 +7765,21 @@ mod tests {
         report(AgentStatus::Done, &mut daemon_side);
         assert!(poll(AgentStatus::Done), "the replayed status should land");
         assert_eq!(
-            term.take_replayed_agent_status(),
-            Some(Some(AgentStatus::Done)),
+            term.take_agent_session(),
+            (term.agent_session(), true),
             "the first report on a reattached link is stored state"
         );
         assert_eq!(
-            term.take_replayed_agent_status(),
-            None,
+            term.take_agent_session(),
+            (term.agent_session(), false),
             "only one taker gets it"
         );
 
         report(AgentStatus::Working, &mut daemon_side);
         assert!(poll(AgentStatus::Working), "the live status should land");
         assert_eq!(
-            term.take_replayed_agent_status(),
-            None,
+            term.take_agent_session(),
+            (term.agent_session(), false),
             "everything after the replay is something the client watched happen"
         );
     }
@@ -7829,8 +7829,8 @@ mod tests {
             "the status still lands"
         );
         assert_eq!(
-            term.take_replayed_agent_status(),
-            None,
+            term.take_agent_session(),
+            (term.agent_session(), false),
             "a report that follows live output is live"
         );
     }
