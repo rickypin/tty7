@@ -62,6 +62,14 @@ impl AgentAsks {
         }
     }
 
+    /// A report came that does not say which call it is about.
+    pub(super) fn forget_calls(&mut self) {
+        *self = Self {
+            interrupted: self.interrupted,
+            ..Self::default()
+        };
+    }
+
     fn is_open(&self) -> bool {
         let last = self.last.as_deref();
         last.is_some_and(|request| self.calls.request(request).is_some())

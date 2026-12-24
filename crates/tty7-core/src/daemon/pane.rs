@@ -5030,7 +5030,7 @@ fn apply_agent_signals(
         let request = match hook {
             Some(hook) => st.asks.follow(hook, now_ms),
             None => {
-                st.asks = AgentAsks::default();
+                st.asks.forget_calls();
                 Request::Unknown
             }
         };

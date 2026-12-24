@@ -643,6 +643,26 @@ fn a_refused_request_ends_the_turn_without_a_notice() {
     assert!(!next.inferred);
 }
 
+/// All that comes by the terminal is the event, and not which call it is about.
+#[test]
+fn a_turn_refused_on_another_host_stays_over() {
+    let claude = Claude::new();
+    let reports = |event: &str| {
+        let hook = json!({ "hook_event_name": event, "session_id": "main" });
+        let body = claude_hook_report(&hook).unwrap();
+        let event = parse_agent_event_body(body.as_bytes()).unwrap();
+        claude.pane.apply_reported_agent_event(event).unwrap();
+        let session = claude.session();
+        (session.status, session.inferred, session.turns)
+    };
+    reports("UserPromptSubmit");
+    reports("PermissionRequest");
+    assert_eq!(reports("Interrupt"), (AgentStatus::Done, true, 1));
+    assert_eq!(reports("PostToolUse"), (AgentStatus::Done, true, 1), "late");
+    reports("UserPromptSubmit");
+    assert_eq!(reports("Stop"), (AgentStatus::Done, false, 2));
+}
+
 #[test]
 fn a_refused_subagent_works_on() {
     let claude = Claude::new();
