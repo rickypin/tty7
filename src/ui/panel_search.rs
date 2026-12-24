@@ -261,7 +261,11 @@ impl Tty7App {
         }
     }
 
-    fn panel_search_ssh_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn panel_search_ssh_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::daemon::protocol::RemoteKind;
         let Some(leaf) = self
             .tabs

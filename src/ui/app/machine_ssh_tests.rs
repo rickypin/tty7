@@ -234,6 +234,17 @@ impl Far {
                 tree_sync::on_layout_delta(cx, host, &key, delta);
             }
         });
+        // With a pane there twice the window and the machine would correct each
+        // other for good.
+        let mut shown = self.app.read_with(&self.vcx, |app, cx| {
+            let slots = app.tabs.iter().flat_map(|tab| tab.pane.leaves());
+            let numbers = slots.map(|slot| pane_number(&slot, cx));
+            numbers.collect::<Vec<_>>()
+        });
+        shown.sort_unstable();
+        let all = shown.len();
+        shown.dedup();
+        assert_eq!(shown.len(), all, "{}", self.state());
     }
 
     fn slot_state(&self, tab: usize) -> Vec<String> {
@@ -253,6 +264,20 @@ impl Far {
         })
     }
 
+    /// The window itself ended no pane, whichever its machine has ended.
+    #[track_caller]
+    fn assert_ended_none(&self) {
+        const NOBODY: u64 = 1;
+        let local = crate::terminal::PaneRoute::Local;
+        crate::terminal::RemoteTerminal::kill_pane_on(&local, NOBODY);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.daemon.killed().contains(&NOBODY) {
+            assert!(Instant::now() < deadline, "it is not heard");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(self.daemon.killed(), [NOBODY]);
+    }
+
     /// This computer connected to nothing and started nothing.
     #[track_caller]
     fn assert_only_attached(&self) {
@@ -265,6 +290,13 @@ impl Far {
                 .any(|spawn| matches!(spawn, super::spawn_probe::Spawn::Ssh(_))),
             "{asked:?}"
         );
+    }
+}
+
+fn pane_number(slot: &PaneSlot, cx: &gpui::App) -> u64 {
+    match slot {
+        PaneSlot::Ready(view) => view.read(cx).pane_id,
+        PaneSlot::Connecting(pending) => pending.read(cx).spawn.restore_pane.unwrap_or(0),
     }
 }
 
@@ -524,7 +556,18 @@ fn a_closed_one_reopens_as_the_machines(cx: &mut TestAppContext) {
         assert_eq!(far.recorded(pane).as_deref(), Some(host));
         assert_eq!(far.daemon.dialled(), [""; 0]);
     }
-    assert_eq!(far.daemon.killed(), [0; 0], "nor was it ended from here");
+
+    // One that is only spoken for closes no other way.
+    let spoken_for = far.app.update_in(&mut far.vcx, |app, window, cx| {
+        let is_db = |tab: &Tab| describe(&tab.pane.leaves()[0], cx) == "12: ssh not running";
+        let at = app.tabs.iter().position(is_db);
+        app.close_tab_inner(at.unwrap(), true, window, cx);
+        at
+    });
+    assert!(spoken_for.is_some());
+    far.settle();
+    assert_eq!(far.tree().len(), 1);
+    far.assert_ended_none();
 }
 
 /// A window keeps closed tabs itself where the machine does not.
@@ -617,6 +660,10 @@ fn a_sleeping_one_is_not_connected_by_a_wake_from_here(cx: &mut TestAppContext) 
         assert!(app.tabs[0].is_asleep());
         let (desired, _, held) = tree_sync::desired_tabs(app, cx);
         assert_eq!((desired.len(), held.len()), (2, 0), "it is spoken for");
+        assert!(
+            matches!(desired[0].root, tree_sync::DesiredNode::Split { .. }),
+            "with both its panes"
+        );
         app.save_session(cx)
     });
     far.settle();
@@ -723,6 +770,7 @@ fn no_files_are_offered_for_one(cx: &mut TestAppContext) {
     far.app.update_in(&mut far.vcx, |app, window, cx| {
         app.active = 1;
         assert_eq!(app.remote_files_host(window, cx), None);
+        assert!(!app.panel_search_ssh_pane(window, cx), "nor pointed to");
         let ctx = app.pane_forward_ctx(window, cx).unwrap();
         assert_eq!(ctx.port_route, crate::terminal::view::PortRoute::Blocked);
     });

@@ -13115,8 +13115,14 @@ mod gpui_tests {
         .encode(&mut daemon)
         .unwrap();
         wait(&window, cx, |view| view.is_ssh_of_its_machine());
+        // A directory of the host it is on.
+        DaemonMsg::Cwd("/home/web".into())
+            .encode(&mut daemon)
+            .unwrap();
+        wait(&window, cx, |view| view.cwd().is_some());
         window
             .update(cx, |view, _, cx| {
+                assert!(view.is_ssh_of_its_machine());
                 assert_eq!(view.host_cwd(), None);
                 assert_eq!(view.remote_ssh_cwd(), None);
                 assert!(view.paste_spec().is_none());
