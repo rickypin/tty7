@@ -580,15 +580,17 @@ impl SshForwardRegistry {
     /// Closes the pane, before this returns: nothing more is started for it.
     /// The future stops the forwards it had.
     pub fn teardown_pane(&self, pane_id: u64) -> impl Future<Output = ()> + Send + use<> {
-        let entries = {
+        let (open, entries) = {
             let mut panes = self.panes.lock().unwrap();
-            panes.remove(&pane_id);
-            self.owners
-                .lock()
-                .unwrap()
-                .remove(&ForwardOwner::Pane(pane_id))
+            let mut owners = self.owners.lock().unwrap();
+            let entries = owners.remove(&ForwardOwner::Pane(pane_id));
+            (panes.remove(&pane_id), entries)
         };
-        Self::cancel_all(entries)
+        let stop = Self::cancel_all(entries);
+        // What still sets the pane up ends at this, and with it lets go of the
+        // connection, which `cancel_all` has to have taken hold of by then.
+        drop(open);
+        stop
     }
 
     pub async fn establish_workspace(
