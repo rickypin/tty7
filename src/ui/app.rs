@@ -5157,34 +5157,7 @@ impl Tty7App {
                 return;
             }
             Err(e) => {
-                let (failed, retry) = pending.update(cx, |p, cx| {
-                    p.fail(format!("{e:#}"), cx);
-                    (p.last_attempt(), p.next_auto_retry())
-                });
-                if let Some(delay) = retry {
-                    let pending = pending.clone();
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(delay).await;
-                        // Not `this.update_in`, see `start_pane_spawn`.
-                        let _ = cx.update(|window, cx| {
-                            this.update(cx, |app, cx| {
-                                let still_there = app.tabs.iter().any(|tab| {
-                                    tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
-                                });
-                                // Try Again got there first, or a connect after
-                                // a disconnect, or the tab is gone.
-                                let slot = pending.read(cx);
-                                let overtaken = slot.last_attempt() != failed;
-                                if !still_there || overtaken || !slot.is_failed() {
-                                    return;
-                                }
-                                pending.update(cx, |p, cx| p.retrying(cx));
-                                start_pane_spawn(pending.clone(), window, cx);
-                            })
-                        });
-                    })
-                    .detach();
-                }
+                self.attempt_failed(pending, format!("{e:#}"), window, cx);
                 return;
             }
         };
@@ -5221,6 +5194,127 @@ impl Tty7App {
         if was_focused {
             self.focus_leaf(&slot, window, cx);
         }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// An attempt at the pane `pending` stands for came to nothing. It says why,
+    /// and unless there is nothing to wait for it is tried again in a while.
+    fn attempt_failed(
+        &self,
+        pending: &Entity<crate::ui::pending_pane::PendingPane>,
+        why: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (failed, retry) = pending.update(cx, |p, cx| {
+            p.fail(why, cx);
+            (p.last_attempt(), p.next_auto_retry())
+        });
+        let Some(delay) = retry else { return };
+        let pending = pending.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            // Not `this.update_in`, see `start_pane_spawn`.
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |app, cx| {
+                    let still_there = app.owns_leaf(pending.entity_id().as_u64());
+                    // Try Again got there first, or a connect after a
+                    // disconnect, or the tab is gone.
+                    let slot = pending.read(cx);
+                    let overtaken = slot.last_attempt() != failed;
+                    if !still_there || overtaken || !slot.is_failed() {
+                        return;
+                    }
+                    pending.update(cx, |p, cx| p.retrying(cx));
+                    app.set_out_for(pending.clone(), window, cx);
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// Sets out for the pane `pending` stands for, by the way there is to it.
+    fn set_out_for(
+        &mut self,
+        pending: Entity<crate::ui::pending_pane::PendingPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spawn = &pending.read(cx).spawn;
+        if spawn.ssh.is_some() {
+            self.dial_own_ssh_again(&pending, window, cx);
+        } else if spawn.is_unknown() {
+            self.look_up_pane(pending, window, cx);
+        } else {
+            start_pane_spawn(pending, window, cx);
+        }
+    }
+
+    /// Finds out what a pane is that the window only has the id of, and then sets
+    /// out for it. Until then nothing is started for it.
+    fn look_up_pane(
+        &self,
+        pending: Entity<crate::ui::pending_pane::PendingPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = pending.read(cx).spawn.restore_pane else {
+            return;
+        };
+        pending.update(cx, |p, _| p.set_out());
+        let record = crate::ui::tree_sync::look_up_pane_here(self.workspace, pane, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let record = record.await;
+            // Not `this.update_in`, see `start_pane_spawn`.
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |app, cx| {
+                    // Another client may have the workspace by now, and the panes
+                    // with it. Taking it back draws the window afresh.
+                    if !app.owns_leaf(pending.entity_id().as_u64())
+                        || crate::ui::remote_workspace::workspace_is_preempted(cx, app.workspace)
+                    {
+                        return;
+                    }
+                    match record {
+                        Ok(Some(record)) => pending.update(cx, |p, cx| {
+                            p.is_down_as(record);
+                            p.start_over(cx);
+                        }),
+                        Ok(None) => pending.update(cx, |p, cx| p.not_running(cx)),
+                        Err(e) => app.attempt_failed(&pending, format!("{e:#}"), window, cx),
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// Attaches to an SSH pane of this computer's own that is not up, or connects
+    /// it again ([`own_ssh_terminal`]). The window waits for this, so a daemon that
+    /// does not say in time what it runs is not asked for anything more.
+    fn dial_own_ssh_again(
+        &mut self,
+        pending: &Entity<crate::ui::pending_pane::PendingPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns_leaf(pending.entity_id().as_u64()) {
+            return;
+        }
+        let spawn = pending.read(cx).spawn.clone();
+        let view = crate::terminal::RemoteTerminal::list_local_panes_in_time()
+            .and_then(|listed| own_ssh_terminal(&spawn, Some(&alive_among(listed)), window, cx));
+        let view = match view {
+            Ok(view) => view,
+            Err(e) => {
+                log::error!("native SSH pane still not connected: {e:#}");
+                pending.update(cx, |p, cx| p.fail(format!("{e:#}"), cx));
+                return;
+            }
+        };
+        // The view took the focus as it was made.
+        replace_leaf_in(&mut self.tabs, pending.entity_id(), PaneSlot::Ready(view));
         self.save_session(cx);
         cx.notify();
     }
@@ -5685,10 +5779,9 @@ impl Tty7App {
                 if let Some((pane, route, _)) = ending {
                     self.end_pane(route, pane, cx);
                 }
-                focused
-                    .and_then(|l| still_coming(&l, cx))
-                    .iter()
-                    .for_each(|pane| pane.end.set());
+                if let Some(pane) = focused.and_then(|l| still_coming(&l, cx)) {
+                    pane.end(cx);
+                }
                 self.focus_active(window, cx);
                 self.save_session(cx);
                 cx.notify();
@@ -6517,7 +6610,7 @@ impl Tty7App {
         let Some(layout) = self.tabs.get(index).and_then(Tab::asleep_layout) else {
             return true;
         };
-        let layout = redial_native_ssh(layout);
+        let layout = layout.clone();
         let pane_ws = self.window_workspace(cx);
         if let Some(why) = why_not_whole(pane_ws.is_some(), self.workspace, &layout, None, cx) {
             crate::ui::ssh_connect::report_refused(L10nKey::TabWakeRefused, &why, window, cx);
@@ -6527,7 +6620,8 @@ impl Tty7App {
         // No listing: every pane in here was stopped on purpose, so the attach
         // each one tries first fails and falls through to the fresh spawn —
         // unless the stop never landed, in which case attaching to the pane
-        // that is still running is exactly right.
+        // that is still running is exactly right. An SSH pane of ours is not
+        // attached to without a listing: its host is dialled again.
         let pane = session_to_pane(
             pane_ws.as_ref(),
             self.workspace,
@@ -6763,7 +6857,7 @@ impl Tty7App {
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
         } else {
             self.remember_closed_here(snapshot.clone());
-            coming.iter().for_each(|pane| pane.end.set());
+            coming.iter().for_each(|pane| pane.end(cx));
         }
         for (pane, route) in match remembered {
             true => here,
@@ -6799,7 +6893,7 @@ impl Tty7App {
             // the window was told to re-pull just now. Close it the way a
             // machine without the list would: kept here, ended from here.
             self.remember_closed_here(snapshot);
-            unsent.coming.iter().for_each(|pane| pane.end.set());
+            unsent.coming.iter().for_each(|pane| pane.end(cx));
             for pane in unsent.panes {
                 self.end_pane(unsent.route.clone(), pane, cx);
             }
@@ -11608,7 +11702,10 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
                 cwd: spawn.working_directory.clone(),
                 pane_id: spawn.restore_pane,
                 shell: spawn.shell.clone(),
-                ssh: spawn.attach_only.then_some(SshPane::Theirs),
+                ssh: match &spawn.ssh {
+                    Some(spec) => Some(SshPane::Ours(spec.clone())),
+                    None => spawn.attach_only.then_some(SshPane::Theirs),
+                },
                 agent: spawn.agent,
                 agent_session_id: spawn.agent_session_id.clone(),
                 agent_launch_argv: spawn.agent_launch_argv.clone(),
@@ -11681,17 +11778,20 @@ pub(crate) fn alive_panes_on(
         return Some(std::collections::HashMap::new());
     }
     match crate::terminal::RemoteTerminal::try_list_panes_on(route) {
-        Ok(list) => Some(
-            list.into_iter()
-                .filter(|p| p.alive)
-                .map(|p| (p.pane_id, p.owner))
-                .collect(),
-        ),
+        Ok(list) => Some(alive_among(list)),
         Err(e) => {
             log::warn!("could not list panes ({e}); leaving each attach to decide");
             None
         }
     }
+}
+
+/// The panes that run, of those a daemon lists, and who each one says it is for.
+fn alive_among(
+    listed: Vec<crate::daemon::protocol::PaneInfo>,
+) -> std::collections::HashMap<u64, Option<String>> {
+    let alive = listed.into_iter().filter(|p| p.alive);
+    alive.map(|p| (p.pane_id, p.owner)).collect()
 }
 
 /// Whether this window may stand on `id` — as the pane it attaches to, or as
@@ -11725,28 +11825,28 @@ fn pane_free_for(
         // on a hunch destroys a session that was merely hard to reach.
         return true;
     };
-    match alive.get(&id) {
+    let recorded = alive.get(&id).and_then(|recorded| recorded.as_deref());
+    match another_owner(recorded, owner) {
         None => true,
-        Some(None) => true,
-        Some(Some(recorded)) => {
-            // Only a workspace id is a claim. Anything else is a client
-            // stamping its own name — `tty7` before this release wrote a
-            // literal "tty7-cli" — and refusing on it strands every pane the
-            // CLI ever made, respawning over a live shell the tree just told
-            // us belongs here.
-            let Ok(recorded) = recorded.parse::<crate::core::session::WorkspaceId>() else {
-                return true;
-            };
-            let ours = recorded == owner;
-            if !ours {
-                log::warn!(
-                    "restore: pane {id} is owned by workspace {recorded}, not {owner}; \
-                     spawning fresh instead of attaching to it"
-                );
-            }
-            ours
+        Some(another) => {
+            log::warn!(
+                "restore: pane {id} is owned by workspace {another}, not {owner}; \
+                 spawning fresh instead of attaching to it"
+            );
+            false
         }
     }
+}
+
+/// The workspace other than `owner` that a pane is, by what its daemon has
+/// `recorded` for it.
+fn another_owner(recorded: Option<&str>, owner: WorkspaceId) -> Option<WorkspaceId> {
+    // Only a workspace id is a claim. Anything else is a client stamping its own
+    // name — `tty7` before this release wrote a literal "tty7-cli" — and refusing
+    // on it strands every pane the CLI ever made, respawning over a live shell the
+    // tree just told us belongs here.
+    let recorded = recorded?.parse::<WorkspaceId>().ok()?;
+    (recorded != owner).then_some(recorded)
 }
 
 fn tabs_from_session(
@@ -11877,42 +11977,13 @@ fn view_of_layout(
     }
 }
 
-/// A sleeping layout as a wake should read it: an SSH pane of ours dials its
-/// host again rather than standing on its old id. That id belongs to a pane
-/// whose connection is gone, and the restore reading it would put a local
-/// shell in its place.
-fn redial_native_ssh(layout: &SessionPane) -> SessionPane {
-    match layout {
-        SessionPane::Leaf {
-            ssh: Some(SshPane::Ours(_)),
-            ..
-        } => {
-            let mut leaf = layout.clone();
-            if let SessionPane::Leaf { pane_id, .. } = &mut leaf {
-                *pane_id = None;
-            }
-            leaf
-        }
-        SessionPane::Leaf { .. } => layout.clone(),
-        SessionPane::Split { axis, ratio, a, b } => SessionPane::Split {
-            axis: *axis,
-            ratio: *ratio,
-            a: Box::new(redial_native_ssh(a)),
-            b: Box::new(redial_native_ssh(b)),
-        },
-    }
-}
-
 /// Whether a native SSH pane is worth attaching to by its old id: only when
 /// the server lists it. Without a listing the host is dialled again: a second
 /// connection is recoverable, typing into the wrong machine is not. A listing
 /// is not a promise, though: the pane can end before the attach, and a broken
 /// pane (one whose state a panic in the server poisoned) is listed but
 /// refused. So an attach that fails dials the host again too
-/// ([`session_to_pane`]) rather than falling through, as a pty pane's does,
-/// to a fresh *local* shell: after a server restart that put the user's own
-/// machine behind a tab that had been, and still looked like, a session on
-/// another one.
+/// ([`own_ssh_terminal`]).
 fn native_ssh_pane_alive(
     alive: Option<&std::collections::HashMap<u64, Option<String>>>,
     id: u64,
@@ -11994,9 +12065,26 @@ fn session_to_pane(
             agent_session_id,
             agent_launch_argv,
         } => {
-            let ssh_spec = match ssh {
-                None => None,
-                Some(SshPane::Ours(spec)) => Some(spec.clone()),
+            match ssh {
+                None => {}
+                Some(SshPane::Ours(spec)) => {
+                    let spawn = crate::ui::pending_pane::PendingSpawn {
+                        workspace: None,
+                        working_directory: cwd.clone(),
+                        restore_pane: pane_id
+                            .filter(|_| leaf_shares_the_window_daemon(workspace.is_some(), true)),
+                        attach_only: false,
+                        ssh: Some(spec.clone()),
+                        shell: shell.clone(),
+                        agent: *agent,
+                        agent_session_id: agent_session_id.clone(),
+                        agent_launch_argv: agent_launch_argv.clone(),
+                        run_on_land: None,
+                        owner: Some(owner),
+                        font_size,
+                    };
+                    return own_ssh_slot(spec, spawn, alive, window, cx).map(Pane::leaf);
+                }
                 // Its machine has it or nobody does, and a window that is not on
                 // that machine has no way to it.
                 Some(SshPane::Theirs) => {
@@ -12010,84 +12098,13 @@ fn session_to_pane(
                     );
                     return Some(Pane::leaf(slot));
                 }
-            };
-            let restore = pane_to_restore(
-                workspace.is_some(),
-                owner,
-                *pane_id,
-                ssh_spec.is_some(),
-                alive,
-            );
-            // A native SSH leaf is attached to, or its host dialled again;
-            // never stood in for by the fresh local shell a failed attach falls
-            // through to below (see `native_ssh_pane_alive`).
-            let restore = match (restore, &ssh_spec) {
-                (Some(id), Some(_)) => {
-                    match TerminalView::attach_shell_terminal_in(
-                        workspace.cloned(),
-                        id,
-                        Some(owner),
-                        &|| true,
-                    ) {
-                        Ok(parts) => {
-                            return Some(Pane::leaf(PaneSlot::Ready(build_terminal_view(
-                                parts, font_size, window, cx,
-                            ))));
-                        }
-                        Err(e) => {
-                            log::info!(
-                                "native SSH pane {id} could not be attached to ({e:#}); \
-                                 dialling its host again"
-                            );
-                            None
-                        }
-                    }
-                }
-                (restore, _) => restore,
-            };
-            if restore.is_none() {
-                if let Some(spec) = ssh_spec.clone() {
-                    let resolved =
-                        match crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx) {
-                            Ok(resolved) => resolved,
-                            // Not dialled, and no local shell in its place: whoever
-                            // typed into that would take it for the host. Said
-                            // later, because a window being restored cannot show
-                            // anything yet.
-                            Err(e) => {
-                                log::error!("native SSH pane not restored: {e}");
-                                window.defer(cx, move |window, cx| {
-                                    crate::ui::ssh_connect::report_refused(
-                                        L10nKey::AppSshReconnectFailed,
-                                        &e,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                                return None;
-                            }
-                        };
-                    // A native SSH leaf's recorded cwd is the far shell's own
-                    // report, so it is where the redialled shell starts.
-                    match new_terminal_native(font_size, cwd.clone(), resolved, window, cx) {
-                        Ok(view) => return Some(Pane::leaf(PaneSlot::Ready(view))),
-                        Err(e) => log::error!("restoring native SSH pane failed: {e}"),
-                    }
-                }
             }
-            // Past here the leaf comes back as a shell on the window's own
-            // machine: reattached, or spawned fresh in place of one that is
-            // gone. A native SSH leaf's cwd is a path on the far host, so a
-            // fresh shell standing in for one must not start in it here.
-            let local_cwd = match ssh_spec {
-                Some(_) => None,
-                None => cwd.clone(),
-            };
+            let restore = pane_to_restore(workspace.is_some(), owner, *pane_id, false, alive);
             let view = match new_terminal(
                 workspace.cloned(),
                 Some(owner),
                 font_size,
-                local_cwd,
+                cwd.clone(),
                 restore,
                 shell.clone(),
                 window,
@@ -12139,6 +12156,79 @@ fn session_to_pane(
     }
 }
 
+/// The pane `spawn` stands for, one of this computer's own SSH panes: attached to
+/// if its daemon still runs it, and its host dialled again if not. Whatever comes
+/// of that, no shell is started: it would be this computer's behind a tab that
+/// had been a session on another one, and whoever types into it would take it for
+/// that.
+fn own_ssh_terminal(
+    spawn: &crate::ui::pending_pane::PendingSpawn,
+    alive: Option<&std::collections::HashMap<u64, Option<String>>>,
+    window: &mut Window,
+    cx: &mut Context<Tty7App>,
+) -> anyhow::Result<Entity<TerminalView>> {
+    use anyhow::Context as _;
+    let spec = spawn.ssh.clone().context("no host to connect to")?;
+    let attachable = spawn
+        .owner
+        .and_then(|owner| pane_to_restore(false, owner, spawn.restore_pane, true, alive));
+    if let Some(id) = attachable {
+        match TerminalView::attach_shell_terminal_in(None, id, spawn.owner, &|| true) {
+            Ok(parts) => {
+                let view = build_terminal_view(parts, spawn.font_size, window, cx);
+                // Without it there would be a shell in the pane's place once its
+                // tab had slept.
+                view.update(cx, |view, _| view.set_ssh_spec(spec));
+                return Ok(view);
+            }
+            Err(e) => log::info!(
+                "native SSH pane {id} could not be attached to ({e:#}); dialling its host again"
+            ),
+        }
+    }
+    let resolved = crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx)?;
+    // The recorded cwd is the far shell's own report, so it is where the
+    // redialled shell starts.
+    let start_dir = spawn.working_directory.clone();
+    new_terminal_native(spawn.font_size, start_dir, resolved, window, cx)
+}
+
+/// The slot of one of this computer's own SSH panes in a layout that is put up.
+/// If the daemon does not start the connection, it says so and offers to try
+/// again. `None` for a host that must not be dialled.
+fn own_ssh_slot(
+    spec: &crate::daemon::protocol::NativeSshSpec,
+    spawn: crate::ui::pending_pane::PendingSpawn,
+    alive: Option<&std::collections::HashMap<u64, Option<String>>>,
+    window: &mut Window,
+    cx: &mut Context<Tty7App>,
+) -> Option<PaneSlot> {
+    let why = match own_ssh_terminal(&spawn, alive, window, cx) {
+        Ok(view) => return Some(PaneSlot::Ready(view)),
+        Err(e) => e,
+    };
+    log::error!("native SSH pane not restored: {why:#}");
+    match why.downcast::<crate::ui::ssh_connect::JumpError>() {
+        // Said later, because a window being restored cannot show anything yet.
+        Ok(e) => {
+            window.defer(cx, move |window, cx| {
+                crate::ui::ssh_connect::report_refused(
+                    L10nKey::AppSshReconnectFailed,
+                    &e,
+                    window,
+                    cx,
+                )
+            });
+            None
+        }
+        Err(why) => {
+            let pending = waiting_slot(crate::ui::ssh_leave::machine_of(spec), spawn, window, cx);
+            pending.update(cx, |p, cx| p.fail(format!("{why:#}"), cx));
+            Some(PaneSlot::Connecting(pending))
+        }
+    }
+}
+
 pub(crate) fn new_terminal(
     workspace: Option<crate::terminal::PaneWorkspace>,
     owner: Option<WorkspaceId>,
@@ -12173,6 +12263,7 @@ pub(crate) fn new_terminal(
         working_directory,
         restore_pane,
         attach_only: false,
+        ssh: None,
         shell,
         agent: None,
         agent_session_id: None,
@@ -12200,6 +12291,7 @@ pub(crate) fn attach_on_machine(
         working_directory: None,
         restore_pane: Some(pane),
         attach_only: true,
+        ssh: None,
         shell: None,
         agent: None,
         agent_session_id: None,
@@ -12209,6 +12301,41 @@ pub(crate) fn attach_on_machine(
         font_size,
     };
     connecting_slot(spawn, window, cx)
+}
+
+/// A pane of this computer's that its tree names, for a window without it: attached
+/// to, or if it is over started again as what it was. The tree is asked what that is,
+/// unless it has said so: by the time it answers, the pane may be out of it.
+pub(crate) fn own_pane_by_id(
+    owner: WorkspaceId,
+    pane: u64,
+    font_size: f32,
+    window: &mut Window,
+    cx: &mut Context<Tty7App>,
+) -> PaneSlot {
+    let spawn = crate::ui::pending_pane::PendingSpawn {
+        workspace: None,
+        working_directory: None,
+        restore_pane: Some(pane),
+        attach_only: true,
+        ssh: None,
+        shell: None,
+        agent: None,
+        agent_session_id: None,
+        agent_launch_argv: None,
+        run_on_land: None,
+        owner: Some(owner),
+        font_size,
+    };
+    let known = crate::ui::machine_mirror::MachineMirrors::pane(cx, HostId::LOCAL, pane).cloned();
+    let machine = t(L10nKey::AppLocalServerName).to_string();
+    let pending = waiting_slot(machine, spawn, window, cx);
+    pending.update(cx, |p, cx| {
+        known.into_iter().for_each(|record| p.is_down_as(record));
+        // Heard once the slot is in the window.
+        p.start_over(cx);
+    });
+    PaneSlot::Connecting(pending)
 }
 
 fn connecting_slot(
@@ -12225,6 +12352,19 @@ fn connecting_slot(
         .as_ref()
         .map(|w| crate::ui::remote_connect::target_label(cx, &w.target))
         .unwrap_or_else(|| t(L10nKey::AppLocalServerName).to_string());
+    let pending = waiting_slot(machine, spawn, window, cx);
+    start_pane_spawn(pending.clone(), window, cx);
+    PaneSlot::Connecting(pending)
+}
+
+/// What stands in a pane's place until it is there, for a pane of `machine`.
+/// Nothing has set out for it yet.
+fn waiting_slot(
+    machine: String,
+    spawn: crate::ui::pending_pane::PendingSpawn,
+    window: &mut Window,
+    cx: &mut Context<Tty7App>,
+) -> Entity<crate::ui::pending_pane::PendingPane> {
     let pending = cx.new(|cx| crate::ui::pending_pane::PendingPane::new(machine, spawn, cx));
     // Not `subscribe_in`, see `start_pane_spawn`.
     let (this, own_window) = (cx.weak_entity(), window.window_handle());
@@ -12233,15 +12373,14 @@ fn connecting_slot(
         &pending,
         move |pending, _: &crate::ui::pending_pane::RetryRequested, cx| {
             let _ = own_window.update(cx, |_, window, cx| {
-                this.update(cx, |_, cx| start_pane_spawn(pending, window, cx))
+                this.update(cx, |app, cx| app.set_out_for(pending, window, cx))
             });
         },
     )
     .detach();
     let handle = pending.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, pending.entity_id(), window, cx);
-    start_pane_spawn(pending.clone(), window, cx);
-    PaneSlot::Connecting(pending)
+    pending
 }
 
 /// Every pane of another machine sets out from here, whatever it is asked for:
@@ -12326,10 +12465,11 @@ fn start_pane_spawn(
 /// its layout again or by closing, and in all of those the pane goes on.
 /// Dropping the parts is what detaches from it. Where the user closed the pane
 /// itself it is not `wanted`: the close ended it (see [`pane_to_end`]), and it
-/// is ended again here in case that did not get through.
+/// is ended again here in case that did not get through. Not if it is this
+/// computer's: whether the close is to end it is found out by [`end_if_still_ours`].
 fn release_unplaced_pane(parts: crate::terminal::view::ShellParts, wanted: bool, cx: &mut App) {
     let pane = parts.pane_id;
-    if parts.restored && wanted {
+    if parts.restored && (wanted || parts.workspace.is_none()) {
         log::info!("pane {pane} reattached after its slot went away; detaching");
         return;
     }
@@ -12349,7 +12489,9 @@ fn release_unplaced_pane(parts: crate::terminal::view::ShellParts, wanted: bool,
 ///
 /// A slot still reattaching stands for a pane that is running, and closing the
 /// slot is the only thing that will end it. One whose pane is still being
-/// started has no id to name yet; that pane is ended when it arrives.
+/// started has no id to name yet; that pane is ended when it arrives. One of this
+/// computer's that is not up has an id the window may not own, and is left to
+/// [`Coming::end`](crate::ui::tree_sync::Coming::end).
 fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneRoute, bool)> {
     match slot {
         PaneSlot::Ready(view) => {
@@ -12358,8 +12500,9 @@ fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneR
         }
         PaneSlot::Connecting(pending) => {
             let spawn = &pending.read(cx).spawn;
-            let route = crate::terminal::PaneRoute::for_workspace(spawn.workspace.as_ref());
-            Some((spawn.restore_pane?, route, spawn.workspace.is_none()))
+            let on = spawn.workspace.as_ref()?;
+            let route = crate::terminal::PaneRoute::for_workspace(Some(on));
+            Some((spawn.restore_pane?, route, false))
         }
     }
 }
@@ -12371,10 +12514,77 @@ fn still_coming(slot: &PaneSlot, cx: &App) -> Option<crate::ui::tree_sync::Comin
             let pending = pending.read(cx);
             Some(crate::ui::tree_sync::Coming {
                 pane: pending.spawn.restore_pane,
+                here: pending.spawn.owner.filter(|_| pending.is_here()),
                 end: pending.end_on_arrival.clone(),
             })
         }
     }
+}
+
+/// Ends pane `pane` of this computer's daemon if it runs, and is `workspace`'s. The
+/// user has closed a slot that never came up: the id is out of the layout, and may be
+/// somebody else's by now. A daemon that does not answer is asked again for a minute,
+/// since the pane may be running and with its slot gone nobody else would end it. If
+/// another client takes the workspace over meanwhile, it may be using the pane.
+pub(crate) fn end_if_still_ours(workspace: WorkspaceId, pane: u64, cx: &mut App) {
+    use crate::ui::remote_workspace::workspace_is_preempted;
+    const ASKED_AGAIN_AFTER: [u64; 6] = [1, 2, 4, 8, 16, 32];
+    let was_taken_over = workspace_is_preempted(cx, workspace);
+    cx.spawn(async move |cx| {
+        let mut waits = ASKED_AGAIN_AFTER.into_iter();
+        let alive = loop {
+            let ask = async { crate::terminal::RemoteTerminal::list_local_panes_in_time() };
+            let why = match cx.background_executor().spawn(ask).await {
+                Ok(listed) => break alive_among(listed),
+                Err(e) => e,
+            };
+            let Some(wait) = waits.next() else {
+                log::warn!("pane {pane} was closed and may still be running: {why:#}");
+                return;
+            };
+            let wait = std::time::Duration::from_secs(wait);
+            cx.background_executor().timer(wait).await;
+        };
+        cx.update(|cx| {
+            let Some(recorded) = alive.get(&pane) else {
+                return;
+            };
+            if another_owner(recorded.as_deref(), workspace).is_some()
+                || pane_is_placed(workspace, pane, cx)
+                || (!was_taken_over && workspace_is_preempted(cx, workspace))
+            {
+                log::info!("pane {pane} of a closed slot may be in use elsewhere; leaving it");
+                return;
+            }
+            let on = (HostId::LOCAL, workspace);
+            let route = crate::terminal::PaneRoute::Local;
+            crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
+        });
+    })
+    .detach();
+}
+
+/// Whether pane `pane` of this computer's daemon is in a window, or in the tree of a
+/// workspace other than `workspace`. Which one an SSH pane is for the daemon does not
+/// say.
+fn pane_is_placed(workspace: WorkspaceId, pane: u64, cx: &mut App) -> bool {
+    use crate::ui::machine_mirror::MachineMirrors;
+    let in_a_tree = MachineMirrors::machine(cx, HostId::LOCAL).is_some_and(|machine| {
+        let others = machine.workspaces.iter().filter(|w| w.id != workspace);
+        others
+            .flat_map(|w| &w.tabs)
+            .any(|tab| tab.root.contains(pane))
+    });
+    in_a_tree
+        || crate::ui::windows::WindowRegistry::open_windows(cx)
+            .into_iter()
+            .filter_map(|(_, app)| app.upgrade())
+            .any(|app| {
+                let slots = app.read(cx).tabs.iter().flat_map(|tab| tab.pane.leaves());
+                slots
+                    .into_iter()
+                    .any(|slot| slot.is_here(cx) && slot.pane_id(cx) == Some(pane))
+            })
 }
 
 fn build_terminal_view(
@@ -13764,6 +13974,7 @@ mod tests {
                         working_directory: Some(std::path::PathBuf::from("/work")),
                         restore_pane: Some(7),
                         attach_only: false,
+                        ssh: None,
                         shell: None,
                         agent: Some(CLIAgent::Claude),
                         agent_session_id: Some("sid-abc".to_string()),
@@ -15115,6 +15326,9 @@ mod worktree_in_use_gpui_tests {
 #[cfg(all(test, unix))]
 mod machine_ssh_tests;
 
+#[cfg(all(test, unix))]
+mod local_ssh_tests;
+
 /// Panes a remote window was still reattaching when their slots went away.
 /// The daemon is played by a thread on this process's own scratch endpoint,
 /// so what is asserted is what a machine would be left running.
@@ -15152,6 +15366,10 @@ pub(crate) mod unplaced_pane_gpui_tests {
         started: u64,
         /// The hosts it was asked to connect to itself.
         dialled: Vec<String>,
+        /// The directory each of them was to start in.
+        dialled_for: Vec<Option<PathBuf>>,
+        /// It connects to none of them.
+        not_dialling: bool,
         /// The panes it was asked for and does not run.
         refused: Vec<u64>,
         /// What it says about a pane to whoever attaches to it.
@@ -15169,6 +15387,8 @@ pub(crate) mod unplaced_pane_gpui_tests {
         unending: BTreeSet<u64>,
         /// The directories its panes are in.
         cwds: BTreeMap<u64, PathBuf>,
+        /// The workspaces its panes are for, where it knows.
+        owners: BTreeMap<u64, String>,
         /// How many more lists still have the panes killed before them.
         lingering: u32,
         /// Lists are taken and not answered.
@@ -15254,6 +15474,12 @@ pub(crate) mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().dialled.clone()
         }
 
+        /// The directories there that it was asked for.
+        #[cfg(unix)]
+        pub(super) fn dialled_for(&self) -> Vec<Option<PathBuf>> {
+            self.machine.lock().unwrap().dialled_for.clone()
+        }
+
         /// The panes it was asked for, in the order they were asked for.
         pub(crate) fn attached(&self) -> Vec<u64> {
             self.machine.lock().unwrap().attached.clone()
@@ -15271,12 +15497,24 @@ pub(crate) mod unplaced_pane_gpui_tests {
             machine.cwds.insert(pane, cwd.to_path_buf());
         }
 
+        /// It has `pane` down as `workspace`'s.
+        #[cfg(unix)]
+        pub(super) fn has_down_as(&self, pane: u64, workspace: WorkspaceId) {
+            let owner = workspace.to_string();
+            self.machine.lock().unwrap().owners.insert(pane, owner);
+        }
+
         pub(super) fn list_killed_panes_for(&self, lists: u32) {
             self.machine.lock().unwrap().lingering = lists;
         }
 
         pub(crate) fn leave_lists_unanswered(&self) {
             self.machine.lock().unwrap().silent = true;
+        }
+
+        #[cfg(unix)]
+        pub(super) fn answer_lists_again(&self) {
+            self.machine.lock().unwrap().silent = false;
         }
 
         /// `pane` goes on whatever it is told.
@@ -15347,6 +15585,12 @@ pub(crate) mod unplaced_pane_gpui_tests {
                     said.encode(&mut stream).unwrap();
                 }
             }
+        }
+
+        /// Whether it turns down whoever has it connect to a host. Shells it
+        /// starts all the same.
+        pub(super) fn refuse_to_dial(&self, refuse: bool) {
+            self.machine.lock().unwrap().not_dialling = refuse;
         }
 
         /// The panes it was asked for the processes of.
@@ -15459,8 +15703,9 @@ pub(crate) mod unplaced_pane_gpui_tests {
                 machine.unheard -= 1;
             }
             let asked = ClientMsg::from_frame(kind, payload)?;
-            if let ClientMsg::SpawnNativeSsh { spec, .. } = &asked {
+            if let ClientMsg::SpawnNativeSsh { spec, cwd, .. } = &asked {
                 machine.dialled.push(spec.host.clone());
+                machine.dialled_for.push(cwd.clone());
             }
             match asked {
                 ClientMsg::Attach { pane_id, .. } if machine.running.contains(&pane_id) => {
@@ -15489,7 +15734,11 @@ pub(crate) mod unplaced_pane_gpui_tests {
                     machine.procs_asked.push(pane_id);
                     DaemonMsg::Procs(Default::default()).encode(&mut stream)?;
                 }
-                ClientMsg::List if machine.silent => machine.lists += 1,
+                ClientMsg::List if machine.silent => {
+                    machine.lists += 1;
+                    // Whoever would wait for good fails its test instead.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                }
                 ClientMsg::List => {
                     machine.lists += 1;
                     let mut listed: Vec<_> = machine.running.iter().copied().collect();
@@ -15503,9 +15752,12 @@ pub(crate) mod unplaced_pane_gpui_tests {
                         title: String::new(),
                         osc_title: None,
                         alive: true,
-                        owner: None,
+                        owner: machine.owners.get(&pane_id).cloned(),
                     });
                     DaemonMsg::PaneList(running.collect()).encode(&mut stream)?;
+                }
+                ClientMsg::SpawnNativeSsh { .. } if machine.not_dialling => {
+                    DaemonMsg::Error("native ssh spawn failed".into()).encode(&mut stream)?;
                 }
                 ClientMsg::Spawn { .. } | ClientMsg::SpawnNativeSsh { .. } => {
                     let pane_id = STARTED + machine.started;
@@ -17823,6 +18075,7 @@ mod tab_focus_memory_tests {
                     working_directory: None,
                     restore_pane: None,
                     attach_only: false,
+                    ssh: None,
                     shell: None,
                     agent: None,
                     agent_session_id: None,

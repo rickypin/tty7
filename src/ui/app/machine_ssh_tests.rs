@@ -308,7 +308,7 @@ fn describe(slot: &PaneSlot, cx: &gpui::App) -> String {
             let pane = pending.spawn.restore_pane.unwrap_or(0);
             match &pending.state {
                 PendingState::Connecting => format!("{pane}: connecting"),
-                PendingState::Failed(_) => format!("{pane}: failed"),
+                PendingState::Failed(why) => format!("{pane}: failed: {why}"),
                 PendingState::NotRunning { ssh: true } => format!("{pane}: ssh not running"),
                 PendingState::NotRunning { ssh: false } => format!("{pane}: not running"),
                 PendingState::Disconnected => format!("{pane}: disconnected"),
@@ -476,7 +476,7 @@ fn one_whose_machine_is_not_reached_is_asked_for_again(cx: &mut TestAppContext) 
             .unwrap();
     });
     far.until("the machine is not reached", |app, cx| {
-        describe(&app.tabs[0].pane.leaves()[0], cx) == "12: failed"
+        describe(&app.tabs[0].pane.leaves()[0], cx).starts_with("12: failed")
     });
     far.vcx
         .background_executor
@@ -1106,6 +1106,110 @@ fn one_connected_from_here_in_the_same_window_stays_this_computers(cx: &mut Test
             .as_ref()
             .is_none_or(|s| s.host != "mine.example.com")
     }));
+}
+
+/// One that cannot be connected again says so in its place, and stays this
+/// computer's: what is done with the machine's panes is not done with it.
+#[gpui::test]
+fn one_connected_from_here_that_cannot_be_again_says_so(cx: &mut TestAppContext) {
+    let mut far = Far::open(cx, &[SHELL, WEB, DB], split_and_ssh_tab);
+    let before = far.tree();
+    connect_one_from_here(&mut far);
+    far.daemon.refuse_to_dial(true);
+    far.app.update_in(&mut far.vcx, |app, window, cx| {
+        let at = app.tabs.iter().position(|tab| own_leaf(tab, cx)).unwrap();
+        app.close_tab_inner(at, true, window, cx);
+        app.reopen_closed_here(window, cx);
+    });
+    let shows = |far: &Far| {
+        far.app.read_with(&far.vcx, |app, cx| {
+            let slots = app.tabs.iter().map(|tab| tab.pane.leaves());
+            let said = slots.map(|slots| slots.iter().map(|s| describe(s, cx)).collect());
+            said.collect::<Vec<Vec<_>>>()
+        })
+    };
+    let waiting = "0: failed: daemon refused SpawnNativeSsh: native ssh spawn failed";
+    assert!(
+        shows(&far).contains(&vec![waiting.into()]),
+        "{:?}",
+        shows(&far)
+    );
+    assert_eq!(far.daemon.started(), 1, "no shell, there or here");
+    far.settle();
+    assert_eq!(far.tree(), before, "the machine is told of nothing");
+    // What it is told of the rest it still is.
+    for tab in [1, 0] {
+        let id = far.tree()[tab].id;
+        far.app.update_in(&mut far.vcx, |app, window, cx| {
+            let at = app.tabs.iter().position(|t| t.tree_id.get() == id);
+            app.activate(at.unwrap(), window, cx);
+        });
+        far.settle();
+        let ws = far.store.workspace(far.machine_ws).unwrap();
+        assert_eq!(ws.active_tab, Some(id));
+    }
+
+    // Beside panes of the machine's.
+    let slot = far.app.update_in(&mut far.vcx, |app, _, cx| {
+        let is_waiting = |tab: &Tab| describe(&tab.pane.leaves()[0], cx) == waiting;
+        let at = app.tabs.iter().position(is_waiting).unwrap();
+        let slot = app.tabs.remove(at).pane.leaves().remove(0);
+        let first = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
+        let slot_too = Pane::leaf(slot.clone());
+        app.tabs[0].pane = Pane::split_node(gpui::Axis::Vertical, 0.5, first, slot_too);
+        app.active = 0;
+        app.save_session(cx);
+        slot
+    });
+    far.settle();
+    assert_eq!(far.tree(), before);
+    far.daemon.run(14, std::path::Path::new("/"));
+    far.changes(|store, ws| {
+        let more = PaneSeed::bare(14);
+        store
+            .pane_split(ws, WEB, Axis::Vertical, 0.5, more, false, None)
+            .unwrap();
+    });
+    let whole = ["10: ready", "11: ready", "14: ready", waiting];
+    far.until("the new pane is up", |app, cx| {
+        let slots = app.tabs[0].pane.leaves();
+        slots.iter().map(|s| describe(s, cx)).eq(whole)
+    });
+
+    // The window is drawn from the machine's account of it again.
+    let ws = far.app.read_with(&far.vcx, |app, _| app.workspace);
+    far.vcx
+        .cx
+        .update(|cx| tree_sync::resync_window_from_tree(cx, ws));
+    far.vcx.run_until_parked();
+    far.until("it is drawn again", |app, cx| {
+        let slots = app.tabs[0].pane.leaves();
+        slots.iter().map(|s| describe(s, cx)).eq(whole)
+    });
+
+    // Its tab closed over there, and the machine let go of.
+    far.changes(|store, ws| {
+        let first = store.workspace(ws).unwrap().tabs[0].id;
+        store.tab_close(ws, first, None).unwrap();
+    });
+    assert_eq!(shows(&far), [[waiting], ["12: ready"]]);
+    let host = far.host;
+    far.vcx.cx.update(|cx| RemoteLinks::disconnect(cx, host));
+    assert_eq!(shows(&far)[0], [waiting]);
+
+    far.daemon.refuse_to_dial(false);
+    let PaneSlot::Connecting(slot) = slot else {
+        panic!("it is waiting");
+    };
+    far.vcx
+        .update(|_, cx| slot.update(cx, |p, cx| p.start_over(cx)));
+    far.vcx.run_until_parked();
+    far.app.read_with(&far.vcx, |app, cx| {
+        assert_eq!(app.tabs[0].pane.terminals().len(), 1);
+        assert!(own_leaf(&app.tabs[0], cx));
+    });
+    assert_eq!(far.daemon.dialled(), ["mine.example.com"; 3]);
+    assert_eq!(far.daemon.started(), 2);
 }
 
 fn own_leaf(tab: &Tab, cx: &gpui::App) -> bool {

@@ -8,6 +8,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use tty7_core::core::machine::PaneRecord;
 
 use crate::daemon::protocol::ShellSpec;
 use crate::terminal::PaneWorkspace;
@@ -19,9 +20,14 @@ pub struct PendingSpawn {
     pub workspace: Option<PaneWorkspace>,
     pub working_directory: Option<std::path::PathBuf>,
     pub restore_pane: Option<u64>,
-    /// Only `restore_pane` will do: an SSH pane of the machine's own, which
-    /// nothing here can start again and no shell may stand in for.
+    /// Only `restore_pane` will do, and no shell may stand in for it: an SSH pane of
+    /// the machine's own, which nothing here can start again, or a pane of this
+    /// computer that may be an SSH pane (see [`Self::is_unknown`]).
     pub attach_only: bool,
+    /// The host of an SSH pane this computer connects itself, whatever machine
+    /// the window is on (`workspace` is none then). `restore_pane` is the pane it
+    /// was, if the window's layout has it.
+    pub ssh: Option<Box<crate::daemon::protocol::NativeSshSpec>>,
     pub shell: Option<ShellSpec>,
     pub agent: Option<crate::core::cli_agent::CLIAgent>,
     pub agent_session_id: Option<String>,
@@ -32,6 +38,14 @@ pub struct PendingSpawn {
     pub run_on_land: Option<String>,
     pub owner: Option<crate::core::session::WorkspaceId>,
     pub font_size: f32,
+}
+
+impl PendingSpawn {
+    /// A pane of this computer that the window only has the id of. What becomes
+    /// of it depends on whether it is a shell, so that is found out first.
+    pub fn is_unknown(&self) -> bool {
+        self.workspace.is_none() && self.attach_only
+    }
 }
 
 pub enum PendingState {
@@ -97,6 +111,23 @@ fn auto_retry_delay(restores: bool, made: u32) -> Option<Duration> {
 impl EventEmitter<RetryRequested> for PendingPane {}
 
 impl PendingPane {
+    /// Whether the pane is one of this computer's daemon, and not of another
+    /// machine the window is on.
+    pub fn is_here(&self) -> bool {
+        self.spawn.workspace.is_none()
+    }
+
+    /// What the machine has the pane down as, for one that
+    /// [`is_unknown`](PendingSpawn::is_unknown).
+    pub fn is_down_as(&mut self, record: PaneRecord) {
+        self.spawn.attach_only = false;
+        if let Some(spec) = record.ssh_spec {
+            self.machine = crate::ui::ssh_leave::machine_of(&spec).into();
+            self.spawn.working_directory = record.cwd.map(Into::into);
+            self.spawn.ssh = Some(spec);
+        }
+    }
+
     pub fn new(
         machine: impl Into<SharedString>,
         spawn: PendingSpawn,

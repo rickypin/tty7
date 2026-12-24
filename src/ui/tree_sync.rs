@@ -163,7 +163,20 @@ pub(crate) struct Retiring {
 pub(crate) struct Coming {
     /// The one it was reattaching to, if it was.
     pub pane: Option<u64>,
+    /// The workspace, for a pane of this computer's daemon. Whether it still has a
+    /// pane by that id is not known: the id is what the layout says.
+    pub here: Option<WorkspaceId>,
     pub end: crate::ui::pending_pane::EndOnArrival,
+}
+
+impl Coming {
+    /// The user has closed the pane, and nobody else ends it.
+    pub fn end(&self, cx: &mut App) {
+        self.end.set();
+        if let (Some(workspace), Some(pane)) = (self.here, self.pane) {
+            crate::ui::app::end_if_still_ours(workspace, pane, cx);
+        }
+    }
 }
 
 /// Records that the user closed `tab` in this window, which is what lets the
@@ -420,7 +433,7 @@ fn end_retired(cx: &mut App, retired: Retiring) {
         coming,
     } = retired;
     log::info!("the machine never took closed tab {tab}; ending its panes from here");
-    coming.iter().for_each(|pane| pane.end.set());
+    coming.iter().for_each(|pane| pane.end(cx));
     crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, panes);
 }
 
@@ -649,19 +662,17 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
 /// Whether every pane of a remote window's tab lives in this computer's daemon.
 fn every_leaf_is_here(pane: &Pane, cx: &App) -> bool {
     match pane {
-        Pane::Leaf(PaneSlot::Ready(view)) => view.read(cx).host_id().is_local(),
-        Pane::Leaf(PaneSlot::Connecting(_)) | Pane::Empty => false,
+        Pane::Leaf(slot) => slot.is_here(cx),
+        Pane::Empty => false,
         Pane::Split { a, b, .. } => every_leaf_is_here(a, cx) && every_leaf_is_here(b, cx),
     }
 }
 
 fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNode> {
     match pane {
+        Pane::Leaf(slot) if remote_window && slot.is_here(cx) => None,
         Pane::Leaf(PaneSlot::Ready(view)) => {
             let view = view.read(cx);
-            if remote_window && view.host_id().is_local() {
-                return None;
-            }
             let agent = view.agent().map(|agent| {
                 let session = view.agent_session();
                 AgentFacts {
@@ -705,7 +716,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
                         .working_directory
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned()),
-                    ssh_spec: None,
+                    ssh_spec: spawn.ssh.clone(),
                     agent,
                     shell: spawn.shell.clone(),
                 },
@@ -2976,6 +2987,33 @@ fn machine_get(client: &ControlClient) -> io::Result<Machine> {
     }
 }
 
+/// The record this computer's tree has of `pane`, asked for: a change to the tree
+/// names the panes in it and need not say what they are. `None` when `workspace` has no
+/// such pane any more. The machine lists others too: those of tabs that were closed,
+/// which it keeps for a while, and what its daemon runs in no tab.
+pub(crate) fn look_up_pane_here(
+    workspace: WorkspaceId,
+    pane: u64,
+    cx: &mut App,
+) -> gpui::Task<anyhow::Result<Option<PaneRecord>>> {
+    let workspace = tree_workspace_id(cx, workspace);
+    let link = tree_control_for(cx, HostId::LOCAL);
+    cx.background_executor().spawn(async move {
+        let TreeLink::Ready(client) = link else {
+            anyhow::bail!("not connected to this computer's server");
+        };
+        let Machine { workspaces, panes } = machine_get(&client)?;
+        let mut tabs = workspaces
+            .iter()
+            .filter(|ws| ws.id == workspace)
+            .flat_map(|ws| &ws.tabs);
+        if !tabs.any(|tab| tab.root.contains(pane)) {
+            return Ok(None);
+        }
+        Ok(panes.into_iter().find(|record| record.id == pane))
+    })
+}
+
 /// This workspace's layout as `machine` has it, or the tree handed back
 /// untouched when the machine does not hold the workspace at all.
 fn layout_of(
@@ -3748,15 +3786,11 @@ impl Tty7App {
         let mut existing: HashMap<u64, PaneSlot> = HashMap::new();
         let mut ssh_slots: Vec<PaneSlot> = Vec::new();
         for slot in self.tabs[index].pane.leaves() {
-            let id = match &slot {
-                PaneSlot::Ready(view) if remote && view.read(cx).host_id().is_local() => {
-                    ssh_slots.push(slot);
-                    continue;
-                }
-                PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
-                PaneSlot::Connecting(pending) => pending.read(cx).spawn.restore_pane,
-            };
-            if let Some(id) = id {
+            if remote && slot.is_here(cx) {
+                ssh_slots.push(slot);
+                continue;
+            }
+            if let Some(id) = slot.pane_id(cx) {
                 existing.insert(id, slot);
             }
         }
@@ -3801,6 +3835,22 @@ impl Tty7App {
                 {
                     let slot = crate::ui::app::attach_on_machine(
                         ws.clone(),
+                        self.workspace,
+                        *pane,
+                        self.font_size,
+                        window,
+                        cx,
+                    );
+                    return Some(Pane::Leaf(slot));
+                }
+                if workspace.is_none()
+                    && crate::ui::machine_mirror::MachineMirrors::pane_is_ssh(
+                        cx,
+                        HostId::LOCAL,
+                        *pane,
+                    ) != Some(false)
+                {
+                    let slot = crate::ui::app::own_pane_by_id(
                         self.workspace,
                         *pane,
                         self.font_size,
@@ -3949,6 +3999,7 @@ mod tests {
         let mut retired = vec![Retiring {
             coming: vec![Coming {
                 pane: None,
+                here: None,
                 end: coming.clone(),
             }],
             ..retiring(tab, Vec::new())
@@ -3991,6 +4042,7 @@ mod tests {
                 state.retired.push(Retiring {
                     coming: vec![Coming {
                         pane: None,
+                        here: None,
                         end: coming.clone(),
                     }],
                     ..retiring(*tab, Vec::new())
@@ -4024,6 +4076,7 @@ mod tests {
         let retired = |tab| Retiring {
             coming: vec![Coming {
                 pane: Some(5),
+                here: None,
                 end: Default::default(),
             }],
             ..retiring(tab, vec![4, 5])
