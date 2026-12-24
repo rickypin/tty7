@@ -3210,8 +3210,8 @@ impl Tty7App {
 
         let unsaved = self.editor_unsaved();
         let elsewhere = self.other_window_to_quit_through(server, cx);
-        if server == ServerAtQuit::Leave && unsaved.is_empty() && elsewhere.is_none() {
-            crate::ui::windows::leave(cx);
+        if server != ServerAtQuit::Stop && unsaved.is_empty() && elsewhere.is_none() {
+            crate::ui::windows::finish(cx, server);
             return;
         }
         cx.activate(true);

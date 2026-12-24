@@ -207,6 +207,9 @@ pub(crate) enum ServerAtQuit {
     Stop,
     /// Leave it as it is. Only files with unsaved edits are asked about.
     Leave,
+    /// Leave it as it is too, and start the installer of the update that is
+    /// ready before going.
+    LeaveForUpdate,
 }
 
 /// Quit, after asking in a workspace window.
@@ -236,8 +239,8 @@ fn quit_in_any(cx: &mut App, server: ServerAtQuit) {
     if ask_to_quit(cx, server) {
         return;
     }
-    if server == ServerAtQuit::Leave {
-        return leave(cx);
+    if server != ServerAtQuit::Stop {
+        return finish(cx, server);
     }
     reopen(cx);
     if ask_to_quit(cx, server) {
@@ -278,6 +281,14 @@ fn ask_in(cx: &mut App, workspace: WorkspaceId, server: ServerAtQuit) -> bool {
     log::warn!("the window of workspace {workspace} is gone; not asking about the quit there");
     WindowRegistry::unregister(cx, workspace);
     false
+}
+
+/// Carry out a quit that leaves the server, with nothing more to ask.
+pub(crate) fn finish(cx: &mut App, server: ServerAtQuit) {
+    if server == ServerAtQuit::LeaveForUpdate {
+        return crate::core::update::install_ready_and_leave(cx);
+    }
+    leave(cx);
 }
 
 /// End the app now. Everything there was to ask has been asked.
