@@ -1260,6 +1260,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpTransferProgress => "{done} / {total} ({pct}%)",
         L10nKey::SftpTransferDone => "完了",
         L10nKey::SftpTransferCancelled => "キャンセル済み",
+        L10nKey::SftpTransferCancelledNote => "キャンセル済み。{note}",
         L10nKey::SftpTransferError => "エラー",
         L10nKey::SftpTransferListFailed => "転送状況を取得できませんでした: {error}",
         L10nKey::SftpPasteUploadFailed => {

@@ -1118,6 +1118,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpTransferProgress => "{done} / {total} ({pct}%)",
         L10nKey::SftpTransferDone => "完成",
         L10nKey::SftpTransferCancelled => "已取消",
+        L10nKey::SftpTransferCancelledNote => "已取消。{note}",
         L10nKey::SftpTransferError => "错误",
         L10nKey::SftpTransferListFailed => "无法获取传输状态：{error}",
         L10nKey::SftpPasteUploadFailed => "无法将 {name} 上传到 {host}：{error}",

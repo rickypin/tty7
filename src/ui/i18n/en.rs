@@ -1195,6 +1195,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SftpTransferProgress => "{done} / {total} ({pct}%)",
         L10nKey::SftpTransferDone => "done",
         L10nKey::SftpTransferCancelled => "cancelled",
+        L10nKey::SftpTransferCancelledNote => "cancelled. {note}",
         L10nKey::SftpTransferError => "error",
         L10nKey::SftpTransferListFailed => "Could not check transfers: {error}",
         L10nKey::SftpPasteUploadFailed => "Could not upload {name} to {host}: {error}",

@@ -15,23 +15,24 @@ const STAFF: u32 = 50;
 async fn session(files: &RemoteFiles) -> (Arc<Sftp>, FakeSshd) {
     let sshd = FakeSshd::with_subsystem(Subsystem::Files(files.clone())).await;
     let sftp = open_sftp(&sshd.conn).await.expect("the fake speaks SFTP");
-    // The least the library takes: only a test about a server that stops
-    // answering waits this out.
-    sftp.set_timeout(1);
     (sftp, sshd)
 }
 
-fn upload_job() -> Arc<Job> {
-    Arc::new(Job {
-        id: 1,
-        pane_id: 1,
-        kind: SftpTransferKind::Upload,
-        local: String::new(),
-        remote: String::new(),
-        cancel: AtomicBool::new(false),
-        progress: Mutex::new(JobProgress::new()),
-        done_at: Mutex::new(None),
-    })
+/// Only a test about a server that stops answering waits this out.
+const BRIEF: Patience = Patience {
+    answer: Duration::from_secs(1),
+    save: Duration::from_secs(1),
+    transfer: Duration::from_secs(1),
+};
+
+/// `spec` over `sftp`, with no other session to be had.
+fn transfer(sftp: Arc<Sftp>, spec: &SftpTransferSpec) -> Transfer {
+    Transfer {
+        sftp,
+        job: Arc::new(Job::new(1, spec)),
+        patience: BRIEF,
+        another: Box::new(|| Box::pin(async { None })),
+    }
 }
 
 /// Uploads `local` to `remote` as the panel does, and says how the job ended.
@@ -44,8 +45,9 @@ async fn upload_path(files: &RemoteFiles, local: &Path, remote: &str) -> Result<
         remote: remote.to_string(),
         recursive: local.is_dir(),
     };
-    let job = upload_job();
-    run_transfer(sftp, spec, Arc::clone(&job)).await;
+    let transfer = transfer(sftp, &spec);
+    let job = Arc::clone(&transfer.job);
+    run_transfer(transfer, spec).await;
     let end = job.snapshot();
     match end.state {
         SftpJobState::Done => Ok(()),
@@ -533,16 +535,6 @@ async fn a_cancel_does_not_hide_where_the_only_copy_is() {
     let files = RemoteFiles::new();
     files.tree().posix_rename = false;
     files.file("/srv/f", 0o600, ME, "old");
-    let job = upload_job();
-    let cancelled = Arc::clone(&job);
-    let mut deleted = false;
-    files.on_request(move |request, _| {
-        if request == "remove /srv/f" {
-            deleted = true;
-            cancelled.cancel.store(true, Ordering::SeqCst);
-        }
-        (deleted && request.starts_with("rename ")).then_some(Answer::Refuse(StatusCode::Failure))
-    });
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("local");
     std::fs::write(&local, "new").unwrap();
@@ -554,7 +546,18 @@ async fn a_cancel_does_not_hide_where_the_only_copy_is() {
         remote: "/srv/f".to_string(),
         recursive: false,
     };
-    run_transfer(sftp, spec, Arc::clone(&job)).await;
+    let transfer = transfer(sftp, &spec);
+    let job = Arc::clone(&transfer.job);
+    let cancelled = Arc::clone(&job);
+    let mut deleted = false;
+    files.on_request(move |request, _| {
+        if request == "remove /srv/f" {
+            deleted = true;
+            cancelled.cancel();
+        }
+        (deleted && request.starts_with("rename ")).then_some(Answer::Refuse(StatusCode::Failure))
+    });
+    run_transfer(transfer, spec).await;
     let end = job.snapshot();
     assert_eq!(end.state, SftpJobState::Error);
     assert_eq!(files.text(&kept_upload(&end.error.unwrap())), "new");
@@ -726,14 +729,6 @@ async fn a_cancelled_upload_leaves_the_file_and_nothing_beside_it() {
         // cancel at the first write is seen with some of it still to go.
         std::fs::write(&local, vec![b'x'; CHUNK * 8]).unwrap();
         let (sftp, _sshd) = session(&files).await;
-        let job = upload_job();
-        let cancelled = Arc::clone(&job);
-        files.on_request(move |request, _| {
-            if request.starts_with("write ") {
-                cancelled.cancel.store(true, Ordering::SeqCst);
-            }
-            None
-        });
         let spec = SftpTransferSpec {
             pane_id: 1,
             kind: SftpTransferKind::Upload,
@@ -741,7 +736,16 @@ async fn a_cancelled_upload_leaves_the_file_and_nothing_beside_it() {
             remote: "/srv/f".to_string(),
             recursive: false,
         };
-        run_transfer(sftp, spec, Arc::clone(&job)).await;
+        let transfer = transfer(sftp, &spec);
+        let job = Arc::clone(&transfer.job);
+        let cancelled = Arc::clone(&job);
+        files.on_request(move |request, _| {
+            if request.starts_with("write ") {
+                cancelled.cancel();
+            }
+            None
+        });
+        run_transfer(transfer, spec).await;
         assert_eq!(job.snapshot().state, SftpJobState::Cancelled);
         assert_eq!(files.text("/srv/f"), "old");
         assert_eq!(files.names(), ["/srv/f"]);

@@ -322,6 +322,30 @@ fn apply_poll(
     }
 }
 
+/// The line under a transfer's bar.
+fn job_status(job: &SftpJobProgress, pct: f64) -> String {
+    match job.state {
+        SftpJobState::Running => t_fmt(
+            L10nKey::SftpTransferProgress,
+            &[
+                ("done", &human_size(job.bytes_done)),
+                ("total", &human_size(job.bytes_total)),
+                ("pct", &format!("{pct:.0}")),
+            ],
+        ),
+        SftpJobState::Done => t(L10nKey::SftpTransferDone).to_string(),
+        // The note is what the cancelled transfer may have left behind.
+        SftpJobState::Cancelled => match &job.error {
+            Some(note) => t_fmt(L10nKey::SftpTransferCancelledNote, &[("note", note)]),
+            None => t(L10nKey::SftpTransferCancelled).to_string(),
+        },
+        SftpJobState::Error => job
+            .error
+            .clone()
+            .unwrap_or_else(|| t(L10nKey::SftpTransferError).to_string()),
+    }
+}
+
 fn is_dir_like(e: &SftpEntry) -> bool {
     matches!(e.kind, SftpEntryKind::Dir)
         || (matches!(e.kind, SftpEntryKind::Symlink) && e.target_is_dir)
@@ -2238,22 +2262,7 @@ impl Tty7App {
         } else {
             0.0
         };
-        let status = match job.state {
-            SftpJobState::Running => t_fmt(
-                L10nKey::SftpTransferProgress,
-                &[
-                    ("done", &human_size(job.bytes_done)),
-                    ("total", &human_size(job.bytes_total)),
-                    ("pct", &format!("{pct:.0}")),
-                ],
-            ),
-            SftpJobState::Done => t(L10nKey::SftpTransferDone).to_string(),
-            SftpJobState::Cancelled => t(L10nKey::SftpTransferCancelled).to_string(),
-            SftpJobState::Error => job
-                .error
-                .clone()
-                .unwrap_or_else(|| t(L10nKey::SftpTransferError).to_string()),
-        };
+        let status = job_status(job, pct);
         let status_color = match job.state {
             SftpJobState::Error => danger,
             SftpJobState::Done => success,
@@ -2519,6 +2528,16 @@ mod tests {
             local: "/here/note.txt".into(),
             remote: "/there/note.txt".into(),
         }
+    }
+
+    #[test]
+    fn a_cancelled_transfer_says_what_it_may_have_left() {
+        let mut job = upload(7, SftpJobState::Cancelled);
+        let bare = job_status(&job, 0.);
+        job.error = Some("as /there/note.txt.tty7-upload-1".into());
+        let said = job_status(&job, 0.);
+        assert!(said.starts_with(&bare), "{said}");
+        assert!(said.ends_with("as /there/note.txt.tty7-upload-1"), "{said}");
     }
 
     #[test]
