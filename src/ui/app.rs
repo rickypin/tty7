@@ -989,6 +989,7 @@ pub(crate) struct GroupRename {
 
 pub(crate) struct LoopbackForwardPanelState {
     pub(crate) form_pane_id: Option<u64>,
+    /// Tells it from another daemon's pane of the same number.
     pub(crate) form_owner: Option<ForwardOwnerKey>,
     pub(crate) managed: Vec<crate::daemon::protocol::ManagedForward>,
     pub(crate) mf_kind: crate::daemon::protocol::SshForwardKind,

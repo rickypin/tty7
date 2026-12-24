@@ -322,6 +322,8 @@ const SEARCH_GLYPH_GAP: f32 = 3.;
 #[derive(Default)]
 pub(crate) struct RightPanelState {
     pub(crate) procs_pane: Option<u64>,
+    /// Tells `procs_pane` from another daemon's pane of the same number.
+    pub(crate) procs_owner: Option<crate::ui::app::ForwardOwnerKey>,
     pub(crate) procs: Option<PaneProcs>,
     pub(crate) cpu: crate::ui::proc_usage::CpuTracker,
     pub(crate) procs_loading: bool,
@@ -2025,14 +2027,6 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let Some(pane_id) = pane_id else { return };
-        // The number alone does not say which pane it is: this computer and a
-        // machine each count their own.
-        let whose = |route: &Option<crate::ui::app::ForwardRoute>| {
-            let own = crate::ui::app::ForwardOwnerKey::Pane(pane_id);
-            route.as_ref().map_or(own, |route| route.owner_key())
-        };
-        let same = self.right_panel.procs_pane == Some(pane_id)
-            && whose(&self.right_panel.procs_forwards) == whose(&forwards);
         self.right_panel.procs_forwards = forwards.clone();
         self.right_panel.procs_host = host.clone();
         // Per host, not per pane — see `link_host`. A pane of this machine's
@@ -2043,8 +2037,10 @@ impl Tty7App {
             self.right_panel.link_host = link_host;
             self.right_panel.link_rtt = None;
         }
-        if !same {
+        let owner = Some(self.forward_route(pane_id, cx).owner_key());
+        if self.right_panel.procs_pane != Some(pane_id) || self.right_panel.procs_owner != owner {
             self.right_panel.procs_pane = Some(pane_id);
+            self.right_panel.procs_owner = owner;
             self.right_panel.procs = None;
             self.loopback_panel.managed.clear();
             self.right_panel.procs_gen += 1;
