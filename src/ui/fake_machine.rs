@@ -1,0 +1,387 @@
+//! A machine for tests to connect to.
+//!
+//! tty7's local daemon is played by a thread on this process's own scratch
+//! endpoint, which takes every route to the one machine behind it. A control
+//! connection there is served for real, out of a machine tree of its own; its
+//! panes are numbers that can be listed, attached to and killed.
+
+#![cfg(test)]
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use gpui::TestAppContext;
+use tty7_core::core::machine::{MACHINE_FILE, MachineStore, PaneSeed};
+use tty7_core::daemon::control::{ControlClient, ControlClientMsg, ControlHello, ControlRequest};
+use tty7_core::host::local::LocalHost;
+use tty7_core::host::server::{AttachRegistry, Services, serve_halves_with, serve_with};
+
+use crate::core::session::{
+    RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+};
+use crate::daemon::protocol::{
+    ClientMsg, DaemonMsg, DaemonVersion, PaneInfo, WinSize, read_frame, write_frame,
+};
+use crate::daemon::router::{ROUTE_KIND, RouteAck, RouteChannel, RouteHeader};
+use crate::daemon::transport::{self, Stream};
+use crate::terminal::view::quiet_test_pane;
+use crate::ui::app::Tab;
+use crate::ui::app::quit_gpui_tests::{Win, open_window};
+use crate::ui::pane::{Pane, PaneSlot};
+use crate::ui::remote_workspace::{pane_workspace_for, panes_of};
+use crate::ui::windows::WindowRegistry;
+
+pub(crate) struct FakeMachine {
+    tree: Arc<MachineStore>,
+    attachments: Arc<AttachRegistry>,
+    state: Arc<Mutex<State>>,
+    _dir: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct State {
+    /// The control connections that are up, to be cut.
+    links: HashMap<usize, Stream>,
+    /// Control connections there have been.
+    linked: usize,
+    /// Routes asked for so far, panes' included.
+    routes: usize,
+    /// What the next routes are refused with.
+    refusals: Vec<String>,
+    running: BTreeSet<u64>,
+    /// Panes a client is attached to right now.
+    attached: Vec<u64>,
+    /// The far ends of panes not connected to anything yet.
+    unconnected: Vec<Stream>,
+    /// What it was asked for, in that order.
+    asked: Vec<String>,
+    /// What comes in between, before it answers the next request of that name.
+    interruption: Option<(&'static str, Interruption)>,
+}
+
+type Interruption = Box<dyn FnOnce() + Send>;
+
+impl FakeMachine {
+    pub(crate) fn new() -> Self {
+        crate::core::config::pin_test_config_dir();
+        // gpui's test executor runs background work on the test's own thread,
+        // which a window would register as the UI thread; the first one
+        // registered stays, so let it be one that is gone.
+        let _ = std::thread::spawn(tty7_core::host::register_ui_thread).join();
+        transport::remove_stale_endpoint();
+        let listener = transport::bind().expect("the scratch endpoint");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tree")).unwrap();
+        let machine = Self {
+            tree: MachineStore::open(dir.path().join("tree").join(MACHINE_FILE)),
+            attachments: Arc::default(),
+            state: Arc::default(),
+            _dir: dir,
+        };
+        let (state, services) = (machine.state.clone(), machine.services());
+        let services = Mutex::new(services);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = state.clone();
+                let services = services.lock().unwrap().again();
+                std::thread::spawn(move || serve(stream, &state, services));
+            }
+        });
+        machine
+    }
+
+    fn services(&self) -> Shared {
+        Shared {
+            tree: self.tree.clone(),
+            attachments: self.attachments.clone(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// Its name to this client. Not an ssh alias: those resolve only where the
+    /// ssh config of whoever runs the tests has them.
+    pub(crate) fn target() -> RemoteTarget {
+        RemoteTarget::Wsl {
+            distro: "build-box".into(),
+        }
+    }
+
+    /// A workspace there with one tab for each of `panes`, all of them running.
+    pub(crate) fn workspace(&self, panes: &[u64]) -> WorkspaceId {
+        let id = self.tree.workspace_create(None, None, None).unwrap().id;
+        for pane in panes {
+            let seed = PaneSeed::bare(*pane);
+            self.tree.tab_create(id, None, seed, None, None).unwrap();
+            self.state().running.insert(*pane);
+        }
+        id
+    }
+
+    /// The connections to its panes go by `pane_route`, an attach by `attach` and
+    /// the pane's number, and control requests by the names they have on the wire.
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.state().asked.clone()
+    }
+
+    /// Does `then` while whoever asks for `what` next waits for the answer.
+    pub(crate) fn before_answering(
+        &self,
+        what: &'static str,
+        then: impl FnOnce() + Send + 'static,
+    ) {
+        self.state().interruption = Some((what, Box::new(then)));
+    }
+
+    pub(crate) fn attached(&self) -> Vec<u64> {
+        self.state().attached.clone()
+    }
+
+    pub(crate) fn routes(&self) -> usize {
+        self.state().routes
+    }
+
+    pub(crate) fn refuse_the_next(&self, why: &str) {
+        self.state().refusals.insert(0, why.into());
+    }
+
+    /// How many control connections are up.
+    pub(crate) fn links(&self) -> usize {
+        self.state().links.len()
+    }
+
+    pub(crate) fn cut_links(&self) {
+        for link in self.state().links.values() {
+            let _ = link.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// A window here on `workspace`, with a tab for each of `panes`, and the id
+    /// the workspace has here. Nobody has connected to the machine yet.
+    pub(crate) fn window_on(
+        &self,
+        cx: &mut TestAppContext,
+        workspace: WorkspaceId,
+        panes: &[u64],
+    ) -> (Win, WorkspaceId) {
+        let mut win = open_window(cx);
+        win.vcx.update(|window, cx| {
+            win.app.update(cx, |app, _| app.tabs.clear());
+            for pane in panes {
+                let (view, quiet) = quiet_test_pane(*pane, window, cx);
+                self.state().unconnected.push(quiet);
+                let tab = Tab::new(Pane::leaf(PaneSlot::Ready(view)));
+                win.app.update(cx, |app, _| app.tabs.push(tab));
+            }
+        });
+        let mut view = WindowView::on_remote(RemoteRef::new(Self::target(), workspace));
+        view.open = true;
+        let here = view.id;
+        cx.update(|cx| {
+            let views = WindowViews {
+                views: vec![view],
+                active: None,
+            };
+            WorkspaceStore::install_for_test(cx, views);
+            let was = win.app.read(cx).workspace;
+            WindowRegistry::rebind(cx, was, here);
+            win.app.update(cx, |app, _| app.workspace = here);
+            let route = pane_workspace_for(cx, here);
+            for pane in panes_of(cx, here) {
+                pane.update(cx, |pane, _| pane.set_workspace(route.clone()));
+            }
+        });
+        (win, here)
+    }
+
+    /// Another client takes `workspace`, and holds it until it is let go of.
+    pub(crate) fn taken_by(&self, name: &str, workspace: WorkspaceId) -> ControlClient {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let services = self.services().again().services();
+        std::thread::spawn(move || serve_with(server, LocalHost::new(), services));
+        let hello = ControlHello::gui(name, name);
+        let client = ControlClient::over_unix(client, &hello, Box::new(|_| {})).unwrap();
+        client
+            .call(ControlRequest::WorkspaceAttach {
+                id: workspace.to_string(),
+            })
+            .unwrap();
+        client
+    }
+
+    /// Who holds `workspace`.
+    pub(crate) fn holder(&self, workspace: WorkspaceId) -> Option<String> {
+        let held = self.attachments.holder(&workspace.to_string());
+        held.map(|(_, name)| name)
+    }
+
+    #[track_caller]
+    pub(crate) fn wait_for(
+        &self,
+        cx: &mut TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(cx) {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {} links, panes {:?}, {} routes",
+                self.links(),
+                self.attached(),
+                self.routes()
+            );
+            cx.background_executor.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for FakeMachine {
+    fn drop(&mut self) {
+        transport::remove_stale_endpoint();
+    }
+}
+
+struct Shared {
+    tree: Arc<MachineStore>,
+    attachments: Arc<AttachRegistry>,
+}
+
+impl Shared {
+    fn again(&self) -> Self {
+        Self {
+            tree: self.tree.clone(),
+            attachments: self.attachments.clone(),
+        }
+    }
+
+    fn services(self) -> Services {
+        let mut services = Services::with_machine(self.tree);
+        services.attachments = self.attachments;
+        services
+    }
+}
+
+/// Before anything is done about it, so that a client that waits for one
+/// answer before it asks for the next thing is on record in its own order.
+fn note(state: &Mutex<State>, what: String) {
+    let mut state = state.lock().unwrap();
+    let interruption = state.interruption.take_if(|(at, _)| *at == what);
+    state.asked.push(what);
+    drop(state);
+    if let Some((_, then)) = interruption {
+        then();
+    }
+}
+
+fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::Result<()> {
+    let (mut kind, mut payload) = read_frame(&mut stream)?;
+    if kind == ROUTE_KIND {
+        let route: RouteHeader = serde_json::from_slice(&payload)?;
+        if route.channel == RouteChannel::Pane {
+            note(state, "pane_route".into());
+        }
+        let error = {
+            let mut state = state.lock().unwrap();
+            state.routes += 1;
+            state.refusals.pop()
+        };
+        let ack = serde_json::to_vec(&RouteAck {
+            ok: error.is_none(),
+            link: None,
+            action: Some(route.action),
+            error,
+        })?;
+        write_frame(&mut stream, ROUTE_KIND, &ack)?;
+        (kind, payload) = read_frame(&mut stream)?;
+    }
+    if kind == tty7_core::daemon::control::kind::HELLO {
+        return serve_control(stream, state, shared, (kind, payload));
+    }
+    match ClientMsg::from_frame(kind, payload)? {
+        ClientMsg::Version => DaemonMsg::Version(DaemonVersion::current()).encode(&mut stream),
+        ClientMsg::List => {
+            let running = state.lock().unwrap().running.clone();
+            let listed = running.into_iter().map(|pane_id| PaneInfo {
+                pane_id,
+                cwd: None,
+                title: String::new(),
+                osc_title: None,
+                alive: true,
+                owner: None,
+            });
+            DaemonMsg::PaneList(listed.collect()).encode(&mut stream)
+        }
+        ClientMsg::Kill { pane_id } => {
+            state.lock().unwrap().running.remove(&pane_id);
+            Ok(())
+        }
+        ClientMsg::Attach { pane_id, .. } => {
+            let size = WinSize {
+                rows: 24,
+                cols: 80,
+                cell_w: 8,
+                cell_h: 17,
+            };
+            note(state, format!("attach {pane_id}"));
+            state.lock().unwrap().attached.push(pane_id);
+            // Past the replay with the second one, for whoever waits for the
+            // end of it. The client can have hung up by then.
+            let _ = DaemonMsg::Size(size).encode(&mut stream);
+            let _ = DaemonMsg::Output(Vec::new()).encode(&mut stream);
+            while !matches!(ClientMsg::read(&mut stream), Err(_) | Ok(ClientMsg::Detach)) {}
+            let attached = &mut state.lock().unwrap().attached;
+            let ours = attached.iter().position(|id| *id == pane_id);
+            attached.swap_remove(ours.unwrap());
+            Ok(())
+        }
+        other => Err(io::Error::other(format!("not played: {other:?}"))),
+    }
+}
+
+fn serve_control(
+    stream: Stream,
+    state: &Arc<Mutex<State>>,
+    shared: Shared,
+    (kind, payload): (u8, Vec<u8>),
+) -> io::Result<()> {
+    let (read, mut noted) = Stream::pair()?;
+    write_frame(&mut noted, kind, &payload)?;
+    let id = {
+        let mut state = state.lock().unwrap();
+        state.linked += 1;
+        let id = state.linked;
+        state.links.insert(id, stream.try_clone()?);
+        id
+    };
+    let (mut from, on_record) = (stream.try_clone()?, state.clone());
+    std::thread::spawn(move || {
+        while let Ok((kind, payload)) = read_frame(&mut from) {
+            if let Ok(ControlClientMsg::Request { req, .. }) =
+                ControlClientMsg::from_frame(kind, payload.clone())
+            {
+                note(&on_record, name_of(&req));
+            }
+            if write_frame(&mut noted, kind, &payload).is_err() {
+                return;
+            }
+        }
+    });
+    let shutdown = Arc::new(stream.try_clone()?);
+    let services = shared.services();
+    let served = serve_halves_with(read, stream, shutdown, LocalHost::new(), services, "test");
+    state.lock().unwrap().links.remove(&id);
+    served
+}
+
+fn name_of(request: &ControlRequest) -> String {
+    match serde_json::to_value(request).unwrap() {
+        serde_json::Value::Object(named) => named.keys().next().cloned().unwrap(),
+        named => named.as_str().unwrap_or_default().to_string(),
+    }
+}

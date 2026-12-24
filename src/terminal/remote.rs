@@ -936,14 +936,19 @@ impl RemoteTerminal {
     /// is what makes a relink's failure classifiable: fire-and-forget handed
     /// a "no such pane" refusal to the reader thread, which could only die
     /// with it — indistinguishable from the link dropping again.
+    ///
+    /// `wanted` is asked once the way there is open, which can take long: the
+    /// `Attach` takes the pane from whoever has it by then.
     pub fn open_relink(
         route: &PaneRoute,
         pane_id: u64,
         size: TermSize,
         cell_w: u16,
         cell_h: u16,
+        wanted: impl FnOnce() -> bool,
     ) -> anyhow::Result<(Stream, Vec<u8>)> {
         let mut stream = connect_routed(route)?;
+        anyhow::ensure!(wanted(), "nobody wants the pane back any more");
         ClientMsg::Attach {
             pane_id,
             size: win_size(size, cell_w, cell_h),

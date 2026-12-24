@@ -2390,6 +2390,15 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// [`Self::detach_link`] for a pane whose machine the user disconnected
+    /// from: it is without a link until they connect again, and wants one then.
+    /// A relink already on its way has lost its claim.
+    pub fn disconnect_link(&mut self, cx: &mut Context<Self>) {
+        self.detach_link(cx);
+        self.terminal.exited = true;
+        self.relink_inflight = false;
+    }
+
     pub fn host_cwd(&self) -> Option<std::path::PathBuf> {
         self.cwd_is_on_host().then(|| self.cwd())?
     }
