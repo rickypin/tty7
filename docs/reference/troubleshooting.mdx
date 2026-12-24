@@ -96,8 +96,9 @@ there is nothing left to restore — that is by design, not a bug.
 ## "The background server is still running &lt;build&gt;"
 
 tty7 updated in place, so the app is new and your panes are still served by the
-previous build. Restarting the server picks up the new one and **ends every
-process in every pane**. There is no hurry — do it when your panes are idle.
+previous build. Restarting the server picks up the new one. On macOS and Linux
+your shells go on through it; on Windows it **ends every process in every
+pane**, so do it when they are idle.
 [Updates →](/reference/updates)
 
 ## A remote machine will not connect

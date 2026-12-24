@@ -1367,11 +1367,15 @@ fn handoff_closes_panes() -> bool {
 /// Every reason this can fail leaves the daemon serving: an older daemon that
 /// does not know the message, a platform with no `execve`, or a handoff the
 /// daemon refused (a broken pty pane among the reasons) leaves its panes as
-/// they were, and an `execve` that fails after the native-SSH panes were closed
-/// leaves only those closed. Callers that only want the daemon to be on the
+/// they were, and one that fails after the native-SSH panes were closed leaves
+/// only those closed. Callers that only want the daemon to be on the
 /// current build can fall back to [`restart`], which ends every pane. For
 /// broken panes, which the error names, closing them lets the handoff go ahead
-/// instead.
+/// instead. After an error with [`HANDOFF_WOULD_HANG`] in it, `restart` is no
+/// way out: it ends the panes, and can start nothing while the old daemon, held
+/// up as before, does not end.
+///
+/// [`HANDOFF_WOULD_HANG`]: crate::daemon::protocol::HANDOFF_WOULD_HANG
 pub fn hand_off() -> anyhow::Result<()> {
     use std::io::Write as _;
 

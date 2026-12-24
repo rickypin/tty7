@@ -6,6 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::daemon::fs_calls;
+#[cfg(unix)]
+use crate::daemon::held;
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind, write_frame,
@@ -1118,6 +1120,13 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         store.flush();
     }
 
+    // Once more, as late as it can be: a thread that a dead mount has caught
+    // since `ready_crossing` looked would hang the exec like any other. It
+    // costs the panes closed there, which is less than all of them.
+    if let Err(stuck) = held::none_after(FS_ANSWER_LIMIT) {
+        return anyhow::anyhow!("cannot hand off: {}", no_answer_about(stuck));
+    }
+
     // Pending decisions are memory-only and cannot cross exec; wake their
     // hook waiters with "no decision" so they fail open instead of hanging.
     if let Some(sessions) = registry.agent_sessions() {
@@ -1181,11 +1190,24 @@ impl Drop for Standstill {
 #[cfg(unix)]
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// How long a handoff waits for the panes' filesystem calls to come back. A
-/// filesystem that is there answers in a moment; for the rest of the time a
-/// SIGTERM waits too.
+/// How long a handoff waits for the panes' filesystem calls to come back, and
+/// for other threads that a filesystem holds. A filesystem that is there
+/// answers in a moment; for the rest of the time a SIGTERM waits too.
 #[cfg(unix)]
 const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Why a handoff is refused while the filesystem has not answered `about`.
+#[cfg(unix)]
+fn no_answer_about(mut about: Vec<String>) -> String {
+    about.sort_unstable();
+    about.dedup();
+    format!(
+        "the filesystem does not answer about {}, and {}; \
+         try again once it answers, or once its mount is gone (umount -f)",
+        about.join(", "),
+        crate::daemon::protocol::HANDOFF_WOULD_HANG
+    )
+}
 
 /// Readies `panes` for a handoff: carries each across, or closes it before
 /// the exec ([`DaemonPane::carry`]). Every pane is asked before any is closed,
@@ -1205,9 +1227,10 @@ const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(50
 /// some 64 KiB at most, and a daemon that cannot be upgraded because of one
 /// pane is worse off.
 ///
-/// Nor does it go ahead with one of the panes' filesystem calls out. The exec
-/// would wait for it with nothing served, for good if the filesystem never
-/// answers; refused, the daemon and every pane go on.
+/// Nor does it go ahead with one of the panes' filesystem calls out, or with
+/// any thread of the daemon held by a filesystem ([`held`]). The exec would
+/// wait for it with nothing served, for good if the filesystem never answers;
+/// refused, the daemon and every pane go on.
 ///
 /// `panes` are those that were open a moment ago ([`Registry::settled`]). One
 /// opened since is neither carried nor closed, and the exec ends it; one whose
@@ -1238,15 +1261,9 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
             busy.join(" ")
         );
     }
-    let stopped = fs_calls::CALLS.stop(FS_ANSWER_LIMIT).map_err(|mut stuck| {
-        stuck.sort_unstable();
-        stuck.dedup();
-        let stuck: Vec<String> = stuck.iter().map(|p| p.display().to_string()).collect();
-        format!(
-            "the filesystem does not answer about {}, and the daemon would hang waiting for \
-                 it; try again once it answers, or once its mount is gone (umount -f)",
-            stuck.join(", ")
-        )
+    let stopped = fs_calls::CALLS.stop(FS_ANSWER_LIMIT).map_err(|stuck| {
+        let stuck = stuck.iter().map(|p| p.display().to_string());
+        no_answer_about(stuck.collect())
     })?;
     still.calls = Some(stopped);
     let mut crossing = Vec::new();
@@ -1273,6 +1290,9 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
     }
     let staged = crate::daemon::handoff::stage(&crossing)
         .map_err(|e| format!("could not stage the handoff: {e}"))?;
+    // Everybody else's calls, after what takes long and before anything is
+    // given up.
+    held::none_after(FS_ANSWER_LIMIT).map_err(no_answer_about)?;
     // A native-SSH pane is let go of here, so that its far end sees the close
     // before the exec. One with a reader stopped would wait for it to go on: it
     // is hung up here, and let go of with the others.
@@ -3896,6 +3916,96 @@ mod tests {
         let crossing = ready_crossing(&reg, reg.all()).expect("nothing is out any more");
         assert_eq!(crossing.staged.panes.len(), 1);
         assert!(reg.get(closable_id).is_none(), "closed by the handoff");
+        drop(terminal);
+    }
+
+    /// Nor does it while any other thread of the daemon is held by a
+    /// filesystem that does not answer, as one that lists a directory for a
+    /// file tree is. A pipe that nobody has the other end of stands in for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_a_filesystem_holds_refuses_a_handoff() {
+        let (open_id, closable_id) = (90_736, 90_737);
+        let reg = Registry::new();
+        reg.insert(cat_pane(open_id));
+        let closable = cat_pane(closable_id);
+        // What a handoff closes, as it does a native-SSH pane.
+        let terminal = closable.uncarriable_for_test();
+        reg.insert(closable);
+        let tmp = tempfile::tempdir().unwrap();
+        let unanswered = tmp.path().join("unanswered");
+        let holds = held::hold_by(&unanswered);
+
+        let why = ready_crossing(&reg, reg.all())
+            .err()
+            .expect("the thread refuses the handoff");
+        assert!(why.contains(unanswered.to_str().unwrap()), "{why}");
+        for id in [open_id, closable_id] {
+            assert!(
+                reg.get(id).is_some(),
+                "pane {id} closed by a refused handoff"
+            );
+        }
+
+        held::let_go(&unanswered, holds);
+        let crossing = ready_crossing(&reg, reg.all()).expect("nothing is held any more");
+        assert_eq!(crossing.staged.panes.len(), 1);
+        assert!(reg.get(closable_id).is_none(), "closed by the handoff");
+        drop(terminal);
+    }
+
+    /// The panes that cannot cross are closed, and the machine tree is written
+    /// down, after that look at the threads. One that is caught meanwhile
+    /// still refuses the handoff, where the exec would hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_caught_while_a_handoff_closes_panes_refuses_it() {
+        use crate::core::machine::{self, MACHINE_FILE, MachineStore, OBSERVE_SLOT, PaneSeed};
+        let _slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        let (open_id, closable_id) = (90_738, 90_739);
+        let reg = Registry::new();
+        reg.insert(cat_pane(open_id));
+        let closable = cat_pane(closable_id);
+        let terminal = closable.uncarriable_for_test();
+        reg.insert(closable);
+        let tmp = tempfile::tempdir().unwrap();
+        // The exec fails, if it comes to that.
+        let unrunnable = tmp.path().join("unrunnable");
+        std::fs::write(&unrunnable, "#!/nonexistent/interpreter\n").unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&unrunnable, executable).unwrap();
+        let unanswered = tmp.path().join("unanswered");
+
+        // Writing the tree down waits for whoever is being told of a change to
+        // it: here until the panes are closed and a thread is held.
+        let store = MachineStore::open(tmp.path().join(MACHINE_FILE));
+        let workspace = store.workspace_create(None, None, None).unwrap().id;
+        store
+            .tab_create(workspace, None, PaneSeed::bare(open_id), None, None)
+            .unwrap();
+        machine::publish_observations(&store);
+        let (telling, is_told) = mpsc::channel();
+        let (go_on, waits) = mpsc::channel::<()>();
+        let waits = Mutex::new(waits);
+        let _told = store.subscribe(Arc::new(move |_, _| {
+            telling.send(()).unwrap();
+            let _ = waits.lock().unwrap().recv();
+        }));
+        let (why, holds) = std::thread::scope(|scope| {
+            scope.spawn(|| store.note_pane_facts(open_id, |pane| pane.title = "t".into()));
+            is_told.recv().unwrap();
+            let handing_over = scope.spawn(|| hand_over(&reg, &unrunnable).to_string());
+            assert!(holds_within(std::time::Duration::from_secs(20), || {
+                reg.get(closable_id).is_none()
+            }));
+            let holds = held::hold_by(&unanswered);
+            drop(go_on);
+            (handing_over.join().unwrap(), holds)
+        });
+        machine::withdraw_observations();
+        held::let_go(&unanswered, holds);
+        assert!(why.contains(unanswered.to_str().unwrap()), "{why}");
+        assert!(reg.get(open_id).is_some());
         drop(terminal);
     }
 

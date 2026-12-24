@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use tty7_core::client::{PaneClient, PaneSession};
 use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
+#[cfg(target_os = "linux")]
+mod silent_mount;
+
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const STREAM_WITHIN: Duration = Duration::from_secs(30);
 
@@ -30,9 +33,14 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
+        Self::start_with(|_, _| {}).expect("start tty7-server --daemon")
+    }
+
+    /// `prepare` gets the command and the daemon's directory before it runs.
+    fn start_with(prepare: impl FnOnce(&mut Command, &Path)) -> std::io::Result<Daemon> {
         let dir = tempfile::TempDir::new().unwrap();
-        let child = Command::new(Self::binary())
-            .arg("--daemon")
+        let mut cmd = Command::new(Self::binary());
+        cmd.arg("--daemon")
             .arg("--config-dir")
             .arg(dir.path())
             .env("HOME", dir.path())
@@ -41,12 +49,12 @@ impl Daemon {
             .env("TTY7_CONTROL_SOCK", dir.path().join("control.sock"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start tty7-server --daemon");
+            .stderr(Stdio::null());
+        prepare(&mut cmd, dir.path());
+        let child = cmd.spawn()?;
         let daemon = Daemon { child, dir };
         daemon.await_ready();
-        daemon
+        Ok(daemon)
     }
 
     fn binary() -> PathBuf {
@@ -551,4 +559,91 @@ fn a_pane_closed_just_before_a_handoff_does_not_outlive_it() {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
     assert!(!outlived, "the closed pane's program outlived the handoff");
+}
+
+/// A file tree that reads a directory on a mount whose server is gone holds a
+/// thread of the daemon that no signal ends, and the exec would wait for it
+/// with nobody served. The restart is refused instead, says where the thread
+/// is, and costs nothing; once the mount is gone, it goes ahead.
+///
+/// The thread sleeps as one that waits for a key does, not as one that waits
+/// for a disk: only once it is to be ended does it turn out that it cannot be.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_tree_stuck_on_a_dead_mount_refuses_a_handoff() {
+    use tty7_core::client::ControlClient;
+    use tty7_core::daemon::control::{ControlHello, ControlRequest};
+
+    let mut mounted = None;
+    let started = Daemon::start_with(|cmd, dir| {
+        let at = silent_mount::place_in(dir);
+        mounted = Some((silent_mount::mounted_for(cmd, &at), at));
+    });
+    let (mounted, at) = mounted.expect("prepared");
+    let daemon = match started {
+        Ok(daemon) => daemon,
+        Err(e) if silent_mount::not_allowed_here(&e) => {
+            eprintln!("skipping: this machine lets nobody mount anything: {e}");
+            return;
+        }
+        Err(e) => panic!("start tty7-server --daemon: {e}"),
+    };
+    // Goes before the daemon does: killed while a thread waits for the mount,
+    // the daemon would not end.
+    let mount = mounted();
+    let panes = daemon.panes();
+    let before = daemon.instance();
+    let mut session = panes
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn an interactive pane");
+    session
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound the stream reads");
+    let hand_off = || {
+        // In a thread of its own: on a daemon that hangs there is no answer.
+        let (told, answer) = std::sync::mpsc::channel();
+        let panes = daemon.panes();
+        std::thread::spawn(move || told.send(panes.hand_off(&Daemon::binary())));
+        answer
+            .recv_timeout(Duration::from_secs(8))
+            .expect("the daemon neither hands over nor refuses to")
+    };
+
+    let tree = ControlClient::connect_at(
+        &daemon.dir.path().join("control.sock"),
+        &ControlHello::host_rpc("tree", "test"),
+    )
+    .expect("control handshake");
+    let dir = at.join("project");
+    let listing = || ControlRequest::ReadDir {
+        dir: dir.to_str().unwrap().into(),
+        root: None,
+    };
+    tree.request(listing())
+        .expect("PRECONDITION: the mount answers");
+    mount.fall_silent();
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| tree.request(listing()));
+        mount.await_unanswered(1);
+
+        for _ in 0..2 {
+            let refused = hand_off().expect_err("a thread is stuck").to_string();
+            assert!(refused.contains(dir.to_str().unwrap()), "{refused}");
+        }
+        assert_eq!(daemon.instance(), before, "the same image goes on");
+        session
+            .input(b"echo tty7_un$((0))harmed\r")
+            .expect("the pane still has its shell");
+        collect_until(&mut session, b"tty7_un0harmed");
+        assert!(!asked.is_finished(), "PRECONDITION: it was stuck all along");
+
+        drop(mount);
+        let answer = asked.join().unwrap();
+        assert!(answer.is_err(), "nobody answered: {answer:?}");
+    });
+    hand_off().expect("nothing is stuck any more");
+    daemon.await_ready();
+    assert_ne!(daemon.instance(), before, "a new image answers");
+    let ids: Vec<u64> = panes.list().unwrap().iter().map(|p| p.pane_id).collect();
+    assert_eq!(ids, [session.pane_id()]);
 }
