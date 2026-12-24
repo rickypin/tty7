@@ -9,6 +9,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use crate::core::lsp_projects::CHECKOUT_MARKERS;
+
 pub(crate) struct ServerSpec {
     /// Shown to people, and the key a server is known by.
     pub(crate) name: &'static str,
@@ -123,9 +125,6 @@ pub(crate) fn configuration_item(
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// Markers every server falls back on when its own are nowhere to be found.
-const FALLBACK_MARKERS: &[&str] = &[".git", ".hg", ".jj"];
-
 pub(crate) fn spec_for_language(language: &str) -> Option<&'static ServerSpec> {
     SERVERS.iter().find(|s| s.languages.contains(&language))
 }
@@ -225,7 +224,7 @@ pub(crate) fn find_root(file: &Path, spec: &ServerSpec, home: Option<&Path>) -> 
         (None, Some(out)) => Some(out),
         (None, None) => ancestors
             .iter()
-            .find(|p| FALLBACK_MARKERS.iter().any(|m| p.join(m).exists())),
+            .find(|p| CHECKOUT_MARKERS.iter().any(|m| p.join(m).exists())),
     };
     chosen.map(|p| p.to_path_buf()).unwrap_or(dir)
 }

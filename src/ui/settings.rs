@@ -748,6 +748,11 @@ fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: General,
+            title: SettingsLspProjects,
+            keywords: SettingsSearchLspProjectsKeywords,
+        },
+        SearchEntry {
+            section: General,
             title: SettingsEditorSoftWrap,
             keywords: SettingsSearchEditorSoftWrapKeywords,
         },
@@ -987,6 +992,7 @@ impl SearchEntry {
             L10nKey::SettingsSidebarGrouping => t(L10nKey::SettingsSidebarGroupingDesc),
             L10nKey::SettingsEditorGitGutter => t(L10nKey::SettingsEditorGitGutterDesc),
             L10nKey::SettingsEditorLsp => t(L10nKey::SettingsEditorLspDesc),
+            L10nKey::SettingsLspProjects => t(L10nKey::SettingsLspProjectsDesc),
             L10nKey::SettingsEditorSoftWrap => t(L10nKey::SettingsEditorSoftWrapDesc),
             L10nKey::SettingsEditorMarkdownPreview => t(L10nKey::SettingsEditorMarkdownPreviewDesc),
             L10nKey::SettingsFilesShowHidden => t(L10nKey::SettingsFilesShowHiddenDesc),
