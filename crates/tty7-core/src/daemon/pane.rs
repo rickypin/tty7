@@ -6086,7 +6086,7 @@ mod tests {
 
         pane.close();
         let looks = asked.looks.load(Ordering::SeqCst);
-        assert!(looks > 0, "closing the pane waits for its shell");
+        assert!(looks > 0, "PRECONDITION: this thread's looks are counted");
         drop(pane);
         assert_eq!(asked.looks.load(Ordering::SeqCst), looks);
     }
@@ -6097,18 +6097,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_closed_shell_is_hung_up_once() {
-        let (pane, asked) = counted_pane(
-            91_202,
-            "trap 'exit 7' HUP; echo ready; while :; do sleep 0.01; done",
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while pane.scrollback_mark() == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "PRECONDITION: the shell says that it is ready"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let (pane, asked) = counted_pane(91_202, "exec sleep 60");
 
         pane.close();
         let status = pane
@@ -6119,7 +6108,10 @@ mod tests {
             .unwrap()
             .wait()
             .expect("the shell's status");
-        assert_eq!(status.exit_code(), 7, "the shell got a hangup");
+        assert!(
+            status.to_string().contains("Hangup"),
+            "the shell got a hangup, and died of it: {status}"
+        );
         assert_eq!(
             asked.kills.load(Ordering::SeqCst),
             0,
