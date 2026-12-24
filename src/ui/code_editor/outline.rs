@@ -523,6 +523,19 @@ pub(crate) fn outline_of_text(language: &str, text: &Rope) -> Outline {
     }
 }
 
+/// Whether `tree` is from before `text`, which is still being parsed.
+///
+/// The editor gives a parse two milliseconds of a frame, which a long file or a
+/// busy machine takes longer than, and leaves the rest to a task. Until that is
+/// done the text is the new one and the tree the one before it, marked as
+/// edited: an empty one if the file has only just been opened. An empty tree
+/// does not take the mark from an edit further down, as when a file that has
+/// not been drawn yet changed on disk, so a tree of nothing is behind any text.
+pub(crate) fn is_behind(tree: &tree_sitter::Tree, text: &Rope) -> bool {
+    let root = tree.root_node();
+    root.has_changes() || (root.end_byte() == 0 && text.len() > 0)
+}
+
 #[cfg(test)]
 pub(crate) fn outline_of(language: &str, source: &str) -> Outline {
     outline_of_text(language, &Rope::from(source))
@@ -531,6 +544,38 @@ pub(crate) fn outline_of(language: &str, source: &str) -> Outline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_is_behind_a_text_it_was_not_parsed_from() {
+        let text = "fn a() {}\n\nfn b() {}\n";
+        let config = LanguageRegistry::singleton().language("rust").unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&config.language).unwrap();
+        let mut edited = |old: &str, at: usize| {
+            let mut tree = parser.parse(old, None).unwrap();
+            tree.edit(&tree_sitter::InputEdit {
+                start_byte: at,
+                old_end_byte: at,
+                new_end_byte: at + 1,
+                start_position: Default::default(),
+                old_end_position: Default::default(),
+                new_end_position: Default::default(),
+            });
+            tree
+        };
+        for (old, at) in [("", 0), ("", 11), (text, 0), (text, 11)] {
+            let tree = edited(old, at);
+            assert!(is_behind(&tree, &Rope::from(text)), "{old:?} at {at}");
+        }
+        assert!(
+            !edited("", 11).root_node().has_changes(),
+            "the case the length is looked at for"
+        );
+        for done in [text, "\n\n", "// only this", ""] {
+            let tree = parser.parse(done, None).unwrap();
+            assert!(!is_behind(&tree, &Rope::from(done)), "{done:?}");
+        }
+    }
 
     /// `name@depth:kind` for every symbol, in order.
     fn shape(language: &str, source: &str) -> Vec<String> {

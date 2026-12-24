@@ -407,13 +407,53 @@ fn flock_holders(lock: &std::fs::Metadata) -> Option<Vec<u32>> {
     if !proc_is_ours() {
         return None;
     }
-    let table = std::fs::read_to_string("/proc/locks").ok()?;
     let device = format!(
         "{:02x}:{:02x}",
         libc::major(lock.dev()),
         libc::minor(lock.dev())
     );
-    Some(holders_in(&table, &device, &lock.ino().to_string()))
+    holders_listed(lock_table, &device, &lock.ino().to_string())
+}
+
+/// `/proc/locks`, whole: every file lock on the machine, whoever holds it.
+///
+/// The kernel gives out a page of it per `read` at the most, and finds where
+/// the next one goes on by counting locks from the start. One that anybody
+/// releases in between moves the rest up, and a lock that is still held is
+/// left out; one that is taken moves them down, and a lock is listed twice.
+/// With room for a page from the first `read`, a table that fits on one is
+/// read in one go.
+#[cfg(target_os = "linux")]
+fn lock_table() -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut table = String::with_capacity(64 * 1024);
+    File::open("/proc/locks")?.read_to_string(&mut table)?;
+    Ok(table)
+}
+
+/// How many readings of the lock table have to leave the holder out before it
+/// is taken not to be there. With other processes locking and unlocking files
+/// as fast as they can, a few readings in a hundred did.
+#[cfg(target_os = "linux")]
+const TABLE_READINGS: usize = 8;
+
+/// The holders `table` lists ([`holders_in`]), read again while it lists none:
+/// a reading can leave out a lock that is held ([`lock_table`]).
+#[cfg(target_os = "linux")]
+fn holders_listed(
+    mut table: impl FnMut() -> std::io::Result<String>,
+    device: &str,
+    inode: &str,
+) -> Option<Vec<u32>> {
+    let mut holders = Vec::new();
+    for _ in 0..TABLE_READINGS {
+        holders = holders_in(&table().ok()?, device, inode);
+        if !holders.is_empty() {
+            break;
+        }
+    }
+    Some(holders)
 }
 
 /// [`flock_holders`]'s reading of the table, `device` as `<major>:<minor>`.
@@ -429,10 +469,13 @@ fn holders_in(table: &str, device: &str, inode: &str) -> Vec<u32> {
             let (dev, ino) = fields.next()?.rsplit_once(':')?;
             (kind == "FLOCK" && mode == "WRITE" && ino == inode).then_some((pid, dev == device))
         })();
-        match held {
-            Some((pid, true)) => exact.push(pid),
-            Some((pid, false)) => by_inode.push(pid),
-            None => {}
+        let (list, pid) = match held {
+            Some((pid, true)) => (&mut exact, pid),
+            Some((pid, false)) => (&mut by_inode, pid),
+            None => continue,
+        };
+        if !list.contains(&pid) {
+            list.push(pid);
         }
     }
     if exact.is_empty() { by_inode } else { exact }
@@ -1549,6 +1592,41 @@ mod tests {
         // subvolume): the inode alone, for `holds_seat` to settle.
         assert_eq!(holders_in(table, "00:3a", "4242"), vec![100, 105]);
         assert_eq!(holders_in(table, "00:2b", "9999"), Vec::<u32>::new());
+        // Listed twice in one reading (`lock_table`), it is still one holder.
+        assert_eq!(holders_in(&table.repeat(2), "00:2b", "4242"), vec![100]);
+    }
+
+    /// A stop that finds the seat held and nobody listed as its holder has
+    /// nobody to reap, and leaves the daemon running. A reading of the table
+    /// that leaves the holder out does not settle that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_holder_one_reading_of_the_table_leaves_out_is_found_in_the_next() {
+        let without = "1: FLOCK  ADVISORY  WRITE 104 00:2b:4243 0 EOF\n";
+        let with = format!("{without}2: FLOCK  ADVISORY  WRITE 100 00:2b:4242 0 EOF\n");
+        let mut readings = 0;
+        let holders = holders_listed(
+            || {
+                readings += 1;
+                Ok(if readings < 3 { without } else { &with }.to_string())
+            },
+            "00:2b",
+            "4242",
+        );
+        assert_eq!(holders, Some(vec![100]));
+        assert_eq!(readings, 3, "and no further once it is found");
+        // One that is not there at all does not keep the caller for good.
+        let mut readings = 0;
+        let holders = holders_listed(
+            || {
+                readings += 1;
+                Ok(without.to_string())
+            },
+            "00:2b",
+            "4242",
+        );
+        assert_eq!(holders, Some(Vec::new()));
+        assert_eq!(readings, TABLE_READINGS);
     }
 
     #[test]

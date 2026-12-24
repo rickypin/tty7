@@ -10,7 +10,7 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, MethodKind, MethodSet};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::auth::AuthLimits;
 use super::broker::PromptBroker;
@@ -58,8 +58,11 @@ struct Plan {
     /// What it takes to get in. Nothing at all when both are `None`.
     password: Option<&'static str>,
     key: Option<PublicKey>,
-    /// Room for this much input on each channel, and never for more.
+    /// Room for this much input on each channel. With none, never for any.
     window: Option<u32>,
+    /// Speaks without a cipher, so that what the server sends can be told
+    /// apart on its way: `"room"` can be held then.
+    in_the_clear: bool,
 }
 
 /// What the server has seen so far, in order.
@@ -70,14 +73,28 @@ struct Seen {
     taken: AtomicUsize,
     closed: AtomicUsize,
     /// What the server does not answer for now: `"open"`, `"exec"`,
-    /// `"tunnel"`, `"remote forward"`, `"withdrawn"`.
+    /// `"tunnel"`, `"remote forward"`, `"withdrawn"`; or `"room"`: it does not
+    /// say that there is room for more input.
     held: Mutex<Option<&'static str>>,
     let_go: tokio::sync::Notify,
     /// The connection a remote forward was last asked for on.
     forwarding: Mutex<Option<russh::server::Handle>>,
+    shells: Mutex<Vec<Shell>>,
+}
+
+/// A shell the server started, which does what a test tells it to.
+#[derive(Clone)]
+struct Shell {
+    server: russh::server::Handle,
+    channel: russh::ChannelId,
+    typed: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Seen {
+    fn shell(&self, nth: usize) -> Shell {
+        self.shells.lock().unwrap()[nth].clone()
+    }
+
     fn note(&self, event: impl Into<String>) {
         self.events.lock().unwrap().push(event.into());
     }
@@ -124,6 +141,7 @@ impl Seen {
 struct Host {
     port: u16,
     seen: Arc<Seen>,
+    in_the_clear: bool,
 }
 
 impl Host {
@@ -135,6 +153,14 @@ impl Host {
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))],
+            preferred: match plan.in_the_clear {
+                true => russh::Preferred {
+                    cipher: vec![russh::cipher::NONE].into(),
+                    mac: vec![russh::mac::NONE].into(),
+                    ..Default::default()
+                },
+                false => Default::default(),
+            },
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -142,6 +168,7 @@ impl Host {
             .expect("bind a loopback port");
         let port = listener.local_addr().expect("bound address").port();
         let taking = Arc::clone(&seen);
+        let in_the_clear = plan.in_the_clear;
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let nth = taking.taken.fetch_add(1, Ordering::SeqCst);
@@ -149,9 +176,8 @@ impl Host {
                     mute: nth < plan.mute,
                     plan: plan.clone(),
                     seen: Arc::clone(&taking),
-                    channels: Vec::new(),
                 };
-                let stream = relayed(socket, Arc::clone(&taking));
+                let stream = relayed(socket, Arc::clone(&taking), in_the_clear);
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
                     if let Ok(running) = russh::server::run_stream(config, stream, handler).await {
@@ -160,7 +186,11 @@ impl Host {
                 });
             }
         });
-        Host { port, seen }
+        Host {
+            port,
+            seen,
+            in_the_clear,
+        }
     }
 
     fn spec(&self) -> NativeSshSpec {
@@ -168,6 +198,12 @@ impl Host {
         spec.host = "127.0.0.1".into();
         spec.port = self.port;
         spec.verify_host_keys = false;
+        if self.in_the_clear {
+            let none = || vec!["none".to_string()];
+            spec.algorithms.cipher = none();
+            spec.algorithms.mac = none();
+            spec.algorithms.compression = none();
+        }
         spec
     }
 }
@@ -175,10 +211,15 @@ impl Host {
 /// The server's end of `socket`, by way of a task that notes when the client
 /// hangs up. The server itself cannot: one that sits in a handler reads
 /// nothing.
-fn relayed(socket: tokio::net::TcpStream, seen: Arc<Seen>) -> tokio::io::DuplexStream {
+fn relayed(
+    socket: tokio::net::TcpStream,
+    seen: Arc<Seen>,
+    in_the_clear: bool,
+) -> tokio::io::DuplexStream {
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (mut from_client, mut to_client) = socket.into_split();
     let (mut from_server, mut to_server) = tokio::io::split(near);
+    let noted = Arc::clone(&seen);
     tokio::spawn(async move {
         let mut buf = [0u8; 16 * 1024];
         while let Ok(n @ 1..) = from_client.read(&mut buf).await {
@@ -186,20 +227,68 @@ fn relayed(socket: tokio::net::TcpStream, seen: Arc<Seen>) -> tokio::io::DuplexS
                 break;
             }
         }
-        seen.closed.fetch_add(1, Ordering::SeqCst);
+        noted.closed.fetch_add(1, Ordering::SeqCst);
         let _ = to_server.shutdown().await;
     });
     tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+        let _ = match in_the_clear {
+            true => packet_by_packet(from_server, to_client, &seen).await,
+            false => tokio::io::copy(&mut from_server, &mut to_client)
+                .await
+                .map(drop),
+        };
     });
     far
+}
+
+/// Passes on what a server without a cipher sends, but for the room it gives
+/// for more input, which waits here while `"room"` is held.
+async fn packet_by_packet(
+    from_server: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+    mut to_client: impl tokio::io::AsyncWrite + Unpin,
+    seen: &Seen,
+) -> std::io::Result<()> {
+    const WINDOW_ADJUST: u8 = 93;
+    let mut from_server = tokio::io::BufReader::new(from_server);
+    let mut version = Vec::new();
+    from_server.read_until(b'\n', &mut version).await?;
+    to_client.write_all(&version).await?;
+    let (passed, mut packets) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    tokio::spawn(async move {
+        // Its length, and then that many bytes: one that says how many of
+        // them are padding, and what the packet is about.
+        while let Ok(len) = from_server.read_u32().await {
+            let mut packet = len.to_be_bytes().to_vec();
+            packet.resize(4 + len as usize, 0);
+            if from_server.read_exact(&mut packet[4..]).await.is_err()
+                || passed.send(packet).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    let held = || *seen.held.lock().unwrap() == Some("room");
+    let mut room = Vec::new();
+    loop {
+        let let_go = seen.let_go.notified();
+        if !held() {
+            to_client.write_all(&std::mem::take(&mut room)).await?;
+        }
+        tokio::select! {
+            packet = packets.recv() => match packet {
+                Some(packet) if packet[5] == WINDOW_ADJUST && held() => room.extend(packet),
+                Some(packet) => to_client.write_all(&packet).await?,
+                None => return Ok(()),
+            },
+            () = let_go => {}
+        }
+    }
 }
 
 struct Sshd {
     mute: bool,
     plan: Plan,
     seen: Arc<Seen>,
-    channels: Vec<Channel<Msg>>,
 }
 
 impl Sshd {
@@ -254,12 +343,11 @@ impl russh::server::Handler for Sshd {
 
     async fn channel_open_session(
         &mut self,
-        channel: Channel<Msg>,
+        _channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.seen.asked_for("open").await;
-        self.channels.push(channel);
         reply.accept().await;
         Ok(())
     }
@@ -283,16 +371,49 @@ impl russh::server::Handler for Sshd {
         channel: russh::ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.seen.shells.lock().unwrap().push(Shell {
+            server: session.handle(),
+            channel,
+            typed: Arc::default(),
+        });
         self.seen.note("shell");
         session.channel_success(channel)
     }
 
-    async fn data(
+    async fn window_change_request(
         &mut self,
         _channel: russh::ChannelId,
+        cols: u32,
+        rows: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note(format!("size {cols}x{rows}"));
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        _channel: russh::ChannelId,
+        signal: russh::Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.note(format!("signal {signal:?}"));
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
         data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        for shell in self.seen.shells.lock().unwrap().iter() {
+            if shell.channel == channel {
+                shell.typed.lock().unwrap().extend(data);
+            }
+        }
         self.seen.note(format!(
             "typed {}",
             String::from_utf8_lossy(data).trim_end()
@@ -901,6 +1022,7 @@ mod closed_pane {
                         &conn,
                     )
                     .await
+                    .map_err(|(reason, _)| reason)
                 }
             });
             Session {
@@ -1558,6 +1680,454 @@ mod unanswered_forward {
                 .set_enabled(1, Some(Arc::clone(&conn)), up.id, false);
             let list = in_time("switching it off", off).await.expect("it is there");
             assert!(matches!(&list[..], [f] if !f.enabled), "{list:?}");
+        });
+    }
+}
+
+/// A host that takes no more input for now, as when the program in the pane has
+/// stopped reading: the room it gave is used up, and it gives no more.
+mod input_that_waits {
+    use std::io::Write as _;
+
+    use super::*;
+    use crate::daemon::pane::DaemonPane;
+
+    const SIZE: WinSize = WinSize {
+        cols: 80,
+        rows: 24,
+        cell_w: 8,
+        cell_h: 17,
+    };
+
+    /// What the host takes before it has to say that there is room for more.
+    const ROOM: usize = 64 << 10;
+
+    /// More output than fits anywhere between the host and the pane, each line
+    /// in a packet of its own.
+    const LINES: usize = 1000;
+
+    impl Shell {
+        /// Prints [`LINES`] lines, for as long as anybody takes them. The task
+        /// ends once all of them are on their way.
+        fn prints(&self) -> tokio::task::JoinHandle<()> {
+            let Shell {
+                server, channel, ..
+            } = self.clone();
+            tokio::spawn(async move {
+                for n in 0..LINES {
+                    let line = format!("line {n}.\r\n");
+                    if server.data(channel, line.into_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        }
+
+        fn has_read(&self) -> usize {
+            self.typed.lock().unwrap().len()
+        }
+    }
+
+    async fn host() -> Host {
+        Host::start(Plan {
+            window: Some(ROOM as u32),
+            in_the_clear: true,
+            ..Plan::default()
+        })
+        .await
+    }
+
+    /// A real pane with a shell that is up.
+    async fn pane(id: u64, host: &Host, spec: NativeSshSpec) -> (Arc<DaemonPane>, Shell) {
+        let before = host.seen.count("shell");
+        let pane = DaemonPane::spawn_native_ssh(id, SIZE, Box::new(spec), None, || {})
+            .expect("spawn the pane");
+        until("the shell is up", || host.seen.count("shell") > before).await;
+        (pane, host.seen.shell(before))
+    }
+
+    fn plain(host: &Host) -> NativeSshSpec {
+        let mut spec = host.spec();
+        spec.shell_integration = false;
+        spec
+    }
+
+    fn a_paste(len: usize) -> Vec<u8> {
+        (0..).flat_map(|n: u32| n.to_be_bytes()).take(len).collect()
+    }
+
+    /// Types more than there is room for, and returns once that is used up.
+    async fn too_much(host: &Host, pane: &DaemonPane, shell: &Shell, input: &[u8]) {
+        host.seen.hold("room");
+        let before = shell.has_read();
+        pane.queue_input(input).expect("queued");
+        until("the room is used up", || shell.has_read() == before + ROOM).await;
+    }
+
+    async fn shows_it_all(pane: &DaemonPane) {
+        let last = format!("line {}.", LINES - 1);
+        until("the pane shows what the shell printed", || {
+            let (segments, ..) = pane.scrollback_snapshot();
+            let shown: Vec<u8> = segments.into_iter().flat_map(|s| s.bytes).collect();
+            String::from_utf8_lossy(&shown).contains(&last)
+        })
+        .await;
+    }
+
+    /// Waits until a connection is stuck handing over what a shell `prints` and
+    /// nobody takes. `sent` counts what is asked of the connection meanwhile,
+    /// without a pause: it stands still then. It would for want of a turn, too,
+    /// on a busy machine, so this one has to get many in the meantime.
+    async fn stuck(prints: tokio::task::JoinHandle<()>, sent: impl Fn() -> usize) -> usize {
+        tokio::time::timeout(TOO_LONG, async {
+            prints.await.expect("the shell prints");
+            let (mut before, mut turns) = (sent(), 0);
+            while turns < 40 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                turns = if sent() == before { turns + 1 } else { 0 };
+                before = sent();
+            }
+            before
+        })
+        .await
+        .expect("the connection never got stuck")
+    }
+
+    #[test]
+    fn output_and_other_panes_go_on_and_so_does_the_input_once_there_is_room() {
+        let mgr = SshManager::global();
+        mgr.runtime.block_on(async {
+            let host = host().await;
+            let (stuck, shell) = pane(81, &host, plain(&host)).await;
+            let (other, others) = pane(82, &host, plain(&host)).await;
+            assert_eq!(host.seen.taken(), 1, "two panes on one connection");
+            let paste = a_paste(1 << 20);
+            too_much(&host, &stuck, &shell, &paste).await;
+
+            shell.prints();
+            shows_it_all(&stuck).await;
+            others.prints();
+            shows_it_all(&other).await;
+            other.queue_input(b"ls\n").expect("queued");
+            until("the other pane's input is in", || others.has_read() == 3).await;
+            assert_eq!(shell.has_read(), ROOM, "there was no room for more");
+
+            host.seen.release();
+            until("the rest is in", || shell.has_read() >= paste.len()).await;
+            assert!(*shell.typed.lock().unwrap() == paste, "all of it, in order");
+        });
+    }
+
+    #[test]
+    fn a_new_size_does_not_wait_for_the_input() {
+        let mgr = SshManager::global();
+        mgr.runtime.block_on(async {
+            let host = host().await;
+            let (pane, shell) = pane(83, &host, plain(&host)).await;
+            let paste = a_paste(1 << 20);
+            too_much(&host, &pane, &shell, &paste).await;
+
+            pane.resize(WinSize { cols: 100, ..SIZE });
+            pane.resize(WinSize { cols: 120, ..SIZE });
+            until("the host is told", || host.seen.count("size 120x24") == 1).await;
+            assert_eq!(shell.has_read(), ROOM);
+
+            host.seen.release();
+            until("the rest is in", || shell.has_read() >= paste.len()).await;
+            assert!(*shell.typed.lock().unwrap() == paste, "all of it, in order");
+            assert_eq!(host.seen.count("size 120x24"), 1);
+        });
+    }
+
+    /// The shell is hung up, too: a host may put off acting on the close until
+    /// its program has read what it was sent.
+    #[test]
+    fn closing_the_pane_closes_its_channel_and_then_the_connection() {
+        let mgr = SshManager::global();
+        mgr.runtime.block_on(async {
+            let host = host().await;
+            let (stuck, shell) = pane(84, &host, plain(&host)).await;
+            let (other, others) = pane(85, &host, plain(&host)).await;
+            too_much(&host, &stuck, &shell, &a_paste(1 << 20)).await;
+
+            stuck.close();
+            until("its channel is closed", || {
+                host.seen.count("channel closed") == 1
+            })
+            .await;
+            assert_eq!(host.seen.count("signal HUP"), 1);
+            others.prints();
+            shows_it_all(&other).await;
+
+            too_much(&host, &other, &others, &a_paste(1 << 20)).await;
+            other.close();
+            until("the connection is closed", || host.seen.closed() == 1).await;
+        });
+    }
+
+    #[test]
+    fn a_shell_or_a_connection_that_ends_ends_the_pane() {
+        let mgr = SshManager::global();
+        mgr.runtime.block_on(async {
+            for (n, how) in ["exit", "close", "disconnect"].into_iter().enumerate() {
+                let host = host().await;
+                let (pane, shell) = pane(86 + n as u64, &host, plain(&host)).await;
+                too_much(&host, &pane, &shell, &a_paste(1 << 20)).await;
+                let Shell {
+                    server, channel, ..
+                } = shell;
+                match how {
+                    "exit" => {
+                        server.exit_status_request(channel, 0).await.unwrap();
+                        server.eof(channel).await.unwrap();
+                    }
+                    "close" => server.close(channel).await.unwrap(),
+                    _ => server
+                        .disconnect(russh::Disconnect::ByApplication, "".into(), "".into())
+                        .await
+                        .unwrap(),
+                }
+                until(how, || !pane.alive()).await;
+                if how == "exit" {
+                    until("its channel is closed", || {
+                        host.seen.count("channel closed") == 1
+                    })
+                    .await;
+                    assert_eq!(host.seen.count("signal HUP"), 0, "it is over");
+                }
+                until("the connection is closed", || host.seen.closed() == 1).await;
+            }
+        });
+    }
+
+    /// The host has the shell read its login script when it likes.
+    #[test]
+    fn output_goes_on_while_the_login_script_waits() {
+        let mgr = SshManager::global();
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan {
+                window: Some(0),
+                ..Plan::default()
+            })
+            .await;
+            let mut spec = plain(&host);
+            spec.login_script = vec!["echo hello".into()];
+            let (pane, shell) = pane(89, &host, spec).await;
+            shell.prints();
+            shows_it_all(&pane).await;
+        });
+    }
+
+    /// Input that has to wait, waits in the pane, which takes so much and no
+    /// more.
+    #[test]
+    fn a_pane_takes_only_so_much_input_that_waits() {
+        let mgr = SshManager::global();
+        mgr.runtime.block_on(async {
+            let host = host().await;
+            let (pane, shell) = pane(90, &host, plain(&host)).await;
+            too_much(&host, &pane, &shell, &a_paste(1 << 20)).await;
+            let (mut taken, mut refusals) = (1 << 20, 0);
+            // Refused for good, not while the pane is busy.
+            while refusals < 100 {
+                match pane.queue_input(&[b'x'; 1 << 20]) {
+                    Ok(()) => (taken, refusals) = (taken + (1 << 20), 0),
+                    Err(_) => {
+                        refusals += 1;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                assert!(taken <= 17 << 20, "{taken} bytes are held for the host");
+            }
+        });
+    }
+
+    /// Whoever waits for the input to go in is told that it does not, as on a
+    /// pane of this machine.
+    #[test]
+    fn input_the_host_does_not_take_is_reported() {
+        let mgr = SshManager::global();
+        let host = mgr.runtime.block_on(host());
+        let (pane, shell) = mgr.runtime.block_on(pane(91, &host, plain(&host)));
+        host.seen.hold("room");
+        let refused = pane
+            .write_input(&a_paste(1 << 20))
+            .expect_err("there is no room for that much");
+        assert!(refused.to_string().contains("the pane took less than"));
+        assert_eq!(shell.has_read(), ROOM);
+        host.seen.release();
+        pane.write_input(b"ls\n").expect("there is room again");
+    }
+
+    /// The other half of the lock: nobody takes the pane's output either, so
+    /// the connection is stuck handing it over, and what others want of the
+    /// connection waits in line. Closing the pane gets all of it going.
+    #[test]
+    fn closing_a_pane_nobody_reads_frees_the_connection() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            let channel = conn.open_session_channel().await.expect("a channel");
+            channel.request_shell(true).await.expect("a shell");
+            let other = conn.open_session_channel().await.expect("a channel");
+            other.request_shell(true).await.expect("a shell");
+            until("the shells are up", || host.seen.count("shell") == 2).await;
+
+            let bridge = session::make_bridge();
+            let pipe = bridge.data_tx.clone();
+            let running = tokio::spawn(session::drive_channel(
+                channel,
+                Vec::new(),
+                bridge.data_tx,
+                bridge.cmd_rx,
+                Arc::clone(&conn),
+                std::future::pending(),
+            ));
+            let prints = host.seen.shell(0).prints();
+            let typed = Arc::new(AtomicUsize::new(0));
+            let typing = tokio::spawn({
+                let typed = Arc::clone(&typed);
+                async move {
+                    while other.data(&b"x"[..]).await.is_ok() {
+                        typed.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            let typed = || typed.load(Ordering::SeqCst);
+            until("the pane has output nobody takes", || pipe.capacity() == 0).await;
+            let stuck_at = stuck(prints, typed).await;
+
+            bridge.handle.close();
+            tokio::time::timeout(TOO_LONG, running)
+                .await
+                .expect("the session went on after its pane was closed")
+                .unwrap();
+            until("its channel is closed", || {
+                host.seen.count("channel closed") == 1
+            })
+            .await;
+            until("the other channel goes on", || typed() > stuck_at).await;
+            typing.abort();
+            drop((bridge.reader, bridge.writer));
+        });
+    }
+
+    /// Closed once its shell is up, and before anything is typed.
+    #[test]
+    fn a_pane_that_is_closed_by_now_has_nothing_typed() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let host = Host::start(Plan::default()).await;
+            let conn = dial(mgr, &host.spec()).await.expect("connect");
+            // More than once: nothing said which of the two came first.
+            for n in 1..=20 {
+                let channel = conn.open_session_channel().await.expect("a channel");
+                channel.request_shell(true).await.expect("a shell");
+                let bridge = session::make_bridge();
+                let running = session::drive_channel(
+                    channel,
+                    b"echo hello\n".to_vec(),
+                    bridge.data_tx,
+                    bridge.cmd_rx,
+                    Arc::clone(&conn),
+                    std::future::ready(()),
+                );
+                tokio::time::timeout(TOO_LONG, running)
+                    .await
+                    .expect("the session goes on for a pane that is closed");
+                until("its channel is closed", || {
+                    host.seen.count("channel closed") == n
+                })
+                .await;
+                assert_eq!(host.seen.shell(n - 1).has_read(), 0, "round {n}");
+            }
+        });
+    }
+
+    /// What tells the host waits in line on a connection that is stuck, here
+    /// for another channel whose output nobody takes. The pane does not wait
+    /// with it: whoever types is told that it does not go in, and whoever reads
+    /// that it is over. All the input there is room for is waiting, behind the
+    /// first of it or behind the login script.
+    #[test]
+    fn a_pane_ends_before_its_host_can_be_told() {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            for (id, login) in [(1, vec![]), (2, vec!["echo hello".into()])] {
+                let host = Host::start(Plan {
+                    window: Some(0),
+                    ..Plan::default()
+                })
+                .await;
+                let mut spec = plain(&host);
+                spec.login_script = login;
+                let session::BridgeEnds {
+                    mut reader,
+                    mut writer,
+                    handle,
+                    data_tx,
+                    cmd_rx,
+                } = session::make_bridge();
+                let conn = SharedConnection::default();
+                let slot = Arc::clone(&conn);
+                let spec = Box::new(spec);
+                mgr.spawn_native_session(id, spec, None, SIZE, nobody(), data_tx, cmd_rx, slot);
+                until("the shell is up", || host.seen.count("shell") == 1).await;
+                let conn = conn.lock().unwrap().upgrade().expect("a connection");
+
+                let taken = Arc::new(AtomicUsize::new(0));
+                let types = tokio::task::spawn_blocking({
+                    let taken = Arc::clone(&taken);
+                    move || loop {
+                        match writer.write(&[b'x'; 4096]) {
+                            Ok(n) => taken.fetch_add(n, Ordering::SeqCst),
+                            Err(refused) => break refused.kind(),
+                        };
+                    }
+                });
+                let reads = tokio::task::spawn_blocking(move || {
+                    std::io::copy(&mut reader, &mut std::io::sink())
+                });
+                let taken = || taken.load(Ordering::SeqCst);
+                until("there is no more room", || taken() == session::INPUT_ROOM).await;
+
+                let other = conn.open_session_channel().await.expect("a channel");
+                other.request_shell(true).await.expect("a shell");
+                until("the other shell is up", || host.seen.count("shell") == 2).await;
+                let prints = host.seen.shell(1).prints();
+                let told = Arc::new(AtomicUsize::new(0));
+                let telling = tokio::spawn({
+                    let told = Arc::clone(&told);
+                    async move {
+                        while other.window_change(80, 24, 0, 0).await.is_ok() {
+                            told.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+                stuck(prints, || told.load(Ordering::SeqCst)).await;
+
+                handle.close();
+                let refused = tokio::time::timeout(TOO_LONG, types)
+                    .await
+                    .expect("whoever types still waits")
+                    .unwrap();
+                assert_eq!(refused, std::io::ErrorKind::BrokenPipe);
+                assert_eq!(taken(), session::INPUT_ROOM, "no more was taken");
+                tokio::time::timeout(TOO_LONG, reads)
+                    .await
+                    .expect("whoever reads still waits")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(Arc::strong_count(&conn), 2, "the host has been told");
+
+                telling.abort();
+                until("the host is told", || Arc::strong_count(&conn) == 1).await;
+                until("the pane's channel is closed", || {
+                    host.seen.count("signal HUP") == 1 && host.seen.count("channel closed") >= 1
+                })
+                .await;
+            }
         });
     }
 }
