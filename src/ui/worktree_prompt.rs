@@ -119,7 +119,9 @@ pub(crate) fn vacated(
     open_here: &[PathBuf],
     panes: Option<&PaneLister>,
 ) -> Result<bool, String> {
-    // Of several tabs closed together the last one asks, and it alone.
+    // Of several tabs this window closes together, the last one asks and it
+    // alone. Another window closing one of its own can ask as well, and there
+    // is another look after either answer.
     if worktree::occupied(host, path, open_here)? {
         return Ok(false);
     }

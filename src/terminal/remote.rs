@@ -2311,9 +2311,9 @@ impl RemoteTerminal {
     }
 
     /// [`Self::list_panes`] for a caller who must not take silence for an
-    /// empty list, nor wait on it for good.
+    /// empty list, nor wait on it for good, to connect included.
     pub fn list_local_panes_in_time() -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
-        let mut stream = connect()?;
+        let mut stream = connected(transport::connect_now())?;
         ClientMsg::List.encode(&mut stream)?;
         match spawn_reply(&mut stream, attach_reply_wait(&PaneRoute::Local), "List")? {
             DaemonMsg::PaneList(list) => Ok(list),
@@ -3794,7 +3794,11 @@ fn parse_osc_notification(
 }
 
 fn connect() -> anyhow::Result<Stream> {
-    transport::connect().map_err(|e| {
+    connected(transport::connect())
+}
+
+fn connected(stream: std::io::Result<Stream>) -> anyhow::Result<Stream> {
+    stream.map_err(|e| {
         anyhow::Error::new(e).context(format!(
             "connect to daemon at {}",
             transport::endpoint_display()

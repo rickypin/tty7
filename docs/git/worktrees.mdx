@@ -124,6 +124,11 @@ are `<name>@2`, `<name>@3` and so on. The notification after a removal, and
 `tty7 worktree rm`, say which ref it was, and
 `git for-each-ref refs/tty7/trash` lists them all.
 
+If the state cannot be saved, because the worktree's name makes no valid ref
+for one, a worktree with uncommitted changes is kept, and so is one on a commit
+that no branch or other ref has. Any other is removed without a snapshot, and
+no ref is named: what was in it is committed.
+
 The snapshot holds the files as they are. A version that is only staged, with
 the file changed again since, is not kept.
 

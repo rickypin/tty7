@@ -10,8 +10,9 @@
 //!   Changes & Remove" can be undone with `git checkout refs/tty7/trash/<name>`.
 //!   A name that was used before has a snapshot there already, which is never
 //!   overwritten: the next ones are `<name>@2`, `<name>@3` ([`Removed`] says).
-//!   Work a snapshot cannot hold stops the removal ([`survey`]). Files git
-//!   ignores do not: they go, and the user is told which.
+//!   Work a snapshot cannot hold stops the removal ([`survey`]), and so does a
+//!   snapshot that fails, unless there is nothing in it that no ref has. Files
+//!   git ignores do not: they go, and the user is told which.
 //! - **Names** that tty7 picks are never reused: that snapshot ref retires the
 //!   name. An agent keys its session history by directory, and a new worktree
 //!   at an old path would open onto another task's conversations. A name that
@@ -136,7 +137,9 @@ fn looked_over(
 
 /// Its checkout, its branch and the main checkout.
 fn locate(host: &dyn Host, cwd: &Path) -> Option<(PathBuf, String, PathBuf)> {
-    let cwd = nearest(host, cwd).ok()??;
+    let (cwd, true) = nearest(host, cwd).ok()?? else {
+        return None;
+    };
     let suffix = host.join(Path::new(".tty7"), "worktrees");
     if !cwd.ancestors().any(|a| a.ends_with(&suffix)) {
         return None;
@@ -185,11 +188,11 @@ fn inside<T: Copy>(host: &dyn Host, path: &Path, cwds: &[(T, &Path)]) -> Result<
     let mut found = Vec::new();
     for (who, cwd) in cwds {
         // By its name too: a shell stays in a directory that was deleted from
-        // under it, and there is nothing left of that to look up.
+        // under it, and what is left to look up is only what was above that.
         if cwd.starts_with(path)
             || nearest(host, cwd)
                 .map_err(|e| unknown(cwd, e))?
-                .is_some_and(|c| c.starts_with(&real))
+                .is_some_and(|(c, _)| c.starts_with(&real))
         {
             found.push(*who);
         }
@@ -197,33 +200,38 @@ fn inside<T: Copy>(host: &dyn Host, path: &Path, cwds: &[(T, &Path)]) -> Result<
     Ok(found)
 }
 
-/// Where `cwd` is on disk. A pane tells its directory as text, and a name that
-/// is not UTF-8 leaves U+FFFD in it, which finds nothing: such a pane is still
-/// somewhere below the last directory that can be found. Any other directory
-/// that is not found is gone. `Err` is a host that did not answer.
-fn nearest(host: &dyn Host, cwd: &Path) -> std::io::Result<Option<PathBuf>> {
-    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, TimedOut};
+/// The deepest directory of `cwd` that is there, where it is on disk, and
+/// whether that is as far as `cwd` tells. A pane tells its directory as text,
+/// and a name that is not UTF-8 leaves U+FFFD in it, which finds nothing: such
+/// a pane is still somewhere below. Any other directory that is not found was
+/// deleted, perhaps from under the shell in it.
+///
+/// `Err` is a host that did not answer, `None` one that cannot look there.
+fn nearest(host: &dyn Host, cwd: &Path) -> std::io::Result<Option<(PathBuf, bool)>> {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionReset, InvalidData, NotADirectory, NotConnected, NotFound, TimedOut,
+        UnexpectedEof,
+    };
     let garbled =
         |text: &std::ffi::OsStr| text.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
     let mut at = cwd;
-    let mut explained = true;
+    let mut told = true;
     loop {
         match host.canonicalize(at) {
-            Ok(found) => return Ok(explained.then_some(found)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    BrokenPipe | ConnectionReset | NotConnected | TimedOut
-                ) =>
-            {
-                return Err(e);
-            }
-            Err(_) => {}
+            Ok(found) => return Ok(Some((found, told))),
+            Err(e) => match e.kind() {
+                NotFound | NotADirectory => {}
+                BrokenPipe | ConnectionReset | InvalidData | NotConnected | TimedOut
+                | UnexpectedEof => return Err(e),
+                // Root's directories, say. `Other` as well: it can be the
+                // host's own trouble, but a remote one also says it of a loop
+                // of links, and one pane in such a place would keep every
+                // worktree of the machine from being removed.
+                _ if !garbled(at.as_os_str()) => return Ok(None),
+                _ => {}
+            },
         }
-        if !garbled(at.as_os_str()) {
-            return Ok(None);
-        }
-        explained = at.file_name().is_some_and(garbled);
+        told = at.file_name().is_some_and(garbled);
         let Some(parent) = at.parent() else {
             return Ok(None);
         };
@@ -274,6 +282,12 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
                 "could not save the uncommitted changes, so nothing was removed: {e}"
             ));
         }
+        Err(e) if !commit_has_a_ref(host, wt) => {
+            return Err(format!(
+                "could not save the commit it is on, which no branch or other ref has, so nothing \
+                 was removed: {e}"
+            ));
+        }
         Err(e) => {
             log::warn!("no snapshot of {}: {e}", wt.path.display());
             None
@@ -293,6 +307,18 @@ pub fn remove(host: &dyn Host, wt: &ManagedWorktree, force: bool) -> Result<Remo
         branch_kept,
         ignored: now.ignored,
     })
+}
+
+/// Whether the commit the checkout is on outlasts it. On a detached HEAD it
+/// may be in no ref, and HEAD and its log go with the checkout. So do refs of
+/// the checkout's own, `refs/bisect/*` for one, hence the look from the main one.
+fn commit_has_a_ref(host: &dyn Host, wt: &ManagedWorktree) -> bool {
+    git(host, &wt.path, &["rev-parse", "HEAD"])
+        .and_then(|commit| {
+            let refs = ["for-each-ref", "--count=1", "--contains", &commit];
+            git(host, &wt.main_root, &refs)
+        })
+        .is_ok_and(|found| !found.is_empty())
 }
 
 /// File the checkout's state under [`TRASH_REFS`]: its commit, or a
@@ -983,40 +1009,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// A machine that goes away half way through has said nothing about the
-    /// panes that were left.
+    /// The shell is still in there, by whatever name it went in. What is left
+    /// above another worktree that was removed is not this one.
     #[cfg(unix)]
     #[test]
-    fn a_host_that_stops_answering_is_not_one_with_nobody_in() {
+    fn a_shell_in_a_deleted_directory_counts_where_that_was() {
+        let h = h();
+        let repo = temp_repo("deleted");
+        let wt = create(&*h, &repo, &req("deleted-wt")).unwrap();
+        let link = repo.join("link");
+        std::os::unix::fs::symlink(&wt.path, &link).unwrap();
+        let all = repo.join("all");
+        std::os::unix::fs::symlink(wt.path.parent().unwrap(), &all).unwrap();
+        let occupied = |cwd: PathBuf| occupied(&*h, &wt.path, &[cwd]).unwrap();
+        assert!(occupied(link.join("gone")));
+        assert!(occupied(all.join("deleted-wt/gone/deep")));
+        assert!(!occupied(all.join("removed-wt/deep")));
+        assert!(!occupied(wt.path.with_file_name("removed-wt").join("deep")));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A machine that goes away half way through, or answers something else,
+    /// has said nothing about the panes that were left. One that cannot look
+    /// into a directory has: that is not the worktree, which it has just found.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_does_not_say_is_not_one_with_nobody_in() {
         use crate::daemon::control::{
             CONTROL_VERSION, ControlClientMsg, ControlHello, ControlHelloOk, ControlReply,
-            ControlServerMsg, ReplyOk,
+            ControlServerMsg, ReplyOk, WireError, WireErrorKind,
         };
-        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-        std::thread::spawn(move || {
-            let _ = ControlClientMsg::read(&mut server);
-            let _ = ControlServerMsg::HelloOk(ControlHelloOk {
-                control_version: CONTROL_VERSION,
-                protocol_version: crate::daemon::protocol::PROTOCOL_VERSION,
-                build: "fake-peer".into(),
-                separator: '/',
-                home: "/home/fake".into(),
-                features: Vec::new(),
-                instance: "fake-instance".into(),
-            })
-            .encode(&mut server);
-            // The worktree is found, and that is the last answer.
-            if let Ok(ControlClientMsg::Request { req_id, .. }) =
-                ControlClientMsg::read(&mut server)
-            {
-                let reply = ControlReply::Ok(ReplyOk::Path("/repo/wt".into()));
-                let _ = ControlServerMsg::Response { req_id, reply }.encode(&mut server);
-            }
-        });
-        let hello = ControlHello::host_rpc("tok", "test");
-        let host = crate::host::remote::RemoteHost::over_unix(client, "gone", &hello).unwrap();
-        let cwds = [PathBuf::from("/link/to/wt")];
-        assert!(occupied(&*host, Path::new("/repo/wt"), &cwds).is_err());
+        /// The worktree is found, and `then` is what is said of the pane.
+        fn asked(then: Option<ControlReply>) -> Result<bool, String> {
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                let _ = ControlClientMsg::read(&mut server);
+                let _ = ControlServerMsg::HelloOk(ControlHelloOk {
+                    control_version: CONTROL_VERSION,
+                    protocol_version: crate::daemon::protocol::PROTOCOL_VERSION,
+                    build: "fake-peer".into(),
+                    separator: '/',
+                    home: "/home/fake".into(),
+                    features: Vec::new(),
+                    instance: "fake-instance".into(),
+                })
+                .encode(&mut server);
+                let found = ControlReply::Ok(ReplyOk::Path("/repo/wt".into()));
+                for reply in [Some(found), then].into_iter().flatten() {
+                    if let Ok(ControlClientMsg::Request { req_id, .. }) =
+                        ControlClientMsg::read(&mut server)
+                    {
+                        let _ = ControlServerMsg::Response { req_id, reply }.encode(&mut server);
+                    }
+                }
+            });
+            let hello = ControlHello::host_rpc("tok", "test");
+            let host = crate::host::remote::RemoteHost::over_unix(client, "gone", &hello).unwrap();
+            occupied(
+                &*host,
+                Path::new("/repo/wt"),
+                &[PathBuf::from("/link/to/wt")],
+            )
+        }
+        assert!(asked(None).is_err());
+        assert!(asked(Some(ControlReply::Ok(ReplyOk::Unit))).is_err());
+        let failed = |kind| asked(Some(ControlReply::Err(WireError::new(kind, "no"))));
+        assert!(failed(WireErrorKind::TimedOut).is_err());
+        assert_eq!(failed(WireErrorKind::PermissionDenied), Ok(false));
+        assert_eq!(failed(WireErrorKind::Other), Ok(false));
     }
 
     /// A pane in a directory whose name is not UTF-8 tells it with U+FFFD for
@@ -1191,6 +1251,42 @@ mod tests {
         }
         // A name git takes for no ref has no next one either.
         assert!(file(&*h, &repo, "race..wt", "HEAD", &[]).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// HEAD is all that has a commit made on a detached one, and it goes with
+    /// the checkout. A name with two dots in it makes no ref.
+    #[test]
+    fn a_commit_no_ref_has_is_not_removed_unsaved() {
+        let h = h();
+        let repo = temp_repo("detached");
+        let wt = create(
+            &*h,
+            &repo,
+            &WorktreeRequest {
+                name: "no..ref".into(),
+                ..req("detached-wt")
+            },
+        )
+        .unwrap();
+        sh(&wt.path, &["git", "checkout", "-q", "--detach"]);
+        sh(
+            &wt.path,
+            &["git", "commit", "-q", "--allow-empty", "-m", "c"],
+        );
+        // A ref of the checkout's own goes with it too.
+        sh(&wt.path, &["git", "update-ref", "refs/bisect/bad", "HEAD"]);
+        let m = managed(&*h, &wt.path).unwrap();
+        assert!(!m.dirty);
+        for force in [false, true] {
+            let refused = remove(&*h, &m, force).unwrap_err();
+            assert!(refused.contains("nothing was removed"), "{refused}");
+        }
+        assert!(wt.path.exists());
+
+        sh(&wt.path, &["git", "branch", "saved"]);
+        assert_eq!(remove(&*h, &m, false).unwrap().snapshot, None);
+        assert!(!wt.path.exists());
         let _ = std::fs::remove_dir_all(&repo);
     }
 

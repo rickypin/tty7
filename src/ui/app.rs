@@ -14676,14 +14676,11 @@ mod worktree_in_use_gpui_tests {
             }
         }
 
-        /// Nothing says that a question is not coming. This gives one that was
-        /// already decided on the time to show.
+        /// Every look that was begun is over, and no question came of one.
         fn assert_not_asked(&mut self) {
-            for _ in 0..20 {
-                self.vcx.background_executor.run_until_parked();
-                assert!(!self.vcx.has_pending_prompt(), "it asked");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            self.wait_until("the looks are over", |_| crate::ui::host_ops::all_done());
+            self.vcx.background_executor.run_until_parked();
+            assert!(!self.vcx.has_pending_prompt(), "it asked");
         }
 
         fn close_first_tab(&mut self) {
@@ -14764,6 +14761,28 @@ mod worktree_in_use_gpui_tests {
             this.daemon.lists() == 1 && this.daemon.is_left_alone()
         });
         window.assert_not_asked();
+    }
+
+    /// A daemon that has stopped accepting leaves connections in its queue.
+    /// Once that is full, a plain connect waits for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_daemon_that_takes_no_connections_is_not_waited_for() {
+        use crate::daemon::transport;
+        use crate::terminal::pane_liveness::PaneLister;
+        use std::os::fd::AsRawFd as _;
+
+        // For its seat at the endpoint, which another listener then takes.
+        let _daemon = FakeDaemon::running(&[]);
+        transport::remove_stale_endpoint();
+        let listener = transport::bind().unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = transport::connect_now().expect("there is room for one");
+
+        let (told, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || told.send(PaneLister::Here.list()));
+        let answer = answer.recv_timeout(Duration::from_secs(20));
+        assert!(answer.expect("it is still waiting").is_err());
     }
 
     #[gpui::test]
