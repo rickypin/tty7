@@ -18,6 +18,9 @@ pub struct PendingSpawn {
     pub workspace: Option<PaneWorkspace>,
     pub working_directory: Option<std::path::PathBuf>,
     pub restore_pane: Option<u64>,
+    /// Only `restore_pane` will do: an SSH pane of the machine's own, which
+    /// nothing here can start again and no shell may stand in for.
+    pub attach_only: bool,
     pub shell: Option<ShellSpec>,
     pub agent: Option<crate::core::cli_agent::CLIAgent>,
     pub agent_session_id: Option<String>,
@@ -33,6 +36,11 @@ pub struct PendingSpawn {
 pub enum PendingState {
     Connecting,
     Failed(SharedString),
+    /// The machine answered that it does not run the pane, and nothing is to
+    /// take its place. `ssh` when its records say it was an SSH pane.
+    NotRunning {
+        ssh: bool,
+    },
 }
 
 pub struct RetryRequested;
@@ -115,6 +123,24 @@ impl PendingPane {
         cx.notify();
     }
 
+    pub fn not_running(&mut self, cx: &mut Context<Self>) {
+        let ssh = self
+            .spawn
+            .workspace
+            .as_ref()
+            .zip(self.spawn.restore_pane)
+            .and_then(|(ws, pane)| {
+                crate::ui::machine_mirror::MachineMirrors::pane_is_ssh(
+                    cx,
+                    ws.target.host_id(),
+                    pane,
+                )
+            })
+            .unwrap_or(false);
+        self.state = PendingState::NotRunning { ssh };
+        cx.notify();
+    }
+
     pub fn retrying(&mut self, cx: &mut Context<Self>) {
         self.state = PendingState::Connecting;
         cx.notify();
@@ -181,6 +207,29 @@ impl Render for PendingPane {
                         })),
                 )
                 .into_any_element(),
+            PendingState::NotRunning { ssh } => {
+                let (what, why) = match ssh {
+                    true => (
+                        L10nKey::PendingSshNotRunning,
+                        L10nKey::PendingSshNotRunningWhy,
+                    ),
+                    false => (L10nKey::PendingNotRunning, L10nKey::PendingNotRunningWhy),
+                };
+                let said = |key| t_fmt(key, &[("machine", &self.machine)]);
+                v_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .max_w(px(420.))
+                    .text_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(said(what)),
+                    )
+                    .child(div().text_xs().text_color(muted).child(said(why)))
+                    .into_any_element()
+            }
         };
 
         h_flex()

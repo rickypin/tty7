@@ -2259,6 +2259,7 @@ impl Tty7App {
         let view = leaf.read(cx);
         let remote = view.remote_context()?;
         if remote.kind != RemoteKind::NativeSsh
+            || view.is_ssh_of_its_machine()
             || !matches!(view.ssh_phase(), Some(SshPhase::Connected))
         {
             return None;

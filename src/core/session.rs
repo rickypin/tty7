@@ -1,6 +1,6 @@
 pub use tty7_core::core::agent_session::{AgentSessionId, AgentSessionSummary};
 pub use tty7_core::core::session::{
-    RemoteRef, RemoteTarget, Session, SessionAxis, SessionPane, SessionTab, WindowView,
+    RemoteRef, RemoteTarget, Session, SessionAxis, SessionPane, SessionTab, SshPane, WindowView,
     WindowViews, WorkspaceId,
 };
 pub use tty7_core::host::HostId;

@@ -13,7 +13,9 @@ use tty7_core::daemon::control::{ControlClient, ControlRequest, ReplyOk};
 use tty7_core::host::HostId;
 
 use crate::core::group_key::{AutoKey, GroupId, WorkspaceGroups};
-use crate::core::session::{Session, SessionPane, SessionTab, WorkspaceId, WorkspaceStore};
+use crate::core::session::{
+    Session, SessionPane, SessionTab, SshPane, WorkspaceId, WorkspaceStore,
+};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t};
 use crate::ui::pane::{Pane, PaneSlot};
@@ -253,20 +255,21 @@ pub(crate) fn closed_tabs_link(
     }
 }
 
-/// The tab a reopen answered, as the restore reads a tab: the same layout,
-/// each leaf carrying its old pane id for the new pane to open on the screen
-/// of, and the cwd, shell, SSH target and agent facts the machine kept for it.
-/// The tab keeps its id, so the machine hears it come back as itself.
+/// The tab `host` answered a reopen with, as the restore reads a tab: the same
+/// layout, each leaf carrying its old pane id for the new pane to open on the
+/// screen of, and the cwd, shell, SSH target and agent facts the machine kept
+/// for it. The tab keeps its id, so the machine hears it come back as itself.
 pub(crate) fn session_tab_from_reopened(
+    host: HostId,
     reopened: &tty7_core::core::machine::ReopenedTab,
 ) -> SessionTab {
-    closed_session_tab(&reopened.tab, &reopened.panes)
+    closed_session_tab(host, &reopened.tab, &reopened.panes)
 }
 
-fn closed_session_tab(tab: &TreeTab, panes: &[PaneRecord]) -> SessionTab {
+fn closed_session_tab(host: HostId, tab: &TreeTab, panes: &[PaneRecord]) -> SessionTab {
     SessionTab {
         name: tab.name.clone(),
-        pane: session_pane_from_node(&tab.root, panes),
+        pane: session_pane_from_node(host, &tab.root, panes),
         group: tab.group,
         last_auto: tab.last_auto.clone(),
         tree_id: Some(tab.id),
@@ -294,7 +297,7 @@ pub(crate) fn newest_remembered_close(cx: &App, client_ws: WorkspaceId) -> Optio
         .iter()
         .rev()
         .find(|c| now.saturating_sub(c.closed_at) < ttl)?;
-    Some(closed_session_tab(&entry.tab, &machine.panes))
+    Some(closed_session_tab(host, &entry.tab, &machine.panes))
 }
 
 /// Turn the sync's `TabClose` for each retiring tab into the close that asks
@@ -498,7 +501,7 @@ pub(crate) fn desired_tabs(
             None => desired_node(&tab.pane, remote, cx),
         };
         let Some(root) = root else {
-            if !(remote && every_leaf_is_native_ssh(&tab.pane, cx)) {
+            if !(remote && every_leaf_is_here(&tab.pane, cx)) {
                 held.push(tab.tree_id.get());
             }
             continue;
@@ -524,7 +527,7 @@ pub(crate) fn desired_tabs(
 }
 
 /// [`desired_node`] for a layout that is only a record — a sleeping tab's.
-/// A leaf with no id is one the machine never had, and a native SSH leaf in a
+/// A leaf with no id is one the machine never had, and an SSH leaf of ours in a
 /// remote window lives on this client rather than on the window's machine;
 /// neither is the machine's to hold, exactly as for a live tab.
 fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Option<DesiredNode> {
@@ -533,21 +536,24 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
             cwd,
             pane_id,
             shell,
-            ssh_spec,
+            ssh,
             agent,
             agent_session_id,
             agent_launch_argv,
         } => {
             let pane = (*pane_id)?;
-            if remote_window && ssh_spec.is_some() {
-                return None;
-            }
+            let ssh_spec = match ssh {
+                Some(SshPane::Ours(_)) if remote_window => return None,
+                Some(SshPane::Ours(spec)) => Some(spec.clone()),
+                // The machine knows; see `keep_ssh_records`.
+                Some(SshPane::Theirs) | None => None,
+            };
             Some(DesiredNode::Leaf {
                 pane,
                 seed: PaneSeed {
                     pane,
                     cwd: cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    ssh_spec: ssh_spec.clone(),
+                    ssh_spec,
                     agent: agent.map(|agent| AgentFacts {
                         agent,
                         session_id: agent_session_id.clone(),
@@ -577,13 +583,12 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
     }
 }
 
-fn every_leaf_is_native_ssh(pane: &Pane, cx: &App) -> bool {
+/// Whether every pane of a remote window's tab lives in this computer's daemon.
+fn every_leaf_is_here(pane: &Pane, cx: &App) -> bool {
     match pane {
-        Pane::Leaf(PaneSlot::Ready(view)) => view.read(cx).ssh_spec().is_some(),
+        Pane::Leaf(PaneSlot::Ready(view)) => view.read(cx).host_id().is_local(),
         Pane::Leaf(PaneSlot::Connecting(_)) | Pane::Empty => false,
-        Pane::Split { a, b, .. } => {
-            every_leaf_is_native_ssh(a, cx) && every_leaf_is_native_ssh(b, cx)
-        }
+        Pane::Split { a, b, .. } => every_leaf_is_here(a, cx) && every_leaf_is_here(b, cx),
     }
 }
 
@@ -591,8 +596,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
     match pane {
         Pane::Leaf(PaneSlot::Ready(view)) => {
             let view = view.read(cx);
-            let ssh_spec = view.ssh_spec();
-            if remote_window && ssh_spec.is_some() {
+            if remote_window && view.host_id().is_local() {
                 return None;
             }
             let agent = view.agent().map(|agent| {
@@ -611,7 +615,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
                     cwd: view
                         .spawnable_cwd()
                         .map(|p| p.to_string_lossy().into_owned()),
-                    ssh_spec,
+                    ssh_spec: view.ssh_spec(),
                     agent,
                     // Only a pane this window spawned knows this; one it
                     // attached to never saw the command line. The daemon fills
@@ -664,6 +668,30 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
         }
         Pane::Empty => None,
     }
+}
+
+/// Puts back into the seeds of a machine's own panes what `panes`, its records,
+/// say they are connected to. The window does not know it (see
+/// [`crate::core::session::SshPane`]), and a seed without it, for a tab closed and
+/// reopened or a pane that changed tabs, would have the machine forget where its
+/// SSH pane goes.
+fn keep_ssh_records(tabs: &mut [DesiredTab], panes: &[PaneRecord]) {
+    fn walk(node: &mut DesiredNode, panes: &[PaneRecord]) {
+        match node {
+            DesiredNode::Leaf { pane, seed } if seed.ssh_spec.is_none() => {
+                seed.ssh_spec = panes
+                    .iter()
+                    .find(|p| p.id == *pane)
+                    .and_then(|p| p.ssh_spec.clone());
+            }
+            DesiredNode::Leaf { .. } => {}
+            DesiredNode::Split { a, b, .. } => {
+                walk(a, panes);
+                walk(b, panes);
+            }
+        }
+    }
+    tabs.iter_mut().for_each(|tab| walk(&mut tab.root, panes));
 }
 
 /// The records the machine's `register_pane` will mint from the seeds a sync
@@ -1489,7 +1517,13 @@ pub(crate) fn sync_window(app: &Tty7App, cx: &mut App) {
         return;
     }
     adopt_tab_ids(app, cx);
-    let (desired, desired_active, mut held) = desired_tabs(app, cx);
+    let (mut desired, desired_active, mut held) = desired_tabs(app, cx);
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    if !host.is_local()
+        && let Some(machine) = crate::ui::machine_mirror::MachineMirrors::machine(cx, host)
+    {
+        keep_ssh_records(&mut desired, &machine.panes);
+    }
     let machine_ws = tree_workspace_id(cx, client_ws);
 
     let state = cx
@@ -1535,7 +1569,6 @@ pub(crate) fn sync_window(app: &Tty7App, cx: &mut App) {
             if !ops.is_empty() {
                 let (tabs, active) = (mirror.tabs.clone(), mirror.active);
                 state.queue.extend(ops);
-                let host = WorkspaceStore::host_of(cx, client_ws);
                 // Before the tabs are replaced, while the mirror still has the
                 // closed ones to move onto its list.
                 crate::ui::machine_mirror::MachineMirrors::note_remembered_closes(
@@ -2248,7 +2281,9 @@ fn desync(cx: &mut App, client_ws: WorkspaceId, why: &str) {
     start_prime(cx, client_ws);
 }
 
+/// `ws` as `host` keeps it, for a window to put on screen.
 pub(crate) fn session_from_tree(
+    host: HostId,
     ws: &tty7_core::core::machine::Workspace,
     panes: &[PaneRecord],
 ) -> Session {
@@ -2262,7 +2297,7 @@ pub(crate) fn session_from_tree(
             tree_id: Some(tab.id),
             group: tab.group,
             last_auto: tab.last_auto.clone(),
-            pane: session_pane_from_node(&tab.root, panes),
+            pane: session_pane_from_node(host, &tab.root, panes),
             hibernated: tab.hibernated,
             asleep_view: tab.hibernated.then_some(view),
         })
@@ -2274,14 +2309,16 @@ pub(crate) fn session_from_tree(
     Session { active, tabs }
 }
 
-fn session_pane_from_node(node: &PaneNode, panes: &[PaneRecord]) -> SessionPane {
+fn session_pane_from_node(host: HostId, node: &PaneNode, panes: &[PaneRecord]) -> SessionPane {
     match node {
         PaneNode::Leaf { pane } => {
             let record = panes.iter().find(|p| p.id == *pane);
-            let (cwd, ssh_spec, agent, shell) = match record {
+            let (cwd, ssh, agent, shell) = match record {
                 Some(r) => (
                     r.cwd.clone().map(std::path::PathBuf::from),
-                    r.ssh_spec.clone(),
+                    r.ssh_spec
+                        .clone()
+                        .map(|spec| SshPane::from_record(host, spec)),
                     r.agent.clone(),
                     r.shell.clone(),
                 ),
@@ -2305,7 +2342,7 @@ fn session_pane_from_node(node: &PaneNode, panes: &[PaneRecord]) -> SessionPane 
                 // what to show, never the judge of what to destroy.
                 pane_id: Some(*pane),
                 shell,
-                ssh_spec,
+                ssh,
                 agent: agent.as_ref().map(|a| a.agent),
                 agent_session_id: agent.as_ref().and_then(|a| a.session_id.clone()),
                 agent_launch_argv: agent.as_ref().and_then(|a| a.launch_argv.clone()),
@@ -2317,8 +2354,8 @@ fn session_pane_from_node(node: &PaneNode, panes: &[PaneRecord]) -> SessionPane 
                 TreeAxis::Vertical => crate::core::session::SessionAxis::Vertical,
             },
             ratio: *ratio,
-            a: Box::new(session_pane_from_node(a, panes)),
-            b: Box::new(session_pane_from_node(b, panes)),
+            a: Box::new(session_pane_from_node(host, a, panes)),
+            b: Box::new(session_pane_from_node(host, b, panes)),
         },
     }
 }
@@ -2618,7 +2655,7 @@ fn hydrate_with(cx: &mut App, client_ws: WorkspaceId, adopt: Adopt, showing: Vec
         });
         let outcome = cx
             .background_executor()
-            .spawn(async move { pull_workspace(&client, machine_ws, chosen) })
+            .spawn(async move { pull_workspace(host, &client, machine_ws, chosen) })
             .await;
         cx.update(|cx| finish_hydration(cx, client_ws, epoch, adopt, outcome));
     })
@@ -2761,13 +2798,14 @@ fn arm_rehydrate_retry(cx: &mut App, client_ws: WorkspaceId, epoch: u64, attempt
 }
 
 fn pull_workspace(
+    host: HostId,
     client: &ControlClient,
     machine_ws: WorkspaceId,
     chosen: Option<String>,
 ) -> io::Result<(Machine, WsMirror, Session, Arrival)> {
     // The workspace was on the machine before this pull touched it: adopted,
     // whatever name anyone has parked for it.
-    let mut machine = match layout_of(machine_get(client)?, machine_ws) {
+    let mut machine = match layout_of(host, machine_get(client)?, machine_ws) {
         Ok((machine, mirror, session)) => {
             return Ok((machine, mirror, session, Arrival::Adopted));
         }
@@ -2832,7 +2870,7 @@ fn pull_workspace(
             // race #618 came from — the winner rolled a codename before the
             // user had finished typing — and the typed name is owed against it.
             match machine_get(client) {
-                Ok(machine) => layout_of(machine, machine_ws)
+                Ok(machine) => layout_of(host, machine, machine_ws)
                     .map(|(machine, mirror, session)| (machine, mirror, session, Arrival::Created))
                     .map_err(|_| refused),
                 Err(_) => Err(refused),
@@ -2851,6 +2889,7 @@ fn machine_get(client: &ControlClient) -> io::Result<Machine> {
 /// This workspace's layout as `machine` has it, or the tree handed back
 /// untouched when the machine does not hold the workspace at all.
 fn layout_of(
+    host: HostId,
     machine: Machine,
     machine_ws: WorkspaceId,
 ) -> Result<(Machine, WsMirror, Session), Machine> {
@@ -2863,7 +2902,7 @@ fn layout_of(
         groups: ws.groups.clone(),
         agent_sessions: ws.agent_sessions.clone(),
     };
-    let session = session_from_tree(ws, &machine.panes);
+    let session = session_from_tree(host, ws, &machine.panes);
     Ok((machine, mirror, session))
 }
 
@@ -3615,7 +3654,7 @@ impl Tty7App {
         let mut ssh_slots: Vec<PaneSlot> = Vec::new();
         for slot in self.tabs[index].pane.leaves() {
             let id = match &slot {
-                PaneSlot::Ready(view) if remote && view.read(cx).ssh_spec().is_some() => {
+                PaneSlot::Ready(view) if remote && view.read(cx).host_id().is_local() => {
                     ssh_slots.push(slot);
                     continue;
                 }
@@ -3655,8 +3694,28 @@ impl Tty7App {
                 if let Some(slot) = existing.remove(pane) {
                     return Some(Pane::Leaf(slot));
                 }
+                let workspace = self.window_workspace(cx);
+                // The machine says so in the pane's record, which a delta can be
+                // ahead of. Until it has, the pane may be an SSH pane of its own.
+                if let Some(ws) = workspace.as_ref()
+                    && crate::ui::machine_mirror::MachineMirrors::pane_is_ssh(
+                        cx,
+                        ws.target.host_id(),
+                        *pane,
+                    ) != Some(false)
+                {
+                    let slot = crate::ui::app::attach_on_machine(
+                        ws.clone(),
+                        self.workspace,
+                        *pane,
+                        self.font_size,
+                        window,
+                        cx,
+                    );
+                    return Some(Pane::Leaf(slot));
+                }
                 match crate::ui::app::new_terminal(
-                    self.window_workspace(cx),
+                    workspace,
                     Some(self.workspace),
                     self.font_size,
                     None,
@@ -3927,7 +3986,7 @@ mod tests {
             panes: vec![shell_pane, agent_pane],
         };
 
-        let st = session_tab_from_reopened(&reopened);
+        let st = session_tab_from_reopened(HostId::LOCAL, &reopened);
 
         assert_eq!(st.tree_id, Some(tab.id));
         assert_eq!(st.name.as_deref(), Some("api"));
@@ -6277,7 +6336,7 @@ mod tests {
             },
         ];
 
-        let session = session_from_tree(&ws, &panes);
+        let session = session_from_tree(HostId::LOCAL, &ws, &panes);
         assert_eq!(session.tabs.len(), 1);
         assert_eq!(session.active, 0);
         let tab = &session.tabs[0];
@@ -6360,7 +6419,7 @@ mod tests {
             ..PaneRecord::new(7)
         }];
 
-        match &session_from_tree(&ws, &panes).tabs[0].pane {
+        match &session_from_tree(HostId::LOCAL, &ws, &panes).tabs[0].pane {
             SessionPane::Leaf { pane_id, .. } => assert_eq!(
                 *pane_id,
                 Some(7),
@@ -6384,7 +6443,7 @@ mod tests {
             active_tab: Some(TabId::new()),
             ..Default::default()
         };
-        assert_eq!(session_from_tree(&ws, &[]).active, 0);
+        assert_eq!(session_from_tree(HostId::LOCAL, &ws, &[]).active, 0);
     }
 
     #[test]
@@ -6546,7 +6605,7 @@ mod tests {
             cwd: Some(std::path::PathBuf::from(cwd)),
             pane_id: Some(pane),
             shell: None,
-            ssh_spec: None,
+            ssh: None,
             agent: Some(crate::core::cli_agent::CLIAgent::Claude),
             agent_session_id: Some(format!("sess-{pane}")),
             agent_launch_argv: None,
@@ -6584,7 +6643,7 @@ mod tests {
                 cwd: None,
                 pane_id: None,
                 shell: None,
-                ssh_spec: None,
+                ssh: None,
                 agent: None,
                 agent_session_id: None,
                 agent_launch_argv: None,
@@ -6638,7 +6697,7 @@ mod tests {
             },
         ];
 
-        let session = session_from_tree(&ws, &panes);
+        let session = session_from_tree(HostId::LOCAL, &ws, &panes);
         assert!(!session.tabs[0].hibernated);
         assert!(session.tabs[0].asleep_view.is_none());
         let tab = &session.tabs[1];

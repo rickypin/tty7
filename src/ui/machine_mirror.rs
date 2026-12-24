@@ -318,6 +318,16 @@ impl MachineMirrors {
         });
     }
 
+    /// Whether `host`'s tree has pane `pane` down as an SSH pane, or `None` when
+    /// it has no record of the pane here.
+    pub fn pane_is_ssh(cx: &App, host: HostId, pane: u64) -> Option<bool> {
+        let record = Self::machine(cx, host)?
+            .panes
+            .iter()
+            .find(|p| p.id == pane)?;
+        Some(record.ssh_spec.is_some())
+    }
+
     /// Records for the panes this window itself seeded into the machine.
     ///
     /// A window is left out of the deltas its own ops raise, and `TabCreated`

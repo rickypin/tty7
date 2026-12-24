@@ -199,7 +199,10 @@ impl Tty7App {
     ) -> Option<AnyElement> {
         let view = leaf.read(cx);
         view.ssh_phase()?;
-        if !view.ssh_disconnected() {
+        let elsewhere = view
+            .ssh_ended_on_its_machine()
+            .then(|| self.remote_machine_label(cx));
+        if !view.ssh_disconnected() && elsewhere.is_none() {
             return None;
         }
         let host = view
@@ -262,21 +265,32 @@ impl Tty7App {
             // the user had rebound Reconnect to something else. Ask the keymap,
             // and say nothing at all when the action carries no binding.
             .children(
-                crate::ui::home::key_hint("RestartSshSession", cx)
+                elsewhere
+                    .is_none()
+                    .then(|| crate::ui::home::key_hint("RestartSshSession", cx))
+                    .flatten()
                     .map(|keys| div().child(format!("· {keys}"))),
             )
-            .child(
+            .child(match elsewhere {
+                // The machine's connection is the machine's to make.
+                Some(machine) => div()
+                    .child(t_fmt(
+                        L10nKey::SshReconnectOnMachine,
+                        &[("machine", &machine)],
+                    ))
+                    .into_any_element(),
                 // The strip's one action, as v4's primary: inverted neutral on
                 // the popover fill the pill floats on. The red is the edge
                 // and the reason; the button does not repeat it.
-                Button::new("ssh-reconnect")
+                None => Button::new("ssh-reconnect")
                     .label(crate::ui::i18n::t(crate::ui::i18n::L10nKey::Reconnect))
                     .custom(crate::ui::theme::inverted_button(theme_popover, cx))
                     .small()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.restart_ssh_session(window, cx)),
-                    ),
-            )
+                    )
+                    .into_any_element(),
+            })
             .children(profile.map(|id| {
                 Button::new("ssh-edit-profile")
                     .label(crate::ui::i18n::t(crate::ui::i18n::L10nKey::SshEditProfile))
