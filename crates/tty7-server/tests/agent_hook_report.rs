@@ -7,7 +7,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tty7_core::client::{PaneClient, PaneSession};
-use tty7_core::core::cli_agent::{AgentStatus, CLIAgent};
+use tty7_core::core::cli_agent::AgentStatus;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use tty7_core::core::cli_agent::CLIAgent;
 use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
@@ -214,6 +216,7 @@ echo hook_ran; exec cat"#,
 /// Types at the pane until the daemon says that `agent` runs in it: it looks
 /// at what is in front only when the pane prints something, and the terminal
 /// prints what is typed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn until_it_runs(session: &mut PaneSession, seen: &mut Seen, agent: CLIAgent) {
     let known = format!("{:?}", DaemonMsg::Agent(Some(agent)));
     let deadline = Instant::now() + READY_WITHIN;
@@ -235,6 +238,7 @@ fn until_it_runs(session: &mut PaneSession, seen: &mut Seen, agent: CLIAgent) {
 /// runs in. It was looked for by session and directory instead, and with no
 /// match went to the one Codex pane there was: a review Claude had Codex do in
 /// one project moved the Codex of another project into it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_codex_exec_in_one_pane_says_nothing_about_the_codex_in_another() {
     let daemon = Daemon::start();

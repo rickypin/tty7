@@ -986,16 +986,14 @@ pub(crate) fn runs_a_shell(argv: &[String]) -> bool {
 /// own process instead of in the app-server every interactive Codex shares.
 ///
 /// A word of the same spelling that is not the subcommand (`codex -p review`)
-/// is taken for one. That is harmless: such a Codex runs its hooks in the
-/// app-server, whose command line is the one asked about, or else in the pane
-/// it is in.
+/// is taken for one. That is harmless for an interactive Codex, which runs its
+/// hooks in the app-server or else in the pane it is in. The app-server itself
+/// is never taken for one of these, whatever other words it was started with.
 pub(crate) fn is_self_contained_codex(argv: &[String], custom: &HashMap<String, String>) -> bool {
+    let words = || argv.iter().skip(1).take_while(|arg| *arg != "--");
     CLIAgent::detect_from_argv_with(argv, custom) == Some(CLIAgent::Codex)
-        && argv
-            .iter()
-            .skip(1)
-            .take_while(|arg| *arg != "--")
-            .any(|arg| matches!(arg.as_str(), "exec" | "e" | "review" | "mcp-server"))
+        && !words().any(|arg| arg == "app-server")
+        && words().any(|arg| matches!(arg.as_str(), "exec" | "e" | "review" | "mcp-server"))
 }
 
 /// The program a launch command line runs: its first word that is not an
@@ -1953,6 +1951,8 @@ mod tests {
         }
         for line in [
             "/opt/codex/bin/codex app-server --listen unix://",
+            "codex -C review app-server --listen unix://",
+            "codex app-server -c profile=x review",
             "codex",
             "codex --yolo resume s-1",
             "codex -- exec",
