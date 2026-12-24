@@ -1291,6 +1291,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileDropMaybeAside => {
             "No answer came back. What was there may now be named \"{name}\" in the same folder."
         }
+        L10nKey::FileDropMaybeLeft => "\"{name}\" may be left in the same folder.",
         L10nKey::FileDropUnknown => "Not known whether {name} was copied",
         L10nKey::FileDropUnknownMany => {
             "Not known whether {name} was copied, and {n} more may not have been"

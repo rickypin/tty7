@@ -814,13 +814,15 @@ impl Drop for RemoteWatch {
     }
 }
 
-/// How the keepalive goes about it; a test cannot wait for the real times.
+/// How the keepalive goes about it; a test cannot wait for the real times, nor
+/// have the system refuse a thread.
 struct Keepalive {
     tick: Duration,
     ping_after: Duration,
     ping_every: Duration,
     ping_deadline: Duration,
     dead_after: Duration,
+    start_ping: fn(Arc<ControlClient>, Duration) -> io::Result<std::thread::JoinHandle<()>>,
 }
 
 impl Default for Keepalive {
@@ -831,8 +833,25 @@ impl Default for Keepalive {
             ping_every: KEEPALIVE_PING_INTERVAL,
             ping_deadline: ControlRequest::Ping.deadline(),
             dead_after: KEEPALIVE_DEAD_AFTER,
+            start_ping,
         }
     }
+}
+
+/// On a thread of its own: a link that has stopped may not take the ping
+/// either, and it is the keepalive's thread that ends it.
+fn start_ping(
+    client: Arc<ControlClient>,
+    deadline: Duration,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tty7-control-ping".into())
+        .spawn(move || {
+            let ping = ControlRequest::Ping;
+            if let Err(e) = client.call_with_deadline(ping, &[], deadline) {
+                log::debug!("control keepalive ping failed: {e}");
+            }
+        })
 }
 
 fn spawn_keepalive(client: Weak<ControlClient>, times: Keepalive) {
@@ -859,19 +878,16 @@ fn spawn_keepalive(client: Weak<ControlClient>, times: Keepalive) {
                     && last_ping.elapsed() >= times.ping_every
                     && ping.as_ref().is_none_or(|ping| ping.is_finished())
                 {
-                    last_ping = Instant::now();
-                    // On a thread of its own: a link that has stopped may not
-                    // take the ping either, and it is this one that ends it.
-                    let deadline = times.ping_deadline;
-                    ping = std::thread::Builder::new()
-                        .name("tty7-control-ping".into())
-                        .spawn(move || {
-                            let ping = ControlRequest::Ping;
-                            if let Err(e) = client.call_with_deadline(ping, &[], deadline) {
-                                log::debug!("control keepalive ping failed: {e}");
-                            }
-                        })
-                        .ok();
+                    match (times.start_ping)(client, times.ping_deadline) {
+                        Ok(started) => {
+                            last_ping = Instant::now();
+                            ping = Some(started);
+                        }
+                        // Tried again at the next tick: by the time the next
+                        // ping is due, the link would count as dead without
+                        // having been asked.
+                        Err(e) => log::warn!("control keepalive could not ping: {e}"),
+                    }
                 }
             }
         });
@@ -2246,12 +2262,21 @@ mod tests {
                 ping_every: DEAD_AFTER / 3,
                 ping_deadline: DEAD_AFTER / 9,
                 dead_after: DEAD_AFTER,
+                start_ping,
             }
         }
 
         /// A client with a keepalive, its writes made by `writer`, and a peer
         /// that has said hello and is then `serve`.
         fn kept_alive<W: Write + Send + 'static>(
+            writer: impl FnOnce(TcpStream) -> W,
+            serve: impl FnOnce(TcpStream) + Send + 'static,
+        ) -> Arc<ControlClient> {
+            kept_alive_by(quick(), writer, serve)
+        }
+
+        fn kept_alive_by<W: Write + Send + 'static>(
+            times: Keepalive,
             writer: impl FnOnce(TcpStream) -> W,
             serve: impl FnOnce(TcpStream) + Send + 'static,
         ) -> Arc<ControlClient> {
@@ -2274,7 +2299,7 @@ mod tests {
             )
             .unwrap();
             let client = Arc::new(client);
-            spawn_keepalive(Arc::downgrade(&client), quick());
+            spawn_keepalive(Arc::downgrade(&client), times);
             client
         }
 
@@ -2306,15 +2331,19 @@ mod tests {
             wire
         }
 
-        /// `wire` a piece at a time, over `time` or longer.
-        fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) {
+        /// `wire` a piece at a time, over `time` or longer. Says when the last
+        /// piece was about to go.
+        fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) -> Instant {
             let pieces = (time.as_millis() / PAUSE.as_millis()) as usize;
+            let mut last = Instant::now();
             for piece in wire.chunks(wire.len().div_ceil(pieces)) {
+                last = Instant::now();
                 if sock.write_all(piece).is_err() {
-                    return;
+                    break;
                 }
                 thread::sleep(PAUSE);
             }
+            last
         }
 
         /// Reads whatever comes, answers nothing, and keeps the link open.
@@ -2351,15 +2380,57 @@ mod tests {
                 |sock| sock,
                 move |mut sock| {
                     let wire = big_answer(&mut sock);
-                    trickle(&mut sock, &wire[..wire.len() / 2], DEAD_AFTER * 2);
-                    stopped.send(Instant::now()).unwrap();
+                    let last = trickle(&mut sock, &wire[..wire.len() / 2], DEAD_AFTER * 2);
+                    stopped.send(last).unwrap();
                     say_nothing(sock);
                 },
             );
             let err = client.call_full(read_big(), &[]).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
             let took = stopped_at.recv().unwrap().elapsed();
-            assert!(took + PAUSE * 2 >= DEAD_AFTER, "dead after {took:?}");
+            assert!(
+                took >= DEAD_AFTER && took < DEAD_AFTER * 10,
+                "dead after {took:?}"
+            );
+        }
+
+        #[test]
+        fn a_link_is_not_dead_for_a_ping_that_could_not_be_started() {
+            // Every other time, so that one that is put off is not in time.
+            fn half_the_time(
+                client: Arc<ControlClient>,
+                deadline: Duration,
+            ) -> io::Result<thread::JoinHandle<()>> {
+                static TRIES: AtomicUsize = AtomicUsize::new(0);
+                match TRIES.fetch_add(1, Ordering::Relaxed) % 2 {
+                    0 => Err(io::ErrorKind::WouldBlock.into()),
+                    _ => start_ping(client, deadline),
+                }
+            }
+            // With more time for the answer than the others need for theirs.
+            let times = Keepalive {
+                start_ping: half_the_time,
+                ping_after: DEAD_AFTER,
+                ping_every: DEAD_AFTER,
+                dead_after: DEAD_AFTER * 2,
+                ..quick()
+            };
+            let client = kept_alive_by(
+                times,
+                |sock| sock,
+                |mut sock| {
+                    while let Ok(ControlClientMsg::Request { req_id, .. }) =
+                        ControlClientMsg::read(&mut sock)
+                    {
+                        let reply = ControlReply::Ok(ReplyOk::Pong);
+                        ControlServerMsg::Response { req_id, reply }
+                            .encode(&mut sock)
+                            .unwrap();
+                    }
+                },
+            );
+            thread::sleep(DEAD_AFTER * 3);
+            assert!(client.is_connected(), "never asked");
         }
 
         #[test]

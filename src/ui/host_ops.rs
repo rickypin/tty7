@@ -222,8 +222,7 @@ pub(crate) mod said {
         SAID.with_borrow_mut(|said| said.push((title.to_string(), body.to_string())));
     }
 
-    /// Title and body of each since it was last asked, the body only of one
-    /// that says that it is not known how a change ended.
+    /// Title and body of each since it was last asked.
     pub(crate) fn take() -> Vec<(String, String)> {
         SAID.take()
     }
@@ -319,7 +318,7 @@ impl HostOps {
             cx,
         );
         #[cfg(test)]
-        said::note(context, "");
+        said::note(context, &explain_io(err));
     }
 
     /// For a change to files that was sent and not answered: it did not fail,

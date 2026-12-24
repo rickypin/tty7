@@ -1405,6 +1405,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropMaybeAside => {
             "Ответ не пришёл. Прежний объект, возможно, теперь называется «{name}» и находится в той же папке."
         }
+        L10nKey::FileDropMaybeLeft => "В той же папке мог остаться объект «{name}».",
         L10nKey::FileDropUnknown => "Неизвестно, скопирован ли объект {name}",
         L10nKey::FileDropUnknownMany => {
             "Неизвестно, скопирован ли объект {name}; ещё {n} могли не скопироваться"

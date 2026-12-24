@@ -125,7 +125,9 @@ pub(crate) struct OpenFile {
     sftp: Option<sftp_route::SftpOrigin>,
     pub(crate) input: Entity<InputState>,
     pub(crate) dirty: bool,
-    saved: Fingerprint,
+    /// What the file on disk holds, or `None` once a save got no answer: it can
+    /// be what was there before, or what was to be written.
+    saved: Option<Fingerprint>,
     /// How the bytes on disk are encoded, so a save writes them back the same
     /// way — a CRLF file stays CRLF, a GB18030 file stays GB18030.
     format: TextFormat,
@@ -185,7 +187,8 @@ impl OpenFile {
     /// last edit the input reported, and it does not report the text an input
     /// method is still composing.
     fn is_unsaved(&self, cx: &gpui::App) -> bool {
-        self.format != self.saved_format || !self.saved.matches(self.input.read(cx).text())
+        let text = self.input.read(cx).text();
+        self.format != self.saved_format || !self.saved.is_some_and(|saved| saved.matches(text))
     }
 
     /// The disk was just seen to hold another version than this buffer's. A
@@ -1407,7 +1410,7 @@ impl Tty7App {
                 cfg.editor_markdown_preview && language == "markdown",
             )
         };
-        let saved = Fingerprint::of_str(&text);
+        let saved = Some(Fingerprint::of_str(&text));
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .code_editor(language)
@@ -1874,6 +1877,8 @@ impl Tty7App {
         let target = f.path.clone();
         let host_id = host.id();
         let seq = f.save_seq;
+        // Not asked for afterwards: a Save As can give it another meanwhile.
+        let name = f.label();
         let saved_in = target.parent().map(Path::to_path_buf);
         HostOps::run_in(
             host,
@@ -1898,7 +1903,7 @@ impl Tty7App {
                 match outcome {
                     SaveOutcome::Saved(mtime) => {
                         f.disk_mtime = mtime;
-                        f.saved = written;
+                        f.saved = Some(written);
                         f.saved_format = format;
                         f.conflict = None;
                         app.editor_note_edit(id, cx);
@@ -1928,12 +1933,14 @@ impl Tty7App {
                         app.editor_saves_failed(id);
                         app.editor_ask_overwrite(id, window, cx);
                     }
-                    // The buffer stays as it is, and so does what it takes the
-                    // disk to hold: if this was written after all, the next
+                    // The buffer stays as it is, and so does the time it takes
+                    // the file to have: if this was written after all, the next
                     // save or the watcher finds a change there and asks.
                     SaveOutcome::Failed(e) if Unanswered::is(&e) => {
                         f.save_then_close = false;
-                        let title = t_fmt(L10nKey::EditorSaveUnknown, &[("name", &f.label())]);
+                        f.saved = None;
+                        app.editor_note_edit(id, cx);
+                        let title = t_fmt(L10nKey::EditorSaveUnknown, &[("name", &name)]);
                         let body = t(L10nKey::EditorSaveUnknownBody);
                         HostOps::notify_unknown(window, cx, &title, body);
                         app.editor_saves_failed(id);
@@ -1943,7 +1950,7 @@ impl Tty7App {
                         // "Save failed" did not say which file, and with more
                         // than one editor tab open that is the first thing you
                         // need to know.
-                        let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &f.label())]);
+                        let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &name)]);
                         HostOps::notify_err(window, cx, &context, &e);
                         app.editor_saves_failed(id);
                     }
@@ -3178,7 +3185,7 @@ impl Tty7App {
                 }
                 f.disk_mtime = mtime;
                 f.conflict = None;
-                f.saved = Fingerprint::of_str(&decoded.text);
+                f.saved = Some(Fingerprint::of_str(&decoded.text));
                 f.format = decoded.format;
                 f.saved_format = decoded.format;
                 let input = f.input.clone();
@@ -5119,21 +5126,25 @@ mod deleted_file_gpui_tests {
 mod unanswered_save_gpui_tests {
     use std::time::{Duration, Instant};
 
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::ui::app::quit_gpui_tests::{launch, open_window};
     use crate::ui::host_ops::said;
     use crate::ui::mute_host::{MuteHost, Silent};
 
-    #[gpui::test]
-    fn a_save_that_got_no_answer_is_neither_saved_nor_failed(cx: &mut TestAppContext) {
-        launch(cx, false);
-        for (silent, one_file) in [
-            (Silent::Made, true),
-            (Silent::NotMade, true),
-            (Silent::Made, false),
-        ] {
+    /// `notes.txt`, holding "old", open on a machine that leaves the first
+    /// write without an answer.
+    struct Saving {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        path: PathBuf,
+        id: BufferId,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Saving {
+        fn new(cx: &mut TestAppContext, silent: Silent) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = std::fs::canonicalize(dir.path()).unwrap().join("notes.txt");
             std::fs::write(&path, "old\n").unwrap();
@@ -5150,42 +5161,151 @@ mod unanswered_save_gpui_tests {
                 panic!("the file opens")
             };
             let id = app.update_in(&mut vcx, |app, window, cx| {
-                let id = app.editor_install(machine.clone(), loaded, tab, true, window, cx);
-                let input = app.buffer(id).unwrap().input.clone();
-                replace_buffer_text(&input, "mine\n", window, cx);
-                app.editor_note_edit(id, cx);
-                // A close waits for it.
-                if one_file {
-                    app.editor_close_file(0, window, cx);
-                } else {
-                    let then = AfterUnsaved::CloseFiles(tab, vec![id]);
-                    assert!(app.editor_guard_unsaved(vec![id], then, window, cx));
-                }
-                id
+                app.editor_install(machine, loaded, tab, true, window, cx)
             });
-            vcx.simulate_prompt_answer(t(L10nKey::Save));
+            Saving {
+                app,
+                vcx,
+                path,
+                id,
+                _dir: dir,
+            }
+        }
 
+        fn update(&mut self, act: impl FnOnce(&mut Tty7App, &mut Window, &mut Context<Tty7App>)) {
+            self.app.update_in(&mut self.vcx, act);
+        }
+
+        fn write(&mut self, text: &str) {
+            let id = self.id;
+            self.update(|app, window, cx| {
+                let input = app.buffer(id).unwrap().input.clone();
+                replace_buffer_text(&input, text, window, cx);
+                app.editor_note_edit(id, cx);
+            });
+        }
+
+        /// What was said once the save was over.
+        fn told(&mut self) -> String {
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut told = said::take();
             while told.is_empty() {
                 assert!(Instant::now() < deadline, "nothing was said");
                 std::thread::sleep(Duration::from_millis(5));
-                vcx.run_until_parked();
+                self.vcx.run_until_parked();
                 told = said::take();
             }
             let [(title, body)] = &told[..] else {
                 panic!("{told:?}")
             };
-            assert_eq!(title, "Not known whether notes.txt was saved");
-            assert!(body.contains("Your text is still here."), "{body}");
-            app.read_with(&vcx, |app, cx| {
+            let unknown = title.starts_with("Not known");
+            assert_eq!(body.contains("Your text is still here."), unknown, "{body}");
+            title.clone()
+        }
+
+        fn assert_a_close_asks(&mut self) {
+            let id = self.id;
+            assert!(!self.vcx.has_pending_prompt());
+            self.update(|app, window, cx| app.editor_close_buffer(id, window, cx));
+            assert!(self.vcx.has_pending_prompt(), "closed without a word");
+            self.vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+            self.vcx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_save_that_got_no_answer_is_neither_saved_nor_failed(cx: &mut TestAppContext) {
+        launch(cx, false);
+        for (silent, one_file) in [
+            (Silent::Made, true),
+            (Silent::NotMade, true),
+            (Silent::Made, false),
+        ] {
+            let mut saving = Saving::new(cx, silent);
+            let id = saving.id;
+            saving.write("mine\n");
+            // A close waits for it.
+            saving.update(|app, window, cx| {
+                if one_file {
+                    app.editor_close_file(0, window, cx);
+                } else {
+                    let tab = app.tabs[0].tree_id.get();
+                    let then = AfterUnsaved::CloseFiles(tab, vec![id]);
+                    assert!(app.editor_guard_unsaved(vec![id], then, window, cx));
+                }
+            });
+            saving.vcx.simulate_prompt_answer(t(L10nKey::Save));
+            assert_eq!(saving.told(), "Not known whether notes.txt was saved");
+            saving.app.read_with(&saving.vcx, |app, cx| {
                 let f = app.buffer(id).expect("not closed");
                 assert!(f.dirty && !f.saving);
                 assert_eq!(f.input.read(cx).text().to_string(), "mine\n");
                 assert!(!f.save_then_close && app.editor.waiters.is_empty());
             });
-            let held = std::fs::read_to_string(&path).unwrap();
+            let held = std::fs::read_to_string(&saving.path).unwrap();
             assert_eq!(held == "mine\n", silent == Silent::Made);
+            saving.assert_a_close_asks();
+        }
+    }
+
+    /// What was on disk before may no longer be, so the text that was is as
+    /// unsaved as any other, until a save is answered.
+    #[gpui::test]
+    fn a_text_put_back_during_a_save_that_got_no_answer_is_unsaved(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let mut saving = Saving::new(cx, Silent::Made);
+        let id = saving.id;
+        saving.write("mine\n");
+        saving.update(|app, window, cx| app.editor_save_file(id, false, false, window, cx));
+        saving.write("old\n");
+        assert_eq!(saving.told(), "Not known whether notes.txt was saved");
+        assert_eq!(std::fs::read_to_string(&saving.path).unwrap(), "mine\n");
+        saving.assert_a_close_asks();
+        // Nor does an edit there and back make it anything else.
+        saving.write("older\n");
+        saving.write("old\n");
+        saving.assert_a_close_asks();
+
+        saving.update(|app, window, cx| app.editor_save_file(id, false, true, window, cx));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while saving
+            .app
+            .read_with(&saving.vcx, |app, _| app.buffer(id).unwrap().dirty)
+        {
+            assert!(Instant::now() < deadline, "never saved");
+            std::thread::sleep(Duration::from_millis(5));
+            saving.vcx.run_until_parked();
+        }
+        assert_eq!(std::fs::read_to_string(&saving.path).unwrap(), "old\n");
+    }
+
+    #[gpui::test]
+    fn a_new_name_that_got_no_answer_leaves_an_unchanged_text_unsaved(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let mut saving = Saving::new(cx, Silent::NotMade);
+        let (id, other) = (saving.id, saving.path.with_file_name("other.txt"));
+        let to = other.clone();
+        saving.update(|app, window, cx| app.editor_save_to(id, to, false, window, cx));
+        assert_eq!(saving.told(), "Not known whether other.txt was saved");
+        assert!(!other.exists());
+        saving.assert_a_close_asks();
+    }
+
+    #[gpui::test]
+    fn a_save_that_got_no_answer_goes_by_the_name_it_was_for(cx: &mut TestAppContext) {
+        launch(cx, false);
+        for (silent, said) in [
+            (Silent::Made, "Not known whether notes.txt was saved"),
+            (Silent::Refused, "Could not save notes.txt"),
+        ] {
+            let mut saving = Saving::new(cx, silent);
+            let (id, other) = (saving.id, saving.path.with_file_name("other.txt"));
+            saving.write("mine\n");
+            saving.update(|app, window, cx| {
+                app.editor_save_file(id, false, false, window, cx);
+                app.editor_save_to(id, other, false, window, cx);
+            });
+            assert_eq!(saving.told(), said);
         }
     }
 }

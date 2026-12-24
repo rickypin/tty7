@@ -997,6 +997,7 @@ l10n_keys! {
     FileDropFailed,
     FileDropFailedMany,
     FileDropMaybeAside,
+    FileDropMaybeLeft,
     FileDropUnknown,
     FileDropUnknownMany,
     FileDropUnknownAside,

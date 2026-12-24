@@ -1200,6 +1200,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropFailed => "无法复制 {name}",
         L10nKey::FileDropFailedMany => "无法复制 {name}，另有 {n} 个也失败了",
         L10nKey::FileDropMaybeAside => "没有收到回复。原有项目可能已在同一目录下重命名为“{name}”。",
+        L10nKey::FileDropMaybeLeft => "同一目录下可能留有“{name}”。",
         L10nKey::FileDropUnknown => "不确定 {name} 是否已复制",
         L10nKey::FileDropUnknownMany => "不确定 {name} 是否已复制，另有 {n} 个可能也没有复制",
         L10nKey::FileDropUnknownAside => {

@@ -56,9 +56,24 @@ pub(crate) struct DropReport {
     /// Copies nobody can say were made or not, with what there is to say: the
     /// machine was asked for them and gave no answer.
     pub unknown: Vec<(String, String)>,
+    /// A sentence for each name in the directory that something may be left
+    /// under which nobody would know to look for.
+    pub left: Vec<String>,
 }
 
 impl DropReport {
+    /// What there is to say when `first` is said of one of the copies: that,
+    /// and what the others may have left behind.
+    pub(crate) fn told(&self, first: String) -> String {
+        let mut told = vec![first];
+        for left in &self.left {
+            if !told.contains(left) {
+                told.push(left.clone());
+            }
+        }
+        told.join("\n")
+    }
+
     /// Whether the directory can look other than it did.
     pub(crate) fn may_have_written(&self) -> bool {
         !(self.copied.is_empty() && self.errors.is_empty() && self.unknown.is_empty())
@@ -84,10 +99,11 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// The error of a copy that stopped part of the way. Whether the step it
-/// stopped at was made does not matter then: not all of it is there.
-fn stopped(e: io::Error) -> io::Error {
-    match Unanswered::is(&e) {
+/// The error of a copy that stopped at a step, with `more` to come after it or
+/// not. If there was more, it does not matter whether that step was made: not
+/// all of the copy is there.
+fn stopped(e: io::Error, more: bool) -> io::Error {
+    match more && Unanswered::is(&e) {
         true => e.kind().into(),
         false => e,
     }
@@ -169,7 +185,7 @@ pub(crate) fn copy_into_dir(
         // copy lands beside it instead, and only takes its place once it is
         // whole.
         let done = match host.exists(&dest) {
-            true => copy_over(host, &src, dir, &dest, &name),
+            true => copy_over(host, &src, dir, &dest, &name, &mut report.left),
             false => copy_tree(host, &src, &dest, 0).map_err(|e| match Unanswered::is(&e) {
                 true => Failure::NotKnown(t(L10nKey::ChangeUnknownBody).to_string()),
                 false => Failure::NotDone(e),
@@ -197,42 +213,66 @@ pub(crate) fn copy_into_dir(
 ///
 /// A rename that gets no answer may still happen, after anything that is done
 /// about it here. So nothing is, and the panel is told the names.
+///
+/// What may be left beside `dest` when this is over goes into `left`.
 fn copy_over(
     host: &dyn Host,
     src: &Path,
     dir: &Path,
     dest: &Path,
     name: &str,
+    left: &mut Vec<String>,
 ) -> Result<(), Failure> {
     let (staged, staged_name) = free_name_beside(host, dir, "partial", name)?;
+    let maybe_left = |name: &str| t_fmt(L10nKey::FileDropMaybeLeft, &[("name", name)]);
+    // `late` if it can still be written after it was cleared away.
+    let clear_staged = |left: &mut Vec<String>, late: bool| {
+        let gone = match host.remove(&staged, true) {
+            Ok(()) => true,
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        };
+        if late || !gone {
+            left.push(maybe_left(&staged_name));
+        }
+    };
     if let Err(e) = copy_tree(host, src, &staged, 0) {
-        let _ = host.remove(&staged, true);
-        return Err(stopped(e).into());
+        // By its kind, since `stopped` takes the mark away.
+        let late = matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+        );
+        clear_staged(left, late);
+        return Err(stopped(e, true).into());
     }
     let (aside, aside_name) = match free_name_beside(host, dir, "replaced", name) {
         Ok(aside) => aside,
         Err(e) => {
-            let _ = host.remove(&staged, true);
+            clear_staged(left, false);
             return Err(e.into());
         }
     };
-    let maybe_aside =
-        || io::Error::other(t_fmt(L10nKey::FileDropMaybeAside, &[("name", &aside_name)]));
+    let maybe_aside = |left: &mut Vec<String>| {
+        let what = t_fmt(L10nKey::FileDropMaybeAside, &[("name", &aside_name)]);
+        left.push(what.clone());
+        Failure::NotDone(io::Error::other(what))
+    };
     if let Err(e) = host.rename(dest, &aside) {
-        let _ = host.remove(&staged, true);
+        clear_staged(left, false);
         return Err(match Unanswered::is(&e) {
-            true => maybe_aside().into(),
+            true => maybe_aside(left),
             false => e.into(),
         });
     }
     if let Err(e) = host.rename(&staged, dest) {
         if Unanswered::is(&e) {
-            return Err(Failure::NotKnown(t_fmt(
+            let what = t_fmt(
                 L10nKey::FileDropUnknownAside,
                 &[("name", &aside_name), ("staged", &staged_name)],
-            )));
+            );
+            left.push(what.clone());
+            return Err(Failure::NotKnown(what));
         }
-        let _ = host.remove(&staged, true);
+        clear_staged(left, false);
         if let Err(back) = host.rename(&aside, dest) {
             // Both renames are one control round trip each on a remote host, so
             // a link that drops between them lands here. Nothing is lost, but
@@ -244,13 +284,11 @@ fn copy_over(
                 aside.display()
             );
             if Unanswered::is(&back) {
-                return Err(maybe_aside().into());
+                return Err(maybe_aside(left));
             }
-            return Err(io::Error::other(t_fmt(
-                L10nKey::FileDropLeftAside,
-                &[("name", &aside_name)],
-            ))
-            .into());
+            let what = t_fmt(L10nKey::FileDropLeftAside, &[("name", &aside_name)]);
+            left.push(what.clone());
+            return Err(io::Error::other(what).into());
         }
         return Err(e.into());
     }
@@ -261,6 +299,7 @@ fn copy_over(
             "{} outlived the copy that replaced it: {e}",
             aside.display()
         );
+        left.push(maybe_left(&aside_name));
     }
     Ok(())
 }
@@ -307,8 +346,10 @@ fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Resu
         regular_file::refuse_special(src, &meta)?;
         return copy_file(host, src, dest, meta.len());
     }
-    host.create_dir(dest, true).map_err(stopped)?;
-    for entry in std::fs::read_dir(src)? {
+    let made = host.create_dir(dest, true);
+    let mut left = std::fs::read_dir(src)?.peekable();
+    made.map_err(|e| stopped(e, left.peek().is_some()))?;
+    while let Some(entry) = left.next() {
         let entry = entry?;
         let name = entry.file_name();
         // `Host::join` builds paths out of `&str`, so a name that is not UTF-8
@@ -319,7 +360,8 @@ fn copy_tree(host: &dyn Host, src: &Path, dest: &Path, depth: usize) -> io::Resu
             true => dest.join(&name),
             false => host.join(dest, &name.to_string_lossy()),
         };
-        copy_tree(host, &entry.path(), &child, depth + 1).map_err(stopped)?;
+        copy_tree(host, &entry.path(), &child, depth + 1)
+            .map_err(|e| stopped(e, left.peek().is_some()))?;
     }
     Ok(())
 }
@@ -891,15 +933,31 @@ mod unanswered_tests {
         }
     }
 
-    /// The rest of the folder was not sent, so all of it is not there.
+    /// What a folder is dropped from: `files` by their paths in it, and the
+    /// folders those are in.
+    fn folder(drop: &Drop, files: &[&str]) {
+        let folder = drop.from.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for file in files {
+            let file = folder.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+    }
+
+    /// The rest of the folder was not sent, so all of it is not there. In which
+    /// order a folder is read is not known, and does not matter to these.
     #[test]
     fn a_folder_that_got_no_answer_half_way_was_not_copied() {
-        for (change, nth) in [("create_dir", 0), ("write", 0)] {
+        for (files, change, nth) in [
+            (&["a", "b"][..], "create_dir", 0),
+            (&["a", "b"], "write", 0),
+            // The last of its own folder, but not of all.
+            (&["sub/a", "other/b"], "write", 0),
+            (&["sub/a", "sub/b"], "create_dir", 1),
+        ] {
             let drop = Drop::new(false);
-            std::fs::create_dir(drop.from.path().join("folder")).unwrap();
-            for name in ["a", "b"] {
-                std::fs::write(drop.from.path().join("folder").join(name), name).unwrap();
-            }
+            folder(&drop, files);
             drop.machine.stay_silent(change, nth, Silent::Made);
             let report = drop.copy("folder");
             assert!(report.copied.is_empty() && report.unknown.is_empty());
@@ -909,6 +967,27 @@ mod unanswered_tests {
             assert_eq!(name, "folder");
             assert_eq!(e.kind(), io::ErrorKind::TimedOut);
             assert!(!Unanswered::is(e));
+        }
+    }
+
+    #[test]
+    fn a_folder_whose_last_step_got_no_answer_may_have_been_copied() {
+        for (files, change, nth) in [
+            (&[][..], "create_dir", 0),
+            (&["a"], "write", 0),
+            (&["a", "b"], "write", 1),
+            (&["sub/a", "sub/b"], "write", 1),
+            (&["sub/a", "other/b", "c"], "write", 2),
+        ] {
+            for silent in [Silent::Made, Silent::NotMade] {
+                let drop = Drop::new(false);
+                folder(&drop, files);
+                drop.machine.stay_silent(change, nth, silent);
+                let report = drop.copy("folder");
+                assert!(report.copied.is_empty() && report.errors.is_empty());
+                let body = t(L10nKey::ChangeUnknownBody).to_string();
+                assert_eq!(report.unknown, [("folder".to_string(), body)], "{files:?}");
+            }
         }
     }
 
@@ -922,6 +1001,50 @@ mod unanswered_tests {
         assert!(report.unknown.is_empty());
         assert!(!Unanswered::is(&report.errors[0].1));
         assert_eq!(drop.there(), ["note.txt=old"]);
+        // It can still be written, after it was cleared away.
+        assert_eq!(report.left, [maybe_left(".tty7-partial-note.txt")]);
+
+        let drop = Drop::new(true);
+        folder(&drop, &["a", "b"]);
+        std::fs::create_dir(drop.into.path().join("folder")).unwrap();
+        drop.machine.stay_silent("write", 0, Silent::Made);
+        let report = drop.copy("folder");
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.left, [maybe_left(".tty7-partial-folder")]);
+    }
+
+    fn maybe_left(name: &str) -> String {
+        t_fmt(L10nKey::FileDropMaybeLeft, &[("name", name)])
+    }
+
+    #[test]
+    fn what_could_not_be_cleared_away_is_named() {
+        let partial = maybe_left(".tty7-partial-note.txt");
+        for (change, remove, left) in [
+            // It was never made, so there is nothing to clear away.
+            ("write", None, vec![]),
+            ("write", Some(Silent::NotMade), vec![partial.clone()]),
+            ("rename", None, vec![]),
+            ("rename", Some(Silent::Refused), vec![partial]),
+        ] {
+            let drop = Drop::new(true);
+            drop.machine.stay_silent(change, 0, Silent::Refused);
+            if let Some(silent) = remove {
+                drop.machine.stay_silent("remove", 0, silent);
+            }
+            let report = drop.copy("note.txt");
+            assert_eq!(
+                report.errors[0].1.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{change}"
+            );
+            assert_eq!(report.left, left, "{change}");
+        }
+        let drop = Drop::new(true);
+        drop.machine.stay_silent("remove", 0, Silent::Refused);
+        let report = drop.copy("note.txt");
+        assert_eq!(report.copied, ["note.txt"]);
+        assert_eq!(report.left, [maybe_left(".tty7-replaced-note.txt")]);
     }
 
     #[test]
@@ -939,6 +1062,7 @@ mod unanswered_tests {
                 report.errors[0].1.to_string(),
                 t_fmt(L10nKey::FileDropMaybeAside, &named)
             );
+            assert_eq!(report.left, [report.errors[0].1.to_string()]);
             assert_eq!(drop.there(), [there]);
         }
     }
@@ -960,6 +1084,7 @@ mod unanswered_tests {
                 ("staged", ".tty7-partial-note.txt"),
             ];
             let what = t_fmt(L10nKey::FileDropUnknownAside, &named);
+            assert_eq!(report.left, [what.clone()]);
             assert_eq!(report.unknown, [("note.txt".to_string(), what)]);
             assert_eq!(drop.machine.asked(), ["write", "rename", "rename"]);
             assert_eq!(
@@ -978,16 +1103,23 @@ mod unanswered_tests {
 
     #[test]
     fn a_file_that_may_have_been_put_back_is_named() {
-        let drop = Drop::new(true);
-        drop.machine.stay_silent("rename", 1, Silent::Refused);
-        drop.machine.stay_silent("rename", 2, Silent::Made);
-        let report = drop.copy("note.txt");
-        assert!(report.unknown.is_empty());
-        let named = [("name", ".tty7-replaced-note.txt")];
-        assert_eq!(
-            report.errors[0].1.to_string(),
-            t_fmt(L10nKey::FileDropMaybeAside, &named)
-        );
-        assert_eq!(drop.there(), ["note.txt=old"]);
+        for (silent, what, there) in [
+            (Silent::Made, L10nKey::FileDropMaybeAside, "note.txt=old"),
+            (
+                Silent::Refused,
+                L10nKey::FileDropLeftAside,
+                ".tty7-replaced-note.txt=old",
+            ),
+        ] {
+            let drop = Drop::new(true);
+            drop.machine.stay_silent("rename", 1, Silent::Refused);
+            drop.machine.stay_silent("rename", 2, silent);
+            let report = drop.copy("note.txt");
+            assert!(report.unknown.is_empty());
+            let what = t_fmt(what, &[("name", ".tty7-replaced-note.txt")]);
+            assert_eq!(report.errors[0].1.to_string(), what);
+            assert_eq!(report.left, [what]);
+            assert_eq!(drop.there(), [there]);
+        }
     }
 }

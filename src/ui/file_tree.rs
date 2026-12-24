@@ -1897,7 +1897,7 @@ impl Tty7App {
                             &[("name", name), ("n", &(n - 1).to_string())],
                         ),
                     };
-                    HostOps::notify_unknown(window, cx, &title, what);
+                    HostOps::notify_unknown(window, cx, &title, &report.told(what.clone()));
                 } else if let Some((name, e)) = report.errors.first() {
                     // One notification for the drop, not one per file: a folder
                     // of unreadable files would otherwise bury the screen.
@@ -1908,7 +1908,9 @@ impl Tty7App {
                             &[("name", name), ("n", &(n - 1).to_string())],
                         ),
                     };
-                    HostOps::notify_err(window, cx, &context, e);
+                    let why = report.told(crate::ui::host_ops::explain_io(e));
+                    let why = std::io::Error::other(why);
+                    HostOps::notify_err(window, cx, &context, &why);
                 }
                 cx.notify();
             },
@@ -4983,7 +4985,8 @@ mod unanswered_gpui_tests {
         let mut panel = Panel::new(cx, "remove", Silent::Refused);
         panel.delete();
         let (title, body) = panel.told();
-        assert_eq!((&*title, &*body), ("Could not delete old", ""));
+        assert_eq!(title, "Could not delete old");
+        assert_eq!(body, t(L10nKey::IoDenied));
         assert_eq!(panel.shown(), ["old"]);
     }
 
@@ -5028,30 +5031,57 @@ mod unanswered_gpui_tests {
     fn a_replacement_that_got_no_answer_is_not_said_to_have_failed(cx: &mut TestAppContext) {
         let _serial = serial();
         let from = scratch("mute-drop-source");
-        for name in ["old", "too"] {
+        for name in ["old", "too", "tri"] {
             std::fs::write(from.join(name), "a file by that name").unwrap();
         }
-        for (names, said) in [
-            (&["old"][..], "Not known whether old was copied"),
+        for (names, unanswered, said, left) in [
+            // Two renames for each.
             (
-                &["old", "too"][..],
-                "Not known whether old was copied, and 1 more may not have been",
+                &["old"][..],
+                &[1][..],
+                "Not known whether old was copied",
+                &["replaced-old", "partial-old"][..],
+            ),
+            (
+                &["old", "too", "tri"],
+                &[1, 3, 4],
+                "Not known whether old was copied, and 2 more may not have been",
+                &[
+                    "replaced-old",
+                    "partial-old",
+                    "replaced-too",
+                    "partial-too",
+                    "replaced-tri",
+                ],
+            ),
+            // One that failed first does not hide the one after it.
+            (
+                &["old", "too"],
+                &[0, 1],
+                "Could not copy old, and 1 more failed",
+                &["replaced-old", "replaced-too"],
             ),
         ] {
-            // Two renames for each.
-            let mut panel = Panel::new(cx, "remove", Silent::Refused);
-            panel.machine.stay_silent("rename", 1, Silent::Made);
-            panel.machine.stay_silent("rename", 3, Silent::Made);
+            let mut panel = Panel::new(cx, "create", Silent::Refused);
+            for nth in unanswered {
+                panel.machine.stay_silent("rename", *nth, Silent::Made);
+            }
             let root = panel.root.clone();
-            std::fs::write(root.join("too"), "").unwrap();
+            for name in ["too", "tri", "since"] {
+                std::fs::write(root.join(name), "").unwrap();
+            }
             let sources = names.iter().map(|name| from.join(name)).collect();
             panel.app.update_in(&mut panel.vcx, |app, window, cx| {
                 app.file_tree_copy_into(sources, root, true, window, cx);
             });
             let (title, body) = panel.told();
             assert_eq!(title, said);
-            assert!(body.contains("\".tty7-replaced-old\""), "{body}");
-            assert!(panel.shown().contains(&"too".into()), "listed again");
+            for name in left {
+                let name = format!("\".tty7-{name}\"");
+                assert_eq!(body.matches(&name).count(), 1, "{name} in {body}");
+            }
+            assert_eq!(body.matches(".tty7-").count(), left.len(), "{body}");
+            assert!(panel.shown().contains(&"since".into()), "listed again");
         }
     }
 }

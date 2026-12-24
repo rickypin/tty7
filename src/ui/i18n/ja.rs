@@ -1358,6 +1358,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileDropMaybeAside => {
             "応答がありませんでした。元のものは同じフォルダの「{name}」になっている可能性があります"
         }
+        L10nKey::FileDropMaybeLeft => "同じフォルダに「{name}」が残っている可能性があります",
         L10nKey::FileDropUnknown => "{name} がコピーされたかどうかは不明です",
         L10nKey::FileDropUnknownMany => {
             "{name} がコピーされたかどうかは不明です。他に {n} 件もコピーされていない可能性があります"

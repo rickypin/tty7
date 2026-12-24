@@ -1385,8 +1385,8 @@ const SEND_PIECE: usize = 64 * 1024;
 /// write has returned.
 const DEADLINE_BEHIND_UPLOAD: Duration = Duration::from_secs(30);
 
-/// How often a wait that is over but for a message still coming in is looked at
-/// again.
+/// How often a wait that goes on only for a message still coming in is looked
+/// at again.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
 /// What has moved over the link, and when.
@@ -1394,11 +1394,11 @@ struct Traffic {
     last_in: Instant,
     /// Only what shows that the peer takes what is sent: see [`Paced`].
     last_out: Instant,
-    /// A message is partly in, or not yet handed on. Whatever else the peer
+    /// How many messages have come in and been handed on.
+    messages: u64,
+    /// The next one is partly in, or not yet handed on. Whatever else the peer
     /// has to say comes after it.
     mid_frame: bool,
-    /// How long, in all, a message was partly in, up to the last byte.
-    held: Duration,
 }
 
 impl Traffic {
@@ -1407,35 +1407,29 @@ impl Traffic {
         Traffic {
             last_in: now,
             last_out: now,
+            messages: 0,
             mid_frame: false,
-            held: Duration::ZERO,
         }
     }
 
-    fn arrived(&mut self, mid_frame: bool) {
-        let now = Instant::now();
-        if self.mid_frame {
-            self.held += now - self.last_in;
-        }
-        self.last_in = now;
-        self.mid_frame = mid_frame;
+    fn arrived(&mut self) {
+        self.last_in = Instant::now();
+        self.mid_frame = true;
     }
 
-    /// How long the message that is partly in has not moved.
-    fn gap(&self) -> Option<Duration> {
-        self.mid_frame.then(|| self.last_in.elapsed())
+    fn handed_on(&mut self) {
+        self.messages += 1;
+        self.mid_frame = false;
     }
 
-    /// How long a wait that began at `from` may go on without an answer, and
-    /// zero once it is over. `held_before` is how long messages had been partly
-    /// in when it began.
-    fn left(&self, from: Instant, held_before: Duration, limit: Duration) -> Duration {
-        let held = self.held.saturating_sub(held_before);
-        let left = limit.saturating_sub(from.elapsed().saturating_sub(held));
-        match self.gap() {
-            Some(gap) if left.is_zero() => limit.saturating_sub(gap).min(LOOK_AGAIN),
-            _ => left,
-        }
+    /// The number of the message that is partly in.
+    fn partly_in(&self) -> Option<u64> {
+        self.mid_frame.then_some(self.messages)
+    }
+
+    /// How long that message has not moved, as long as it is partly in.
+    fn gap(&self, message: u64) -> Option<Duration> {
+        (self.partly_in() == Some(message)).then(|| self.last_in.elapsed())
     }
 }
 
@@ -1449,7 +1443,7 @@ impl<R: Read> Read for Arrivals<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.link.read(buf)?;
         if n > 0 {
-            self.inner.traffic().arrived(true);
+            self.inner.traffic().arrived();
         }
         Ok(n)
     }
@@ -1508,10 +1502,14 @@ impl Drop for Upload<'_> {
     }
 }
 
+/// What a request gets: what the peer answered, or, from this side, why there
+/// is no answer to come. The peer can give the same reasons for a refusal.
+type Answer = Result<ControlReply, WireError>;
+
 struct ClientInner {
     writer: Mutex<Box<dyn Write + Send>>,
     next_req_id: AtomicU64,
-    pending: Mutex<HashMap<u64, SyncSender<ControlReply>>>,
+    pending: Mutex<HashMap<u64, SyncSender<Answer>>>,
     blobs: Mutex<HashMap<u64, Vec<u8>>>,
     connected: AtomicBool,
     traffic: Mutex<Traffic>,
@@ -1657,26 +1655,41 @@ impl ControlClient {
 
     /// Waits up to `limit` for something the peer has yet to say.
     ///
-    /// The time a message takes to come in is not counted, as long as more of
-    /// it comes within `limit`: over a slow link it can be the answer that is
-    /// waited for, and if it is not, that answer is behind it. Other bytes do
-    /// not count for anything, so a request that is never answered still ends
-    /// on a link that is busy with other things.
+    /// A message that is partly in by then may be it, or be ahead of it: over a
+    /// slow link either can take any time. So that message is waited for as
+    /// long as more of it comes within `limit`, and then the time starts over.
+    ///
+    /// That is done once for each request that is waiting by then, since the
+    /// answers to those can be ahead, and once more for a part of a stream. It
+    /// must not be done without end: a request that is never answered would
+    /// never be over on a link that is busy with other things.
     pub(crate) fn recv_within<T>(
         &self,
         rx: &Receiver<T>,
         limit: Duration,
     ) -> Result<T, RecvTimeoutError> {
-        let from = Instant::now();
-        let held_before = {
-            let traffic = self.inner.traffic();
-            traffic.held + traffic.gap().unwrap_or_default()
-        };
+        let mut turns = None;
         loop {
-            let wait = self.inner.traffic().left(from, held_before, limit);
-            match rx.recv_timeout(wait) {
-                Err(RecvTimeoutError::Timeout) if !wait.is_zero() => {}
+            match rx.recv_timeout(limit) {
+                Err(RecvTimeoutError::Timeout) => {}
                 got => return got,
+            }
+            let turns = turns.get_or_insert_with(|| self.inner.waiting() + 1);
+            let message = self.inner.traffic().partly_in();
+            let Some(message) = message.filter(|_| *turns > 0) else {
+                // It can have come in since.
+                return rx.recv_timeout(Duration::ZERO);
+            };
+            *turns -= 1;
+            loop {
+                let Some(gap) = self.inner.traffic().gap(message) else {
+                    break;
+                };
+                let left = limit.saturating_sub(gap);
+                match rx.recv_timeout(left.min(LOOK_AGAIN)) {
+                    Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                    got => return got,
+                }
             }
         }
     }
@@ -1775,7 +1788,7 @@ impl ControlClient {
             false => why,
         };
         match self.recv_within(&rx, limit) {
-            Ok(reply) => {
+            Ok(Ok(reply)) => {
                 let blob = self.inner.take_blob(req_id);
                 let out = reply
                     .into_result()
@@ -1792,12 +1805,9 @@ impl ControlClient {
                     // no measurement at all.
                     self.inner.last_rtt_us.store(us.max(1), Ordering::Relaxed);
                 }
-                // A link that goes down answers for the peer.
-                out.map_err(|e| match e.kind() {
-                    io::ErrorKind::ConnectionReset => no_answer(e),
-                    _ => e,
-                })
+                out
             }
+            Ok(Err(down)) => Err(no_answer(down.into_io())),
             Err(RecvTimeoutError::Timeout) => {
                 self.inner.forget(req_id);
                 let _ = self.inner.send(&ControlClientMsg::Cancel { req_id });
@@ -1880,9 +1890,7 @@ impl ClientInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn pending(
-        &self,
-    ) -> io::Result<std::sync::MutexGuard<'_, HashMap<u64, SyncSender<ControlReply>>>> {
+    fn pending(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<u64, SyncSender<Answer>>>> {
         self.pending
             .lock()
             .map_err(|_| io::Error::other("control request table was poisoned"))
@@ -1905,6 +1913,11 @@ impl ClientInner {
             self.connected.store(false, Ordering::Release);
         }
         r
+    }
+
+    /// How many requests are waiting for their answer.
+    fn waiting(&self) -> usize {
+        self.pending.lock().map_or(0, |pending| pending.len())
     }
 
     fn forget(&self, req_id: u64) {
@@ -1938,7 +1951,7 @@ impl ClientInner {
             blobs.insert(req_id, blob);
         }
         drop(pending);
-        let _ = tx.try_send(reply);
+        let _ = tx.try_send(Ok(reply));
     }
 
     fn fail_all(&self, why: &str) {
@@ -1948,7 +1961,7 @@ impl ClientInner {
             Err(_) => Vec::new(),
         };
         for (req_id, tx) in drained {
-            let _ = tx.try_send(ControlReply::Err(WireError::new(
+            let _ = tx.try_send(Err(WireError::new(
                 WireErrorKind::ConnectionReset,
                 format!("{why} (request {req_id})"),
             )));
@@ -2008,7 +2021,7 @@ fn read_until_closed<R: Read>(inner: &Arc<ClientInner>, r: R, events: EventSink)
             }
         }
         // Only now that whoever waited for it has it.
-        inner.traffic().arrived(false);
+        inner.traffic().handed_on();
     }
 }
 
@@ -4367,13 +4380,27 @@ mod tests {
             wire
         }
 
-        /// Sends `wire` a piece at a time, over `time` or longer.
-        fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) {
+        /// Sends `wire` a piece at a time, over `time` or longer, and says when
+        /// the last piece was about to go, unless the client is gone before.
+        fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) -> Instant {
             let pieces = (time.as_millis() / PAUSE.as_millis()) as usize;
+            let mut last = Instant::now();
             for piece in wire.chunks(wire.len().div_ceil(pieces)) {
-                sock.write_all(piece).unwrap();
+                last = Instant::now();
+                if sock.write_all(piece).is_err() {
+                    break;
+                }
                 thread::sleep(PAUSE);
             }
+            last
+        }
+
+        /// `err` is of a request with the usual limit that ran out of time,
+        /// not before it was up since `from`, nor long after.
+        fn assert_timed_out(err: io::Error, from: Instant) {
+            let took = from.elapsed();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(took >= LIMIT && took < LIMIT * 10, "after {took:?}");
         }
 
         #[test]
@@ -4403,6 +4430,25 @@ mod tests {
             client
                 .call_with_deadline(read_big(), &[], LIMIT * 3)
                 .unwrap();
+        }
+
+        #[test]
+        fn a_request_does_not_time_out_behind_a_part_of_a_stream() {
+            let client = client_with_peer(no_events(), |mut sock| {
+                let req_id = next_request(&mut sock).unwrap();
+                let mut part = Vec::new();
+                ControlServerMsg::Event(ControlEvent::GitChunk {
+                    id: 1,
+                    bytes: vec![7; 60_000],
+                })
+                .encode(&mut part)
+                .unwrap();
+                trickle(&mut sock, &part, LIMIT * 3 / 2);
+                trickle(&mut sock, &big_answer(req_id), LIMIT * 5 / 2);
+                next_request(&mut sock);
+            });
+            let got = client.call_with_deadline(read_big(), &[], LIMIT).unwrap();
+            assert_eq!(got.blob.len(), 200_000);
         }
 
         #[test]
@@ -4436,16 +4482,35 @@ mod tests {
 
         #[test]
         fn a_request_times_out_when_its_answer_stops_half_way() {
-            let client = client_with_peer(no_events(), |mut sock| {
+            let (stopped, stopped_at) = mpsc::channel();
+            let client = client_with_peer(no_events(), move |mut sock| {
                 let req_id = next_request(&mut sock).unwrap();
                 let wire = big_answer(req_id);
-                trickle(&mut sock, &wire[..wire.len() / 2], PAUSE * 10);
+                let last = trickle(&mut sock, &wire[..wire.len() / 2], LIMIT * 2);
+                stopped.send(last).unwrap();
                 next_request(&mut sock);
             });
             let err = client
                 .call_with_deadline(read_big(), &[], LIMIT)
                 .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_timed_out(err, stopped_at.recv().unwrap());
+        }
+
+        #[test]
+        fn answers_that_come_in_one_after_the_other_are_all_waited_for() {
+            let client = Arc::new(client_with_peer(no_events(), |mut sock| {
+                let asked: Vec<_> = (0..3).map(|_| next_request(&mut sock).unwrap()).collect();
+                let wire: Vec<_> = asked.into_iter().flat_map(big_answer).collect();
+                trickle(&mut sock, &wire, LIMIT * 9 / 2);
+                next_request(&mut sock);
+            }));
+            let reads = [(); 3].map(|()| {
+                let client = Arc::clone(&client);
+                thread::spawn(move || client.call_with_deadline(read_big(), &[], LIMIT))
+            });
+            for read in reads {
+                assert_eq!(read.join().unwrap().unwrap().blob.len(), 200_000);
+            }
         }
 
         /// The write returns with the last of the file still on its way, and
@@ -4471,8 +4536,9 @@ mod tests {
             has_left.recv().unwrap();
             client.call_with_deadline(stat(), &[], LIMIT).unwrap();
             file.join().unwrap().unwrap();
+            let from = Instant::now();
             let err = client.call_with_deadline(stat(), &[], LIMIT).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "but no more after it");
+            assert_timed_out(err, from);
         }
 
         /// Bytes that come in are not a sign of life for a request that they
@@ -4482,12 +4548,47 @@ mod tests {
             let client = client_with_peer(no_events(), |mut sock| {
                 next_request(&mut sock).unwrap();
                 let event = ControlServerMsg::Event(ControlEvent::WatchOverflow { id: 1 });
-                while event.encode(&mut sock).is_ok() {
+                let until = Instant::now() + LIMIT * 20;
+                while Instant::now() < until && event.encode(&mut sock).is_ok() {
                     thread::sleep(PAUSE);
                 }
+                next_request(&mut sock);
             });
+            let from = Instant::now();
             let err = client.call_with_deadline(stat(), &[], LIMIT).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_timed_out(err, from);
+        }
+
+        /// Or the silence after it would pass for a message that has stopped,
+        /// and put off the end of the requests that are waiting.
+        #[test]
+        fn a_message_that_was_handed_on_is_over() {
+            let client = client_with_peer(no_events(), |mut sock| {
+                let req_id = next_request(&mut sock).unwrap();
+                reply_to(&mut sock, req_id, ReplyOk::Pong);
+                next_request(&mut sock);
+            });
+            client.ping().unwrap();
+            let give_up = Instant::now() + LIMIT * 20;
+            while client.inner.traffic().partly_in().is_some() {
+                assert!(Instant::now() < give_up, "never over");
+                thread::sleep(PAUSE);
+            }
+        }
+
+        /// There is hardly a moment when none of them is partly in.
+        #[test]
+        fn a_request_nobody_answers_times_out_behind_one_big_message_after_another() {
+            let client = client_with_peer(no_events(), |mut sock| {
+                next_request(&mut sock).unwrap();
+                // For somebody who has given up on them.
+                let wire = big_answer(u64::MAX).repeat(40);
+                trickle(&mut sock, &wire, LIMIT * 20);
+                next_request(&mut sock);
+            });
+            let from = Instant::now();
+            let err = client.call_with_deadline(stat(), &[], LIMIT).unwrap_err();
+            assert_timed_out(err, from);
         }
     }
 
@@ -4562,21 +4663,29 @@ mod tests {
             }
         }
 
+        /// Whatever it gives as the reason: a disk of its own that is on a
+        /// network can time out or hang up on it.
         #[test]
         fn a_change_the_peer_refused_was_not_made() {
-            let client = client_with_peer(no_events(), |mut sock| {
-                while let Some(req_id) = read(&mut sock) {
-                    let reply = ControlReply::Err(WireError::new(WireErrorKind::NotFound, "no"));
-                    ControlServerMsg::Response { req_id, reply }
-                        .encode(&mut sock)
-                        .unwrap();
+            for kind in [
+                io::ErrorKind::NotFound,
+                io::ErrorKind::TimedOut,
+                io::ErrorKind::ConnectionReset,
+            ] {
+                let client = client_with_peer(no_events(), move |mut sock| {
+                    while let Some(req_id) = read(&mut sock) {
+                        let reply = ControlReply::Err(WireError::from_io(&kind.into()));
+                        ControlServerMsg::Response { req_id, reply }
+                            .encode(&mut sock)
+                            .unwrap();
+                    }
+                });
+                for req in changes() {
+                    let what = format!("{req:?}");
+                    let e = client.call_full(req, &[]).unwrap_err();
+                    assert_eq!(e.kind(), kind, "{what}");
+                    assert!(!Unanswered::is(&e), "{what}");
                 }
-            });
-            for req in changes() {
-                let what = format!("{req:?}");
-                let e = client.call_full(req, &[]).unwrap_err();
-                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{what}");
-                assert!(!Unanswered::is(&e), "{what}");
             }
         }
     }
