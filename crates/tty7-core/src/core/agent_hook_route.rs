@@ -496,6 +496,10 @@ pub struct HookOwnershipInput {
     /// Whether the payload's self-reported agent pid descends from the pane's
     /// shell. False when the process is gone or the platform cannot inspect it.
     pub agent_pid_descends_from_shell: bool,
+    /// Whether that process is the agent in front of the pane, although the one
+    /// that was found there is another: a script or `npx` that started it, and
+    /// waits for it. False where processes in front cannot be told.
+    pub agent_in_front: bool,
     /// Matching virtual session whose `external_id` is this report's
     /// `session_id`, used to nest a subagent under a trace/main row.
     pub matched_virtual_session: Option<AgentSessionId>,
@@ -519,6 +523,7 @@ impl HookOwnershipInput {
             is_sidechain: payload.is_sidechain,
             cwd: payload.cwd.clone(),
             agent_pid_descends_from_shell,
+            agent_in_front: false,
             matched_virtual_session,
             known_parent: None,
         }
@@ -697,7 +702,7 @@ pub fn route_hook(facts: &PaneHookFacts, input: &HookOwnershipInput) -> HookRout
     let session_matches_pane =
         input.session_id.is_some() && input.session_id == facts.pane_session_id;
     let pid_matches_pane = input.agent_pid.is_some() && input.agent_pid == facts.cached_agent_pid;
-    if session_matches_pane || pid_matches_pane {
+    if session_matches_pane || pid_matches_pane || input.agent_in_front {
         return HookRoute::Pane;
     }
 
@@ -1032,6 +1037,7 @@ mod tests {
             is_sidechain: false,
             cwd: None,
             agent_pid_descends_from_shell: false,
+            agent_in_front: false,
             matched_virtual_session: None,
             known_parent: None,
         }
@@ -1442,6 +1448,24 @@ mod tests {
             route_hook(&facts, &stranger),
             HookRoute::Ignore(HookIgnoreReason::Ambiguous)
         );
+    }
+
+    #[test]
+    fn the_agent_in_front_is_the_panes_own_behind_whatever_started_it() {
+        let facts = facts(CLIAgent::Claude, "main", 100);
+        let mut own = input("claude", HookEventName::SessionStart, "cleared");
+        own.agent_pid = Some(200);
+        own.agent_pid_descends_from_shell = true;
+        assert!(matches!(route_hook(&facts, &own), HookRoute::Child(_)));
+        own.agent_in_front = true;
+        assert_eq!(route_hook(&facts, &own), HookRoute::Pane);
+
+        // Its subagents report from the same process.
+        own.agent_id = Some("a1".into());
+        assert!(matches!(route_hook(&facts, &own), HookRoute::Child(_)));
+        own.agent_id = None;
+        own.is_sidechain = true;
+        assert!(matches!(route_hook(&facts, &own), HookRoute::Ignore(_)));
     }
 
     #[test]

@@ -930,6 +930,11 @@ struct PaneState {
     /// process group on Linux/macOS or seeded from a pane-owned hook on
     /// platforms without foreground detection.
     agent_pid: Option<u32>,
+    /// The process that last reported as the pane's own agent
+    /// ([`front_of_agent`]). It is not `agent_pid` when a script or `npx`
+    /// started the agent and waits for it in front. Can be gone: ask before
+    /// relying on it.
+    agent_process: Option<u32>,
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     agent_clock: AgentClock,
@@ -2104,6 +2109,7 @@ impl DaemonPane {
                 remote: spawn.remote.clone(),
                 agent: None,
                 agent_pid: None,
+                agent_process: None,
                 agent_session: None,
                 agent_argv: None,
                 agent_clock: AgentClock::default(),
@@ -2402,6 +2408,8 @@ impl DaemonPane {
                 remote: carried.remote,
                 agent: carried.agent,
                 agent_pid: carried.agent_pid,
+                // Not carried: the agent's next report says it again.
+                agent_process: None,
                 agent_session: carried.agent_session,
                 agent_argv: carried.agent_argv,
                 agent_clock: AgentClock::default(),
@@ -2471,6 +2479,7 @@ impl DaemonPane {
             remote: Some(remote),
             agent: None,
             agent_pid: None,
+            agent_process: None,
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
@@ -3185,7 +3194,16 @@ impl DaemonPane {
             .as_ref()
             .and_then(|event| event.agent)
             .or(payload.agent);
-        let (broken, alive, running, pane_agent, pane_session_id, cached_agent_pid, pane_cwd) = {
+        let (
+            broken,
+            alive,
+            running,
+            pane_agent,
+            pane_session_id,
+            cached_agent_pid,
+            agent_process,
+            pane_cwd,
+        ) = {
             let (st, broken) = match self.state.lock() {
                 Ok(st) => (st, false),
                 Err(poisoned) => (poisoned.into_inner(), true),
@@ -3199,6 +3217,7 @@ impl DaemonPane {
                     .as_ref()
                     .and_then(|session| session.session_id.clone()),
                 st.agent_pid,
+                st.agent_process,
                 st.cwd
                     .as_ref()
                     .map(|cwd| cwd.to_string_lossy().into_owned()),
@@ -3236,6 +3255,14 @@ impl DaemonPane {
         };
         let mut ownership =
             HookOwnershipInput::from_payload(&payload, pid_descends, matched_parent);
+        let front = payload
+            .agent
+            .zip(payload.agent_pid)
+            .and_then(|(agent, agent_pid)| {
+                let pty = self.pty()?;
+                front_of_agent(&pty.master, agent, agent_pid, agent_process)
+            });
+        ownership.agent_in_front = front.is_some();
         if payload.agent == Some(CLIAgent::Codex) {
             ownership.known_parent = sessions
                 .and_then(|registry| registry.find_subagent(&payload))
@@ -3348,11 +3375,13 @@ impl DaemonPane {
                     && !broken
                     && let Ok(mut st) = self.state.lock()
                     && st.alive
-                    && st.agent_pid.is_none()
                 {
-                    st.agent_pid = Some(agent_pid);
+                    st.agent_pid.get_or_insert(agent_pid);
+                    if front.is_some() {
+                        st.agent_process = Some(agent_pid);
+                    }
                 }
-                self.apply_agent_report(event, Some(&payload))?;
+                self.apply_agent_report(event, Some(&payload), front)?;
                 describe_launched();
                 let Some(registry) = sessions.filter(|_| !broken) else {
                     return Ok(None);
@@ -3392,15 +3421,17 @@ impl DaemonPane {
         &self,
         event: crate::core::cli_agent::AgentEvent,
     ) -> Result<(), String> {
-        self.apply_agent_report(event, None)
+        self.apply_agent_report(event, None, None)
     }
 
-    /// `hook` is the whole of the report that `event` was read from, where that
-    /// is at hand.
+    /// [`Self::apply_reported_agent_event`], with the whole of the report that
+    /// `event` was read from, where that is at hand, and with what is in front of
+    /// the pane if that was looked up for the report.
     fn apply_agent_report(
         &self,
         event: crate::core::cli_agent::AgentEvent,
         hook: Option<&crate::core::agent_hook_route::HookPayload>,
+        front: Option<ForegroundAgentProbe>,
     ) -> Result<(), String> {
         let (mut st, broken) = match self.state.lock() {
             Ok(st) => (st, false),
@@ -3418,6 +3449,14 @@ impl DaemonPane {
             return Ok(());
         }
         let before = observed_facts(&st);
+        // The pane can still have the kind of agent that ran before this one,
+        // and what another kind reports is dropped as not about the pane.
+        if front
+            .as_ref()
+            .is_some_and(|front| st.agent.is_some_and(|before| before != front.agent))
+        {
+            apply_foreground_probe(&mut st, front);
+        }
         apply_agent_signals(&mut st, vec![event], hook, None);
         let after = observed_facts(&st);
         drop(st);
@@ -5481,6 +5520,50 @@ fn foreground_agent(
     None
 }
 
+/// What is in front of the pane, if the process `pid`, which reports as
+/// `agent`, is the agent the user has there.
+///
+/// That is the leader of the process group in front, or one that the leader
+/// started and waits for: a script without `exec`, `npx`, a version manager's
+/// shim. To be in that group is not enough for the second. The tools, hooks
+/// and extensions of an agent start others there too, and so can a script that
+/// wants an answer to go on with. Those get a pipe, or nothing, for their input
+/// or their output, and the one the user talks to has the terminal for both.
+///
+/// `own` is who last reported as the pane's own. As long as it runs there,
+/// whatever else has the terminal was started by it or beside it.
+///
+/// Reads what is in front now, not what the pane was last seen to run: a report
+/// can come before the first output of a program.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn front_of_agent(
+    master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+    agent: crate::core::cli_agent::CLIAgent,
+    pid: u32,
+    own: Option<u32>,
+) -> Option<ForegroundAgentProbe> {
+    use crate::daemon::procinfo::{has_the_terminal, is_in_group};
+    let front = foreground_agent(master).flatten()?;
+    (front.agent == agent
+        && (front.pid == pid
+            || is_in_group(pid, front.pid)
+                && !own.is_some_and(|own| own != pid && is_in_group(own, front.pid))
+                && has_the_terminal(pid)))
+    .then_some(front)
+}
+
+/// Without process groups there is no telling: the first agent to report is the
+/// pane's own (see [`crate::core::agent_hook_route::route_hook`]).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn front_of_agent(
+    _master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+    _agent: crate::core::cli_agent::CLIAgent,
+    _pid: u32,
+    _own: Option<u32>,
+) -> Option<ForegroundAgentProbe> {
+    None
+}
+
 #[derive(Default, Clone, PartialEq, Eq)]
 struct ShellState {
     active: bool,
@@ -6255,6 +6338,7 @@ mod tests {
             is_sidechain: false,
             cwd: None,
             agent_pid_descends_from_shell: true,
+            agent_in_front: false,
             matched_virtual_session: None,
             known_parent: None,
         };
@@ -8143,6 +8227,7 @@ mod tests {
             remote: None,
             agent: None,
             agent_pid: None,
+            agent_process: None,
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
