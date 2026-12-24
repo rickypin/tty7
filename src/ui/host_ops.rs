@@ -277,7 +277,8 @@ impl HostOps {
             let Some(out) = off_thread(move || f(&*host)).await else {
                 return;
             };
-            let _ = this.update_in(cx, |view, window, cx| land(view, out, window, cx));
+            // The window asked for, see `own_window`.
+            let _ = cx.update(|window, cx| this.update(cx, |view, cx| land(view, out, window, cx)));
         })
         .detach();
     }

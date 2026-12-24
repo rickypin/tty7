@@ -16,6 +16,7 @@ use crate::ui::app::Tty7App;
 use crate::ui::host_ops::SharedHost;
 use crate::ui::host_registry::HostRegistry;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::scm::state::RepoKey;
 
 /// One entry point for every source control verb.
@@ -197,7 +198,7 @@ impl Tty7App {
         let asked = status.head.clone();
         cx.spawn_in(window, async move |app, cx| {
             let Ok(1) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 app.scm_run_agreed(host, repo, asked, op, then, window, cx)
             });
         })
@@ -571,7 +572,7 @@ impl Tty7App {
         let asked = status.head.clone();
         cx.spawn_in(window, async move |app, cx| {
             let Ok(1) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
                 let then = second.map(ScmFollowUp::Op);
                 app.scm_run_agreed(host, repo, asked, first, then, window, cx)
             });

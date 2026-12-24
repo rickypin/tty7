@@ -31,6 +31,7 @@ use crate::ui::app::Tty7App;
 use crate::ui::host_ops::HostOps;
 use crate::ui::host_registry::HostRegistry;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{META, ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, TEXT_MONO};
 
 use model::{FileGroup, Outcome, SearchKey, SearchRun};
@@ -66,12 +67,8 @@ pub(crate) struct PanelSearchState {
 impl PanelSearchState {
     /// The search over `input` — the Files tab's field, which it shares
     /// with the name search there.
-    pub(crate) fn new(
-        input: Entity<InputState>,
-        window: &mut Window,
-        cx: &mut Context<Tty7App>,
-    ) -> Self {
-        let sub = cx.subscribe_in(&input, window, |app, _input, ev, _window, cx| {
+    pub(crate) fn new(input: Entity<InputState>, cx: &mut Context<Tty7App>) -> Self {
+        let sub = own_window::subscribe(&input, cx, |app, _input, ev: &InputEvent, _window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 app.panel_search_refresh(cx)
             }

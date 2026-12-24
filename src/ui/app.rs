@@ -32,6 +32,7 @@ use crate::ui::agent_session_data::{
 use crate::ui::forwards::{ForwardFields, ForwardRequests, Wanted};
 use crate::ui::host_registry::HostId;
 use crate::ui::i18n::{L10nKey, set_locale, t, t_fmt, t_plural};
+use crate::ui::own_window;
 use crate::ui::pane::{CloseOutcome, Dir, Pane, PaneSlot};
 use crate::ui::presets::Fill;
 use crate::ui::scm::ScmIntent;
@@ -1236,6 +1237,7 @@ pub struct Tty7App {
     /// and always in tests, which keep drawing settings over the workspace so
     /// they can drive it through the one test window they have.
     pub(crate) settings_window: Option<(gpui::AnyWindowHandle, gpui::AnyWindowHandle)>,
+    own_window: gpui::AnyWindowHandle,
     pub(crate) ssh_prompt: crate::ui::ssh_prompt::SshPromptState,
     /// A close question is on screen. It carries no target: the answer acts on
     /// the tab or pane captured when the question was raised, not on whatever
@@ -1631,12 +1633,13 @@ impl Tty7App {
             &[t(L10nKey::CmdQuitTty7), t(L10nKey::RestartServer)],
             cx,
         );
+        let asked = window.window_handle();
         cx.spawn(async move |this, cx| match answer.await {
             // The user has been told the worst, so what is possible now is
             // taken: a server that can still swap itself keeps its sessions.
             Ok(1) => {
-                let _ = this.update_in(cx, |this, _window, cx| {
-                    this.restart_daemon_confirmed(ServerRestart::possible(), cx)
+                let _ = this.update(cx, |this, cx| {
+                    this.restart_daemon_confirmed(ServerRestart::possible(), asked, cx)
                 });
             }
             // The server is left as it is, and nothing is lost by that, but
@@ -1679,10 +1682,11 @@ impl Tty7App {
             ),
             cx,
         );
+        let asked = window.window_handle();
         cx.spawn(async move |this, cx| {
             if matches!(answer.await, Ok(0)) {
-                let _ = this.update_in(cx, |this, _window, cx| {
-                    this.restart_daemon_confirmed(ServerRestart::InPlace, cx)
+                let _ = this.update(cx, |this, cx| {
+                    this.restart_daemon_confirmed(ServerRestart::InPlace, asked, cx)
                 });
             }
         })
@@ -1840,7 +1844,7 @@ impl Tty7App {
             InputState::new(window, cx).placeholder(t(crate::ui::i18n::L10nKey::SearchTabs))
         });
         let sidebar_search_sub =
-            cx.subscribe_in(&sidebar_search, window, |_this, _i, ev, _w, cx| {
+            own_window::subscribe(&sidebar_search, cx, |_this, _i, ev: &InputEvent, _w, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
@@ -1848,18 +1852,19 @@ impl Tty7App {
         let file_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(crate::ui::i18n::L10nKey::SearchFiles))
         });
-        let file_search_sub = cx.subscribe_in(&file_search, window, |_this, _i, ev, _w, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let file_search_sub =
+            own_window::subscribe(&file_search, cx, |_this, _i, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let agent_session_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(crate::ui::i18n::L10nKey::AgentSessionInputPlaceholder))
         });
-        let agent_session_input_sub = cx.subscribe_in(
+        let agent_session_input_sub = own_window::subscribe(
             &agent_session_input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.submit_agent_session_input(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -1868,8 +1873,7 @@ impl Tty7App {
         );
         // The Files tab's one field drives both of its searches: names here,
         // and what the files say through the content search.
-        let panel_search =
-            crate::ui::panel_search::PanelSearchState::new(file_search.clone(), window, cx);
+        let panel_search = crate::ui::panel_search::PanelSearchState::new(file_search.clone(), cx);
         let mut app = Self {
             tabs,
             active,
@@ -1988,6 +1992,7 @@ impl Tty7App {
             _file_search_sub: file_search_sub,
             settings: None,
             settings_window: None,
+            own_window: window.window_handle(),
             ssh_prompt: crate::ui::ssh_prompt::SshPromptState::new(cx),
             close_prompt_open: false,
             quit_prompt_open: false,
@@ -3015,7 +3020,7 @@ impl Tty7App {
                     })
                 })
                 .await;
-            let _ = this.update_in(cx, |app, window, cx| {
+            let _ = own_window::update(&this, cx, |app, window, cx| {
                 use tty7_core::daemon::control::ReplyOk;
                 if let Ok(ReplyOk::ReopenedTab(Some(reopened))) = &answer {
                     crate::ui::machine_mirror::MachineMirrors::note_reopened(
@@ -3542,22 +3547,26 @@ impl Tty7App {
             ),
             cx,
         );
+        let asked = window.window_handle();
         cx.spawn(async move |this, cx| {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = this.update_in(cx, |this, _window, cx| {
-                this.restart_daemon_confirmed(how, cx)
-            });
+            let _ = this.update(cx, |this, cx| this.restart_daemon_confirmed(how, asked, cx));
         })
         .detach();
     }
 
-    /// `how` is what the user has agreed to.
-    fn restart_daemon_confirmed(&mut self, how: ServerRestart, cx: &mut Context<Self>) {
+    /// `how` is what the user has agreed to, in the window `asked`.
+    fn restart_daemon_confirmed(
+        &mut self,
+        how: ServerRestart,
+        asked: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             if this
-                .update_in(cx, |this, _window, cx| {
+                .update(cx, |this, cx| {
                     this.save_session(cx);
                     this.maximized = None;
                     this.tabs.clear();
@@ -3570,7 +3579,7 @@ impl Tty7App {
                 return;
             }
             let restarted = cx.background_spawn(async move { how.run() }).await;
-            Self::settle_after_restart(this, restarted, cx).await;
+            Self::settle_after_restart(this, restarted, asked, cx).await;
         })
         .detach();
     }
@@ -3590,6 +3599,7 @@ impl Tty7App {
     async fn settle_after_restart(
         this: gpui::WeakEntity<Self>,
         restarted: anyhow::Result<()>,
+        asked: gpui::AnyWindowHandle,
         cx: &mut gpui::AsyncApp,
     ) {
         // A refused handoff leaves the daemon exactly as it was, still serving
@@ -3599,19 +3609,18 @@ impl Tty7App {
         // mirror — deleting the pane records under the still-running shells, or
         // the whole workspace if the user simply closes the window first (#554).
         // So the resync below runs either way; this step only says so on screen.
-        if this
-            .update_in(cx, |this, window, cx| {
-                if let Err(e) = &restarted {
-                    log::error!("restart background service failed, resyncing from the tree: {e}");
-                    let text = t_fmt(
-                        L10nKey::AppRestartServerFailed,
-                        &[("error", &e.to_string())],
-                    );
-                    this.startup_error = Some(gpui::SharedString::from(text.clone()));
-                    window.push_notification(text, cx);
-                }
-            })
-            .is_err()
+        if own_window::update_where_asked(&this, asked, cx, |this, window, cx| {
+            if let Err(e) = &restarted {
+                log::error!("restart background service failed, resyncing from the tree: {e}");
+                let text = t_fmt(
+                    L10nKey::AppRestartServerFailed,
+                    &[("error", &e.to_string())],
+                );
+                this.startup_error = Some(gpui::SharedString::from(text.clone()));
+                window.push_notification(text, cx);
+            }
+        })
+        .is_err()
         {
             return;
         }
@@ -3631,7 +3640,7 @@ impl Tty7App {
         // calling good until its reader sees the EOF.
         let _ = cx.update(crate::ui::tree_sync::resync_after_local_daemon_change);
 
-        let _ = this.update_in(cx, |this, window, cx| {
+        let _ = own_window::update(&this, cx, |this, window, cx| {
             this.focus_active(window, cx);
             cx.notify();
         });
@@ -4087,17 +4096,18 @@ impl Tty7App {
         cx.notify();
     }
 
-    pub(crate) fn pick_theme_image(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_theme_image(&mut self, window: &Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
         });
+        let asked = window.window_handle();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = own_window::update_where_asked(&this, asked, cx, |this, window, cx| {
                         this.mutate_active_theme(
                             |theme| {
                                 let opacity =
@@ -4647,9 +4657,9 @@ impl Tty7App {
         self.loopback_panel.mf_subs = inputs
             .iter()
             .map(|input| {
-                cx.subscribe_in(
+                own_window::subscribe(
                     input,
-                    window,
+                    cx,
                     move |this, _input, ev: &InputEvent, _window, cx| {
                         if let InputEvent::PressEnter { .. } = ev {
                             // A no-op when the fields do not make a rule yet:
@@ -6851,7 +6861,7 @@ impl Tty7App {
                 // Nothing to offer: `remove` would refuse.
                 if let Some(kept) = crate::ui::worktree_prompt::kept_notice(&wt) {
                     cx.spawn(async move |this, cx| {
-                        let _ = this.update_in(cx, |_, window, cx| {
+                        let _ = own_window::update(&this, cx, |_, window, cx| {
                             window.push_notification(
                                 gpui_component::notification::Notification::warning(kept),
                                 cx,
@@ -6874,7 +6884,7 @@ impl Tty7App {
                     t(L10nKey::AppWorktreeRemove)
                 };
                 cx.spawn(async move |this, cx| {
-                    let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                    let Ok(answer) = own_window::update(&this, cx, |_, window, cx| {
                         window.prompt(
                             level,
                             &title,
@@ -6890,7 +6900,7 @@ impl Tty7App {
                     }
                     let force = wt.dirty;
                     let branch = wt.branch.clone();
-                    let _ = this.update_in(cx, |_, window, cx| {
+                    let _ = own_window::update(&this, cx, |_, window, cx| {
                         let panes = crate::terminal::pane_liveness::PaneLister::of(cx, id);
                         crate::ui::host_ops::HostOps::run_in(
                             remove_host,
@@ -7395,9 +7405,9 @@ impl Tty7App {
         let current = self.tab_label(&self.tabs[index], index, Some(&*window), cx);
         let prefill = current.to_string();
         let input = Self::rename_box(current, window, cx);
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
                 _ => {}
@@ -7432,9 +7442,9 @@ impl Tty7App {
         let current =
             crate::ui::machine_mirror::display_name_for(cx, self.workspace).unwrap_or_default();
         let input = Self::rename_box(current, window, cx);
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.commit_workspace_rename(window, cx)
@@ -7799,7 +7809,7 @@ impl Tty7App {
             let tabs = self.editor_search_tabs();
             view.update(cx, |view, cx| view.set_editor_tabs(tabs, cx));
         }
-        self.search_sub = Some(cx.subscribe_in(&view, window, Self::on_search_event));
+        self.search_sub = Some(own_window::subscribe(&view, cx, Self::on_search_event));
         self.search = Some(view.clone());
         self.refresh_search_sessions(view, window, cx);
         self.refresh_file_index(window, cx);
@@ -9515,7 +9525,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let close = matches!(answer.await, Ok(0));
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 this.close_prompt_open = false;
                 // Cancelled, or the window went away with the question open:
                 // either way the work carries on.
@@ -10535,6 +10545,12 @@ impl ForwardRoute {
             return crate::terminal::RemoteTerminal::remove_forward(self.pane_id, forward_id);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
+    }
+}
+
+impl own_window::OwnWindow for Tty7App {
+    fn own_window(&self) -> gpui::AnyWindowHandle {
+        self.own_window
     }
 }
 
@@ -12372,35 +12388,33 @@ fn build_terminal_view(
         view.font_size = px(font_size);
         view
     });
-    cx.subscribe_in(&view, window, |app, view, _: &ChildExited, window, cx| {
+    own_window::subscribe(&view, cx, |app, view, _: &ChildExited, window, cx| {
         app.on_child_exited(view.clone(), window, cx);
     })
     .detach();
-    cx.subscribe_in(
+    cx.subscribe(
         &view,
-        window,
-        |app, _view, _: &crate::terminal::view::AgentSessionChanged, _window, cx| {
+        |app, _view, _: &crate::terminal::view::AgentSessionChanged, cx| {
             app.save_session(cx);
         },
     )
     .detach();
-    cx.subscribe_in(
+    cx.subscribe(
         &view,
-        window,
-        |app, _view, ev: &crate::terminal::view::AgentDetected, _window, cx| {
+        |app, _view, ev: &crate::terminal::view::AgentDetected, cx| {
             app.note_agent_detected(ev.0, cx);
         },
     )
     .detach();
-    cx.subscribe_in(
+    own_window::subscribe(
         &view,
-        window,
+        cx,
         |app, view, _: &crate::terminal::view::AuthPromptReady, window, cx| {
             app.on_auth_prompt_ready(view.clone(), window, cx);
         },
     )
     .detach();
-    watch_open_file_requests(&view, window, cx);
+    watch_open_file_requests(&view, cx);
     let handle = view.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, view.entity_id(), window, cx);
     view
@@ -12434,14 +12448,10 @@ fn split_machine_held(
 /// Routes the file links clicked in a pane to whatever the app opens files
 /// with. Every pane needs this, however it was spawned — a link in an SSH pane
 /// is the same click as a link in a local one.
-fn watch_open_file_requests(
-    view: &Entity<TerminalView>,
-    window: &mut Window,
-    cx: &mut Context<Tty7App>,
-) {
-    cx.subscribe_in(
+fn watch_open_file_requests(view: &Entity<TerminalView>, cx: &mut Context<Tty7App>) {
+    own_window::subscribe(
         view,
-        window,
+        cx,
         |app, _view, ev: &crate::terminal::view::OpenFileRequested, window, cx| {
             app.open_linked_file(&ev.path, ev.line, ev.column, ev.is_dir, window, cx);
         },
@@ -12532,19 +12542,19 @@ pub(crate) fn new_terminal_native(
         view.font_size = px(font_size);
         view
     });
-    cx.subscribe_in(&view, window, |app, view, _: &ChildExited, window, cx| {
+    own_window::subscribe(&view, cx, |app, view, _: &ChildExited, window, cx| {
         app.on_child_exited(view.clone(), window, cx);
     })
     .detach();
-    cx.subscribe_in(
+    own_window::subscribe(
         &view,
-        window,
+        cx,
         |app, view, _: &crate::terminal::view::AuthPromptReady, window, cx| {
             app.on_auth_prompt_ready(view.clone(), window, cx);
         },
     )
     .detach();
-    watch_open_file_requests(&view, window, cx);
+    watch_open_file_requests(&view, cx);
     let handle = view.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, view.entity_id(), window, cx);
     Ok(view)
@@ -15817,6 +15827,35 @@ pub(crate) mod unplaced_pane_gpui_tests {
         }
     }
 
+    /// So was what a pane has to say later on.
+    #[gpui::test(iterations = 4)]
+    fn a_pane_that_ended_goes_whatever_settings_does(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::running(&[RUNNING, RUNNING + 1]);
+        let (app, mut vcx) = connecting_window(cx, &[Some(RUNNING), Some(RUNNING + 1)]);
+        daemon.wait_for(&vcx, "the panes are reattached", |m| m.attached.len() == 2);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_settings_window_then(window, cx, None)
+        });
+        vcx.run_until_parked();
+        let (settings, _) = app
+            .read_with(&vcx, |app, _| app.settings_window)
+            .expect("the settings window is open");
+        let ended = app.read_with(&vcx, |app, _| app.tabs[0].pane.terminals()[0].clone());
+        settings
+            .update(&mut vcx, |_, window, cx| {
+                let _ = window.draw(cx);
+                window.remove_window();
+            })
+            .unwrap();
+        ended.update(&mut vcx, |_, cx| {
+            cx.emit(crate::terminal::view::ChildExited)
+        });
+        vcx.run_until_parked();
+        app.read_with(&vcx, |app, _| {
+            assert_eq!(app.tabs.len(), 1, "its tab is closed")
+        });
+    }
+
     #[gpui::test(iterations = 8)]
     fn a_window_closed_while_its_panes_come_up_ends_only_the_new_ones(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::running(&[RUNNING]);
@@ -15964,7 +16003,7 @@ pub(crate) mod quit_gpui_tests {
         }
 
         /// Its settings, in the window of their own the app opens them in.
-        fn open_settings(&mut self) -> VisualTestContext {
+        pub(crate) fn open_settings(&mut self) -> VisualTestContext {
             let app = self.app.clone();
             self.vcx.update(|window, cx| {
                 app.update(cx, |app, cx| {
@@ -16238,6 +16277,191 @@ pub(crate) mod quit_gpui_tests {
         });
         assert!(left(cx), "and with none to lose it asks nothing");
         assert_eq!(first.asked(), Asked::Nothing);
+    }
+}
+
+/// The settings window draws the app of the workspace window it belongs to.
+/// What is for that window is not to go to this one for it, or with it.
+#[cfg(test)]
+pub(crate) mod last_drawn_gpui_tests {
+    use super::quit_gpui_tests::{Win, launch, open_window};
+    use super::{CloseReason, CloseTarget, ServerRestart};
+    use crate::core::actions::CloseWindow;
+    use crate::ui::i18n::{L10nKey, t};
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::WindowExt as _;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// Closed right after it drew the app, and before the workspace window
+    /// did again: no window counts as the one that shows the app.
+    pub(crate) fn draw_and_close(settings: &mut VisualTestContext) {
+        settings.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.remove_window();
+        });
+    }
+
+    fn until(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn window_with_a_file(cx: &mut TestAppContext) -> (Win, tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut win = open_window(cx);
+        win.edit(Some(&path));
+        (win, dir, path)
+    }
+
+    /// The file counted as being saved from then on, and could not be saved
+    /// again.
+    #[gpui::test]
+    fn a_save_that_settings_outran_still_ends(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let (mut win, _dir, path) = window_with_a_file(cx);
+        let mut settings = win.open_settings();
+        let app = win.app.clone();
+        win.vcx
+            .update(|window, cx| app.update(cx, |app, cx| app.editor_save_active(window, cx)));
+        draw_and_close(&mut settings);
+        until(cx, "the save ends", |cx| {
+            app.read_with(cx, |app, _| app.editor_unsaved().is_empty())
+        });
+        assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
+    }
+
+    #[gpui::test]
+    fn saving_closes_the_window_it_was_asked_for(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let (mut win, _dir, path) = window_with_a_file(cx);
+        let workspace = win.vcx.update(|window, _| window.window_handle());
+        let mut settings = win.open_settings();
+        win.vcx.dispatch_action(CloseWindow);
+        settings.update(|_, cx| cx.refresh_windows());
+        win.vcx.simulate_keystrokes("enter");
+        until(cx, "the workspace window closes", |cx| {
+            !cx.windows().contains(&workspace)
+        });
+        assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
+    }
+
+    #[gpui::test]
+    fn the_answer_about_a_busy_pane_is_not_lost(cx: &mut TestAppContext) {
+        launch(cx, false);
+        for (answer, left) in [(L10nKey::Keep, 1), (L10nKey::Close, 0)] {
+            let mut win = open_window(cx);
+            let mut settings = win.open_settings();
+            let app = win.app.clone();
+            win.vcx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    let pane = app.tabs[0].pane.leaves()[0].entity_id();
+                    app.ask_before_closing(CloseTarget::Pane(pane), CloseReason::Idle, window, cx)
+                })
+            });
+            win.vcx.simulate_prompt_answer(t(answer));
+            draw_and_close(&mut settings);
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                assert!(!app.close_prompt_open, "it can be asked again");
+                assert_eq!(app.tabs.len(), left);
+            });
+        }
+    }
+
+    /// Asked from the settings page, which can be shut right after. That it
+    /// failed is said there, or else in the workspace.
+    #[gpui::test]
+    fn a_restart_agreed_to_is_made(cx: &mut TestAppContext) {
+        launch(cx, false);
+        for shut in [false, true] {
+            let mut win = open_window(cx);
+            let mut settings = win.open_settings();
+            let app = win.app.clone();
+            settings.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.confirm_restart_daemon(ServerRestart::InPlace, window, cx)
+                })
+            });
+            settings.simulate_prompt_answer(t(L10nKey::AppRestart));
+            match shut {
+                true => draw_and_close(&mut settings),
+                false => settings.update(|_, cx| cx.refresh_windows()),
+            }
+            until(cx, "the restart is attempted", |cx| {
+                app.read_with(cx, |app, _| app.startup_error.is_some())
+            });
+            let said = |vcx: &mut VisualTestContext| {
+                vcx.update(|window, cx| window.notifications(cx).len())
+            };
+            assert_eq!(said(&mut win.vcx), usize::from(shut));
+            if !shut {
+                assert_eq!(said(&mut settings), 1);
+            }
+        }
+    }
+
+    /// Drawn after the workspace, settings took over the commands picked in its
+    /// search: this one closed them, and a new pane counted as one of theirs.
+    #[gpui::test]
+    fn the_search_acts_in_the_window_it_is_in(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let mut win = open_window(cx);
+        let workspace = win.vcx.update(|window, _| window.window_handle());
+        let mut settings = win.open_settings();
+        let app = win.app.clone();
+        win.vcx
+            .update(|window, cx| app.update(cx, |app, cx| app.toggle_search(window, cx)));
+        cx.run_until_parked();
+        settings.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        app.update(cx, |app, cx| {
+            let search = app.search.clone().expect("the search is open");
+            let close = super::SearchEvent::Confirm(super::CommandKind::CloseWindow);
+            search.update(cx, |_, cx| cx.emit(close));
+        });
+        until(cx, "the workspace window closes", |cx| {
+            !cx.windows().contains(&workspace)
+        });
+    }
+
+    /// Until then the switcher said that it is connecting, and went on to.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_connect_that_came_back_is_heard(cx: &mut TestAppContext) {
+        use crate::ui::fake_machine::FakeMachine;
+        launch(cx, false);
+        let machine = FakeMachine::new();
+        let mut win = open_window(cx);
+        let mut settings = win.open_settings();
+        let app = win.app.clone();
+        app.update(cx, |app, cx| {
+            let choice = crate::ui::remote_connect::HostChoice {
+                target: FakeMachine::target(),
+                label: "build box".into(),
+                detail: String::new(),
+            };
+            app.connect_to_host(choice, cx)
+        });
+        assert!(app.read_with(cx, |app, _| app.connect.is_some()));
+        draw_and_close(&mut settings);
+        machine.wait_for(cx, "the window heard of it", |cx| {
+            app.read_with(cx, |app, _| app.connect.is_none())
+        });
     }
 }
 
@@ -16576,7 +16800,7 @@ mod restart_server_gpui_tests {
             crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, weak);
         });
 
-        Tty7App::settle_after_restart(app.downgrade(), Ok(()), &mut cx.to_async()).await;
+        Tty7App::settle_after_restart(app.downgrade(), Ok(()), handle, &mut cx.to_async()).await;
 
         assert!(
             app.update(cx, |app, _| app.startup_error.is_none()),

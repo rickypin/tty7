@@ -167,7 +167,8 @@ impl Tty7App {
                     },
                     None => Some(t(L10nKey::SettingsMobileNoAnswer).to_string()),
                 };
-                let _ = this.update_in(cx, |this, window, cx| {
+                let asked = cx.window_handle();
+                let _ = own_window::update_where_asked(&this, asked, cx, |this, window, cx| {
                     if let Some(s) = this.active_settings_mut() {
                         s.mobile_starting = false;
                     }

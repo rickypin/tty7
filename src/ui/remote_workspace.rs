@@ -15,6 +15,7 @@ use crate::daemon::control::{ControlEvent, ControlRequest, ReplyOk};
 use crate::daemon::install::InstallDecision;
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::remote_connect::{self, HostChoice, RemoteWorkspaceRow};
 
 pub enum ConnectFlow {
@@ -690,7 +691,7 @@ impl Tty7App {
             if engagement.is_over() {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 this.connect_came_back(host_id, result, window, cx)
             });
         })
@@ -1050,7 +1051,7 @@ impl Tty7App {
                 crate::daemon::install::record_remote_mismatches(queue);
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if restart {
                     this.restart_mismatched_remote_server(mismatch, window, cx);
                 }
@@ -1094,7 +1095,7 @@ impl Tty7App {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 this.restart_remote_server(target, label, window, cx);
             });
         })
@@ -1131,7 +1132,7 @@ impl Tty7App {
                 .await;
             running.store(false, std::sync::atomic::Ordering::Relaxed);
             remote_connect::clear_install_progress(host_id);
-            let _ = this.update_in(cx, |this, window, cx| match outcome {
+            let _ = own_window::update(&this, cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} now runs a server of our dialect");
                     this.server_replaced(&target_for_error, &label, &host, &engagement, cx);
@@ -1168,7 +1169,7 @@ impl Tty7App {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 this.replace_remote_server(target, label, false, window, cx);
             });
         })
@@ -1219,7 +1220,7 @@ impl Tty7App {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 this.replace_remote_server(target, label, true, window, cx);
             });
         })
@@ -1261,7 +1262,7 @@ impl Tty7App {
                 .await;
             running.store(false, std::sync::atomic::Ordering::Relaxed);
             remote_connect::clear_install_progress(host_id);
-            let _ = this.update_in(cx, |this, window, cx| match outcome {
+            let _ = own_window::update(&this, cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} now runs a server of our dialect");
                     this.server_replaced(&target_for_error, &label, &host, &engagement, cx);
@@ -1355,7 +1356,7 @@ impl Tty7App {
 
     fn prompt_remote_daemon_mismatch_later(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let _ = this.update_in(cx, |_, window, cx| {
+            let _ = own_window::update(&this, cx, |_, window, cx| {
                 Tty7App::prompt_remote_daemon_mismatch(window, cx);
             });
         })
