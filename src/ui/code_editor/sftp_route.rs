@@ -1139,18 +1139,20 @@ mod gpui_tests {
         let mut s = Open::new(cx);
         let taken = "/srv/taken.txt";
         s.someone_writes("web", taken, "theirs\n");
+        let other = s.open_another();
         s.hold("stat", 1);
         s.save_as(taken);
         s.held();
         s.drop_connection(1);
         s.reconnect_to(spec("web"));
         s.moved_to(11);
-        s.update(|app, window, cx| app.toggle_code_panel(window, cx));
+        s.update(|app, window, cx| app.editor_activate(1, window, cx));
         s.release();
         s.wait("nothing was asked", |s| s.vcx.has_pending_prompt());
-        let pane = s.ssh_pane(0);
-        let handle = pane.read_with(&s.vcx, |view, _| view.focus_handle.clone());
-        assert!(s.update(|_, window, _| handle.is_focused(window)));
+        assert!(s.update(|app, window, cx| {
+            let input = app.buffer(other).unwrap().input.read(cx);
+            input.focus_handle(cx).is_focused(window)
+        }));
         assert_eq!(s.writes(), []);
         s.answer("Replace");
         s.settle();
@@ -1243,6 +1245,31 @@ mod gpui_tests {
         s.held();
         s.save_here(&dir.path().join("notes.txt"));
         s.release_and_drain();
+        assert_eq!(s.text(), "mine\n");
+    }
+
+    /// It could not even be written here, so nothing but the machine tells the
+    /// two apart.
+    #[gpui::test]
+    fn a_reload_from_the_server_does_not_reach_the_same_path_here(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let id = s.id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone").join("notes.txt");
+        s.update(|app, _, _| app.buffer_mut(id).unwrap().path = path.clone());
+        s.hold("stat", 1);
+        s.update(|app, window, cx| app.editor_reload_from_disk(id, true, window, cx));
+        s.held();
+        s.update(|app, window, cx| app.editor_save_as(id, false, window, cx));
+        s.update(|app, window, cx| app.editor_save_as_here(window, cx));
+        s.vcx.simulate_new_path_selection(move |_| Some(path));
+        s.wait("the save never failed", |s| s.toasts() == 1);
+        assert!(s.host().is_local());
+        s.release_and_drain();
+        // And whatever that has asked for in turn.
+        s.release_and_drain();
+        let conflict = s.update(|app, _, _| app.buffer(id).unwrap().conflict);
+        assert_eq!(conflict, None, "it was looked for here");
         assert_eq!(s.text(), "mine\n");
     }
 
