@@ -24,9 +24,13 @@ use crate::daemon::{fs_calls, shell_integration};
 
 mod cwd_check;
 mod input;
+mod rest;
 
 use cwd_check::CwdCheck;
 use input::PaneInput;
+#[cfg(unix)]
+pub(crate) use rest::ReaderHold;
+use rest::{Intake, ReaderRest};
 
 #[cfg(windows)]
 fn default_prog() -> CommandBuilder {
@@ -1283,6 +1287,18 @@ struct PtyBackend {
     #[cfg_attr(windows, allow(dead_code))]
     shell_pid: Option<u32>,
     integration_dir: Option<PathBuf>,
+    /// Where the pane's reader is between two reads, for a handoff to stop it.
+    #[cfg(unix)]
+    rest: Arc<ReaderRest>,
+}
+
+/// Where a pane's output comes from, and how its reader waits for it.
+struct Output {
+    reader: Box<dyn Read + Send>,
+    /// Returns once there is something to read, or at once if that cannot be
+    /// told, and takes nothing.
+    ready: Box<dyn Fn() + Send>,
+    rest: Arc<ReaderRest>,
 }
 
 /// The pty half of a pane, before it is wired up: opened and spawned into by
@@ -2107,6 +2123,12 @@ impl DaemonPane {
         } = parts;
 
         let id = state.id;
+        let rest = Arc::new(ReaderRest::new(state.remote.is_none()));
+        let output = Output {
+            reader: reader_handle,
+            ready: output_ready(master.as_ref()),
+            rest: rest.clone(),
+        };
         let state = Arc::new(Mutex::new(state));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let master = Arc::new(Mutex::new(Some(master)));
@@ -2120,6 +2142,8 @@ impl DaemonPane {
                 child: child.clone(),
                 shell_pid,
                 integration_dir,
+                #[cfg(unix)]
+                rest,
             }),
             input: input.clone(),
             shutting_down: shutting_down.clone(),
@@ -2169,10 +2193,10 @@ impl DaemonPane {
         let remote_master = master.clone();
         let agent_master = master.clone();
         let cwd_master = master.clone();
-        let reader = Self::spawn_reader(
+        let reader = Self::read_output(
             state,
             shutting_down,
-            reader_handle,
+            output,
             input,
             move || foreground_command_running(&fg_master, shell_pid),
             ForegroundProbes {
@@ -2189,6 +2213,10 @@ impl DaemonPane {
     }
 
     /// Reduce a live pane to what can be handed to another program image.
+    ///
+    /// To be asked with the pane's reader held and at rest
+    /// ([`Self::hold_reader`]). What a reader still busy takes off the
+    /// terminal after this is not in what this returns.
     ///
     /// Nothing is taken: the descriptor number is copied out, not the
     /// descriptor, and the pane keeps serving exactly as before. That is what
@@ -2222,6 +2250,7 @@ impl DaemonPane {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|master| master.as_raw_fd());
+        let kept_back = pty.rest.kept_back();
         // The state is asked before anything missing is acted on, so that a
         // broken pane is refused whatever else it lacks. The terminal's lock
         // was let go of above: the two are never held together.
@@ -2234,6 +2263,16 @@ impl DaemonPane {
         let (Some(master_fd), Some(child_pid)) = (master_fd, pty.shell_pid) else {
             return Ok(None);
         };
+        // In the copy alone: if the handoff fails, the reader still has it.
+        let mut ring = st.ring.snapshot();
+        match ring.last_mut() {
+            _ if kept_back.is_empty() => {}
+            Some(last) => last.bytes.extend(kept_back),
+            None => ring.push(crate::daemon::scrollback::Segment {
+                size: st.ring.tail_size(),
+                bytes: kept_back,
+            }),
+        }
         Ok(Some(Carried {
             id: self.id,
             owner: self.owner.clone(),
@@ -2241,7 +2280,7 @@ impl DaemonPane {
             child_pid,
             integration_dir: pty.integration_dir.clone(),
             size: st.ring.tail_size(),
-            ring: st.ring.snapshot(),
+            ring,
             cwd: st.cwd.clone(),
             osc_title: st.osc_title.clone(),
             shell_spec: st.shell_spec.clone(),
@@ -2255,6 +2294,16 @@ impl DaemonPane {
             agent_session: st.agent_session.clone(),
             head_modes: st.ring.head_modes.restore_bytes(),
         }))
+    }
+
+    /// Keeps the pane's reader from taking more off the terminal until what
+    /// this returns is dropped. Asks and does not wait: see
+    /// [`ReaderHold::at_rest_by`]. Everything else of the pane goes on.
+    ///
+    /// `None` for a native-SSH pane, which no handoff carries.
+    #[cfg(unix)]
+    pub(crate) fn hold_reader(&self) -> Option<ReaderHold> {
+        self.pty().map(|pty| pty.rest.hold())
     }
 
     /// Rebuild a pane around a pty this process already holds.
@@ -2485,10 +2534,38 @@ impl DaemonPane {
         }
     }
 
+    /// Reads a pane whose output comes off no terminal of this machine, and
+    /// which no handoff carries.
     fn spawn_reader(
         state: Arc<Mutex<PaneState>>,
         shutting_down: Arc<AtomicBool>,
-        mut reader: Box<dyn Read + Send>,
+        reader: Box<dyn Read + Send>,
+        input: PaneInput,
+        foreground_running: impl Fn() -> bool + Send + 'static,
+        probes: ForegroundProbes,
+        death: Arc<DeathReporter>,
+    ) -> JoinHandle<()> {
+        let local = state.lock().unwrap().remote.is_none();
+        let output = Output {
+            reader,
+            ready: Box::new(|| {}),
+            rest: Arc::new(ReaderRest::new(local)),
+        };
+        Self::read_output(
+            state,
+            shutting_down,
+            output,
+            input,
+            foreground_running,
+            probes,
+            death,
+        )
+    }
+
+    fn read_output(
+        state: Arc<Mutex<PaneState>>,
+        shutting_down: Arc<AtomicBool>,
+        output: Output,
         // The pane's input side, where the reader queues the answers it owes
         // the program (kitty-graphics query replies, OSC 5522 replies, the
         // stand-in answers to DA and color queries). Queued, never written
@@ -2505,26 +2582,16 @@ impl DaemonPane {
             agent: foreground_agent_fn,
             cwd: foreground_cwd_fn,
         } = probes;
+        let Output {
+            mut reader,
+            ready: output_ready,
+            rest,
+        } = output;
         std::thread::Builder::new()
             .name("tty7-daemon-pane-reader".to_string())
             .spawn(move || {
                 crate::core::threads::promote_to_user_interactive();
                 let mut sniffer = OscSniffer::new();
-                let mut clipboard = ClipboardSniffer::default();
-                // Kitty graphics interception (issue #213): lifts image
-                // sequences out of the stream *before* the ring/subscriber see
-                // them, so the base64 pixels never enter replay and the client's
-                // VT parser never chews through them. Zero-copy on the common
-                // no-graphics chunk — see [`GraphicsSniffer::sniff`].
-                //
-                // File/shm transfer (`t=s`/`t=f`/`t=t`) is honored only while the
-                // pane is *local*: the object/path names resolve on this host, and
-                // reading them can't leak across an SSH tunnel. A pane that starts
-                // local can `ssh` out mid-session, so the flag is refreshed from
-                // the same remote-context poll below. Seed it from the pane's
-                // current context so the first probe answers correctly.
-                let starts_local = state.lock().unwrap().remote.is_none();
-                let mut graphics = GraphicsSniffer::new_local(starts_local);
                 let mut buf = [0u8; 65536];
 
                 let trace = std::env::var("TTY7_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -2568,6 +2635,24 @@ impl DaemonPane {
                         gate.wait_below_high_water();
                     }
                     let tr0 = trace.then(std::time::Instant::now);
+                    output_ready();
+                    let mut reading = rest.begin();
+                    // Kitty graphics interception (issue #213): lifts image
+                    // sequences out of the stream *before* the ring/subscriber see
+                    // them, so the base64 pixels never enter replay and the client's
+                    // VT parser never chews through them. Zero-copy on the common
+                    // no-graphics chunk — see [`GraphicsSniffer::sniff`].
+                    //
+                    // File/shm transfer (`t=s`/`t=f`/`t=t`) is honored only while the
+                    // pane is *local*: the object/path names resolve on this host, and
+                    // reading them can't leak across an SSH tunnel. A pane that starts
+                    // local can `ssh` out mid-session, so the flag is refreshed from
+                    // the same remote-context poll below. It is seeded from the pane's
+                    // context at the start so the first probe answers correctly.
+                    let Intake {
+                        clipboard,
+                        graphics,
+                    } = &mut reading.intake;
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
@@ -2590,8 +2675,8 @@ impl DaemonPane {
                             let mut frames: Vec<GraphicsFrame> = Vec::new();
                             let passthrough = lift_out_of_band(
                                 raw,
-                                &mut clipboard,
-                                &mut graphics,
+                                clipboard,
+                                graphics,
                                 controller.is_some(),
                                 &input,
                                 &mut frames,
@@ -3473,6 +3558,13 @@ impl DaemonPane {
         slot.take().expect("a terminal handle")
     }
 
+    /// Keeps this pane's reader busy with a read until what it returns is
+    /// dropped.
+    #[cfg(all(test, unix))]
+    pub(crate) fn read_for_test(&self) -> impl Sized + '_ {
+        self.pty().expect("a pty pane").rest.begin()
+    }
+
     /// Holds this pane's state lock until what it returns is dropped, as a
     /// pane busy with its state would.
     #[cfg(all(test, unix))]
@@ -4261,6 +4353,29 @@ fn start_input(writer: Box<dyn Write + Send>, state: &Arc<Mutex<PaneState>>) -> 
             arm_interrupt(&state);
         }
     })
+}
+
+/// How `master`'s reader waits for output without taking it. On a descriptor
+/// of its own, since the reader can still be waiting when the pane lets go of
+/// the master's.
+#[cfg(unix)]
+fn output_ready(master: &(dyn MasterPty + Send)) -> Box<dyn Fn() + Send> {
+    let terminal = master
+        .as_raw_fd()
+        .map(|fd| unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned());
+    match terminal {
+        Some(Ok(terminal)) => Box::new(move || rest::await_output(&terminal)),
+        Some(Err(e)) => {
+            log::warn!("a handoff may lose some of a pane's output: no descriptor to wait on: {e}");
+            Box::new(|| {})
+        }
+        None => Box::new(|| {}),
+    }
+}
+
+#[cfg(not(unix))]
+fn output_ready(_master: &(dyn MasterPty + Send)) -> Box<dyn Fn() + Send> {
+    Box::new(|| {})
 }
 
 /// Everything a client needs to rebuild the pane's screen and status, in the
@@ -11997,6 +12112,195 @@ mod tests {
             shell.wait().expect("its status").exit_code(),
             128 + libc::SIGKILL as u32
         );
+    }
+
+    /// A pane whose reader is stopped for a handoff, and the pane the next
+    /// image makes of it.
+    #[cfg(unix)]
+    mod handed_on {
+        use super::*;
+        use std::os::fd::{BorrowedFd, IntoRawFd as _};
+        use std::time::Instant;
+
+        const AMPLE: Duration = Duration::from_secs(20);
+
+        fn sh(script: &str) -> Arc<DaemonPane> {
+            DaemonPane::spawn(
+                1,
+                Some(PathBuf::from("/")),
+                ws(80, 24),
+                Some(ShellSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script.into()],
+                    args_are_tty7_defaults: false,
+                }),
+                None,
+                None,
+                None,
+                false,
+                || {},
+            )
+            .expect("spawn pane")
+        }
+
+        fn output(pane: &DaemonPane) -> Vec<u8> {
+            let segments = pane.state.lock().unwrap().ring.snapshot();
+            segments.into_iter().flat_map(|seg| seg.bytes).collect()
+        }
+
+        fn await_output(pane: &DaemonPane, met: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+            let deadline = Instant::now() + AMPLE;
+            loop {
+                let seen = output(pane);
+                if met(&seen) {
+                    return seen;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "never came: {:?}",
+                    String::from_utf8_lossy(&seen[seen.len().saturating_sub(200)..])
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn ends_with(end: &[u8]) -> impl Fn(&[u8]) -> bool + '_ {
+            move |seen| seen.ends_with(end)
+        }
+
+        /// Waits until the reader has all of what ends in `shown` and then
+        /// `kept`, of which it keeps the latter to itself.
+        fn await_cut(pane: &DaemonPane, shown: &[u8], kept: &[u8]) {
+            let deadline = Instant::now() + AMPLE;
+            while pane.pty().unwrap().rest.kept_back() != kept {
+                assert!(Instant::now() < deadline, "never kept back");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let seen = output(pane);
+            assert!(seen.ends_with(shown), "{}", seen.escape_ascii());
+        }
+
+        /// The pane as the next image takes it over, on a descriptor of its
+        /// own, since the first is still this image's.
+        fn next_image_of(pane: &DaemonPane) -> Arc<DaemonPane> {
+            let mut carried = pane.carry().expect("a whole pane").expect("a pty pane");
+            carried.master_fd = unsafe { BorrowedFd::borrow_raw(carried.master_fd) }
+                .try_clone_to_owned()
+                .unwrap()
+                .into_raw_fd();
+            DaemonPane::adopt(carried, || {}).expect("adopt the pane")
+        }
+
+        fn stop_reading(pane: &DaemonPane) -> ReaderHold {
+            let hold = pane.hold_reader().expect("a pty pane");
+            assert!(
+                hold.at_rest_by(Instant::now() + AMPLE),
+                "it goes on reading"
+            );
+            hold
+        }
+
+        /// A program that writes numbered lines as fast as it can. Between the
+        /// two images none is lost and none is there twice.
+        #[test]
+        fn every_line_is_in_one_image_or_the_other() {
+            let pane = sh("i=0; while :; do i=$((i+1)); echo line $i; done");
+            await_output(&pane, |seen| seen.len() > 10_000);
+            let hold = stop_reading(&pane);
+            let next = next_image_of(&pane);
+            let crossed = output(&next).len();
+            let seen = await_output(&next, |seen| seen.len() > crossed + 200_000);
+            drop(hold);
+            pane.kill();
+            next.kill();
+
+            let seen = String::from_utf8(seen).unwrap();
+            let lines: Vec<&str> = seen.split("\r\n").collect();
+            // The last is still being written.
+            for (n, line) in lines[..lines.len() - 1].iter().enumerate() {
+                assert_eq!(*line, format!("line {}", n + 1));
+            }
+        }
+
+        /// A sequence the program was in the middle of when its pane was handed
+        /// on, whose start the reader keeps to itself until it has all of it.
+        #[test]
+        fn a_sequence_cut_in_two_is_whole_in_the_next_image() {
+            let pane = sh(
+                "stty -echo; printf 'plain\\033'; read x; printf '[31mred\\033_G'; read x; \
+                 printf 'f=32;AAAA\\033\\\\after'; read x",
+            );
+            await_cut(&pane, b"plain", b"\x1b");
+            let hold = stop_reading(&pane);
+            let next = next_image_of(&pane);
+            next.write_input(b"\n").unwrap();
+            await_cut(&next, b"plain\x1b[31mred", b"\x1b_G");
+
+            // Of a sequence that is not for the ring only the start crosses,
+            // which is enough for the rest not to be shown as text.
+            let hold_next = stop_reading(&next);
+            let last = next_image_of(&next);
+            last.write_input(b"\n").unwrap();
+            await_output(
+                &last,
+                ends_with(b"plain\x1b[31mred\x1b_Gf=32;AAAA\x1b\\after"),
+            );
+            drop((hold, hold_next));
+            for pane in [pane, next, last] {
+                pane.kill();
+            }
+        }
+
+        /// A handoff that fails after the panes were written down leaves the
+        /// stream as it was, a cut sequence included.
+        #[test]
+        fn a_reader_let_go_of_again_goes_on_where_it_was() {
+            let pane = sh("stty -echo; printf 'plain\\033'; read x; printf '[31mred'; read x");
+            await_cut(&pane, b"plain", b"\x1b");
+            let hold = stop_reading(&pane);
+            pane.carry().expect("a whole pane").expect("a pty pane");
+            pane.write_input(b"\n").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(output(&pane).ends_with(b"plain"), "it read on");
+            drop(hold);
+            await_output(&pane, ends_with(b"plain\x1b[31mred"));
+            pane.kill();
+        }
+
+        /// While its reader is stopped a pane still takes a client, input and a
+        /// size, and can be closed; its shell's end is told once it reads on.
+        #[test]
+        fn a_pane_whose_reader_is_stopped_can_still_be_used() {
+            let pane = sh("stty -echo; echo up; read x; exit 3");
+            await_output(&pane, |seen| seen.ends_with(b"up\r\n"));
+            let hold = stop_reading(&pane);
+            let (tx, rx) = mpsc::channel();
+            assert!(pane.attach(tx).is_some());
+            pane.resize(ws(100, 30));
+            pane.write_input(b"\n").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(pane.alive(), "its end was read");
+            assert!(
+                !rx.try_iter()
+                    .any(|msg| matches!(msg, DaemonMsg::Exited { .. }))
+            );
+            drop(hold);
+            let deadline = Instant::now() + AMPLE;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left).expect("the shell's end is told") {
+                    DaemonMsg::Exited { code } => break assert_eq!(code, Some(3)),
+                    _ => continue,
+                }
+            }
+
+            let other = sh("exec cat");
+            let hold = stop_reading(&other);
+            let began = Instant::now();
+            other.close();
+            assert!(began.elapsed() < Duration::from_secs(5), "closing it hung");
+            drop(hold);
+        }
     }
 
     /// A pane in a directory that does not answer, as on a mount whose server

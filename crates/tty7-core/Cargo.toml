@@ -162,6 +162,10 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Waiting for a pane's output without taking it (`daemon::pane::rest`):
+# macOS's own `poll` does not work on terminals. In the tree already, under
+# `portable-pty`.
+filedescriptor = "0.8"
 # A connect that does not wait on a daemon that stopped accepting
 # (`daemon::transport::connect_now`).
 socket2 = "0.6"

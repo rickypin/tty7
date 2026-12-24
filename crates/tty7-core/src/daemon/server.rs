@@ -1098,11 +1098,15 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
-    // Held until this returns: see `Crossing`.
+    // The new image cannot reap a child it did not start; it starts its own.
+    // Before the panes' readers are stopped, since it can take seconds, and no
+    // pane shows any output from then on. Started again when this returns.
+    let _gateway = crate::daemon::mobile::stop_for_handoff();
+
+    // Held until this returns: see `Standstill`.
     let Crossing {
         staged,
-        calls: _calls,
-        pinned: _pinned,
+        still: _still,
     } = match ready_crossing(registry, panes) {
         Ok(crossing) => crossing,
         Err(why) => return anyhow::anyhow!("cannot hand off: {why}"),
@@ -1120,33 +1124,47 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         sessions.cancel_all_pending_decisions();
     }
 
-    // The new image cannot reap a child it did not start; it starts its own.
-    crate::daemon::mobile::stop_for_handoff();
-
-    let failed = crate::daemon::handoff::take_over(
+    crate::daemon::handoff::take_over(
         exe,
         staged,
         registry.alloc_id(),
         crate::daemon::singleton::held_fd(),
-    );
-    // Still this program: the exec did not happen, so this daemon goes on
-    // serving, and so does its gateway.
-    crate::daemon::mobile::handoff_failed();
-    failed
+    )
 }
 
-/// What a handoff carries across: the panes' state, written down, and the
-/// panes themselves, held until the exec. The blob names a pane's terminal
-/// and its shell by number; a pane closed in between would otherwise give
-/// both up, and the numbers could be handed to another terminal or process
-/// before the new image takes them for the pane's.
+/// What a handoff carries across: the panes' state, written down, and what
+/// must not change from then until the exec.
 #[cfg(unix)]
 struct Crossing {
     staged: crate::daemon::handoff::Staged,
-    /// The exec would never be over with one of these out: see [`fs_calls`].
-    calls: fs_calls::Stopped<'static>,
-    pinned: Vec<Arc<DaemonPane>>,
+    still: Standstill,
 }
+
+/// What stands still from the moment the panes are written down until the
+/// exec, or until this is dropped because there was none. Then all of it goes
+/// on as if nothing had happened: the panes' output first of all, before a
+/// pane closed meanwhile is let go of, which waits for its reader, and for the
+/// filesystem that its history goes back to.
+#[cfg(unix)]
+struct Standstill {
+    /// The panes' readers, by pane. What a reader took off a terminal after
+    /// the pane was written down would be in neither image.
+    readers: Vec<(u64, crate::daemon::pane::ReaderHold)>,
+    /// The exec would never be over with one of these out: see [`fs_calls`].
+    #[allow(dead_code)] // Held, not read.
+    calls: Option<fs_calls::Stopped<'static>>,
+    /// The panes themselves. The blob names a pane's terminal and its shell by
+    /// number; a pane closed in between would otherwise give both up, and the
+    /// numbers could be handed to another terminal or process before the new
+    /// image takes them for the pane's.
+    panes: Vec<Arc<DaemonPane>>,
+}
+
+/// How long a handoff waits for the panes' readers to be done with the read
+/// they are busy with. That takes milliseconds, and nothing it does waits for
+/// a client or a program; for the rest of the time a SIGTERM waits too.
+#[cfg(unix)]
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How long a handoff waits for the panes' filesystem calls to come back. A
 /// filesystem that is there answers in a moment; for the rest of the time a
@@ -1166,6 +1184,12 @@ const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(50
 /// reason: that can fail, on a full disk for one, and a failure after it left
 /// the native-SSH panes hung up for a handoff that never happened.
 ///
+/// Every pane's reader is stopped before the first pane is written down, all
+/// of them asked before any is waited for. One that does not stop in time does
+/// not stop the handoff: what is lost with it is the output it is busy with,
+/// some 64 KiB at most, and a daemon that cannot be upgraded because of one
+/// pane is worse off.
+///
 /// Nor does it go ahead with one of the panes' filesystem calls out. The exec
 /// would wait for it with nothing served, for good if the filesystem never
 /// answers; refused, the daemon and every pane go on.
@@ -1175,7 +1199,32 @@ const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(50
 /// close has begun since is carried, and the exec cuts its close short.
 #[cfg(unix)]
 fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Crossing, String> {
-    let calls = fs_calls::CALLS.stop(FS_ANSWER_LIMIT).map_err(|mut stuck| {
+    // Whichever way this returns, what it has stopped goes on in the order
+    // `Standstill` has.
+    let mut still = Standstill {
+        readers: Vec::new(),
+        calls: None,
+        panes,
+    };
+    for pane in &still.panes {
+        if let Some(reader) = pane.hold_reader() {
+            still.readers.push((pane.id, reader));
+        }
+    }
+    let deadline = Instant::now() + READ_LIMIT;
+    let busy: Vec<String> = still
+        .readers
+        .iter()
+        .filter(|(_, reader)| !reader.at_rest_by(deadline))
+        .map(|(id, _)| format!("%{id}"))
+        .collect();
+    if !busy.is_empty() {
+        log::warn!(
+            "still reading after {READ_LIMIT:?}: {}; a handoff loses the output being read",
+            busy.join(" ")
+        );
+    }
+    let stopped = fs_calls::CALLS.stop(FS_ANSWER_LIMIT).map_err(|mut stuck| {
         stuck.sort_unstable();
         stuck.dedup();
         let stuck: Vec<String> = stuck.iter().map(|p| p.display().to_string()).collect();
@@ -1185,16 +1234,13 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
             stuck.join(", ")
         )
     })?;
+    still.calls = Some(stopped);
     let mut crossing = Vec::new();
-    let mut pinned = Vec::new();
     let mut closing = Vec::new();
     let mut broken = Vec::new();
-    for pane in panes {
+    for pane in &still.panes {
         match pane.carry() {
-            Ok(Some(carried)) => {
-                crossing.push(carried);
-                pinned.push(pane);
-            }
+            Ok(Some(state)) => crossing.push(state),
             Ok(None) => closing.push(pane.id),
             Err(why) => broken.push((pane.id, why)),
         }
@@ -1213,6 +1259,13 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
     }
     let staged = crate::daemon::handoff::stage(&crossing)
         .map_err(|e| format!("could not stage the handoff: {e}"))?;
+    // A native-SSH pane is let go of here, so that its far end sees the close
+    // before the exec. One with a reader stopped would wait for it to go on: it
+    // is hung up here, and let go of with the others.
+    let has_reader = |id| still.readers.iter().any(|(reader, _)| *reader == id);
+    still
+        .panes
+        .retain(|pane| !closing.contains(&pane.id) || has_reader(pane.id));
     for id in closing {
         // A native-SSH pane's session is cipher state in this process's
         // memory; the socket would cross and nothing able to speak on it
@@ -1224,11 +1277,7 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
         }
         crate::daemon::scrollback::forget(id);
     }
-    Ok(Crossing {
-        staged,
-        calls,
-        pinned,
-    })
+    Ok(Crossing { staged, still })
 }
 
 #[cfg(not(unix))]
@@ -3745,8 +3794,8 @@ mod tests {
             [(poisoned_id, poisoned_fd)],
             "a poisoned terminal lock still crosses, with its own terminal"
         );
-        let pinned: Vec<u64> = crossing.pinned.iter().map(|pane| pane.id).collect();
-        assert_eq!(pinned, [poisoned_id]);
+        let kept = &crossing.still.panes;
+        assert!(kept.iter().any(|pane| pane.id == poisoned_id), "let go of");
         for id in &closable {
             assert!(
                 reg.get(*id).is_none(),
@@ -3869,6 +3918,194 @@ mod tests {
         assert!(waited, "looked while calls are stopped");
         assert_eq!(meant, dir);
         assert_eq!((begun(&asked), begun(&dir) - before), (1, 1));
+        kill_pane(&reg, id);
+    }
+
+    /// From the moment the panes are written down until the exec no pane takes
+    /// anything off its terminal; and when there is no exec, for whatever
+    /// reason, every pane goes on.
+    #[cfg(unix)]
+    #[test]
+    fn no_pane_reads_on_after_it_is_written_down_until_the_handoff_fails() {
+        let (printing_id, broken_id) = (90_741, 90_742);
+        let reg = Registry::new();
+        let printing = script_pane(printing_id, "while :; do echo on; sleep 0.001; done");
+        let goes_on = || {
+            let mark = printing.scrollback_mark();
+            holds_within(std::time::Duration::from_secs(20), || {
+                printing.scrollback_mark() > mark
+            })
+        };
+        reg.insert(printing.clone());
+        assert!(goes_on());
+
+        let crossing = ready_crossing(&reg, reg.all()).expect("the handoff goes ahead");
+        let written_down = printing.scrollback_mark();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(printing.scrollback_mark(), written_down, "it read on");
+        // As when the exec fails.
+        drop(crossing);
+        assert!(goes_on(), "stopped by a handoff whose exec failed");
+
+        let broken = cat_pane(broken_id);
+        broken.break_for_test();
+        reg.insert(broken);
+        assert!(ready_crossing(&reg, reg.all()).is_err());
+        assert!(goes_on(), "stopped by a handoff that was refused");
+        kill_pane(&reg, broken_id);
+        kill_pane(&reg, printing_id);
+    }
+
+    /// Readers that are not done with a read in time are waited for, all of
+    /// them together no longer than one, and do not stop the handoff.
+    #[cfg(unix)]
+    #[test]
+    fn readers_that_do_not_stop_do_not_stop_a_handoff() {
+        let reg = Registry::new();
+        let stuck: Vec<_> = (90_750..90_762).map(cat_pane).collect();
+        for pane in &stuck {
+            reg.insert(pane.clone());
+        }
+        let reading: Vec<_> = stuck.iter().map(|pane| pane.read_for_test()).collect();
+
+        let began = Instant::now();
+        let crossing = ready_crossing(&reg, reg.all()).expect("the handoff goes ahead");
+        let took = began.elapsed();
+        assert!(took >= READ_LIMIT, "not waited for: {took:?}");
+        assert!(took < READ_LIMIT * 8, "waited for in turn: {took:?}");
+        assert_eq!(crossing.staged.panes.len(), stuck.len());
+        drop(crossing);
+        drop(reading);
+        for pane in &stuck {
+            kill_pane(&reg, pane.id);
+        }
+    }
+
+    /// Closing a pane waits for its reader. So none is closed with its reader
+    /// still stopped: not those a handoff closes, and not one that was closed
+    /// while the handoff was under way, when there is no exec after all.
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_closes_no_pane_whose_reader_it_keeps_stopped() {
+        let reg = Registry::new();
+        let mut terminals = Vec::new();
+        for id in 90_770..90_776 {
+            let pane = cat_pane(id);
+            terminals.push(pane.uncarriable_for_test());
+            reg.insert(pane);
+        }
+        for id in 90_780..90_786 {
+            reg.insert(cat_pane(id));
+        }
+        // Two seconds each is what they would take with the reader stopped.
+        let limit = std::time::Duration::from_secs(6);
+        let began = Instant::now();
+        let crossing = ready_crossing(&reg, reg.all()).expect("the handoff goes ahead");
+        assert!(began.elapsed() < limit, "{:?}", began.elapsed());
+        assert_eq!(crossing.staged.panes.len(), 6);
+
+        for id in 90_780..90_786 {
+            reg.remove(id).expect("the pane");
+        }
+        let began = Instant::now();
+        drop(crossing);
+        assert!(began.elapsed() < limit, "{:?}", began.elapsed());
+    }
+
+    /// Nor is one that somebody else closed while the handoff was under way,
+    /// when the handoff is then refused, for whatever reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_handoff_lets_go_of_the_readers_before_the_panes() {
+        type Refuse = fn(&DaemonPane) -> Option<fs_calls::Call<'static>>;
+        let refusals: [(&str, Refuse); 3] = [
+            ("is broken", |pane| {
+                pane.break_for_test();
+                None
+            }),
+            ("could not stage the handoff", |pane| {
+                use std::os::unix::ffi::OsStrExt as _;
+                pane.apply_reported_agent_event(crate::core::cli_agent::AgentEvent {
+                    cwd: Some(std::ffi::OsStr::from_bytes(b"/d\xff").into()),
+                    ..crate::core::cli_agent::parse_agent_event_body(
+                        br#"{"v":1,"agent":"codex","event":"prompt-submit","session_id":"s"}"#,
+                    )
+                    .unwrap()
+                })
+                .unwrap();
+                None
+            }),
+            ("/mnt/gone", |_| {
+                Some(fs_calls::CALLS.begin(std::path::Path::new("/mnt/gone")))
+            }),
+        ];
+        for (n, (why, refuse)) in (0u64..).zip(refusals) {
+            let ids = 90_800 + n * 10..90_806 + n * 10;
+            let reg = Registry::new();
+            for id in ids.clone() {
+                reg.insert(cat_pane(id));
+            }
+            let refusing = cat_pane(ids.end);
+            let _out = refuse(&refusing);
+            reg.insert(refusing);
+            let panes = reg.all();
+            for id in ids.clone() {
+                reg.remove(id).expect("the pane");
+            }
+
+            // Two seconds each is what they would take with the reader stopped.
+            let limit = std::time::Duration::from_secs(6);
+            let began = Instant::now();
+            let refused = ready_crossing(&reg, panes).err().expect("refused");
+            assert!(began.elapsed() < limit, "{why}: {:?}", began.elapsed());
+            assert!(refused.contains(why), "{refused}");
+            kill_pane(&reg, ids.end);
+        }
+    }
+
+    /// A pane a handoff closes gives its history back, which may ask the
+    /// filesystem, and that waits until the handoff is over.
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_does_not_wait_for_what_it_keeps_waiting() {
+        let id = 90_792;
+        let reg = Arc::new(Registry::new());
+        let closable = cat_pane(id);
+        let terminal = closable.uncarriable_for_test();
+        reg.insert(closable);
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("history");
+        std::fs::write(&origin, "old\n").unwrap();
+        let history = crate::daemon::history::path_for(id).expect("a place for it");
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, "old\nnew\n").unwrap();
+        std::fs::write(history.with_extension("seed"), "4").unwrap();
+        std::fs::write(history.with_extension("origin"), origin.to_str().unwrap()).unwrap();
+
+        let (over, is_over) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(ready_crossing(&reg, reg.all()).expect("the handoff goes ahead"));
+            over.send(()).unwrap();
+        });
+        is_over
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the handoff waits for itself");
+        assert_eq!(std::fs::read_to_string(&origin).unwrap(), "old\nnew\n");
+        drop(terminal);
+    }
+
+    /// The gateway a handoff stopped is started again when there was none.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_handoff_lets_the_gateway_start_again() {
+        let id = 90_791;
+        let reg = Registry::new();
+        let broken = cat_pane(id);
+        broken.break_for_test();
+        reg.insert(broken);
+        let why = hand_over(&reg, std::path::Path::new("/bin/sh")).to_string();
+        assert!(why.contains("is broken"), "{why}");
+        assert!(!crate::daemon::mobile::is_stopped_for_handoff());
         kill_pane(&reg, id);
     }
 

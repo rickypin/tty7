@@ -12,16 +12,17 @@
 //! `TTY7_HANDOFF_TO` names the build to hand over to, and the one the way back
 //! starts from, by default the one cargo built alongside this test.
 //! `scripts/test.sh --handoff-from <file> rehearsal` runs them in its
-//! sandbox. Naming a build of this same tree as the other one rehearses this
-//! build's own handoff: what goes missing then is this build's doing.
+//! sandbox. Naming the build to hand over to as the other one too rehearses
+//! this build's own handoff.
 //!
 //! What is checked, pane by pane:
 //! - the panes keep their ids, the daemon its pid, and a new image answers;
 //! - a value only a pane's shell holds is still there, and what the shell
 //!   printed before the handoff is in the pane's replay after it;
 //! - a pane writing numbered lines throughout replays them from the first,
-//!   repeats none, and loses only one short run at the handoff (see
-//!   [`lost_in_flight`]); each line carries its number twice, so the head of
+//!   repeats none, and loses none that this build hands over. One another
+//!   build hands over may lose one short run at the handoff (see
+//!   [`lost_in_flight`]). Each line carries its number twice, so the head of
 //!   a line the handoff cut, spliced to the tail of a later one, does not
 //!   read as a line that was never written;
 //! - a foreground job keeps its pid and its place in the pane's process tree,
@@ -40,10 +41,10 @@
 //!
 //! Not covered: native-SSH panes (which an old image closes before the exec),
 //! panes opened or closed while the handoff runs, a new image that cannot
-//! take over a pane, and the windows of either build reconnecting. Nor a new
-//! image that drops a few lines from the end of a ring it was handed (past
-//! the last one the window had been sent), or the first few it reads itself:
-//! from outside, that looks like lines in flight.
+//! take over a pane, and the windows of either build reconnecting. Nor, coming
+//! from another build, a new image that drops a few lines from the end of a
+//! ring it was handed (past the last one the window had been sent), or the
+//! first few it reads itself: from outside, that looks like lines in flight.
 
 // Linux and macOS, the two systems tty7's server runs a local daemon on that
 // hands over: Windows has no `exec`.
@@ -90,6 +91,11 @@ fn this_build() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_tty7-server")))
+}
+
+/// Whether what `from` does at a handoff is this build's doing.
+fn is_this_build(from: &Path) -> bool {
+    std::fs::read(from).unwrap() == std::fs::read(this_build()).unwrap()
 }
 
 struct Daemon {
@@ -379,10 +385,10 @@ fn has_ended(pid: u32) -> bool {
     state.starts_with('Z')
 }
 
-/// At most this many numbered lines may go missing at the handoff: about
-/// sixty milliseconds of them, as the pane writes one every three or so.
-/// Runs here lost one now and then, with upstream's build as the old one and
-/// with a build of this tree.
+/// At most this many numbered lines may go missing at the handoff of another
+/// build: about sixty milliseconds of them, as the pane writes one every three
+/// or so. Runs here lost one now and then, with upstream's build as the old
+/// one and with this fork's before it stopped a pane's reader for a handoff.
 const IN_FLIGHT_LIMIT: u64 = 20;
 
 /// How far past the last line a window attached at the handoff read the
@@ -397,9 +403,9 @@ const BEHIND_LIMIT: u64 = 100;
 /// earlier than `last_before`, the last number a window attached at the
 /// handoff read, and at most [`BEHIND_LIMIT`] past it.
 ///
-/// Those are the lines in flight: an image copies a pane's ring before its
-/// exec and goes on reading the pty until the exec, so what it read in
-/// between is in neither ring. It was sent to the windows attached then,
+/// Those are the lines in flight: a build that copies a pane's ring before its
+/// exec and goes on reading the pty until the exec leaves what it read in
+/// between in neither ring. It was sent to the windows attached then,
 /// though the last of it may still have been on its way when the exec closed
 /// their connections, so the run can end past `last_before`. It cannot end
 /// before it: the window read the lines after such a run from the old image,
@@ -436,6 +442,81 @@ fn lost_in_flight(numbers: &[u64], last_before: u64) -> Vec<u64> {
          (the attached client last read {last_before})"
     );
     lost
+}
+
+/// A pane that writes numbered lines throughout the handoff, read throughout
+/// by a client that is attached when the exec happens.
+struct Counting {
+    pane: u64,
+    reader: std::thread::JoinHandle<(Vec<u8>, std::io::Error)>,
+}
+
+impl Counting {
+    fn start(panes: &PaneClient) -> Counting {
+        let mut counting = spawn_shell(panes);
+        let pane = counting.pane_id();
+        counting
+            .input(
+                b"i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo tty7_seq_${i}_$i; sleep 0.002; done\r",
+            )
+            .expect("the shell takes input");
+        let mut seen = collect_until(&mut counting, numbered_line(50).as_bytes());
+        let reader = std::thread::spawn(move || {
+            loop {
+                match counting.recv() {
+                    Ok(DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes)) => {
+                        seen.extend_from_slice(&bytes)
+                    }
+                    Ok(_) => {}
+                    Err(e) => return (seen, e),
+                }
+            }
+        });
+        Counting { pane, reader }
+    }
+
+    /// From the first line to well past the handoff, each number is one more
+    /// than the last. Where another build handed over, except for the lines in
+    /// flight at the exec (see [`lost_in_flight`]): those are reported, and
+    /// must stay that few. Anything repeated, or lost anywhere else, fails.
+    fn assert_all_there(self, panes: &PaneClient, from_this_build: bool) {
+        let (read_before, ended) = self.reader.join().expect("the reading client");
+        // Cut off by the exec, not given up on after a wait.
+        assert!(
+            matches!(
+                ended.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "the client attached at the exec was not cut off: {ended}"
+        );
+        let last_before = *numbered_lines(&read_before)
+            .last()
+            .expect("the attached client read numbered lines");
+        let mut counting = attach(panes, self.pane);
+        let past = numbered_line(last_before + 500);
+        let seen = collect_until(&mut counting, past.as_bytes());
+        let numbers = numbered_lines(&seen);
+        let lost = lost_in_flight(&numbers, last_before);
+        if !lost.is_empty() {
+            eprintln!(
+                "lost in flight at the handoff: {lost:?} (the attached client last read \
+                 {last_before})"
+            );
+        }
+        assert!(
+            !from_this_build || lost.is_empty(),
+            "this build lost {lost:?} at its handoff (the attached client last read {last_before})"
+        );
+        // The pane has written far less than a ring holds, so the replay keeps
+        // every line from the first.
+        assert_eq!(
+            numbers.first(),
+            Some(&1),
+            "the replay does not start at the first line (the attached client last read \
+             {last_before})"
+        );
+        counting.input(b"\x03").expect("interrupt the counter");
+    }
 }
 
 /// Signals `pid` blocks, from `/proc/<pid>/status`.
@@ -549,28 +630,8 @@ fn another_build_hands_every_pane_to_this_one() {
     let secret = nonce();
     let quiet = pane_with_a_secret(&panes, &secret);
 
-    // Numbered lines, written throughout the handoff, read throughout by a
-    // client that is attached when the exec happens.
-    let mut counting = spawn_shell(&panes);
-    let counter = counting.pane_id();
-    counting
-        .input(
-            b"i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo tty7_seq_${i}_$i; sleep 0.002; done\r",
-        )
-        .expect("the shell takes input");
-    collect_until(&mut counting, numbered_line(50).as_bytes());
-    let reader = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        loop {
-            match counting.recv() {
-                Ok(DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes)) => {
-                    seen.extend_from_slice(&bytes)
-                }
-                Ok(_) => {}
-                Err(e) => return (seen, e),
-            }
-        }
-    });
+    let counting = Counting::start(&panes);
+    let counter = counting.pane;
     // And a client attached to it that reads nothing at all.
     let slow = panes
         .observe(counter, size())
@@ -635,42 +696,7 @@ fn another_build_hands_every_pane_to_this_one() {
     assert_eq!(alive_ids(&panes), ids_before, "the panes did not all cross");
     assert_secret_kept(&panes, quiet, &secret);
 
-    // From the first line to well past the handoff, each number is one more
-    // than the last, except for the lines in flight at the exec (see
-    // `lost_in_flight`). Those are the old image's doing (this tree's own,
-    // when a build of it is the old one); they are reported, and must stay
-    // that few. Anything repeated, or lost anywhere else, fails.
-    let (read_before, ended) = reader.join().expect("the reading client");
-    // Cut off by the exec, not given up on after a wait.
-    assert!(
-        matches!(
-            ended.kind(),
-            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-        ),
-        "the client attached at the exec was not cut off: {ended}"
-    );
-    let last_before = *numbered_lines(&read_before)
-        .last()
-        .expect("the attached client read numbered lines");
-    let mut counting = attach(&panes, counter);
-    let past = numbered_line(last_before + 500);
-    let seen = collect_until(&mut counting, past.as_bytes());
-    let numbers = numbered_lines(&seen);
-    let lost = lost_in_flight(&numbers, last_before);
-    if !lost.is_empty() {
-        eprintln!(
-            "lost in flight at the handoff: {lost:?} (the attached client last read {last_before})"
-        );
-    }
-    // The pane has written far less than a ring holds, so the replay keeps
-    // every line from the first.
-    assert_eq!(
-        numbers.first(),
-        Some(&1),
-        "the replay does not start at the first line (the attached client last read \
-         {last_before})"
-    );
-    counting.input(b"\x03").expect("interrupt the counter");
+    counting.assert_all_there(&panes, is_this_build(&from));
     drop(slow);
 
     // The job: the same process, in the same tree, and Ctrl-C still reaches it.
@@ -819,6 +845,8 @@ fn this_build_hands_every_pane_back_to_another() {
     let pid = daemon.recorded_pid();
     let secret = nonce();
     let pane = pane_with_a_secret(&panes, &secret);
+    let counting = Counting::start(&panes);
+    let counter = counting.pane;
 
     panes
         .hand_off(&other)
@@ -826,9 +854,12 @@ fn this_build_hands_every_pane_back_to_another() {
     let after = daemon.await_new_image(&before.instance);
     eprintln!("handed back: {:?} -> {:?}", before.build, after.build);
     assert_eq!(daemon.recorded_pid(), pid);
-    assert_eq!(alive_ids(&panes), BTreeSet::from([pane]));
+    assert_eq!(alive_ids(&panes), BTreeSet::from([pane, counter]));
     assert_secret_kept(&panes, pane, &secret);
-    let _ = panes.kill(pane);
+    counting.assert_all_there(&panes, true);
+    for id in [pane, counter] {
+        let _ = panes.kill(id);
+    }
 }
 
 #[test]

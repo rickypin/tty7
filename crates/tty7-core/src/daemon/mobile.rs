@@ -56,17 +56,32 @@ fn gateway() -> std::sync::MutexGuard<'static, Option<Child>> {
 
 /// Stops the gateway and waits for it, before this process becomes another
 /// program. The new image supervises afresh and starts its own.
-pub fn stop_for_handoff() {
+#[cfg(unix)]
+#[must_use]
+pub(crate) fn stop_for_handoff() -> StoppedForHandoff {
     HANDING_OFF.store(true, Ordering::SeqCst);
+    let stopped = StoppedForHandoff;
     if let Some(child) = gateway().take() {
         stop(child);
     }
+    stopped
 }
 
-/// A handoff that did not happen: this daemon carries on, and its supervisor
-/// starts the gateway again.
-pub fn handoff_failed() {
-    HANDING_OFF.store(false, Ordering::SeqCst);
+/// Dropped by a handoff that did not happen: this daemon carries on, and its
+/// supervisor starts the gateway again.
+#[cfg(unix)]
+pub(crate) struct StoppedForHandoff;
+
+#[cfg(all(test, unix))]
+pub(crate) fn is_stopped_for_handoff() -> bool {
+    HANDING_OFF.load(Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+impl Drop for StoppedForHandoff {
+    fn drop(&mut self) {
+        HANDING_OFF.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The gateway's state directory: `<config dir>/mobile/`.
