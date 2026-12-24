@@ -466,6 +466,7 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
         }
         ClientMsg::Attach { pane_id, .. } => {
             note(state, format!("attach {pane_id}"));
+            state.lock().unwrap().attached.push(pane_id);
             serve_pane(stream, state, pane_id);
             Ok(())
         }
@@ -476,6 +477,7 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
                 let pane_id = STARTED + state.started;
                 state.started += 1;
                 state.running.insert(pane_id);
+                state.attached.push(pane_id);
                 pane_id
             };
             let _ = DaemonMsg::Spawned { pane_id }.encode(&mut stream);
@@ -486,7 +488,8 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
     }
 }
 
-/// Has a client on `pane_id` until it lets go.
+/// Has a client on `pane_id` until it lets go. It is on record as attached from
+/// before it had any answer, so that a test can stop right there.
 fn serve_pane(mut stream: Stream, state: &Mutex<State>, pane_id: u64) {
     let size = WinSize {
         rows: 24,
@@ -494,7 +497,6 @@ fn serve_pane(mut stream: Stream, state: &Mutex<State>, pane_id: u64) {
         cell_w: 8,
         cell_h: 17,
     };
-    state.lock().unwrap().attached.push(pane_id);
     // Past the replay with the second one, for whoever waits for the end of it.
     // The client can have hung up by then.
     let _ = DaemonMsg::Size(size).encode(&mut stream);
