@@ -3694,7 +3694,12 @@ impl DaemonPane {
                 #[cfg(unix)]
                 Self::signal_group(p, libc::SIGKILL);
             }
-            PaneBackend::NativeSsh(b) => b.handle.close(),
+            PaneBackend::NativeSsh(b) => {
+                // Before the shell's channel, which holds the connection that
+                // the pane's remote forwards are withdrawn on.
+                crate::daemon::ssh::SshManager::global().close_pane(self.id);
+                b.handle.close();
+            }
         }
     }
 
@@ -3815,9 +3820,6 @@ impl DaemonPane {
 
 impl Drop for DaemonPane {
     fn drop(&mut self) {
-        if matches!(self.backend, PaneBackend::NativeSsh(_)) {
-            crate::daemon::ssh::SshManager::global().teardown_pane_forwards(self.id);
-        }
         self.hangup();
         if let PaneBackend::Pty(p) = &self.backend {
             if let Ok(mut child) = p.child.lock() {
