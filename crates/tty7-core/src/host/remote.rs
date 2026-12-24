@@ -2356,17 +2356,25 @@ mod tests {
             wire
         }
 
+        /// Not a pause of a fixed length after each piece: there are machines
+        /// where ten milliseconds of sleep take fifty, and those add up.
+        fn sleep_until(when: Instant) {
+            thread::sleep(when.saturating_duration_since(Instant::now()));
+        }
+
         /// `wire` a piece at a time, over `time` or longer. Says when the last
         /// piece was about to go.
         fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) -> Instant {
             let pieces = (time.as_millis() / PAUSE.as_millis()) as usize;
             let mut last = Instant::now();
+            let mut next = last;
             for piece in wire.chunks(wire.len().div_ceil(pieces)) {
                 last = Instant::now();
                 if sock.write_all(piece).is_err() {
                     break;
                 }
-                thread::sleep(PAUSE);
+                next += PAUSE;
+                sleep_until(next);
             }
             last
         }
@@ -2518,8 +2526,10 @@ mod tests {
 
         impl Write for Slow {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let mut next = Instant::now();
                 for little in buf.chunks(4096) {
-                    thread::sleep(PAUSE);
+                    next += PAUSE;
+                    sleep_until(next);
                     self.0.write_all(little)?;
                 }
                 Ok(buf.len())
