@@ -1717,6 +1717,8 @@ exec cat 3>&1 > /dev/null
             assert_eq!(b.vcx.debug_bounds(button), Some(at), "under the pointer");
             b.vcx.simulate_mouse_up(at.center(), left, none);
             assert_eq!(b.asked(), Some(b.path("two")));
+            b.open("one/src/main.rs");
+            assert_eq!(b.asked(), Some(b.path("one")));
             assert_eq!(b.started(), []);
         }
     }

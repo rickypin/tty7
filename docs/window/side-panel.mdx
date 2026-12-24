@@ -237,10 +237,10 @@ in.
 
 - It holds for every language server there, and for the packages below it in the
   same repository.
-- A submodule, or a worktree inside the repository, is asked about by itself if it
-  is a project of its own. One without a project file, or inside a Cargo or Go
-  workspace, is part of the project around it: its server is started there, and
-  the answer for that directory counts.
+- A submodule, or a worktree inside the repository, is asked about by itself when
+  its server would run in it. If the server would run in a directory around it,
+  because only that one has a project file for the language or because a Cargo or
+  Go workspace encloses it, the answer for that directory counts.
 - Outside a repository it holds for that directory only, not for projects further
   down.
 - It goes by the path, not by what is there: another project put in the same
