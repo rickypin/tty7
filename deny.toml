@@ -26,6 +26,13 @@ ignore = [
     # russh 0.62.2 pins curve25519-dalek to =5.0.0-rc.1; 5.1.0 has the fix,
     # and russh 0.65.0 and later allow it. Removed by tty7-42k.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0-rc.1 is pinned by russh 0.62.2, and is affected only when built on nightly with --cfg curve25519_dalek_backend=\"unstable_avx512\". tty7 builds on the stable toolchain that rust-toolchain.toml pins, without that cfg." },
+    # The fault is in the `ecdsa` crate, and its fix, 0.17.1, is in Cargo.lock.
+    # The advisory goes by the version of p521, which russh 0.62.2 pins to
+    # =0.14.0-rc.15; russh 0.65.2 and later allow the 0.14.1 it asks for.
+    # Removed by tty7-0jy.
+    { id = "RUSTSEC-2026-0662", reason = "p521 0.14.0-rc.15 is pinned by russh 0.62.2, and affected through ecdsa up to 0.17.0; Cargo.lock has ecdsa 0.17.1, which has the fix. tty7 signs with a P-521 key only to log in to an SSH server, and then over a SHA-512 digest, which is too short to be affected." },
+    # Unmaintained, with no known fault. Removed by tty7-jh2.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained. gpui, gpui-component and russh-sftp depend on it, so tty7 cannot drop it alone; it uses it itself for one thing, the local time of an entry in an agent's timeline." },
 ]
 
 [licenses]
