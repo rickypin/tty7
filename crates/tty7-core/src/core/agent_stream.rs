@@ -2813,7 +2813,7 @@ mod tests {
 
         // CLAUDE_PID is tolerated but never leaks into identity or events.
         let debug = format!("{events:?}");
-        assert!(!debug.contains("4242"));
+        assert!(!debug.contains("4004004004"));
         assert!(!debug.contains("do-not-copy"));
         assert!(!debug.contains("ignored sidechain without id"));
     }

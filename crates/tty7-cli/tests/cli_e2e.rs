@@ -16,6 +16,9 @@ const PASTE_AWARE_TEXT: &str = "tty7 paste aware input";
 const PI_FIXTURE: &str = include_str!("../../tty7-core/tests/fixtures/agent_stream/pi.jsonl");
 const CLAUDE_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude.jsonl");
+/// The pid in the two fixtures below, which nothing is to repeat. A shorter one
+/// turns up by chance, in a timestamp or an id.
+const CLAUDE_PID: &str = "4004004004";
 const CLAUDE_HOOKS_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_hooks.jsonl");
 const CLAUDE_MAIN_PERMISSION_FIXTURE: &str =
@@ -3308,7 +3311,8 @@ fn trace_claude_hooks_route_subagent_rows(daemon: &Daemon) {
     assert_eq!(log_events(&child_log, "end")[0]["outcome"], "unknown");
     let all_logs = format!("{main_log} {child_log}");
     assert!(!all_logs.contains("do-not-copy"));
-    assert!(!all_logs.contains("4242"));
+    assert!(CLAUDE_HOOKS_FIXTURE.contains(CLAUDE_PID));
+    assert!(!all_logs.contains(CLAUDE_PID));
     assert!(!all_logs.contains("ignored sidechain without id"));
 }
 
@@ -3397,7 +3401,8 @@ fn trace_claude_main_permission_request_sets_waiting(daemon: &Daemon) {
         !live_text.contains("MAIN_PERMISSION_SECRET_DO_NOT_LEAK"),
         "{live_text}"
     );
-    assert!(!live_text.contains("4242"), "{live_text}");
+    assert!(CLAUDE_MAIN_PERMISSION_FIXTURE.contains(CLAUDE_PID));
+    assert!(!live_text.contains(CLAUDE_PID), "{live_text}");
 
     gate.release();
     let out = trace
@@ -3436,7 +3441,7 @@ fn trace_claude_main_permission_request_sets_waiting(daemon: &Daemon) {
         !final_text.contains("MAIN_PERMISSION_SECRET_DO_NOT_LEAK"),
         "{final_text}"
     );
-    assert!(!final_text.contains("4242"), "{final_text}");
+    assert!(!final_text.contains(CLAUDE_PID), "{final_text}");
 }
 
 fn trace_auto_selects_adapters_and_tolerates_noisy_output(daemon: &Daemon) {
