@@ -4035,7 +4035,7 @@ impl TerminalView {
     /// other programs' output is never joined, since `ls` columns, separators
     /// and an editor's own wraps all look like Claude's.
     ///
-    /// Answers whether the clipboard got anything.
+    /// Answers whether there was any text for the clipboard.
     pub fn copy_selection(&mut self, raw: bool, cx: &mut Context<Self>) -> bool {
         let cfg = cx.global::<Config>();
         let join = !raw
@@ -4062,9 +4062,9 @@ impl TerminalView {
     }
 
     /// Answers whether the chord behind it is used up. Ctrl+C, the one that
-    /// clears what it copies, is only if the clipboard got something: a click
-    /// alone leaves a selection too, an empty one for a Shift-click to extend,
-    /// and the program would miss its interrupt.
+    /// clears what it copies, is only if there was text to copy: a click alone
+    /// leaves a selection too, an empty one for a Shift-click to extend, and the
+    /// program would miss its interrupt.
     pub fn copy_contextual(
         &mut self,
         clear_on_copy: bool,

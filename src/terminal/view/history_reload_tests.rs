@@ -197,6 +197,25 @@ fn the_run_action_runs_the_command_picked_before_a_load(cx: &mut TestAppContext)
     assert_eq!(written(cx, &window, &mut daemon), b"git diff\r");
 }
 
+/// Nor is the command it opened on given up for a better match that came in.
+#[gpui::test]
+fn the_menu_stays_on_the_first_command_when_a_better_one_loads(cx: &mut TestAppContext) {
+    let (window, mut daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            seed(view, &["make", "git status"]);
+            press(view, "ctrl-r", cx);
+            view.commit_text("gst", cx);
+            assert_eq!(rows(view), ["git status"]);
+            view.install_loaded_history(list(&["gst", "ls"]));
+            assert_eq!(rows(view), ["gst", "git status"]);
+            assert_eq!(selected(view), Some("git status"));
+            press(view, "cmd-enter", cx);
+        })
+        .unwrap();
+    assert_eq!(written(cx, &window, &mut daemon), b"git status\r");
+}
+
 /// The whole way: a shell gets to another machine, and Ctrl+R is there before
 /// that machine's history is.
 #[gpui::test]
