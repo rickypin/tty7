@@ -3,7 +3,7 @@
 //! tty7's local daemon is played by a thread on this process's own scratch
 //! endpoint, which takes every route to the one machine behind it. A control
 //! connection there is served for real, out of a machine tree of its own; its
-//! panes are numbers that can be listed, attached to and killed.
+//! panes are numbers that can be started, listed, attached to and killed.
 
 #![cfg(test)]
 
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gpui::TestAppContext;
-use tty7_core::core::machine::{MACHINE_FILE, MachineStore, PaneSeed};
+use tty7_core::core::machine::{MACHINE_FILE, MachineStore, PaneSeed, TabId};
 use tty7_core::daemon::control::{ControlClient, ControlClientMsg, ControlHello, ControlRequest};
 use tty7_core::host::local::LocalHost;
 use tty7_core::host::server::{AttachRegistry, Services, serve_halves_with, serve_with};
@@ -33,6 +33,9 @@ use crate::ui::app::quit_gpui_tests::{Win, open_window};
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::remote_workspace::{pane_workspace_for, panes_of};
 use crate::ui::windows::WindowRegistry;
+
+/// The first pane it is asked to start.
+pub(crate) const STARTED: u64 = 9000;
 
 pub(crate) struct FakeMachine {
     tree: Arc<MachineStore>,
@@ -56,10 +59,16 @@ struct State {
     /// How many more lead to its panes, if there is an end to them.
     pane_routes: Option<usize>,
     running: BTreeSet<u64>,
+    /// How many it was asked to start.
+    started: u64,
+    /// The ones it says it does not run.
+    refused: BTreeSet<u64>,
     /// The ones of them that are SSH connections of its own, and to where.
     ssh: HashMap<u64, String>,
     /// Panes a client is attached to right now.
     attached: Vec<u64>,
+    /// What was typed into which of them.
+    typed: Vec<(u64, String)>,
     /// The far ends of panes not connected to anything yet.
     unconnected: Vec<Stream>,
     /// What it was asked for, in that order.
@@ -132,6 +141,14 @@ impl FakeMachine {
         open_pane(&self.tree, &self.state, workspace, pane);
     }
 
+    /// The tab `pane` is in there. A tab of a window has to go by that id, or it
+    /// is one more with the same pane to the machine.
+    pub(crate) fn tab_of(&self, pane: u64) -> Option<TabId> {
+        let workspaces = self.tree.machine().workspaces;
+        let mut tabs = workspaces.iter().flat_map(|w| &w.tabs);
+        tabs.find(|tab| tab.root.contains(pane)).map(|tab| tab.id)
+    }
+
     /// `pane` runs on this computer: its daemon is played here as well, and
     /// tells the panes of both apart by nothing but their numbers.
     pub(crate) fn run_locally(&self, pane: u64) {
@@ -139,7 +156,8 @@ impl FakeMachine {
     }
 
     /// The connections to its panes go by `pane_route`, an attach by `attach` and
-    /// the pane's number, and control requests by the names they have on the wire.
+    /// the pane's number or, turned down, by `refuse`, the start of a new one by
+    /// `spawn`, and control requests by the names they have on the wire.
     pub(crate) fn asked(&self) -> Vec<String> {
         self.state().asked.clone()
     }
@@ -190,8 +208,20 @@ impl FakeMachine {
         self.state().ssh.insert(pane, host.into());
     }
 
+    /// Whoever attaches to `pane` is told that it does not run.
+    pub(crate) fn refuse_attaches_to(&self, pane: u64) {
+        self.state().refused.insert(pane);
+    }
+
     pub(crate) fn attached(&self) -> Vec<u64> {
         self.state().attached.clone()
+    }
+
+    /// What has been typed into `pane` so far.
+    pub(crate) fn typed_into(&self, pane: u64) -> String {
+        let typed = &self.state().typed;
+        let here = typed.iter().filter(|(id, _)| *id == pane);
+        here.map(|(_, typed)| typed.as_str()).collect()
     }
 
     pub(crate) fn routes(&self) -> usize {
@@ -420,36 +450,67 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
             state.lock().unwrap().running.remove(&pane_id);
             Ok(())
         }
+        ClientMsg::Attach { pane_id, .. } if state.lock().unwrap().refused.contains(&pane_id) => {
+            note(state, "refuse".into());
+            DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut stream)
+        }
         ClientMsg::Attach { pane_id, .. } => {
-            let size = WinSize {
-                rows: 24,
-                cols: 80,
-                cell_w: 8,
-                cell_h: 17,
-            };
             note(state, format!("attach {pane_id}"));
-            state.lock().unwrap().attached.push(pane_id);
-            // Past the replay with the second one, for whoever waits for the
-            // end of it. The client can have hung up by then.
-            let _ = DaemonMsg::Size(size).encode(&mut stream);
-            let ssh = state.lock().unwrap().ssh.get(&pane_id).cloned();
-            if let Some(host) = ssh {
-                let far = RemoteContext {
-                    kind: RemoteKind::NativeSsh,
-                    argv: Vec::new(),
-                    target: host,
-                };
-                let _ = DaemonMsg::RemoteContext(Some(far)).encode(&mut stream);
-            }
-            let _ = DaemonMsg::Output(Vec::new()).encode(&mut stream);
-            while !matches!(ClientMsg::read(&mut stream), Err(_) | Ok(ClientMsg::Detach)) {}
-            let attached = &mut state.lock().unwrap().attached;
-            let ours = attached.iter().position(|id| *id == pane_id);
-            attached.swap_remove(ours.unwrap());
+            serve_pane(stream, state, pane_id);
+            Ok(())
+        }
+        ClientMsg::Spawn { .. } => {
+            note(state, "spawn".into());
+            let pane_id = {
+                let mut state = state.lock().unwrap();
+                let pane_id = STARTED + state.started;
+                state.started += 1;
+                state.running.insert(pane_id);
+                pane_id
+            };
+            let _ = DaemonMsg::Spawned { pane_id }.encode(&mut stream);
+            serve_pane(stream, state, pane_id);
             Ok(())
         }
         other => Err(io::Error::other(format!("not played: {other:?}"))),
     }
+}
+
+/// Has a client on `pane_id` until it lets go.
+fn serve_pane(mut stream: Stream, state: &Mutex<State>, pane_id: u64) {
+    let size = WinSize {
+        rows: 24,
+        cols: 80,
+        cell_w: 8,
+        cell_h: 17,
+    };
+    state.lock().unwrap().attached.push(pane_id);
+    // Past the replay with the second one, for whoever waits for the end of it.
+    // The client can have hung up by then.
+    let _ = DaemonMsg::Size(size).encode(&mut stream);
+    let ssh = state.lock().unwrap().ssh.get(&pane_id).cloned();
+    if let Some(host) = ssh {
+        let far = RemoteContext {
+            kind: RemoteKind::NativeSsh,
+            argv: Vec::new(),
+            target: host,
+        };
+        let _ = DaemonMsg::RemoteContext(Some(far)).encode(&mut stream);
+    }
+    let _ = DaemonMsg::Output(Vec::new()).encode(&mut stream);
+    loop {
+        match ClientMsg::read(&mut stream) {
+            Err(_) | Ok(ClientMsg::Detach) => break,
+            Ok(ClientMsg::Input(typed)) => {
+                let typed = String::from_utf8_lossy(&typed).into_owned();
+                state.lock().unwrap().typed.push((pane_id, typed));
+            }
+            Ok(_) => {}
+        }
+    }
+    let attached = &mut state.lock().unwrap().attached;
+    let ours = attached.iter().position(|id| *id == pane_id);
+    attached.swap_remove(ours.unwrap());
 }
 
 fn serve_control(

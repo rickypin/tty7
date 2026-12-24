@@ -151,7 +151,8 @@ pub(crate) fn remembers_closed_tab(cx: &App, client_ws: WorkspaceId, tab: TabId)
 #[derive(Clone, Debug)]
 pub(crate) struct Retiring {
     pub tab: TabId,
-    /// The tab's panes on the window's machine.
+    /// The window's machine and workspace, and the tab's panes there.
+    pub on: (HostId, WorkspaceId),
     pub panes: Vec<u64>,
     pub route: crate::terminal::PaneRoute,
     pub coming: Vec<Coming>,
@@ -413,19 +414,14 @@ fn end_unsent_retirements(cx: &mut App, retired: &mut Vec<Retiring>, dropped: &[
 fn end_retired(cx: &mut App, retired: Retiring) {
     let Retiring {
         tab,
+        on,
         panes,
         route,
         coming,
     } = retired;
     log::info!("the machine never took closed tab {tab}; ending its panes from here");
     coming.iter().for_each(|pane| pane.end.set());
-    cx.background_executor()
-        .spawn(async move {
-            for pane in panes {
-                crate::terminal::RemoteTerminal::kill_pane_on(&route, pane);
-            }
-        })
-        .detach();
+    crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, panes);
 }
 
 /// What [`pump`] sends in one go. The retirements whose close is among it go
@@ -2562,6 +2558,14 @@ pub(crate) fn layout_is_pending(cx: &mut App, client_ws: WorkspaceId) -> bool {
         })
 }
 
+/// Whether a pull of this window's layout is out right now.
+pub(crate) fn layout_is_being_pulled(cx: &App, client_ws: WorkspaceId) -> bool {
+    let state = cx.try_global::<TreeSync>();
+    state
+        .and_then(|sync| sync.windows.get(&client_ws))
+        .is_some_and(|state| matches!(state.sync, SyncPhase::Unprimed { priming: true, .. }))
+}
+
 fn parked_for(cx: &mut App, client_ws: WorkspaceId) -> &mut Vec<ParkedOpen> {
     &mut cx
         .default_global::<TreeSync>()
@@ -3868,6 +3872,7 @@ mod tests {
     fn retiring(tab: TabId, panes: Vec<u64>) -> Retiring {
         Retiring {
             tab,
+            on: (HostId::LOCAL, WorkspaceId::new()),
             panes,
             route: crate::terminal::PaneRoute::Local,
             coming: Vec::new(),
