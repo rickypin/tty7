@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -217,17 +217,22 @@ pub(crate) struct SftpPanelState {
     /// that could not reach the daemon says nothing about the listing already
     /// on screen, and the transfer tray is the only place it belongs.
     jobs_error: Option<String>,
-    /// Uploads this panel started whose landing it has not listed yet.
+    /// Uploads this panel started whose landing it has not listed yet, by the
+    /// pane they go through: only that pane's list says how they are doing.
     ///
     /// An upload is written to `<name>.tty7-upload-<hex>` and renamed into
     /// place at the very end, so any listing taken while one is in flight
     /// shows the temporary name. These are the jobs a listing is owed to.
-    uploads_awaiting_listing: HashSet<u64>,
+    uploads_awaiting_listing: HashMap<u64, HashSet<u64>>,
     /// Local names handed to a download that has not created its file yet.
     /// Two quick downloads of the same remote file would otherwise both find
     /// the name free and the second would write over the first.
     claimed_downloads: HashSet<PathBuf>,
-    dismissed_jobs: HashSet<u64>,
+    /// The transfers put away with the tray, by pane. A daemon that has been
+    /// restarted numbers them from 1 again.
+    dismissed_jobs: HashMap<u64, HashSet<u64>>,
+    /// The transfers whose cancel did not go through, which go on, and why.
+    cancel_failed: HashMap<u64, String>,
     show_history: bool,
     tray_expanded: bool,
     pub(crate) loading: bool,
@@ -268,9 +273,10 @@ impl SftpPanelState {
             action_error: None,
             jobs: Vec::new(),
             jobs_error: None,
-            uploads_awaiting_listing: HashSet::new(),
+            uploads_awaiting_listing: HashMap::new(),
             claimed_downloads: HashSet::new(),
-            dismissed_jobs: HashSet::new(),
+            dismissed_jobs: HashMap::new(),
+            cancel_failed: HashMap::new(),
             show_history: false,
             tray_expanded: false,
             loading: false,
@@ -494,6 +500,7 @@ impl Tty7App {
         self.sftp_panel.editing_path_sub.clear();
         self.sftp_panel.jobs.clear();
         self.sftp_panel.jobs_error = None;
+        self.sftp_panel.cancel_failed.clear();
         self.sftp_panel.open_workspace = None;
         self.sftp_panel.login = None;
         self.sftp_panel.poll_gen = self.sftp_panel.poll_gen.wrapping_add(1);
@@ -1280,7 +1287,9 @@ impl Tty7App {
             };
             match target.route.transfer_start(spec) {
                 Ok(job_id) => {
-                    self.sftp_panel.uploads_awaiting_listing.insert(job_id);
+                    let owed = &mut self.sftp_panel.uploads_awaiting_listing;
+                    let owed = owed.entry(target.route.pane_id).or_default();
+                    owed.insert(job_id);
                 }
                 Err(e) => self.sftp_panel.action_error = Some(e),
             }
@@ -1293,7 +1302,15 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
-        self.sftp_panel.jobs = RemoteTerminal::sftp_transfer_cancel(job_id);
+        match RemoteTerminal::sftp_transfer_cancel(job_id) {
+            Ok(jobs) => {
+                self.sftp_panel.jobs = jobs;
+                self.sftp_panel.cancel_failed.remove(&job_id);
+            }
+            Err(e) => {
+                self.sftp_panel.cancel_failed.insert(job_id, e);
+            }
+        }
         cx.notify();
     }
 
@@ -1308,8 +1325,12 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_dismiss_tray(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<u64> = self.sftp_panel.jobs.iter().map(|j| j.job_id).collect();
-        self.sftp_panel.dismissed_jobs.extend(ids);
+        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+            return;
+        };
+        let ids = self.sftp_panel.jobs.iter().map(|j| j.job_id);
+        let dismissed = &mut self.sftp_panel.dismissed_jobs;
+        dismissed.entry(pane_id).or_default().extend(ids);
         self.sftp_panel.show_history = false;
         cx.notify();
     }
@@ -1343,6 +1364,9 @@ impl Tty7App {
         reply: Result<Vec<SftpJobProgress>, String>,
         cx: &mut Context<Self>,
     ) {
+        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+            return;
+        };
         let previous = std::mem::take(&mut self.sftp_panel.jobs);
         let (jobs, failure) = apply_poll(previous, reply);
         let failed = failure.is_some();
@@ -1352,12 +1376,26 @@ impl Tty7App {
             cx.notify();
             return;
         }
-        let owed = &self.sftp_panel.uploads_awaiting_listing;
-        let still_running = uploads_still_running(owed, &self.sftp_panel.jobs);
-        let settled = still_running.len() != owed.len();
-        self.sftp_panel.uploads_awaiting_listing = still_running;
+        let panel = &mut self.sftp_panel;
+        // One that is over and forgotten does not come back, but its number
+        // can: a restarted daemon counts transfers from 1, and may give a pane
+        // the number of an earlier one too.
+        if let Some(dismissed) = panel.dismissed_jobs.get_mut(&pane_id) {
+            dismissed.retain(|id| panel.jobs.iter().any(|job| job.job_id == *id));
+        }
+        panel.cancel_failed.retain(|id, _| {
+            let mut jobs = panel.jobs.iter();
+            jobs.any(|job| job.job_id == *id && matches!(job.state, SftpJobState::Running))
+        });
         cx.notify();
-        if settled {
+        let owed = panel.uploads_awaiting_listing.entry(pane_id).or_default();
+        let still_running = uploads_still_running(owed, &panel.jobs);
+        let settled = still_running.len() != owed.len();
+        // A listing that is on its way may have been taken before the upload
+        // got its name, and is not to be called off either. The next poll finds
+        // the same again.
+        if settled && !panel.loading {
+            *owed = still_running;
             let cwd = self.sftp_panel.cwd.clone();
             self.sftp_list(cwd, cx);
         }
@@ -2062,13 +2100,14 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_transfers_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.sftp_panel.open_pane_id?;
+        let pane_id = self.sftp_panel.open_pane_id?;
         let history = self.sftp_panel.show_history;
+        let dismissed = self.sftp_panel.dismissed_jobs.get(&pane_id);
         let jobs: Vec<&SftpJobProgress> = self
             .sftp_panel
             .jobs
             .iter()
-            .filter(|j| history || !self.sftp_panel.dismissed_jobs.contains(&j.job_id))
+            .filter(|j| history || !dismissed.is_some_and(|ids| ids.contains(&j.job_id)))
             .collect();
         // A poll that failed is worth a tray of its own. Without one the whole
         // footer vanishes at the moment the panel stops being able to say
@@ -2280,6 +2319,7 @@ impl Tty7App {
             && matches!(job.kind, SftpTransferKind::Download)
             && !job.local.is_empty();
         let local = job.local.clone();
+        let cancel_failed = self.sftp_panel.cancel_failed.get(&job_id);
 
         v_flex()
             .gap_0p5()
@@ -2343,6 +2383,15 @@ impl Tty7App {
                     .text_color(status_color)
                     .child(status),
             )
+            .children(cancel_failed.map(|error| {
+                div()
+                    .when(cfg!(test), |b| {
+                        b.debug_selector(|| format!("sftp-cancel-failed-{job_id}"))
+                    })
+                    .text_size(rems(META))
+                    .text_color(danger)
+                    .child(t_fmt(L10nKey::SftpCancelFailed, &[("error", error)]))
+            }))
     }
 }
 
@@ -2987,6 +3036,9 @@ mod gpui_tests {
         assert_eq!(panel(&app, &mut vcx), (true, RightPanelTab::Files));
     }
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 /// Two SSH panes in two tabs, the panel open over the first, and a daemon that
 /// answers for both and keeps what it was asked to change.

@@ -920,6 +920,7 @@ l10n_keys! {
     SftpTransferCancelledNote,
     SftpTransferError,
     SftpTransferListFailed,
+    SftpCancelFailed,
     SftpPasteUploadFailed,
     LinkFileOpenFailed,
     ForwardDisconnected,
