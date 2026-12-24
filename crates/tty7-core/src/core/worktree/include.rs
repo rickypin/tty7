@@ -18,8 +18,9 @@
 //! through `Host::read_file` / `write_file` under a budget — enough for the
 //! config files this is for, not for a dependency tree.
 //!
-//! No rule brings the worktrees under `.tty7/worktrees` along, and no directory
-//! is copied into itself.
+//! No rule brings the worktrees under `.tty7/worktrees` along, no directory is
+//! copied into itself, and nothing is written through a link that leads out of
+//! the new worktree ([`carry`] says so instead).
 
 use std::path::{Path, PathBuf};
 
@@ -57,19 +58,20 @@ pub fn carry(host: &dyn Host, main_root: &Path, worktree: &Path) -> Carried {
         return out;
     }
     let picked = picks(host, main_root, &rules);
+    if picked.is_empty() {
+        return out;
+    }
+    // Asked once for all of them: on a remote host it is a round trip.
+    let home = host.canonicalize(worktree).map_err(|e| unknown(&e));
     let mut budget = REMOTE_BUDGET;
     for rel in picked {
         let src = join_rel(host, main_root, &rel);
         let dst = join_rel(host, worktree, &rel);
-        if host.stat(&dst).is_ok() {
-            continue;
-        }
-        let result = if is_inside(host, &dst, &src) {
-            Err("the new worktree is inside it".into())
-        } else if host.id().is_local() {
-            copy_local(&src, &dst)
-        } else {
-            copy_remote(host, &src, &dst, &mut budget)
+        let result = match may_copy(host, &src, &dst, worktree, &home) {
+            Ok(false) => continue,
+            Ok(true) if host.id().is_local() => copy_local(&src, &dst),
+            Ok(true) => copy_remote(host, &src, &dst, &mut budget),
+            Err(e) => Err(e),
         };
         match result {
             Ok(()) => out.copied.push(rel),
@@ -201,7 +203,9 @@ fn beside_managed(host: &dyn Host, root: &Path, rel: String) -> Vec<String> {
     }
     let dir = join_rel(host, root, &rel);
     // A link is carried as one, and has nothing in it.
-    if !within(MANAGED, &rel) || !is_real_dir(host, &dir) {
+    let holds_them =
+        within(MANAGED, &rel) && host.stat(&dir).is_ok_and(|m| m.is_dir && !m.is_symlink);
+    if !holds_them {
         return vec![rel];
     }
     let Ok(entries) = host.read_dir(&dir, None) else {
@@ -214,21 +218,76 @@ fn beside_managed(host: &dyn Host, root: &Path, rel: String) -> Vec<String> {
         .collect()
 }
 
-fn is_real_dir(host: &dyn Host, path: &Path) -> bool {
-    host.stat(path).is_ok_and(|m| m.is_dir && !m.is_symlink)
+fn unknown(e: &dyn std::fmt::Display) -> String {
+    format!("cannot tell where the copy would go: {e}")
 }
 
-/// Whether `dst`, which need not be there yet, is inside the directory `src`,
-/// by where the two are on disk: `.tty7/worktrees` can be a link to a directory
-/// a rule asks for. Copied into itself, a directory never ends.
-fn is_inside(host: &dyn Host, dst: &Path, src: &Path) -> bool {
-    if !is_real_dir(host, src) {
-        return false;
+/// Whether `src` is to be copied to `dst`: not over what the checkout has there.
+/// `home` is where `worktree` is on disk, and the answer goes by that:
+///
+/// - The commit it was made from can have a link where the main checkout has a
+///   directory, and a copy would go wherever that leads.
+/// - `.tty7/worktrees` can be a link to a directory a rule asks for, and copied
+///   into itself a directory never ends.
+///
+/// `Err` is why it must not be, and a host that does not say is a reason too:
+/// the next thing it is asked, it may answer.
+fn may_copy(
+    host: &dyn Host,
+    src: &Path,
+    dst: &Path,
+    worktree: &Path,
+    home: &Result<PathBuf, String>,
+) -> Result<bool, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match host.stat(dst) {
+        Ok(_) => return Ok(false),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+        Err(e) => return Err(unknown(&e)),
     }
-    let real = host.canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    match nearest(host, dst) {
-        Ok(Some((dst, _))) => dst.starts_with(real),
-        _ => dst.starts_with(src),
+    let home = home.as_ref().map_err(String::clone)?;
+    let dir = dst.parent().unwrap_or(worktree);
+    let at = if dir == worktree {
+        home.clone()
+    } else {
+        nearest(host, dir)
+            .map_err(|e| unknown(&e))?
+            .ok_or_else(|| unknown(&dir.display()))?
+            .0
+    };
+    if !at.starts_with(home) {
+        return Err("a link there leads out of the new worktree".into());
+    }
+    // A link is copied as one, if at all, wherever it leads and whether or not
+    // that can be looked up.
+    let is_dir = if host.id().is_local() {
+        std::fs::symlink_metadata(src).map(|m| m.is_dir())
+    } else {
+        host.stat(src).map(|m| m.is_dir && !m.is_symlink)
+    };
+    if is_dir.map_err(|e| e.to_string())? {
+        let src = host.canonicalize(src).map_err(|e| unknown(&e))?;
+        if at.starts_with(src) {
+            return Err("the new worktree is inside it".into());
+        }
+    } else if leads_nowhere(host, dir, dst).map_err(|e| unknown(&e))? {
+        return Err("there is a link there that leads nowhere".into());
+    }
+    Ok(true)
+}
+
+/// Whether `dst` in `dir`, which was looked up and not found, is a link all the
+/// same. A file written to it would be made where the link leads. (A directory
+/// is not: making one fails.)
+fn leads_nowhere(host: &dyn Host, dir: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Some(name) = dst.file_name().map(|n| n.to_string_lossy()) else {
+        return Ok(false);
+    };
+    match host.read_dir(dir, None) {
+        Ok(all) => Ok(all.iter().any(|e| e.is_symlink && e.name == name)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

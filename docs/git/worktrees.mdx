@@ -49,6 +49,9 @@ config/local/*.json
 A path is copied only if it matches **and** git ignores it. The worktrees under
 `.tty7/worktrees` are left out, by a rule as wide as `*` too.
 
+Where the commit you start from has a symlink that leads out of the new
+worktree, nothing is copied through it.
+
 Copies are copy-on-write where the filesystem supports it (APFS on macOS,
 btrfs and XFS on Linux): a copied directory costs no disk until one side
 changes it. Nothing is symlinked, because two checkouts sharing one dependency

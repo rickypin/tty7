@@ -1684,19 +1684,260 @@ mod tests {
         }
     }
 
+    /// The commit a worktree is made from can have a link where the main
+    /// checkout has a directory or a file of its own.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_copied_through_a_link_out_of_the_new_worktree() {
+        for h in hosts() {
+            let repo = temp_repo("incl-out");
+            let outside = scratch("incl-outside");
+            let link = |to: &Path, at: &str| {
+                std::os::unix::fs::symlink(to, repo.join(at)).unwrap();
+            };
+            sh(&repo, &["git", "checkout", "-q", "-b", "links"]);
+            link(&outside, ".tty7");
+            link(&outside, "conf");
+            link(&outside.join("env"), ".env");
+            // This one stays inside, and nothing is wrong with it.
+            std::fs::create_dir(repo.join("kept")).unwrap();
+            std::fs::write(repo.join("kept/b.txt"), "b").unwrap();
+            link(Path::new("kept"), "within");
+            sh(&repo, &["git", "add", "."]);
+            sh(&repo, &["git", "commit", "-q", "-m", "links"]);
+            sh(&repo, &["git", "checkout", "-q", "-"]);
+
+            let own = [".env", ".tty7/setup", "conf/deep/c", "conf/c", "within/c"];
+            for file in own {
+                let file = repo.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "own").unwrap();
+            }
+            std::fs::write(repo.join(".gitignore"), ".env\n.tty7/\nc\n").unwrap();
+            std::fs::write(repo.join(".worktreeinclude"), ".env\n.tty7/\nc\n").unwrap();
+            let wt = create(
+                &*h,
+                &repo,
+                &WorktreeRequest {
+                    base: "links".into(),
+                    ..req("incl-out-wt")
+                },
+            )
+            .unwrap();
+            let left: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
+            assert!(left.is_empty(), "{left:?}");
+            let out = "a link there leads out of the new worktree";
+            let mut skipped = wt.carried.skipped.clone();
+            skipped.sort();
+            let want = [
+                (".env", "there is a link there that leads nowhere"),
+                (".tty7/setup", out),
+                ("conf/c", out),
+                ("conf/deep/c", out),
+            ];
+            assert_eq!(skipped, want.map(|(p, why)| (p.into(), why.into())));
+            assert_eq!(wt.carried.copied, ["within/c"]);
+            assert!(wt.path.join("kept/c").exists());
+            let _ = std::fs::remove_dir_all(&repo);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+    }
+
+    /// This machine as a remote host that once does not say: the first time it
+    /// is asked `what` about `about`, the answer is `says`.
+    #[cfg(unix)]
+    struct Stalls {
+        machine: crate::host::SharedHost,
+        what: &'static str,
+        about: PathBuf,
+        says: std::io::ErrorKind,
+        done: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(unix)]
+    impl Stalls {
+        fn answer<T>(
+            &self,
+            what: &str,
+            p: &Path,
+            answer: impl FnOnce() -> std::io::Result<T>,
+        ) -> std::io::Result<T> {
+            use std::sync::atomic::Ordering;
+            if what == self.what && p == self.about && !self.done.swap(true, Ordering::SeqCst) {
+                return Err(self.says.into());
+            }
+            answer()
+        }
+    }
+
+    #[cfg(unix)]
+    mod stalls {
+        use super::Stalls;
+        use crate::host::*;
+        use std::io;
+        use std::path::{Path, PathBuf};
+
+        impl Host for Stalls {
+            fn id(&self) -> HostId {
+                HostId::from_connection_key("stalls")
+            }
+            fn separator(&self) -> char {
+                self.machine.separator()
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                self.machine.is_absolute(p)
+            }
+            fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
+                self.answer("read_dir", dir, || self.machine.read_dir(dir, root))
+            }
+            fn stat(&self, p: &Path) -> io::Result<Meta> {
+                self.answer("stat", p, || self.machine.stat(p))
+            }
+            fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+                self.answer("read_file", p, || self.machine.read_file(p, max_bytes))
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                self.answer("canonicalize", p, || self.machine.canonicalize(p))
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                unimplemented!()
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                unimplemented!()
+            }
+            fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
+                self.machine.write_file(p, bytes)
+            }
+            fn create_file_new(&self, p: &Path) -> io::Result<()> {
+                self.machine.create_file_new(p)
+            }
+            fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+                self.machine.create_dir(p, recursive)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.machine.rename(from, to)
+            }
+            fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+                self.machine.remove(p, recursive)
+            }
+            fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+                self.machine.repo_root(p)
+            }
+            fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+                self.machine.git(cwd, args)
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                unimplemented!()
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                unimplemented!()
+            }
+        }
+    }
+
+    /// The next question it answers again, and the copy would go ahead.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_copied_while_the_host_does_not_say_where_it_would_go() {
+        use std::io::ErrorKind::{PermissionDenied, TimedOut};
+        // What is asked, about what in the main checkout or in the new
+        // worktree, and what is not copied then.
+        for (nth, (what, main, about, says, not_copied)) in [
+            ("stat", true, "store", TimedOut, "store"),
+            ("canonicalize", true, "store", TimedOut, "store"),
+            ("stat", false, "store", TimedOut, "store"),
+            ("canonicalize", false, "conf", TimedOut, "conf/c"),
+            ("canonicalize", false, "conf", PermissionDenied, "conf/c"),
+            ("read_dir", false, "conf", TimedOut, "conf/c"),
+            ("stat", false, "conf/c", TimedOut, "conf/c"),
+            ("canonicalize", false, "", TimedOut, "conf/c store"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let repo = temp_repo(&format!("incl-stall-{nth}"));
+            std::fs::create_dir(repo.join("conf")).unwrap();
+            std::fs::write(repo.join("conf/b.txt"), "b").unwrap();
+            std::fs::write(repo.join(".gitignore"), "c\n/store/\n").unwrap();
+            sh(&repo, &["git", "add", "."]);
+            sh(&repo, &["git", "commit", "-q", "-m", "conf"]);
+            std::fs::write(repo.join("conf/c"), "own").unwrap();
+            std::fs::write(repo.join(".worktreeinclude"), "c\n/store/\n").unwrap();
+            std::fs::create_dir_all(repo.join("store/wts")).unwrap();
+            std::fs::create_dir(repo.join(".tty7")).unwrap();
+            std::os::unix::fs::symlink("../store/wts", repo.join(".tty7/worktrees")).unwrap();
+            // As git spells it, and so the code that asks.
+            let root = repo_dir(&*h(), &repo).unwrap().0;
+            let name = deep("stall");
+            let within = if main {
+                root
+            } else {
+                managed_root(&*h(), &root).join(&name)
+            };
+            let host = Stalls {
+                machine: h(),
+                what,
+                about: match about {
+                    "" => within,
+                    _ => within.join(about),
+                },
+                says,
+                done: Default::default(),
+            };
+            let wt = create(&host, &repo, &req(&name)).unwrap();
+            assert!(host.done.into_inner(), "{what} {about}: never asked");
+            for rel in ["conf/c", "store"] {
+                let said = wt.carried.skipped.iter().find(|(p, _)| p == rel);
+                let said = said.map_or("", |(_, why)| why.as_str());
+                let want = if not_copied.split(' ').any(|p| p == rel) {
+                    match says {
+                        TimedOut => "timed out",
+                        // It is not said why, only what could not be looked up.
+                        _ => "/conf",
+                    }
+                } else if rel == "store" {
+                    "the new worktree is inside it"
+                } else {
+                    ""
+                };
+                assert!(said.ends_with(want), "{what} {about}: {rel}: {said}");
+                assert_eq!(said.is_empty(), want.is_empty(), "{what} {about}: {rel}");
+                let there = wt.path.join(rel).exists();
+                assert_eq!(there, want.is_empty(), "{what} {about}: {rel}");
+            }
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
     /// Nothing is copied into anything where `.tty7` itself is a link.
     #[cfg(unix)]
     #[test]
     fn a_link_to_where_the_worktrees_are_is_carried_as_the_link() {
         let repo = temp_repo("incl-tty7-link");
-        std::fs::write(repo.join(".gitignore"), "/.tty7\n/store/\n").unwrap();
-        std::fs::write(repo.join(".worktreeinclude"), ".tty7\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "/.tty7\n/store/\n/gone\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".tty7\ngone\n").unwrap();
+        // Where it leads has nothing to do with it.
+        std::os::unix::fs::symlink("not/there", repo.join("gone")).unwrap();
         std::fs::create_dir_all(repo.join("store/setup")).unwrap();
         let store = repo.join("store");
         std::os::unix::fs::symlink(&store, repo.join(".tty7")).unwrap();
         let wt = create(&*h(), &repo, &req(&deep("link"))).unwrap();
-        assert_eq!(wt.carried.copied, [".tty7"]);
+        assert_eq!(wt.carried.copied, [".tty7", "gone"]);
         assert_eq!(wt.carried.skipped, []);
+        let gone = std::fs::read_link(wt.path.join("gone")).unwrap();
+        assert_eq!(gone, Path::new("not/there"));
         assert_eq!(std::fs::read_link(wt.path.join(".tty7")).unwrap(), store);
         let _ = std::fs::remove_dir_all(&repo);
     }
