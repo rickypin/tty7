@@ -108,6 +108,8 @@ pub(crate) struct OpenFile {
     /// connected, and is replaced by that of the pane that comes after it (see
     /// `sftp_route`).
     pub(crate) host: SharedHost,
+    /// For a file opened over SFTP, the server it is on.
+    sftp: Option<sftp_route::SftpOrigin>,
     pub(crate) input: Entity<InputState>,
     pub(crate) dirty: bool,
     saved: Fingerprint,
@@ -335,9 +337,6 @@ pub(crate) struct EditorPanelState {
     watch_dirty: bool,
     watched_dirs: HashSet<PathBuf>,
     watched_files: HashSet<PathBuf>,
-    /// The server behind each SFTP host a file was opened through, `None` for
-    /// one that cannot be told — see `sftp_route`.
-    sftp_servers: HashMap<HostId, Option<crate::daemon::ssh::ConnectionKey>>,
     events_tx: smol::channel::Sender<Vec<PathBuf>>,
     /// Back/forward history, outlines and Go to Symbol's preview.
     nav: nav::EditorNav,
@@ -394,7 +393,6 @@ impl EditorPanelState {
             watch_dirty: false,
             watched_dirs: HashSet::new(),
             watched_files: HashSet::new(),
-            sftp_servers: HashMap::new(),
             events_tx: tx,
             nav: nav::EditorNav::new(cx),
             problems: Default::default(),
@@ -1191,6 +1189,7 @@ impl Tty7App {
         let p = path.to_path_buf();
         let requested = p.clone();
         let host_id = host.id();
+        let sftp = self.editor_sftp_origin(host_id, cx);
         HostOps::run_in(
             host.clone(),
             window,
@@ -1199,6 +1198,11 @@ impl Tty7App {
             move |app, opened, window, cx| match opened {
                 Ok(loaded) => {
                     let id = app.editor_install(host, loaded, tab, true, window, cx);
+                    if let Some(f) = app.buffer_mut(id)
+                        && f.sftp.is_none()
+                    {
+                        f.sftp = sftp;
+                    }
                     // Against `requested`, not the loaded path: the host
                     // canonicalised it on the way through, and a link that
                     // named a symlink would otherwise lose the line it asked
@@ -1396,6 +1400,7 @@ impl Tty7App {
             path,
             untitled,
             host,
+            sftp: None,
             input,
             dirty: false,
             saved,
@@ -2113,6 +2118,7 @@ impl Tty7App {
                 // Whatever is still out was asked of the other machine, which
                 // may never answer.
                 f.host = host;
+                f.sftp = None;
                 f.save_seq = f.save_seq.wrapping_add(1);
                 f.reload_seq = f.reload_seq.wrapping_add(1);
                 f.saving = false;
@@ -2316,6 +2322,11 @@ impl Tty7App {
                                 return;
                             }
                             let _ = app.update_in(cx, |app, window, cx| {
+                                // Saved on another machine meanwhile, which
+                                // the question was not about.
+                                if app.buffer(id).is_none_or(|f| f.save_seq != seq) {
+                                    return;
+                                }
                                 app.editor_save_to(id, path, then_close, window, cx);
                             });
                         })

@@ -15,7 +15,7 @@ use super::{BufferId, OpenFile};
 use crate::daemon::ssh::ConnectionKey;
 use crate::terminal::view::TerminalView;
 use crate::ui::app::Tty7App;
-use crate::ui::host_ops::{HostId, SharedHost};
+use crate::ui::host_ops::HostId;
 use crate::ui::machine_mirror::MachineMirrors;
 use crate::ui::sftp::SftpRoute;
 use crate::ui::sftp_host::SftpHost;
@@ -36,19 +36,34 @@ fn server_of(view: &TerminalView, cx: &App) -> Option<ConnectionKey> {
         return Some(ConnectionKey::from_spec(&spec));
     }
     // A pane this window attached to rather than dialled, as after a restart
-    // of the app. The tree has what it was dialled with.
+    // of the app.
+    server_on_record(view.pane_id, cx)
+}
+
+/// The same for any pane of the daemon on this computer, whichever window it
+/// is in, by what the machine's tree says it was dialled with.
+fn server_on_record(pane: u64, cx: &App) -> Option<ConnectionKey> {
     MachineMirrors::machine(cx, HostId::LOCAL)?
         .panes
         .iter()
-        .find(|record| record.id == view.pane_id)?
+        .find(|record| record.id == pane)?
         .ssh_spec
         .as_deref()
         .map(ConnectionKey::from_spec)
 }
 
+/// Where a file opened over SFTP belongs. Kept with the file, because its host
+/// cannot tell: that one is known by the id of a pane, and after a restart of
+/// the daemon the same id can be a pane on another server.
+pub(super) struct SftpOrigin {
+    pane: u64,
+    server: Option<ConnectionKey>,
+}
+
 /// A pane of this window, as a way to a server.
 struct SftpPane {
     entity: EntityId,
+    id: u64,
     route: SftpRoute,
     host: HostId,
     server: Option<ConnectionKey>,
@@ -63,6 +78,7 @@ impl SftpPane {
         let route = SftpRoute::new(view.pane_id, view.workspace().cloned());
         SftpPane {
             entity,
+            id: view.pane_id,
             host: route.host_id(),
             route,
             server: server_of(view, cx),
@@ -72,9 +88,16 @@ impl SftpPane {
         }
     }
 
-    /// Whether files opened through `host`, on `server`, can be reached here.
-    fn leads_to(&self, host: HostId, server: Option<&ConnectionKey>) -> bool {
-        self.host == host || (server.is_some() && self.server.as_ref() == server)
+    /// Whether `f` can be reached here. By its server, and by the pane it was
+    /// opened through only where one of the two servers cannot be told.
+    fn leads_to(&self, f: &OpenFile) -> bool {
+        match (
+            &self.server,
+            f.sftp.as_ref().and_then(|o| o.server.as_ref()),
+        ) {
+            (Some(here), Some(there)) => here == there,
+            _ => self.host == f.host.id(),
+        }
     }
 }
 
@@ -87,56 +110,54 @@ impl Tty7App {
             .collect()
     }
 
-    /// The host for files opened through `route`, with the server it leads to
-    /// noted down for when the pane is gone.
-    pub(crate) fn editor_sftp_host(&mut self, route: SftpRoute, cx: &App) -> SharedHost {
-        let id = route.host_id();
-        let server = self
-            .sftp_panes(cx)
-            .into_iter()
-            .find(|pane| pane.host == id)
-            .and_then(|pane| pane.server);
-        self.editor.sftp_servers.insert(id, server);
-        Arc::new(SftpHost::new(route))
+    /// Where files opened through `host` belong, if that is the connection of
+    /// a pane in this window.
+    pub(super) fn editor_sftp_origin(&self, host: HostId, cx: &App) -> Option<SftpOrigin> {
+        let pane = self.sftp_panes(cx).into_iter().find(|p| p.host == host)?;
+        Some(SftpOrigin {
+            pane: pane.id,
+            server: pane.server,
+        })
     }
 
     /// Moves the files whose pane is gone, or lost its connection, to one that
     /// is connected to the same server. What the file on it was like when it
     /// was last read moves along, so the next save still finds out if somebody
     /// else has written it since.
+    ///
+    /// Each file by its own server, whatever host it shares with others: two
+    /// files on one pane id can be on two servers.
     pub(super) fn editor_follow_sftp_panes(&mut self, cx: &App) {
-        let mut hosts: Vec<HostId> = Vec::new();
-        for id in self.editor.buffers.iter().map(|f| f.host.id()) {
-            if self.editor.sftp_servers.contains_key(&id) && !hosts.contains(&id) {
-                hosts.push(id);
-            }
-        }
-        if hosts.is_empty() {
+        if self.editor.buffers.iter().all(|f| f.sftp.is_none()) {
             return;
         }
         let panes = self.sftp_panes(cx);
-        for old in hosts {
-            let Some(Some(server)) = self.editor.sftp_servers.get(&old).cloned() else {
+        for f in &mut self.editor.buffers {
+            let Some(SftpOrigin {
+                pane: id,
+                server: Some(server),
+            }) = &mut f.sftp
+            else {
                 continue;
             };
-            let own = panes.iter().find(|pane| pane.host == old);
-            let on_it = |pane: &&SftpPane| pane.server.as_ref() == Some(&server);
+            let on_it = |pane: &&SftpPane| pane.server.as_ref() == Some(&*server);
+            let own = panes.iter().find(|pane| pane.host == f.host.id());
             if own.is_some_and(|pane| on_it(&pane) && !pane.over) {
                 continue;
             }
-            let host = if let Some(to) = panes.iter().find(|pane| pane.connected && on_it(pane)) {
-                SftpHost::new(to.route.clone())
-            } else if own.is_some_and(|pane| pane.server.is_some() && !on_it(&pane)) {
-                SftpHost::lost(server.as_str())
-            } else {
+            if let Some(to) = panes.iter().find(|pane| pane.connected && on_it(pane)) {
+                f.host = Arc::new(SftpHost::new(to.route.clone()));
+                *id = to.id;
                 continue;
+            }
+            // The pane can have moved to another window, and is as good there.
+            // But not if that id is a pane on another server by now.
+            let there = match own {
+                Some(pane) => pane.server.clone(),
+                None => server_on_record(*id, cx),
             };
-            let host: SharedHost = Arc::new(host);
-            self.editor.sftp_servers.insert(host.id(), Some(server));
-            for f in &mut self.editor.buffers {
-                if f.host.id() == old {
-                    f.host = host.clone();
-                }
+            if there.is_some_and(|there| there != *server) {
+                f.host = Arc::new(SftpHost::lost(server.as_str()));
             }
         }
     }
@@ -151,8 +172,7 @@ impl Tty7App {
     /// Unsaved files that closing these panes would leave with no way to be
     /// saved: nothing else in the window leads to the server they are on.
     fn editor_unsaved_stranded(&self, closing: &[EntityId], cx: &App) -> Vec<BufferId> {
-        let servers = &self.editor.sftp_servers;
-        let on_sftp = |f: &&OpenFile| f.dirty && servers.contains_key(&f.host.id());
+        let on_sftp = |f: &&OpenFile| f.dirty && f.sftp.is_some();
         if !self.editor.buffers.iter().any(|f| on_sftp(&f)) {
             return Vec::new();
         }
@@ -164,12 +184,8 @@ impl Tty7App {
             .buffers
             .iter()
             .filter(on_sftp)
-            .filter(|f| {
-                let host = f.host.id();
-                let server = servers.get(&host).and_then(Option::as_ref);
-                closing.iter().any(|pane| pane.leads_to(host, server))
-                    && !left.iter().any(|pane| pane.leads_to(host, server))
-            })
+            .filter(|f| closing.iter().any(|pane| pane.leads_to(f)))
+            .filter(|f| !left.iter().any(|pane| pane.leads_to(f)))
             .map(OpenFile::id)
             .collect()
     }
@@ -596,6 +612,75 @@ mod gpui_tests {
             });
         }
 
+        /// A second tab, pane 2 on `db`, with the file there open and edited.
+        /// Answers with the two files, the one on `web` first.
+        fn and_one_on_db(&mut self) -> [BufferId; 2] {
+            let on_web = self.id;
+            self.edit("for web\n");
+            self.ssh_tab(2, "db");
+            self.update(|app, _, _| app.active = 1);
+            self.open_the_file();
+            assert_eq!(self.text(), "as db has it\n");
+            self.edit("for db\n");
+            [on_web, self.id]
+        }
+
+        /// The daemon was restarted, and has given pane ids out anew: each tab
+        /// has one pane by now, with this id, on this server or a plain shell.
+        /// All are connected by the time the window shows any of them.
+        fn restart(&mut self, panes: &[(u64, Option<&str>)]) {
+            let daemon = self.daemon.clone();
+            let views = self.update(|_, window, cx| {
+                let mut views = Vec::new();
+                for (id, server) in panes {
+                    let (view, mut pane) = match server {
+                        Some(host) => quiet_test_ssh_pane_with(*id, spec(host), window, cx),
+                        None => quiet_test_pane(*id, window, cx),
+                    };
+                    if let Some(host) = server {
+                        connected(&mut pane, host);
+                    }
+                    daemon.far().streams.push(pane);
+                    views.push((view, server.is_some()));
+                }
+                views
+            });
+            self.wait("the panes never connected", |s| {
+                views.iter().all(|(view, ssh)| {
+                    let phase = view.read_with(&s.vcx, |view, _| view.ssh_phase());
+                    !ssh || matches!(phase, Some(SshPhase::Connected))
+                })
+            });
+            daemon.far().conns = panes
+                .iter()
+                .filter_map(|(id, server)| Some((*id, server.as_ref()?.to_string())))
+                .collect();
+            self.update(|app, _, _| {
+                for (tab, (view, _)) in app.tabs.iter_mut().zip(views) {
+                    tab.pane = Pane::leaf(PaneSlot::Ready(view));
+                }
+            });
+        }
+
+        /// The machine's own record of pane `id`, which may be another
+        /// window's: an SSH pane on `server`.
+        fn on_record(&mut self, id: u64, server: &str) {
+            self.update(|_, _, cx| {
+                let record = serde_json::json!({ "id": id, "ssh_spec": spec(server) });
+                let mut machine = tty7_core::core::machine::Machine::default();
+                machine.panes.push(serde_json::from_value(record).unwrap());
+                MachineMirrors::install(cx, HostId::LOCAL, machine);
+            });
+        }
+
+        fn save_each(&mut self, files: [BufferId; 2]) {
+            for id in files {
+                self.id = id;
+                self.save();
+                self.settle();
+            }
+        }
+
         /// The SSH pane of the first tab, out of its split and into a tab of
         /// its own, as dragging it there does.
         fn drag_the_ssh_pane_out(&mut self) {
@@ -829,6 +914,66 @@ mod gpui_tests {
         assert_eq!(s.on_server("db", FILE), "as db has it\n");
     }
 
+    /// Each file's own pane id now leads to the other one's server.
+    #[gpui::test]
+    fn files_stay_on_their_servers_when_pane_ids_change_places(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let files = s.and_one_on_db();
+        s.restart(&[(2, Some("web")), (1, Some("db"))]);
+        s.save_each(files);
+        assert_eq!(s.on_server("web", FILE), "for web\n");
+        assert_eq!(s.on_server("db", FILE), "for db\n");
+        assert_eq!(s.writes().len(), 2);
+        assert_eq!(s.toasts(), 0);
+    }
+
+    /// The pane the file on `db` had is one on `web` by now, where the other
+    /// file goes, and nothing leads to `db`.
+    #[gpui::test]
+    fn a_file_does_not_go_along_with_one_that_took_its_pane_id(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let files = s.and_one_on_db();
+        s.restart(&[(2, Some("web")), (5, None)]);
+        s.save_each([files[1], files[0]]);
+        assert_eq!(s.writes(), [(2, "for web\n".to_string())]);
+        s.id = files[1];
+        assert!(s.dirty());
+        assert_eq!(s.toasts(), 1, "and says so");
+
+        s.ssh_tab(9, "db");
+        s.moved_to(9);
+        s.save();
+        s.settle();
+        assert_eq!(s.on_server("web", FILE), "for web\n");
+        assert_eq!(s.on_server("db", FILE), "for db\n");
+    }
+
+    /// The pane is not in this window, but the daemon has one by that id.
+    #[gpui::test]
+    fn a_pane_of_another_window_is_used_only_on_the_same_server(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        s.restart(&[(3, Some("web"))]);
+        s.moved_to(3);
+        // Moved to another window: it is still the pane the file goes through.
+        s.restart(&[(5, None)]);
+        s.daemon.far().conns.insert(3, "web".into());
+        s.on_record(3, "web");
+        s.save();
+        s.settle();
+        assert_eq!(s.writes(), [(3, "mine\n".to_string())]);
+
+        s.edit("mine, later\n");
+        s.daemon.far().conns.insert(3, "db".into());
+        s.on_record(3, "db");
+        let id = s.id;
+        s.update(|app, window, cx| app.editor_save_file(id, false, true, window, cx));
+        s.settle();
+        assert_eq!(s.writes().len(), 1);
+        assert_eq!(s.on_server("db", FILE), "as db has it\n");
+        assert!(s.dirty());
+        assert_eq!(s.toasts(), 1, "and says so");
+    }
+
     /// The window attached to this pane instead of dialling it, so only the
     /// machine's own record says where it leads.
     #[gpui::test]
@@ -837,11 +982,8 @@ mod gpui_tests {
         s.drop_connection(1);
         let daemon = s.daemon.clone();
         daemon.far().conns.insert(7, "web".into());
+        s.on_record(7, "web");
         s.update(|app, window, cx| {
-            let record = serde_json::json!({ "id": 7, "ssh_spec": spec("web") });
-            let mut machine = tty7_core::core::machine::Machine::default();
-            machine.panes.push(serde_json::from_value(record).unwrap());
-            MachineMirrors::install(cx, HostId::LOCAL, machine);
             let (view, mut pane) = quiet_test_pane(7, window, cx);
             connected(&mut pane, "web");
             daemon.far().streams.push(pane);
@@ -1017,6 +1159,32 @@ mod gpui_tests {
         assert_eq!(s.bar(), None);
     }
 
+    /// The question is about the file on the server, and by the time it is
+    /// answered this is a file on this computer.
+    #[gpui::test]
+    fn replace_answered_too_late_replaces_nothing_on_this_computer(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let (here, taken) = (dir.path().join("notes.txt"), dir.path().join("taken.txt"));
+        std::fs::write(&taken, "keep\n").unwrap();
+        s.someone_writes("web", taken.to_str().unwrap(), "theirs\n");
+        let id = s.id;
+        s.update(|app, window, cx| app.editor_save_as(id, false, window, cx));
+        // The native panel is up, and the bar behind it still answers.
+        s.update(|app, window, cx| app.editor_save_as_here(window, cx));
+        s.save_as(taken.to_str().unwrap());
+        s.wait("nothing was asked", |s| s.vcx.has_pending_prompt());
+        let to = here.clone();
+        s.vcx.simulate_new_path_selection(move |_| Some(to));
+        s.wait("the file never got here", |s| !s.dirty());
+        s.answer("Replace");
+        s.settle();
+        let path = s.update(|app, _, _| app.buffer(id).unwrap().path.clone());
+        assert_eq!(path, here);
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "keep\n");
+        assert_eq!(s.writes(), []);
+    }
+
     #[gpui::test]
     fn closing_the_only_pane_a_file_is_reached_through_asks(cx: &mut TestAppContext) {
         let mut s = Open::new(cx);
@@ -1068,6 +1236,27 @@ mod gpui_tests {
         s.close(&shell);
         assert!(!s.vcx.has_pending_prompt(), "a shell is no way to it");
         assert_eq!(s.panes(), 2);
+    }
+
+    /// As in the window of a remote workspace. The pane the file was opened
+    /// through is all there is to go by.
+    #[gpui::test]
+    fn a_file_whose_server_cannot_be_told_goes_by_its_pane(cx: &mut TestAppContext) {
+        let mut s = Open::new(cx);
+        let id = s.id;
+        s.update(|app, _, _| {
+            let sftp = &mut app.buffer_mut(id).unwrap().sftp;
+            sftp.as_mut().unwrap().server = None;
+        });
+        s.split_with_a_shell();
+        s.ssh_tab(2, "web");
+        let ssh = s.ssh_pane(0);
+        s.close(&ssh);
+        assert!(s.vcx.has_pending_prompt());
+        s.answer("Cancel");
+        let old = s.host();
+        s.lose(&ssh);
+        assert!(s.host() == old, "nor is it moved");
     }
 
     /// The tab that shows the file is not the one its pane is in.

@@ -791,7 +791,7 @@ impl Tty7App {
         let target = remote_join(&self.sftp_panel.cwd, &entry.name);
         if is_dir_like(&entry) {
             self.sftp_navigate(target, cx);
-        } else if let Some(host) = self.sftp_editor_host(cx) {
+        } else if let Some(host) = self.sftp_editor_host() {
             self.editor_open_on_host(host, Path::new(&target), window, cx);
         }
     }
@@ -807,10 +807,11 @@ impl Tty7App {
     /// `code_editor::sftp_route`).
     ///
     /// [`Host`]: crate::ui::host_ops::Host
-    fn sftp_editor_host(&mut self, cx: &App) -> Option<crate::ui::host_ops::SharedHost> {
+    fn sftp_editor_host(&self) -> Option<crate::ui::host_ops::SharedHost> {
         self.sftp_panel.open_pane_id?;
-        let route = self.sftp_route();
-        Some(self.editor_sftp_host(route, cx))
+        Some(std::sync::Arc::new(crate::ui::sftp_host::SftpHost::new(
+            self.sftp_route(),
+        )))
     }
 
     pub(crate) fn sftp_download_entry(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
