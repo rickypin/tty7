@@ -25,7 +25,7 @@ use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, DaemonVersion, PaneInfo, RemoteContext, RemoteKind, WinSize, read_frame,
     write_frame,
 };
-use crate::daemon::router::{ROUTE_KIND, RouteAck, RouteChannel, RouteHeader};
+use crate::daemon::router::{ROUTE_KIND, RouteAck, RouteChannel, RouteHeader, RouteTarget};
 use crate::daemon::transport::{self, Stream};
 use crate::terminal::view::quiet_test_pane;
 use crate::ui::app::Tab;
@@ -52,6 +52,8 @@ struct State {
     linked: usize,
     /// Routes asked for so far, panes' included.
     routes: usize,
+    /// The SSH ports they were asked for with.
+    ports: Vec<u16>,
     /// What the next routes are refused with.
     refusals: Vec<String>,
     /// No route leads to it.
@@ -226,6 +228,11 @@ impl FakeMachine {
 
     pub(crate) fn routes(&self) -> usize {
         self.state().routes
+    }
+
+    /// The SSH port of every route so far that leads there over SSH.
+    pub(crate) fn dialled_ports(&self) -> Vec<u16> {
+        self.state().ports.clone()
     }
 
     pub(crate) fn refuse_the_next(&self, why: &str) {
@@ -408,6 +415,9 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
         let error = {
             let mut state = state.lock().unwrap();
             state.routes += 1;
+            if let RouteTarget::Ssh(spec) = &route.target {
+                state.ports.push(spec.port);
+            }
             let lost = match &mut state.pane_routes {
                 Some(left) if pane => {
                     let none = *left == 0;

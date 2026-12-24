@@ -5077,7 +5077,9 @@ impl Tty7App {
 
     /// An attempt is back after the user disconnected from its machine. Its slot
     /// waits for them to connect again, or has another attempt out by now, and
-    /// what it brought is let go of.
+    /// what it brought is let go of. If the user has closed the pane since, that
+    /// is what ends it, unless they have opened it again
+    /// ([`crate::ui::remote_workspace::RemoteLinks::end_panes`]).
     fn discard_pane(
         &self,
         slot_id: gpui::EntityId,
@@ -5091,8 +5093,7 @@ impl Tty7App {
             && self.owns_leaf(slot_id.as_u64())
             && pending.update(cx, |p, _| p.keep_for_later(attempt, parts.pane_id));
         if !kept {
-            let wanted = !pending.read(cx).end_on_arrival.is_set();
-            release_unplaced_pane(parts, wanted, cx);
+            release_unplaced_pane(parts, true, cx);
         }
     }
 
@@ -5113,9 +5114,9 @@ impl Tty7App {
                 return;
             }
             Err(e) => {
-                let retry = pending.update(cx, |p, cx| {
+                let (failed, retry) = pending.update(cx, |p, cx| {
                     p.fail(format!("{e:#}"), cx);
-                    p.next_auto_retry()
+                    (p.last_attempt(), p.next_auto_retry())
                 });
                 if let Some(delay) = retry {
                     let pending = pending.clone();
@@ -5127,8 +5128,11 @@ impl Tty7App {
                                 let still_there = app.tabs.iter().any(|tab| {
                                     tab.pane.leaves().iter().any(|l| l.entity_id() == slot_id)
                                 });
-                                // Try Again got there first, or the tab is gone.
-                                if !still_there || !pending.read(cx).is_failed() {
+                                // Try Again got there first, or a connect after
+                                // a disconnect, or the tab is gone.
+                                let slot = pending.read(cx);
+                                let overtaken = slot.last_attempt() != failed;
+                                if !still_there || overtaken || !slot.is_failed() {
                                     return;
                                 }
                                 pending.update(cx, |p, cx| p.retrying(cx));
@@ -12256,8 +12260,10 @@ fn start_pane_spawn(
         });
         // Still here: the window it was for closed in the meantime.
         if let Some(Ok(parts)) = parts {
+            // As in `discard_pane` once the user has disconnected.
+            let wanted = engagement.is_over() || !end_on_arrival.is_set();
             let cx: &mut gpui::AsyncApp = cx;
-            cx.update(|cx| release_unplaced_pane(parts, !end_on_arrival.is_set(), cx));
+            cx.update(|cx| release_unplaced_pane(parts, wanted, cx));
         }
     })
     .detach();

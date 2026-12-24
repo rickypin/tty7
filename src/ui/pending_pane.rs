@@ -12,7 +12,7 @@ use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_f
 use crate::daemon::protocol::ShellSpec;
 use crate::terminal::PaneWorkspace;
 use crate::ui::i18n::{L10nKey, t_fmt};
-use crate::ui::remote_workspace::{RemoteLinks, RemoteStatus};
+use crate::ui::remote_workspace::{RemoteLinks, RemoteStatus, pane_workspace_for};
 
 #[derive(Clone)]
 pub struct PendingSpawn {
@@ -120,6 +120,11 @@ impl PendingPane {
         self.attempts
     }
 
+    /// The number of the attempt that set out last.
+    pub fn last_attempt(&self) -> u32 {
+        self.attempts
+    }
+
     /// How long to wait before asking again on its own, or `None` once it has
     /// asked enough. Only a pane that stands in for one already running on its
     /// machine retries by itself: the failure that leaves it here is the link,
@@ -161,6 +166,13 @@ impl PendingPane {
 
     pub fn retrying(&mut self, cx: &mut Context<Self>) {
         self.state = PendingState::Connecting;
+        // The way there, and what the server at the end of it can do, may have
+        // changed since the slot was made.
+        if let Some(on) = &mut self.spawn.workspace
+            && let Some(now) = pane_workspace_for(cx, on.workspace)
+        {
+            *on = now;
+        }
         cx.notify();
     }
 
@@ -194,6 +206,13 @@ impl PendingPane {
         self.spawn.restore_pane = Some(pane);
         self.unused = true;
         true
+    }
+
+    /// Undoes [`Self::keep_for_later`]: the slot starts a shell again.
+    pub fn forget_kept_shell(&mut self) {
+        if std::mem::take(&mut self.unused) {
+            self.spawn.restore_pane = None;
+        }
     }
 
     /// What a slot whose machine is not connected says and offers: the same as

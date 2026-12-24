@@ -1546,8 +1546,11 @@ pub(crate) struct RemoteLinks {
     machines: std::collections::HashMap<HostId, MachineLink>,
     engagements: std::collections::HashMap<HostId, Engagement>,
     /// Panes the user closed in a workspace whose machine they had disconnected
-    /// from, and the route to each. They are ended once it is connected again.
-    ends_due: std::collections::HashMap<WorkspaceId, Vec<(crate::terminal::PaneRoute, u64)>>,
+    /// from. They are ended once it is connected again.
+    ends_due: std::collections::HashMap<WorkspaceId, Vec<u64>>,
+    /// The server process each machine was last seen with. Unlike `instances`
+    /// it is kept up by whichever way the link came up.
+    last_servers: std::collections::HashMap<HostId, String>,
     /// Dead panes being asked for again, one clock per workspace — see
     /// [`PaneRetry`].
     pane_retries: std::collections::HashMap<WorkspaceId, PaneRetry>,
@@ -1795,7 +1798,6 @@ impl RemoteLinks {
     ) {
         if !route.is_local() && Self::engaged_with(cx, host).is_none() {
             let due = &mut cx.default_global::<RemoteLinks>().ends_due;
-            let panes = panes.into_iter().map(|pane| (route.clone(), pane));
             due.entry(workspace).or_default().extend(panes);
             return;
         }
@@ -2889,17 +2891,15 @@ fn dial_relink(cx: &mut gpui::App, relink: PaneRelink, slot: Option<FrontSlot>) 
 /// lands.
 fn pump_pane_relinks(cx: &mut gpui::App, host: HostId) {
     let now = Instant::now();
+    forget_panes_of_another_server(cx, host);
     for (id, _) in workspaces_on(cx, host) {
         // Released panes are gone on purpose (preempted, or a Take Back on
         // the wire); an attach still in flight will rebuild them itself.
         let paused = {
             let links = cx.default_global::<RemoteLinks>();
-            let taken = links.preempted.contains_key(&id);
-            if taken {
-                // And with it the tabs whose close never got there.
-                links.ends_due.remove(&id);
-            }
-            taken || links.reclaiming.contains_key(&id) || links.attaching.contains(&id)
+            links.preempted.contains_key(&id)
+                || links.reclaiming.contains_key(&id)
+                || links.attaching.contains(&id)
         };
         if paused {
             continue;
@@ -2953,11 +2953,10 @@ fn end_panes_due(cx: &mut gpui::App, host: HostId, workspace: WorkspaceId) {
     let mut up = panes_of(cx, workspace);
     up.retain(|view| is_on_machine(view, host, cx));
     shown.extend(up.iter().map(|view| view.read(cx).pane_id));
-    for (route, pane) in due {
-        if !shown.contains(&pane) {
-            RemoteLinks::end_panes(cx, (host, workspace), route, vec![pane]);
-        }
-    }
+    let panes = due.into_iter().filter(|pane| !shown.contains(pane));
+    // The way there as it is now: the user may have changed it meanwhile.
+    let route = pane_route_for(cx, workspace);
+    RemoteLinks::end_panes(cx, (host, workspace), route, panes.collect());
 }
 
 /// Asks again for the panes of `workspace` a disconnect kept from coming up.
@@ -3095,6 +3094,30 @@ fn server_restarted(cx: &mut gpui::App, host: HostId, peer: &RemoteHost) -> bool
     let instance = peer.peer().instance.clone();
     let seen = &mut cx.default_global::<RemoteLinks>().instances;
     crate::ui::tree_sync::note_instance(seen.entry(host).or_default(), &instance)
+}
+
+/// Where the link to `host` leads to another server process than the last one
+/// did, forgets the panes there that only this client knows of, and only by
+/// number: the ones still to be ended, and a shell kept for its slot. A server
+/// started afresh gives a number that is not in its layout to the next pane,
+/// whoever asks for one. One that has taken the panes over from the last looks
+/// the same from here, and those run on.
+fn forget_panes_of_another_server(cx: &mut gpui::App, host: HostId) {
+    let Some(link) = remote_connect::HostLinks::get(cx, host) else {
+        return;
+    };
+    let links = cx.default_global::<RemoteLinks>();
+    let last = links.last_servers.entry(host).or_default();
+    if !crate::ui::tree_sync::note_instance(last, &link.peer().instance) {
+        return;
+    }
+    for (workspace, _) in workspaces_on(cx, host) {
+        let links = cx.default_global::<RemoteLinks>();
+        links.ends_due.remove(&workspace);
+        for pending in pending_panes_of(cx, workspace) {
+            pending.update(cx, |pending, _| pending.forget_kept_shell());
+        }
+    }
 }
 
 fn refresh_window_shells(cx: &mut gpui::App, workspace: WorkspaceId) {

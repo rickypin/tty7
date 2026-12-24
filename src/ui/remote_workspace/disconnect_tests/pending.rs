@@ -136,6 +136,16 @@ fn times(rig: &Rig, what: &str, since: usize) -> usize {
     asked.iter().filter(|asked| *asked == what).count()
 }
 
+/// The server there is another process by the time it is connected again.
+fn restart_the_server(rig: &Rig, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let links = cx.default_global::<RemoteLinks>();
+        for seen in [&mut links.last_servers, &mut links.instances] {
+            seen.insert(rig.host, "the one before".into());
+        }
+    });
+}
+
 /// How far the late pane had got when the user disconnected.
 #[derive(Clone, Copy, Debug)]
 enum Late {
@@ -286,6 +296,7 @@ fn no_shell_is_started_after_a_disconnect(cx: &mut TestAppContext) {
     });
     rig.disconnect(cx);
     assert_left_alone(&rig, cx);
+    assert_eq!(times(&rig, "spawn", 0), 0);
 
     let gone = LATE + 1;
     rig.dial(cx);
@@ -485,6 +496,32 @@ fn a_slot_goes_on_asking_after_it_was_connected_again(cx: &mut TestAppContext) {
     assert_shows(&rig, &[1, 2, LATE], cx);
 }
 
+/// Nor does a try that was due before it come on top of those after it.
+#[gpui::test]
+fn a_slot_does_not_make_a_try_that_was_due_before_the_disconnect(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.lose_its_panes();
+    let late = open_slot(&rig.machine, &mut rig.win, Some(LATE));
+    let tries_after = |seconds: u32, cx: &mut TestAppContext| {
+        for _ in 0..seconds * 4 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(PUMP_TICK);
+        }
+        cx.run_until_parked();
+        assert!(late.read_with(cx, |late, _| late.is_failed()));
+        late.read_with(cx, |late, _| late.last_attempt())
+    };
+    // At 0, 2 and 6 seconds, and the next one would be at 14.
+    assert_eq!(tries_after(7, cx), 3);
+    rig.disconnect(cx);
+    rig.dial(cx);
+    rig.step_until(cx, |cx| {
+        pump_tick(cx);
+        late.read(cx).last_attempt() == 4
+    });
+    assert_eq!(tries_after(10, cx), 3 + 3, "it waits as long as at first");
+}
+
 /// The window is about to be rebuilt from it, where the server there was
 /// restarted meanwhile, and asks for its panes itself.
 #[gpui::test]
@@ -572,7 +609,8 @@ fn a_pane_closed_after_a_disconnect_is_ended_once_connected(cx: &mut TestAppCont
 
         connect_again(&rig, from_the_switcher, cx);
         assert_shows(&rig, left, cx);
-        assert_eq!(rig.machine.running(), left);
+        rig.machine
+            .wait_for(cx, "it is ended", |_| rig.machine.running() == left);
     }
 }
 
@@ -602,6 +640,125 @@ fn a_pane_closed_and_reopened_after_a_disconnect_runs_on(cx: &mut TestAppContext
     }
 }
 
+/// It is attached to twice then, and the first attach is back only now.
+#[gpui::test(iterations = 2)]
+fn a_pane_reopened_after_a_disconnect_outlives_the_attempt_from_before(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    open_slot(&rig.machine, &mut rig.win, Some(LATE));
+    rig.step_until(cx, |_| rig.machine.attached().contains(&LATE));
+    rig.disconnect(cx);
+    close_the_tab(&mut rig, 2);
+    rig.win
+        .vcx
+        .update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+    assert_eq!(slots(&rig, cx).len(), 1, "it is open again");
+    rig.dial(cx);
+    assert_shows(&rig, &[1, 2, LATE], cx);
+    assert!(rig.machine.running().contains(&LATE));
+}
+
+/// Its window is closed instead, before the close of the tab got there. The
+/// machine is connected again, for another one.
+#[gpui::test]
+fn a_pane_whose_window_is_closed_after_a_disconnect_outlives_it_too(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    open_slot(&rig.machine, &mut rig.win, Some(LATE));
+    rig.step_until(cx, |_| rig.machine.attached().contains(&LATE));
+    rig.disconnect(cx);
+    close_the_tab(&mut rig, 2);
+    cx.update(|cx| RemoteLinks::engagement(cx, rig.host));
+    rig.win.vcx.update(|window, _| window.remove_window());
+    rig.machine
+        .wait_for(cx, "it is let go of", |_| rig.machine.attached().is_empty());
+    assert!(rig.machine.running().contains(&LATE));
+}
+
+/// It gives the numbers its layout does not have to new panes, whoever wants
+/// one. The supervisor puts the window up again as the layout is: with the tab
+/// that was closed, and without one that was opened.
+#[gpui::test(iterations = 2)]
+fn a_restarted_server_is_asked_to_end_no_pane_of_the_one_before(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    open_slot(&rig.machine, &mut rig.win, Some(LATE));
+    for (from_the_switcher, then) in [(false, &[1, 2, LATE][..]), (true, &[1, 2])] {
+        assert_shows(&rig, &[1, 2, LATE], cx);
+        rig.disconnect(cx);
+        rig.assert_disconnected(cx);
+        close_the_tab(&mut rig, 2);
+        if !from_the_switcher {
+            open_slot(&rig.machine, &mut rig.win, None);
+        }
+        restart_the_server(&rig, cx);
+        connect_again(&rig, from_the_switcher, cx);
+        assert_shows(&rig, then, cx);
+        assert_eq!(rig.machine.running(), [1, 2, LATE]);
+        rig.machine.wait_for(cx, "the layout is the window's", |_| {
+            rig.machine.tab_of(LATE).is_some() == then.contains(&LATE)
+        });
+    }
+}
+
+/// Nor is it asked for a shell the one before had started for a slot.
+#[gpui::test(iterations = 2)]
+fn a_shell_kept_for_its_slot_is_started_anew_on_a_restarted_server(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    let slot = open_slot(&rig.machine, &mut rig.win, None);
+    cx.update(|cx| {
+        crate::ui::agent_launch::run_when_ready(&PaneSlot::Connecting(slot), "htop".into(), cx)
+    });
+    rig.step_until(cx, |_| rig.machine.running().contains(&STARTED));
+    rig.disconnect(cx);
+    assert_left_alone(&rig, cx);
+    restart_the_server(&rig, cx);
+    connect_again(&rig, true, cx);
+    assert_shows(&rig, &[1, 2, STARTED + 1], cx);
+    rig.machine.wait_for(cx, "it is typed", |_| {
+        rig.machine.typed_into(STARTED + 1) == "htop\r"
+    });
+    assert_eq!(rig.machine.typed_into(STARTED), "");
+}
+
+/// The user changes the port of the machine before they connect to it again.
+/// That is the way to a pane that had not come up as well, and to one to be
+/// ended.
+#[gpui::test(iterations = 2)]
+fn what_waits_for_the_connection_goes_the_way_it_does(cx: &mut TestAppContext) {
+    use crate::core::config::Config;
+    let mut rig = rig(cx);
+    rig.machine.open(rig.there, LATE);
+    let mut profile = crate::core::ssh_profile::SshProfile::new("build box");
+    profile.host = "build-box.example.com".into();
+    profile.auth = crate::core::ssh_profile::AuthMode::Agent;
+    let target = RemoteTarget::Profile { id: profile.id };
+    rig.host = target.host_id();
+    let mut view = WindowView::on_remote(RemoteRef::new(target, rig.there));
+    (view.id, view.open) = (rig.here, true);
+    cx.update(|cx| {
+        cx.global_mut::<Config>().ssh_profiles = vec![profile];
+        let (views, active) = (vec![view], None);
+        WorkspaceStore::install_for_test(cx, WindowViews { views, active });
+        let route = pane_workspace_for(cx, rig.here);
+        for pane in panes_of(cx, rig.here) {
+            pane.update(cx, |pane, _| pane.set_workspace(route.clone()));
+        }
+    });
+    rig.dial(cx);
+    rig.assert_attached(cx);
+    Late::WaitsForItsRetry.then_disconnect(&mut rig, cx);
+    rig.assert_disconnected(cx);
+    close_the_tab(&mut rig, 1);
+    let before = rig.machine.dialled_ports();
+    assert!(before.iter().all(|port| *port == 22), "{before:?}");
+
+    cx.update(|cx| cx.global_mut::<Config>().ssh_profiles[0].port = 2222);
+    rig.dial(cx);
+    assert_shows(&rig, &[1, LATE], cx);
+    rig.machine
+        .wait_for(cx, "it is ended", |_| rig.machine.running() == [1, LATE]);
+    let since = rig.machine.dialled_ports().split_off(before.len());
+    assert!(since.iter().all(|port| *port == 2222), "{since:?}");
+}
+
 /// An SSH tab of this computer's own is still up, whose pane goes by the same
 /// number here.
 #[gpui::test]
@@ -623,26 +780,6 @@ fn a_pane_here_does_not_keep_the_one_there_by_its_number(cx: &mut TestAppContext
         cx.update(pump_tick);
         rig.machine.running() == [1, LATE]
     });
-}
-
-/// Another client takes the workspace first, with the tab still in it.
-#[gpui::test]
-fn a_pane_closed_after_a_disconnect_is_left_to_whoever_takes_it(cx: &mut TestAppContext) {
-    let mut rig = rig_with_a_late_pane(cx);
-    rig.disconnect(cx);
-    rig.assert_disconnected(cx);
-    close_the_tab(&mut rig, 1);
-    rig.dial(cx);
-    rig.step_until(cx, |cx| link_is_live(cx, rig.host));
-    cx.update(|cx| {
-        let links = cx.default_global::<RemoteLinks>();
-        links.preempted.insert(rig.here, "laptop".into());
-        pump_tick(cx);
-        let links = cx.default_global::<RemoteLinks>();
-        links.preempted.remove(&rig.here);
-    });
-    assert_shows(&rig, &[1], cx);
-    assert!(rig.machine.running().contains(&2));
 }
 
 /// The layout there still has the tab, which comes back with the workspace, be
