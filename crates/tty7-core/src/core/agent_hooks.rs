@@ -296,7 +296,15 @@ use crate::core::pending_prompt::QUESTION_TOOLS;
 /// The installed name of a tool call's failure. It goes out as `tool-complete`
 /// with the failure in `call`, so that a daemon that knows no failures still
 /// sees the call end.
+///
+/// That is for a subagent. The pane's own agent has it go out as `tool-end`,
+/// which leaves the pane's status alone but for a request that the call made.
 const TOOL_FAILED: &str = "tool-failed";
+
+/// The installed name of a turn that the user ended: by refusing a request, or
+/// with a key. It goes out as `stop`, which every daemon knows, and says besides
+/// that nobody has to be told.
+const INTERRUPTED: &str = "interrupted";
 
 fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<&'a str> {
     let event = match event {
@@ -308,7 +316,9 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
     // `tool-start` is not an event of its own for Claude/Codex: it fires
     // before every tool call, and only the ones that ask the user something
     // change the status. A subagent's are for its own page, and Pi's for
-    // virtual sessions; those leave the pane's status alone.
+    // virtual sessions; those leave the pane's status alone. So does one of
+    // Claude in the pane. It says which calls there are, for a request to be
+    // told from the calls that end meanwhile, and is nothing without an id.
     if event == "tool-start" {
         let payload = serde_json::from_str::<serde_json::Value>(stdin_json).ok();
         if let Some(tool) = payload
@@ -332,17 +342,36 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false)
             });
-        if matches!(agent, "pi" | "omp" | "prime-agent") || subagent {
+        let own = agent == "claude"
+            && payload
+                .as_ref()
+                .is_some_and(|payload| payload_str(payload, &["tool_use_id"]).is_some());
+        if matches!(agent, "pi" | "omp" | "prime-agent") || subagent || own {
             return Some("tool-start");
         }
         return None;
     }
-    // A failed call matters to a subagent's own page. The pane's status never
-    // heard of one, and a report of it must not start to change that.
+    // A failed call matters to a subagent's own page, and to the request it
+    // made. The status of the pane's own agent never heard of one, and a report
+    // of it must not start to change that in any other way.
     if event == TOOL_FAILED {
         return serde_json::from_str::<serde_json::Value>(stdin_json)
-            .is_ok_and(|payload| payload_str(&payload, &["agent_id", "agentId"]).is_some())
+            .is_ok_and(|payload| {
+                payload_str(&payload, &["agent_id", "agentId"]).is_some()
+                    || agent == "claude" && payload_str(&payload, &["tool_use_id"]).is_some()
+            })
             .then_some(TOOL_FAILED);
+    }
+    // Grok runs Claude's hooks as well, and may mean something else by these.
+    if matches!(event, INTERRUPTED | "tool-batch-end") && agent != "claude" {
+        return None;
+    }
+    // This one holds what every call returned. Cut short, it does not say whose
+    // calls are over.
+    if event == "tool-batch-end"
+        && serde_json::from_str::<serde::de::IgnoredAny>(stdin_json).is_err()
+    {
+        return None;
     }
     // Antigravity has no turn-start event, only `PreInvocation` before every
     // model call. The first call of a turn starts it; later ones are the same
@@ -754,19 +783,28 @@ fn add_hook_child_fields(
         }
     }
     // More about a subagent, for the page the user reads it on. The pane's own
-    // agent shows all of this in the pane, so nothing of its is sent along. A
-    // Pi cannot tell which of the two it is: a Pi that another one started is
-    // told apart by the daemon, which drops this for the pane's own.
+    // agent shows all of this in the pane, so nothing of its is sent along, but
+    // for which of its calls Claude means and whether that failed. A Pi cannot
+    // tell which of the two it is: a Pi that another one started is told apart
+    // by the daemon, which drops this for the pane's own.
     let pi = matches!(agent, "pi" | "omp" | "prime-agent");
     if pi || matches!(agent, "claude" | "codex") {
         let subagent = pi || body.get("agent_id").is_some();
-        if subagent
+        if (subagent || agent == "claude")
             && matches!(
                 event,
                 "tool-start" | "tool-complete" | "tool-end" | TOOL_FAILED
             )
             && let Some(call) = hook_call(agent, event, payload, tool_summary.as_deref())
-            && let Ok(call) = serde_json::to_value(call)
+            && (subagent || call.id.is_some())
+            && let Ok(call) = serde_json::to_value(match subagent {
+                true => call,
+                false => crate::core::agent_session::ActivityCall {
+                    id: call.id,
+                    failed: call.failed,
+                    ..Default::default()
+                },
+            })
         {
             body["call"] = call;
         }
@@ -816,8 +854,16 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     let mut body = serde_json::json!({
         "v": 1,
         "agent": agent,
-        "event": if event == TOOL_FAILED { "tool-complete" } else { event },
+        "event": match event {
+            TOOL_FAILED if payload_str(&payload, &["agent_id", "agentId"]).is_none() => "tool-end",
+            TOOL_FAILED => "tool-complete",
+            INTERRUPTED => "stop",
+            _ => event,
+        },
     });
+    if event == INTERRUPTED {
+        body["interrupted"] = serde_json::Value::Bool(true);
+    }
     for (key, alias) in [
         ("session_id", "sessionId"),
         // Cursor names it after the conversation; only its `sessionStart`
@@ -936,11 +982,12 @@ const TTY_BODY_MAX: usize = 4 * 1024;
 /// terminal is on screen, and nothing that reads a report from it has a use
 /// for them. What does go is what the pane itself shows: a question or a
 /// request for permission, and the summaries of the pane's own agent, which
-/// for a launch is the subagent's name. A subagent's failed call does not go
-/// at all: whoever reads the terminal takes a report for the pane's own, whose
-/// status never heard of one.
+/// for a launch is the subagent's name. A failed call does not go at all:
+/// whoever reads the terminal takes a report for the pane's own, whose status
+/// never heard of one. Nor does the end of all calls, for the same reason, or
+/// the start of one of the pane's own, which says nothing without its id.
 fn tty_body<'a>(event: &str, body: &'a str) -> Option<std::borrow::Cow<'a, str>> {
-    if event == TOOL_FAILED {
+    if matches!(event, TOOL_FAILED | "tool-batch-end") {
         return None;
     }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) else {
@@ -949,6 +996,9 @@ fn tty_body<'a>(event: &str, body: &'a str) -> Option<std::borrow::Cow<'a, str>>
     let Some(fields) = value.as_object_mut() else {
         return Some(body.into());
     };
+    if event == "tool-start" && fields["agent"] == "claude" && !fields.contains_key("agent_id") {
+        return None;
+    }
     let private: &[&str] = if fields.contains_key("agent_id") {
         &[
             "launched",
@@ -2049,8 +2099,11 @@ const OWNED_FILE_STEM_JS: &str = "tty7.js";
 /// `PermissionRequest` fires the moment the permission dialog opens; the
 /// `Notification` that also reports it can trail by seconds, and stays as the
 /// fallback for older Claude builds that do not know the event. A hook that
-/// prints nothing leaves the decision to the dialog. `PreToolUse` is there for
-/// `AskUserQuestion` alone (see [`QUESTION_TOOLS`]).
+/// prints nothing leaves the decision to the dialog. `PreToolUse` says which
+/// calls there are, and is the only sign of an `AskUserQuestion` (see
+/// [`QUESTION_TOOLS`]). A call that is refused has no end of its own: of a
+/// subagent's only `PostToolBatch` tells, and of the main agent's `Interrupt`,
+/// which is also all there is of a turn that a key ended.
 const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session-start"),
     ("UserPromptSubmit", "prompt-submit"),
@@ -2059,6 +2112,8 @@ const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("Notification", "notification"),
     ("PostToolUse", "tool-complete"),
     ("PostToolUseFailure", TOOL_FAILED),
+    ("PostToolBatch", "tool-batch-end"),
+    ("Interrupt", INTERRUPTED),
     ("SubagentStart", "subagent-start"),
     ("SubagentStop", "subagent-stop"),
     ("Stop", "stop"),
@@ -4828,7 +4883,8 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             finished: false,
         };
         assert_eq!(background.launched, Some(expected.clone()));
-        assert_eq!(background.call, None, "the pane shows its own calls");
+        let call = background.call.expect("which call it was");
+        assert_eq!(call.description, None, "the pane shows its own calls");
         assert_eq!(background.agent_id, None);
 
         // In the foreground the tool returns with the subagent's answer, and
@@ -5010,15 +5066,6 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         assert_eq!(plain.tool_summary.as_deref(), Some("Look around"));
         assert_eq!(plain.call, None);
 
-        // The pane's own agent: no failure is reported, so none can change
-        // the pane's status, and its calls keep to the pane.
-        let mut own = payload.clone();
-        own.as_object_mut().unwrap().remove("agent_id");
-        assert_eq!(
-            effective_event("claude", "tool-failed", &own.to_string()),
-            None
-        );
-        assert_eq!(claude_report("tool-complete", &own).call, None);
         for event in ["tool-complete", "tool-start", "tool-failed"] {
             let body = build_hook_body("claude", event, &payload.to_string());
             assert!(!body.contains("RAW_OUTPUT"), "{event}: {body}");
@@ -5179,6 +5226,8 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             ("SubagentStart", "subagent-start"),
             ("SubagentStop", "subagent-stop"),
             ("PostToolUseFailure", "tool-failed"),
+            ("PostToolBatch", "tool-batch-end"),
+            ("Interrupt", "interrupted"),
         ] {
             let command = target.hook_command(HookAgent::Claude, sentinel);
             assert!(
@@ -5193,17 +5242,17 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             );
         }
 
-        // An installation from before failures were reported.
-        let mut old = installed.clone();
-        old["hooks"]
-            .as_object_mut()
-            .unwrap()
-            .remove("PostToolUseFailure");
-        std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
-        assert_eq!(
-            hooks_state(&target, HookAgent::Claude),
-            HooksState::Outdated
-        );
+        // An installation from before one of them was reported.
+        for hook in ["PostToolUseFailure", "PostToolBatch", "Interrupt"] {
+            let mut old = installed.clone();
+            old["hooks"].as_object_mut().unwrap().remove(hook);
+            std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+            assert_eq!(
+                hooks_state(&target, HookAgent::Claude),
+                HooksState::Outdated,
+                "{hook}"
+            );
+        }
 
         // A pre-Phase-2c installation has none of the subagent hooks.
         let mut old = installed.clone();
@@ -5356,12 +5405,12 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         }
         for input in [
             r#"{"tool_name":"Bash"}"#,
-            r#"{"tool_name":"shell"}"#,
+            r#"{"tool_name":"shell","tool_use_id":"call-1"}"#,
             "{}",
             "not json",
         ] {
             assert_eq!(
-                effective_event("claude", "tool-start", input),
+                effective_event("codex", "tool-start", input),
                 None,
                 "{input}"
             );
@@ -5558,11 +5607,11 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
             let ev = parse_agent_event(&seq[2..seq.len() - 1])
                 .unwrap_or_else(|| panic!("event {event:?} must parse"));
             let kind_json = serde_json::to_value(ev.kind).unwrap();
-            // A failed call is a call that ended, said with more detail.
-            let sent = if event == TOOL_FAILED {
-                "tool-complete"
-            } else {
-                event
+            // Said with more detail in the rest of the report.
+            let sent = match event {
+                TOOL_FAILED => "tool-end",
+                INTERRUPTED => "stop",
+                _ => event,
             };
             assert_eq!(kind_json, serde_json::Value::String(sent.to_string()));
         }
@@ -8711,7 +8760,8 @@ console.log(JSON.stringify(out));
 #[cfg(test)]
 mod claude_call_tests {
     use super::*;
-    use crate::core::agent_hook_route::{HookPayload, parse_hook_payload};
+    use crate::core::agent_hook_route::{HookEventName, HookPayload, parse_hook_payload};
+    use crate::core::agent_session::ActivityCall;
     use serde_json::{Value, json};
 
     fn body(event: &str, input: &Value) -> String {
@@ -8722,6 +8772,65 @@ mod claude_call_tests {
 
     fn report(event: &str, input: &Value) -> HookPayload {
         parse_hook_payload(body(event, input).as_bytes()).unwrap()
+    }
+
+    fn own_call() -> Value {
+        json!({
+            "session_id": "main", "tool_name": "Bash", "tool_use_id": "toolu_1",
+            "tool_input": { "command": "make check", "description": "Run the checks" },
+            "tool_response": "RAW_OUTPUT", "error": "Exit code 2", "duration_ms": 9,
+        })
+    }
+
+    /// Which call it is, and nothing else that is about a call only.
+    #[test]
+    fn claude_in_the_pane_says_which_calls_begin_and_end() {
+        for (event, sent, failed) in [
+            ("tool-start", HookEventName::ToolStart, None),
+            ("tool-complete", HookEventName::ToolComplete, Some(false)),
+            // Not `tool-complete`, which moves the pane's status.
+            ("tool-failed", HookEventName::ToolEnd, Some(true)),
+        ] {
+            let told = report(event, &own_call());
+            assert_eq!(told.event, sent);
+            let id = Some("toolu_1".to_string());
+            let call = ActivityCall {
+                id,
+                failed,
+                ..ActivityCall::default()
+            };
+            assert_eq!(told.call, Some(call), "{event}");
+        }
+    }
+
+    #[test]
+    fn a_call_without_an_id_is_not_reported_when_it_begins() {
+        let mut input = own_call();
+        input.as_object_mut().unwrap().remove("tool_use_id");
+        for event in ["tool-start", "tool-failed"] {
+            let input = input.to_string();
+            assert_eq!(effective_event("claude", event, &input), None, "{event}");
+        }
+        assert_eq!(report("tool-complete", &input).call, None);
+    }
+
+    #[test]
+    fn the_end_of_all_calls_and_of_an_interrupted_turn_are_claudes() {
+        let input = json!({
+            "session_id": "main", "source": "user",
+            "tool_calls": [{ "tool_use_id": "toolu_1", "tool_response": "RAW_OUTPUT" }],
+        });
+        let batch = report("tool-batch-end", &input);
+        assert_eq!(batch.event, HookEventName::ToolBatchEnd);
+        assert!(!body("tool-batch-end", &input).contains("RAW_OUTPUT"));
+        let over = report("interrupted", &input);
+        assert_eq!((over.event, over.interrupted), (HookEventName::Stop, true));
+        assert!(!report("stop", &input).interrupted);
+        for event in ["tool-batch-end", "interrupted"] {
+            assert_eq!(effective_event("grok", event, &input.to_string()), None);
+        }
+        let cut = r#"{"agent_id":"a1","session_id":"main","tool_calls":[{"tool_na"#;
+        assert_eq!(effective_event("claude", "tool-batch-end", cut), None);
     }
 
     #[test]
@@ -8736,6 +8845,23 @@ mod claude_call_tests {
         assert!(repeats(Some("permission_prompt")));
         assert!(!repeats(Some("elicitation_dialog")));
         assert!(repeats(None), "a hook that does not say");
-        assert!(!report("stop", &json!({ "session_id": "main" })).repeats_a_request());
+        assert!(!report("stop", &own_call()).repeats_a_request());
+    }
+
+    /// Whoever reads the terminal takes a report for one of the pane's own agent,
+    /// and does not get which call it is about.
+    #[test]
+    fn what_only_tells_calls_apart_stays_off_the_terminal() {
+        let input = own_call();
+        for (event, sent) in [
+            ("tool-start", "tool-start"),
+            ("tool-failed", TOOL_FAILED),
+            ("tool-batch-end", "tool-batch-end"),
+        ] {
+            assert_eq!(tty_body(sent, &body(event, &input)), None, "{event}");
+        }
+        let done = body("tool-complete", &input);
+        let done = tty_body("tool-complete", &done).unwrap();
+        assert!(!done.contains("toolu_1"), "{done}");
     }
 }

@@ -1264,6 +1264,19 @@ impl AgentSessionState {
             .map(|since| now_ms.saturating_sub(since) / 1000)
     }
 
+    /// What the agent asked is answered or given up, and the turn goes on.
+    /// Whether it did wait: not where only a desktop notification said so,
+    /// which can be about anything.
+    pub fn end_wait(&mut self) -> bool {
+        if !self.rich || self.status != AgentStatus::Waiting {
+            return false;
+        }
+        self.status = AgentStatus::Working;
+        self.message = None;
+        self.prompt = None;
+        true
+    }
+
     pub fn apply_event(&mut self, ev: &AgentEvent) {
         // Phase 2d hook events that only describe a child session must not
         // change the pane's own turn or readout.
@@ -1338,6 +1351,7 @@ impl AgentSessionState {
             }
             AgentEventKind::ToolStart
             | AgentEventKind::ToolEnd
+            | AgentEventKind::ToolBatchEnd
             | AgentEventKind::SubagentStart
             | AgentEventKind::SubagentStop
             | AgentEventKind::UiPromptStart
@@ -1369,6 +1383,9 @@ pub enum AgentEventKind {
     ToolComplete,
     ToolStart,
     ToolEnd,
+    /// All the calls the agent made together have ended, also the ones that
+    /// were refused and have no end of their own.
+    ToolBatchEnd,
     Notification,
     Stop,
     SessionEnd,
@@ -1384,11 +1401,14 @@ pub enum AgentEventKind {
 impl AgentEventKind {
     /// Events added for virtual-session hook reporting. The pane keeps its own
     /// turn state untouched when one of these arrives through the pane path.
+    /// One about calls can still end what the agent waits for
+    /// ([`AgentSessionState::end_wait`]), which takes knowing the calls.
     pub fn is_pane_noop(self) -> bool {
         matches!(
             self,
             AgentEventKind::ToolStart
                 | AgentEventKind::ToolEnd
+                | AgentEventKind::ToolBatchEnd
                 | AgentEventKind::SubagentStart
                 | AgentEventKind::SubagentStop
                 | AgentEventKind::UiPromptStart
@@ -2443,6 +2463,23 @@ mod tests {
 
         s.apply_event(&ev(AgentEventKind::ToolComplete));
         assert_eq!(s.status, AgentStatus::Working);
+    }
+
+    #[test]
+    fn only_a_wait_that_the_agent_reported_can_be_over() {
+        let mut s = AgentSessionState {
+            status: AgentStatus::Waiting,
+            message: Some("turn completed".into()),
+            ..AgentSessionState::default()
+        };
+        let notified = s.clone();
+        assert!(!s.end_wait());
+        assert_eq!(s, notified);
+
+        s.rich = true;
+        assert!(s.end_wait());
+        assert_eq!((s.status, &s.message), (AgentStatus::Working, &None));
+        assert!(!s.end_wait());
     }
 
     #[test]

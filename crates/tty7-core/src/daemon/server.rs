@@ -2053,9 +2053,8 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     let pending = if result.is_ok() && wants_decision {
                         parsed_decision.and_then(|payload| {
                             sessions.as_ref().and_then(|registry| {
-                                let host = crate::host::local::LocalHost::shared();
                                 registry
-                                    .apply_pane_hook_decision(pane.id, &payload, pid, &*host)
+                                    .apply_pane_hook_decision(pane.id, &payload, pid)
                                     .ok()
                                     .flatten()
                             })

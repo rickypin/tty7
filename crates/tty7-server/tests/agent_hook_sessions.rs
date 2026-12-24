@@ -1003,6 +1003,80 @@ fn requests_of_parallel_calls_are_kept_apart() {
     assert_eq!((row.status, row.waiting), (AgentStatus::Working, None));
 }
 
+/// What Claude Code 2.1.358 reports when it makes two calls at once and both
+/// ask: the status is that of the dialogs, also when it repeats some seconds
+/// later, without saying for whom, that a subagent asks.
+#[test]
+fn a_pane_waits_for_its_own_requests_and_no_longer() {
+    let daemon = Daemon::start();
+    let client = daemon.control();
+    let ws = create_workspace(&client, "work");
+    let mut claude = PaneClaude::start(&daemon, &client, ws.id);
+    let pane = claude.pane;
+    let state = || {
+        let states = agent_states(&client);
+        let of_pane = states.into_iter().find(|state| state.pane_id == pane);
+        of_pane.expect("the pane has an agent").state
+    };
+    let own = |more: &str| format!(r#"{{"session_id":"main-session"{more}}}"#);
+    let reads = |file: &str| {
+        format!(r#","tool_name":"Read","tool_input":{{"file_path":"/repo/{file}.txt"}}"#)
+    };
+    let call = |file: &str| own(&format!(r#"{},"tool_use_id":"toolu_{file}""#, reads(file)));
+
+    claude.report(&[
+        ("tool-start", call("one")),
+        ("permission-request", own(&reads("one"))),
+        ("tool-start", call("two")),
+        ("permission-request", own(&reads("two"))),
+    ]);
+    let asked = state();
+    assert_eq!(asked.status, AgentStatus::Waiting);
+    claude.report(&[("tool-complete", call("one"))]);
+    let still = state();
+    assert_eq!(still.status, AgentStatus::Waiting, "the other is open");
+    assert_eq!(still.prompt, asked.prompt);
+    claude.report(&[("tool-complete", call("two"))]);
+    assert_eq!(state().status, AgentStatus::Working);
+
+    // Refused in the dialog.
+    claude.report(&[
+        ("tool-batch-end", own("")),
+        ("tool-start", call("three")),
+        ("permission-request", own(&reads("three"))),
+    ]);
+    assert_eq!(state().status, AgentStatus::Waiting);
+    claude.report(&[("interrupted", own(r#","source":"user""#))]);
+    let over = state();
+    assert_eq!((over.status, over.inferred), (AgentStatus::Done, true));
+
+    // A subagent in the foreground asks, and is answered in Claude itself.
+    let sub = r#","agent_id":"a1","agent_type":"general-purpose""#;
+    let runs = r#","tool_name":"Bash","tool_input":{"command":"make","description":"Build it"}"#;
+    let sub_call = own(&format!(r#"{sub}{runs},"tool_use_id":"toolu_sub""#));
+    claude.report(&[
+        ("prompt-submit", own("")),
+        ("subagent-start", own(sub)),
+        ("tool-start", sub_call.clone()),
+    ]);
+    let answer = claude.ask(&own(&format!("{sub}{runs}")));
+    let row = || by_external(&sessions(&machine(&client)), "main-session", Some("a1")).clone();
+    wait_until(
+        || row().status == AgentStatus::Waiting,
+        "the subagent's request",
+    );
+    let repeats =
+        r#","message":"Claude needs your permission","notification_type":"permission_prompt""#;
+    claude.report(&[("notification", own(repeats))]);
+    assert_eq!(state().status, AgentStatus::Working);
+    assert_eq!(row().status, AgentStatus::Waiting);
+    claude.report(&[("tool-complete", sub_call)]);
+    assert_eq!(row().status, AgentStatus::Working);
+    assert_eq!(state().status, AgentStatus::Working);
+    wait_file(&answer, "the hook whose request is over");
+    assert_eq!(std::fs::read_to_string(&answer).unwrap(), "");
+}
+
 /// What Claude Code 2.1.355 reports about its own `web-fetch` subagents: their
 /// calls, and neither that they start nor that they are over.
 #[test]

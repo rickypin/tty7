@@ -50,7 +50,7 @@ use crate::daemon::control::{
 use crate::host::Host;
 
 mod calls;
-use calls::OpenCalls;
+pub(in crate::daemon) use calls::OpenCalls;
 
 /// Background TTL sweep cadence. Capacity checks and reads also sweep lazily.
 pub const AGENT_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -1418,6 +1418,15 @@ impl AgentSessionRegistry {
                 }
                 Ok(())
             }
+            HookSessionPlan::CallsOver => {
+                let Some(id) = existing else {
+                    return Ok(());
+                };
+                if let Some(calls) = inner.calls.get_mut(&id) {
+                    calls.batch_over();
+                }
+                self.settle_wait_locked(inner, id, now, notifications)
+            }
             HookSessionPlan::End { outcome, reply } => {
                 let Some(id) = existing else {
                     return Ok(());
@@ -2061,6 +2070,47 @@ impl AgentSessionRegistry {
         })
     }
 
+    /// Have the row stop to show a request that a hook reported and that no call
+    /// waits for any more, after its calls were told of something that is not in
+    /// its log. Nothing for a row that does not wait.
+    fn settle_wait_locked(
+        &self,
+        inner: &mut Inner,
+        id: AgentSessionId,
+        now: u64,
+        notifications: &mut Vec<(AgentSessionId, u64)>,
+    ) -> Result<(), AgentSessionError> {
+        let Some(mut summary) = self.store.agent_session(id) else {
+            return Ok(());
+        };
+        if !is_active(summary.phase)
+            || summary.status != AgentStatus::Waiting
+            || summary.reported_by != ReportedBy::Hook
+        {
+            return Ok(());
+        }
+        let shown = summary.waiting.as_ref();
+        let shown = shown.and_then(|waiting| waiting.request_id.as_deref());
+        let open = open_request(inner, id, shown);
+        if open.is_none() || open != summary.waiting {
+            summary.status = match open {
+                Some(_) => AgentStatus::Waiting,
+                None => AgentStatus::Working,
+            };
+            summary.waiting = open;
+            summary.current = None;
+            summary.last_activity_at = now;
+            summary.revision = summary.revision.saturating_add(1);
+            self.store
+                .agent_session_upsert(summary.workspace, summary.clone(), None)
+                .map_err(|e| AgentSessionError::internal(e.to_string()))?;
+            notifications.push((id, summary.revision));
+        }
+        // Also one that the row does not show can be over.
+        reconcile_pending_for_summary_locked(inner, &summary);
+        Ok(())
+    }
+
     fn end_locked(
         &self,
         inner: &mut Inner,
@@ -2645,7 +2695,6 @@ impl AgentSessionRegistry {
         pane_id: u64,
         payload: &HookPayload,
         pid: u32,
-        host: &dyn Host,
     ) -> Result<Option<PendingDecisionWait>, AgentSessionError> {
         if !payload.decision_via_hook
             || !agent_supports_hook_decisions(&payload.agent_key)
@@ -2662,19 +2711,82 @@ impl AgentSessionRegistry {
         let Some(session_id) = self.find_pane_virtual_session(pane_id, payload) else {
             return Ok(None);
         };
-        if let HookSessionPlan::Events { events, .. } = plan_hook_session(payload) {
-            for event in events {
-                self.report(
-                    AgentSessionReport::Event {
-                        id: session_id,
-                        event,
-                        reported_by: Some(ReportedBy::Hook),
-                    },
-                    host,
-                )?;
-            }
+        if let HookSessionPlan::Events { events, asks, .. } = plan_hook_session(payload) {
+            let (by, asks) = (Some(ReportedBy::Hook), asks.as_ref());
+            self.change_row(session_id, |inner, now, notifications| {
+                for event in events {
+                    self.event_locked(inner, session_id, event, asks, by, now, notifications)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(self.begin_pending_decision_from_hook(session_id, payload, pane_id, pid))
+    }
+
+    /// What Claude reports in the pane of such a row beside its requests. The
+    /// row is somebody else's to report about, who may not know of a request
+    /// that a hook put there: that one goes when the hooks say that it is over.
+    pub fn follow_pane_hook(
+        &self,
+        pane_id: u64,
+        payload: &HookPayload,
+    ) -> Result<(), AgentSessionError> {
+        if payload.agent != Some(CLIAgent::Claude)
+            || matches!(
+                payload.event,
+                HookEventName::PermissionRequest
+                    | HookEventName::QuestionAsked
+                    | HookEventName::Notification
+            )
+        {
+            return Ok(());
+        }
+        let Some(id) = self.find_pane_virtual_session(pane_id, payload) else {
+            return Ok(());
+        };
+        self.change_row(id, |inner, now, notifications| {
+            let calls = inner.calls.entry(id).or_default();
+            match plan_hook_session(payload) {
+                HookSessionPlan::Events { events, .. } => {
+                    for event in &events {
+                        calls.follow(event, None, None, now);
+                    }
+                }
+                HookSessionPlan::CallsOver => calls.batch_over(),
+                HookSessionPlan::Start { .. } | HookSessionPlan::End { .. } => {
+                    *calls = OpenCalls::default();
+                }
+                HookSessionPlan::Ignore => return Ok(()),
+            }
+            // The request can be about a call whose start was not reported.
+            if payload.event == HookEventName::ToolStart {
+                return Ok(());
+            }
+            self.settle_wait_locked(inner, id, now, notifications)
+        })
+    }
+
+    /// One step on a row that is there, with what has to follow a change.
+    fn change_row(
+        &self,
+        id: AgentSessionId,
+        change: impl FnOnce(
+            &mut Inner,
+            u64,
+            &mut Vec<(AgentSessionId, u64)>,
+        ) -> Result<(), AgentSessionError>,
+    ) -> Result<(), AgentSessionError> {
+        let now = (self.clock)();
+        let mut notifications = Vec::new();
+        let mut inner = self.lock_after_start(id);
+        self.sweep_locked(&mut inner, now);
+        let result = change(&mut inner, now, &mut notifications);
+        if !notifications.is_empty() {
+            self.persist_history_locked(&inner, id);
+        }
+        drop(inner);
+        self.notify_activity(&notifications);
+        result
     }
 
     fn find_pane_virtual_session(
@@ -3216,7 +3328,7 @@ fn makes_row(child: &HookChildRoute, plan: &HookSessionPlan) -> bool {
             *create_if_missing
                 && !(child.external_sub_id.is_some() && child.agent == CLIAgent::Codex.slug())
         }
-        HookSessionPlan::End { .. } | HookSessionPlan::Ignore => false,
+        HookSessionPlan::CallsOver | HookSessionPlan::End { .. } | HookSessionPlan::Ignore => false,
     }
 }
 
@@ -4103,7 +4215,7 @@ mod tests {
         .unwrap();
         let wait = agents
             .registry
-            .apply_pane_hook_decision(42, &asks, 99, &*LocalHost::shared())
+            .apply_pane_hook_decision(42, &asks, 99)
             .unwrap();
         assert!(wait.is_none(), "the hook is not held");
         assert_eq!(agents.row("a1").waiting, None);
@@ -5947,9 +6059,8 @@ mod tests {
             seen.lock().unwrap().push((id, revision));
         });
 
-        let host = LocalHost::shared();
         let wait = registry
-            .apply_pane_hook_decision(7, &payload("ask-1"), 1, &*host)
+            .apply_pane_hook_decision(7, &payload("ask-1"), 1)
             .unwrap()
             .expect("a pending decision");
         let reply = registry.log(id, None).unwrap();
@@ -5975,7 +6086,7 @@ mod tests {
 
         // The next request takes the place of the first, and an answer ends it.
         let next = registry
-            .apply_pane_hook_decision(7, &payload("ask-2"), 1, &*host)
+            .apply_pane_hook_decision(7, &payload("ask-2"), 1)
             .unwrap()
             .expect("a pending decision");
         assert_eq!(registry.await_decision(wait), None);
@@ -5992,7 +6103,7 @@ mod tests {
 
         // Nobody answered in time: the agent asks in its own window now.
         let late = registry
-            .apply_pane_hook_decision(7, &payload("ask-3"), 1, &*host)
+            .apply_pane_hook_decision(7, &payload("ask-3"), 1)
             .unwrap()
             .expect("a pending decision");
         registry.expire_pending_decisions_at(u64::MAX);
@@ -6384,7 +6495,6 @@ mod tests {
         let registry = AgentSessionRegistry::with_clock(Arc::clone(&store), 60, move || {
             clock.load(Ordering::SeqCst)
         });
-        let host = LocalHost::shared();
         let id = start_decision_session(
             &registry,
             ws.id,
@@ -6485,9 +6595,7 @@ mod tests {
             WaitingKind::Other,
             Some(ParentRef::Pane { pane: 9 }),
         );
-        let pending = registry
-            .apply_pane_hook_decision(9, &payload, 99, &*host)
-            .unwrap();
+        let pending = registry.apply_pane_hook_decision(9, &payload, 99).unwrap();
         assert!(
             pending.is_none(),
             "payload targets claude-main, not codex-main"
@@ -6507,10 +6615,21 @@ mod tests {
         )
         .unwrap();
         let wait = registry
-            .apply_pane_hook_decision(9, &codex_payload, 99, &*host)
+            .apply_pane_hook_decision(9, &codex_payload, 99)
             .unwrap()
             .expect("codex pane hook binds explicit row");
         assert_eq!(wait.session_id(), pane_id);
+        // Codex names no calls, so what else it reports says nothing of this.
+        for event in [
+            HookEventName::ToolStart,
+            HookEventName::ToolComplete,
+            HookEventName::Stop,
+        ] {
+            let mut report = codex_payload.clone();
+            report.event = event;
+            report.request_id = None;
+            registry.follow_pane_hook(9, &report).unwrap();
+        }
         registry
             .decide(pane_id, "codex-req-1", AgentSessionDecision::Deny)
             .unwrap();

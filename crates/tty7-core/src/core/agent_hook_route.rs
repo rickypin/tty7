@@ -35,6 +35,8 @@ pub enum HookEventName {
     ToolStart,
     ToolEnd,
     ToolComplete,
+    /// All the calls that the agent made together have ended.
+    ToolBatchEnd,
     Notification,
     Stop,
     SessionEnd,
@@ -138,6 +140,9 @@ pub struct HookPayload {
     pub message: Option<String>,
     /// What a `Notification` of Claude's is about, where the hook says so.
     pub notification_type: Option<String>,
+    /// A `Stop` that is the user's doing: a request refused, or the turn
+    /// interrupted.
+    pub interrupted: bool,
     pub cwd: Option<String>,
     pub source: Option<String>,
     pub readout: AgentReadout,
@@ -257,6 +262,7 @@ fn parse_event_name(raw: &str, value: &Value) -> HookEventName {
         "tool-start" | "tool_execution_start" => HookEventName::ToolStart,
         "tool-end" | "tool_execution_end" => HookEventName::ToolEnd,
         "tool-complete" => HookEventName::ToolComplete,
+        "tool-batch-end" => HookEventName::ToolBatchEnd,
         "notification" => HookEventName::Notification,
         "stop" | "agent_settled" => HookEventName::Stop,
         "session-end" | "session_shutdown" | "session-shutdown" => HookEventName::SessionEnd,
@@ -412,6 +418,8 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         .get("background")
         .and_then(|background| HookBackground::deserialize(background).ok())
         .and_then(|background| background.normalized());
+    let interrupted =
+        event == HookEventName::Stop && value.get("interrupted") == Some(&Value::Bool(true));
     let reply = str_field(&value, &["reply"])
         .map(normalize_reply)
         .filter(|text| !text.trim().is_empty());
@@ -424,6 +432,7 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
         session_id,
         message,
         notification_type: str_field(&value, &["notification_type"]).map(str::to_string),
+        interrupted,
         cwd,
         source,
         readout,
@@ -794,6 +803,9 @@ pub enum HookSessionPlan {
         outcome: SessionOutcome,
         reply: Option<String>,
     },
+    /// Every call the agent had under way is over, and what it asked about one
+    /// of them too. Not an event of its own: nothing of it is for the log.
+    CallsOver,
     /// Known/unknown sentinel with no virtual-session effect.
     Ignore,
 }
@@ -931,6 +943,7 @@ pub fn plan_hook_session(payload: &HookPayload) -> HookSessionPlan {
                 asks: None,
             }
         }
+        HookEventName::ToolBatchEnd => HookSessionPlan::CallsOver,
         HookEventName::PermissionRequest => HookSessionPlan::Events {
             events: vec![waiting_event(payload, WaitingKind::Permission)],
             create_if_missing: true,

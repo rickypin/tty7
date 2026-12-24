@@ -662,6 +662,48 @@ fn a_question_asked_twice_is_one_request() {
     agent.works();
 }
 
+/// The agent says when all that it made together is over. Until then it makes no
+/// other calls, however long the model takes to write one.
+#[test]
+fn a_call_that_was_long_in_the_writing_leaves_the_request_alone() {
+    let agent = Subagent::with(&[C]);
+    agent.ends(C);
+    agent.says("tool-batch-end");
+    agent.starts(A);
+    let wait = agent.asks("ask-a", A);
+    agent.later(20_000);
+    agent.starts(B);
+    agent.ends(B);
+    assert_eq!(told(&wait), None);
+    agent.can_be_answered("ask-a");
+    let log = agent.registry.log(agent.row().id, None).unwrap().entries;
+    agent.says("tool-batch-end");
+    agent.works();
+    assert_eq!(told(&wait), Some(None));
+    let after = agent.registry.log(agent.row().id, None).unwrap().entries;
+    assert_eq!(after, log, "nothing happened that is to be read");
+}
+
+/// Only a wait is over with the calls: no row comes back or into being.
+#[test]
+fn the_end_of_all_calls_changes_nothing_else() {
+    let agent = Subagent::new();
+    agent.says("tool-batch-end");
+    assert!(
+        agent.store.machine().workspaces[0]
+            .agent_sessions
+            .is_empty()
+    );
+    agent.starts(A);
+    for before in ["tool-start", "stop", "subagent-stop"] {
+        agent.says(before);
+        let row = agent.row();
+        agent.later(1_000);
+        agent.says("tool-batch-end");
+        assert_eq!(agent.row(), row, "{before}");
+    }
+}
+
 /// Calls that were refused or interrupted have no end that anyone reports.
 #[test]
 fn calls_without_an_end_do_not_pile_up() {
