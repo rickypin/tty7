@@ -655,12 +655,22 @@ fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
-/// A row of the table fetch and push print, one per ref they moved:
+/// `main -> origin/main`, with a remark in parentheses after it or none: what
+/// ends each row of the table that fetch and push print.
+fn names_two_refs(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next().is_some()
+        && words.next() == Some("->")
+        && words.next().is_some()
+        && words.next().is_none_or(|remark| remark.starts_with('('))
+}
+
+/// A row of that table for a ref that was moved:
 /// `   61bbb7a..47f9864  main -> origin/main`, ` * [new branch]  dev -> dev`.
-/// The rows of refs they did not move are told apart by [`refused_ref`].
+/// The rows of refs that were not are told apart by [`refused_ref`].
 ///
 /// Down to the blanks, because a hook writes to the same stream, and what it
-/// says is not to be taken for one: `[blocked] lodash 4.0 -> 4.1`.
+/// says is not to be taken for one: ` * [blocked] lodash 4.0 -> 4.1`.
 fn is_ref_row(line: &str) -> bool {
     let moved = |word: &str| {
         word.contains("..") && word.bytes().all(|b| b == b'.' || b.is_ascii_hexdigit())
@@ -668,20 +678,23 @@ fn is_ref_row(line: &str) -> bool {
     let row = [" * ", " + ", " - ", " = ", " t ", "   "]
         .iter()
         .find_map(|flag| line.strip_prefix(flag));
-    row.is_some_and(|row| {
-        row.contains(" -> ")
-            && (row.starts_with('[')
-                || row.split(' ').next().is_some_and(moved)
-                || row.trim_end().ends_with("-> FETCH_HEAD"))
+    row.and_then(|row| match row.strip_prefix('[') {
+        Some(note) => note.split_once(']'),
+        None => row
+            .split_once(' ')
+            .filter(|(word, rest)| moved(word) || rest.trim_end().ends_with("-> FETCH_HEAD")),
     })
+    .is_some_and(|(_, refs)| names_two_refs(refs))
 }
 
 /// The row of a ref that was turned down, without its flag:
 /// `[rejected] main -> main (fetch first)`.
 fn refused_ref(line: &str) -> Option<String> {
-    let row = line.strip_prefix(" ! [").filter(|r| r.contains(" -> "))?;
+    let row = line.strip_prefix(" ! [")?;
     let words: Vec<&str> = row.split_whitespace().collect();
-    Some(format!("[{}", words.join(" ")))
+    row.split_once(']')
+        .is_some_and(|(_, refs)| names_two_refs(refs))
+        .then(|| format!("[{}", words.join(" ")))
 }
 
 /// The line of stderr that says why git failed.
@@ -691,12 +704,18 @@ fn refused_ref(line: &str) -> Option<String> {
 /// and list the refs they moved, and git has advice to give in between. The
 /// line above the table is known by the table and not by its `To` or `From`,
 /// which git translates, and which can begin the sentence a hook has to say.
-fn reason(stderr: &str) -> Option<String> {
+fn reason(op: &GitOp, stderr: &str) -> Option<String> {
     let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
     lines.iter().enumerate().find_map(|(i, line)| {
-        let refused = refused_ref(line);
-        if refused.is_some() {
-            return refused;
+        if let Some(row) = refused_ref(line) {
+            // git's shorthand for the two refusals that only want a pull.
+            let behind = matches!(op, GitOp::Push { .. })
+                && row.starts_with("[rejected]")
+                && (row.ends_with("(fetch first)") || row.ends_with("(non-fast-forward)"));
+            return Some(match behind {
+                true => fallback_message(GitOpErrorKind::NonFastForward).to_string(),
+                false => row,
+            });
         }
         let heads_a_table = lines
             .get(i + 1)
@@ -717,16 +736,7 @@ fn reason_on_stdout(stdout: &str) -> Option<&str> {
 
 /// The one line for the notification about a git that ran and failed.
 fn failure_message(op: &GitOp, kind: GitOpErrorKind, stderr: &str, stdout: &str) -> String {
-    match reason(stderr) {
-        // What the row says in git's shorthand. Both mean the same to somebody
-        // who has yet to pull.
-        Some(row)
-            if matches!(op, GitOp::Push { .. })
-                && row.starts_with("[rejected]")
-                && (row.ends_with("(fetch first)") || row.ends_with("(non-fast-forward)")) =>
-        {
-            fallback_message(GitOpErrorKind::NonFastForward).to_string()
-        }
+    match reason(op, stderr) {
         Some(line) => line,
         // Told on stdout, under a status listing that begins with the branch.
         None if stderr.is_empty() && kind == GitOpErrorKind::NothingToCommit => {
@@ -1812,10 +1822,15 @@ mod tests {
                 "To push here, run the tests first",
             ),
             (
-                "Dependency policy violation\n\
-                 [blocked] lodash 4.0 -> 4.1\n\
+                "Dependency policy violation\n \
+                 * [blocked] lodash 4.0 -> 4.1\n\
                  error: failed to push some refs to 'github.com:o/r.git'",
                 "Dependency policy violation",
+            ),
+            (
+                "[rejected] this needs an approval (fetch first)\n\
+                 error: failed to push some refs to 'github.com:o/r.git'",
+                "[rejected] this needs an approval (fetch first)",
             ),
             (
                 "Updating protected branches is forbidden\n\
@@ -1847,7 +1862,8 @@ mod tests {
                        61bbb7a..47f9864  main       -> origin/main\n \
                        + 1111111...2222222 dev        -> origin/dev  (forced update)\n \
                        * [new branch]      topic      -> origin/topic\n \
-                       - [deleted]         (none)     -> origin/gone\n";
+                       - [deleted]         (none)     -> origin/gone\n \
+                       * branch            main       -> FETCH_HEAD\n";
         assert_eq!(
             said(
                 &pull,
@@ -1898,10 +1914,10 @@ mod tests {
         assert_eq!(
             said(
                 &commit("m"),
-                "warning: the message says there is nothing to commit",
+                "hint: never say that there is nothing to commit",
                 ""
             ),
-            "warning: the message says there is nothing to commit",
+            "hint: never say that there is nothing to commit",
             "a hook that stops a commit is not that",
         );
     }
