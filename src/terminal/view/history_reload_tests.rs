@@ -296,3 +296,28 @@ fn a_last_word_walk_ends_with_its_machine(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+/// A command that begins with a space stays off the disk, as the shells have it,
+/// and the pane it ran in can still bring it back.
+#[gpui::test]
+fn a_command_that_begins_with_a_space_stays_in_its_pane(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            for line in [" export TOKEN=kept-out", "echo written-down"] {
+                view.cmd.set(line);
+                view.submit_command(cx);
+            }
+            view.flush_pending_history();
+            view.history_prev(cx);
+            assert_eq!(view.cmd.text(), "echo written-down");
+            view.history_prev(cx);
+            assert_eq!(view.cmd.text(), " export TOKEN=kept-out");
+        })
+        .unwrap();
+
+    let file = crate::core::config::config_path("history").expect("a config dir resolves");
+    let written = std::fs::read_to_string(file).expect("the other command was recorded");
+    assert!(written.contains("echo written-down"), "{written:?}");
+    assert!(!written.contains("kept-out"), "{written:?}");
+}
