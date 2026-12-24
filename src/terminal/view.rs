@@ -38,6 +38,7 @@ use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 mod copy_unwrap;
+mod ctrl_c_tests;
 mod line_to_shell_tests;
 
 pub(super) const GRID_PAD_X: f32 = 8.;
@@ -3659,6 +3660,7 @@ impl TerminalView {
         true
     }
 
+    /// Whether there is a selection, even the empty one a click leaves.
     fn has_selection(&self) -> bool {
         self.terminal.term.lock().selection.is_some()
     }
@@ -4031,7 +4033,9 @@ impl TerminalView {
     /// pane with `copy_join_wrapped` on, the rows Claude wrapped are joined;
     /// other programs' output is never joined, since `ls` columns, separators
     /// and an editor's own wraps all look like Claude's.
-    pub fn copy_selection(&mut self, raw: bool, cx: &mut Context<Self>) {
+    ///
+    /// Answers whether the clipboard got anything.
+    pub fn copy_selection(&mut self, raw: bool, cx: &mut Context<Self>) -> bool {
         let cfg = cx.global::<Config>();
         let join = !raw
             && cfg.copy_join_wrapped
@@ -4050,10 +4054,16 @@ impl TerminalView {
             }
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                return true;
             }
         }
+        false
     }
 
+    /// Answers whether the chord behind it is used up. Ctrl+C, the one that
+    /// clears what it copies, is only if the clipboard got something: a click
+    /// alone leaves a selection too, an empty one for a Shift-click to extend,
+    /// and the program would miss its interrupt.
     pub fn copy_contextual(
         &mut self,
         clear_on_copy: bool,
@@ -4071,12 +4081,12 @@ impl TerminalView {
             }
         }
         if self.has_selection() {
-            self.copy_selection(raw, cx);
+            let copied = self.copy_selection(raw, cx);
             if clear_on_copy {
                 self.terminal.term.lock().selection = None;
                 cx.notify();
             }
-            return true;
+            return copied || !clear_on_copy;
         }
         false
     }
@@ -6776,7 +6786,9 @@ impl TerminalView {
         self.drag_scroll = None;
         match copy {
             SelectEndCopy::None => {}
-            SelectEndCopy::Grid => self.copy_selection(false, cx),
+            SelectEndCopy::Grid => {
+                self.copy_selection(false, cx);
+            }
             SelectEndCopy::Editor => {
                 if let Some(text) = self.cmd.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -7056,7 +7068,8 @@ impl TerminalView {
             return;
         };
         self.frame_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        self.frame_has_selection = term.selection.is_some();
+        // The empty one a click leaves draws nothing.
+        self.frame_has_selection = term.selection.as_ref().is_some_and(|s| !s.is_empty());
         // Not over a full-screen application until the modifier is down, as in
         // `hover_link_at`.
         let under_pointer = self
