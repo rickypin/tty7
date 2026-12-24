@@ -1445,8 +1445,15 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsEditorLsp => "Языковые серверы",
         L10nKey::SettingsEditorLspDesc => {
-            "Запускать языковой сервер для диагностики ошибок, автодополнения и перехода к определению. Только для файлов на этом компьютере."
+            "Запускать языковой сервер для диагностики ошибок, автодополнения и перехода к определению. Сервер может выполнять код проекта, поэтому tty7 сначала спрашивает, один раз для каждого проекта. Только для файлов на этом компьютере."
         }
+        L10nKey::SettingsLspProjects => "Проекты языковых серверов",
+        L10nKey::SettingsLspProjectsDesc => {
+            "Проекты, в которых вы разрешили или запретили языковой сервер. Если их забыть, серверы остановятся и tty7 спросит снова."
+        }
+        L10nKey::SettingsLspProjectsForget => "Забыть все",
+        L10nKey::SettingsLspProjectsForgotten => "Все проекты языковых серверов забыты",
+        L10nKey::SettingsLspProjectsNotForgotten => "Не удалось забыть проекты",
         L10nKey::SettingsEditorSoftWrap => "Переносить длинные строки",
         L10nKey::SettingsEditorSoftWrapDesc => {
             "Открывать файлы с переносом строк. Кнопка «Перенос» в строке состояния меняет его для одного файла."
@@ -1460,6 +1467,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchEditorLspKeywords => {
             "языковой сервер диагностика ошибки предупреждения дополнение определение lsp language server diagnostics errors warnings completion rust-analyzer definition"
+        }
+        L10nKey::SettingsSearchLspProjectsKeywords => {
+            "lsp языковой сервер разрешить запретить доверие проекты забыть language server allow trust projects forget"
         }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => {
             "перенос длинные строки редактор wrap soft wrap long lines editor"
@@ -1526,6 +1536,13 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspServerMissing => "{name} не установлен",
         L10nKey::LspServerStarting => "{name} запускается…",
         L10nKey::LspServerDown => "{name} остановлен",
+        L10nKey::LspAsk => {
+            "Запустить {name} в этом проекте? Он может выполнять код проекта, например сценарии сборки и плагины."
+        }
+        L10nKey::LspAllow => "Разрешить",
+        L10nKey::LspDeny => "Не разрешать",
+        L10nKey::LspNotAllowed => "{name}: здесь не разрешён",
+        L10nKey::LspAnswerNotSaved => "Не удалось сохранить ответ",
         L10nKey::LspProblemsTooltip => "Ошибок: {errors}, предупреждений: {warnings}",
         L10nKey::SearchTabLocations => "Места",
         L10nKey::SearchPlaceholderLocations => "Фильтр найденных мест…",

@@ -1332,8 +1332,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsEditorLsp => "Language servers",
         L10nKey::SettingsEditorLspDesc => {
-            "Start a language server for files it knows, for errors, completion and go to definition. Only files on this machine."
+            "Start a language server for files it knows, for errors, completion and go to definition. tty7 asks first, once for each project, as a server can run the project's code. Only files on this machine."
         }
+        L10nKey::SettingsLspProjects => "Language server projects",
+        L10nKey::SettingsLspProjectsDesc => {
+            "The projects you have allowed or refused a language server in. Forgetting them stops the servers, and tty7 asks again."
+        }
+        L10nKey::SettingsLspProjectsForget => "Forget All",
+        L10nKey::SettingsLspProjectsForgotten => "Forgot every language server project",
+        L10nKey::SettingsLspProjectsNotForgotten => "Could not forget the projects",
         L10nKey::SettingsEditorSoftWrap => "Wrap long lines",
         L10nKey::SettingsEditorSoftWrapDesc => {
             "Open files with soft wrap on. The status bar's Wrap button changes it for one file."
@@ -1347,6 +1354,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchEditorLspKeywords => {
             "lsp language server diagnostics errors warnings completion rust-analyzer definition"
+        }
+        L10nKey::SettingsSearchLspProjectsKeywords => {
+            "lsp language server allow deny trust permission ask projects forget"
         }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "wrap soft wrap long lines editor",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
@@ -1409,6 +1419,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspServerMissing => "{name} not installed",
         L10nKey::LspServerStarting => "{name} starting…",
         L10nKey::LspServerDown => "{name} stopped",
+        L10nKey::LspAsk => {
+            "Run {name} in this project? It can run code from the project, such as build scripts and plugins."
+        }
+        L10nKey::LspAllow => "Allow",
+        L10nKey::LspDeny => "Don't Allow",
+        L10nKey::LspNotAllowed => "{name} not allowed here",
+        L10nKey::LspAnswerNotSaved => "Could not save the answer",
         L10nKey::LspProblemsTooltip => "{errors} errors, {warnings} warnings",
         L10nKey::SearchTabLocations => "Locations",
         L10nKey::SearchPlaceholderLocations => "Filter the places found…",

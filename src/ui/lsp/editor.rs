@@ -2,22 +2,28 @@
 //! `code_editor.rs` makes when its buffers change, the commands (go to
 //! definition, format, rename), and the status bar's word on the server.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, WeakEntity, Window, div, px};
+use gpui::{AnyElement, Context, ElementId, Entity, WeakEntity, Window, div, px, rems};
 use gpui_component::input::InputState;
 use gpui_component::menu::PopupMenu;
-use gpui_component::{ActiveTheme as _, Icon, IconName, RopeExt as _, Sizable as _, h_flex};
+use gpui_component::notification::Notification;
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, RopeExt as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use lsp_types::Position;
 
 use super::apply::Baseline;
 use super::convert::{self, Encoding};
 use super::{Freshen, LspStatus, LspStore};
+use crate::core::lsp_projects::Answer;
 use crate::ui::app::Tty7App;
 use crate::ui::code_editor::{BufferId, LocalFile};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::path_display;
 
 /// One buffer offered to the language servers.
 pub(crate) struct LspBuffer {
@@ -25,6 +31,16 @@ pub(crate) struct LspBuffer {
     pub(crate) path: PathBuf,
     pub(crate) language: &'static str,
     pub(crate) app: WeakEntity<Tty7App>,
+}
+
+/// A project's directory as the question about it names it: whole, and with what
+/// cannot be seen spelled out, since what a directory inside a project is called
+/// is up to the project.
+pub(super) fn shown_project(project: &Path) -> String {
+    let shown = project.to_string_lossy();
+    let shown = path_display::readable_path(&shown);
+    let shown = path_display::abbreviate_home(&shown, path_display::local_home().as_deref());
+    tty7_core::core::tool_operation::visible(&shown, 1024, false).0
 }
 
 impl Tty7App {
@@ -53,7 +69,11 @@ impl Tty7App {
         LspStore::register_window(
             cx.entity_id(),
             Rc::new(move |cx: &mut gpui::App| {
-                app.update(cx, |app, cx| app.lsp_sync_buffers(cx)).is_ok()
+                app.update(cx, |app, cx| {
+                    app.lsp_sync_buffers(cx);
+                    cx.notify();
+                })
+                .is_ok()
             }),
             cx,
         );
@@ -385,18 +405,126 @@ impl Tty7App {
             )
     }
 
+    /// The question whether a server may run in the front file's project, in a
+    /// strip above its text. Nothing waits for it: the file can be read, edited
+    /// and saved under it, and unanswered it means no.
+    pub(crate) fn render_lsp_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::dialog::{self, Tone};
+        let f = self.editor_active_local_file()?;
+        let held = LspStore::held(cx.entity_id(), &f.path, cx).filter(|held| !held.denied)?;
+        let project = held.project.clone();
+        let question = t_fmt(L10nKey::LspAsk, &[("name", &held.server)]);
+        let shown = shown_project(&project);
+
+        let theme = cx.theme();
+        let rungs = cx.global::<crate::ui::presets::Surfaces>().window;
+        // Neither is filled: this is the user's to weigh. The project is part of
+        // the id, for a press to count only if it is let go of over the same
+        // question: a key can bring another project's to its place in between.
+        let place = Arc::new(ElementId::Path(project.as_path().into()));
+        let button = |id: &'static str, label, answer| {
+            let project = project.clone();
+            dialog::button(
+                ElementId::NamedChild(place.clone(), id.into()),
+                t(label),
+                Tone::Secondary,
+                true,
+                rungs,
+                cx,
+                cx.listener(move |_, _, window, cx| {
+                    if let Err(e) = LspStore::answer(&project, answer, cx) {
+                        let failed = t(L10nKey::LspAnswerNotSaved).to_string();
+                        window.push_notification(
+                            Notification::error(e.to_string()).title(failed),
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .debug_selector(move || id.into())
+        };
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .gap(px(4.))
+                .pl(px(dialog::INSET))
+                .pr(px(6.))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(rems(crate::ui::right_panel::TAB_TEXT))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(theme.warning),
+                        )
+                        .child(div().flex_1().min_w_0().child(question)),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(14.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.muted_foreground)
+                                .child(shown),
+                        )
+                        .child(button("lsp-deny", L10nKey::LspDeny, Answer::Deny))
+                        .child(button("lsp-allow", L10nKey::LspAllow, Answer::Allow)),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The status bar's word on the front file's server: its problem counts
     /// once it runs, or why there are none.
-    /// The language server's state for the status bar, and whether it is the
-    /// missing-server note, which leads the bar rather than joining the
-    /// readouts at its end.
+    /// The language server's state for the status bar, and whether it is a note
+    /// that there is none, which leads the bar rather than joining the readouts
+    /// at its end.
     pub(crate) fn render_lsp_status(&self, cx: &mut Context<Self>) -> Option<(AnyElement, bool)> {
         if !Self::lsp_enabled(cx) {
             return None;
         }
         let f = self.editor_active_local_file()?;
-        let status = LspStore::status(&f.path, f.language, cx)?;
         let muted = cx.theme().muted_foreground;
+        if let Some(held) = LspStore::held(cx.entity_id(), &f.path, cx) {
+            if !held.denied {
+                return None;
+            }
+            let label = t_fmt(L10nKey::LspNotAllowed, &[("name", &held.server)]);
+            let (fg, hover) = (cx.theme().foreground, cx.theme().muted);
+            let path = f.path;
+            return Some((
+                div()
+                    .id("lsp-not-allowed")
+                    .debug_selector(|| "lsp-not-allowed".into())
+                    .min_w_0()
+                    .truncate()
+                    .px(px(4.))
+                    .mx(px(-4.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover).text_color(fg))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        LspStore::ask_again(cx.entity_id(), &path, cx);
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element(),
+                true,
+            ));
+        }
+        let status = LspStore::status(&f.path, f.language, cx)?;
         let element = match status {
             LspStatus::Missing(name) => {
                 return Some((

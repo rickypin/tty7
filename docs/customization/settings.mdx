@@ -73,9 +73,11 @@ Everything the Settings window writes goes to one file:
 | macOS / Linux | `~/.config/tty7/config.json` |
 | Windows | `%APPDATA%\tty7\config.json` |
 
-The one exception is your saved SSH hosts, which live beside it in
-`servers.json` — so `config.json` can be synced between machines without
-carrying your servers. [servers.json →](/reference/configuration#ssh)
+Two things live beside it, so that `config.json` can be synced between machines
+without them: your saved SSH hosts, in `servers.json` ([servers.json
+→](/reference/configuration#ssh)), and the projects on this machine you have
+allowed or refused a [language server](/window/side-panel#language-servers) in,
+in `lsp-projects.json`.
 
 Set `TTY7_CONFIG_DIR` to point the whole directory — config, themes, state —
 somewhere else.
