@@ -1661,16 +1661,21 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::WindowThisWorkspace => "このワークスペース",
         L10nKey::WindowConfirmTitle => "ワークスペース「{name}」を{verb}しますか？",
         L10nKey::WindowStopUnreachable => {
-            "そのマシンに到達できませんでした。そこでまだ実行中のシェルはすべて終了します"
+            "そのマシンに到達できませんでした。そこでまだ実行中のシェルは動き続けます"
         }
         L10nKey::WindowDeleteUnreachable => {
-            "そのマシンに到達できませんでした。そこでまだ実行中のシェルはすべて終了し、レイアウトは消去されます"
+            "そのマシンに到達できませんでした。ここの一覧から外すだけで、そこでまだ実行中のシェルは動き続けます。次にそのマシンに接続すると、また一覧に表示されます"
+        }
+        L10nKey::WindowStopFailed => "ワークスペース「{name}」を停止できませんでした: {error}",
+        L10nKey::WindowDeleteFailed => "ワークスペース「{name}」を削除できませんでした: {error}",
+        L10nKey::WindowEndFailed => {
+            "一覧には残ります。シェルの一部はまだ実行中かもしれません ({error})"
         }
         L10nKey::WindowStopUnlisted => {
-            "tty7 のローカルサーバーは応答しましたが、シェルを一覧できませんでした。実行中の数は分かりません。このワークスペースのレイアウトにあるシェルは終了します"
+            "シェルを一覧できませんでした。実行中の数は分かりません。このワークスペースのレイアウトにあるシェルは終了します"
         }
         L10nKey::WindowDeleteUnlisted => {
-            "tty7 のローカルサーバーは応答しましたが、シェルを一覧できませんでした。実行中の数は分かりません。このワークスペースのレイアウトにあるシェルは終了し、レイアウトは消去されます"
+            "シェルを一覧できませんでした。実行中の数は分かりません。このワークスペースのレイアウトにあるシェルは終了し、レイアウトは消去されます"
         }
         L10nKey::WindowStopShells => "{count} 個の実行中シェルが終了します",
         L10nKey::WindowDeleteShells => "{count} 個の実行中シェルが終了し、レイアウトが消去されます",
@@ -2207,6 +2212,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppControlCharacterNotTyped => {
             "シェルに入力しませんでした: タブなどの制御文字が含まれています"
         }
+        L10nKey::AppControlCharactersLeftOut => "貼り付けから制御文字を {n} 個取り除きました",
         L10nKey::AppPaneNoCodingAgent => "このペインはコーディングエージェントを実行していません",
         L10nKey::AppForkNoCommand => "tty7 には {name} 用のフォークコマンドがありません",
         L10nKey::AppForkLocalOnly => {

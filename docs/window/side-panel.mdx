@@ -156,6 +156,9 @@ changes: only images GitHub hosts itself — the screenshots pasted into an issu
 — are loaded, and any other image becomes a link you can open in the browser;
 and links that would open anything other than a web page or an e-mail are
 disabled. See [what leaves your machine](/reference/privacy#what-leaves-your-machine).
+The page behind a check is named by the service that ran it: a web page opens,
+and anything else asks first, like [a link in the
+terminal](/terminal/links#links-that-show-another-text).
 
 ## The editor
 
@@ -176,6 +179,11 @@ checked when you save it. Closing with unsaved edits asks before discarding
 them. So does closing the last pane through which an unsaved file [on a
 server](/remote/sftp#editing) can be saved. Files over 4 MB and anything that
 looks binary are refused with a note rather than opened badly.
+
+In the Markdown preview, and in the text a language server shows over the code,
+a link to a web or mail address opens. One for any other app does not open what
+it names. Its target is normally written next to it, unless the link is written
+in HTML. Links to a heading or to another file do not go anywhere yet.
 
 ### Where it opens
 

@@ -4,7 +4,7 @@
 //! someone `cat`s — and an OSC 8 link shows one text while it opens another.
 //! A URL handed to the desktop starts whichever app has claimed its scheme, so
 //! what a click does depends on the scheme, and a target is shown with
-//! nothing in it left unseen.
+//! nothing in it left unseen. `ui::links` holds links from elsewhere to it.
 
 use tty7_core::core::tool_operation::visible;
 
@@ -50,6 +50,15 @@ impl UrlKind {
             _ => UrlKind::Other,
         }
     }
+}
+
+/// What to hand the desktop for `url` when it is a [`UrlKind::Web`] one: the
+/// URL, or a bare loopback address with the scheme it was read as having.
+pub(crate) fn web_target(url: &str) -> Option<String> {
+    (UrlKind::of(url) == UrlKind::Web).then(|| match parse_loopback_url(url) {
+        Some(loopback) => loopback.normalized(),
+        None => url.to_string(),
+    })
 }
 
 /// A `file:` URL, taken apart.
@@ -138,7 +147,7 @@ pub(super) fn whole_target(url: &str) -> Option<String> {
 /// `url` as the label for a hovered link shows it. One over `max` bytes is cut,
 /// and the label says so and names the host, which a long user name in front of
 /// it would otherwise push out of sight.
-pub(super) fn label(url: &str, max: usize) -> String {
+pub(crate) fn label(url: &str, max: usize) -> String {
     let (shown, whole) = visible(url, max, false);
     if whole {
         return shown;
@@ -249,6 +258,27 @@ mod tests {
             ("file://desktop/home/me/a.html", false),
         ] {
             assert_eq!(FileUrl::parse(url).unwrap().is_for_windows(), windows);
+        }
+    }
+
+    #[test]
+    fn only_a_web_link_has_a_web_target() {
+        for (url, target) in [
+            ("https://example.com/a", Some("https://example.com/a")),
+            (
+                "mailto:someone@example.com",
+                Some("mailto:someone@example.com"),
+            ),
+            ("localhost:3000/a", Some("http://localhost:3000/a")),
+            ("file:///etc/hosts", None),
+            ("vscode://settings", None),
+            ("https://example.com/\" --x", None),
+            ("docs/setup.md", None),
+            ("//host/share", None),
+            ("#top", None),
+            ("", None),
+        ] {
+            assert_eq!(web_target(url).as_deref(), target, "{url}");
         }
     }
 

@@ -14,6 +14,8 @@ pub mod diff_rows;
 pub mod document_column;
 pub mod editor_session;
 pub mod editor_text;
+#[cfg(all(test, unix))]
+pub(crate) mod fake_machine;
 pub mod file_copy;
 pub mod file_tree;
 pub mod forwards;
@@ -26,6 +28,7 @@ pub mod host_ops;
 pub mod host_registry;
 pub mod i18n;
 pub mod keymap;
+pub(crate) mod links;
 pub mod local_link;
 pub mod lsp;
 pub mod machine_mirror;

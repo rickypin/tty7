@@ -10,17 +10,20 @@ pub const START: &[u8] = b"\x1b[200~";
 /// Closes one.
 pub const END: &[u8] = b"\x1b[201~";
 
-/// `payload` inside paste brackets, with every ESC taken out.
+/// `payload` inside paste brackets, with every control character taken out but
+/// tabs and line breaks.
 ///
 /// The stripping is the point, not a cleanup: a payload that carries its own
 /// `ESC[201~` would otherwise end the paste early, and whatever follows it
 /// would reach the shell as typed input — which is how pasted text turns into
-/// commands. No escape sequence survives the strip, so none can close the
-/// bracket from inside.
+/// commands. ESC is not alone in that. The tty reads the bytes before the
+/// program does, and to it a `^C` between the brackets is still an interrupt:
+/// the shell drops the line, bracket and all, and takes the rest as typed.
 pub fn bracket(payload: &[u8]) -> Vec<u8> {
+    let text = |&b: &u8| matches!(b, b'\t' | b'\n' | b'\r') || !b.is_ascii_control();
     let mut bytes = Vec::with_capacity(START.len() + payload.len() + END.len());
     bytes.extend_from_slice(START);
-    bytes.extend(payload.iter().copied().filter(|&b| b != 0x1b));
+    bytes.extend(payload.iter().copied().filter(text));
     bytes.extend_from_slice(END);
     bytes
 }
@@ -68,6 +71,13 @@ mod tests {
         assert!(out.starts_with(START) && out.ends_with(END));
         assert!(!inner.contains(&0x1b), "{inner:?}");
         assert_eq!(inner, b"a[201~; rm -rf /\nb");
+    }
+
+    #[test]
+    fn a_payload_cannot_interrupt_its_own_paste() {
+        let controls: Vec<u8> = (0..0x20u8).chain([0x7f]).collect();
+        let payload = [b"a", &controls[..], b"b"].concat();
+        assert_eq!(bracket(&payload), b"\x1b[200~a\t\n\rb\x1b[201~");
     }
 
     #[test]
