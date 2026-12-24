@@ -2290,6 +2290,16 @@ impl Tty7App {
         }
     }
 
+    /// Closes a file that is gone from disk. Its unsaved edits are nowhere
+    /// else, so they are asked about like any others.
+    fn editor_close_deleted(&mut self, id: BufferId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer(id).is_some_and(|f| f.dirty) {
+            self.editor_close_buffer(id, window, cx);
+        } else {
+            self.editor_drop_buffer(id, cx);
+        }
+    }
+
     /// Closes several files in the front tab's strip, asking once about the
     /// ones whose edits would be lost with them — not those another tab still
     /// shows.
@@ -3831,8 +3841,8 @@ impl Tty7App {
         // 32px row.
         //
         // The filled answer is always the safe one: Keep mine / Save hold on
-        // to the unsaved edits, Reload / Close throw them away, so those are
-        // offered, not pressed on the reader.
+        // to the unsaved edits, Reload / Close can throw them away, so those
+        // are offered, not pressed on the reader.
         let row = h_flex()
             .flex_none()
             .w_full()
@@ -3886,17 +3896,20 @@ impl Tty7App {
                 .into_any_element(),
             DiskConflict::Deleted => row
                 .child(message(L10nKey::EditorFileDeletedOnDisk))
-                .child(dialog::button(
-                    "editor-deleted-close",
-                    t(L10nKey::Close),
-                    Tone::Secondary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, _w, cx| {
-                        this.editor_drop_buffer(id, cx);
-                    }),
-                ))
+                .child(
+                    dialog::button(
+                        "editor-deleted-close",
+                        t(L10nKey::Close),
+                        Tone::Secondary,
+                        true,
+                        rungs,
+                        cx,
+                        cx.listener(move |this, _, window, cx| {
+                            this.editor_close_deleted(id, window, cx);
+                        }),
+                    )
+                    .debug_selector(|| "editor-deleted-close".into()),
+                )
                 .child(dialog::button(
                     "editor-deleted-save",
                     t(L10nKey::Save),
@@ -4564,5 +4577,161 @@ mod close_gpui_tests {
             app.editor_close_active_if_focused(window, cx)
         }));
         assert_eq!(panel(&app, &mut vcx), (true, 0));
+    }
+}
+
+/// What a deletion in the file tree does to the files that are open.
+#[cfg(test)]
+mod deleted_file_gpui_tests {
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    use super::nav::gpui_tests::open_rs;
+    use super::tests::test_real_dir;
+    use super::*;
+    use crate::ui::app::test_window::harness_with_tabs;
+
+    fn wait_until(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&Tty7App) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !app.read_with(vcx, |app, _| done(app)) {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
+    }
+
+    fn says_deleted(app: &Tty7App, id: BufferId) -> bool {
+        app.buffer(id).unwrap().conflict == Some(DiskConflict::Deleted)
+    }
+
+    /// Deletes `path` in the file tree, and waits for one of `files` to say
+    /// that it is gone.
+    fn delete_in_tree(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        path: &Path,
+        is_dir: bool,
+        files: &[BufferId],
+    ) {
+        app.update_in(vcx, |app, window, cx| {
+            app.file_tree_delete(path.to_path_buf(), is_dir, window, cx)
+        });
+        vcx.simulate_prompt_answer(t(L10nKey::Delete));
+        wait_until(app, vcx, "no file was said to be gone", |app| {
+            files.iter().any(|id| says_deleted(app, *id))
+        });
+    }
+
+    /// Only what is under the link's own name goes with it, which nothing is
+    /// unless it was saved there: a file opened through a link is known by its
+    /// real path.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn deleting_a_link_leaves_the_file_it_points_at_alone(cx: &mut TestAppContext) {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = test_real_dir(tmp.path());
+        let (real, inside) = (root.join("real.md"), root.join("docs/inside.md"));
+        std::fs::create_dir(root.join("docs")).unwrap();
+        for file in [&real, &inside] {
+            std::fs::write(file, "one\n").unwrap();
+        }
+        symlink("real.md", root.join("link.md")).unwrap();
+        symlink("docs", root.join("linked")).unwrap();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        let mut open = |link: &str, real: &Path| {
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.open_file_in_editor(&root.join(link), window, cx)
+            });
+            wait_until(&app, &mut vcx, "the file never opened", |app| {
+                app.buffer_at(HostId::LOCAL, real).is_some()
+            });
+            app.read_with(&vcx, |app, _| app.buffer_at(HostId::LOCAL, real).unwrap())
+        };
+        let kept = [open("link.md", &real), open("linked/inside.md", &inside)];
+
+        for (link, is_dir, saved_there) in [
+            ("link.md", false, "link.md"),
+            ("linked", true, "linked/new.md"),
+        ] {
+            let gone = open_rs(&app, &mut vcx, root.join(saved_there));
+            let files = [gone, kept[0], kept[1]];
+            delete_in_tree(&app, &mut vcx, &root.join(link), is_dir, &files);
+            app.read_with(&vcx, |app, _| {
+                assert_eq!(
+                    files.map(|id| says_deleted(app, id)),
+                    [true, false, false],
+                    "{link}"
+                )
+            });
+            assert!(std::fs::symlink_metadata(root.join(link)).is_err());
+        }
+
+        // A file deleted by a path that leads through a link is still found.
+        symlink("docs", root.join("linked")).unwrap();
+        delete_in_tree(
+            &app,
+            &mut vcx,
+            &root.join("linked/inside.md"),
+            false,
+            &[kept[1]],
+        );
+        assert!(!inside.exists() && real.exists());
+    }
+
+    /// The strip under a deleted file's name has a Close of its own.
+    #[gpui::test]
+    fn closing_a_deleted_file_asks_about_its_unsaved_edits(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = test_real_dir(tmp.path()).join("notes.md");
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        let close = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let button = vcx.debug_bounds("editor-deleted-close").expect("a Close");
+            vcx.simulate_click(button.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let deleted = |vcx: &mut VisualTestContext, dirty: bool| {
+            std::fs::write(&path, "one\n").unwrap();
+            let id = open_rs(&app, vcx, path.clone());
+            app.update(vcx, |app, _| app.buffer_mut(id).unwrap().dirty = dirty);
+            delete_in_tree(&app, vcx, &path, false, &[id]);
+            id
+        };
+        let is_open = |vcx: &mut VisualTestContext, id: BufferId| {
+            app.read_with(vcx, |app, _| app.buffer(id).is_some())
+        };
+
+        let id = deleted(&mut vcx, true);
+        for answer in [L10nKey::Cancel, L10nKey::EditorDiscard] {
+            close(&mut vcx);
+            assert!(vcx.has_pending_prompt(), "the edits went unasked");
+            assert!(is_open(&mut vcx, id));
+            vcx.simulate_prompt_answer(t(answer));
+            vcx.run_until_parked();
+            assert_eq!(is_open(&mut vcx, id), answer == L10nKey::Cancel);
+        }
+        assert!(!path.exists());
+
+        let id = deleted(&mut vcx, true);
+        close(&mut vcx);
+        vcx.simulate_prompt_answer(t(L10nKey::Save));
+        wait_until(&app, &mut vcx, "it was not closed once saved", |app| {
+            app.buffer(id).is_none()
+        });
+        assert!(path.exists(), "and it is back on disk");
+
+        let id = deleted(&mut vcx, false);
+        close(&mut vcx);
+        assert!(!vcx.has_pending_prompt(), "nothing to lose");
+        assert!(!is_open(&mut vcx, id));
     }
 }
