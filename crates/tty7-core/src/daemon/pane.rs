@@ -12226,7 +12226,12 @@ mod tests {
             pane.kill();
             next.kill();
 
-            let seen = String::from_utf8(seen).unwrap();
+            let mut seen = String::from_utf8(seen).unwrap();
+            // macOS writes the `\r` of a line again if the terminal had no room
+            // left for the `\n` after it.
+            if cfg!(target_os = "macos") {
+                seen = seen.replace("\r\r\n", "\r\n");
+            }
             let lines: Vec<&str> = seen.split("\r\n").collect();
             // The last is still being written.
             for (n, line) in lines[..lines.len() - 1].iter().enumerate() {

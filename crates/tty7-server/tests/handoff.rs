@@ -303,15 +303,23 @@ fn a_handoff_loses_no_line_of_a_pane_that_goes_on_writing() {
                 .set_recv_timeout(Some(STREAM_WITHIN))
                 .expect("bound the stream reads");
             let seen = collect_until(&mut session, format!("tty7_over_{round}\r").as_bytes());
-            let seen = String::from_utf8_lossy(&seen);
+            let mut seen = String::from_utf8_lossy(&seen).into_owned();
+            // macOS writes the `\r` of a line again if the terminal had no room
+            // left for the `\n` after it.
+            if cfg!(target_os = "macos") {
+                seen = seen.replace("\r\r\n", "\r\n");
+            }
             let numbers = |label: &str| -> Vec<u64> {
                 seen.split("\r\n")
                     .filter_map(|line| line.rsplit_once(label)?.1.parse().ok())
                     .collect()
             };
             let lines = numbers("tty7_line_");
-            let wrong = lines.iter().zip(1..).find(|(line, n)| *line != n);
-            assert_eq!(wrong, None, "{when}, pane {id}: lost or repeated a line");
+            if let Some((line, n)) = lines.iter().zip(1..).find(|(line, n)| *line != n) {
+                let before = seen.find(&format!("tty7_line_{}\r", n - 1));
+                let there: String = seen[before.unwrap_or(0)..].chars().take(100).collect();
+                panic!("{when}, pane {id}: line {line} came where {n} was due: {there:?}");
+            }
             // What the shell itself counted: none is missing at the end either.
             let last = *numbers("tty7_last_").last().expect("the shell's count");
             assert_eq!(lines.len() as u64, last, "{when}, pane {id}");
