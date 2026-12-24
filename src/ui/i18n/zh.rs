@@ -1461,15 +1461,18 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::WindowDelete => "删除",
         L10nKey::WindowThisWorkspace => "此工作区",
         L10nKey::WindowConfirmTitle => "{verb}工作区“{name}”？",
-        L10nKey::WindowStopUnreachable => "无法连接到其所在机器。仍在运行的 shell 将会被终止。",
+        L10nKey::WindowStopUnreachable => "无法连接到其所在机器。仍在那里运行的 shell 会继续运行。",
         L10nKey::WindowDeleteUnreachable => {
-            "无法连接到其所在机器。仍在运行的 shell 将会被终止，布局也将被清除。"
+            "无法连接到其所在机器，因此只会把它从这里的列表中移除。仍在那里运行的 shell 会继续运行，下次连接那台机器时，它会重新出现在列表中。"
         }
+        L10nKey::WindowStopFailed => "无法停止工作区“{name}”：{error}",
+        L10nKey::WindowDeleteFailed => "无法删除工作区“{name}”：{error}",
+        L10nKey::WindowEndFailed => "它仍保留在列表中，部分 shell 可能还在运行。（{error}）",
         L10nKey::WindowStopUnlisted => {
-            "tty7 本地 server 有应答，但列不出它的 shell，无法得知还有几个在运行。此工作区布局里的 shell 将会被终止。"
+            "无法列出它的 shell，因此不知道还有几个在运行。此工作区布局里的 shell 将会被终止。"
         }
         L10nKey::WindowDeleteUnlisted => {
-            "tty7 本地 server 有应答，但列不出它的 shell，无法得知还有几个在运行。此工作区布局里的 shell 将会被终止，布局也将被清除。"
+            "无法列出它的 shell，因此不知道还有几个在运行。此工作区布局里的 shell 将会被终止，布局也将被清除。"
         }
         L10nKey::WindowStopShells => "{count} 个正在运行的 shell 将会被终止。",
         L10nKey::WindowDeleteShells => "{count} 个正在运行的 shell 将会被终止，布局也将被清除。",

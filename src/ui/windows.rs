@@ -4,12 +4,14 @@ use gpui::{
     size,
 };
 use gpui_component::{Root, TitleBar};
+use tty7_core::daemon::control::{ControlClient, ControlRequest, ReplyOk};
 
 use crate::core::config::{Config, StartupMode};
-use crate::core::session::{WorkspaceId, WorkspaceStore};
+use crate::core::session::{RemoteRef, WorkspaceId, WorkspaceStore};
 use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
+use crate::ui::tree_sync::{TreeLink, tree_control_for};
 
 const CASCADE_STEP: f32 = 28.0;
 
@@ -690,9 +692,9 @@ pub fn pane_count_query(cx: &App, workspace: WorkspaceId) -> Option<PaneCountQue
 pub enum LiveShells {
     /// The list says this many of the workspace's shells are running.
     Counted(usize),
-    /// The workspace's machine could not be asked.
+    /// The workspace's machine is not connected.
     Unreachable,
-    /// This machine's server answered, but could not list its shells.
+    /// The machine is there, and what runs in the workspace could not be told.
     Unlisted,
 }
 
@@ -732,23 +734,17 @@ fn count_live(
                 .collect();
             LiveShells::Counted(claimed.iter().filter(|id| alive.contains(id)).count())
         }
-        Err(_) if local => {
-            if daemon_answers() {
-                LiveShells::Unlisted
-            } else {
-                LiveShells::Counted(0)
-            }
-        }
-        Err(_) => LiveShells::Unreachable,
+        Err(_) if local && !daemon_answers() => LiveShells::Counted(0),
+        Err(_) => LiveShells::Unlisted,
     }
 }
 
 pub fn confirm_and_stop(cx: &mut App, window: &mut Window, workspace: WorkspaceId) {
-    confirm_destructive(cx, window, workspace, "Stop", stop_workspace);
+    confirm_destructive(cx, window, workspace, "Stop", stop_as_confirmed);
 }
 
 pub fn confirm_and_delete(cx: &mut App, window: &mut Window, workspace: WorkspaceId) {
-    confirm_destructive(cx, window, workspace, "Delete", delete_workspace);
+    confirm_destructive(cx, window, workspace, "Delete", delete_as_confirmed);
 }
 
 fn destructive_detail(live: LiveShells, verb: &str) -> String {
@@ -772,16 +768,26 @@ fn confirm_destructive(
 ) {
     let name = crate::ui::machine_mirror::display_name_for(cx, workspace)
         .unwrap_or_else(|| t(L10nKey::WindowThisWorkspace).to_string());
-    let query = pane_count_query(cx, workspace);
+    let count: Box<dyn FnOnce() -> anyhow::Result<LiveShells> + Send> =
+        match WorkspaceStore::remote_ref(cx, workspace) {
+            Some(remote) => {
+                let there = There::reach(cx, workspace, &remote);
+                Box::new(move || there.map_or(Ok(LiveShells::Unreachable), |t| t.live_shells()))
+            }
+            None => {
+                let query = pane_count_query(cx, workspace);
+                Box::new(move || Ok(query.map_or(LiveShells::Unlisted, |q| live_pane_count(&q))))
+            }
+        };
     let handle = window.window_handle();
 
     cx.spawn(async move |cx| {
-        let live = match query {
-            Some(q) => {
-                cx.background_spawn(async move { live_pane_count(&q) })
-                    .await
+        let live = match cx.background_spawn(async move { count() }).await {
+            Ok(live) => live,
+            Err(e) => {
+                cx.update(|cx| report_failure(cx, Some(handle), verb, &name, &e));
+                return;
             }
-            None => LiveShells::Unreachable,
         };
 
         if live == LiveShells::Counted(0) && verb == "Stop" {
@@ -790,6 +796,14 @@ fn confirm_destructive(
         }
 
         let detail = destructive_detail(live, verb);
+        let act = match (live, verb) {
+            (LiveShells::Unreachable, "Delete") => delete_here,
+            (LiveShells::Unreachable, _) => {
+                cx.update(|cx| report_not_ended(cx, Some(handle), verb, &name, &detail));
+                return;
+            }
+            _ => act,
+        };
         let verb_key = if verb == "Delete" {
             L10nKey::WindowDelete
         } else {
@@ -874,6 +888,169 @@ fn ask_about_files_in(
         .unwrap_or(false)
 }
 
+/// A workspace on a machine that is connected.
+struct There {
+    client: std::sync::Arc<ControlClient>,
+    workspace: WorkspaceId,
+    route: crate::terminal::PaneRoute,
+}
+
+impl There {
+    /// None without a connection. Its shells are not looked for then: that
+    /// would dial the machine, which the user may just have disconnected from.
+    fn reach(cx: &mut App, workspace: WorkspaceId, remote: &RemoteRef) -> Option<Self> {
+        match tree_control_for(cx, remote.host_id()) {
+            TreeLink::Ready(client) => Some(Self {
+                client,
+                workspace: remote.workspace,
+                route: crate::ui::remote_workspace::pane_route_for(cx, workspace),
+            }),
+            TreeLink::Unserved | TreeLink::Down => None,
+        }
+    }
+
+    /// Asked of the machine: what is known of it here can be old, and is
+    /// nothing for one no window has been on since it was connected.
+    fn shells(&self) -> anyhow::Result<Vec<u64>> {
+        let workspace = self.workspace;
+        match self
+            .client
+            .call(ControlRequest::WorkspaceTree { workspace })
+        {
+            Ok(ReplyOk::WorkspaceTree(tree)) => {
+                Ok(tree.tabs.iter().flat_map(|t| t.root.pane_ids()).collect())
+            }
+            Ok(other) => anyhow::bail!("WorkspaceTree answered {other:?}"),
+            // Another client has deleted it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn live_shells(self) -> anyhow::Result<LiveShells> {
+        let claimed = self.shells()?;
+        Ok(live_pane_count(&PaneCountQuery {
+            route: self.route,
+            claimed,
+        }))
+    }
+
+    /// Ends the shells and then, for a delete, removes the workspace: without
+    /// it nothing would lead to a shell that could not be ended. Gives up at the
+    /// first of those, since the machine is likely gone and the rest would wait
+    /// for it as long again.
+    fn end(&self, delete: bool) -> anyhow::Result<()> {
+        let shells = self.shells()?;
+        for pane in &shells {
+            self.end_shell(*pane)?;
+        }
+        if !delete {
+            return Ok(());
+        }
+        let removed = match self.client.call(self.removal()) {
+            Ok(ReplyOk::Panes(panes)) => panes,
+            Ok(other) => anyhow::bail!("WorkspaceRemove answered {other:?}"),
+            // Another client was faster.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        // Opened by another client since they were looked up, or of a tab closed
+        // lately and stopped with it. Nothing leads to them any more, so each is
+        // tried.
+        let since = removed.into_iter().filter(|pane| !shells.contains(pane));
+        since.fold(Ok(()), |ended, pane| ended.and(self.end_shell(pane)))
+    }
+
+    fn end_shell(&self, pane: u64) -> anyhow::Result<()> {
+        crate::terminal::RemoteTerminal::try_kill_pane_on(&self.route, pane)
+    }
+
+    fn removal(&self) -> ControlRequest {
+        ControlRequest::WorkspaceRemove {
+            workspace: self.workspace,
+        }
+    }
+}
+
+fn stop_as_confirmed(cx: &mut App, workspace: WorkspaceId) {
+    match WorkspaceStore::remote_ref(cx, workspace) {
+        Some(remote) => end_on_machine(cx, workspace, remote, "Stop"),
+        None => stop_workspace(cx, workspace),
+    }
+}
+
+fn delete_as_confirmed(cx: &mut App, workspace: WorkspaceId) {
+    match WorkspaceStore::remote_ref(cx, workspace) {
+        Some(remote) => end_on_machine(cx, workspace, remote, "Delete"),
+        None => delete_workspace(cx, workspace),
+    }
+}
+
+/// Stops or deletes a workspace of another machine. That can fail there, which
+/// the user is told, and the workspace stays on the list then: it may be all
+/// that leads to a shell that still runs.
+fn end_on_machine(cx: &mut App, workspace: WorkspaceId, remote: RemoteRef, verb: &'static str) {
+    let host = remote.host_id();
+    let name = crate::ui::machine_mirror::display_name_for(cx, workspace)
+        .unwrap_or_else(|| t(L10nKey::WindowThisWorkspace).to_string());
+    // The answer took its time, and the machine may be gone since.
+    let Some(there) = There::reach(cx, workspace, &remote) else {
+        return report_not_ended(cx, None, verb, &name, t(L10nKey::WindowStopUnreachable));
+    };
+    stop_workspace_keeping(cx, workspace, Vec::new());
+    let delete = verb == "Delete";
+    let removal = there.removal();
+    cx.spawn(async move |cx| {
+        let ended = cx.background_spawn(async move { there.end(delete) }).await;
+        cx.update(|cx| match ended {
+            Ok(()) if delete => {
+                crate::ui::machine_mirror::MachineMirrors::note_workspace_op(cx, host, &removal);
+                delete_here(cx, workspace);
+            }
+            Ok(()) => {}
+            Err(e) => report_failure(cx, None, verb, &name, &e),
+        });
+    })
+    .detach();
+}
+
+/// Takes a workspace off the list here, and leaves its machine as it is.
+pub(crate) fn delete_here(cx: &mut App, workspace: WorkspaceId) {
+    let remote = WorkspaceStore::remote_ref(cx, workspace);
+    close_window_for(cx, workspace);
+    forget_workspace(cx, workspace);
+    if let Some(remote) = remote {
+        scrub_host_snapshots(cx, &remote);
+    }
+}
+
+fn report_failure(
+    cx: &mut App,
+    window: Option<AnyWindowHandle>,
+    verb: &str,
+    name: &str,
+    error: &anyhow::Error,
+) {
+    log::warn!("could not {verb} workspace {name:?} on its machine: {error:#}");
+    let why = t_fmt(L10nKey::WindowEndFailed, &[("error", &error.to_string())]);
+    report_not_ended(cx, window, verb, name, &why);
+}
+
+fn report_not_ended(
+    cx: &mut App,
+    window: Option<AnyWindowHandle>,
+    verb: &str,
+    name: &str,
+    why: &str,
+) {
+    let key = match verb {
+        "Delete" => L10nKey::WindowDeleteFailed,
+        _ => L10nKey::WindowStopFailed,
+    };
+    let said = t_fmt(key, &[("name", name), ("error", why)]);
+    crate::ui::lsp::tell(window, crate::ui::host_ops::failure(said, &why), cx);
+}
+
 pub fn stop_workspace(cx: &mut App, workspace: WorkspaceId) {
     let doomed = doomed_pane_ids(cx, workspace);
     stop_workspace_keeping(cx, workspace, doomed);
@@ -923,13 +1100,9 @@ fn stop_workspace_keeping(cx: &mut App, workspace: WorkspaceId, ids: Vec<u64>) {
 }
 
 pub fn delete_workspace(cx: &mut App, workspace: WorkspaceId) {
-    let remote = WorkspaceStore::remote_ref(cx, workspace);
     let doomed = delete_from_tree(cx, workspace);
     stop_workspace_keeping(cx, workspace, doomed);
     WorkspaceStore::remove(cx, workspace);
-    if let Some(remote) = remote {
-        scrub_host_snapshots(cx, &remote);
-    }
     release_unused_hosts(cx);
     refresh_menu(cx);
 }
@@ -959,9 +1132,8 @@ fn scrub_host_snapshots(cx: &mut App, remote: &crate::core::session::RemoteRef) 
 }
 
 /// Drop a workspace's local bookmark without telling its machine anything.
-/// `delete_workspace` goes through `fire_workspace_op`, which sends
-/// `WorkspaceRemove` — and with a live link that really kills the remote
-/// panes. Forgetting only stops tracking the entry here; the remote daemon
+/// A delete sends `WorkspaceRemove`, and ends the remote panes when it can
+/// reach them. Forgetting only stops tracking the entry here; the remote daemon
 /// keeps the session, and the switcher re-discovers it from the machine's
 /// own workspace list if a route to it ever exists again (#485).
 pub fn forget_workspace(cx: &mut App, workspace: WorkspaceId) {
@@ -1128,6 +1300,9 @@ fn cascade(bounds: Bounds<gpui::Pixels>, existing: usize) -> Bounds<gpui::Pixels
         size: bounds.size,
     }
 }
+
+#[cfg(all(test, unix))]
+mod end_remote_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1424,7 +1599,7 @@ mod tests {
             count_live(&claimed, Err(anyhow::anyhow!("eof")), false, || {
                 panic!("a remote's list is not probed for here")
             }),
-            LiveShells::Unreachable
+            LiveShells::Unlisted
         );
     }
 
@@ -1452,27 +1627,15 @@ mod tests {
             t_plural(L10nKey::WindowStopShells, 0, &[])
         );
 
-        for (live, why) in [
-            (LiveShells::Unreachable, "could not be reached"),
-            (LiveShells::Unlisted, "could not list"),
-        ] {
-            for verb in ["Stop", "Delete"] {
+        for verb in ["Stop", "Delete"] {
+            for (live, why) in [
+                (LiveShells::Unreachable, "could not be reached"),
+                (LiveShells::Unlisted, "could not be listed"),
+            ] {
                 let detail = destructive_detail(live, verb);
                 assert!(
                     detail.contains(why),
                     "{verb}: {detail:?} must say why there is no count"
-                );
-                assert!(
-                    live == LiveShells::Unreachable || !detail.contains("could not be reached"),
-                    "{verb}: {detail:?} says a machine that answered could not be reached"
-                );
-                assert!(
-                    !detail.contains("forgotten.") || verb == "Delete",
-                    "{verb}: {detail:?} promises a delete-only consequence"
-                );
-                assert!(
-                    detail.contains("forgotten.") || verb == "Stop",
-                    "{verb}: {detail:?} leaves out that the layout goes"
                 );
                 assert!(
                     !detail
@@ -1482,7 +1645,37 @@ mod tests {
                     "{verb}: {detail:?} states a count it does not have"
                 );
             }
+
+            let unlisted = destructive_detail(LiveShells::Unlisted, verb);
+            assert!(
+                !unlisted.contains("could not be reached"),
+                "{verb}: {unlisted:?} says a machine that is there could not be reached"
+            );
+            assert_eq!(
+                unlisted.contains("forgotten."),
+                verb == "Delete",
+                "{verb}: {unlisted:?} goes by the other one about the layout"
+            );
         }
+    }
+
+    /// Nothing is ended on a machine that cannot be reached, and no language
+    /// says that it is.
+    #[test]
+    fn shells_out_of_reach_are_said_to_keep_running() {
+        for (locale, keep, ended) in [
+            ("en", "keep running", "ended"),
+            ("zh-CN", "继续运行", "终止"),
+            ("ja-JP", "動き続けます", "終了"),
+            ("ru-RU", "продолжат работу", "заверш"),
+        ] {
+            set_locale(locale);
+            for verb in ["Stop", "Delete"] {
+                let said = destructive_detail(LiveShells::Unreachable, verb);
+                assert!(said.contains(keep) && !said.contains(ended), "{said}");
+            }
+        }
+        set_locale("en");
     }
 
     #[gpui::test]

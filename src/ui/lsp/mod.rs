@@ -55,6 +55,7 @@ use self::servers::ServerSpec;
 use crate::ui::host_ops::off_thread;
 use crate::ui::i18n::{L10nKey, t};
 
+pub(crate) use self::apply::tell;
 pub(crate) use self::editor::LspBuffer;
 
 /// How long typing may go on before the server hears about it. Requests

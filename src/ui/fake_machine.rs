@@ -37,7 +37,7 @@ pub(crate) struct FakeMachine {
     tree: Arc<MachineStore>,
     attachments: Arc<AttachRegistry>,
     state: Arc<Mutex<State>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 #[derive(Default)]
@@ -50,6 +50,10 @@ struct State {
     routes: usize,
     /// What the next routes are refused with.
     refusals: Vec<String>,
+    /// No route leads to it.
+    away: bool,
+    /// How many more lead to its panes, if there is an end to them.
+    pane_routes: Option<usize>,
     running: BTreeSet<u64>,
     /// Panes a client is attached to right now.
     attached: Vec<u64>,
@@ -78,7 +82,7 @@ impl FakeMachine {
             tree: MachineStore::open(dir.path().join("tree").join(MACHINE_FILE)),
             attachments: Arc::default(),
             state: Arc::default(),
-            _dir: dir,
+            dir,
         };
         let (state, services) = (machine.state.clone(), machine.services());
         let services = Mutex::new(services);
@@ -115,9 +119,7 @@ impl FakeMachine {
     pub(crate) fn workspace(&self, panes: &[u64]) -> WorkspaceId {
         let id = self.tree.workspace_create(None, None, None).unwrap().id;
         for pane in panes {
-            let seed = PaneSeed::bare(*pane);
-            self.tree.tab_create(id, None, seed, None, None).unwrap();
-            self.state().running.insert(*pane);
+            open_pane(&self.tree, &self.state, id, *pane);
         }
         id
     }
@@ -137,6 +139,38 @@ impl FakeMachine {
         self.state().interruption = Some((what, Box::new(then)));
     }
 
+    /// Another client opens `pane` while whoever asks for `what` next waits for
+    /// the answer.
+    pub(crate) fn open_before_answering(
+        &self,
+        what: &'static str,
+        workspace: WorkspaceId,
+        pane: u64,
+    ) {
+        let (tree, state) = (self.tree.clone(), self.state.clone());
+        self.before_answering(what, move || open_pane(&tree, &state, workspace, pane));
+    }
+
+    pub(crate) fn has(&self, workspace: WorkspaceId) -> bool {
+        self.tree.workspace(workspace).is_ok()
+    }
+
+    pub(crate) fn delete(&self, workspace: WorkspaceId) {
+        self.tree.workspace_delete(workspace, None).unwrap();
+    }
+
+    /// Nothing can be changed in its tree from here on: it has nowhere to
+    /// store it.
+    pub(crate) fn lose_its_disk(&self) {
+        let tree = self.dir.path().join("tree");
+        let _ = std::fs::remove_dir_all(&tree);
+        std::fs::write(&tree, "").unwrap();
+    }
+
+    pub(crate) fn running(&self) -> Vec<u64> {
+        self.state().running.iter().copied().collect()
+    }
+
     pub(crate) fn attached(&self) -> Vec<u64> {
         self.state().attached.clone()
     }
@@ -149,15 +183,38 @@ impl FakeMachine {
         self.state().refusals.insert(0, why.into());
     }
 
+    /// The network between here and the machine goes down, or is up again.
+    pub(crate) fn set_away(&self, away: bool) {
+        self.state().away = away;
+        if away {
+            self.cut_links();
+        }
+    }
+
+    /// Its panes cannot be reached, though the machine answers.
+    pub(crate) fn lose_its_panes(&self) {
+        self.lose_its_panes_after(0);
+    }
+
+    /// The same once `routes` more connections have been made to them.
+    pub(crate) fn lose_its_panes_after(&self, routes: usize) {
+        self.state().pane_routes = Some(routes);
+    }
+
+    /// The control connections are lost while whoever asks for `what` next
+    /// waits for the answer.
+    pub(crate) fn cut_before_answering(&self, what: &'static str) {
+        let state = self.state.clone();
+        self.before_answering(what, move || cut(&state.lock().unwrap()));
+    }
+
     /// How many control connections are up.
     pub(crate) fn links(&self) -> usize {
         self.state().links.len()
     }
 
     pub(crate) fn cut_links(&self) {
-        for link in self.state().links.values() {
-            let _ = link.shutdown(std::net::Shutdown::Both);
-        }
+        cut(&self.state());
     }
 
     /// A window here on `workspace`, with a tab for each of `panes`, and the id
@@ -267,6 +324,18 @@ impl Shared {
     }
 }
 
+fn open_pane(tree: &MachineStore, state: &Mutex<State>, workspace: WorkspaceId, pane: u64) {
+    let seed = PaneSeed::bare(pane);
+    tree.tab_create(workspace, None, seed, None, None).unwrap();
+    state.lock().unwrap().running.insert(pane);
+}
+
+fn cut(state: &State) {
+    for link in state.links.values() {
+        let _ = link.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 /// Before anything is done about it, so that a client that waits for one
 /// answer before it asks for the next thing is on record in its own order.
 fn note(state: &Mutex<State>, what: String) {
@@ -283,13 +352,24 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
     let (mut kind, mut payload) = read_frame(&mut stream)?;
     if kind == ROUTE_KIND {
         let route: RouteHeader = serde_json::from_slice(&payload)?;
-        if route.channel == RouteChannel::Pane {
+        let pane = route.channel == RouteChannel::Pane;
+        if pane {
             note(state, "pane_route".into());
         }
         let error = {
             let mut state = state.lock().unwrap();
             state.routes += 1;
-            state.refusals.pop()
+            let lost = match &mut state.pane_routes {
+                Some(left) if pane => {
+                    let none = *left == 0;
+                    *left = left.saturating_sub(1);
+                    none
+                }
+                _ => false,
+            };
+            let away = state.away || lost;
+            let refusal = state.refusals.pop();
+            refusal.or_else(|| away.then(|| "no route to host".into()))
         };
         let ack = serde_json::to_vec(&RouteAck {
             ok: error.is_none(),

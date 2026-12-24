@@ -1563,16 +1563,21 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::WindowThisWorkspace => "this workspace",
         L10nKey::WindowConfirmTitle => "{verb} Workspace \"{name}\"?",
         L10nKey::WindowStopUnreachable => {
-            "Its machine could not be reached. Any shells still running there will be ended."
+            "Its machine could not be reached. Shells still running there keep running."
         }
         L10nKey::WindowDeleteUnreachable => {
-            "Its machine could not be reached. Any shells still running there will be ended, and the layout forgotten."
+            "Its machine could not be reached, so this only takes it off the list here. Shells still running there keep running, and it is listed again the next time that machine is connected."
+        }
+        L10nKey::WindowStopFailed => "Could not stop workspace \"{name}\": {error}",
+        L10nKey::WindowDeleteFailed => "Could not delete workspace \"{name}\": {error}",
+        L10nKey::WindowEndFailed => {
+            "It stays on the list, and some of its shells may still be running. ({error})"
         }
         L10nKey::WindowStopUnlisted => {
-            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended."
+            "Its shells could not be listed, so how many still run is not known. Those in this workspace's layout will be ended."
         }
         L10nKey::WindowDeleteUnlisted => {
-            "tty7's local server answered but could not list its shells, so how many still run is not known. Those in this workspace's layout will be ended, and the layout forgotten."
+            "Its shells could not be listed, so how many still run is not known. Those in this workspace's layout will be ended, and the layout forgotten."
         }
         L10nKey::WindowStopShells => "{count} running shells will be ended.",
         L10nKey::WindowDeleteShells => {
