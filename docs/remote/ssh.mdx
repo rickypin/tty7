@@ -72,12 +72,15 @@ Signing in may take two minutes, or as long as the profile's connect timeout if
 that is longer. The time you take to answer a prompt does not count. An SSH
 agent that does not answer is passed over for the next method: after 30 seconds
 when it is asked for its keys, after 60 when it is asked to sign, which is how
-long you have to touch a security key or confirm the use of a key. If nothing
-else gets you in, the error says that the agent did not answer.
+long you have to touch a security key or confirm the use of a key. Both count
+towards the limit for all of it, so a second signature may have less. If
+nothing else gets you in, the error says that the agent did not answer.
 
-Closing a pane that is still connecting ends the attempt: none of its forwards
-is opened, and its login script is not run. Other panes to the same host carry
-on, and one that was waiting for that attempt makes its own.
+Closing a pane that is still connecting ends the attempt. Whatever has not
+started by then does not: the rest of its forwards, the shell and the login
+script. A forward that is just being opened may listen for a moment before it
+is closed again. Other panes to the same host carry on, and one that was
+waiting for that attempt makes its own.
 
 Right-clicking an SSH tab opens that connection's host form — **Edit Host…**
 for a saved one, **Save as SSH Host…** for an address typed by hand. It is the

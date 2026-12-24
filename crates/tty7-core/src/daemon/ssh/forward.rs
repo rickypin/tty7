@@ -842,9 +842,14 @@ impl SshForwardRegistry {
         Self::cancel_all(entries).await;
     }
 
+    /// The listeners of this machine first: a server may never answer what a
+    /// remote forward asks of it, and those after it would go on listening.
     async fn cancel_all(entries: Option<Vec<ForwardEntry>>) {
-        for entry in entries.into_iter().flatten() {
-            Self::cancel(entry.cancel).await;
+        let cancels = entries.into_iter().flatten().map(|entry| entry.cancel);
+        let (far, here): (Vec<_>, Vec<_>) =
+            cancels.partition(|cancel| matches!(cancel, ForwardCancel::Remote { .. }));
+        for cancel in here.into_iter().chain(far) {
+            Self::cancel(cancel).await;
         }
     }
 

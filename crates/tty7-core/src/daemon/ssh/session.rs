@@ -254,13 +254,26 @@ fn refuses_every_session(e: &russh::Error) -> bool {
     )
 }
 
+/// A connection of another host's, carried by an [`SshConnection`].
+pub struct Tunnel {
+    pub(super) stream: russh::ChannelStream<Msg>,
+    _in_use: tokio::sync::watch::Sender<()>,
+}
+
 pub struct SshConnection {
     /// Not behind a lock. Every request on it takes `&self` and waits on a
     /// reply of its own, and a lock held across that wait — a full network
     /// round trip — made every pane on the connection open its channel after
     /// the one before it: a workspace of twenty tabs on a 300ms link took ten
     /// seconds to come back, one tab at a time.
-    handle: russh::client::Handle<super::handler::ClientHandler>,
+    ///
+    /// Shared with the opens of [`SshConnection::open_tunnel`] alone, which
+    /// give it up when `in_use` says that nobody is left.
+    handle: Arc<russh::client::Handle<super::handler::ClientHandler>>,
+    /// Watched for whether anybody still uses the connection. Every
+    /// [`Tunnel`] holds one of these besides: it keeps the connection up
+    /// without holding this struct.
+    in_use: tokio::sync::watch::Sender<()>,
     #[allow(dead_code)]
     key: ConnectionKey,
     remote_forwards: RemoteForwardTable,
@@ -281,7 +294,8 @@ impl SshConnection {
         remote_forwards: RemoteForwardTable,
     ) -> Arc<Self> {
         Arc::new(Self {
-            handle,
+            handle: Arc::new(handle),
+            in_use: tokio::sync::watch::channel(()).0,
             key,
             remote_forwards,
             alive: AtomicBool::new(true),
@@ -393,6 +407,35 @@ impl SshConnection {
                 0,
             )
             .await
+    }
+
+    /// A channel to dial another host through, for a caller that may stop
+    /// waiting for it.
+    ///
+    /// russh closes nothing when the answer to an open finds nobody waiting:
+    /// the channel, and this host's connection to the target, would stay open
+    /// for as long as anything else uses this connection. So the open is a
+    /// task of its own, and what comes too late is closed. The task does not
+    /// hold the connection up. When nobody else is left on it, both go.
+    pub async fn open_tunnel(&self, host: &str, port: u16) -> Result<Tunnel, russh::Error> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let handle = Arc::clone(&self.handle);
+        let host = host.to_string();
+        let mut in_use = self.in_use.subscribe();
+        tokio::spawn(async move {
+            let open = handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
+            tokio::select! {
+                // Guarded before it is handed over: whether nobody is there
+                // to take it, or whoever was goes before looking, it is closed.
+                opened = open => drop(answer.send(opened.map(CommandChannel::new))),
+                () = async { while in_use.changed().await.is_ok() {} } => {}
+            }
+        });
+        let channel = answered.await.map_err(|_| russh::Error::Disconnect)??;
+        Ok(Tunnel {
+            stream: channel.into_inner().into_stream(),
+            _in_use: self.in_use.clone(),
+        })
     }
 
     pub async fn open_direct_streamlocal(
