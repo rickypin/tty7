@@ -121,7 +121,7 @@ impl RemoteHost {
             agent_sessions_declared,
             agent_session_decisions_declared,
         });
-        spawn_keepalive(Arc::downgrade(&client));
+        spawn_keepalive(Arc::downgrade(&client), Keepalive::default());
         Ok(host)
     }
 
@@ -401,36 +401,7 @@ impl Host for RemoteHost {
         args: &[&str],
         on_line: &mut dyn FnMut(&str),
     ) -> io::Result<Option<i32>> {
-        let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
-        self.streams.insert(
-            id,
-            StreamSink {
-                tx,
-                queued: Arc::clone(&queued),
-            },
-        );
-        let _guard = StreamGuard {
-            streams: &self.streams,
-            id,
-        };
-
-        match self.call(ControlRequest::GitStream {
-            id,
-            cwd: wire_path(cwd),
-            args: args.iter().map(|a| a.to_string()).collect(),
-        })? {
-            ReplyOk::Unit => {}
-            other => return Err(wrong_shape("an accepted git stream", &other)),
-        }
-
-        drain_git_stream(
-            &mut |idle| rx.recv_timeout(idle),
-            &queued,
-            GIT_STREAM_IDLE_TIMEOUT,
-            on_line,
-        )
+        self.git_lines_within(cwd, args, on_line, GIT_STREAM_IDLE_TIMEOUT)
     }
 
     fn shells(&self) -> io::Result<ShellInventory> {
@@ -564,6 +535,46 @@ impl RemoteHost {
             ReplyOk::Unit => Ok(()),
             other => Err(wrong_shape("an acknowledgement", &other)),
         }
+    }
+
+    /// `git_lines`, over once the stream has been silent for `idle`.
+    fn git_lines_within(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        on_line: &mut dyn FnMut(&str),
+        idle: Duration,
+    ) -> io::Result<Option<i32>> {
+        let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        self.streams.insert(
+            id,
+            StreamSink {
+                tx,
+                queued: Arc::clone(&queued),
+            },
+        );
+        let _guard = StreamGuard {
+            streams: &self.streams,
+            id,
+        };
+
+        match self.call(ControlRequest::GitStream {
+            id,
+            cwd: wire_path(cwd),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        })? {
+            ReplyOk::Unit => {}
+            other => return Err(wrong_shape("an accepted git stream", &other)),
+        }
+
+        drain_git_stream(
+            &mut |idle| self.client.recv_within(&rx, idle),
+            &queued,
+            idle,
+            on_line,
+        )
     }
 }
 
@@ -803,13 +814,35 @@ impl Drop for RemoteWatch {
     }
 }
 
-fn spawn_keepalive(client: Weak<ControlClient>) {
+/// How the keepalive goes about it; a test cannot wait for the real times.
+struct Keepalive {
+    tick: Duration,
+    ping_after: Duration,
+    ping_every: Duration,
+    ping_deadline: Duration,
+    dead_after: Duration,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Keepalive {
+            tick: Duration::from_secs(1),
+            ping_after: KEEPALIVE_IDLE_BEFORE_PING,
+            ping_every: KEEPALIVE_PING_INTERVAL,
+            ping_deadline: ControlRequest::Ping.deadline(),
+            dead_after: KEEPALIVE_DEAD_AFTER,
+        }
+    }
+}
+
+fn spawn_keepalive(client: Weak<ControlClient>, times: Keepalive) {
     let _ = std::thread::Builder::new()
         .name("tty7-control-keepalive".into())
         .spawn(move || {
             let mut last_ping = Instant::now();
+            let mut ping: Option<std::thread::JoinHandle<()>> = None;
             loop {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(times.tick);
                 let Some(client) = client.upgrade() else {
                     return;
                 };
@@ -817,18 +850,28 @@ fn spawn_keepalive(client: Weak<ControlClient>) {
                     return;
                 }
                 let idle = client.idle_for();
-                if idle >= KEEPALIVE_DEAD_AFTER {
+                if idle >= times.dead_after {
                     log::warn!("control link silent for {idle:?}; treating it as dead",);
                     client.close();
                     return;
                 }
-                if idle >= KEEPALIVE_IDLE_BEFORE_PING
-                    && last_ping.elapsed() >= KEEPALIVE_PING_INTERVAL
+                if idle >= times.ping_after
+                    && last_ping.elapsed() >= times.ping_every
+                    && ping.as_ref().is_none_or(|ping| ping.is_finished())
                 {
                     last_ping = Instant::now();
-                    if let Err(e) = client.ping() {
-                        log::debug!("control keepalive ping failed: {e}");
-                    }
+                    // On a thread of its own: a link that has stopped may not
+                    // take the ping either, and it is this one that ends it.
+                    let deadline = times.ping_deadline;
+                    ping = std::thread::Builder::new()
+                        .name("tty7-control-ping".into())
+                        .spawn(move || {
+                            let ping = ControlRequest::Ping;
+                            if let Err(e) = client.call_with_deadline(ping, &[], deadline) {
+                                log::debug!("control keepalive ping failed: {e}");
+                            }
+                        })
+                        .ok();
                 }
             }
         });
@@ -2185,5 +2228,291 @@ mod tests {
             seen.recv_timeout(Duration::from_secs(2)).unwrap(),
             ControlRequest::AgentSessionDecision { .. }
         ));
+    }
+    /// When the keepalive calls a link dead, with times a test can wait for.
+    mod keepalive_times {
+        use super::*;
+
+        /// Far above the pause between two pieces, so that a busy machine does
+        /// not turn a slow link into a stopped one.
+        const DEAD_AFTER: Duration = Duration::from_millis(1500);
+        const PAUSE: Duration = Duration::from_millis(10);
+
+        /// In proportion to the real ones.
+        fn quick() -> Keepalive {
+            Keepalive {
+                tick: PAUSE,
+                ping_after: DEAD_AFTER * 2 / 3,
+                ping_every: DEAD_AFTER / 3,
+                ping_deadline: DEAD_AFTER / 9,
+                dead_after: DEAD_AFTER,
+            }
+        }
+
+        /// A client with a keepalive, its writes made by `writer`, and a peer
+        /// that has said hello and is then `serve`.
+        fn kept_alive<W: Write + Send + 'static>(
+            writer: impl FnOnce(TcpStream) -> W,
+            serve: impl FnOnce(TcpStream) + Send + 'static,
+        ) -> Arc<ControlClient> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                ControlClientMsg::read(&mut sock).unwrap();
+                ControlServerMsg::HelloOk(hello_ok('/'))
+                    .encode(&mut sock)
+                    .unwrap();
+                serve(sock);
+            });
+            let client = ControlClient::connect_with(
+                sock.try_clone().unwrap(),
+                writer(sock.try_clone().unwrap()),
+                Some(Arc::new(sock)),
+                &ControlHello::host_rpc("tok", "laptop"),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+            let client = Arc::new(client);
+            spawn_keepalive(Arc::downgrade(&client), quick());
+            client
+        }
+
+        fn read_big() -> ControlRequest {
+            ControlRequest::ReadFile {
+                path: "/big".into(),
+                max_bytes: u64::MAX,
+            }
+        }
+
+        fn write_big() -> ControlRequest {
+            ControlRequest::WriteFile {
+                path: "/big".into(),
+            }
+        }
+
+        fn big_answer(sock: &mut TcpStream) -> Vec<u8> {
+            let Ok(ControlClientMsg::Request { req_id, .. }) = ControlClientMsg::read(sock) else {
+                panic!("expected a request")
+            };
+            let mut wire = Vec::new();
+            ControlServerMsg::ResponseBlob {
+                req_id,
+                reply: ControlReply::Ok(ReplyOk::FileMeta { meta: meta() }),
+                blob: vec![7; 200_000],
+            }
+            .encode(&mut wire)
+            .unwrap();
+            wire
+        }
+
+        /// `wire` a piece at a time, over `time` or longer.
+        fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) {
+            let pieces = (time.as_millis() / PAUSE.as_millis()) as usize;
+            for piece in wire.chunks(wire.len().div_ceil(pieces)) {
+                if sock.write_all(piece).is_err() {
+                    return;
+                }
+                thread::sleep(PAUSE);
+            }
+        }
+
+        /// Reads whatever comes, answers nothing, and keeps the link open.
+        fn say_nothing(mut sock: TcpStream) {
+            let _ = io::copy(&mut sock, &mut io::sink());
+        }
+
+        fn wait_until_down(client: &ControlClient) {
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while client.is_connected() {
+                assert!(Instant::now() < give_up, "never declared dead");
+                thread::sleep(PAUSE);
+            }
+        }
+
+        #[test]
+        fn a_link_that_is_still_receiving_a_message_is_alive() {
+            let client = kept_alive(
+                |sock| sock,
+                |mut sock| {
+                    let wire = big_answer(&mut sock);
+                    trickle(&mut sock, &wire, DEAD_AFTER * 3);
+                    say_nothing(sock);
+                },
+            );
+            let got = client.call_full(read_big(), &[]).unwrap();
+            assert_eq!(got.blob.len(), 200_000);
+        }
+
+        #[test]
+        fn a_link_that_stops_half_way_through_a_message_is_dead() {
+            let (stopped, stopped_at) = mpsc::channel();
+            let client = kept_alive(
+                |sock| sock,
+                move |mut sock| {
+                    let wire = big_answer(&mut sock);
+                    trickle(&mut sock, &wire[..wire.len() / 2], DEAD_AFTER * 2);
+                    stopped.send(Instant::now()).unwrap();
+                    say_nothing(sock);
+                },
+            );
+            let err = client.call_full(read_big(), &[]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            let took = stopped_at.recv().unwrap().elapsed();
+            assert!(took + PAUSE * 2 >= DEAD_AFTER, "dead after {took:?}");
+        }
+
+        #[test]
+        fn a_git_stream_is_not_silent_while_a_message_is_coming_in() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                ControlClientMsg::read(&mut sock).unwrap();
+                ControlServerMsg::HelloOk(hello_ok('/'))
+                    .encode(&mut sock)
+                    .unwrap();
+                let Ok(ControlClientMsg::Request {
+                    req_id,
+                    req: ControlRequest::GitStream { id, .. },
+                }) = ControlClientMsg::read(&mut sock)
+                else {
+                    panic!("expected a git stream")
+                };
+                let reply = ControlReply::Ok(ReplyOk::Unit);
+                ControlServerMsg::Response { req_id, reply }
+                    .encode(&mut sock)
+                    .unwrap();
+                let mut wire = Vec::new();
+                ControlServerMsg::Event(ControlEvent::GitChunk {
+                    id,
+                    bytes: vec![b'x'; 60_000],
+                })
+                .encode(&mut wire)
+                .unwrap();
+                trickle(&mut sock, &wire, DEAD_AFTER * 2);
+                ControlServerMsg::Event(ControlEvent::GitEnd {
+                    id,
+                    code: Some(0),
+                    failed: false,
+                })
+                .encode(&mut sock)
+                .unwrap();
+                say_nothing(sock);
+            });
+            let hello = ControlHello::host_rpc("tok", "laptop");
+            let host = RemoteHost::over_tcp(sock, "ssh-alias:testbox", &hello).unwrap();
+            let mut read = 0;
+            let code = host.git_lines_within(
+                Path::new("/repo"),
+                &["diff"],
+                &mut |line| read += line.len(),
+                DEAD_AFTER,
+            );
+            assert_eq!(code.unwrap(), Some(0));
+            assert_eq!(read, 60_000);
+        }
+
+        /// Takes a little at a time, and a while over each. As with a socket
+        /// that blocks, a write returns once all of it is taken.
+        struct Slow(TcpStream);
+
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                for little in buf.chunks(4096) {
+                    thread::sleep(PAUSE);
+                    self.0.write_all(little)?;
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        #[test]
+        fn a_link_that_is_still_sending_a_message_is_alive() {
+            let client = kept_alive(Slow, |mut sock| {
+                let Ok(ControlClientMsg::RequestBlob { req_id, blob, .. }) =
+                    ControlClientMsg::read(&mut sock)
+                else {
+                    panic!("expected a file")
+                };
+                assert_eq!(blob, vec![7; blob.len()]);
+                // The last of it is still on its way when the write returns.
+                thread::sleep(DEAD_AFTER / 3);
+                let reply = ControlReply::Ok(ReplyOk::Meta(meta()));
+                ControlServerMsg::Response { req_id, reply }
+                    .encode(&mut sock)
+                    .unwrap();
+                say_nothing(sock);
+            });
+            let pieces = (DEAD_AFTER.as_millis() * 3 / PAUSE.as_millis()) as usize;
+            let started = Instant::now();
+            client
+                .call_with_blob(write_big(), &vec![7; pieces * 4096])
+                .unwrap();
+            assert!(started.elapsed() > DEAD_AFTER * 2, "too quick to tell");
+        }
+
+        #[test]
+        fn a_link_that_takes_no_more_of_a_message_is_dead() {
+            let (over, wait_over) = mpsc::channel::<()>();
+            let client = kept_alive(
+                |sock| sock,
+                move |sock| {
+                    // Not even read, so that it is the write that is stuck.
+                    let _ = wait_over.recv();
+                    drop(sock);
+                },
+            );
+            let sending = Arc::clone(&client);
+            let sent = thread::spawn(move || {
+                sending.call_with_blob(write_big(), &vec![7; 32 * 1024 * 1024])
+            });
+            wait_until_down(&client);
+            drop(over);
+            sent.join().unwrap().unwrap_err();
+        }
+
+        #[test]
+        fn a_link_that_takes_pings_and_answers_none_is_dead() {
+            wait_until_down(&kept_alive(|sock| sock, say_nothing));
+        }
+
+        /// A link that takes nothing at all once it has said hello: every
+        /// write waits until the link is shut down.
+        struct Full {
+            sock: TcpStream,
+            said_hello: bool,
+        }
+
+        impl Write for Full {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.said_hello {
+                    return self.sock.write(buf);
+                }
+                let _ = self.sock.peek(&mut [0]);
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.said_hello = true;
+                self.sock.flush()
+            }
+        }
+
+        #[test]
+        fn a_ping_that_cannot_be_sent_does_not_put_off_the_end() {
+            let client = kept_alive(
+                |sock| Full {
+                    sock,
+                    said_hello: false,
+                },
+                say_nothing,
+            );
+            wait_until_down(&client);
+        }
     }
 }

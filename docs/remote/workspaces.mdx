@@ -220,6 +220,8 @@ Two dialogs you may meet:
   Downloads folder (numbered, never overwritten, as in [SFTP](/remote/sftp)).
   Both directions are capped at what one control frame can carry, about 63 MB;
   past that the panel says so and points you at SFTP, `scp` or `rsync`.
+  A download over a slow link may take as long as it needs: tty7 gives up on it
+  only when nothing has come in for 30 seconds.
 
 ## From the CLI
 
