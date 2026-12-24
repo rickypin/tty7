@@ -242,6 +242,8 @@ pub struct ShellParts {
     pub(crate) workspace: Option<crate::terminal::PaneWorkspace>,
     pub(crate) restored: bool,
     pub(crate) owner: Option<crate::core::session::WorkspaceId>,
+    /// See [`TerminalView::is_ssh_of_its_machine`].
+    pub(crate) taken_for_ssh: bool,
 }
 
 /// What the reader was last shown of each pane's finished agent turn, kept for
@@ -352,6 +354,8 @@ pub struct TerminalView {
     shell_spec: Option<ShellSpec>,
     owner_workspace: Option<crate::core::session::WorkspaceId>,
     restored: bool,
+    /// See [`Self::is_ssh_of_its_machine`].
+    taken_for_ssh: bool,
     ssh_spec: Option<Box<crate::daemon::protocol::NativeSshSpec>>,
     /// The verified remote staging directory for pasted images, once one has
     /// been prepared for this pane. `None` means "not prepared yet", never
@@ -738,6 +742,11 @@ pub(super) fn loopback_plan(
         return LoopbackPlan::Direct;
     }
     if let Some(ws) = workspace {
+        // Served on a third host. A forward through the workspace would open
+        // whatever its machine has on the same port.
+        if remote_kind == Some(crate::daemon::protocol::RemoteKind::NativeSsh) {
+            return LoopbackPlan::Direct;
+        }
         if ws.shares_localhost() {
             return LoopbackPlan::NoForwardNeeded;
         }
@@ -860,8 +869,10 @@ fn history_seed_source(
     match remote {
         // tty7 holds this pane's SSH connection itself, so the far end's
         // files are one SFTP read away — and with shell integration on, the
-        // prompt editor is the only history the user gets (#1142).
-        Some(RemoteKind::NativeSsh) => HistorySeedSource::PaneSftp,
+        // prompt editor is the only history the user gets (#1142). Not one of
+        // the workspace machine's own: that machine holds its connection, and
+        // what this side can read over SFTP is the machine.
+        Some(RemoteKind::NativeSsh) if host_is_local => HistorySeedSource::PaneSftp,
         // The Host reaches the workspace machine's home directory and nothing
         // beyond it. A pane that has ssh'ed onward from there is scoped to the
         // *inner* target, and seeding that scope from the workspace host's
@@ -1775,6 +1786,7 @@ impl TerminalView {
             workspace,
             restored: true,
             owner,
+            taken_for_ssh: false,
         })
     }
 
@@ -1855,6 +1867,7 @@ impl TerminalView {
             workspace,
             restored,
             owner,
+            taken_for_ssh: false,
         })
     }
 
@@ -1867,6 +1880,7 @@ impl TerminalView {
         view.shell_spec = parts.shell_spec;
         view.owner_workspace = parts.owner;
         view.restored = parts.restored;
+        view.taken_for_ssh = parts.taken_for_ssh;
         view.set_workspace(parts.workspace);
         view
     }
@@ -2085,6 +2099,7 @@ impl TerminalView {
             shell_spec: None,
             owner_workspace: None,
             restored: false,
+            taken_for_ssh: false,
             ssh_spec: None,
             remote_clipboard_dir: None,
             remote_clipboard_write_in_flight: None,
@@ -2447,7 +2462,8 @@ impl TerminalView {
     }
 
     fn cwd_is_on_host(&self) -> bool {
-        cwd_is_on_host(!self.paths_are_local(), self.host_id.is_local())
+        !self.is_ssh_of_its_machine()
+            && cwd_is_on_host(!self.paths_are_local(), self.host_id.is_local())
     }
 
     pub fn agent(&self) -> Option<crate::core::cli_agent::CLIAgent> {
@@ -2678,6 +2694,28 @@ impl TerminalView {
     /// as its way back.
     pub fn ssh_disconnected(&self) -> bool {
         self.ssh_spec.is_some() && self.terminal.exited && !self.relink_inflight
+    }
+
+    /// Whether this is an SSH pane of the machine its workspace is on: tty7
+    /// there holds the connection and this window only shows it. What the pane is
+    /// connected to is a third host, which this computer has no way to: its link
+    /// to the workspace's machine ends at that machine, files, ports and all.
+    ///
+    /// Until the daemon has said what the pane is connected to, one attached to
+    /// for want of a record that it is a shell counts as one.
+    pub fn is_ssh_of_its_machine(&self) -> bool {
+        self.workspace.is_some()
+            && match self.terminal.remote_settled() {
+                true => self
+                    .remote_context()
+                    .is_some_and(|r| r.kind == crate::daemon::protocol::RemoteKind::NativeSsh),
+                false => self.taken_for_ssh,
+            }
+    }
+
+    /// Such a pane once its session is over. Its machine alone can make another.
+    pub fn ssh_ended_on_its_machine(&self) -> bool {
+        self.is_ssh_of_its_machine() && (self.terminal.child_exited() || self.relink_abandoned)
     }
 
     /// Whether this pane is a workspace pane whose link died under it — the
@@ -4182,8 +4220,7 @@ impl TerminalView {
     /// this took the paste over. `false` leaves the caller forwarding SYN —
     /// see [`stages_clipboard_image`] for when that is the better path.
     fn paste_clipboard_image_as_path(&mut self, img: &gpui::Image, cx: &mut Context<Self>) -> bool {
-        let is_remote =
-            remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref()).is_some();
+        let is_remote = self.paste_spec().is_some();
         if !stages_clipboard_image(is_remote) {
             return false;
         }
@@ -4195,6 +4232,15 @@ impl TerminalView {
         // silent would be the very no-op this route exists to avoid.
         self.paste_local_paths(vec![path], cx);
         true
+    }
+
+    /// [`remote_paste_spec`] for this pane. None for an SSH pane of the
+    /// workspace's machine: the upload would end up on that machine.
+    fn paste_spec(&self) -> Option<&crate::daemon::protocol::NativeSshSpec> {
+        match self.is_ssh_of_its_machine() {
+            true => None,
+            false => remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref()),
+        }
     }
 
     /// Upload local files to the pane's remote host and paste their remote
@@ -4212,8 +4258,7 @@ impl TerminalView {
         sources: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(spec) = remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref())
-        else {
+        let Some(spec) = self.paste_spec() else {
             return false;
         };
         let host = format!("{}@{}", spec.user, spec.host);
@@ -6247,6 +6292,9 @@ impl TerminalView {
     }
 
     fn remote_ssh_cwd(&self) -> Option<String> {
+        if self.is_ssh_of_its_machine() {
+            return None;
+        }
         let owned = match self.terminal.remote_context() {
             Some(remote) => remote.kind == crate::daemon::protocol::RemoteKind::NativeSsh,
             // A WSL workspace carries no SSH spec: there is no connection to
@@ -7322,6 +7370,9 @@ impl TerminalView {
     /// than one machine, and only the pane knows which one wrote the URL.
     fn file_url_place(&self, url: &str) -> FileUrlPlace {
         let file = FileUrl::parse(url);
+        if self.is_ssh_of_its_machine() {
+            return FileUrlPlace::FarEnd;
+        }
         if !self.host_id.is_local() {
             return file.map_or(FileUrlPlace::FarEnd, FileUrlPlace::PaneHost);
         }
@@ -7395,10 +7446,14 @@ impl TerminalView {
     }
 
     fn loopback_plan(&self, cx: &gpui::App) -> LoopbackPlan {
+        let remote_kind = match self.is_ssh_of_its_machine() {
+            true => Some(crate::daemon::protocol::RemoteKind::NativeSsh),
+            false => self.terminal.remote_context().map(|r| r.kind),
+        };
         loopback_plan(
             cx.global::<Config>().ssh_loopback_forward,
             self.workspace.as_ref(),
-            self.terminal.remote_context().map(|r| r.kind),
+            remote_kind,
             self.pane_id,
         )
     }
@@ -9913,10 +9968,11 @@ mod tests {
             history_seed_source(false, true, Some(RemoteKind::NativeSsh)),
             HistorySeedSource::PaneSftp,
         );
-        // Inside a workspace, too: the connection is the pane's own either way.
+        // Not one of the workspace machine's own: the files this side can read
+        // are the machine's, not those of the host the pane is on.
         assert_eq!(
             history_seed_source(false, false, Some(RemoteKind::NativeSsh)),
-            HistorySeedSource::PaneSftp,
+            HistorySeedSource::None,
         );
     }
 
@@ -10196,13 +10252,27 @@ mod tests {
         let w = ws(RemoteTarget::direct("me", "dev.box", 22), true);
         assert_eq!(
             loopback_plan(true, Some(&w), None, 7),
-            LoopbackPlan::ForwardOnWorkspace(Box::new(w.clone())),
+            LoopbackPlan::ForwardOnWorkspace(Box::new(w)),
             "no RemoteContext, but still forwarded"
         );
-        assert_eq!(
-            loopback_plan(true, Some(&w), Some(RemoteKind::NativeSsh), 7),
-            LoopbackPlan::ForwardOnWorkspace(Box::new(w))
+    }
+
+    /// The host such a pane is on is the machine's to reach. A forward from
+    /// here ends at the machine, on whatever has the port there.
+    #[test]
+    fn an_ssh_pane_of_the_workspace_machine_has_no_port_forwarded() {
+        let own = ws(RemoteTarget::direct("me", "dev.box", 22), true);
+        let shares = ws(
+            RemoteTarget::Wsl {
+                distro: "Debian".into(),
+            },
+            true,
         );
+        for w in [own, shares] {
+            let plan = loopback_plan(true, Some(&w), Some(RemoteKind::NativeSsh), 7);
+            assert_eq!(plan, LoopbackPlan::Direct);
+            assert_eq!(super::port_route_of(&plan, false), PortRoute::Blocked);
+        }
     }
 
     /// What the Ports list asks about every listener it found. The middle
@@ -13288,6 +13358,132 @@ mod gpui_tests {
             })
             .unwrap();
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// Waits for what the daemon sent to have reached the pane.
+    #[track_caller]
+    fn wait(
+        window: &gpui::WindowHandle<TerminalView>,
+        cx: &mut TestAppContext,
+        done: fn(&TerminalView) -> bool,
+    ) {
+        let seen = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            window.update(cx, |view, _, _| done(view)).unwrap()
+        });
+        assert!(seen);
+    }
+
+    /// An SSH pane of the workspace's machine is on a third host. What this
+    /// computer reaches is the machine, where the same path is another file.
+    #[gpui::test]
+    fn no_path_of_an_ssh_pane_of_the_workspace_machine_is_taken_for_the_machines(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{FileUrlPlace, LinkAt, TabDirs};
+        use crate::daemon::protocol::{RemoteContext, RemoteKind};
+
+        const PRINTED: &[u8] = b"see /etc/hosts";
+
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Output(PRINTED.to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Cwd("/srv".into()).encode(&mut daemon).unwrap();
+        wait(&window, cx, |view| {
+            view.cwd().is_some() && !view.cell_is_blank(PRINTED.len() - 1, 0)
+        });
+        window
+            .update(cx, |view, _, cx| {
+                bind_to_a_disconnected_remote_workspace(view, cx);
+                assert!(!view.is_ssh_of_its_machine());
+                assert!(view.host_cwd().is_some());
+                assert_eq!(view.remote_ssh_cwd().as_deref(), Some("/srv"));
+                assert!(view.paste_spec().is_some());
+                let place = view.file_url_place("file:///etc/hosts");
+                assert!(matches!(place, FileUrlPlace::PaneHost(_)));
+                let link = view.resolve_link_now(4, 0, false, cx);
+                assert!(
+                    matches!(link, LinkAt::Unresolved { .. }),
+                    "the machine says"
+                );
+            })
+            .unwrap();
+
+        DaemonMsg::RemoteContext(Some(RemoteContext {
+            kind: RemoteKind::NativeSsh,
+            argv: Vec::new(),
+            target: "web".into(),
+        }))
+        .encode(&mut daemon)
+        .unwrap();
+        wait(&window, cx, |view| view.is_ssh_of_its_machine());
+        // A directory of the host it is on.
+        DaemonMsg::Cwd("/home/web".into())
+            .encode(&mut daemon)
+            .unwrap();
+        wait(&window, cx, |view| view.cwd().is_some());
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.is_ssh_of_its_machine());
+                assert_eq!(view.host_cwd(), None);
+                assert_eq!(view.remote_ssh_cwd(), None);
+                assert!(view.paste_spec().is_none());
+                assert!(!view.upload_for_remote(vec!["/tmp/a".into()], cx));
+                let place = view.file_url_place("file:///etc/hosts");
+                assert!(matches!(place, FileUrlPlace::FarEnd));
+                let link = view.resolve_link_now(4, 0, false, cx);
+                assert!(matches!(link, LinkAt::None), "nobody here can say");
+                let nowhere = TabDirs {
+                    cwd: None,
+                    share_cwd: None,
+                };
+                assert_eq!(view.tab_dirs(), nowhere, "nor what a Tab is to offer");
+                assert!(!view.spawn_remote_path_completion("ls /et", 6, true, cx));
+
+                assert!(!view.ssh_ended_on_its_machine());
+                view.relink_abandoned = true;
+                assert!(view.ssh_ended_on_its_machine(), "it was not there any more");
+            })
+            .unwrap();
+    }
+
+    /// The screen of an attached pane comes first, and what it is connected to
+    /// after it. A file dropped, an image pasted or a port opened in between goes
+    /// nowhere it may not belong.
+    #[gpui::test]
+    fn a_pane_not_known_to_be_a_shell_reaches_nothing_until_its_machine_says(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut daemon) = harness(cx);
+        let prompt = DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        };
+        prompt.encode(&mut daemon).unwrap();
+        wait(&window, cx, |view| view.terminal.at_prompt());
+        let goes_nowhere = |view: &TerminalView, cx: &gpui::App| {
+            let nowhere = view.paste_spec().is_none();
+            let place = view.file_url_place("file:///etc/hosts");
+            assert_eq!(matches!(place, super::FileUrlPlace::FarEnd), nowhere);
+            assert_eq!(view.port_route(cx) == super::PortRoute::Blocked, nowhere);
+            nowhere
+        };
+        window
+            .update(cx, |view, _, cx| {
+                bind_to_a_disconnected_remote_workspace(view, cx);
+                assert!(!goes_nowhere(view, cx), "it is known to be a shell");
+                view.taken_for_ssh = true;
+                assert!(goes_nowhere(view, cx));
+            })
+            .unwrap();
+
+        DaemonMsg::Cwd("/srv".into()).encode(&mut daemon).unwrap();
+        wait(&window, cx, |view| !view.is_ssh_of_its_machine());
+        window
+            .update(cx, |view, _, cx| assert!(!goes_nowhere(view, cx)))
+            .unwrap();
     }
 
     /// A path a remote pane printed stays *wanted* until a host has actually

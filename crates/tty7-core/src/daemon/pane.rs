@@ -4423,6 +4423,8 @@ fn replay_state(st: &PaneState, subscriber: &Sender<DaemonMsg>, foreground_comma
             last_exit: st.shell.last_exit_code,
         });
     }
+    // A client that attached to a pane it knows nothing of takes anything from
+    // here on, without a remote context ahead of it, for word that there is none.
     if st.remote.is_some() {
         send(DaemonMsg::RemoteContext(st.remote.clone()));
     }
@@ -7355,9 +7357,15 @@ mod tests {
 
     /// The client forgets its cwd on every `RemoteContext`, so a replay that
     /// sent the far shell's directory first would have it wiped straight away.
+    /// With anything else first it would take the pane for a shell.
     #[test]
     fn a_window_reattaching_to_an_ssh_pane_keeps_its_remote_directory() {
         let mut st = test_state(true);
+        st.shell.active = true;
+        st.ssh_phase = Some(crate::daemon::protocol::SshPhase::Connected);
+        st.agent = Some(crate::core::cli_agent::CLIAgent::Claude);
+        st.agent_session = Some(Default::default());
+        st.alive = false;
         st.remote = Some(RemoteContext {
             kind: RemoteKind::NativeSsh,
             argv: Vec::new(),
@@ -7370,12 +7378,13 @@ mod tests {
         let order: Vec<&str> = rx
             .iter()
             .filter_map(|m| match m {
+                DaemonMsg::Size(_) | DaemonMsg::Snapshot(_) | DaemonMsg::Prompt { .. } => None,
                 DaemonMsg::RemoteContext(_) => Some("remote"),
                 DaemonMsg::Cwd(_) => Some("cwd"),
-                _ => None,
+                _ => Some("other"),
             })
             .collect();
-        assert_eq!(order, ["remote", "cwd"]);
+        assert_eq!(order, ["remote", "cwd", "other", "other", "other", "other"]);
     }
 
     #[test]

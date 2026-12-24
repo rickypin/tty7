@@ -261,7 +261,11 @@ impl Tty7App {
         }
     }
 
-    fn panel_search_ssh_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn panel_search_ssh_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::daemon::protocol::RemoteKind;
         let Some(leaf) = self
             .tabs
@@ -270,9 +274,12 @@ impl Tty7App {
         else {
             return false;
         };
-        leaf.read(cx)
-            .remote_context()
-            .is_some_and(|remote| remote.kind == RemoteKind::NativeSsh)
+        let view = leaf.read(cx);
+        // One of the machine's own has no SFTP browser here to point to.
+        !view.is_ssh_of_its_machine()
+            && view
+                .remote_context()
+                .is_some_and(|remote| remote.kind == RemoteKind::NativeSsh)
     }
 
     /// The Files tab's "In file contents" section, for what its field holds:

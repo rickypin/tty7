@@ -1124,6 +1124,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LinkFileOpenFailed => "无法打开 {path}：{error}",
         L10nKey::ForwardDisconnected => "已断开",
         L10nKey::ForwardDisconnectedFrom => "与 {host} 的连接已断开",
+        L10nKey::SshReconnectOnMachine => "只能在 {machine} 上的 tty7 里重新连接",
         L10nKey::SshEditProfile => "编辑连接…",
         L10nKey::ForwardTooltipAdd => "添加转发",
         L10nKey::ForwardTooltipRemove => "移除",
@@ -1545,6 +1546,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffCopySelection => "复制选中的行",
         L10nKey::PendingConnecting => "正在连接 {machine}…",
         L10nKey::PendingUnreachable => "无法连接到 {machine}",
+        L10nKey::PendingSshNotRunning => "这个 SSH 连接没有在 {machine} 上运行",
+        L10nKey::PendingSshNotRunningWhy => {
+            "它是 {machine} 上的 tty7 建立的，只能在那边的 tty7 里重新连接。这里没有另开终端代替它。"
+        }
+        L10nKey::PendingNotRunning => "这个窗格已不在 {machine} 上运行",
+        L10nKey::PendingNotRunningWhy => "这里没有另开终端代替它。",
         L10nKey::WorktreePromptNeedsName => "worktree 需要一个名称",
         L10nKey::WorktreePromptTitle => "新建 worktree 标签页",
         L10nKey::WorktreePromptName => "worktree 名称",

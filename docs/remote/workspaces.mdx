@@ -147,6 +147,28 @@ about closing a tab. The sessions of a saved host with
 [`warn_on_close`](/reference/configuration#ssh) set to `false` are ended without
 asking.
 
+## SSH tabs the machine has of its own
+
+The workspace may hold SSH tabs and panes that tty7 on that machine opened. A
+window here uses them through the machine: its server holds the connection, and
+this computer never connects to the host in its place, not even to a host that is
+saved here too. They are the machine's, like its shells: leaving the window or
+pressing **Disconnect** lets go of them and they run on, and stopping or deleting
+the workspace ends them.
+
+One that is not connected any more cannot be connected again from here. Its pane
+stays where it is in the layout and says so, and no shell is started in its
+place. tty7 on that machine can connect it again. The same goes for all of them
+once the server there was restarted, until a tty7 window opens the workspace on
+the machine itself. A login question that one of them asks a window here is
+turned down, which can end the connection.
+
+What this computer reaches is the machine, not the host behind the pane. So such
+a pane offers no files and no uploads here, its ports are not forwarded, the
+workspace's forwards are not listed with them, a new tab or split opened from it
+is a shell on the machine, and a tab with one in it cannot be put to sleep from
+here.
+
 ## Deleting a profile
 
 Deleting an SSH profile forgets every local workspace entry that connected

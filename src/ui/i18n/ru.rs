@@ -1315,6 +1315,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::LinkFileOpenFailed => "Не удалось открыть {path}: {error}",
         L10nKey::ForwardDisconnected => "Отключено",
         L10nKey::ForwardDisconnectedFrom => "Отключено от {host}",
+        L10nKey::SshReconnectOnMachine => "Подключиться снова может только tty7 на {machine}",
         L10nKey::SshEditProfile => "Изменить соединение…",
         L10nKey::ForwardTooltipAdd => "Добавить проброс",
         L10nKey::ForwardTooltipRemove => "Удалить",
@@ -1790,6 +1791,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffCopySelection => "Копировать выбранные строки",
         L10nKey::PendingConnecting => "Подключение к {machine}…",
         L10nKey::PendingUnreachable => "Не удалось подключиться к {machine}",
+        L10nKey::PendingSshNotRunning => "Это SSH-подключение не работает на {machine}",
+        L10nKey::PendingSshNotRunningWhy => {
+            "Его установил tty7 на {machine}, и только tty7 там может подключиться снова. Вместо него ничего не запущено."
+        }
+        L10nKey::PendingNotRunning => "Эта панель больше не работает на {machine}",
+        L10nKey::PendingNotRunningWhy => "Вместо неё ничего не запущено.",
         L10nKey::WorktreePromptNeedsName => "Нужно имя worktree",
         L10nKey::WorktreePromptTitle => "Новая вкладка worktree",
         L10nKey::WorktreePromptName => "Имя worktree",

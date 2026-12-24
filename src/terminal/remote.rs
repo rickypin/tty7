@@ -123,6 +123,8 @@ struct ReaderSignals {
     color_scheme_updates: Arc<AtomicBool>,
     /// See [`RemoteTerminal::replay_settled`].
     replay_settled: Arc<AtomicBool>,
+    /// See [`RemoteTerminal::remote_settled`].
+    remote_settled: Arc<AtomicBool>,
 }
 
 /// Raises a flag when dropped — the reader's way of saying "settled" on every
@@ -692,6 +694,8 @@ pub struct RemoteTerminal {
     /// Raised once the current link's replay is over. A fresh flag per link,
     /// so a relink never reads the previous link's answer.
     replay_settled: Arc<AtomicBool>,
+    /// See [`Self::remote_settled`].
+    remote_settled: Arc<AtomicBool>,
 }
 
 /// The workspace id a spawn carries, so the pane's shell gets `$TTY7_WS` and a
@@ -1054,6 +1058,7 @@ impl RemoteTerminal {
                 local_conpty: self.local_conpty.clone(),
                 color_scheme_updates: self.color_scheme_updates.clone(),
                 replay_settled: self.replay_settled.clone(),
+                remote_settled: self.remote_settled.clone(),
             },
         );
         self.reader_thread = Some(reader);
@@ -1157,6 +1162,7 @@ impl RemoteTerminal {
         let local_conpty = Arc::new(AtomicBool::new(pty == PtySource::LocalConpty));
         let color_scheme_updates = Arc::new(AtomicBool::new(false));
         let replay_settled = Arc::new(AtomicBool::new(false));
+        let remote_settled = Arc::new(AtomicBool::new(false));
         let link_death = Arc::new(Mutex::new(None));
         let reader_thread = Self::spawn_reader(
             term.clone(),
@@ -1187,6 +1193,7 @@ impl RemoteTerminal {
                 local_conpty: local_conpty.clone(),
                 color_scheme_updates: color_scheme_updates.clone(),
                 replay_settled: replay_settled.clone(),
+                remote_settled: remote_settled.clone(),
             },
         );
 
@@ -1240,6 +1247,7 @@ impl RemoteTerminal {
             local_conpty,
             color_scheme_updates,
             replay_settled,
+            remote_settled,
         })
     }
 
@@ -1305,6 +1313,7 @@ impl RemoteTerminal {
                     local_conpty,
                     color_scheme_updates,
                     replay_settled,
+                    remote_settled,
                 } = signals;
                 let replay_settled = RaiseOnDrop(replay_settled);
                 let mut last_read = std::time::Instant::now();
@@ -1545,6 +1554,19 @@ impl RemoteTerminal {
                         };
                         if !matches!(msg, DaemonMsg::Size(_) | DaemonMsg::Snapshot(_)) {
                             replay_settled.0.store(true, Ordering::Release);
+                        }
+                        // What the daemon sends only behind the pane's
+                        // `RemoteContext`, which settles this itself below.
+                        if matches!(
+                            msg,
+                            DaemonMsg::Cwd(_)
+                                | DaemonMsg::Output(_)
+                                | DaemonMsg::SshStatus { .. }
+                                | DaemonMsg::Agent(_)
+                                | DaemonMsg::AgentStatus(_)
+                                | DaemonMsg::Exited { .. }
+                        ) {
+                            remote_settled.store(true, Ordering::Release);
                         }
                         // Once per replay (a modes Snapshot, then one per
                         // ring segment), at the first frame past the ring —
@@ -1861,6 +1883,7 @@ impl RemoteTerminal {
                                 if let Ok(mut guard) = remote.lock() {
                                     *guard = ctx;
                                 }
+                                remote_settled.store(true, Ordering::Release);
                             }
                             DaemonMsg::AuthPrompt { request_id, prompt } => {
                                 flush_batch!();
@@ -2179,6 +2202,14 @@ impl RemoteTerminal {
 
     pub fn remote_context(&self) -> Option<RemoteContext> {
         self.remote_context.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Whether [`Self::remote_context`] is the daemon's word yet. An attach is
+    /// answered with the screen first; what the pane is connected to comes
+    /// next, and nothing says so for a pane that is connected to nothing. What
+    /// follows its place in the replay, or live output, is what tells.
+    pub fn remote_settled(&self) -> bool {
+        self.remote_settled.load(Ordering::Acquire)
     }
 
     /// See the field: an attach to a running pane, not a fresh spawn.

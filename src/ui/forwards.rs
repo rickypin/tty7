@@ -732,11 +732,14 @@ impl Tty7App {
             }
         }
         let mut panes = self.tabs.iter().flat_map(|tab| tab.pane.terminals());
-        if !panes.any(|leaf| leaf.read(cx).pane_id == request.pane_id) {
+        let asked = |view: &crate::terminal::view::TerminalView| {
+            view.pane_id == request.pane_id && view.forward_route().owner_key() == request.owner
+        };
+        if !panes.any(|leaf| asked(leaf.read(cx))) {
             return;
         }
         let what = match &request.wanted {
-            Wanted::Rule { .. } if form_waits && self.shows_forwards_of(request.pane_id) => return,
+            Wanted::Rule { .. } if form_waits && self.shows_forward_form(cx) => return,
             Wanted::Rule { .. } => L10nKey::ForwardSetUpFailed,
             Wanted::Gone(_) => L10nKey::ForwardRemoveFailed,
             Wanted::Enabled { .. } => L10nKey::ForwardSwitchFailed,
@@ -765,17 +768,31 @@ impl Tty7App {
         }
     }
 
-    /// The forwards of the pane on show, for its ports to be matched with.
+    /// The forwards of the pane on show, for its ports to be matched with. None
+    /// for an SSH pane of the workspace's machine: the workspace's forwards
+    /// lead to the machine, and the pane's ports are on another host.
     pub(crate) fn forward_rows(&self, pane_id: u64, cx: &gpui::App) -> Vec<ForwardRow> {
+        let pane = self.pane_of_panel(pane_id, cx);
+        if pane.is_some_and(|leaf| leaf.read(cx).is_ssh_of_its_machine()) {
+            return Vec::new();
+        }
         let owner = self.forward_route(pane_id, cx).owner_key();
         let panel = &self.loopback_panel;
         panel.requests.rows(owner, pane_id, &panel.managed)
     }
 
-    fn shows_forwards_of(&self, pane_id: u64) -> bool {
+    /// Whether the form is open for this pane, and not for another daemon's of
+    /// the same number.
+    pub(crate) fn forward_form_is_for(&self, pane_id: u64, cx: &gpui::App) -> bool {
+        self.loopback_panel.form_pane_id == Some(pane_id)
+            && self.loopback_panel.form_owner == Some(self.forward_route(pane_id, cx).owner_key())
+    }
+
+    fn shows_forward_form(&self, cx: &gpui::App) -> bool {
+        let shown = self.right_panel.procs_pane;
         self.right_panel_visible
             && self.right_panel_tab == crate::core::config::RightPanelTab::Info
-            && self.right_panel.procs_pane == Some(pane_id)
+            && shown.is_some_and(|pane_id| self.forward_form_is_for(pane_id, cx))
     }
 
     /// Takes what the session listed for the panel, and says whether it did:
@@ -826,7 +843,10 @@ impl Tty7App {
     ) -> Option<AnyElement> {
         let view = leaf.read(cx);
         view.ssh_phase()?;
-        if !view.ssh_disconnected() {
+        let elsewhere = view
+            .ssh_ended_on_its_machine()
+            .then(|| self.remote_machine_label(cx));
+        if !view.ssh_disconnected() && elsewhere.is_none() {
             return None;
         }
         let host = view
@@ -889,21 +909,32 @@ impl Tty7App {
             // the user had rebound Reconnect to something else. Ask the keymap,
             // and say nothing at all when the action carries no binding.
             .children(
-                crate::ui::home::key_hint("RestartSshSession", cx)
+                elsewhere
+                    .is_none()
+                    .then(|| crate::ui::home::key_hint("RestartSshSession", cx))
+                    .flatten()
                     .map(|keys| div().child(format!("· {keys}"))),
             )
-            .child(
+            .child(match elsewhere {
+                // The machine's connection is the machine's to make.
+                Some(machine) => div()
+                    .child(t_fmt(
+                        L10nKey::SshReconnectOnMachine,
+                        &[("machine", &machine)],
+                    ))
+                    .into_any_element(),
                 // The strip's one action, as v4's primary: inverted neutral on
                 // the popover fill the pill floats on. The red is the edge
                 // and the reason; the button does not repeat it.
-                Button::new("ssh-reconnect")
+                None => Button::new("ssh-reconnect")
                     .label(crate::ui::i18n::t(crate::ui::i18n::L10nKey::Reconnect))
                     .custom(crate::ui::theme::inverted_button(theme_popover, cx))
                     .small()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.restart_ssh_session(window, cx)),
-                    ),
-            )
+                    )
+                    .into_any_element(),
+            })
             .children(profile.map(|id| {
                 Button::new("ssh-edit-profile")
                     .label(crate::ui::i18n::t(crate::ui::i18n::L10nKey::SshEditProfile))
@@ -1897,7 +1928,7 @@ mod forward_request_tests {
 
     /// Fills the long form in with a forward of `port` to 10.0.0.5:80.
     fn fill(app: &mut Tty7App, port: &str, window: &mut gpui::Window, cx: &mut Context<Tty7App>) {
-        app.loopback_panel.form_pane_id = Some(1);
+        app.open_forward_form(1, cx);
         app.loopback_panel.mf_advanced = true;
         let typed = [
             (&app.loopback_panel.mf_bind_port, port),
@@ -2248,6 +2279,108 @@ mod forward_request_tests {
         assert!(app.read_with(&vcx, |app, _| app.loopback_panel.requests.list.is_empty()));
     }
 
+    /// Puts a pane of another machine in front that has the number of the one
+    /// in the first tab, with lists of its forwards still to come.
+    fn show_the_machines_pane_1(
+        session: &FarSession,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> crate::daemon::transport::Stream {
+        session.set(|s| s.stops_before = Some("list"));
+        let stream = app.update_in(vcx, |app, window, cx| {
+            let spec = serde_json::from_str(
+                r#"{"host":"dev.example.com","port":22,"user":"me","auth_mode":"auto"}"#,
+            );
+            let (view, stream) = crate::terminal::view::quiet_test_pane(1, window, cx);
+            let workspace = crate::terminal::PaneWorkspace {
+                workspace: crate::core::session::WorkspaceId::new(),
+                target: crate::core::session::RemoteTarget::direct("me", "dev.example.com", 22),
+                spec: Ok(spec.unwrap()),
+                label: None,
+                resize_echo: false,
+                size_lease: false,
+            };
+            view.update(cx, |view, _| view.set_workspace(Some(workspace)));
+            let pane = crate::ui::pane::Pane::leaf(crate::ui::pane::PaneSlot::Ready(view));
+            app.tabs.push(crate::ui::app::Tab::new(pane));
+            app.active = 1;
+            cx.notify();
+            stream
+        });
+        vcx.run_until_parked();
+        stream
+    }
+
+    /// Each daemon numbers its panes on its own. What was asked for one is
+    /// settled for that one, whatever has come to the front since.
+    #[gpui::test]
+    fn an_answer_is_not_for_another_daemons_pane_of_the_same_number(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_managed_forward_form(1, window, cx);
+            app.set_managed_forward_enabled(1, 1, false, cx);
+        });
+        session.wait_until_asked("off 1", &mut vcx);
+
+        let _stream = show_the_machines_pane_1(&session, &app, &mut vcx);
+        let nothing_of_it = |app: &Tty7App, cx: &gpui::App| {
+            app.loopback_panel.managed.is_empty()
+                && app.forward_rows(1, cx).is_empty()
+                && !app.forward_form_is_for(1, cx)
+        };
+        assert!(app.read_with(&vcx, nothing_of_it));
+        session.set(|s| s.held = false);
+        until("it is off", &app, &mut vcx, nothing_is_out);
+        assert!(app.read_with(&vcx, nothing_of_it));
+
+        app.update(&mut vcx, |app, cx| {
+            app.active = 0;
+            cx.notify();
+        });
+        session.set(|s| s.stops_before = None);
+        until("its own list is back", &app, &mut vcx, |app| {
+            drawn(app) == [(8080, false, None)]
+        });
+        assert!(app.read_with(&vcx, |app, cx| app.forward_form_is_for(1, cx)));
+    }
+
+    /// The form is out of sight: what is in front is a pane of another daemon
+    /// that only has the number.
+    #[gpui::test]
+    fn a_failure_is_told_when_its_form_is_out_of_sight(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            fill(app, "9000", window, cx);
+            app.add_managed_forward(1, cx);
+        });
+        session.wait_until_asked("add 9000", &mut vcx);
+        let _stream = show_the_machines_pane_1(&session, &app, &mut vcx);
+        until("it is given up", &app, &mut vcx, nothing_is_out);
+        assert_eq!(notices(&mut vcx), 1);
+    }
+
+    /// The pane has been closed, and the one that is left only has its number.
+    #[gpui::test]
+    fn another_daemons_pane_does_not_hear_of_it_either(cx: &mut TestAppContext) {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        session.set(|s| s.held = true);
+        app.update(&mut vcx, |app, cx| app.remove_managed_forward(1, 1, cx));
+        session.wait_until_asked("remove 1", &mut vcx);
+        let _stream = show_the_machines_pane_1(&session, &app, &mut vcx);
+        app.update(&mut vcx, |app, cx| {
+            app.tabs.remove(0);
+            app.active = 0;
+            cx.notify();
+        });
+        until("it is given up", &app, &mut vcx, nothing_is_out);
+        assert_eq!(notices(&mut vcx), 0);
+    }
+
     #[gpui::test]
     fn a_port_that_is_taken_is_swapped_only_in_the_short_form(cx: &mut TestAppContext) {
         let session = FarSession::with(&[forward(1, 9000)]);
@@ -2453,27 +2586,51 @@ mod forward_request_tests {
         });
     }
 
-    /// A workspace's forwards are asked for elsewhere, and for no longer.
-    #[test]
-    fn a_workspace_waits_as_long_as_a_pane() {
+    /// To pane 1 of a workspace.
+    fn on_workspace(
+        spec: Result<Box<crate::daemon::protocol::NativeSshSpec>, String>,
+    ) -> ForwardRoute {
         use crate::core::session::{RemoteTarget, WorkspaceId};
-        let session = FarSession::with(&[forward(1, 8080)]);
         let target = RemoteTarget::Direct {
             user: "me".into(),
             host: "box".into(),
             port: 22,
         };
-        let spec = r#"{"host":"box","port":22,"user":"me","auth_mode":"auto"}"#;
-        let spec = serde_json::from_str(spec).unwrap();
         let workspace = crate::terminal::PaneWorkspace {
             workspace: WorkspaceId::new(),
             target,
-            spec: Ok(Box::new(spec)),
+            spec,
             label: None,
             resize_echo: false,
             size_lease: false,
         };
-        let route = ForwardRoute::new(1, Some(workspace));
+        ForwardRoute::new(1, Some(workspace))
+    }
+
+    /// Pane 1 of the daemon here is another one, with forwards of its own.
+    #[test]
+    fn a_workspace_with_no_connection_is_not_taken_for_a_pane_here() {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let route = on_workspace(Err("no SSH connection".into()));
+        assert_eq!(route.try_list(), None);
+        let changes = [
+            route.set_enabled(1, false),
+            route.add(rule_of(&forward(0, 9000))),
+            route.remove(1),
+        ];
+        for change in changes {
+            assert_eq!(change.unwrap_err().to_string(), "no SSH connection");
+        }
+        assert!(route.ensure_loopback("localhost", 3000).is_err());
+        assert_eq!(session.asked(), [""; 0]);
+    }
+
+    /// A workspace's forwards are asked for elsewhere, and for no longer.
+    #[test]
+    fn a_workspace_waits_as_long_as_a_pane() {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let spec = r#"{"host":"box","port":22,"user":"me","auth_mode":"auto"}"#;
+        let route = on_workspace(Ok(Box::new(serde_json::from_str(spec).unwrap())));
         assert_eq!(route.try_list(), Some(vec![forward(1, 8080)]));
         assert_eq!(route.set_enabled(1, false).unwrap().len(), 1);
         assert_eq!(route.add(rule_of(&forward(0, 9000))).unwrap().len(), 2);

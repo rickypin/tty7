@@ -1201,6 +1201,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LinkFileOpenFailed => "Could not open {path}: {error}",
         L10nKey::ForwardDisconnected => "Disconnected",
         L10nKey::ForwardDisconnectedFrom => "Disconnected from {host}",
+        L10nKey::SshReconnectOnMachine => "Only tty7 on {machine} can connect it again",
         L10nKey::SshEditProfile => "Edit connection…",
         L10nKey::ForwardTooltipAdd => "Add forward",
         L10nKey::ForwardTooltipRemove => "Remove",
@@ -1666,6 +1667,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffCopySelection => "Copy Selected Lines",
         L10nKey::PendingConnecting => "Connecting to {machine}…",
         L10nKey::PendingUnreachable => "Could not reach {machine}",
+        L10nKey::PendingSshNotRunning => "This SSH connection is not running on {machine}",
+        L10nKey::PendingSshNotRunningWhy => {
+            "tty7 on {machine} made it, and only tty7 there can connect it again. Nothing was started in its place."
+        }
+        L10nKey::PendingNotRunning => "This pane is no longer running on {machine}",
+        L10nKey::PendingNotRunningWhy => "Nothing was started in its place.",
         L10nKey::WorktreePromptNeedsName => "The worktree needs a name",
         L10nKey::WorktreePromptTitle => "New Worktree Tab",
         L10nKey::WorktreePromptName => "Worktree Name",

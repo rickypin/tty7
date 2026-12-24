@@ -1,14 +1,17 @@
 //! The SSH tabs of a window on another machine's workspace, and what becomes
 //! of them when the window lets go of its tabs.
 //!
-//! An SSH tab runs from this computer, whichever window it is in. On one of
-//! this computer's workspaces the layout records it, and the next window finds
-//! it there. Another machine's layout has no word for a pane of this one (see
-//! `tree_sync`), so in that machine's window nothing but the window itself
-//! knows of the tab. Once the window shows another workspace, closes or quits,
-//! the session would run on with no tab to go back to it by, and nothing but
-//! the switcher's list of panes that are in no workspace to end it from. So it
-//! is ended then, and asked about first.
+//! An SSH tab opened here runs from this computer, whichever window it is in.
+//! On one of this computer's workspaces the layout records it, and the next
+//! window finds it there. Another machine's layout has no word for a pane of
+//! this one (see `tree_sync`), so in that machine's window nothing but the
+//! window itself knows of the tab. Once the window shows another workspace,
+//! closes or quits, the session would run on with no tab to go back to it by,
+//! and nothing but the switcher's list of panes that are in no workspace to end
+//! it from. So it is ended then, and asked about first.
+//!
+//! The machine's own SSH panes are none of these. It runs them and has them in
+//! its layout, and they go on there like its shells.
 //!
 //! Leaving starts over from where it was asked for after each answer and once
 //! the sessions have ended, with what was agreed to so far ([`Agreed`]): the
@@ -22,7 +25,7 @@ use gpui::{
 };
 
 use crate::core::config::Config;
-use crate::core::session::{Session, SessionPane, WorkspaceId, WorkspaceStore};
+use crate::core::session::{WorkspaceId, WorkspaceStore};
 use crate::terminal::RemoteTerminal;
 use crate::terminal::view::TerminalView;
 use crate::ui::app::{Tab, Tty7App, leaf_shares_the_window_daemon};
@@ -296,7 +299,8 @@ impl Tty7App {
     /// None whose link is gone. Its session has ended, or another client has
     /// it, and after a restart of the server its number can be another pane's.
     /// And none that a workspace of this computer holds: the CLI can put a pane
-    /// that is in no workspace into one, whatever window shows it.
+    /// that is in no workspace into one, whatever window shows it. An SSH pane
+    /// of the window's machine has no spec here, and a number of that machine's.
     pub(crate) fn ssh_only_here(&self, cx: &App) -> Vec<SshSession> {
         let remote = WorkspaceStore::remote_ref(cx, self.workspace).is_some();
         if leaf_shares_the_window_daemon(remote, true) {
@@ -552,10 +556,7 @@ impl Tty7App {
     /// machine, which knows nothing of the SSH panes in them. Each comes with
     /// its place, whether it was in front, and the tab its panes were split
     /// into when it was not theirs alone.
-    ///
-    /// None that is in `rebuilt`, the [`tabs_with_ssh`] of the rebuilt ones:
-    /// its machine did record it, and it would be there twice.
-    pub(crate) fn take_ssh_tabs(&mut self, rebuilt: &HashSet<TabId>, cx: &App) -> Vec<KeptTab> {
+    pub(crate) fn take_ssh_tabs(&mut self, cx: &App) -> Vec<KeptTab> {
         let remote = WorkspaceStore::remote_ref(cx, self.workspace).is_some();
         let active = self.active;
         std::mem::take(&mut self.tabs)
@@ -563,9 +564,6 @@ impl Tty7App {
             .enumerate()
             .filter_map(|(at, tab)| {
                 let id = tab.tree_id.get();
-                if rebuilt.contains(&id) {
-                    return None;
-                }
                 let (ssh, others) = ssh_panes_in(&tab.pane, remote, cx);
                 let focused = tab.last_focused;
                 let focused = focused.filter(|id| ssh.iter().any(|s| s.entity_id() == *id));
@@ -639,24 +637,13 @@ pub(crate) struct KeptTab {
     tab: Tab,
 }
 
-/// The tabs of `session` that have SSH panes, asleep or not.
-pub(crate) fn tabs_with_ssh(session: &Session) -> HashSet<TabId> {
-    fn has_ssh(layout: &SessionPane) -> bool {
-        match layout {
-            SessionPane::Leaf { ssh_spec, .. } => ssh_spec.is_some(),
-            SessionPane::Split { a, b, .. } => has_ssh(a) || has_ssh(b),
-        }
-    }
-    let tabs = session.tabs.iter().filter(|tab| has_ssh(&tab.pane));
-    tabs.filter_map(|tab| tab.tree_id).collect()
-}
-
-/// The SSH panes among those of `pane` that its machine does not know of, and
-/// how many others there are.
+/// The panes of this computer's among those of `pane`, which are SSH panes that
+/// the window's machine does not know of, and how many others there are. SSH
+/// panes of the machine's own are among the others.
 fn ssh_panes_in(pane: &Pane, remote: bool, cx: &App) -> (Vec<PaneSlot>, usize) {
     let (ssh, others): (Vec<_>, Vec<_>) = pane.leaves().into_iter().partition(|slot| {
         slot.terminal().is_some_and(|view| {
-            !leaf_shares_the_window_daemon(remote, view.read(cx).ssh_spec().is_some())
+            !leaf_shares_the_window_daemon(remote, view.read(cx).host_id().is_local())
         })
     });
     (ssh, others.len())

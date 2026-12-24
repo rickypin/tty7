@@ -318,6 +318,16 @@ impl MachineMirrors {
         });
     }
 
+    /// Whether `host`'s tree has pane `pane` down as an SSH pane, or `None` when
+    /// it has no record of the pane here.
+    pub fn pane_is_ssh(cx: &App, host: HostId, pane: u64) -> Option<bool> {
+        let record = Self::machine(cx, host)?
+            .panes
+            .iter()
+            .find(|p| p.id == pane)?;
+        Some(record.ssh_spec.is_some())
+    }
+
     /// Records for the panes this window itself seeded into the machine.
     ///
     /// A window is left out of the deltas its own ops raise, and `TabCreated`
@@ -398,12 +408,23 @@ impl MachineMirrors {
         });
     }
 
-    /// A closed tab the machine has handed back to this window.
-    pub fn note_reopened(cx: &mut App, host: HostId, machine_ws: WorkspaceId, tab: TabId) {
+    /// A closed tab the machine has handed back, with its records of the panes
+    /// in it: those outrank what [`Self::note_seeded_panes`] put here for them.
+    pub fn note_reopened(
+        cx: &mut App,
+        host: HostId,
+        machine_ws: WorkspaceId,
+        reopened: &tty7_core::core::machine::ReopenedTab,
+    ) {
+        let (tab, records) = (reopened.tab.id, reopened.panes.clone());
         Self::write(cx, host, move |machine| {
             if let Some(ws) = machine.workspaces.iter_mut().find(|w| w.id == machine_ws) {
                 ws.closed.retain(|c| c.tab.id != tab);
             }
+            machine
+                .panes
+                .retain(|p| !records.iter().any(|record| record.id == p.id));
+            machine.panes.extend(records.iter().cloned());
         });
         cx.refresh_windows();
     }
@@ -826,8 +847,22 @@ mod tests {
             let listed: Vec<TabId> = ws(cx).closed.iter().map(|c| c.tab.id).collect();
             assert_eq!(listed, vec![closed.id]);
 
-            MachineMirrors::note_reopened(cx, HostId::LOCAL, id, closed.id);
+            // Its record says more than the one this window made up.
+            let ssh = |cx: &App| MachineMirrors::pane_is_ssh(cx, HostId::LOCAL, 2);
+            let seeded = PaneSeed::bare(2).into_record(true);
+            MachineMirrors::note_seeded_panes(cx, HostId::LOCAL, vec![seeded]);
+            assert_eq!(ssh(cx), Some(false));
+            let mut record = PaneRecord::new(2);
+            let spec = r#"{"host":"web","port":22,"user":"me","auth_mode":"agent"}"#;
+            record.ssh_spec = Some(serde_json::from_str(spec).unwrap());
+            let reopened = tty7_core::core::machine::ReopenedTab {
+                tab: closed.clone(),
+                closed_at: 0,
+                panes: vec![record],
+            };
+            MachineMirrors::note_reopened(cx, HostId::LOCAL, id, &reopened);
             assert!(ws(cx).closed.is_empty());
+            assert_eq!(ssh(cx), Some(true));
         });
     }
 

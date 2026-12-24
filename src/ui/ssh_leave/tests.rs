@@ -1,10 +1,10 @@
 use crate::core::config::Config;
 use crate::core::session::{
-    HostId, RemoteRef, RemoteTarget, Session, SessionTab, WindowView, WindowViews, WorkspaceId,
-    WorkspaceStore,
+    HostId, RemoteRef, RemoteTarget, Session, SessionPane, SessionTab, SshPane, WindowView,
+    WindowViews, WorkspaceId, WorkspaceStore,
 };
-use crate::daemon::protocol::{DaemonMsg, NativeSshSpec};
-use crate::terminal::view::{quiet_test_ssh_pane, quiet_test_ssh_pane_with};
+use crate::daemon::protocol::{DaemonMsg, NativeSshSpec, RemoteContext, RemoteKind};
+use crate::terminal::view::{quiet_test_pane, quiet_test_ssh_pane, quiet_test_ssh_pane_with};
 use crate::ui::app::Tab;
 use crate::ui::app::quit_gpui_tests::{Win, launch, left, open_window};
 use crate::ui::app::unplaced_pane_gpui_tests::FakeDaemon;
@@ -64,7 +64,37 @@ fn windows_editing<const N: usize>(
         active: None,
     };
     cx.update(|cx| WorkspaceStore::install_for_test(cx, views));
+    for win in &mut wins {
+        win.app.update_in(&mut win.vcx, |app, _, cx| {
+            let on = app.window_workspace(cx);
+            let pane = app.tabs[0].pane.terminals().remove(0);
+            pane.update(cx, |pane, _| pane.set_workspace(on));
+        });
+    }
     wins
+}
+
+/// A pane of the window's machine, on which it is connected to `web` itself.
+fn ssh_of_the_machine(win: &mut Win, pane: u64) -> (Pane, Stream) {
+    let (view, mut stream) = win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let (view, stream) = quiet_test_pane(pane, window, cx);
+        let on = app.window_workspace(cx);
+        view.update(cx, |view, _| view.set_workspace(on));
+        (view, stream)
+    });
+    let far = RemoteContext {
+        kind: RemoteKind::NativeSsh,
+        argv: Vec::new(),
+        target: "web".into(),
+    };
+    DaemonMsg::RemoteContext(Some(far))
+        .encode(&mut stream)
+        .unwrap();
+    let known = view.clone();
+    until(&mut win.vcx, "it is known for one", |cx| {
+        known.read_with(cx, |view, _| view.is_ssh_of_its_machine())
+    });
+    (Pane::leaf(PaneSlot::Ready(view)), stream)
 }
 
 fn workspace_of(win: &Win) -> WorkspaceId {
@@ -211,12 +241,14 @@ fn the_question_counts_the_sessions_and_names_their_machines(cx: &mut TestAppCon
 }
 
 /// On a workspace of this computer the tab is in the layout, and what is over
-/// has nothing left to end: its number can be another pane's by now.
+/// has nothing left to end: its number can be another pane's by now. The number
+/// of an SSH pane of the machine's own is another pane's here from the start.
 #[gpui::test]
 fn only_sessions_that_would_be_lost_are_asked_about(cx: &mut TestAppContext) {
     launch(cx, false);
-    let daemon = FakeDaemon::running(&[SSH, MORE]);
-    let [mut here, mut there] = windows(cx, [false, true]);
+    const THEIRS: u64 = 7;
+    let daemon = FakeDaemon::running(&[SSH, MORE, THEIRS]);
+    let [mut here, mut there, mut only_theirs] = windows(cx, [false, true, true]);
     let _recorded = ssh_tab(&mut here, SSH);
     let _over = ssh_tab(&mut there, MORE);
     there.app.update_in(&mut there.vcx, |app, _, cx| {
@@ -224,13 +256,20 @@ fn only_sessions_that_would_be_lost_are_asked_about(cx: &mut TestAppContext) {
         view.update(cx, |view, _| view.terminal.exited = true);
     });
 
-    for win in [&mut here, &mut there] {
+    let (theirs, _attached) = ssh_of_the_machine(&mut only_theirs, THEIRS);
+    only_theirs
+        .app
+        .update_in(&mut only_theirs.vcx, |app, _, _| {
+            app.tabs.push(Tab::new(theirs))
+        });
+
+    for win in [&mut here, &mut there, &mut only_theirs] {
         let from = workspace_of(win);
         switch_away(win);
         assert!(!cx.has_pending_prompt());
         assert_ne!(workspace_of(win), from);
     }
-    assert!(daemon.runs(SSH) && daemon.runs(MORE));
+    assert!([SSH, MORE, THEIRS].iter().all(|pane| daemon.runs(*pane)));
 }
 
 /// Going to a tab of another workspace does more than switch, and the rest of
@@ -781,39 +820,71 @@ fn tab_on_the_machine(id: Option<TabId>) -> SessionTab {
     }
 }
 
-/// The machine can have SSH tabs of its own, which a window dials from here.
-/// A rebuilt one is dialled again, and stands in for what was there.
+/// The machine can have SSH tabs of its own. They are in its account, and come
+/// from there alone, through the machine; what was split into one here is put
+/// back beside it.
 #[gpui::test]
 fn a_rebuild_does_not_double_the_machines_own_ssh_tabs(cx: &mut TestAppContext) {
+    const THEIRS: u64 = 7;
+    const ASLEEP: u64 = 8;
     launch(cx, false);
-    let _daemon = FakeDaemon::running(&[]);
+    let daemon = FakeDaemon::running(&[THEIRS]);
     let [mut win] = windows(cx, [true]);
-    let _streams = [ssh_split(&mut win, SSH), ssh_tab(&mut win, MORE)];
-    let _here_only = ssh_tab(&mut win, MORE + 1);
     let workspace = workspace_of(&win);
-    let theirs = |id| {
-        let ssh = r#"{"Leaf":{"pane_id":7,"ssh_spec":
-            {"host":"build-box","port":22,"user":"me","auth_mode":"auto"}}}"#;
+    // One there is a way to.
+    let machine = RemoteTarget::LocalStdio {
+        program: "tty7-server".into(),
+        args: Vec::new(),
+    };
+    let view = WindowView {
+        id: workspace,
+        open: true,
+        ..WindowView::on_remote(RemoteRef::new(machine, WorkspaceId::new()))
+    };
+    let views = WindowViews {
+        views: vec![view],
+        active: None,
+    };
+    cx.update(|cx| WorkspaceStore::install_for_test(cx, views));
+    let (theirs, _attached) = ssh_of_the_machine(&mut win, THEIRS);
+    win.app
+        .update_in(&mut win.vcx, |app, _, _| app.tabs[0].pane = theirs);
+    let _streams = [ssh_split(&mut win, SSH), ssh_tab(&mut win, MORE)];
+    let theirs = |id: TabId, pane: u64| {
         let mut tab = tab_on_the_machine(Some(id));
-        tab.pane = serde_json::from_str(ssh).unwrap();
+        let SessionPane::Leaf { pane_id, ssh, .. } = &mut tab.pane else {
+            unreachable!()
+        };
+        (*pane_id, *ssh) = (Some(pane), Some(SshPane::Theirs));
         tab
     };
-    let shown = win.app.update_in(&mut win.vcx, |app, window, cx| {
-        let ids: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
-        let mut asleep = theirs(ids[1]);
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let before: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
+        let mut asleep = theirs(TabId::new(), ASLEEP);
         asleep.hibernated = true;
         let session = Session {
-            tabs: vec![theirs(ids[0]), asleep],
+            tabs: vec![theirs(before[0], THEIRS), asleep],
             ..Session::default()
         };
         app.adopt_workspace(workspace, session, window, cx);
-        let shown: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
-        shown == ids
+        let ids: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
+        assert_eq!((ids.len(), ids[0], ids[1]), (3, before[0], before[1]));
+        assert!(app.tabs[2].is_asleep());
     });
-    assert!(shown, "each tab once, where it was");
-    let panes = ssh_shown(&win);
-    assert!(panes[0].len() == 1 && panes[0] != [SSH], "{panes:?}");
-    assert_eq!(panes[1..], [vec![], vec![MORE + 1]]);
+    until(cx, "the machine's is up again", |_| {
+        win.app.read_with(&win.vcx, |app, _| {
+            app.tabs[0].pane.terminals().len() == app.tabs[0].pane.leaves().len()
+        })
+    });
+    let shown = win.app.read_with(&win.vcx, |app, cx| {
+        let tabs = app.tabs.iter().map(|tab| tab.pane.terminals());
+        tabs.map(|panes| panes.iter().map(|v| v.read(cx).pane_id).collect())
+            .collect::<Vec<Vec<_>>>()
+    });
+    assert_eq!(shown, [vec![THEIRS, SSH], vec![MORE], vec![]]);
+    assert_eq!(ssh_shown(&win), [vec![SSH], vec![MORE], vec![]]);
+    assert_eq!(daemon.attached(), [THEIRS], "asked of the machine");
+    assert_eq!(daemon.dialled(), [""; 0], "and connected to by nobody here");
 }
 
 /// Typing goes on where it was.
@@ -847,7 +918,11 @@ fn a_tab_closed_elsewhere_leaves_its_ssh_pane(cx: &mut TestAppContext) {
     launch(cx, false);
     let [mut win] = windows(cx, [true]);
     let _stream = ssh_split(&mut win, SSH);
+    // Beside one of the machine's own, which was closed with the tab.
+    let (theirs, _attached) = ssh_of_the_machine(&mut win, MORE);
     let kept = win.app.update_in(&mut win.vcx, |app, window, cx| {
+        let there = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
+        app.tabs[0].pane = Pane::split_node(gpui::Axis::Horizontal, 0.5, there, theirs);
         let tab = app.tabs[0].tree_id.get();
         assert!(app.apply_layout_delta(&LayoutDelta::TabClosed { tab }, window, cx));
         app.tabs[0].tree_id.get() != tab
@@ -1325,9 +1400,14 @@ mod connected {
     }
 
     fn rig(cx: &mut TestAppContext) -> Rig {
+        rig_with(cx, |_| ())
+    }
+
+    fn rig_with(cx: &mut TestAppContext, set_up: impl FnOnce(&FakeMachine)) -> Rig {
         launch(cx, false);
         let machine = FakeMachine::new();
         let there = machine.workspace(&PANES);
+        set_up(&machine);
         let (mut win, here) = machine.window_on(cx, there, &PANES);
         machine.run_locally(SSH);
         let _stream = ssh_tab(&mut win, SSH);
@@ -1390,6 +1470,36 @@ mod connected {
         });
         assert!(!rig.is_open(cx));
         assert!(rig.machine.has(rig.there));
+    }
+
+    /// The machine's own SSH pane is one of its panes: it is in the machine's
+    /// layout, and the next window finds it there.
+    #[gpui::test]
+    fn leaving_asks_about_none_of_the_machines_own(cx: &mut TestAppContext) {
+        let mut rig = rig_with(cx, |machine| machine.connects(PANES[1], "web.example.com"));
+        let theirs = |rig: &Rig, cx: &mut TestAppContext| {
+            let panes = cx.update(|cx| crate::ui::remote_workspace::panes_of(cx, rig.here));
+            let mut theirs = panes
+                .iter()
+                .map(|pane| pane.read_with(cx, |p, _| p.is_ssh_of_its_machine()));
+            theirs.any(|ssh| ssh)
+        };
+        until(cx, "it is known for one", |cx| theirs(&rig, cx));
+
+        switch_away(&mut rig.win);
+        let (title, body) = asked(cx);
+        assert_eq!(title, "End 1 SSH session?");
+        assert!(body.starts_with("me@build-box\n"), "{body}");
+        assert!(!body.contains("web"), "{body}");
+        answer(cx, END);
+        until(cx, "the switch goes on", |_| {
+            workspace_of(&rig.win) != rig.here
+        });
+        assert_eq!(rig.machine.running(), PANES, "the one from here has ended");
+        until(cx, "the window lets go of the others", |_| {
+            rig.machine.attached().is_empty()
+        });
+        assert_eq!(rig.machine.running(), PANES);
     }
 
     /// A stop that is refused, for want of a connection, ends nothing here

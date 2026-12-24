@@ -471,6 +471,29 @@ fn connecting_again_from_the_switcher_brings_the_panes_back(cx: &mut TestAppCont
     rig.assert_connected(cx);
 }
 
+/// An SSH pane of the machine's own is one of its panes: it goes with them, and
+/// it is asked of the machine again with them.
+#[gpui::test]
+fn an_ssh_pane_of_the_machines_goes_and_comes_back_with_its_shells(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    let [_, ssh] = PANES;
+    rig.machine.connects(ssh, "web.example.com");
+    rig.dial(cx);
+    rig.assert_attached(cx);
+    let is_ssh = |cx: &mut TestAppContext| {
+        let pane = cx.update(|cx| panes_of(cx, rig.here)).remove(1);
+        pane.read_with(cx, |pane, _| pane.is_ssh_of_its_machine())
+    };
+    rig.machine.wait_for(cx, "it is known for one", is_ssh);
+
+    rig.disconnect(cx);
+    rig.assert_disconnected(cx);
+    let win = open_window(cx);
+    rig.connect_from(&win, cx);
+    rig.assert_connected(cx);
+    assert!(is_ssh(cx));
+}
+
 /// A server that is replaced takes the link with it, which is mended once the
 /// new one is up, unless the user has disconnected meanwhile.
 #[gpui::test]

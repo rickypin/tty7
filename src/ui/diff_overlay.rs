@@ -3809,6 +3809,7 @@ mod selection_gpui_tests {
                         workspace: None,
                         working_directory: None,
                         restore_pane: None,
+                        attach_only: false,
                         shell: None,
                         agent: None,
                         agent_session_id: None,

@@ -1268,6 +1268,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LinkFileOpenFailed => "{path} を開けませんでした: {error}",
         L10nKey::ForwardDisconnected => "切断済み",
         L10nKey::ForwardDisconnectedFrom => "{host} から切断されました",
+        L10nKey::SshReconnectOnMachine => "再接続できるのは {machine} の tty7 だけです",
         L10nKey::SshEditProfile => "接続を編集…",
         L10nKey::ForwardTooltipAdd => "フォワードを追加",
         L10nKey::ForwardTooltipRemove => "削除",
@@ -1738,6 +1739,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffCopySelection => "選択した行をコピー",
         L10nKey::PendingConnecting => "{machine} に接続中…",
         L10nKey::PendingUnreachable => "{machine} に到達できませんでした",
+        L10nKey::PendingSshNotRunning => "この SSH 接続は {machine} で動作していません",
+        L10nKey::PendingSshNotRunningWhy => {
+            "{machine} の tty7 が確立した接続で、再接続できるのはそちらの tty7 だけです。代わりのシェルは起動していません。"
+        }
+        L10nKey::PendingNotRunning => "このペインは {machine} ではもう動作していません",
+        L10nKey::PendingNotRunningWhy => "代わりのシェルは起動していません。",
         L10nKey::WorktreePromptNeedsName => "ワークツリーには名前が必要です",
         L10nKey::WorktreePromptTitle => "新しいワークツリータブ",
         L10nKey::WorktreePromptName => "ワークツリー名",

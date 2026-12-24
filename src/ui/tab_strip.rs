@@ -3248,7 +3248,7 @@ mod tests {
                     cwd: None,
                     pane_id: None,
                     shell: None,
-                    ssh_spec: None,
+                    ssh: None,
                     agent: None,
                     agent_session_id: None,
                     agent_launch_argv: None,

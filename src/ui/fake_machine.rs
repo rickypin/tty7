@@ -22,7 +22,8 @@ use crate::core::session::{
     RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
 };
 use crate::daemon::protocol::{
-    ClientMsg, DaemonMsg, DaemonVersion, PaneInfo, WinSize, read_frame, write_frame,
+    ClientMsg, DaemonMsg, DaemonVersion, PaneInfo, RemoteContext, RemoteKind, WinSize, read_frame,
+    write_frame,
 };
 use crate::daemon::router::{ROUTE_KIND, RouteAck, RouteChannel, RouteHeader};
 use crate::daemon::transport::{self, Stream};
@@ -55,6 +56,8 @@ struct State {
     /// How many more lead to its panes, if there is an end to them.
     pane_routes: Option<usize>,
     running: BTreeSet<u64>,
+    /// The ones of them that are SSH connections of its own, and to where.
+    ssh: HashMap<u64, String>,
     /// Panes a client is attached to right now.
     attached: Vec<u64>,
     /// The far ends of panes not connected to anything yet.
@@ -180,6 +183,11 @@ impl FakeMachine {
 
     pub(crate) fn running(&self) -> Vec<u64> {
         self.state().running.iter().copied().collect()
+    }
+
+    /// `pane` is an SSH connection that tty7 there made to `host`.
+    pub(crate) fn connects(&self, pane: u64, host: &str) {
+        self.state().ssh.insert(pane, host.into());
     }
 
     pub(crate) fn attached(&self) -> Vec<u64> {
@@ -424,6 +432,15 @@ fn serve(mut stream: Stream, state: &Arc<Mutex<State>>, shared: Shared) -> io::R
             // Past the replay with the second one, for whoever waits for the
             // end of it. The client can have hung up by then.
             let _ = DaemonMsg::Size(size).encode(&mut stream);
+            let ssh = state.lock().unwrap().ssh.get(&pane_id).cloned();
+            if let Some(host) = ssh {
+                let far = RemoteContext {
+                    kind: RemoteKind::NativeSsh,
+                    argv: Vec::new(),
+                    target: host,
+                };
+                let _ = DaemonMsg::RemoteContext(Some(far)).encode(&mut stream);
+            }
             let _ = DaemonMsg::Output(Vec::new()).encode(&mut stream);
             while !matches!(ClientMsg::read(&mut stream), Err(_) | Ok(ClientMsg::Detach)) {}
             let attached = &mut state.lock().unwrap().attached;

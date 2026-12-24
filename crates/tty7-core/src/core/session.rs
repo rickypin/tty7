@@ -3,11 +3,37 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::protocol::NativeSshSpec;
+use crate::host::HostId;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum SessionAxis {
     Horizontal,
     Vertical,
+}
+
+/// Whose connection an SSH pane in a layout is.
+///
+/// A layout read off another machine's tree names that machine's SSH panes. They
+/// live in its daemon and are used through it. What they were connected with
+/// stays in the machine's own records and never gets into a layout here, so
+/// nothing that puts a layout on screen can dial it from this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshPane {
+    /// tty7 on this computer connected, and connects again with this.
+    Ours(Box<NativeSshSpec>),
+    /// tty7 on the machine the layout belongs to did.
+    Theirs,
+}
+
+impl SshPane {
+    /// The one way from a pane's record to a layout: `host` is whose tree the
+    /// record was read from.
+    pub fn from_record(host: HostId, spec: Box<NativeSshSpec>) -> Self {
+        match host.is_local() {
+            true => SshPane::Ours(spec),
+            false => SshPane::Theirs,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,8 +49,9 @@ pub enum SessionPane {
         /// turns into a PowerShell one.
         #[serde(default)]
         shell: Option<crate::daemon::protocol::ShellSpec>,
-        #[serde(default)]
-        ssh_spec: Option<Box<NativeSshSpec>>,
+        /// Never read from a file: that would not say whose it is.
+        #[serde(skip)]
+        ssh: Option<SshPane>,
         #[serde(default)]
         agent: Option<crate::core::cli_agent::CLIAgent>,
         #[serde(default)]
@@ -626,6 +653,24 @@ mod tests {
             RemoteTarget::Profile { id },
             WorkspaceId::new(),
         ))
+    }
+
+    /// A file does not say which computer made the connection in it.
+    #[test]
+    fn a_layout_read_from_a_file_connects_to_nothing() {
+        let spec = r#"{"host":"web","port":22,"user":"me","auth_mode":"agent"}"#;
+        for named in [
+            format!(r#""ssh_spec":{spec}"#),
+            format!(r#""ssh":{{"Ours":{spec}}}"#),
+        ] {
+            let json = format!(r#"{{"Leaf":{{"pane_id":7,{named}}}}}"#);
+            let SessionPane::Leaf { pane_id, ssh, .. } = serde_json::from_str(&json).unwrap()
+            else {
+                panic!("a leaf");
+            };
+            assert_eq!(pane_id, Some(7));
+            assert_eq!(ssh, None);
+        }
     }
 
     #[test]
