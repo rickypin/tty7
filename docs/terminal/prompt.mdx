@@ -126,6 +126,14 @@ it. To keep the prompt short instead, trim it in the shell: `%2~` in a zsh
 The newline key is rebindable as `InsertNewline` under **Settings →
 Keybindings**.
 
+What <kbd>⏎</kbd> runs is the line you see. A line from your history or a
+completed file name can have a control character in it, which the shell would act
+on before it read the line: the editor draws it as a symbol, such as `␃`, and the
+line stays there, with the reason in the corner of the pane, until you take the
+character out. A tab counts as one only in a shell without bracketed paste, where
+it would complete the line. The same goes for a key that hands the line to the
+shell.
+
 ## Which shells
 
 The prompt features arrive through tty7's shell integration, which is injected

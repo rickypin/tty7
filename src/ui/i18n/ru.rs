@@ -2372,6 +2372,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppControlCharacterNotTyped => {
             "Не введено в оболочку: в тексте есть управляющий символ, например табуляция"
         }
+        L10nKey::AppControlCharactersLeftOut => "Из вставки убраны управляющие символы: {n}",
         L10nKey::AppPaneNoCodingAgent => "В этой панели не работает агент",
         L10nKey::AppForkNoCommand => "У tty7 нет команды форка для {name}",
         L10nKey::AppForkLocalOnly => "Форк сеансов {name} недоступен из SSH или WSL",

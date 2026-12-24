@@ -2208,6 +2208,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppControlCharacterNotTyped => {
             "シェルに入力しませんでした: タブなどの制御文字が含まれています"
         }
+        L10nKey::AppControlCharactersLeftOut => "貼り付けから制御文字を {n} 個取り除きました",
         L10nKey::AppPaneNoCodingAgent => "このペインはコーディングエージェントを実行していません",
         L10nKey::AppForkNoCommand => "tty7 には {name} 用のフォークコマンドがありません",
         L10nKey::AppForkLocalOnly => {

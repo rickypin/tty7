@@ -58,5 +58,13 @@ Two settings shape what lands where, both under **Settings → Keyboard & Mouse 
 <Note>
   Pasting multiple lines sends them as typed input, exactly as any terminal
   does. If the shell supports bracketed paste it will treat the block as one
-  paste rather than running each line.
+  paste rather than running each line. At a prompt tty7's editor holds, the
+  lines wait there until you press <kbd>⏎</kbd>.
 </Note>
+
+A paste goes in without its control characters, tabs and line breaks aside: the
+terminal would act on them, not insert them. When there were any, the pane says
+how many it left out. Two things are not pasted at all, and tty7 says so
+instead: several lines with control characters among them, into a program
+without bracketed paste, which would run each line as it arrives; and a file
+whose name has a control character in it, however you paste its path.

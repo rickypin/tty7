@@ -17,7 +17,7 @@ mod hold;
 pub(crate) mod images;
 pub mod input;
 mod link_probe;
-mod link_url;
+pub(crate) mod link_url;
 mod local_fs;
 mod loopback;
 pub mod palette;
