@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use tty7_core::client::{PaneClient, PaneSession};
 use tty7_core::core::cli_agent::AgentStatus;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use tty7_core::core::cli_agent::CLIAgent;
 use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
@@ -209,4 +211,87 @@ echo hook_ran; exec cat"#,
         !seen.carries_the_sequence(),
         "an additive sentinel fell back to the tty: {seen}"
     );
+}
+
+/// Types at the pane until the daemon says that `agent` runs in it: it looks
+/// at what is in front only when the pane prints something, and the terminal
+/// prints what is typed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn until_it_runs(session: &mut PaneSession, seen: &mut Seen, agent: CLIAgent) {
+    let known = format!("{:?}", DaemonMsg::Agent(Some(agent)));
+    let deadline = Instant::now() + READY_WITHIN;
+    while !seen.others.contains(&known) {
+        assert!(
+            Instant::now() < deadline,
+            "never seen to run {agent:?}: {seen}"
+        );
+        session.input(b".\n").expect("type at the pane");
+        match session.recv() {
+            Ok(msg) => seen.take(msg),
+            Err(e) => panic!("the pane stopped streaming: {e}; {seen}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A `codex exec` runs its hooks itself, so its report is about the pane it
+/// runs in. It was looked for by session and directory instead, and with no
+/// match went to the one Codex pane there was: a review Claude had Codex do in
+/// one project moved the Codex of another project into it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_codex_exec_in_one_pane_says_nothing_about_the_codex_in_another() {
+    let daemon = Daemon::start();
+    let hook = env!("CARGO_BIN_EXE_tty7-server");
+    let script = |name: &str, body: String| {
+        let path = daemon.dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path.display().to_string()
+    };
+    // An agent is told by what its process is called, so these are shells and
+    // a `cat` that go by an agent's name.
+    let codex = script("codex-tui", "exec -a codex cat".into());
+    let review = script(
+        "codex-exec",
+        format!(
+            "printf '%s' '{{\"session_id\":\"s-review\",\"cwd\":\"/\"}}' \
+             | '{hook}' agent-hook codex prompt-submit\n:\n"
+        ),
+    );
+    let run_review = format!("(exec -a codex bash '{review}' exec)\necho hook_ran\n");
+    let turn = script(
+        "claude-turn",
+        format!("while read -r typed && [ \"$typed\" != go ]; do :; done\n{run_review}read -r _\n"),
+    );
+    let claude = script("claude", format!("exec -a claude bash '{turn}'"));
+    let by_hand = script("by-hand", format!("{run_review}exec cat"));
+
+    let mut other = run_in_pane(&daemon, &format!("exec bash '{codex}'"));
+    let mut others = Seen::default();
+    until_it_runs(&mut other, &mut others, CLIAgent::Codex);
+
+    // Under another agent, it is that agent's business, and not the pane's.
+    let mut asking = run_in_pane(&daemon, &format!("exec bash '{claude}'"));
+    let mut seen = Seen::default();
+    until_it_runs(&mut asking, &mut seen, CLIAgent::Claude);
+    asking.input(b"go\n").expect("have the review done");
+    seen.until_the_hook_ran(&mut asking);
+    assert!(!seen.carries_the_sequence(), "it was turned away: {seen}");
+    assert_eq!(seen.status, None, "Claude's pane took it: {seen}");
+
+    // The report was answered, so what the Codex pane was told of it comes
+    // before the echo of this line.
+    other.input(b"hook_ran\n").expect("type at the Codex pane");
+    others.until_the_hook_ran(&mut other);
+    assert_eq!(others.status, None, "the Codex pane took it: {others}");
+
+    // Run by hand, it is what its own pane runs.
+    let mut alone = run_in_pane(&daemon, &format!("exec bash '{by_hand}'"));
+    let mut seen = Seen::default();
+    seen.until_the_hook_ran(&mut alone);
+    assert_eq!(seen.status, Some(AgentStatus::Working), "{seen}");
+
+    for session in [other, asking, alone] {
+        let _ = session.kill();
+    }
 }

@@ -380,12 +380,19 @@ const AGENT_STALE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// a shared server (see [`crate::daemon::pane::codex_report_target`]). `None`
 /// for any other agent's report, which goes to the pane the hook named.
 ///
+/// `None` as well for a `codex exec` and its like, which run their hooks
+/// themselves: `pid`, the hook, says where that is. Looked for by session and
+/// directory, a review that Claude has Codex do in one pane was taken for the
+/// Codex of another, which then showed under the review's directory and would
+/// have resumed the review's session.
+///
 /// A broken pane is asked like any other (see
 /// [`DaemonPane::codex_candidate`]); a report found to be its own is dropped
 /// when it is applied ([`DaemonPane::apply_reported_agent_event`]).
 fn codex_report_pane(
     registry: &Registry,
     named: u64,
+    pid: u32,
     body: &str,
 ) -> Option<(Arc<DaemonPane>, crate::core::cli_agent::AgentEvent)> {
     let event = crate::core::cli_agent::parse_agent_event_body(body.as_bytes())?;
@@ -393,6 +400,16 @@ fn codex_report_pane(
     let agent = event
         .agent
         .filter(|a| matches!(a, CLIAgent::Codex | CLIAgent::Jcode))?;
+    if agent == CLIAgent::Codex
+        && crate::daemon::procinfo::started_by(pid).is_some_and(|argv| {
+            crate::core::cli_agent::is_self_contained_codex(
+                &argv,
+                &crate::core::config::agent_detection_aliases(),
+            )
+        })
+    {
+        return None;
+    }
     let panes = registry.all();
     let candidates: Vec<_> = panes.iter().map(|p| p.codex_candidate(agent)).collect();
     let target = crate::daemon::pane::codex_report_target(
@@ -1991,7 +2008,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             });
             let parsed_decision = payload.clone().filter(|payload| payload.decision_via_hook);
             let wants_decision = parsed_decision.is_some();
-            let applied = match codex_report_pane(&registry, pane_id, &event) {
+            let applied = match codex_report_pane(&registry, pane_id, pid, &event) {
                 _ if nobody => Ok(None),
                 target if codex_subagent.is_some() => {
                     let row = codex_subagent

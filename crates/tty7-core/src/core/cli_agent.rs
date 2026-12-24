@@ -975,6 +975,27 @@ fn is_shell(stem: &str) -> bool {
     )
 }
 
+/// Whether `argv` is a shell's, a login shell's (`-bash`) included.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn runs_a_shell(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|program| is_shell(base_stem(program.trim_start_matches('-'))))
+}
+
+/// Whether `argv` is a Codex that runs its sessions, and their hooks, in its
+/// own process instead of in the app-server every interactive Codex shares.
+///
+/// A word of the same spelling that is not the subcommand (`codex -p review`)
+/// is taken for one. That is harmless for an interactive Codex, which runs its
+/// hooks in the app-server or else in the pane it is in. The app-server itself
+/// is never taken for one of these, whatever other words it was started with.
+pub(crate) fn is_self_contained_codex(argv: &[String], custom: &HashMap<String, String>) -> bool {
+    let words = || argv.iter().skip(1).take_while(|arg| *arg != "--");
+    CLIAgent::detect_from_argv_with(argv, custom) == Some(CLIAgent::Codex)
+        && !words().any(|arg| arg == "app-server")
+        && words().any(|arg| matches!(arg.as_str(), "exec" | "e" | "review" | "mcp-server"))
+}
+
 /// The program a launch command line runs: its first word that is not an
 /// environment assignment.
 pub fn launch_program(command: &str) -> Option<String> {
@@ -1910,6 +1931,39 @@ mod tests {
             CLIAgent::detect_from_argv_with(&argv(&["codex"]), &shadow),
             Some(CLIAgent::Codex)
         );
+    }
+
+    #[test]
+    fn a_codex_that_runs_its_own_hooks_is_told_from_the_shared_server() {
+        let own = |line: &str| {
+            let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+            is_self_contained_codex(&argv, &HashMap::new())
+        };
+        for line in [
+            "codex exec -m gpt-5 --ephemeral",
+            "/opt/codex/bin/codex -C /work/a exec",
+            "codex e",
+            "codex review --uncommitted",
+            "codex mcp-server",
+            "node /usr/lib/node_modules/@openai/codex/bin/codex.js exec",
+        ] {
+            assert!(own(line), "{line}");
+        }
+        for line in [
+            "/opt/codex/bin/codex app-server --listen unix://",
+            "codex -C review app-server --listen unix://",
+            "codex app-server -c profile=x review",
+            "codex",
+            "codex --yolo resume s-1",
+            "codex -- exec",
+            "claude exec",
+        ] {
+            assert!(!own(line), "{line}");
+        }
+
+        let shell = |program: &str| runs_a_shell(&[program.to_string(), "-c".to_string()]);
+        assert!(shell("/bin/sh") && shell("-bash") && !shell("codex"));
+        assert!(!runs_a_shell(&[]));
     }
 
     #[test]

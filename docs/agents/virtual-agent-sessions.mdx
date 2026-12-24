@@ -764,9 +764,12 @@ Routing rules:
    confirmed descendant pid), create a virtual child. Ambiguous or missing
    evidence means **ignore**: never create a row from guesswork. Explicit
    `tty7 trace` remains the fallback.
-6. Codex runs the hooks of all its sessions in one shared app-server, so
-   neither the hook's process nor its `$TTY7_PANE` says which pane a report is
-   about. The daemon finds the pane by the report's session
+6. Codex runs the hooks of all its interactive sessions in one shared
+   app-server, so neither the hook's process nor its `$TTY7_PANE` says which pane
+   a report is about. (A `codex exec`, `review` or `mcp-server` runs its own
+   hooks. Its reports without an `agent_id` go to the pane it runs in, like any
+   other agent's. It is told by the words of its command line, which the daemon
+   reads on Linux and macOS only.) The daemon finds the pane by the report's session
    (`codex_report_target`), for a subagent as for the pane's own agent. A report
    with an `agent_id` goes to the row that subagent has, in whatever pane, also
    when that pane is gone. When it has none, its `SubagentStart` makes one: under
