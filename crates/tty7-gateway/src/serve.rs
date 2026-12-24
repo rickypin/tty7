@@ -9,14 +9,15 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::mirror::Mirror;
 
 use iroh::Endpoint;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream, WeakConnectionHandle};
 use tokio::sync::mpsc;
 use tty7_core::core::cli_agent::{AgentSessionState, CLIAgent};
 use tty7_core::core::machine::Machine;
@@ -45,6 +46,15 @@ const PANE_BACKLOG: usize = 256;
 /// A wrong pairing secret costs this long, which with single-use offers makes
 /// guessing pointless as well as hopeless.
 const PAIR_FAILURE_DELAY: Duration = Duration::from_secs(2);
+/// How often a phone's connection is checked against the device list. The
+/// phone is unpaired by another process, which only rewrites that list.
+const PAIRED_POLL: Duration = Duration::from_secs(1);
+/// How many checks in a row may find no list to read before the phone counts
+/// as unpaired. A list caught while it is being replaced is back by the next
+/// one; one that stays unreadable must not keep every connection open.
+const PAIRED_DOUBTS: u32 = 3;
+/// What a connection is closed with once its phone is unpaired.
+const UNPAIRED: (u32, &[u8]) = (1, b"unpaired");
 
 /// What the gateway needs from the machine it serves. The daemon is the real
 /// one; tests stand in a fake so they can drive the bridge without a PTY.
@@ -127,32 +137,103 @@ pub async fn run(endpoint: Endpoint, state: State, backend: Arc<dyn Backend>) {
     }
 }
 
+/// The phone at the other end of a connection. Everything serving it there
+/// holds on to this, down to the thread that types what it sent.
+struct Phone {
+    id: String,
+    /// Whether it was on the device list when it asked for something. One
+    /// that never was has nothing open, and may be about to pair.
+    admitted: AtomicBool,
+    /// Turns true, for good, once a phone that was admitted is off the list.
+    unpaired: AtomicBool,
+}
+
+impl Phone {
+    /// Whether it is on the device list now, where it then has to stay
+    /// ([`watch_pairing`]).
+    fn admit(&self, state: &State) -> bool {
+        let paired = state.is_paired(&self.id);
+        self.admitted.fetch_or(paired, Ordering::Relaxed);
+        paired
+    }
+}
+
 async fn serve_connection(conn: Connection, state: State, backend: Arc<dyn Backend>) {
-    let peer = conn.remote_id().to_string();
+    let phone = Arc::new(Phone {
+        id: conn.remote_id().to_string(),
+        admitted: AtomicBool::new(false),
+        unpaired: AtomicBool::new(false),
+    });
+    tokio::spawn(watch_pairing(
+        Arc::downgrade(&phone),
+        conn.weak_handle(),
+        state.clone(),
+    ));
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
-                let (peer, state, backend) = (peer.clone(), state.clone(), backend.clone());
+                let (phone, state, backend) = (phone.clone(), state.clone(), backend.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve_stream(&peer, send, recv, state, backend).await {
-                        log::debug!("mobile gateway: stream from {}: {e}", short(&peer));
+                    if let Err(e) = serve_stream(&phone, send, recv, state, backend).await {
+                        log::debug!("mobile gateway: stream from {}: {e}", short(&phone.id));
                     }
                 });
             }
-            // The phone went away or closed the connection: its streams end
-            // with it, and their threads notice at their next tick.
+            // The phone went away or closed the connection, or was unpaired:
+            // its streams end with it, and their threads notice at their next
+            // tick.
             Err(_) => return,
         }
     }
 }
 
+/// Ends a connection, and all that is open on it, once its phone is unpaired.
+/// Lasts as long as anything still serves that phone.
+async fn watch_pairing(phone: Weak<Phone>, conn: WeakConnectionHandle, state: State) {
+    let mut doubts = 0;
+    loop {
+        tokio::time::sleep(PAIRED_POLL).await;
+        let Some(phone) = phone.upgrade() else { return };
+        if !phone.admitted.load(Ordering::Relaxed) || !gone(state.on_list(&phone.id), &mut doubts) {
+            continue;
+        }
+        log::info!(
+            "mobile gateway: {} is not paired any more, closing its connection",
+            short(&phone.id)
+        );
+        // First, since closing does not take back what has come in already: a
+        // stream goes on to read that, and its typing may be queued.
+        phone.unpaired.store(true, Ordering::Relaxed);
+        if let Some(conn) = conn.upgrade() {
+            conn.close(UNPAIRED.0.into(), UNPAIRED.1);
+        }
+        return;
+    }
+}
+
+/// Whether a phone has been unpaired, by what one more look at the device list
+/// found ([`State::on_list`]) and how many before it found no list to read.
+fn gone(on_list: Option<bool>, doubts: &mut u32) -> bool {
+    match on_list {
+        Some(on_list) => {
+            *doubts = 0;
+            !on_list
+        }
+        None => {
+            *doubts += 1;
+            *doubts >= PAIRED_DOUBTS
+        }
+    }
+}
+
 async fn serve_stream(
-    peer: &str,
+    phone: &Arc<Phone>,
     mut send: SendStream,
     mut recv: RecvStream,
     state: State,
     backend: Arc<dyn Backend>,
 ) -> io::Result<()> {
+    let peer = phone.id.as_str();
     let open: Open = match tokio::time::timeout(OPEN_WAIT, read_frame(&mut recv)).await {
         Ok(Ok(Some(frame))) => frame.msg()?,
         Ok(Ok(None)) => return Ok(()),
@@ -186,7 +267,7 @@ async fn serve_stream(
             finish(send).await;
             Ok(())
         }
-        _ if !state.is_paired(peer) => {
+        _ if !phone.admit(&state) => {
             write_msg(
                 &mut send,
                 &denied("this phone is not paired with this machine"),
@@ -323,7 +404,8 @@ async fn serve_stream(
                         .ok()
                         .and_then(|devices| devices.into_iter().find(|d| d.id == peer))
                         .map_or_else(|| "a phone".to_string(), |d| d.name);
-                    pane_stream(machine, pane_id, by, feed, send, recv, backend).await
+                    let phone = phone.clone();
+                    pane_stream(machine, pane_id, by, feed, (send, recv), backend, phone).await
                 }
                 Err(e) => {
                     write_msg(&mut send, &denied(&e.to_string())).await?;
@@ -613,9 +695,9 @@ async fn pane_stream(
     pane_id: u64,
     by: String,
     mut feed: Box<dyn PaneFeed>,
-    mut send: SendStream,
-    recv: RecvStream,
+    (mut send, recv): (SendStream, RecvStream),
     backend: Arc<dyn Backend>,
+    phone: Arc<Phone>,
 ) -> io::Result<()> {
     let (down_tx, mut down) = mpsc::channel::<Down>(PANE_BACKLOG);
     // Weak, so the stream still ends when the pane's feed does.
@@ -646,6 +728,11 @@ async fn pane_stream(
             // while and the daemon gave up on the keys sent meanwhile.
             let mut failing = false;
             for up in input_rx {
+                // The queue outlives the stream, which is right for a phone
+                // that typed and left, and wrong for one that was unpaired.
+                if phone.unpaired.load(Ordering::Relaxed) {
+                    return;
+                }
                 match up {
                     Up::Keys(bytes) => {
                         match backend.send_input(machine.as_deref(), pane_id, &bytes) {
@@ -913,6 +1000,20 @@ mod tests {
         let cut = upload_file_name(&long);
         assert_eq!(cut.chars().count(), 100);
         assert!(cut.ends_with(".png"), "{cut}");
+    }
+
+    #[test]
+    fn only_a_list_without_the_phone_or_lasting_doubt_ends_a_pairing() {
+        let mut doubts = 0;
+        // Caught while it was being replaced, twice over: not unpaired.
+        for look in [Some(true), None, None, Some(true), None, None, Some(true)] {
+            assert!(!gone(look, &mut doubts), "{look:?} after {doubts}");
+        }
+        // No list to read for longer than that takes.
+        assert!(!gone(None, &mut doubts) && !gone(None, &mut doubts));
+        assert!(gone(None, &mut doubts));
+        // A list that leaves it out is believed at once.
+        assert!(gone(Some(false), &mut 0));
     }
 
     #[test]

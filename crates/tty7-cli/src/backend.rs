@@ -72,6 +72,10 @@ pub trait Backend {
     /// through. Orphans have no workspace, so `PaneClose` cannot reach them.
     fn kill_pane(&mut self, pane: u64) -> Result<()>;
 
+    /// Ends a pane this command started for `workspace`, and none of another's
+    /// that has its id: `Ok` once the server has let go of it.
+    fn end_pane(&mut self, pane: u64, workspace: WorkspaceId) -> Result<()>;
+
     fn run_spawn(&mut self, spec: RunSpec) -> Result<u64>;
 
     fn run_wait(&mut self) -> Result<Option<i32>>;
@@ -139,6 +143,11 @@ pub mod mock {
         /// Errors returned by successive non-tree `control` calls, before
         /// falling back to `replies`.
         pub control_errors: VecDeque<anyhow::Error>,
+        /// The error a request gets, for a test in which the calls before it
+        /// go through.
+        pub failing: fn(&ControlRequest) -> Option<anyhow::Error>,
+        /// What `run_wait` fails with instead of answering `run_exit`.
+        pub run_lost: Option<anyhow::Error>,
     }
 
     impl Default for MockBackend {
@@ -173,6 +182,8 @@ pub mod mock {
                 ],
                 execs: Vec::new(),
                 control_errors: VecDeque::new(),
+                failing: |_| None,
+                run_lost: None,
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
                         exit: Some(0),
@@ -208,6 +219,9 @@ pub mod mock {
                 return Ok(ReplyOk::MachineTree(Box::new(self.machine.clone())));
             }
             if let Some(error) = self.control_errors.pop_front() {
+                return Err(error);
+            }
+            if let Some(error) = (self.failing)(self.control_calls.last().expect("just pushed")) {
                 return Err(error);
             }
             Ok(self.replies.pop_front().unwrap_or(ReplyOk::Unit))
@@ -292,6 +306,10 @@ pub mod mock {
             Ok(())
         }
 
+        fn end_pane(&mut self, pane: u64, _workspace: WorkspaceId) -> Result<()> {
+            self.kill_pane(pane)
+        }
+
         fn run_spawn(&mut self, spec: RunSpec) -> Result<u64> {
             self.runs.push(spec);
             let id = self.next_spawn_id;
@@ -300,6 +318,9 @@ pub mod mock {
         }
 
         fn run_wait(&mut self) -> Result<Option<i32>> {
+            if let Some(error) = self.run_lost.take() {
+                return Err(error);
+            }
             Ok(self.run_exit)
         }
 

@@ -24,6 +24,8 @@ phone (Tauri: WebView + Rust)  ──iroh──▶  tty7-gateway  ──local so
   gives the pane back once the connection times out.
 - **Auth**: pairing with a one-time code, valid 10 minutes, single use. After that the
   gateway admits only the phone keys on its device list (`<config dir>/mobile/devices.json`).
+  Unpairing takes a phone off that list. Within a few seconds the gateway closes its
+  connections with everything open on them, and it opens nothing to it after that.
 
 ## Run it
 
