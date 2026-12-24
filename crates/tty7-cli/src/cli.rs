@@ -1,5 +1,7 @@
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
+use crate::address::given;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "tty7",
@@ -22,6 +24,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "MACHINE",
+        value_parser = given,
         help = "Route to that machine over the local server's existing link"
     )]
     pub machine: Option<String>,
@@ -56,7 +59,7 @@ pub enum Command {
 
     #[command(about = "Create a workspace and its first tab, print the id")]
     New {
-        #[arg(value_name = "PATH")]
+        #[arg(value_name = "PATH", value_parser = given)]
         path: Option<String>,
         #[arg(
             long,
@@ -110,7 +113,7 @@ pub enum Command {
 
     #[command(about = "Processes and listening ports inside a pane")]
     Procs {
-        #[arg(value_name = "%PANE")]
+        #[arg(value_name = "%PANE", value_parser = given)]
         target: Option<String>,
     },
 
@@ -180,12 +183,13 @@ pub struct RunArgs {
     #[arg(long, help = "Keep the pane after the command exits")]
     pub keep: bool,
 
-    #[arg(long, value_name = "DIR", help = "Working directory for the command")]
+    #[arg(long, value_name = "DIR", help = "Working directory for the command", value_parser = given)]
     pub cwd: Option<String>,
 
     #[arg(
         long,
         value_name = "WORKSPACE",
+        value_parser = given,
         help = "Sets the pane's TTY7_WS and, with --keep, the workspace the kept pane is \
                 filed into; defaults to $TTY7_WS inside a tty7 shell, but not with -m"
     )]
@@ -204,6 +208,7 @@ pub struct RunArgs {
 pub struct ExecArgs {
     #[arg(
         value_name = "%PANE",
+        value_parser = given,
         help = "Pane whose shell runs the command; defaults to $TTY7_PANE inside a tty7 shell, \
                 but not with -m"
     )]
@@ -247,6 +252,7 @@ pub struct ExecArgs {
 pub struct SplitArgs {
     #[arg(
         value_name = "%PANE",
+        value_parser = given,
         help = "Pane to split; defaults to $TTY7_PANE inside a tty7 shell, but not with -m"
     )]
     pub target: Option<String>,
@@ -393,6 +399,7 @@ impl WaitState {
 pub struct WaitArgs {
     #[arg(
         value_name = "%PANE",
+        value_parser = given,
         help = "Pane to watch; defaults to $TTY7_PANE inside a tty7 shell, but not with -m"
     )]
     pub target: Option<String>,
@@ -478,6 +485,7 @@ pub struct TraceArgs {
     #[arg(
         long,
         value_name = "REF",
+        value_parser = given,
         help = "Parent: %N or N for a pane, or an agent-session UUID"
     )]
     pub parent: Option<String>,
@@ -485,6 +493,7 @@ pub struct TraceArgs {
     #[arg(
         long,
         value_name = "UUID",
+        value_parser = given,
         help = "Shorthand for a virtual-session parent"
     )]
     pub session: Option<String>,
@@ -500,6 +509,7 @@ pub struct TraceArgs {
         long = "workspace",
         visible_alias = "ws",
         value_name = "ID",
+        value_parser = given,
         help = "Workspace for the session"
     )]
     pub workspace: Option<String>,
@@ -605,6 +615,7 @@ pub struct AgentSessionStartArgs {
     #[arg(
         long,
         value_name = "REF",
+        value_parser = given,
         help = "Parent: %N or N for a pane, or an agent-session UUID"
     )]
     pub parent: Option<String>,
@@ -612,6 +623,7 @@ pub struct AgentSessionStartArgs {
     #[arg(
         long,
         value_name = "UUID",
+        value_parser = given,
         help = "Shorthand for a virtual-session parent"
     )]
     pub session: Option<String>,
@@ -627,6 +639,7 @@ pub struct AgentSessionStartArgs {
         long = "workspace",
         visible_alias = "ws",
         value_name = "ID",
+        value_parser = given,
         help = "Workspace for the session"
     )]
     pub workspace: Option<String>,
@@ -664,7 +677,7 @@ pub struct AgentSessionStartArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentSessionEventArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 
     #[arg(value_name = "KIND")]
@@ -701,7 +714,7 @@ pub struct AgentSessionEventArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentSessionEndArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 
     #[arg(long, value_name = "OUTCOME", help = "End outcome (default unknown)")]
@@ -721,6 +734,7 @@ pub struct AgentSessionLsArgs {
         long = "workspace",
         visible_alias = "ws",
         value_name = "ID",
+        value_parser = given,
         help = "Only sessions in this workspace"
     )]
     pub workspace: Option<String>,
@@ -728,13 +742,13 @@ pub struct AgentSessionLsArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentSessionShowArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 }
 
 #[derive(Debug, Args)]
 pub struct AgentSessionLogArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 
     #[arg(
@@ -754,19 +768,19 @@ pub struct AgentSessionLogArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentSessionActionArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 }
 
 #[derive(Debug, Args)]
 pub struct AgentSessionDismissArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 }
 
 #[derive(Debug, Args)]
 pub struct AgentSessionInputArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 
     #[arg(
@@ -780,10 +794,10 @@ pub struct AgentSessionInputArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentSessionInputStatusArgs {
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", value_parser = given)]
     pub id: String,
 
-    #[arg(value_name = "MESSAGE_ID")]
+    #[arg(value_name = "MESSAGE_ID", value_parser = given)]
     pub message_id: String,
 }
 
@@ -833,6 +847,7 @@ pub enum ReportedByArg {
 pub struct CaptureArgs {
     #[arg(
         value_name = "%PANE",
+        value_parser = given,
         help = "Pane to read; defaults to $TTY7_PANE inside a tty7 shell, but not with -m"
     )]
     pub target: Option<String>,
@@ -875,7 +890,7 @@ pub enum WsCmd {
 
     #[command(about = "One workspace as a tree: tabs, splits, panes")]
     Tree {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: Option<String>,
     },
 
@@ -887,7 +902,7 @@ pub enum WsCmd {
 
     #[command(about = "Name or rename a workspace")]
     Rename {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
         #[arg(value_name = "NAME")]
         name: String,
@@ -895,25 +910,25 @@ pub enum WsCmd {
 
     #[command(about = "End the shells, keep the layout (not implemented yet)")]
     Stop {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
     },
 
     #[command(about = "Delete the workspace and hang up its panes")]
     Rm {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
     },
 
     #[command(about = "Become the workspace's controlling client")]
     Attach {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
     },
 
     #[command(about = "Let go without interrupting anything")]
     Detach {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
     },
 }
@@ -922,17 +937,18 @@ pub enum WsCmd {
 pub enum TabCmd {
     #[command(about = "Tabs of a workspace")]
     Ls {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: Option<String>,
     },
 
     #[command(about = "Add a tab with a fresh shell, or around a pane already running")]
     New {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: Option<String>,
         #[arg(
             long,
             value_name = "DIR",
+            value_parser = given,
             help = "Working directory for the tab's shell"
         )]
         cwd: Option<String>,
@@ -945,6 +961,7 @@ pub enum TabCmd {
         #[arg(
             long,
             value_name = "%PANE",
+            value_parser = given,
             help = "Re-home a pane that is already running instead of spawning a shell — \
                     for the orphans `tty7 pane ls --all` lists. Defaults the workspace to \
                     the one the pane was spawned for"
@@ -954,13 +971,13 @@ pub enum TabCmd {
 
     #[command(about = "Close a tab and every pane in it")]
     Close {
-        #[arg(value_name = "@TAB")]
+        #[arg(value_name = "@TAB", value_parser = given)]
         tab: String,
     },
 
     #[command(about = "Name or rename a tab")]
     Rename {
-        #[arg(value_name = "@TAB")]
+        #[arg(value_name = "@TAB", value_parser = given)]
         tab: String,
         #[arg(value_name = "NAME")]
         name: String,
@@ -968,7 +985,7 @@ pub enum TabCmd {
 
     #[command(about = "Move a tab to another position in its workspace")]
     Move {
-        #[arg(value_name = "@TAB")]
+        #[arg(value_name = "@TAB", value_parser = given)]
         tab: String,
         #[arg(value_name = "INDEX")]
         index: u64,
@@ -998,6 +1015,7 @@ pub enum WorktreeCmd {
         #[arg(
             long,
             value_name = "REF",
+            value_parser = given,
             help = "Start point (default: the remote's default branch, fetched first)"
         )]
         from: Option<String>,
@@ -1019,6 +1037,7 @@ pub enum WorktreeCmd {
         #[arg(
             long,
             value_name = "WORKSPACE",
+            value_parser = given,
             help = "Workspace for the tab (default: this one)"
         )]
         ws: Option<String>,
@@ -1046,7 +1065,7 @@ pub enum WorktreeCmd {
                  If that fails, a worktree with work that is nowhere else is kept"
     )]
     Rm {
-        #[arg(value_name = "NAME|PATH")]
+        #[arg(value_name = "NAME|PATH", value_parser = given)]
         target: String,
         #[arg(
             long,
@@ -1068,7 +1087,7 @@ pub enum WorktreeCmd {
 pub enum PaneCmd {
     #[command(about = "Panes of a workspace, or of the whole machine")]
     Ls {
-        #[arg(value_name = "WORKSPACE")]
+        #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: Option<String>,
 
         #[arg(
@@ -1087,6 +1106,7 @@ pub enum PaneCmd {
     Close {
         #[arg(
             value_name = "%PANE",
+            value_parser = given,
             help = "Panes to close; defaults to $TTY7_PANE, but not with -m"
         )]
         targets: Vec<String>,
@@ -1118,7 +1138,7 @@ pub enum MachineCmd {
 
     #[command(about = "Drop the link; the remote server keeps running (not implemented yet)")]
     Disconnect {
-        #[arg(value_name = "MACHINE")]
+        #[arg(value_name = "MACHINE", value_parser = given)]
         machine: String,
     },
 }
@@ -1806,5 +1826,100 @@ mod tests {
             .and_then(|rest| rest.strip_suffix(')'))
             .unwrap_or_else(|| panic!("not `tty7 <version> (<commit>)`: {said:?}"));
         assert_eq!(commit, env!("TTY7_COMMIT"));
+    }
+}
+
+#[cfg(test)]
+mod blank_tests {
+    use super::Cli;
+    use clap::Parser;
+
+    /// Every place an address goes, marked `?`.
+    const ADDRESSES: &[&str] = &[
+        "-m ? ls",
+        "ls -m ?",
+        "new ?",
+        "run --ws ? -- true",
+        "run --cwd ? -- true",
+        "exec ? -- true",
+        "split ? --h",
+        "pane split ? --h",
+        "capture ?",
+        "procs ?",
+        "wait ? --until free",
+        "ws tree ?",
+        "ws rename ? name",
+        "ws stop ?",
+        "ws rm ?",
+        "ws attach ?",
+        "ws detach ?",
+        "tab ls ?",
+        "tab new ?",
+        "tab new --cwd ?",
+        "tab new --pane ?",
+        "tab close ?",
+        "tab rename ? name",
+        "tab move ? 1",
+        "pane ls ?",
+        "pane close ?",
+        "pane close %1 ?",
+        "worktree new --ws ?",
+        "worktree new --from ?",
+        "worktree rm ?",
+        "agent-session start --agent claude --parent ?",
+        "agent-session start --agent claude --session ?",
+        "agent-session start --agent claude --workspace ?",
+        "agent-session ls --workspace ?",
+        "agent-session event ? start",
+        "agent-session end ?",
+        "agent-session show ?",
+        "agent-session log ?",
+        "agent-session resume ?",
+        "agent-session fork ?",
+        "agent-session dismiss ?",
+        "agent-session input ? --text hi",
+        "agent-session input-status ? message",
+        "agent-session input-status id ?",
+        "trace --parent ? -- true",
+        "trace --session ? -- true",
+        "trace --workspace ? -- true",
+        "machine disconnect ?",
+    ];
+
+    fn parse(line: &str, address: &str) -> Result<Cli, clap::Error> {
+        let words = line.split(' ').map(|w| if w == "?" { address } else { w });
+        Cli::try_parse_from(std::iter::once("tty7").chain(words))
+    }
+
+    #[test]
+    fn no_address_may_be_blank() {
+        let mut taken = Vec::new();
+        for line in ADDRESSES {
+            for blank in ["", " "] {
+                match parse(line, blank) {
+                    Ok(_) => taken.push((line, blank)),
+                    Err(e) => assert_eq!(e.exit_code(), 2, "{line}: {e}"),
+                }
+            }
+        }
+        assert!(taken.is_empty(), "{taken:?}");
+        for line in ADDRESSES {
+            if let Err(e) = parse(line, "1") {
+                panic!("the table is off, {line} does not parse at all: {e}");
+            }
+        }
+    }
+
+    /// clap's own rule for a path, which these are.
+    #[test]
+    fn a_repository_is_not_the_empty_path() {
+        for line in [
+            "worktree new --repo ?",
+            "worktree ls --repo ?",
+            "worktree rm name --repo ?",
+        ] {
+            assert!(parse(line, "").is_err(), "{line}");
+            assert!(parse(line, "dir").is_ok(), "{line}");
+        }
     }
 }

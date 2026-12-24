@@ -4,6 +4,12 @@ use tty7_core::core::session::WorkspaceId;
 
 use crate::address::{TabAddress, WorkspaceAddress};
 
+/// The fewest characters of a workspace id that stand for it; git's own limit
+/// for a commit. `tty7 ls` prints eight. A shorter one is a slip of the
+/// keyboard as often as an id, and on a machine with one workspace any slip
+/// that starts it would do.
+const MIN_ID_PREFIX: usize = 4;
+
 pub struct TabEntry {
     pub ordinal: u64,
     pub workspace: WorkspaceId,
@@ -40,6 +46,11 @@ pub fn workspace<'m>(machine: &'m Machine, addr: &WorkspaceAddress) -> Result<&'
             .iter()
             .find(|ws| ws.id == *id)
             .ok_or_else(|| anyhow::anyhow!("no workspace with id {id} on this machine")),
+        // Not even by name: a workspace can be called "", and an unset
+        // variable must not find that one either.
+        WorkspaceAddress::Named(text) if text.trim().is_empty() => {
+            bail!("a blank workspace address names none — `tty7 ls` lists them")
+        }
         WorkspaceAddress::Named(text) => {
             let by_name: Vec<_> = machine
                 .workspaces
@@ -57,6 +68,12 @@ pub fn workspace<'m>(machine: &'m Machine, addr: &WorkspaceAddress) -> Result<&'
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+            }
+            if text.len() < MIN_ID_PREFIX {
+                bail!(
+                    "no workspace named '{text}', and an id prefix takes at least \
+                     {MIN_ID_PREFIX} characters — `tty7 ls` lists both"
+                );
             }
             let by_prefix: Vec<_> = machine
                 .workspaces
@@ -152,6 +169,32 @@ mod tests {
             err.contains("tty7 ls"),
             "the error points at the listing: {err}"
         );
+    }
+
+    /// One workspace on the machine, so whatever matches at all matches it.
+    #[test]
+    fn a_blank_address_or_a_stub_of_an_id_finds_no_workspace() {
+        let mut m = two_workspace_machine();
+        m.workspaces.truncate(1);
+        let id = m.workspaces[0].id.to_string();
+        for text in ["", " ", &id[..1], &id[..3]] {
+            let err = workspace(&m, &WorkspaceAddress::Named(text.into()))
+                .expect_err(text)
+                .to_string();
+            assert!(err.contains("tty7 ls"), "{err}");
+        }
+        assert_eq!(
+            workspace(&m, &parse_workspace(&id[..4])).unwrap().id,
+            m.workspaces[0].id
+        );
+
+        m.workspaces[0].name = Some("ab".into());
+        assert!(
+            workspace(&m, &parse_workspace("ab")).is_ok(),
+            "a short name is still a name"
+        );
+        m.workspaces[0].name = Some(String::new());
+        assert!(workspace(&m, &parse_workspace("")).is_err());
     }
 
     #[test]

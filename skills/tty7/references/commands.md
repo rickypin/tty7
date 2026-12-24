@@ -39,6 +39,13 @@ Outside a tty7 shell the address-taking verbs fail with
 ask for one too: pane ids start from one on every machine, so this shell's pane
 and workspace are not taken for ones over there.
 
+The defaults are for an address that was left out. One that was given and is
+empty or only blanks (`"$WS"` with `WS` unset) is a usage error, exit 2, in
+every command and option that takes one, and nothing is done; so is a blank
+directory for `new`, `run --cwd` and `tab new --cwd`. A blank `TTY7_PANE` or
+`TTY7_WS` counts as unset. Keep the quotes: an unquoted variable that is unset
+leaves no argument at all, which looks like an address left out on purpose.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -158,6 +165,10 @@ that still doesn't parse (`%3x`) is an address error, never text for your own
 pane — while text that merely starts with `%` (`%s/foo/bar/`, `%!sort`) types
 as given, as does anything unmarked that is not a plain number (`3x`, `+5`). To
 type an address-shaped string, name the pane as well: `tty7 send %42 %3x`.
+A first argument that is empty or only blanks is refused (exit 2) even alone,
+where it could be text, so that `send "$PANE" --key C-c` with `PANE` unset does
+not press the key in your own pane: leave the argument out for that, and to type
+blanks name the pane or use `--key space`.
 JSON: `{"pane","sent","source","bytes","paste","bracketed","bracketed_paste_mode","enter","keys"}`
 — `source` is `argument`, `stdin`, `file` or `none`.
 
@@ -351,8 +362,8 @@ rather than claiming a gap it cannot see.
 
 A workspace is a named tree of tabs and panes the server keeps alive. Address
 one by name, by full id, or by a unique id prefix (the 8-char prefix `tty7 ls`
-prints is what you normally use). An ambiguous name or prefix is an error that
-lists the candidates.
+prints is what you normally use; at least four characters). An ambiguous name or
+prefix is an error that lists the candidates.
 
 | Command | Effect | JSON |
 |---|---|---|

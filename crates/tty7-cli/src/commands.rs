@@ -552,6 +552,19 @@ fn pane_split(args: SplitArgs, ctx: &Context, backend: &mut dyn Backend) -> Resu
 }
 
 fn send(args: SendArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+    // The first argument is a pane, or text for this one when it stands alone.
+    // Blank, it is neither for certain: `send "$PANE" --key C-c` with the
+    // variable unset would press the key here. Refused by hand rather than in
+    // `cli.rs`, to say what to write instead.
+    if args.first.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(Outcome::Usage(
+            "the first argument of send is blank, which is what an unset variable leaves \
+             behind — leave it out to press a --key in this pane; to type blanks, name the \
+             pane: send %PANE ' '"
+                .into(),
+        ));
+    }
+
     // `--enter` is the same thing as `--key enter`, and predates it. Keeping it
     // as sugar rather than deprecating it: it reads better for the overwhelming
     // case, which is typing one command and running it. Going through the same
@@ -5917,5 +5930,53 @@ mod tests {
             let said = format!("last state in {snapshot}");
             assert!(report.human.ends_with(&said), "{}", report.human);
         }
+    }
+}
+
+#[cfg(test)]
+mod blank_send_tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+    use crate::testbed::two_workspace_machine;
+    use clap::Parser;
+
+    fn send(args: &[&str], backend: &mut MockBackend) -> Result<Outcome> {
+        let here = Context {
+            pane: Some("%1".into()),
+            ..Context::default()
+        };
+        let args = ["tty7", "send"].iter().chain(args);
+        execute(Cli::try_parse_from(args).unwrap(), &here, backend)
+    }
+
+    #[test]
+    fn a_blank_lone_argument_presses_nothing_in_this_pane() {
+        for blank in ["", " ", "\t "] {
+            for with in [&["--key", "C-c"][..], &["--enter"], &["--paste"], &[]] {
+                let mut backend = MockBackend::with_machine(two_workspace_machine());
+                let args = [&[blank][..], with].concat();
+                let out = send(&args, &mut backend);
+                assert!(matches!(out, Ok(Outcome::Usage(_))), "{args:?}: {out:?}");
+                assert!(backend.sent.is_empty(), "{args:?} sent {:?}", backend.sent);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_address_before_a_text_or_a_file_sends_nothing() {
+        for args in [&["", "echo hi"][..], &["", "--stdin"], &["", "", "--enter"]] {
+            let mut backend = MockBackend::with_machine(two_workspace_machine());
+            let out = send(args, &mut backend);
+            assert!(matches!(out, Ok(Outcome::Usage(_))), "{args:?}: {out:?}");
+            assert!(backend.sent.is_empty(), "{args:?} sent {:?}", backend.sent);
+        }
+    }
+
+    #[test]
+    fn with_the_pane_named_a_blank_is_text_and_without_an_argument_it_is_this_pane() {
+        let mut backend = MockBackend::with_machine(two_workspace_machine());
+        send(&["%2", " "], &mut backend).unwrap();
+        send(&["--key", "C-c"], &mut backend).unwrap();
+        assert_eq!(backend.sent, [(2, b" ".to_vec()), (1, b"\x03".to_vec())]);
     }
 }

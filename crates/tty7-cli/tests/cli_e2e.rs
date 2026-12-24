@@ -204,6 +204,10 @@ fn main() {
             "agent_session_resume_and_fork_open_real_panes",
             agent_session_resume_and_fork_open_real_panes,
         ),
+        (
+            "a_blank_address_is_refused_and_touches_nothing",
+            a_blank_address_is_refused_and_touches_nothing,
+        ),
     ];
 
     let mut failed = 0;
@@ -4629,4 +4633,83 @@ fn agent_session_resume_and_fork_open_real_panes(_daemon: &Daemon) {
         assert_eq!(listed["agent_sessions"].as_array().unwrap().len(), 1);
         let _ = std::fs::write(&release, "go");
     }
+}
+
+/// [`Command::output`], for a command that waits for good when the test fails.
+fn output_in_time(mut cmd: Command) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run tty7");
+    let until = Instant::now() + SETTLE_WITHIN;
+    while child.try_wait().expect("ask after tty7").is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let out = child.wait_with_output();
+            panic!("{cmd:?} was still at it after {SETTLE_WITHIN:?}: {out:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().expect("read what tty7 said")
+}
+
+/// Every pane the server runs, held by a tab or not.
+fn running_panes(daemon: &Daemon) -> Vec<u64> {
+    let listed = daemon.run_json(&["pane", "ls", "--all"]);
+    let mut panes: Vec<u64> = listed["panes"]
+        .as_array()
+        .expect("pane ls --all --json lists panes")
+        .iter()
+        .map(|pane| pane["pane"].as_u64().expect("a pane id"))
+        .collect();
+    panes.sort_unstable();
+    panes
+}
+
+/// An unset variable leaves `""` where the address was. With one workspace on
+/// the machine that used to be the one `ws rm` deleted, and `send` took it for
+/// text and pressed its keys in the caller's own pane.
+fn a_blank_address_is_refused_and_touches_nothing(daemon: &Daemon) {
+    let made = daemon.run_json(&["new", &workdir()]);
+    let ws = made["id"].as_str().expect("a workspace id").to_string();
+    let pane = made["pane"].as_u64().expect("a pane id").to_string();
+    let tree = daemon.run_json(&["ws", "tree", &ws]);
+    let panes = running_panes(daemon);
+
+    let mut wrong = Vec::new();
+    for args in [
+        &["ws", "rename", "", "other"][..],
+        &["tab", "new", ""],
+        &["tab", "new", "--cwd", ""],
+        &["new", ""],
+        &["pane", "close", ""],
+        &["split", "", "--h"],
+        &["send", "", "--key", "C-c"],
+        &["send", "", "--enter"],
+        &["send", ""],
+        &["send", " ", "--enter"],
+        &["send", " "],
+        &["send", "", "echo hi"],
+        &["exec", "", "--", "true"],
+        &["capture", ""],
+        &["wait", "", "--until", "free"],
+        &["run", "--ws", "", "--", "true"],
+        &["run", "--cwd", "", "--", "true"],
+        &["-m", "", "ls"],
+        &["agent-session", "ls", "--workspace", ""],
+        &["trace", "--workspace", "", "--", "true"],
+        &["ws", "rm", ""],
+    ] {
+        let mut cmd = daemon.cli(args);
+        cmd.env("TTY7_PANE", &pane).env("TTY7_WS", &ws);
+        let out = output_in_time(cmd);
+        if out.status.code() != Some(2) || out.stderr.is_empty() {
+            wrong.push(format!("{args:?}: {}", out.status));
+        }
+    }
+    assert!(wrong.is_empty(), "took a blank address: {wrong:#?}");
+    assert_eq!(daemon.run_json(&["ws", "tree", &ws]), tree);
+    assert_eq!(running_panes(daemon), panes);
 }
