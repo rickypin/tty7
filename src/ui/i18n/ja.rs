@@ -1456,6 +1456,19 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspRenameSymbolAction => "シンボル名を変更…",
         L10nKey::LspRenamePlaceholder => "{name} の新しい名前",
         L10nKey::LspRenameFailed => "{name} の名前を変更できませんでした",
+        L10nKey::LspEditRefused => "言語サーバーの変更は行われませんでした",
+        L10nKey::LspEditPartial => "変更は一部だけ行われました",
+        L10nKey::LspEditNothingChanged => "何も変更していません。",
+        L10nKey::LspEditChangedFiles => "変更済み: {files}",
+        L10nKey::LspEditUnchangedFiles => "未変更: {files}",
+        L10nKey::LspEditFileChanged => "{path} はリクエストの後に変更された可能性があります。",
+        L10nKey::LspEditMismatch => {
+            "{path} の内容が言語サーバーの想定と異なります。ファイルを開いてからやり直してください。"
+        }
+        L10nKey::LspEditFileOperation => {
+            "ファイルの作成、名前の変更、または削除も含まれていますが、tty7 は言語サーバーの代わりにそれを行いません。"
+        }
+        L10nKey::LspEditNotAFile => "{uri} はこのマシン上のファイルではありません。",
         L10nKey::LspServerMissing => "{name} 未インストール",
         L10nKey::LspServerStarting => "{name} 起動中…",
         L10nKey::LspServerDown => "{name} 停止",
