@@ -4864,9 +4864,11 @@ impl TerminalView {
         .detach();
     }
 
-    /// Replace the list with a finished load, keeping anything run while it was
-    /// in flight that it does not already hold — as the most recent entries,
-    /// which is what they are.
+    /// Replace the list with a finished load, keeping what the load does not
+    /// know: a command run while it was in flight, and one that is never written
+    /// down because it begins with a space. Each goes where its time puts it,
+    /// which for the first is the end, and a run later than the one loaded counts
+    /// in its place.
     ///
     /// Every command moves, so whatever is open on one follows it by its text:
     /// the Ctrl+R menu, whose Enter would take another command otherwise, and
@@ -4888,19 +4890,35 @@ impl TerminalView {
         if !previous.is_empty() {
             let known: std::collections::HashSet<String> = self.history.iter().cloned().collect();
             for line in previous {
+                let ran = meta.get(&line).and_then(|m| m.ts);
                 if known.contains(&line) {
-                    continue;
+                    if ran <= self.history_meta.get(&line).and_then(|m| m.ts) {
+                        continue;
+                    }
+                    self.history.retain(|h| *h != line);
                 }
                 if let Some(n) = counts.remove(&line) {
-                    self.history_counts.insert(line.clone(), n);
+                    let loaded = self.history_counts.entry(line.clone()).or_insert(0);
+                    *loaded = n.max(*loaded);
                 }
                 if let Some(dirs) = cwds.remove(&line) {
-                    self.history_cwds.insert(line.clone(), dirs);
+                    self.history_cwds
+                        .entry(line.clone())
+                        .or_default()
+                        .extend(dirs);
                 }
                 if let Some(m) = meta.remove(&line) {
                     self.history_meta.insert(line.clone(), m);
                 }
-                self.history.push(line);
+                let at = match ran {
+                    None => self.history.len(),
+                    Some(_) => self
+                        .history
+                        .iter()
+                        .rposition(|h| self.history_meta.get(h).and_then(|m| m.ts) <= ran)
+                        .map_or(0, |before| before + 1),
+                };
+                self.history.insert(at, line);
             }
         }
         self.history_nav = None;

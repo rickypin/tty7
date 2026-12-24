@@ -321,3 +321,52 @@ fn a_command_that_begins_with_a_space_stays_in_its_pane(cx: &mut TestAppContext)
     assert!(written.contains("echo written-down"), "{written:?}");
     assert!(!written.contains("kept-out"), "{written:?}");
 }
+
+/// A list as it comes off the disk: every command with the time it last ran.
+fn dated(entries: &[(&str, u64)]) -> History {
+    let mut dated = list(&entries.iter().map(|(line, _)| *line).collect::<Vec<_>>());
+    for (line, ts) in entries {
+        dated.meta.insert(
+            line.to_string(),
+            crate::terminal::history::EntryMeta {
+                ts: Some(*ts),
+                exit: Some(0),
+            },
+        );
+    }
+    dated
+}
+
+/// What no file holds is still not the last thing that was run.
+#[gpui::test]
+fn a_command_that_is_not_written_down_keeps_its_place_in_a_load(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, _| {
+            view.install_loaded_history(dated(&[("ls", 10), (" secret", 20), ("make", 30)]));
+            view.install_loaded_history(dated(&[("ls", 10), ("make", 30), ("git push", 40)]));
+            assert_eq!(view.history, ["ls", " secret", "make", "git push"]);
+        })
+        .unwrap();
+}
+
+/// A file from before still has the command, and the pane has run it since.
+#[gpui::test]
+fn a_later_run_is_not_undone_by_a_load(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.install_loaded_history(dated(&[(" deploy", 10), ("ls", 20)]));
+            view.cmd.set(" deploy");
+            view.submit_command(cx);
+            view.history_meta.get_mut(" deploy").unwrap().exit = Some(1);
+
+            view.install_loaded_history(dated(&[(" deploy", 10), ("ls", 20)]));
+            assert_eq!(view.history, ["ls", " deploy"]);
+            assert_eq!(
+                view.history_meta.get(" deploy").and_then(|m| m.exit),
+                Some(1)
+            );
+        })
+        .unwrap();
+}
