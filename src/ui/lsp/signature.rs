@@ -11,6 +11,7 @@ use super::convert::{self, Encoding};
 use super::{Freshen, LspStore};
 use crate::ui::app::Tty7App;
 use crate::ui::code_editor::LocalFile;
+use crate::ui::links;
 
 /// Characters that open signature help when the server names none.
 const DEFAULT_TRIGGERS: [&str; 2] = ["(", ","];
@@ -91,7 +92,7 @@ pub(crate) fn markdown(help: &SignatureHelp) -> Option<String> {
             out.push_str(doc);
         }
     }
-    Some(out)
+    Some(links::web_links_only(&out))
 }
 
 impl Tty7App {
@@ -236,6 +237,19 @@ mod tests {
                 active_parameter: None
             })
             .is_none()
+        );
+    }
+
+    #[test]
+    fn a_link_in_the_documentation_leads_to_the_web_or_nowhere() {
+        let mut help = help(vec![ParameterLabel::Simple("n: usize".into())], Some(0));
+        help.signatures[0].documentation = Some(Documentation::String(
+            "[a](https://example.com) [b](ssh:x)".into(),
+        ));
+        assert!(
+            markdown(&help)
+                .unwrap()
+                .ends_with("\n\n[a](https://example.com) [b](#) `ssh:x`")
         );
     }
 }

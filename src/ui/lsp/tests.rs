@@ -454,6 +454,36 @@ mod harness {
     }
 }
 
+/// The popover on an underline draws its message as Markdown; the Problems list
+/// shows it as it came.
+#[gpui::test]
+fn a_link_in_a_diagnostic_leads_to_the_web_or_nowhere(cx: &mut gpui::TestAppContext) {
+    let s = harness::setup(cx);
+    let message = "See [a](https://example.com) or [b](ssh:x).";
+    cx.update(|cx| {
+        let params = lsp_types::PublishDiagnosticsParams {
+            uri: path_to_uri(&s.path).unwrap(),
+            diagnostics: vec![lsp_types::Diagnostic {
+                range: Range::new(Position::new(0, 3), Position::new(0, 6)),
+                message: message.into(),
+                ..Default::default()
+            }],
+            version: None,
+        };
+        LspStore::update(cx, |store, cx| {
+            store.publish_diagnostics(params, Encoding::Utf16, cx)
+        });
+        // What the set holds is only told by its `Debug`.
+        let drawn = format!("{:?}", s.owner.read(cx).diagnostics().unwrap());
+        assert!(
+            drawn.contains("\"See [a](https://example.com) or [b](#) `ssh:x`.\""),
+            "{drawn}"
+        );
+        let (_, listed) = LspStore::diagnostics_snapshot(cx).remove(0);
+        assert_eq!(listed[0].message, message);
+    });
+}
+
 /// The same file open in a second window is a second buffer, maybe with
 /// other text. Its requests are refused before anything is sent, so the
 /// server's copy stays the owner's.

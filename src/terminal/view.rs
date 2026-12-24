@@ -7095,7 +7095,7 @@ impl TerminalView {
             UrlKind::Web => self.open_web_url(url, window, cx),
             UrlKind::File => match self.file_url_place(url) {
                 FileUrlPlace::Here(file) => cx.open_url(&file.url),
-                FileUrlPlace::Unknown => self.ask_to_open_url(url, window, cx),
+                FileUrlPlace::Unknown => Self::ask_to_open_url(url, window, cx),
                 // The desktop would show this machine's file of that name.
                 FileUrlPlace::PaneHost(_) | FileUrlPlace::FarEnd => {
                     let target = link_url::label(url, LINK_LABEL_MAX);
@@ -7105,14 +7105,14 @@ impl TerminalView {
                     );
                 }
             },
-            UrlKind::Other => self.ask_to_open_url(url, window, cx),
+            UrlKind::Other => Self::ask_to_open_url(url, window, cx),
         }
     }
 
     /// Asks before `url` goes to whichever app has claimed its scheme, with
     /// all of it on the card. Cancel is the answer Return gives: the click was
     /// on a text that may have said something else.
-    fn ask_to_open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask_to_open_url(url: &str, window: &mut Window, cx: &mut App) {
         let whole = link_url::whole_target(url).filter(|target| {
             crate::ui::prompt::shows_whole(t(L10nKey::LinkOpenAsk), target, window, cx)
         });
@@ -7131,9 +7131,9 @@ impl TerminalView {
             cx,
         );
         let url = url.to_string();
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |cx| {
             if let Ok(1) = answer.await {
-                let _ = this.update(cx, |_, cx| cx.open_url(&url));
+                cx.update(|cx| cx.open_url(&url));
             }
         })
         .detach();

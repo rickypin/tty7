@@ -18,6 +18,7 @@ use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_XS, TILE_SIZE_XS, Tty7App};
 use crate::ui::github::rows::{GLYPH, ROW_H, stack_glyph, stack_trunk};
 use crate::ui::github::{GhTarget, now_unix};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::links;
 use crate::ui::right_panel::{
     META, PanelAction, ROW_FILL_RADIUS, ROW_INSET, TAB_TEXT, TEXT, TEXT_INSET,
 };
@@ -305,7 +306,7 @@ impl Tty7App {
                     t(L10nKey::GitHubOpenOnGitHub),
                     cx,
                 )
-                .on_click(move |_, _window, cx| cx.open_url(&url)),
+                .on_click(move |_, window, cx| links::open(&url, window, cx)),
             )
             .into_any_element()
     }
@@ -755,9 +756,9 @@ fn hovered_links(item: &Item, cx: &gpui::App) -> AnyElement {
         cx,
     )
     .cursor_pointer()
-    .on_click(move |_, _window, cx| {
+    .on_click(move |_, window, cx| {
         cx.stop_propagation();
-        cx.open_url(&url);
+        links::open(&url, window, cx);
     })
     .into_any_element()
 }
@@ -1139,6 +1140,26 @@ mod gpui_tests {
         fn authenticated(&self) -> bool {
             false
         }
+    }
+
+    #[gpui::test]
+    fn a_rows_way_to_github_asks_about_what_is_no_web_page(cx: &mut TestAppContext) {
+        let item = tty7_core::core::github::Item {
+            number: 7,
+            title: "Widgets wobble".into(),
+            state: tty7_core::core::github::ItemState::Open,
+            is_pr: false,
+            author: String::new(),
+            labels: vec![],
+            comments: 0,
+            created_at: 0,
+            updated_at: 0,
+            html_url: "ssh:x".into(),
+            pull: None,
+        };
+        let (opened, asked) =
+            crate::ui::links::clicks::everywhere(cx, move |_, cx| super::hovered_links(&item, cx));
+        assert_eq!((opened, asked), (vec![], vec!["ssh:x".to_string()]));
     }
 
     fn scratch(name: &str) -> PathBuf {
