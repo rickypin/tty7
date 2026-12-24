@@ -13,6 +13,9 @@ mod handler;
 pub(crate) mod test_support;
 
 #[cfg(test)]
+pub(crate) mod test_files;
+
+#[cfg(test)]
 mod host_key_trust_tests;
 
 pub use connect::ProcessStream;
