@@ -4688,6 +4688,27 @@ mod replay_tests {
         false
     }
 
+    /// Resizes the view and waits for the daemon's echo of it to reach the grid.
+    ///
+    /// The request goes down the client's link, and the daemon's side of that
+    /// link drops it once another client has the seat, while these tests type
+    /// at the pane itself. Without the wait a loaded machine can have the
+    /// typed line echoed, and the next client attached, before the resize was
+    /// ever applied, and the ring then holds no segment at the new size.
+    fn resize_and_wait_for_the_echo(term: &mut RemoteTerminal, cols: usize, rows: usize) {
+        term.resize(TermSize::new(cols, rows), 8, 17);
+        for _ in 0..600 {
+            if columns(term) == cols {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!(
+            "the daemon never echoed the resize to {cols} columns; the grid is at {}",
+            columns(term)
+        );
+    }
+
     /// Types `line` at the pane until the grid echoes `needle` back, and
     /// answers whether it ever did.
     ///
@@ -4746,7 +4767,7 @@ mod replay_tests {
         // What the first paint does, from the same side it does it on: the
         // pane is not 80x24 on screen, so the real geometry goes down the link
         // and the grid waits for the daemon to echo it back.
-        first.resize(TermSize::new(120, 40), 8, 17);
+        resize_and_wait_for_the_echo(&mut first, 120, 40);
         assert!(
             type_until_echoed(
                 &pane,
@@ -4831,7 +4852,7 @@ mod replay_tests {
         .expect("a pty-backed pane");
 
         let (first_epoch, mut first, first_forward) = attach_client(&pane);
-        first.resize(TermSize::new(120, 40), 8, 17);
+        resize_and_wait_for_the_echo(&mut first, 120, 40);
         assert!(
             type_until_echoed(&pane, b"echo RACED-OUTPUT\r", &first, "RACED-OUTPUT"),
             "the pane never echoed; grid held:\n{}",
