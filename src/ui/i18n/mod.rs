@@ -917,6 +917,7 @@ l10n_keys! {
     SftpTransferProgress,
     SftpTransferDone,
     SftpTransferCancelled,
+    SftpTransferCancelledNote,
     SftpTransferError,
     SftpTransferListFailed,
     SftpPasteUploadFailed,

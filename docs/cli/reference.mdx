@@ -181,6 +181,10 @@ when the program reads again, and so does the end of a `--paste`, so the
 program does not take what is typed next as more of the paste; the rest is
 dropped, not typed later.
 
+On an SSH pane that buffer is the host's, and an OpenSSH host holds up to 2 MiB
+of input for a program that is not reading. That, and what is on its way to the
+host, counts as taken.
+
 A `--paste` that goes in as one leaves out the text's ASCII control characters
 other than tabs and line breaks, and a CRLF goes as a single line feed. Every
 other byte goes as it is, and so does the whole text without `--paste`.
@@ -583,7 +587,7 @@ list a retry needs.
 | `server logs` | Tail the server log and print its path; info logging is enabled by default (`TTY7_LOG=off` disables it) |
 | `server start` | Bring up a server on this machine. One that is already there is left running, whether it answers or not |
 | `server stop` | Stop it — **every pane on the machine dies** |
-| `server restart` | Restart in place: the server becomes the installed `tty7-server` without stopping, and sessions keep running. A pane whose pty is not on this machine (a native-SSH pane) is closed. Refused, with nothing closed, while any other pane is broken (a panic in the server poisoned its state); the error names the broken panes, and `pane close` closes them. Refused too while the server still waits for a file system to answer it about a directory or a file for a pane, as it can for good on a network mount whose server is gone; the error names what it asked about |
+| `server restart` | Restart in place: the server becomes the installed `tty7-server` without stopping, and sessions keep running. A pane whose pty is not on this machine (a native-SSH pane) is closed. Refused, with nothing closed, while any other pane is broken (a panic in the server poisoned its state); the error names the broken panes, and `pane close` closes them. Refused too while any part of the server waits for a file system that does not answer, for a pane, a file tree, a search or anything else, as it can for good on a network mount whose server is gone; the error names what it asked about, or the thread that asked where that cannot be told. Do not turn to `--hard` for that one: it ends the sessions, and the server can still hang until the file system answers or its mount is gone, with no new one able to start |
 | `server restart --hard` | Stop, then start — **every pane on the machine dies** |
 
 A restart in place lists the running panes before the handoff and again once
