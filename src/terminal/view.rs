@@ -559,6 +559,9 @@ pub struct TerminalView {
     history_seed_pending: bool,
     /// Bumped by every history load, so only the latest one is installed.
     history_load_gen: u64,
+    /// When the latest one set out. What was run since is later than all it
+    /// brings, whatever the clock of the machine it reads from says.
+    history_load_began: Option<u64>,
     ranked_cwd: Option<std::path::PathBuf>,
     history_nav: Option<usize>,
     history_stash: String,
@@ -2204,6 +2207,7 @@ impl TerminalView {
             history_ready: true,
             history_seed_pending: false,
             history_load_gen: 0,
+            history_load_began: None,
             ranked_cwd: None,
             history_nav: None,
             history_stash: String::new(),
@@ -4847,6 +4851,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.history_load_began = Some(unix_now());
         let generation = self.history_load_gen;
         let loading = scope.clone();
         cx.spawn(async move |this, cx| {
@@ -4867,9 +4872,11 @@ impl TerminalView {
         .detach();
     }
 
-    /// Replace the list with a finished load, keeping anything run while it was
-    /// in flight that it does not already hold — as the most recent entries,
-    /// which is what they are.
+    /// Replace the list with a finished load, keeping what the load does not
+    /// know: a command run while it was in flight, and one that is never written
+    /// down because it begins with a space. Each goes where its time puts it,
+    /// which for the first is the end, and a run later than the one loaded counts
+    /// in its place.
     ///
     /// Every command moves, so whatever is open on one follows it by its text:
     /// the Ctrl+R menu, whose Enter would take another command otherwise, and
@@ -4890,21 +4897,47 @@ impl TerminalView {
         let mut meta = std::mem::replace(&mut self.history_meta, loaded.meta);
         if !previous.is_empty() {
             let known: std::collections::HashSet<String> = self.history.iter().cloned().collect();
+            let mut kept: Vec<(Option<u64>, String)> = Vec::new();
+            let mut again = std::collections::HashSet::new();
             for line in previous {
+                let ran = meta.get(&line).and_then(|m| m.ts);
                 if known.contains(&line) {
-                    continue;
+                    if ran <= self.history_meta.get(&line).and_then(|m| m.ts) {
+                        continue;
+                    }
+                    again.insert(line.clone());
                 }
                 if let Some(n) = counts.remove(&line) {
-                    self.history_counts.insert(line.clone(), n);
+                    let loaded = self.history_counts.entry(line.clone()).or_insert(0);
+                    *loaded = n.max(*loaded);
                 }
                 if let Some(dirs) = cwds.remove(&line) {
-                    self.history_cwds.insert(line.clone(), dirs);
+                    self.history_cwds
+                        .entry(line.clone())
+                        .or_default()
+                        .extend(dirs);
                 }
                 if let Some(m) = meta.remove(&line) {
                     self.history_meta.insert(line.clone(), m);
                 }
+                kept.push((ran, line));
+            }
+            // Both lists are in the order things ran, so one pass puts them
+            // together. What has no time is the oldest, as in `normalize`.
+            let began = self.history_load_began;
+            let before = |at: Option<u64>, ran| {
+                at < ran && at.is_none_or(|at| began.is_none_or(|began| at < began))
+            };
+            let loaded = std::mem::take(&mut self.history);
+            let mut kept = kept.into_iter().peekable();
+            for line in loaded.into_iter().filter(|line| !again.contains(line)) {
+                let ran = self.history_meta.get(&line).and_then(|m| m.ts);
+                while let Some((_, earlier)) = kept.next_if(|(at, _)| before(*at, ran)) {
+                    self.history.push(earlier);
+                }
                 self.history.push(line);
             }
+            self.history.extend(kept.map(|(_, line)| line));
         }
         self.history_nav = None;
         self.history_ready = true;

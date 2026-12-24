@@ -296,3 +296,119 @@ fn a_last_word_walk_ends_with_its_machine(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+/// A command that begins with a space stays off the disk, as the shells have it,
+/// and the pane it ran in can still bring it back.
+#[gpui::test]
+fn a_command_that_begins_with_a_space_stays_in_its_pane(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            for line in [" export TOKEN=kept-out", "echo written-down"] {
+                view.cmd.set(line);
+                view.submit_command(cx);
+            }
+            view.flush_pending_history();
+            view.history_prev(cx);
+            assert_eq!(view.cmd.text(), "echo written-down");
+            view.history_prev(cx);
+            assert_eq!(view.cmd.text(), " export TOKEN=kept-out");
+        })
+        .unwrap();
+
+    let file = crate::core::config::config_path("history").expect("a config dir resolves");
+    let written = std::fs::read_to_string(file).expect("the other command was recorded");
+    assert!(written.contains("echo written-down"), "{written:?}");
+    assert!(!written.contains("kept-out"), "{written:?}");
+}
+
+/// A list as it comes off the disk: every command with the time it last ran.
+fn dated(entries: &[(&str, u64)]) -> History {
+    let mut dated = list(&entries.iter().map(|(line, _)| *line).collect::<Vec<_>>());
+    for (line, ts) in entries {
+        dated.meta.insert(
+            line.to_string(),
+            crate::terminal::history::EntryMeta {
+                ts: Some(*ts),
+                exit: Some(0),
+            },
+        );
+    }
+    dated
+}
+
+/// What no file holds is still not the last thing that was run.
+#[gpui::test]
+fn a_command_that_is_not_written_down_keeps_its_place_in_a_load(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, _| {
+            view.install_loaded_history(dated(&[
+                (" first", 5),
+                ("ls", 10),
+                (" secret", 20),
+                ("make", 30),
+                (" last", 50),
+            ]));
+            view.install_loaded_history(dated(&[("ls", 10), ("make", 30), ("git push", 40)]));
+            assert_eq!(
+                view.history,
+                [" first", "ls", " secret", "make", "git push", " last"]
+            );
+        })
+        .unwrap();
+}
+
+/// A file from before still has the command, and the pane has run it since.
+#[gpui::test]
+fn a_later_run_is_not_undone_by_a_load(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.install_loaded_history(dated(&[(" deploy", 10), ("ls", 20)]));
+            view.cmd.set(" deploy");
+            view.submit_command(cx);
+            view.history_meta.get_mut(" deploy").unwrap().exit = Some(1);
+
+            view.install_loaded_history(dated(&[(" deploy", 10), ("ls", 20)]));
+            assert_eq!(view.history, ["ls", " deploy"]);
+            assert_eq!(
+                view.history_meta.get(" deploy").and_then(|m| m.exit),
+                Some(1)
+            );
+        })
+        .unwrap();
+}
+
+/// The far end's shell keeps no times and drops its oldest commands. What it
+/// dropped is not the latest, nor does it hold up what is.
+#[gpui::test]
+fn a_command_the_shell_has_dropped_stays_the_oldest(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, _| {
+            let mut first = dated(&[("oldest", 0), ("old", 0), (" secret", 20)]);
+            let mut second = dated(&[("old", 0), ("make", 30)]);
+            for untimed in [&mut first, &mut second] {
+                untimed.meta.retain(|_, meta| meta.ts != Some(0));
+            }
+            view.install_loaded_history(first);
+            view.install_loaded_history(second);
+            assert_eq!(view.history, ["old", "oldest", " secret", "make"]);
+        })
+        .unwrap();
+}
+
+/// The far end's clock is ahead, and so is all it has.
+#[gpui::test]
+fn what_runs_during_a_load_is_the_latest_by_any_clock(cx: &mut TestAppContext) {
+    let (window, _daemon) = pane(cx);
+    window
+        .update(cx, |view, _, _| {
+            view.install_loaded_history(dated(&[(" before", 90), ("echo mine", 100)]));
+            view.history_load_began = Some(100);
+            view.install_loaded_history(dated(&[("ls", 80), ("make", 150)]));
+            assert_eq!(view.history, ["ls", " before", "make", "echo mine"]);
+        })
+        .unwrap();
+}
