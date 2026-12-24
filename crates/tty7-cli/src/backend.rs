@@ -30,12 +30,23 @@ pub struct RunSpec {
 }
 
 pub trait Backend {
-    fn control(&mut self, req: ControlRequest) -> Result<ReplyOk>;
+    fn control(&mut self, req: ControlRequest) -> Result<ReplyOk> {
+        self.control_by(req, None)
+    }
+
+    /// [`Self::control`], giving up on the answer at `until` if that is sooner
+    /// than it would by itself.
+    fn control_by(
+        &mut self,
+        req: ControlRequest,
+        until: Option<std::time::Instant>,
+    ) -> Result<ReplyOk>;
 
     fn hello(&mut self) -> Result<ControlHelloOk>;
 
     /// Lets go of every connection and makes them anew, to the machine they
-    /// were to. The answer has come by `within`, whatever the server does.
+    /// were to: a name that fits another one by now does not lead there. The
+    /// answer has come by `within`, whatever the server does.
     fn reconnect(&mut self, within: std::time::Duration) -> Result<ControlHelloOk>;
 
     fn spawn_shell(&mut self, workspace: WorkspaceId, cwd: Option<String>) -> Result<u64>;
@@ -223,7 +234,14 @@ pub mod mock {
     }
 
     impl Backend for MockBackend {
-        fn control(&mut self, req: ControlRequest) -> Result<ReplyOk> {
+        fn control_by(
+            &mut self,
+            req: ControlRequest,
+            until: Option<std::time::Instant>,
+        ) -> Result<ReplyOk> {
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
             if let ControlRequest::PaneProcs { pane_id } = req {
                 return self.procs(pane_id).map(ReplyOk::PaneProcs);
             }

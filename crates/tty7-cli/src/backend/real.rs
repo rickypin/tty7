@@ -1,8 +1,9 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use tty7_core::client::{ControlClient, PaneClient, PaneSession};
+use tty7_core::client::{ControlClient, InputSent, PaneClient, PaneSession, connect_local_control};
 use tty7_core::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
 use tty7_core::core::cli_agent::program_on_path;
 use tty7_core::core::session::WorkspaceId;
@@ -11,6 +12,7 @@ use tty7_core::daemon::control::{
 };
 use tty7_core::daemon::protocol::{DaemonMsg, PaneInfo, PaneProcs, ShellSpec, WinSize};
 use tty7_core::daemon::router::RouteTarget;
+use tty7_core::daemon::transport::{self, Stream};
 
 use super::{Backend, CaptureSegment, RunSpec};
 use crate::exec::{ExecEnd, ExecRun, Transcript};
@@ -38,12 +40,21 @@ const REPROMPT_SETTLE: Duration = Duration::from_millis(750);
 const NOT_RUNNING: &str =
     "could not reach the tty7 server on this machine — `tty7 server start` brings one up";
 
+/// The connections of one attempt to reach the server again. Neither making
+/// one nor its handshake has a time limit, and shutting them is what ends an
+/// attempt that takes too long. `None` once that is done.
+type Attempt = Arc<Mutex<Option<Vec<Stream>>>>;
+
 pub struct RealBackend {
+    /// As it was asked for, and once that has been looked up, the full key of
+    /// the one machine it stood for.
     machine: Option<String>,
     route: Option<RouteTarget>,
     control: Option<ControlClient>,
     panes: Option<PaneClient>,
     running: Option<RunningCommand>,
+    /// Set in a backend that is only there to connect.
+    attempt: Option<Attempt>,
 }
 
 struct RunningCommand {
@@ -63,6 +74,7 @@ impl RealBackend {
             control: None,
             panes: None,
             running: None,
+            attempt: None,
         }
     }
 
@@ -71,7 +83,20 @@ impl RealBackend {
     }
 
     fn local_control(&self, hello: &ControlHello) -> Result<ControlClient> {
-        ControlClient::connect(hello).context(NOT_RUNNING)
+        connect_local_control()
+            .and_then(|stream| self.part_of_the_attempt(stream))
+            .and_then(|stream| ControlClient::over_stream(stream, hello))
+            .context(NOT_RUNNING)
+    }
+
+    fn part_of_the_attempt(&self, stream: Stream) -> std::io::Result<Stream> {
+        if let Some(attempt) = &self.attempt {
+            match attempt.lock().unwrap().as_mut() {
+                Some(open) => open.push(stream.try_clone()?),
+                None => return Err(std::io::ErrorKind::TimedOut.into()),
+            }
+        }
+        Ok(stream)
     }
 
     fn route(&mut self) -> Result<Option<RouteTarget>> {
@@ -91,6 +116,9 @@ impl RealBackend {
         };
         local.close();
         let target = resolve_route(&name, &routes)?;
+        // A bare host names whoever is logged in there now. Asked again after
+        // the links have changed, it can be somebody else.
+        self.machine = Some(target.origin_key());
         self.route = Some(target.clone());
         Ok(Some(target))
     }
@@ -99,12 +127,15 @@ impl RealBackend {
         if self.control.is_none() {
             let hello = Self::hello_msg();
             let client = match self.route()? {
-                Some(target) => ControlClient::routed(target, &hello).with_context(|| {
-                    format!(
-                        "routing to machine '{}' through the local server",
-                        self.machine.as_deref().unwrap_or_default()
-                    )
-                })?,
+                Some(target) => transport::connect()
+                    .and_then(|stream| self.part_of_the_attempt(stream))
+                    .and_then(|stream| ControlClient::routed_over(stream, target, &hello))
+                    .with_context(|| {
+                        format!(
+                            "routing to machine '{}' through the local server",
+                            self.machine.as_deref().unwrap_or_default()
+                        )
+                    })?,
                 None => self.local_control(&hello)?,
             };
             self.control = Some(client);
@@ -143,9 +174,13 @@ fn stream_lost(e: std::io::Error, pane: u64) -> anyhow::Error {
 }
 
 impl Backend for RealBackend {
-    fn control(&mut self, req: ControlRequest) -> Result<ReplyOk> {
-        let reply = self.control_client()?.request(req)?;
-        Ok(reply)
+    fn control_by(&mut self, req: ControlRequest, until: Option<Instant>) -> Result<ReplyOk> {
+        let mut limit = req.deadline();
+        if let Some(until) = until {
+            limit = limit.min(until.saturating_duration_since(Instant::now()));
+        }
+        let client = self.control_client()?;
+        Ok(client.request_with_deadline(req, &[], limit)?.reply)
     }
 
     fn hello(&mut self) -> Result<ControlHelloOk> {
@@ -153,17 +188,19 @@ impl Backend for RealBackend {
     }
 
     fn reconnect(&mut self, within: Duration) -> Result<ControlHelloOk> {
-        let machine = self.machine.clone();
         (self.route, self.control, self.panes) = (None, None, None);
+        let attempt: Attempt = Arc::new(Mutex::new(Some(Vec::new())));
+        let mut anew = RealBackend::new(self.machine.clone());
+        anew.attempt = Some(attempt.clone());
         let (tx, rx) = std::sync::mpsc::channel();
-        // On a thread, because neither the connection nor its handshake has a
-        // time limit. One that hangs is left behind, and ends with the process.
         std::thread::spawn(move || {
-            let mut anew = RealBackend::new(machine);
             let hello = anew.hello();
             let _ = tx.send(hello.map(|hello| (hello, anew.route, anew.control)));
         });
         let (hello, route, control) = rx.recv_timeout(within).map_err(|_| {
+            for stream in attempt.lock().unwrap().take().into_iter().flatten() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
             anyhow!(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("the tty7 server did not answer within {within:.1?}"),
@@ -382,13 +419,16 @@ impl Backend for RealBackend {
 
     fn exec(&mut self, pane: u64, line: Vec<u8>, timeout: Option<Duration>) -> Result<ExecRun> {
         let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+        // What fails before the line is sent says so: the caller can try again
+        // without a second look at the pane.
+        let untyped = |doing: &str| format!("{doing} pane %{pane} — nothing was typed into it");
         // Watching starts before anything is typed, so no byte the command
         // prints can go past unseen. The replay that comes first is only read
         // for the pane's state — the daemon sends its prompt report last.
         let mut session = self
-            .pane_client()?
-            .observe(pane, SESSION_SIZE)
-            .with_context(|| format!("observing pane %{pane}"))?;
+            .pane_client()
+            .and_then(|panes| Ok(panes.observe(pane, SESSION_SIZE)?))
+            .with_context(|| untyped("observing"))?;
         let mut size = SESSION_SIZE;
         // (integration active, at a prompt), as the daemon last reported them.
         let mut prompt: Option<(bool, bool)> = None;
@@ -396,11 +436,7 @@ impl Backend for RealBackend {
         let _ = session.set_recv_timeout(Some(REPLAY_FIRST_WAIT));
         // A pane that is over always says so before its stream ends. An end
         // without that, or with a complaint, is the stream's own.
-        let cut_off = |e: std::io::Error| {
-            anyhow!(e).context(format!(
-                "reading the state of pane %{pane} — nothing was typed into it"
-            ))
-        };
+        let cut_off = |e: std::io::Error| anyhow!(e).context(untyped("reading the state of"));
         let lost = |e| ExecEnd::StreamLost(format!("{:#}", stream_lost(e, pane)));
         let finish = |session: PaneSession, end, size| -> Result<ExecRun> {
             let _ = session.detach();
@@ -440,13 +476,14 @@ impl Backend for RealBackend {
             _ => return finish(session, ExecEnd::NoIntegration, size),
         }
 
-        if let Err(e) = self.pane_client()?.send_input(pane, &line) {
-            // Hung up on after the line went out and before the answer: it may
-            // have been typed all the same.
-            if hung_up(&e) {
-                return finish(session, lost(e), size);
-            }
-            return Err(anyhow!(e).context(format!("sending input to pane %{pane}")));
+        let sent = self
+            .pane_client()
+            .and_then(|panes| Ok(panes.input(pane, &line)?))
+            .with_context(|| untyped("sending input to"))?;
+        match sent {
+            InputSent::Taken => {}
+            InputSent::Refused(why) => bail!("sending input to pane %{pane}: {why}"),
+            InputSent::Unanswered(e) => return finish(session, lost(e), size),
         }
         let mut transcript = Transcript::new();
         // When a prompt came back with no command started before it: the
@@ -594,16 +631,6 @@ fn what_was_asked_for(segments: Vec<CaptureSegment>, scrollback: bool) -> Vec<Ca
     segments
 }
 
-/// The other end closed the connection on us, rather than answer.
-fn hung_up(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-    )
-}
-
 fn timed_out(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -736,6 +763,23 @@ mod tests {
         // dropped" for every freshly spawned pane.
         assert!(what_was_asked_for(vec![seg(80, b"")], false).is_empty());
         assert!(what_was_asked_for(Vec::new(), true).is_empty());
+    }
+
+    /// One that is past its time can still be between two connections, and the
+    /// next would be nobody's to shut.
+    #[cfg(unix)]
+    #[test]
+    fn an_attempt_that_was_given_up_makes_no_more_connections() {
+        let mut anew = RealBackend::new(None);
+        let attempt: Attempt = Arc::new(Mutex::new(Some(Vec::new())));
+        anew.attempt = Some(attempt.clone());
+        let stream = || Stream::pair().expect("a pair").0;
+        assert!(anew.part_of_the_attempt(stream()).is_ok());
+        assert_eq!(
+            attempt.lock().unwrap().take().map(|open| open.len()),
+            Some(1)
+        );
+        assert!(anew.part_of_the_attempt(stream()).is_err());
     }
 
     #[test]

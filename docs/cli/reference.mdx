@@ -424,7 +424,9 @@ for and never resolved.
 #### When the server restarts during a wait
 
 `wait` connects again and goes on. It gives the server a minute to come back,
-or what is left of `--timeout` if that is less.
+or what is left of `--timeout` if that is less. With `-m`, it goes back to the
+login on that machine that it began with, and gives the link to it the same time
+to come back. A bare host name does not lead to another login meanwhile.
 
 A server that restarted in place has kept the pane, unless it was a native-SSH
 one. A server that was stopped and started has kept none, and the wait ends as
@@ -434,11 +436,12 @@ then.
 If the server does not come back, or there is no telling whether the pane is
 still the same one, `wait` exits 1 with `"status": "unknown"` and an `error`;
 `stale` and the agent's fields are `null` there. The pane may still be running.
-When `--timeout` runs out while the server is away, the object is the same, with
-`"timed_out": true` and exit code 124.
+When `--timeout` runs out before the server has answered again, the object is
+the same, with `"timed_out": true` and exit code 124.
 
-An error that the server itself answers ends the wait at once, and so does a
-server that is not there when the wait begins.
+The wait ends at once if the server refuses to say how the pane stands, if it is
+not there when the wait begins, or if the new one is of another version. Any
+other error while `wait` is connecting counts as the server not being back yet.
 
 ### `tty7 events`
 

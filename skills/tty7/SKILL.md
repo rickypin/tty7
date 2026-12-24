@@ -245,9 +245,10 @@ The whole shape, end to end:
 
 ```bash
 tty7 send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
-tty7 wait "$PANE" --until free --changed --timeout 900
-cat /tmp/t.rc /tmp/t.log
-tty7 pane close "$PANE"
+if tty7 wait "$PANE" --until free --changed --timeout 900; then
+  cat /tmp/t.rc /tmp/t.log
+  tty7 pane close "$PANE"      # only now: closing it ends what still runs there
+fi
 ```
 
 Exit codes are built for this: `0` means a state you asked for was reached,

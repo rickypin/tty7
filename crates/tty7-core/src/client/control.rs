@@ -334,7 +334,8 @@ impl Iterator for ControlEvents<'_> {
     }
 }
 
-fn connect_local_control() -> io::Result<transport::Stream> {
+/// The connection [`ControlClient::connect`] says its hello on.
+pub fn connect_local_control() -> io::Result<transport::Stream> {
     #[cfg(unix)]
     {
         let path = crate::host::server::control_socket_path()?;

@@ -1567,6 +1567,75 @@ fn events_end_with_a_reason_when_their_server_goes(daemon: &Daemon) {
     }
 }
 
+/// Stands between a tty7 and the control socket of the test's server, and
+/// counts how often it is asked for the agent states on each connection. That
+/// is how far a wait has got, which nothing it prints says.
+#[cfg(unix)]
+struct Relay {
+    socket: PathBuf,
+    asked: std::sync::Arc<(std::sync::Mutex<Vec<usize>>, std::sync::Condvar)>,
+}
+
+#[cfg(unix)]
+impl Relay {
+    fn to(daemon: &Daemon) -> Relay {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use tty7_core::daemon::control::{ControlClientMsg, ControlRequest};
+
+        let socket = daemon.dir.path().join("relay.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the relay");
+        let server = daemon.control_endpoint();
+        let asked = <std::sync::Arc<(std::sync::Mutex<Vec<usize>>, std::sync::Condvar)>>::default();
+        let counts = asked.clone();
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                // Not there: the client is hung up on, and tries again.
+                let Ok(mut server) = UnixStream::connect(&server) else {
+                    continue;
+                };
+                let nth = {
+                    let mut asked = counts.0.lock().unwrap();
+                    asked.push(0);
+                    asked.len() - 1
+                };
+                let mut answers = server.try_clone().expect("clone");
+                let mut back = client.try_clone().expect("clone");
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut answers, &mut back);
+                    let _ = back.shutdown(std::net::Shutdown::Both);
+                });
+                let counts = counts.clone();
+                std::thread::spawn(move || {
+                    while let Ok(msg) = ControlClientMsg::read(&mut client) {
+                        if let ControlClientMsg::Request { req, .. } = &msg
+                            && *req == ControlRequest::AgentStates
+                        {
+                            counts.0.lock().unwrap()[nth] += 1;
+                            counts.1.notify_all();
+                        }
+                        if msg.encode(&mut server).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        Relay { socket, asked }
+    }
+
+    fn until(&self, what: &str, enough: impl Fn(&[usize]) -> bool) {
+        let (asked, timeout) = self
+            .asked
+            .1
+            .wait_timeout_while(self.asked.0.lock().unwrap(), SETTLE_WITHIN, |asked| {
+                !enough(asked)
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "{what}: {asked:?}");
+    }
+}
+
 /// The server a wait asks is replaced under it, and the pane is the same one.
 #[cfg(unix)]
 fn a_wait_outlives_a_restart_in_place(daemon: &Daemon) {
@@ -1581,17 +1650,23 @@ fn a_wait_outlives_a_restart_in_place(daemon: &Daemon) {
         "--interval",
         "50",
     ];
-    let mut waiting = start(daemon, &wait);
-    // Nothing outside says how far a wait has got. It has had its first looks
-    // by then; a wait that had not would go on too, and this would prove less.
-    std::thread::sleep(Duration::from_secs(1));
+    let relay = Relay::to(daemon);
+    let waiting = daemon
+        .cli(&wait)
+        .env("TTY7_CONTROL_SOCK", &relay.socket)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run tty7 wait");
+    // Which process is the pane's, it asks before the second time.
+    relay.until("the wait never looked twice", |asked| {
+        asked.first().is_some_and(|times| *times >= 2)
+    });
     tell_the_server(daemon, "restart");
-    // Long enough for it to find the new server, and to fail if it cannot.
-    std::thread::sleep(Duration::from_secs(1));
-    let early = waiting.try_wait().expect("ask after the wait");
-    if early.is_some() {
-        panic!("the wait ended: {:?}", waiting.wait_with_output());
-    }
+    // Only a wait that has found its pane on the new server asks for more.
+    relay.until("the wait never came back", |asked| {
+        asked.iter().skip(1).any(|times| *times > 0)
+    });
     PaneClient::at(daemon.pane_endpoint())
         .kill(pane)
         .expect("the new server has the pane");

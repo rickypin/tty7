@@ -22,7 +22,7 @@ tty7 wait "$PANE" --until waiting,done --changed --timeout 600
 # 4. read what happened
 tty7 capture "$PANE" --plain
 
-# 5. clean up
+# 5. clean up, once it is finished: closing the pane ends the worker
 tty7 pane close "$PANE"
 ```
 

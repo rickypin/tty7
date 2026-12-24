@@ -6,6 +6,7 @@
 //! test is about. It answers on the same two sockets the real one does.
 #![cfg(unix)]
 
+use std::io::Write as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -14,14 +15,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tty7_core::core::cli_agent::{AgentSessionState, AgentStatus};
-use tty7_core::core::machine::{Machine, PaneRecord};
+use tty7_core::core::machine::{Machine, PaneRecord, Workspace};
 use tty7_core::daemon::control::{
     CONTROL_VERSION, ControlClientMsg, ControlHelloOk, ControlReply, ControlRequest,
-    ControlServerMsg, PaneAgentState, ReplyOk, WireError, WireErrorKind,
+    ControlServerMsg, PaneAgentState, ReplyOk, RouteInfo, WireError, WireErrorKind,
 };
 use tty7_core::daemon::protocol::{
-    ClientMsg, DaemonMsg, PROTOCOL_VERSION, PaneProcs, ProcEntry, WinSize,
+    ClientMsg, DaemonMsg, PROTOCOL_VERSION, PaneProcs, ProcEntry, WinSize, read_frame, write_frame,
 };
+use tty7_core::daemon::router::{ROUTE_KIND, RouteAck, RouteChannel, RouteHeader};
 
 const PANE: u64 = 7;
 /// Far longer than anything here takes. A test that gets this far has hung.
@@ -36,6 +38,27 @@ enum Typed {
     StartsAndLetsGo,
     /// The server is gone before it has said it took the line.
     HangsUpFirst,
+    /// The server says that the pane does not take it.
+    IsRefused,
+}
+
+/// What a client gets that asks to observe the pane.
+#[derive(Clone, Copy, PartialEq)]
+enum Observing {
+    Works,
+    /// Hung up on, in place of an answer.
+    IsNotAnswered,
+    /// The answer begins, and then the server is gone, with this said first.
+    IsCutOff(Option<&'static str>),
+}
+
+/// How a request on the control connection is answered.
+#[derive(Clone, Copy, PartialEq)]
+enum Answers {
+    AtOnce,
+    After(Duration),
+    /// A piece at a time, all of which take this long.
+    InPieces(Duration),
 }
 
 /// One run of the server: what it says about [`PANE`].
@@ -52,11 +75,15 @@ struct Image {
     mute: bool,
     /// Answers every `AgentStates` with an error of its own.
     refuses: bool,
-    /// Hangs up on an observer instead of telling it the pane's state, and
-    /// says this first.
-    observers_get: Option<&'static str>,
-    hangs_up_on_observers: bool,
+    answers: Answers,
+    observing: Observing,
     typed: Typed,
+    /// The machine links it holds, by their keys. What is at the other end of
+    /// each is this same server.
+    links: &'static [&'static str],
+    /// Once somebody observes the pane, the way to it over a link is closed:
+    /// with this answer, or none.
+    input_route_fails: Option<Option<&'static str>>,
 }
 
 impl Default for Image {
@@ -69,9 +96,11 @@ impl Default for Image {
             status: Some(AgentStatus::Working),
             mute: false,
             refuses: false,
-            observers_get: None,
-            hangs_up_on_observers: false,
+            answers: Answers::AtOnce,
+            observing: Observing::Works,
             typed: Typed::StartsAndHangsUp,
+            links: &[],
+            input_route_fails: None,
         }
     }
 }
@@ -80,8 +109,14 @@ impl Default for Image {
 struct Seen {
     /// Control connections taken.
     connections: usize,
+    /// Those that got no answer to their hello, and were closed by the CLI.
+    given_up: usize,
     /// `AgentStates` requests, counted before they are answered.
     asked: usize,
+    /// `Routes` requests, likewise.
+    asked_for_links: usize,
+    /// The links that a connection was to go over.
+    routed: Vec<String>,
     typed: Vec<Vec<u8>>,
 }
 
@@ -164,9 +199,22 @@ fn listen(socket: &Path, shared: &Arc<Shared>, serve: fn(UnixStream, &Arc<Shared
                 open.push(stream.try_clone().expect("clone"));
             }
             let shared = shared.clone();
-            std::thread::spawn(move || serve(stream, &shared));
+            let end = stream.try_clone().expect("clone");
+            std::thread::spawn(move || {
+                serve(stream, &shared);
+                // The clones kept of it would hold it open.
+                let _ = end.shutdown(std::net::Shutdown::Both);
+            });
         }
     });
+}
+
+impl Shared {
+    /// Notes something, before it is answered.
+    fn saw(&self, what: impl FnOnce(&mut Seen)) {
+        what(&mut self.seen.lock().unwrap());
+        self.changed.notify_all();
+    }
 }
 
 impl Server {
@@ -214,10 +262,11 @@ fn serve_control(mut stream: UnixStream, shared: &Arc<Shared>) {
     let Ok(ControlClientMsg::Hello(_)) = ControlClientMsg::read(&mut stream) else {
         return;
     };
-    shared.seen.lock().unwrap().connections += 1;
-    shared.changed.notify_all();
-    if shared.image.lock().unwrap().mute {
+    let mute = shared.image.lock().unwrap().mute;
+    shared.saw(|seen| seen.connections += 1);
+    if mute {
         let _ = ControlClientMsg::read(&mut stream);
+        shared.saw(|seen| seen.given_up += 1);
         return;
     }
     let hello = ControlServerMsg::HelloOk(ControlHelloOk {
@@ -235,9 +284,17 @@ fn serve_control(mut stream: UnixStream, shared: &Arc<Shared>) {
     while let Ok(ControlClientMsg::Request { req_id, req }) = ControlClientMsg::read(&mut stream) {
         let image = shared.image.lock().unwrap().clone();
         let reply = match req {
+            ControlRequest::Routes => {
+                shared.saw(|seen| seen.asked_for_links += 1);
+                let link = |key: &&str| RouteInfo {
+                    key: key.to_string(),
+                    kind: "ssh".into(),
+                    connected: true,
+                };
+                ControlReply::Ok(ReplyOk::Routes(image.links.iter().map(link).collect()))
+            }
             ControlRequest::AgentStates => {
-                shared.seen.lock().unwrap().asked += 1;
-                shared.changed.notify_all();
+                shared.saw(|seen| seen.asked += 1);
                 if image.refuses {
                     ControlReply::Err(WireError::new(WireErrorKind::Other, "not today"))
                 } else {
@@ -262,11 +319,16 @@ fn serve_control(mut stream: UnixStream, shared: &Arc<Shared>) {
                 let pane: PaneRecord =
                     serde_json::from_value(serde_json::json!({ "id": PANE, "live": image.live }))
                         .expect("a pane record");
+                let workspace: Workspace =
+                    serde_json::from_value(serde_json::json!({ "name": "here" }))
+                        .expect("a workspace");
                 ControlReply::Ok(ReplyOk::MachineTree(Box::new(Machine {
+                    workspaces: vec![workspace],
                     panes: vec![pane],
                     ..Machine::default()
                 })))
             }
+            ControlRequest::TabCreate { .. } => ControlReply::Ok(ReplyOk::Unit),
             ControlRequest::PaneProcs { .. } => {
                 let mut procs = Vec::new();
                 if let Some((pid, started)) = image.root {
@@ -292,20 +354,57 @@ fn serve_control(mut stream: UnixStream, shared: &Arc<Shared>) {
             }
             other => ControlReply::Err(WireError::new(WireErrorKind::Other, format!("{other:?}"))),
         };
-        if (ControlServerMsg::Response { req_id, reply })
-            .encode(&mut stream)
-            .is_err()
-        {
-            return;
+        let mut answer = Vec::new();
+        ControlServerMsg::Response { req_id, reply }
+            .encode(&mut answer)
+            .expect("an answer");
+        let pieces = match image.answers {
+            Answers::InPieces(_) => 10,
+            _ => 1,
+        };
+        for piece in answer.chunks(answer.len().div_ceil(pieces)) {
+            match image.answers {
+                Answers::AtOnce => {}
+                Answers::After(wait) => std::thread::sleep(wait),
+                Answers::InPieces(all) => std::thread::sleep(all / pieces as u32),
+            }
+            if stream.write_all(piece).is_err() {
+                return;
+            }
         }
     }
 }
 
 fn serve_panes(mut stream: UnixStream, shared: &Arc<Shared>) {
-    while let Ok(msg) = ClientMsg::read(&mut stream) {
+    while let Ok((kind, payload)) = read_frame(&mut stream) {
         let image = shared.image.lock().unwrap().clone();
-        match msg {
+        if kind == ROUTE_KIND {
+            let header = RouteHeader::decode(&payload).expect("where to");
+            shared.saw(|seen| seen.routed.push(header.target.origin_key()));
+            let observed = !shared.observers.lock().unwrap().is_empty();
+            let refusal = match image.input_route_fails {
+                Some(None) if observed => return,
+                Some(why) if observed => why,
+                _ => None,
+            };
+            let ack = RouteAck {
+                ok: refusal.is_none(),
+                link: None,
+                action: None,
+                error: refusal.map(str::to_string),
+            };
+            let ack = serde_json::to_vec(&ack).expect("an ack");
+            let _ = write_frame(&mut stream, ROUTE_KIND, &ack);
+            if header.channel == RouteChannel::Control {
+                return serve_control(stream, shared);
+            }
+            continue;
+        }
+        match ClientMsg::from_frame(kind, payload).expect("a message") {
             ClientMsg::Observe { .. } => {
+                if image.observing == Observing::IsNotAnswered {
+                    return;
+                }
                 let _ = DaemonMsg::Size(WinSize {
                     cols: 80,
                     rows: 24,
@@ -313,11 +412,10 @@ fn serve_panes(mut stream: UnixStream, shared: &Arc<Shared>) {
                     cell_h: 16,
                 })
                 .encode(&mut stream);
-                if let Some(why) = image.observers_get {
-                    let _ = DaemonMsg::Error(why.into()).encode(&mut stream);
-                }
-                if image.hangs_up_on_observers {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                if let Observing::IsCutOff(why) = image.observing {
+                    if let Some(why) = why {
+                        let _ = DaemonMsg::Error(why.into()).encode(&mut stream);
+                    }
                     return;
                 }
                 let observer = stream.try_clone().expect("clone");
@@ -330,8 +428,11 @@ fn serve_panes(mut stream: UnixStream, shared: &Arc<Shared>) {
                 .encode(&mut stream);
             }
             ClientMsg::SendInput { pane_id, bytes } => {
-                shared.seen.lock().unwrap().typed.push(bytes);
-                shared.changed.notify_all();
+                if image.typed == Typed::IsRefused {
+                    let _ = DaemonMsg::Error("not that pane".into()).encode(&mut stream);
+                    return;
+                }
+                shared.saw(|seen| seen.typed.push(bytes));
                 if image.typed == Typed::HangsUpFirst {
                     hang_up(shared);
                     return;
@@ -432,26 +533,66 @@ fn an_exec_whose_line_went_unanswered_says_it_may_be_running() {
     assert!(error.contains("pane %7 may still be running"), "{error}");
 }
 
+/// Up to the moment the line is sent, whatever goes wrong: watching the pane,
+/// and the connection of its own that the line is sent over.
 #[test]
 fn an_exec_cut_off_before_it_typed_says_so() {
-    for (observers_get, why) in [
-        (None, "closed the pane connection"),
-        (Some("the observer fell behind"), "the observer fell behind"),
-    ] {
+    let linked = Image {
+        links: &["me@build:22"],
+        ..Image::default()
+    };
+    let behind = "the observer fell behind";
+    for (image, why) in [
+        (Observing::IsNotAnswered, "closed the connection"),
+        (Observing::IsCutOff(None), "closed the pane connection"),
+        (Observing::IsCutOff(Some(behind)), behind),
+    ]
+    .map(|(observing, why)| {
+        let image = Image {
+            observing,
+            ..linked.clone()
+        };
+        (image, why)
+    })
+    .into_iter()
+    .chain(
+        [(None, ""), (Some("no way there"), "no way there")].map(|(answer, why)| {
+            let image = Image {
+                input_route_fails: Some(answer),
+                ..linked.clone()
+            };
+            (image, why)
+        }),
+    ) {
         let home = Home::new();
-        let server = home.serve(Image {
-            observers_get,
-            hangs_up_on_observers: true,
-            ..Image::default()
-        });
-        let out = home.run(&["exec", "%7", "--json", "--", "make"]);
+        let server = home.serve(image);
+        let out = home.run(&["-m", "build", "exec", "%7", "--json", "--", "make"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(server.shared.seen.lock().unwrap().typed.is_empty());
+        assert!(out.stdout.is_empty(), "{out:?}");
         let said = said(&out);
         assert!(said.contains("nothing was typed"), "{said}");
         assert!(said.contains(why), "{said}");
         assert!(!said.contains("exited"), "{said}");
+        assert!(!said.contains("may still be running"), "{said}");
     }
+}
+
+/// The server's word on the line itself. It is neither lost nor typed, and is
+/// passed on as it is.
+#[test]
+fn an_exec_whose_line_is_refused_says_why() {
+    let home = Home::new();
+    let _server = home.serve(Image {
+        typed: Typed::IsRefused,
+        ..Image::default()
+    });
+    let out = home.run(&["exec", "%7", "--json", "--", "make"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let said = said(&out);
+    assert!(said.contains("not that pane"), "{said}");
+    assert!(!said.contains("may still be running"), "{said}");
 }
 
 /// The goodbye after a command's end is a courtesy. The server not being there
@@ -460,8 +601,10 @@ fn an_exec_cut_off_before_it_typed_says_so() {
 fn a_run_passes_on_the_code_when_nobody_hears_its_goodbye() {
     let home = Home::new();
     let _server = home.serve(Image::default());
-    let out = home.run(&["run", "--json", "--", "true"]);
-    report(&out, 3);
+    // One tells the server to end the pane, the other to keep it.
+    report(&home.run(&["run", "--json", "--", "true"]), 3);
+    let keep = ["run", "--keep", "--ws", "here", "--json", "--", "true"];
+    report(&home.run(&keep), 3);
 }
 
 /// Both ends of `tty7 … 2>&1 | head -1`: what cannot be said is not said, and
@@ -575,6 +718,64 @@ fn a_wait_asks_again_for_the_process_it_was_not_told() {
     });
     let json = report(&ended(wait), 0);
     assert_eq!(json["status"], "done", "{json}");
+}
+
+/// A bare host stands for the login it was found to be at first, also when
+/// after a restart of the server here only another one is linked. The pane of
+/// this id over there is none of ours, and ours still runs.
+#[test]
+fn a_wait_over_a_link_does_not_go_on_with_another_login() {
+    let home = Home::new();
+    let first = home.serve(Image {
+        links: &["alice@build:22"],
+        ..Image::default()
+    });
+    let wait = home.start(&[
+        "-m",
+        "build",
+        "wait",
+        "%7",
+        "--until",
+        "exit",
+        "--json",
+        "--interval",
+        "50",
+    ]);
+    first.asked(KNOWS_THE_PANE);
+    first.stop();
+    let gone = Image {
+        root: None,
+        live: false,
+        status: None,
+        ..Image::default()
+    };
+    let second = home.serve(Image {
+        instance: "two",
+        links: &["bob@build:22"],
+        ..gone.clone()
+    });
+    // By the second time, it has made of the first answer what it makes of it.
+    second.seen("the CLI never asked again", |seen| {
+        seen.asked_for_links >= 2
+    });
+    second.now(|image| {
+        *image = Image {
+            instance: "two",
+            links: &["alice@build:22", "bob@build:22"],
+            ..Image::default()
+        }
+    });
+    second.asked(1);
+    second.now(|image| {
+        *image = Image {
+            links: image.links,
+            ..gone
+        }
+    });
+    let json = report(&ended(wait), 0);
+    assert_eq!(json["status"], "exit", "{json}");
+    let seen = second.shared.seen.lock().unwrap();
+    assert_eq!(seen.routed, ["alice@build:22"]);
 }
 
 /// A server that could not keep its panes gives their ids out anew. The `done`
@@ -710,17 +911,98 @@ fn a_waits_own_timeout_holds_while_the_server_is_away() {
                 ..Image::default()
             })
         });
-        let out = ended(wait);
-        let took = began.elapsed();
-        let json = report(&out, 124);
-        assert_eq!(json["status"], "unknown", "{json}");
-        assert_eq!(json["timed_out"], true, "{json}");
-        assert_eq!(json["matched"], false, "{json}");
-        assert!(json["error"].is_string(), "{json}");
-        assert!(took >= Duration::from_secs(2), "{took:?}");
-        // Not the time a wait gives a server to come back.
-        assert!(took < Duration::from_secs(20), "{took:?}");
+        out_of_time(began, wait);
     }
+}
+
+/// How a wait ends whose `--timeout 2` was up before a server it had lost had
+/// answered again.
+#[track_caller]
+fn out_of_time(began: Instant, wait: Child) {
+    let out = ended(wait);
+    let took = began.elapsed();
+    let json = report(&out, 124);
+    assert_eq!(json["status"], "unknown", "{json}");
+    assert_eq!(json["timed_out"], true, "{json}");
+    assert_eq!(json["matched"], false, "{json}");
+    assert!(json["error"].is_string(), "{json}");
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    // What one attempt or one question may take when there is time for it.
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+/// Nor does a server that is there again get any more time for its answers:
+/// not for what tells whether the pane is the same one, and not for its state.
+#[test]
+fn a_waits_own_timeout_holds_when_the_server_is_slow_to_answer() {
+    let gone = Image {
+        instance: "two",
+        root: None,
+        live: false,
+        status: None,
+        ..Image::default()
+    };
+    let done = Image {
+        status: Some(AgentStatus::Done),
+        ..Image::default()
+    };
+    let slow = [
+        // Longer than any question is waited for otherwise, or all but.
+        Answers::After(Duration::from_secs(7)),
+        // Such an answer is read to its end, and comes too late all the same.
+        Answers::InPieces(Duration::from_millis(2500)),
+    ];
+    std::thread::scope(|scope| {
+        for answers in slow {
+            for image in [&gone, &done] {
+                let image = Image {
+                    answers,
+                    ..image.clone()
+                };
+                scope.spawn(move || {
+                    let home = Home::new();
+                    let first = home.serve(Image::default());
+                    let began = Instant::now();
+                    let wait = home.start(&[
+                        "wait",
+                        "%7",
+                        "--until",
+                        "done,exit",
+                        "--json",
+                        "--interval",
+                        "50",
+                        "--timeout",
+                        "2",
+                    ]);
+                    first.asked(KNOWS_THE_PANE);
+                    first.stop();
+                    let _second = home.serve(image);
+                    out_of_time(began, wait);
+                });
+            }
+        }
+    });
+}
+
+/// A connection that nobody answers on is closed before the next is made. A
+/// wait can lose its server any number of times.
+#[test]
+fn a_wait_lets_go_of_a_server_that_does_not_answer() {
+    let home = Home::new();
+    let first = home.serve(Image::default());
+    let wait = home.start(WAIT);
+    first.asked(KNOWS_THE_PANE);
+    first.stop();
+    let second = home.serve(Image {
+        mute: true,
+        ..Image::default()
+    });
+    second.seen("the CLI never came back", |seen| seen.connections == 1);
+    second.now(|image| image.mute = false);
+    second.seen("the CLI never let go", |seen| seen.given_up == 1);
+    second.now(|image| image.status = Some(AgentStatus::Done));
+    let json = report(&ended(wait), 0);
+    assert_eq!(json["status"], "done", "{json}");
 }
 
 /// An answer is an answer, also when it is an error: asking again would only

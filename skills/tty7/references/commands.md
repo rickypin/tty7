@@ -340,11 +340,11 @@ known of the pane, which may still be running, and `error` or `free_unknown`
 says why.
 
 A server restart or a dropped machine link does not end a wait. It connects
-again and goes on, for up to a minute and within `--timeout`. A restart in place
-keeps the pane, unless it is a native-SSH one; any other restart ends it, and
-the wait answers `exit` even when a new pane has the id by then. If the server
-stays away, or there is no telling whether the pane is the same one: exit 1,
-`"status": "unknown"`, `error`.
+again, with `-m` to the same login as before, and goes on, for up to a minute
+and within `--timeout`. A restart in place keeps the pane, unless it is a
+native-SSH one; any other restart ends it, and the wait answers `exit` even when
+a new pane has the id by then. If the server stays away, or there is no telling
+whether the pane is the same one: exit 1, `"status": "unknown"`, `error`.
 
 Notes that decide whether a loop works:
 

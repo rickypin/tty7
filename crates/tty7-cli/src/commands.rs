@@ -1,7 +1,7 @@
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tty7_core::core::agent_hooks::{HookAgent, HooksState};
 use tty7_core::core::cli_agent::AgentStatus;
 use tty7_core::core::machine::{Axis, Machine, PaneSeed, Workspace};
@@ -376,7 +376,11 @@ fn expand_home(raw: &str) -> Option<std::path::PathBuf> {
 }
 
 fn fetch_machine(backend: &mut dyn Backend) -> Result<Machine> {
-    match backend.control(ControlRequest::MachineGet)? {
+    fetch_machine_by(backend, None)
+}
+
+fn fetch_machine_by(backend: &mut dyn Backend, until: Option<Instant>) -> Result<Machine> {
+    match backend.control_by(ControlRequest::MachineGet, until)? {
         ReplyOk::MachineTree(m) => Ok(*m),
         other => bail!("the server answered MachineGet with {other:?}"),
     }
@@ -1881,8 +1885,6 @@ fn wait_giving(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    use std::time::Instant;
-
     /// How many polls in a row must fail to determine freeness before the wait
     /// calls it structural and stops.
     ///
@@ -1912,28 +1914,36 @@ fn wait_giving(
             .all(|s| matches!(s, WaitState::Free | WaitState::Exit));
     // A server that is not there to begin with is told of at once.
     let mut watch = Watch::new(pane, &args, backend.hello()?.instance);
-    // Since when the server has not answered.
+    let time_is_up = || deadline.is_some_and(|d| Instant::now() >= d);
+    // Until when a server that was lost has to have answered again.
     let mut lost: Option<Instant> = None;
     loop {
-        let look = match watch.look(backend) {
+        let look = match watch.look(backend, lost) {
+            Ok(_) if lost.is_some() && time_is_up() => {
+                let error = anyhow!(
+                    "lost the server while waiting for pane %{pane}, and it answered again only \
+                     when the time was up"
+                );
+                return Ok(unanswered_wait(pane, &error, true));
+            }
             Ok(look) => look,
             Err(e) if !connection_lost(&e) => return Err(e),
             Err(e) => {
-                let since = match lost {
-                    Some(since) => {
-                        // Found again, and lost again before it answered.
-                        std::thread::sleep(REJOIN_EVERY);
-                        since
+                let until = match lost {
+                    // Found again, and lost again before it answered.
+                    Some(until) => {
+                        pause_until(until);
+                        until
                     }
-                    None => *lost.insert(Instant::now()),
+                    None => {
+                        let gives_up = Instant::now() + rejoin_within;
+                        *lost.insert(deadline.map_or(gives_up, |d| d.min(gives_up)))
+                    }
                 };
-                let gives_up = since + rejoin_within;
-                let until = deadline.map_or(gives_up, |d| d.min(gives_up));
                 let Err(error) = watch.rejoin(backend, e, until) else {
                     continue;
                 };
-                let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
-                return Ok(unanswered_wait(pane, &error, timed_out));
+                return Ok(unanswered_wait(pane, &error, time_is_up()));
             }
         };
         lost = None;
@@ -2024,7 +2034,7 @@ fn wait_giving(
             ));
         }
 
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if time_is_up() {
             // 124 = the `timeout(1)` convention: "gave up", distinct from
             // both success and error, so orchestration scripts can branch.
             let mut human = format!("pane %{pane}: still {} — timed out", current.name());
@@ -2175,7 +2185,9 @@ impl<'a> Watch<'a> {
         }
     }
 
-    fn look(&mut self, backend: &mut dyn Backend) -> Result<Look> {
+    /// With `until`, for a server that was lost, no answer is waited for any
+    /// longer than that.
+    fn look(&mut self, backend: &mut dyn Backend, until: Option<Instant>) -> Result<Look> {
         /// How many polls may pass before liveness is re-checked. The agent
         /// snapshot carries no liveness of its own and the daemon keeps a dead
         /// pane in its registry until it is closed, so an agent that died
@@ -2196,10 +2208,11 @@ impl<'a> Watch<'a> {
         // Not on the first look, which is most often the last. Nothing waited
         // for hangs on the answer, so a failure to get it is no failure yet.
         if self.polls > 0 && !self.root_asked {
-            self.root = pane_procs(backend, pane).ok().as_ref().and_then(root_of);
+            let answer = pane_procs(backend, pane, until).ok();
+            self.root = answer.as_ref().and_then(root_of);
             self.root_asked = true;
         }
-        let states = match backend.control(ControlRequest::AgentStates)? {
+        let states = match backend.control_by(ControlRequest::AgentStates, until)? {
             ReplyOk::AgentStates(states) => states,
             other => bail!("the server answered AgentStates with {other:?}"),
         };
@@ -2217,7 +2230,7 @@ impl<'a> Watch<'a> {
             // did) made `--until idle` answer "finished" about a pane that was
             // midway through a build. The machine tree is only fetched on this
             // branch — while an agent is reporting, its state alone answers.
-            None if pane_is_live(backend, pane)? => WaitState::NoAgent,
+            None if pane_is_live(backend, pane, until)? => WaitState::NoAgent,
             None => WaitState::Exit,
         };
 
@@ -2237,7 +2250,7 @@ impl<'a> Watch<'a> {
             && current != WaitState::Exit
             && !args.until.contains(&current)
         {
-            let answer = pane_procs(backend, pane)?;
+            let answer = pane_procs(backend, pane, until)?;
             self.root = self.root.or(root_of(&answer));
             self.root_asked = true;
             match pane_freeness(&answer) {
@@ -2267,7 +2280,7 @@ impl<'a> Watch<'a> {
         if !matched
             && entry.is_some()
             && self.polls.is_multiple_of(LIVENESS_EVERY)
-            && !pane_is_live(backend, pane)?
+            && !pane_is_live(backend, pane, until)?
         {
             current = WaitState::Exit;
             matched = args.until.contains(&current);
@@ -2287,20 +2300,20 @@ impl<'a> Watch<'a> {
         &mut self,
         backend: &mut dyn Backend,
         mut why: anyhow::Error,
-        until: std::time::Instant,
+        until: Instant,
     ) -> Result<()> {
         let pane = self.pane;
         self.root_asked = self.root.is_some();
         loop {
-            let left = until.saturating_duration_since(std::time::Instant::now());
+            let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(why.context(format!(
                     "lost the server while waiting for pane %{pane} (it may still be running), \
-                     and did not reach it again"
+                     and it has not answered since"
                 )));
             }
             match backend.reconnect(left.min(REJOIN_ANSWER)) {
-                Ok(hello) => match self.recognize(backend, hello.instance) {
+                Ok(hello) => match self.recognize(backend, hello.instance, until) {
                     Ok(()) => return Ok(()),
                     Err(e) if !connection_lost(&e) => return Err(e),
                     Err(e) => why = e,
@@ -2314,20 +2327,27 @@ impl<'a> Watch<'a> {
                 }
                 Err(e) => why = e,
             }
-            std::thread::sleep(REJOIN_EVERY.min(left));
+            pause_until(until);
         }
     }
 
     /// Settles whether the pane of our id, on the server just found, is the
     /// one we were waiting for. A server that restarts in place keeps its
     /// panes, and the wait goes on; one that was started afresh does not.
-    fn recognize(&mut self, backend: &mut dyn Backend, instance: String) -> Result<()> {
+    fn recognize(
+        &mut self,
+        backend: &mut dyn Backend,
+        instance: String,
+        until: Instant,
+    ) -> Result<()> {
         // The same run of the server: only the connection to it had broken.
         if instance == self.instance && !instance.is_empty() {
             return Ok(());
         }
-        let same = if pane_is_live(backend, self.pane)? {
-            same_process(self.root, root_of(&pane_procs(backend, self.pane)?))
+        let until = Some(until);
+        let same = if pane_is_live(backend, self.pane, until)? {
+            let now = pane_procs(backend, self.pane, until)?;
+            same_process(self.root, root_of(&now))
         } else {
             Some(false)
         };
@@ -2342,6 +2362,12 @@ impl<'a> Watch<'a> {
         self.instance = instance;
         Ok(())
     }
+}
+
+/// The pause before a lost server is asked for again.
+fn pause_until(until: Instant) {
+    let left = until.saturating_duration_since(Instant::now());
+    std::thread::sleep(REJOIN_EVERY.min(left));
 }
 
 fn root_of(answer: &PaneProcs) -> Option<Root> {
@@ -2381,8 +2407,8 @@ fn connection_lost(e: &anyhow::Error) -> bool {
 /// The pane's processes, asked for over the standing connection. What a wait
 /// puts together out of several answers is then one server's word throughout,
 /// and none of them can keep it past its own time limit.
-fn pane_procs(backend: &mut dyn Backend, pane: u64) -> Result<PaneProcs> {
-    match backend.control(ControlRequest::PaneProcs { pane_id: pane })? {
+fn pane_procs(backend: &mut dyn Backend, pane: u64, until: Option<Instant>) -> Result<PaneProcs> {
+    match backend.control_by(ControlRequest::PaneProcs { pane_id: pane }, until)? {
         ReplyOk::PaneProcs(procs) => Ok(procs),
         other => bail!("the server answered PaneProcs with {other:?}"),
     }
@@ -2519,8 +2545,8 @@ fn pane_freeness(answer: &PaneProcs) -> Freeness {
 
 /// Whether the daemon still has a live pane behind this id. Absent from the
 /// tree counts as dead: a closed pane is as gone as an exited one.
-fn pane_is_live(backend: &mut dyn Backend, pane: u64) -> Result<bool> {
-    Ok(fetch_machine(backend)?
+fn pane_is_live(backend: &mut dyn Backend, pane: u64, until: Option<Instant>) -> Result<bool> {
+    Ok(fetch_machine_by(backend, until)?
         .panes
         .iter()
         .any(|p| p.id == pane && p.live))
@@ -4675,6 +4701,8 @@ mod tests {
         (code, report)
     }
 
+    /// None of what follows here needs this thread to wake up in time: a later
+    /// attempt only makes for fewer.
     #[test]
     fn a_wait_gives_a_lost_server_a_limited_time() {
         let mut backend = mock();
@@ -4682,10 +4710,50 @@ mod tests {
         backend.reconnect_errors.extend((0..100).map(|_| gone()));
         let (code, report) = wait_for_a_lost_server(REJOIN_EVERY * 2, &mut backend);
         assert_eq!(code, 1);
-        assert!(backend.reconnects >= 2, "{}", backend.reconnects);
+        assert!(backend.reconnects <= 2, "{}", backend.reconnects);
         let error = report.json["error"].as_str().unwrap();
         assert!(error.contains("pane %3 (it may still be running)"));
-        assert!(error.contains("no server is listening"), "{error}");
+    }
+
+    #[test]
+    fn a_wait_asks_for_a_lost_server_until_it_is_back() {
+        let mut backend = mock();
+        let lost = std::io::Error::from(ErrorKind::ConnectionReset);
+        backend.control_errors.push_back(lost.into());
+        let gone = || anyhow::anyhow!("no server is listening");
+        backend.reconnect_errors.extend((0..2).map(|_| gone()));
+        let done = agent_state(3, AgentStatus::Done);
+        backend.replies.push_back(ReplyOk::AgentStates(vec![done]));
+        let args = cli(&["tty7", "wait", "%3", "--until", "done"]);
+        let out = execute(args, &Context::default(), &mut backend);
+        let Outcome::Report(report) = out.unwrap() else {
+            panic!("the server was there again");
+        };
+        assert_eq!(report.json["status"], "done");
+        assert_eq!(backend.reconnects, 3);
+    }
+
+    #[test]
+    fn a_process_is_the_same_by_its_id_and_its_start() {
+        let known = Some((41, Some(7)));
+        for (before, now, same) in [
+            (known, known, Some(true)),
+            // The id was given out again.
+            (known, Some((41, Some(8))), Some(false)),
+            (known, Some((42, Some(7))), Some(false)),
+            // Another id is another process, whoever does not say when it began.
+            (known, Some((42, None)), Some(false)),
+            (Some((41, None)), Some((42, Some(7))), Some(false)),
+            // With the same one, it takes both to tell.
+            (known, Some((41, None)), None),
+            (Some((41, None)), known, None),
+            (Some((41, None)), Some((41, None)), None),
+            (known, None, None),
+            (None, known, None),
+            (None, None, None),
+        ] {
+            assert_eq!(same_process(before, now), same, "{before:?}, {now:?}");
+        }
     }
 
     /// One that can be connected to and answers nothing has not come back, and
@@ -4702,7 +4770,7 @@ mod tests {
     #[test]
     fn a_wait_starts_the_time_anew_with_every_loss() {
         thread_local!(static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
-        const WITHIN: Duration = Duration::from_secs(1);
+        const WITHIN: Duration = Duration::from_secs(3);
         let mut backend = mock();
         backend.failing = |_| {
             ASKED.set(ASKED.get() + 1);
@@ -4720,7 +4788,7 @@ mod tests {
             "--until",
             "done",
             "--interval",
-            "1100",
+            "3100",
         ];
         let Some(Command::Wait(args)) = cli(&interval).command else {
             unreachable!()
