@@ -1223,6 +1223,14 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ForwardAdvancedToggle => "Advanced",
         L10nKey::ForwardSimpleToggle => "Simple",
         L10nKey::ForwardRequestFailed => "Could not reach the session — nothing changed.",
+        L10nKey::ForwardAdding => "Adding…",
+        L10nKey::ForwardRemoving => "Removing…",
+        L10nKey::ForwardApplying => "Applying the change…",
+        L10nKey::ForwardUnanswered => {
+            "No answer from the session. If the change still goes through, the list will show it."
+        }
+        L10nKey::ForwardRemoveFailed => "Couldn't remove the forward — {error}",
+        L10nKey::ForwardSetUpFailed => "Couldn't set up the forward — {error}",
         L10nKey::FileTreePlaceholderFileName => "file name",
         L10nKey::FileTreePlaceholderFolderName => "folder name",
         L10nKey::FileTreePlaceholderNewName => "new name",
@@ -2311,6 +2319,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::PaletteTryDifferentSearch => "Try a different search.",
         L10nKey::CompletionListingRemote => "listing remote…",
         L10nKey::CompletionRemoteListingFailed => "remote listing failed — {error}",
+        L10nKey::CompletionListing => "listing…",
+        L10nKey::CompletionDirUnanswered => "{dir} does not answer, so nothing was completed",
+        L10nKey::CompletionUnanswered => "no answer from the disk, so nothing was completed",
         L10nKey::CmdUpdateLocalServer => "Update tty7 server on this computer…",
         L10nKey::CmdUpdateLocalServerSubtitle => "restarts it onto this app's build",
         L10nKey::CmdUpdateRemoteServer => "Update tty7 server on \"{machine}\"…",

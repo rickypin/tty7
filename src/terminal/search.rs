@@ -702,10 +702,11 @@ pub(super) fn url_at(text: &str, col: usize) -> Option<String> {
 
 /// What checking one candidate path came back with.
 ///
-/// The third arm is what makes remote panes work at all. A local pane answers
-/// out of the filesystem in microseconds, but a pane whose paths live on
-/// another machine has to ask that machine, and the answer arrives frames
-/// later — long after the mouse event that wanted it. [`Probe::Unknown`] is
+/// The third arm is what makes remote panes work at all. A pane whose paths
+/// live on another machine has to ask that machine, and the answer arrives
+/// frames later — long after the mouse event that wanted it. This machine's
+/// own disk answers in microseconds, but not one that is a network mount, so
+/// it is asked away from the window's thread too. [`Probe::Unknown`] is
 /// that gap: it means "nobody has asked yet", and the prober is expected to go
 /// ask so the *next* look finds a real answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,8 +720,12 @@ pub(super) enum Probe {
     Unknown,
 }
 
-/// Answers for paths on the machine tty7 itself is running on.
+/// Answers for paths on the machine tty7 itself is running on. On a network
+/// mount this can take for ever, so the window's thread asks through
+/// [`super::local_fs::ask_about`].
 pub(super) fn local_probe(path: &Path, require_file: bool) -> Probe {
+    #[cfg(test)]
+    super::local_fs::dead::wait_out(path);
     if path.is_file() {
         return Probe::Hit { is_dir: false };
     }

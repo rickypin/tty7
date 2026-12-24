@@ -29,7 +29,7 @@ use crate::ui::agent_session_data::{
     AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
     AgentSessionLogRequest,
 };
-use crate::ui::forwards::{ForwardFields, added_forward, rule_of};
+use crate::ui::forwards::{ForwardFields, ForwardRequests, Wanted};
 use crate::ui::host_registry::HostId;
 use crate::ui::i18n::{L10nKey, set_locale, t, t_fmt, t_plural};
 use crate::ui::pane::{CloseOutcome, Dir, Pane, PaneSlot};
@@ -1003,6 +1003,11 @@ pub(crate) struct LoopbackForwardPanelState {
     /// Why the last Add or Save did not take, in the far side's own words.
     /// Cleared the moment the form is closed or the edit is abandoned.
     pub(crate) mf_error: Option<String>,
+    /// The request the last Add or Save made, until it is answered or the form
+    /// is no longer open on it.
+    pub(crate) mf_request: Option<u64>,
+    /// What was asked of the forwards and has no answer yet.
+    pub(crate) requests: ForwardRequests,
     /// Return, on each of the boxes. Held here for the same reason the sftp
     /// form holds its own: a live subscription on a box nothing is showing
     /// would answer Return for a form that is gone.
@@ -1874,6 +1879,8 @@ impl Tty7App {
                 mf_description,
                 mf_editing: None,
                 mf_error: None,
+                mf_request: None,
+                requests: ForwardRequests::default(),
                 mf_subs: Vec::new(),
                 mf_advanced: false,
             },
@@ -4283,9 +4290,21 @@ impl Tty7App {
         }
     }
 
+    /// Asks which forwards there are. The list on screen stays until that is
+    /// answered, and stays as it is when it never is.
     pub(crate) fn refresh_managed_forwards(&mut self, pane_id: u64, cx: &mut Context<Self>) {
-        self.loopback_panel.managed = self.forward_route(pane_id, cx).list();
-        cx.notify();
+        let route = self.forward_route(pane_id, cx);
+        let owner = route.owner_key();
+        let asked_at = self.loopback_panel.requests.landed();
+        cx.spawn(async move |this, cx| {
+            let list = crate::ui::host_ops::off_thread(move || route.try_list()).await;
+            let Some(Some(list)) = list else { return };
+            let _ = this.update(cx, |app, cx| {
+                app.show_forward_list(owner, asked_at, list, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_managed_forward_kind(
@@ -4293,6 +4312,10 @@ impl Tty7App {
         kind: crate::daemon::protocol::SshForwardKind,
         cx: &mut Context<Self>,
     ) {
+        // The rest of the form does not take anything either until then.
+        if self.loopback_panel.mf_request.is_some() {
+            return;
+        }
         self.loopback_panel.mf_kind = kind;
         cx.notify();
     }
@@ -4312,12 +4335,10 @@ impl Tty7App {
         }
     }
 
-    pub(crate) fn add_managed_forward(
-        &mut self,
-        pane_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn add_managed_forward(&mut self, pane_id: u64, cx: &mut Context<Self>) {
+        if self.forward_form_waits() {
+            return;
+        }
         let fields = self.managed_forward_fields(cx);
         let Some(mut rule) = fields.collect() else {
             // Add is disabled while the fields do not make a rule and the form
@@ -4325,131 +4346,32 @@ impl Tty7App {
             // nothing left to explain.
             return;
         };
-        let route = self.forward_route(pane_id, cx);
-        let previous = self.loopback_panel.mf_editing.clone();
+        let replaces = self.loopback_panel.mf_editing.clone();
         // Editing a switched-off rule edits it; it does not switch it on.
-        if let Some(old) = &previous {
+        if let Some(old) = &replaces {
             rule.enabled = old.enabled;
         }
-        // A saved edit is a replace, and the rule being replaced has to come
-        // out first: the ordinary edit keeps the bind port, and the far side
-        // really does bind it, so adding first would collide with the very
-        // rule it is replacing and fail every edit that only renames a rule or
-        // moves its target.
-        if let Some(old) = &previous {
-            let Some(list) = route.remove(old.id) else {
-                // Nothing came back, so what the far side still has is
-                // unknown — most likely the old rule, still listening. Adding
-                // on top of that would collide with it, and putting it back
-                // afterwards would leave two of it. Stop while nothing has
-                // changed.
-                self.loopback_panel.mf_error = Some(t(L10nKey::ForwardRequestFailed).to_string());
-                cx.notify();
-                return;
-            };
-            self.loopback_panel.managed = list;
-        }
-
         // The short form aims at the same number on both ends because that is
         // the address people can predict. When it is already taken here, the
         // useful answer is another port rather than a complaint: somebody who
         // typed one number to forward one port has not been asked to care
         // which local port it lands on, and the row says where it came out.
-        let retry_free_port = !fields.advanced && rule.bind_port != 0;
-        let failure = match self.place_forward(&route, rule.clone()) {
-            PlaceOutcome::Placed => None,
-            // Nobody answered, so nothing was bound and nothing would be bound
-            // by asking again — a second round trip would only spend another
-            // timeout on the way to the same sentence.
-            PlaceOutcome::Unreachable(msg) => Some(msg),
-            PlaceOutcome::Rejected(msg) if !retry_free_port => Some(msg),
-            PlaceOutcome::Rejected(_) => {
-                match self.place_forward(
-                    &route,
-                    crate::daemon::protocol::SshForwardRule {
-                        bind_port: 0,
-                        ..rule.clone()
-                    },
-                ) {
-                    PlaceOutcome::Placed => None,
-                    PlaceOutcome::Rejected(msg) | PlaceOutcome::Unreachable(msg) => Some(msg),
-                }
-            }
+        let any_port = !fields.advanced && rule.bind_port != 0;
+        self.loopback_panel.mf_error = None;
+        // Closing the form does not call its rule back, so this may be out.
+        let owner = self.forward_route(pane_id, cx).owner_key();
+        let wanted = Wanted::Rule {
+            rule,
+            replaces,
+            any_port,
         };
-
-        if let Some(msg) = failure {
-            // Put back what the edit took out, so the worst a failed Save can
-            // do is leave everything exactly as it was — with the form still
-            // open on the rule and the reason underneath it.
-            if let Some(old) = &previous {
-                let before: Vec<u64> = self.loopback_panel.managed.iter().map(|m| m.id).collect();
-                if let Some(list) = route.add(rule_of(old)) {
-                    // The rule comes back under a new id and the form is still
-                    // editing it, so the form has to be pointed at the entry
-                    // that now exists — otherwise the next Save would remove
-                    // an id nobody has and add a second copy of the rule.
-                    if let Some(restored) = added_forward(&before, &list) {
-                        self.loopback_panel.mf_editing = Some(restored.clone());
-                    }
-                    self.loopback_panel.managed = list;
-                }
-            }
-            self.loopback_panel.mf_error = Some(msg);
+        let requests = &self.loopback_panel.requests;
+        if let Some(out) = requests.asks_for(owner, &wanted) {
+            self.loopback_panel.mf_request = Some(out);
             cx.notify();
             return;
         }
-
-        self.loopback_panel.mf_editing = None;
-        self.loopback_panel.mf_error = None;
-        self.loopback_panel.form_pane_id = None;
-        for input in [
-            &self.loopback_panel.mf_bind_port,
-            &self.loopback_panel.mf_target_host,
-            &self.loopback_panel.mf_target_port,
-            &self.loopback_panel.mf_description,
-        ] {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        cx.notify();
-    }
-
-    /// Ask the far side for one rule, and say what became of it.
-    ///
-    /// A rule that could not be started is registered all the same, with the
-    /// reason in its status, so whether the add worked is a question about the
-    /// entry it appended rather than about whether the call returned. The dead
-    /// entry is taken back out — a forward listed as listening on nothing is
-    /// worse than no forward.
-    fn place_forward(
-        &mut self,
-        route: &ForwardRoute,
-        rule: crate::daemon::protocol::SshForwardRule,
-    ) -> PlaceOutcome {
-        use crate::daemon::protocol::ForwardStatus;
-
-        let before: Vec<u64> = self.loopback_panel.managed.iter().map(|m| m.id).collect();
-        // The request never got an answer. An empty list here is not "this
-        // pane has no forwards", it is "nobody said" — assigning it is what
-        // used to blank the panel on a dropped connection.
-        let Some(list) = route.add(rule) else {
-            return PlaceOutcome::Unreachable(t(L10nKey::ForwardRequestFailed).to_string());
-        };
-        // A switched-off rule reports an error status because it binds
-        // nothing, and that is what it was asked to do.
-        let broken = added_forward(&before, &list)
-            .filter(|added| added.enabled)
-            .and_then(|added| match &added.status {
-                ForwardStatus::Error(msg) => Some((added.id, msg.clone())),
-                ForwardStatus::Listening => None,
-            });
-        self.loopback_panel.managed = list;
-        let Some((id, msg)) = broken else {
-            return PlaceOutcome::Placed;
-        };
-        if let Some(list) = route.remove(id) {
-            self.loopback_panel.managed = list;
-        }
-        PlaceOutcome::Rejected(msg)
+        self.loopback_panel.mf_request = Some(self.ask_for_forward(pane_id, wanted, cx));
     }
 
     pub(crate) fn edit_managed_forward(
@@ -4458,6 +4380,10 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.loopback_panel.requests.about(forward.id).is_some() {
+            return;
+        }
+        self.loopback_panel.mf_request = None;
         self.loopback_panel.mf_kind = forward.kind;
         self.loopback_panel.form_pane_id = Some(forward.pane_id);
         self.loopback_panel.mf_error = None;
@@ -4498,6 +4424,7 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.loopback_panel.mf_request = None;
         self.loopback_panel.mf_editing = None;
         self.loopback_panel.mf_error = None;
         for input in [
@@ -4520,30 +4447,24 @@ impl Tty7App {
         forward_id: u64,
         cx: &mut Context<Self>,
     ) {
-        let route = self.forward_route(pane_id, cx);
+        let Some(forward) = self.loopback_panel.forward(forward_id) else {
+            return;
+        };
+        // One that is being switched can still be removed, and nothing else.
+        let asked = self.loopback_panel.requests.about(forward_id);
+        if asked.is_some_and(|r| !matches!(r.wanted, Wanted::Enabled { .. })) {
+            return;
+        }
         // The port watch would otherwise put a deleted forward to a port that
         // is still listening straight back.
-        if let Some(port) = self
-            .loopback_panel
-            .managed
-            .iter()
-            .find(|m| m.id == forward_id)
-            .filter(|m| crate::ui::right_panel::targets_loopback_port(m, m.target_port))
-            .map(|m| m.target_port)
-        {
+        if crate::ui::right_panel::targets_loopback_port(&forward, forward.target_port) {
             self.right_panel
                 .auto_dismissed
-                .entry(route.owner_key())
+                .entry(self.forward_route(pane_id, cx).owner_key())
                 .or_default()
-                .insert(port);
+                .insert(forward.target_port);
         }
-        // Only what the far side actually answered with. A request that never
-        // got a reply knows nothing about the remaining forwards, and writing
-        // its empty list into the panel would blank a list that is still there.
-        if let Some(list) = route.remove(forward_id) {
-            self.loopback_panel.managed = list;
-        }
-        cx.notify();
+        self.ask_for_forward(pane_id, Wanted::Gone(forward), cx);
     }
 
     /// Switch one forward on or off, and carry the choice into the saved host
@@ -4554,54 +4475,35 @@ impl Tty7App {
         pane_id: u64,
         forward_id: u64,
         enabled: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let route = self.forward_route(pane_id, cx);
-        let forward = self
-            .loopback_panel
-            .managed
-            .iter()
-            .find(|m| m.id == forward_id)
-            .cloned();
-        match route.set_enabled(forward_id, enabled) {
-            Ok(list) => {
-                self.loopback_panel.managed = list;
-                if let Some(forward) = forward {
-                    self.remember_forward_enabled(pane_id, &forward, enabled, window, cx);
-                }
-            }
-            Err(e) => {
-                window.push_notification(
-                    crate::ui::host_ops::failure(
-                        t_fmt(L10nKey::ForwardSwitchFailed, &[("error", &e.to_string())]),
-                        &e,
-                    ),
-                    cx,
-                );
-                // The refusal changed nothing, but the panel may be behind
-                // whatever did change — ask rather than guess.
-                self.loopback_panel.managed = route.list();
-            }
+        if self.loopback_panel.requests.about(forward_id).is_some() {
+            return;
         }
-        cx.notify();
+        let Some(forward) = self.loopback_panel.forward(forward_id) else {
+            return;
+        };
+        // Looked up now: the pane may be gone by the time there is an answer.
+        let profile = self
+            .pane_of_panel(pane_id, cx)
+            .and_then(|leaf| leaf.read(cx).ssh_spec()?.profile_id)
+            .and_then(|id| uuid::Uuid::parse_str(&id).ok());
+        let wanted = Wanted::Enabled {
+            forward,
+            on: enabled,
+            profile,
+        };
+        self.ask_for_forward(pane_id, wanted, cx);
     }
 
-    fn remember_forward_enabled(
+    pub(crate) fn remember_forward_enabled(
         &mut self,
-        pane_id: u64,
+        profile_id: uuid::Uuid,
         forward: &crate::daemon::protocol::ManagedForward,
         enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let profile_id = self
-            .pane_of_panel(pane_id, cx)
-            .and_then(|leaf| leaf.read(cx).ssh_spec()?.profile_id)
-            .and_then(|id| uuid::Uuid::parse_str(&id).ok());
-        let Some(profile_id) = profile_id else {
-            return;
-        };
         let saved = cx
             .global::<Config>()
             .ssh_profiles
@@ -4689,12 +4591,12 @@ impl Tty7App {
                 cx.subscribe_in(
                     input,
                     window,
-                    move |this, _input, ev: &InputEvent, window, cx| {
+                    move |this, _input, ev: &InputEvent, _window, cx| {
                         if let InputEvent::PressEnter { .. } = ev {
                             // A no-op when the fields do not make a rule yet:
                             // `add_managed_forward` already guards on that and
                             // the form already says what is missing.
-                            this.add_managed_forward(pane_id, window, cx);
+                            this.add_managed_forward(pane_id, cx);
                         }
                     },
                 )
@@ -10399,17 +10301,6 @@ pub(crate) struct ForwardRoute {
     workspace: Option<crate::terminal::PaneWorkspace>,
 }
 
-/// What came of asking the far side to put one forward up.
-enum PlaceOutcome {
-    Placed,
-    /// The far side answered and the rule could not be started — a bind that
-    /// collided, a port this process may not have. Another bind port might.
-    Rejected(String),
-    /// Nobody answered. Nothing was bound, and nothing about the rule is what
-    /// went wrong.
-    Unreachable(String),
-}
-
 /// Who a set of forwards belongs to on the far side.
 ///
 /// A workspace's forwards outlive any one of its panes and are shared between
@@ -10447,34 +10338,6 @@ impl ForwardRoute {
         )
     }
 
-    /// The list a forward request answered with, or `None` when it did not
-    /// answer at all.
-    ///
-    /// The two are not the same and the panel has to be able to tell them
-    /// apart: an empty list is a pane with no forwards left, while a request
-    /// that failed says nothing about what the far side still has. Reporting
-    /// the second as the first is what blanked the panel whenever the daemon
-    /// was briefly unreachable.
-    fn forwards(
-        reply: anyhow::Result<crate::daemon::protocol::DaemonMsg>,
-    ) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
-        match reply {
-            Ok(crate::daemon::protocol::DaemonMsg::ForwardList(list)) => Some(list),
-            Ok(other) => {
-                log::warn!("unexpected reply to a workspace forward request: {other:?}");
-                None
-            }
-            Err(e) => {
-                log::warn!("a workspace forward request failed: {e}");
-                None
-            }
-        }
-    }
-
-    pub(crate) fn list(&self) -> Vec<crate::daemon::protocol::ManagedForward> {
-        self.try_list().unwrap_or_default()
-    }
-
     /// The forwards, or `None` when the far side did not answer — which says
     /// nothing about what it still has.
     pub(crate) fn try_list(&self) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
@@ -10482,19 +10345,21 @@ impl ForwardRoute {
         else {
             return crate::terminal::RemoteTerminal::try_list_forwards(self.pane_id);
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
+            .inspect_err(|e| log::warn!("a workspace forward request failed: {e}"))
+            .ok()
     }
 
     pub(crate) fn add(
         &self,
         rule: crate::daemon::protocol::SshForwardRule,
-    ) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
+    ) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
         let Some(req) = self
             .workspace_op(crate::daemon::protocol::WorkspaceOp::AddForward { rule: rule.clone() })
         else {
             return crate::terminal::RemoteTerminal::add_forward(self.pane_id, rule);
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
 
     pub(crate) fn teardown(&self) -> Vec<crate::daemon::protocol::ManagedForward> {
@@ -10502,7 +10367,7 @@ impl ForwardRoute {
         else {
             return Vec::new();
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req)).unwrap_or_default()
+        crate::terminal::RemoteTerminal::on_workspace_forwards(req)
     }
 
     /// The local port that reaches `remote_host:remote_port` over this route,
@@ -10553,24 +10418,19 @@ impl ForwardRoute {
                 enabled,
             );
         };
-        match crate::terminal::RemoteTerminal::on_workspace(req)? {
-            crate::daemon::protocol::DaemonMsg::ForwardList(list) => Ok(list),
-            other => Err(anyhow::anyhow!(
-                "unexpected reply to SetForwardEnabled: {other:?}"
-            )),
-        }
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
 
     pub(crate) fn remove(
         &self,
         forward_id: u64,
-    ) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
+    ) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
         let Some(req) =
             self.workspace_op(crate::daemon::protocol::WorkspaceOp::RemoveForward { forward_id })
         else {
             return crate::terminal::RemoteTerminal::remove_forward(self.pane_id, forward_id);
         };
-        Self::forwards(crate::terminal::RemoteTerminal::on_workspace(req))
+        crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
 }
 
@@ -14499,7 +14359,7 @@ mod broken_servers_file_forward_tests {
             app.update_in(&mut vcx, |app, window, cx| {
                 use gpui_component::WindowExt as _;
                 cx.global_mut::<Config>().servers_error = error;
-                app.remember_forward_enabled(1, &forward, false, window, cx);
+                app.remember_forward_enabled(id, &forward, false, window, cx);
                 let saved = &cx.global::<Config>().ssh_profiles[0].forwards[0];
                 assert_eq!(saved.enabled, enabled);
                 assert_eq!(window.notifications(cx).len(), toasts);
@@ -16977,6 +16837,16 @@ mod managed_forward_gpui_tests {
         }
     }
 
+    /// Waits until nothing that was asked for is still under way.
+    fn wait_for_the_answer(app: &gpui::Entity<super::Tty7App>, vcx: &mut gpui::VisualTestContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.read_with(vcx, |app, _| app.loopback_panel.mf_request.is_some()) {
+            assert!(std::time::Instant::now() < deadline, "no answer");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            vcx.run_until_parked();
+        }
+    }
+
     /// The form had no keyboard contract at all: no Return, no Escape, and it
     /// opened cold, with the caret still in the terminal behind it. Every
     /// sibling form in the app has all three.
@@ -17047,8 +16917,11 @@ mod managed_forward_gpui_tests {
                 input.update(cx, |input, cx| input.set_value(value, window, cx));
             }
 
-            app.add_managed_forward(1, window, cx);
+            app.add_managed_forward(1, cx);
+        });
+        wait_for_the_answer(&app, &mut vcx);
 
+        app.update(&mut vcx, |app, _| {
             assert_eq!(
                 app.loopback_panel.managed.len(),
                 1,
@@ -17084,8 +16957,11 @@ mod managed_forward_gpui_tests {
                 input.update(cx, |input, cx| input.set_value(value, window, cx));
             }
 
-            app.add_managed_forward(1, window, cx);
+            app.add_managed_forward(1, cx);
+        });
+        wait_for_the_answer(&app, &mut vcx);
 
+        app.update(&mut vcx, |app, _| {
             assert_eq!(
                 app.loopback_panel.managed,
                 vec![listening(1)],

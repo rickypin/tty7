@@ -38,6 +38,18 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(test)]
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long whoever wants a remote forward, or wants one gone, waits for the
+/// server's answer. One round trip on a healthy link. On one that has just
+/// died the answer never comes, and the keepalive, which would end the wait,
+/// takes most of a minute or is switched off.
+///
+/// Below what a window gives the daemon for a request about forwards, so that
+/// the reason reaches it.
+#[cfg(not(test))]
+const FORWARD_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const FORWARD_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub type SharedConnection = Arc<Mutex<Weak<SshConnection>>>;
 
 pub enum ChannelCmd {
@@ -505,6 +517,30 @@ impl SshConnection {
             .and_then(|slot| slot.as_ref().map(|proved| proved.binary.clone()))
     }
 
+    /// Asks the server for something on a task of its own, which outlives a
+    /// caller that stops waiting. As with [`open_tunnel`](Self::open_tunnel),
+    /// it does not hold the connection up: when nobody else is left on it,
+    /// both go.
+    fn ask_apart(
+        &self,
+        ask: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut in_use = self.in_use.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = ask => {}
+                () = async { while in_use.changed().await.is_ok() {} } => {}
+            }
+        })
+    }
+
+    /// The port the server forwards, or why it does not. No answer within
+    /// [`FORWARD_ANSWER_TIMEOUT`] is a no.
+    ///
+    /// A yes that comes after that, or when the caller has gone, would leave
+    /// the server forwarding a port nobody here knows of. It is taken back.
+    /// Until then the port cannot be asked for again, and whoever comes in by
+    /// it is turned away.
     pub async fn add_remote_forward(
         &self,
         bind_host: &str,
@@ -512,35 +548,71 @@ impl SshConnection {
         target_host: &str,
         target_port: u16,
     ) -> Result<u16, String> {
-        if !self
-            .remote_forwards
-            .register(bind_host, bind_port, target_host, target_port)
-        {
+        let Some(asker) =
+            self.remote_forwards
+                .register(bind_host, bind_port, target_host, target_port)
+        else {
             return Err(format!(
-                "remote forward {bind_host}:{bind_port} already exists on this connection"
+                "{bind_host}:{bind_port} is already forwarded on this connection, \
+                 or the server has yet to answer an earlier request for it"
             ));
-        }
-        let requested = self
-            .handle
-            .tcpip_forward(bind_host.to_string(), u32::from(bind_port))
-            .await;
-        match requested {
-            Ok(assigned) => {
-                let real = if bind_port == 0 {
-                    assigned as u16
-                } else {
-                    bind_port
-                };
-                if real != bind_port {
-                    self.remote_forwards.rekey(bind_host, bind_port, real);
+        };
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let handle = Arc::clone(&self.handle);
+        let forwards = self.remote_forwards.clone();
+        let host = bind_host.to_string();
+        self.ask_apart(async move {
+            let requested = handle.tcpip_forward(host.clone(), u32::from(bind_port));
+            let real = match requested.await {
+                Ok(assigned) if bind_port == 0 => assigned as u16,
+                Ok(_) => bind_port,
+                Err(e) => {
+                    forwards.unregister(&host, bind_port);
+                    let _ = answer.send(Err(e.to_string()));
+                    return;
                 }
-                Ok(real)
+            };
+            if real != bind_port {
+                forwards.rekey(&host, bind_port, real);
             }
-            Err(e) => {
-                self.remote_forwards.unregister(bind_host, bind_port);
-                Err(format!("{e}"))
+            // Being sent is not being taken: the caller can go in between.
+            let (take, taken) = tokio::sync::oneshot::channel::<()>();
+            let _ = answer.send(Ok((real, take)));
+            if taken.await.is_err() {
+                let _ = handle
+                    .cancel_tcpip_forward(host.clone(), u32::from(real))
+                    .await;
+                forwards.unregister(&host, real);
             }
-        }
+        });
+        let (real, take) = tokio::time::timeout(FORWARD_ANSWER_TIMEOUT, answered)
+            .await
+            .map_err(|_| "the server did not answer in time".to_string())?
+            .map_err(|_| "the SSH connection is gone".to_string())??;
+        asker.told();
+        let _ = take.send(());
+        Ok(real)
+    }
+
+    /// [`cancel_remote_forward`](Self::cancel_remote_forward) for a caller that
+    /// is itself waited for: it returns within [`FORWARD_ANSWER_TIMEOUT`]. The
+    /// server is told all the same, whenever it listens again.
+    pub async fn withdraw_remote_forward(&self, bind_host: &str, bind_port: u16) {
+        self.remote_forwards.unregister(bind_host, bind_port);
+        let handle = Arc::clone(&self.handle);
+        let host = bind_host.to_string();
+        let told = self.ask_apart(async move {
+            let _ = handle
+                .cancel_tcpip_forward(host, u32::from(bind_port))
+                .await;
+        });
+        let _ = tokio::time::timeout(FORWARD_ANSWER_TIMEOUT, told).await;
+    }
+
+    /// The ports the server forwards, or was asked to.
+    #[cfg(test)]
+    pub(super) fn forwards_of_the_server(&self) -> &RemoteForwardTable {
+        &self.remote_forwards
     }
 
     pub async fn cancel_remote_forward(&self, bind_host: &str, bind_port: u16) {

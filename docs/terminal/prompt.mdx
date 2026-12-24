@@ -42,6 +42,13 @@ build up first, and it carries across sessions and reboots.
 When tty7 has nothing useful to offer, the <kbd>⇥</kbd> falls through to your
 shell's own completion, so a carefully configured zsh setup is not lost.
 
+A directory that takes its time, on a network mount for one, puts *listing…* in
+the corner of the pane, and the completion goes in when the listing is there,
+unless you have typed on. If there is no answer within ten seconds, tty7 says
+so, with the directory it was waiting for if it knows which, and leaves the
+line as it is. A directory on your PATH is left out after two, so that the
+other commands are still offered.
+
 To hand <kbd>⇥</kbd> back to the shell entirely, turn off **Settings → Terminal →
 Prompt & command history → Tab completion** (`tab_completion` in `config.json`).
 

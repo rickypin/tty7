@@ -7,7 +7,7 @@
 
 use super::test_window::harness;
 use super::unplaced_pane_gpui_tests::FakeDaemon;
-use super::{SpawnWhere, Tab, Tty7App, tab_to_session};
+use super::{ForwardOwnerKey, SpawnWhere, Tab, Tty7App, tab_to_session};
 use crate::core::config::Config;
 use crate::core::session::{
     RemoteRef, RemoteTarget, SessionPane, SshPane, WindowView, WindowViews, WorkspaceId,
@@ -18,6 +18,7 @@ use crate::daemon::protocol::{
     DaemonMsg, ForwardStatus, ManagedForward, NativeSshSpec, RemoteContext, RemoteKind, SshPhase,
 };
 use crate::terminal::view::TerminalView;
+use crate::ui::forwards::Wanted;
 use crate::ui::host_registry::HostId;
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::pending_pane::PendingState;
@@ -325,6 +326,23 @@ fn split_and_ssh_tab(store: &MachineStore, ws: WorkspaceId) {
         .unwrap();
     let first = store.workspace(ws).unwrap().tabs[0].id;
     store.workspace_set_active_tab(ws, first, None).unwrap();
+}
+
+/// The first forward of `pane`, by this rule.
+fn forward_of(pane: u64, rule: &ForwardRule) -> ManagedForward {
+    let live = crate::ui::ssh_connect::map_forward(rule);
+    ManagedForward {
+        id: 1,
+        pane_id: pane,
+        kind: live.kind,
+        bind_host: live.bind_host,
+        bind_port: live.bind_port,
+        target_host: live.target_host,
+        target_port: live.target_port,
+        description: None,
+        status: ForwardStatus::Listening,
+        enabled: true,
+    }
 }
 
 fn split(store: &MachineStore, ws: WorkspaceId) {
@@ -989,24 +1007,13 @@ fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestApp
     let (app, mut vcx) = harness(cx);
     let mut rule = ForwardRule::default();
     rule.bind.port = 8080;
-    let live = crate::ui::ssh_connect::map_forward(&rule);
-    let forward = ManagedForward {
-        id: 1,
-        pane_id: 5,
-        kind: live.kind,
-        bind_host: live.bind_host,
-        bind_port: live.bind_port,
-        target_host: live.target_host,
-        target_port: live.target_port,
-        description: None,
-        status: ForwardStatus::Listening,
-        enabled: true,
-    };
+    let forward = forward_of(5, &rule);
     let mut mine = SshProfile::new("mine");
     mine.forwards = vec![rule];
     let id = mine.id;
+    let workspace = WorkspaceId::new();
     let remote = crate::terminal::PaneWorkspace {
-        workspace: WorkspaceId::new(),
+        workspace,
         target: RemoteTarget::direct("me", "dev.example.com", 22),
         spec: Ok(spec("dev.example.com")),
         label: None,
@@ -1023,18 +1030,28 @@ fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestApp
         }
         (a, b)
     });
-    app.update_in(&mut vcx, |app, window, cx| {
-        let saved = |cx: &gpui::App| cx.global::<Config>().ssh_profiles[0].forwards[0].enabled;
-
+    app.update(&mut vcx, |app, cx| {
+        let mut switched = |app: &mut Tty7App| {
+            app.loopback_panel.managed = vec![forward.clone()];
+            app.set_managed_forward_enabled(5, 1, false, cx);
+            let of = app.forward_route(5, cx).owner_key();
+            assert!(app.loopback_panel.requests.any_out(of), "asked of its own");
+            match &app.loopback_panel.requests.about(1).unwrap().wanted {
+                Wanted::Enabled { profile, .. } => (of, *profile),
+                other => panic!("{other:?}"),
+            }
+        };
         app.active = 0;
-        assert!(app.forward_route(5, cx).workspace.is_some());
-        app.remember_forward_enabled(5, &forward, false, window, cx);
-        assert!(saved(cx), "the machine's pane is on no host saved here");
+        let of_the_machine = ForwardOwnerKey::Workspace(workspace);
+        assert_eq!(
+            switched(app),
+            (of_the_machine, None),
+            "on no host saved here"
+        );
 
         app.active = 1;
-        assert!(app.forward_route(5, cx).workspace.is_none());
-        app.remember_forward_enabled(5, &forward, false, window, cx);
-        assert!(!saved(cx));
+        app.loopback_panel.requests = Default::default();
+        assert_eq!(switched(app), (ForwardOwnerKey::Pane(5), Some(id)));
     });
 }
 
