@@ -2108,6 +2108,15 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ConfigUnreadableReload => {
             "config.json を読み込めませんでした。実行中の設定を保持し、ファイルもそのままです。権限か内容を直せば自動で再読み込みされます。それまでに設定を保存すると上書きされます"
         }
+        L10nKey::ServersBrokenStartup => {
+            "{path} を読み込めませんでした: {error}。直すまで、保存済みの SSH ホストは表示されません。tty7 はこのファイルを変更せず、直れば自動で再読み込みします"
+        }
+        L10nKey::ServersBrokenReload => {
+            "{path} を読み込めませんでした: {error}。読み込み済みの SSH ホストを保持し、ファイルはそのままです。直せば自動で再読み込みされます。それまでホストは変更できませんが、ほかの設定は通常どおり保存されます"
+        }
+        L10nKey::ServersBrokenNoChange => {
+            "{path} が壊れているため、保存済みの SSH ホストを変更できません: {error}。ファイルを直せば自動で再読み込みされます"
+        }
         L10nKey::AppWorktreeRemoveDetailDirty => {
             "閉じたタブの {path} にあるワークツリーには未コミットの変更があります。削除前に refs/tty7/trash の下の ref へ保存します"
         }

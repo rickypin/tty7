@@ -204,8 +204,11 @@ angle brackets, and a tab:
 The saved hosts are not in `config.json`: they live in `servers.json` in the
 same directory, so `config.json` can be synced between machines without taking
 your list of servers along. The file is written with mode `0600` and read as
-forgivingly as `config.json`; if it cannot be parsed, tty7 keeps a copy at
-`servers.json.corrupt` and saves nothing until it is repaired.
+forgivingly as `config.json`. If it cannot be parsed, tty7 names the line that
+is wrong, keeps a copy at `servers.json.corrupt`, and leaves the file as it is.
+The hosts it had loaded by then stay, but no host can be added, changed or
+removed until the file is repaired; tty7 then reloads it. Other settings are
+saved all the same.
 
 | Key | Type | Default | |
 |---|---|---|---|
