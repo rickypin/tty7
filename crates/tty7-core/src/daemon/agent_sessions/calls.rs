@@ -156,12 +156,10 @@ impl OpenCalls {
         };
         let over = self.open.remove(at);
         // Of two that do the same, this can be the one that the request of the
-        // other was about.
-        if over.request.is_none() {
-            for call in &mut self.open {
-                if call.does(&over.tool, &over.summary) {
-                    call.request = None;
-                }
+        // other was about, also where both ask.
+        for call in &mut self.open {
+            if call.does(&over.tool, &over.summary) {
+                call.request = None;
             }
         }
     }

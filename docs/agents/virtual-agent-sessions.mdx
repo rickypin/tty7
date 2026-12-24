@@ -871,7 +871,7 @@ tool and summary. While a request is open, a report of a call does this:
 | Report | Effect on the request |
 |---|---|
 | The end of the call that asked | Over. |
-| The end of another call | None. If that one has the same tool and summary, the request is over: it can be the one that asked. |
+| The end of another call | None. If that one has the same tool and summary, the request is over: it can be the one that asked. Where both ask, both requests are. |
 | The start of a call, at most 3 seconds after the last request | None: it can have been made together with the one that asks. |
 | The start of a call later than that | Over: an agent makes its next calls when it has the results of the ones before. |
 | A call without an id, or the end of one whose start was not reported | Over. |
@@ -892,6 +892,10 @@ one is shown again, with its `since_ms` and without another log entry; the windo
 tells of it as of a new one. A request that is not held, because its time is up
 or because a subagent of Codex asked, is not shown again: the agent asks in its own
 window. Both are never on the page at once.
+
+The daemon holds four requests of a session at most, and 32 of all sessions. When
+one more comes, it lets go of the first that it holds of that session, which the
+agent then asks about in its own window only.
 
 An answer is for the request that it names and for no other. As the next request
 comes up where the last one was, the daemon refuses an answer within a second of

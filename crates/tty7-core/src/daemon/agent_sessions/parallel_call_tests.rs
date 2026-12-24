@@ -393,8 +393,17 @@ fn an_answer_to_the_earlier_request_is_for_that_one_alone() {
     agent.apply(&later);
     agent.decide("ask-a", ALLOW).unwrap();
     agent.shows("ask-b");
+    agent.later(10);
     agent.holds(&later).expect("the later request is held");
     agent.can_be_answered("ask-b");
+    // It was there to be clicked on when the first was answered.
+    agent.later(200);
+    assert!(matches!(
+        agent.decide("ask-b", ALLOW),
+        Err(AgentSessionError::InvalidInput(_))
+    ));
+    agent.later(1_000);
+    agent.decide("ask-b", ALLOW).unwrap();
 }
 
 /// The other request comes up where the one was that is answered, and what is
@@ -468,6 +477,41 @@ fn requests_that_read_the_same_are_two() {
     agent.decide("ask-2", DENY).unwrap();
     assert_eq!((told(&first), told(&second)), (None, Some(Some(DENY))));
     agent.can_be_answered("ask-1");
+
+    // One of the two calls is over, and it could have been either that asked
+    // what is left.
+    for over in [A, Call("toolu_twin", A.1, A.2)] {
+        let agent = Subagent::with(&[A, Call("toolu_twin", A.1, A.2)]);
+        let waits = [agent.asks("ask-1", A), agent.asks("ask-2", A)];
+        agent.ends(over);
+        agent.works();
+        assert_eq!(waits.each_ref().map(told), [Some(None); 2]);
+    }
+}
+
+/// More hooks than the daemon lets wait. The page shows the last request, so
+/// that one has to be among those it can answer.
+#[test]
+fn the_first_of_too_many_requests_is_left_to_the_agent() {
+    let agent = Subagent::new();
+    let ids = ["ask-0", "ask-1", "ask-2", "ask-3", "ask-4"];
+    let files = ["0.rs", "1.rs", "2.rs", "3.rs", "4.rs"];
+    for file in files {
+        agent.starts(Call(file, "Edit", file));
+    }
+    let mut waits = Vec::new();
+    for (id, file) in ids.into_iter().zip(files) {
+        waits.push(agent.asks(id, Call(file, "Edit", file)));
+        agent.later(10);
+    }
+    assert_eq!(told(&waits[0]), Some(None));
+    for n in (1..5).rev() {
+        assert_eq!(told(&waits[n]), None, "{n}");
+        agent.can_be_answered(ids[n]);
+        agent.later(2_000);
+        agent.decide(ids[n], ALLOW).unwrap();
+    }
+    agent.works();
 }
 
 /// A request about a call whose start did not get here is another one all the

@@ -2512,19 +2512,27 @@ impl AgentSessionRegistry {
         {
             return None;
         }
-        let per_session = inner
-            .pending_decisions
-            .values()
-            .filter(|pending| pending.session_id == session_id)
-            .count();
-        if per_session >= self.decision_limits.max_per_session
+        let own = || {
+            let all = inner.pending_decisions.values();
+            all.filter(|pending| pending.session_id == session_id)
+        };
+        if own().count() >= self.decision_limits.max_per_session
             || inner.pending_decisions.len() >= self.decision_limits.max_per_daemon
         {
-            log::debug!(
-                "agent decision {} refused: pending limit reached",
-                request_id
-            );
-            return None;
+            // The page shows this one, and none that was asked before it could
+            // be answered there in the meantime. So the first of those is left
+            // to the agent, which asks in its own window.
+            let first = own().min_by_key(|pending| pending.created_at_ms);
+            let Some(first) = first.map(|pending| pending.request_id.clone()) else {
+                log::debug!(
+                    "agent decision {} refused: pending limit reached",
+                    request_id
+                );
+                return None;
+            };
+            if let Some(first) = inner.pending_decisions.remove(&first) {
+                first.slot.resolve(None);
+            }
         }
         // Whoever read the page since the session began to wait has not been
         // told what it waits for: a new revision has them read it again.
@@ -2698,21 +2706,24 @@ impl AgentSessionRegistry {
                     "decision request belongs to another session",
                 ));
             }
-            let (kind, since) = (pending.kind, pending.created_at_ms);
+            let kind = pending.kind;
             let Some(mut summary) = self.store.agent_session(id) else {
                 if let Some(pending) = inner.pending_decisions.remove(request_id) {
                     pending.slot.resolve(None);
                 }
                 return Err(AgentSessionError::not_found());
             };
-            if !request_is_open(&inner.calls, &summary, request_id, kind) {
+            // Not since its hook waits for the answer: it is on the page before.
+            let since = find_request(&inner.calls, &summary, request_id, kind)
+                .map(|request| request.since_ms);
+            let Some(since) = since else {
                 if let Some(pending) = inner.pending_decisions.remove(request_id) {
                     pending.slot.resolve(None);
                 }
                 return Err(AgentSessionError::NotFound(
                     "decision request is no longer pending".to_string(),
                 ));
-            }
+            };
             let calls = inner.calls.get(&id);
             if calls.is_some_and(|calls| calls.just_answered_another(since, now)) {
                 return Err(AgentSessionError::invalid(
@@ -2962,21 +2973,31 @@ fn summary_waiting_matches(
         })
 }
 
-/// Whether the user can still answer a request: the one the row shows, or one
-/// that was asked before it and that a call still waits for.
+/// A request that the user can still answer: the one the row shows, or one that
+/// was asked before it and that a call still waits for.
+fn find_request<'a>(
+    calls: &'a HashMap<AgentSessionId, OpenCalls>,
+    summary: &'a AgentSessionSummary,
+    request_id: &str,
+    kind: WaitingKind,
+) -> Option<&'a WaitingSummary> {
+    if summary_waiting_matches(summary, request_id, kind) {
+        return summary.waiting.as_ref();
+    }
+    if !is_active(summary.phase) || summary.waiting.is_none() {
+        return None;
+    }
+    let request = calls.get(&summary.id)?.request(request_id)?;
+    (request.kind == kind).then_some(request)
+}
+
 fn request_is_open(
     calls: &HashMap<AgentSessionId, OpenCalls>,
     summary: &AgentSessionSummary,
     request_id: &str,
     kind: WaitingKind,
 ) -> bool {
-    summary_waiting_matches(summary, request_id, kind)
-        || is_active(summary.phase)
-            && summary.waiting.is_some()
-            && calls
-                .get(&summary.id)
-                .and_then(|calls| calls.request(request_id))
-                .is_some_and(|request| request.kind == kind)
+    find_request(calls, summary, request_id, kind).is_some()
 }
 
 /// What a row waits for once a call has ended or a request is answered: still
