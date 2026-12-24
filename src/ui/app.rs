@@ -1470,6 +1470,48 @@ pub(crate) fn window_controls_w(fullscreen: bool) -> f32 {
     }
 }
 
+/// The two different actions that go by the name of restarting this computer's
+/// server. Which one it is is decided before the user is told, and what they
+/// agreed to is what is done: while the question is up, a reconnect in the
+/// background can lose sight of the server and of what it can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerRestart {
+    /// The server rewrites itself, and nothing in a pane is interrupted, those
+    /// on the built-in SSH client excepted. If it cannot, that is shown, and
+    /// not traded for the other one.
+    InPlace,
+    /// Every running command ends.
+    StopAndStart,
+}
+
+impl ServerRestart {
+    /// What the server can do, as far as is known just now.
+    fn possible() -> Self {
+        if crate::daemon::spawn::local_daemon_supports(crate::daemon::protocol::FEATURE_HANDOFF) {
+            Self::InPlace
+        } else {
+            Self::StopAndStart
+        }
+    }
+
+    /// What to tell the user first. Promising a bloodbath where there is none
+    /// would be a lie that costs them the feature; where there is one, it is
+    /// the one thing they need to know before they agree.
+    fn told(self) -> L10nKey {
+        match self {
+            Self::InPlace => L10nKey::AppRestartServerBodyInPlace,
+            Self::StopAndStart => L10nKey::AppRestartServerBody,
+        }
+    }
+
+    fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::InPlace => crate::daemon::spawn::hand_off(),
+            Self::StopAndStart => crate::daemon::spawn::restart(),
+        }
+    }
+}
+
 impl Tty7App {
     pub fn for_workspace(
         id: Option<WorkspaceId>,
@@ -1589,8 +1631,12 @@ impl Tty7App {
             cx,
         );
         cx.spawn(async move |this, cx| match answer.await {
+            // The user has been told the worst, so what is possible now is
+            // taken: a server that can still swap itself keeps its sessions.
             Ok(1) => {
-                let _ = this.update_in(cx, |this, _window, cx| this.restart_daemon_confirmed(cx));
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.restart_daemon_confirmed(ServerRestart::possible(), cx)
+                });
             }
             // The server is left as it is, and nothing is lost by that, but
             // another window can hold files with unsaved edits. Armed again
@@ -1634,7 +1680,9 @@ impl Tty7App {
         );
         cx.spawn(async move |this, cx| {
             if matches!(answer.await, Ok(0)) {
-                let _ = this.update_in(cx, |this, _window, cx| this.restart_daemon_confirmed(cx));
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.restart_daemon_confirmed(ServerRestart::InPlace, cx)
+                });
             }
         })
         .detach();
@@ -3473,21 +3521,19 @@ impl Tty7App {
     }
 
     pub(crate) fn restart_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Two different actions wearing one name. Where the service can rewrite
-        // itself in place, nothing in a pane is interrupted and promising the
-        // user a bloodbath would be a lie that costs them the feature; where it
-        // cannot, every running command really does end, and that is the one
-        // thing they need to be told before they agree.
-        let in_place =
-            crate::daemon::spawn::local_daemon_supports(crate::daemon::protocol::FEATURE_HANDOFF);
+        self.confirm_restart_daemon(ServerRestart::possible(), window, cx);
+    }
+
+    fn confirm_restart_daemon(
+        &mut self,
+        how: ServerRestart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let answer = window.prompt(
             PromptLevel::Warning,
             t(L10nKey::AppRestartServerTitle),
-            Some(t(if in_place {
-                L10nKey::AppRestartServerBodyInPlace
-            } else {
-                L10nKey::AppRestartServerBody
-            })),
+            Some(t(how.told())),
             &crate::ui::confirm_answers(
                 t(L10nKey::AppRestart),
                 t(crate::ui::i18n::L10nKey::Cancel),
@@ -3498,12 +3544,15 @@ impl Tty7App {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let _ = this.update_in(cx, |this, _window, cx| this.restart_daemon_confirmed(cx));
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.restart_daemon_confirmed(how, cx)
+            });
         })
         .detach();
     }
 
-    fn restart_daemon_confirmed(&mut self, cx: &mut Context<Self>) {
+    /// `how` is what the user has agreed to.
+    fn restart_daemon_confirmed(&mut self, how: ServerRestart, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             if this
                 .update_in(cx, |this, _window, cx| {
@@ -3518,25 +3567,7 @@ impl Tty7App {
             {
                 return;
             }
-            let restarted = cx
-                .background_spawn(async move {
-                    // The same test that chose the dialog's copy chooses the
-                    // action, because the copy is a promise. A daemon that
-                    // advertises the handoff was described as replacing itself
-                    // with nothing interrupted — if that fails, the failure is
-                    // shown, not silently traded for the restart that kills
-                    // every pane the user was just told would live. The
-                    // stop-and-start path is only taken where its bloodbath is
-                    // what the dialog actually said.
-                    if crate::daemon::spawn::local_daemon_supports(
-                        crate::daemon::protocol::FEATURE_HANDOFF,
-                    ) {
-                        crate::daemon::spawn::hand_off()
-                    } else {
-                        crate::daemon::spawn::restart()
-                    }
-                })
-                .await;
+            let restarted = cx.background_spawn(async move { how.run() }).await;
             Self::settle_after_restart(this, restarted, cx).await;
         })
         .detach();
@@ -16382,8 +16413,43 @@ mod ui_font_gpui_tests {
 mod restart_server_gpui_tests {
     use crate::core::config::Config;
     use crate::core::session::Session;
-    use crate::ui::app::Tty7App;
+    use crate::ui::app::{ServerRestart, Tty7App};
+    use crate::ui::i18n::{L10nKey, t};
     use gpui::{AppContext, TestAppContext};
+
+    /// The dialog said that the shells go on, and while it was up a reconnect
+    /// lost sight of the server: what it can do is not known any more, as it
+    /// is not here. The restart then fails, and does not end what the user was
+    /// told would live.
+    #[gpui::test]
+    fn a_restart_agreed_to_as_in_place_is_not_traded_for_one_that_ends_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        vcx.update(|_, cx| crate::ui::windows::WindowRegistry::init(cx));
+        assert_eq!(ServerRestart::possible(), ServerRestart::StopAndStart);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.confirm_restart_daemon(ServerRestart::InPlace, window, cx)
+        });
+        vcx.run_until_parked();
+        let (_, told) = vcx.pending_prompt().expect("the user is asked");
+        assert_eq!(told, t(L10nKey::AppRestartServerBodyInPlace));
+        vcx.simulate_prompt_answer(t(L10nKey::AppRestart));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let error = loop {
+            vcx.background_executor.run_until_parked();
+            if let Some(error) = app.update(&mut vcx, |app, _| app.startup_error.clone()) {
+                break error;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was said");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            error.contains("the running daemon cannot replace itself in place"),
+            "{error}"
+        );
+    }
 
     /// Clicking Restart Server made the whole app disappear.
     ///

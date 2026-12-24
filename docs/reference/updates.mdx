@@ -91,10 +91,18 @@ the deferred prompt, and any transfer still in flight.
 
 If Settings tells you this, tty7 was updated in place: the app is the new build,
 but your panes are still served by the previous one. Restarting the server picks
-up the new one — **and ends every process running in your panes**, shells,
-agents, and SSH sessions alike.
+up the new one, and the dialog says what that costs before you agree:
 
-There is no hurry. Pick a moment when your panes are idle.
+- On macOS and Linux the server swaps itself in place. Your shells and what
+  runs in them go on; only panes on tty7's built-in SSH client close.
+- On Windows, or if the running server is too old to swap itself, the restart
+  **ends every process running in your panes**, shells, agents, and SSH
+  sessions alike. There is no hurry: pick a moment when your panes are idle.
+
+A server that cannot swap itself right now refuses and says why, and your shells
+go on. One reason is a file system that does not answer it, such as a network
+mount whose server is gone. Restart again once it answers, or once you have
+unmounted it.
 
 ## Proxies
 

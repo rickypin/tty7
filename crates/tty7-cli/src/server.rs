@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 use tty7_core::client::PaneClient;
 use tty7_core::core::config;
-use tty7_core::daemon::protocol::{DaemonVersion, FEATURE_HANDOFF};
+use tty7_core::daemon::protocol::{DaemonVersion, FEATURE_HANDOFF, HANDOFF_WOULD_HANG};
 use tty7_core::daemon::singleton::Seat;
 use tty7_core::daemon::spawn::{self, Stopped};
 
@@ -586,9 +586,15 @@ fn restart_in_place_within(
     let exe = (lifecycle.server_exe)()?;
     let before = running_panes(client);
     client.hand_off(&exe).map_err(|e| {
+        let instead = if e.to_string().contains(HANDOFF_WOULD_HANG) {
+            // What holds up the exec can hold up the end of the process too.
+            "do not use `tty7 server restart --hard` for this: it ends the sessions, and the \
+             server can hang all the same, so that no new one can start"
+        } else {
+            "`tty7 server restart --hard` stops and starts it instead; sessions end"
+        };
         anyhow::anyhow!(
-            "the server refused to restart in place and was left running: {e} — \
-             `tty7 server restart --hard` stops and starts it instead; sessions end"
+            "the server refused to restart in place and was left running: {e} — {instead}"
         )
     })?;
     // Asked until a new instance answers, and once more when the wait is
@@ -1427,15 +1433,15 @@ mod tests {
         assert_eq!(asked, ["list", "handoff", "version", "version"]);
     }
 
-    /// A daemon that refuses the handoff is left running: nothing is stopped
-    /// or started in its place, and nothing more is asked of it.
+    /// Has a daemon refuse the handoff with `why`, and returns what the restart
+    /// says. The daemon is left running: nothing is stopped or started in its
+    /// place, and nothing more is asked of it.
     #[cfg(unix)]
-    #[test]
-    fn a_refused_handoff_leaves_the_server_alone() {
-        let daemon = FakeDaemon::new(|msg| match msg {
+    fn restart_refused_with(why: &'static str) -> String {
+        let daemon = FakeDaemon::new(move |msg| match msg {
             ClientMsg::Version => Some(version("a", true)),
             ClientMsg::List => Some(DaemonMsg::PaneList(vec![pane(1, true)])),
-            ClientMsg::Handoff { .. } => Some(DaemonMsg::Error("a stop is under way".into())),
+            ClientMsg::Handoff { .. } => Some(DaemonMsg::Error(why.into())),
             other => panic!("not a question for this daemon: {other:?}"),
         });
         let lifecycle = Lifecycle {
@@ -1446,7 +1452,7 @@ mod tests {
             .expect_err("the handoff was refused")
             .to_string();
         assert!(refused.contains("left running"), "{refused}");
-        assert!(refused.contains("a stop is under way"), "{refused}");
+        assert!(refused.contains(why), "{refused}");
         assert!(
             matches!(
                 daemon.asked().as_slice(),
@@ -1458,6 +1464,31 @@ mod tests {
             ),
             "asked more of a daemon that refused"
         );
+        refused
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_handoff_leaves_the_server_alone() {
+        let refused = restart_refused_with("a stop is under way");
+        assert!(refused.contains("--hard` stops and starts it"), "{refused}");
+    }
+
+    /// A thread stuck on a dead mount keeps the daemon from ending too: a stop
+    /// would cost the sessions and leave no server.
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_refused_for_a_dead_mount_is_not_sent_to_a_stop() {
+        let refused = restart_refused_with(
+            "cannot hand off: the filesystem does not answer about /mnt/gone, and the daemon \
+             would hang waiting for it; try again once it answers, or once its mount is gone \
+             (umount -f)",
+        );
+        assert!(
+            refused.contains("do not use `tty7 server restart --hard`"),
+            "{refused}"
+        );
+        assert!(!refused.contains("starts it instead"), "{refused}");
     }
 
     /// A server that hangs up on the first questions, as one between the two
