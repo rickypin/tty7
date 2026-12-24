@@ -23,6 +23,7 @@ use tty7_core::core::github::{
 use crate::ui::app::{CONTENT_INSET, Tty7App};
 use crate::ui::github::{Fold, now_unix};
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
+use crate::ui::links;
 use crate::ui::panel_github::{
     check_glyph, check_label, github_tile, label_chip, state_glyph, state_label,
 };
@@ -215,7 +216,7 @@ impl Tty7App {
                     t(L10nKey::GitHubOpenOnGitHub),
                     cx,
                 )
-                .on_click(move |_, _window, cx| cx.open_url(&url)),
+                .on_click(move |_, window, cx| links::open(&url, window, cx)),
             )
             .into_any_element()
     }
@@ -826,7 +827,7 @@ fn checks_section(
             row = row
                 .cursor_pointer()
                 .hover(|s| s.bg(gpui::rgb(sf.hover)))
-                .on_click(move |_, _window, cx| cx.open_url(&url));
+                .on_click(move |_, window, cx| links::open(&url, window, cx));
         }
         rows = rows.child(row);
     }
@@ -1045,7 +1046,7 @@ fn markdown_block(id: String, source: &str, empty: &str, cx: &gpui::App) -> AnyE
 }
 
 /// Markdown somebody else wrote, with nothing in it that loads an image other
-/// than `images` or hands the OS a `file:` link.
+/// than `images` or hands the OS anything but a link to the web.
 pub(crate) fn safe_markdown(
     id: String,
     source: &str,
@@ -1053,6 +1054,7 @@ pub(crate) fn safe_markdown(
     cx: &gpui::App,
 ) -> AnyElement {
     let safe = tty7_core::core::github::markdown::sanitize(source, t(L10nKey::GitHubImage), images);
+    let safe = links::web_links_only_cached(&safe);
     gpui_component::text::TextView::markdown(SharedString::from(id), safe)
         .style(panel_markdown_style(cx))
         .selectable(true)
@@ -1145,7 +1147,7 @@ fn more_on_github(id: &'static str, url: String, cx: &gpui::App) -> AnyElement {
         .text_size(rems(META))
         .text_color(cx.theme().link)
         .hover(|s| s.underline())
-        .on_click(move |_, _window, cx| cx.open_url(&url))
+        .on_click(move |_, window, cx| links::open(&url, window, cx))
         .child(t(L10nKey::GitHubMoreOnGitHub))
         .child(Icon::new(IconName::ExternalLink).xsmall())
         .into_any_element()
@@ -1175,5 +1177,62 @@ mod tests {
             "0s",
             "a clock skew is not negative time"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use gpui::TestAppContext;
+    use tty7_core::core::github::{Check, CheckState, Checks};
+
+    use super::*;
+    use crate::ui::links::clicks::everywhere;
+
+    /// A status is posted by whatever service runs the check, with the address
+    /// it likes.
+    #[gpui::test]
+    fn a_check_opens_a_web_page_and_asks_about_any_other_target(cx: &mut TestAppContext) {
+        let check = |url: &str| Check {
+            name: "build".into(),
+            state: CheckState::Passed,
+            started_at: 0,
+            completed_at: 0,
+            url: Some(url.into()),
+        };
+        let checks = Checks {
+            items: [
+                "https://ci.example.com/1",
+                "ssh://ci.example.com/2",
+                "//ci.example.com/share",
+            ]
+            .map(check)
+            .into(),
+            truncated: false,
+        };
+        let (opened, asked) = everywhere(cx, move |_, cx| {
+            checks_section(&checks, "", false, |_, _, _| {}, cx)
+        });
+        assert_eq!(opened, ["https://ci.example.com/1"]);
+        assert_eq!(asked, ["ssh://ci.example.com/2", "//ci.example.com/share"]);
+    }
+
+    #[gpui::test]
+    fn the_way_to_the_rest_on_github_asks_about_what_is_no_web_page(cx: &mut TestAppContext) {
+        let (opened, asked) = everywhere(cx, |_, cx| more_on_github("more", "ssh:x".into(), cx));
+        assert_eq!((opened, asked), (vec![], vec!["ssh:x".to_string()]));
+    }
+
+    #[gpui::test]
+    fn a_link_in_a_comment_opens_only_the_web(cx: &mut TestAppContext) {
+        let text = "[one two three](https://example.com/a)\n\n\
+                    [four five six](docs/setup)\n\n\
+                    [seven eight nine](ssh://host/a)\n\n\
+                    <p><a href=\"docs/run\">ten eleven twelve</a></p>";
+        let (opened, asked) = everywhere(cx, move |_, cx| {
+            safe_markdown("text".into(), text, Images::None, cx)
+        });
+        let opened: Vec<_> = opened.iter().filter(|url| *url != "#").collect();
+        assert_eq!(opened, ["https://example.com/a"]);
+        assert_eq!(asked, Vec::<String>::new());
     }
 }

@@ -752,3 +752,24 @@ fn a_second_event_about_the_same_change_leaves_a_reload_alone(cx: &mut TestAppCo
     file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
     assert_eq!(file.text(), "two\n");
 }
+
+/// The Markdown preview hands the desktop the web links of the file and
+/// nothing else in it.
+#[gpui::test]
+fn a_link_in_the_preview_opens_only_the_web(cx: &mut TestAppContext) {
+    let text = "[one two three](https://example.com/a)\n\n\
+                [four five six](ssh://host/a)\n\n\
+                [seven eight nine](docs/setup)\n\n\
+                <p><a href=\"ssh://host/b\">ten eleven twelve</a></p>\n";
+    let mut file = OpenOnDisk::holding(text.as_bytes(), cx);
+    let (app, id) = (file.app.clone(), file.id);
+    app.update_in(&mut file.vcx, |app, _, _| {
+        app.buffer_mut(id).unwrap().preview = true;
+    });
+    let (opened, asked) = crate::ui::links::clicks::everywhere(cx, move |_, cx| {
+        app.update(cx, |app, cx| app.render_editor_body(Some(id), 0, cx))
+    });
+    let opened: Vec<_> = opened.iter().filter(|url| *url != "#").collect();
+    assert_eq!(opened, ["https://example.com/a"]);
+    assert_eq!(asked, Vec::<String>::new());
+}

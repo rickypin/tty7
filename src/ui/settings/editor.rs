@@ -42,6 +42,14 @@ impl Tty7App {
         let lsp = self.settings_switch("wt-editor-lsp", lsp, cx, |this, on, _, cx| {
             this.set_editor_lsp(on, cx)
         });
+        let lsp_projects = self
+            .settings_button(
+                "wt-editor-lsp-projects",
+                t(L10nKey::SettingsLspProjectsForget),
+                cx,
+                |this, window, cx| this.forget_lsp_projects(window, cx),
+            )
+            .into_any_element();
         let soft_wrap =
             self.settings_switch("wt-editor-soft-wrap", soft_wrap, cx, |this, on, _, cx| {
                 this.set_editor_soft_wrap(on, cx)
@@ -64,6 +72,12 @@ impl Tty7App {
                     t(L10nKey::SettingsEditorLsp),
                     t(L10nKey::SettingsEditorLspDesc),
                     lsp,
+                    cx,
+                ),
+                self.settings_row(
+                    t(L10nKey::SettingsLspProjects),
+                    t(L10nKey::SettingsLspProjectsDesc),
+                    lsp_projects,
                     cx,
                 ),
                 self.settings_row(
@@ -90,6 +104,15 @@ impl Tty7App {
     pub(crate) fn set_editor_lsp(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.editor_lsp = on);
         cx.notify();
+    }
+
+    pub(crate) fn forget_lsp_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let note = match crate::ui::lsp::LspStore::forget_answers(cx) {
+            Ok(()) => t(L10nKey::SettingsLspProjectsForgotten).into(),
+            Err(e) => Notification::error(e.to_string())
+                .title(t(L10nKey::SettingsLspProjectsNotForgotten)),
+        };
+        window.push_notification(note, cx);
     }
 
     /// What new files open with; files already open keep their own Wrap.

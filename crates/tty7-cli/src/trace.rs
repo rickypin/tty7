@@ -20,7 +20,7 @@ use tty7_core::core::agent_input::{
 };
 use tty7_core::core::agent_session::{
     AgentSessionEventKind, AgentSessionId, AgentSessionIdentity, ParentRef, ReportedBy,
-    SessionOutcome, normalize_agent_key, outcome_from_exit_status,
+    SessionOutcome, may_read_session_input, normalize_agent_key, outcome_from_exit_status,
 };
 use tty7_core::core::agent_stream::{AgentStreamAdapter, AgentStreamAdapterKind, AgentStreamEvent};
 use tty7_core::core::cli_agent::CLIAgent;
@@ -512,14 +512,24 @@ pub(crate) fn trace(
     // The Pi extension consumes these only when the session exists and the
     // daemon knows where its private queue lives. Without them the input
     // channel stays off. The generated id is sent with Start below, so a new
-    // trace session gets exactly the id the child was given.
+    // trace session gets exactly the id the child was given. The ones this
+    // process inherited are of another session, which it was started in.
+    for name in [
+        AGENT_SESSION_ID_ENV,
+        AGENT_SESSION_INPUT_ENV,
+        AGENT_SESSION_INPUT_QUEUE_DIR_ENV,
+    ] {
+        command.env_remove(name);
+    }
     let config_dir = ctx
         .config_dir
         .as_deref()
         .filter(|d| !d.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(tty7_core::core::config::config_dir_path);
-    if let Some(queue_dir) = config_dir.map(|dir| input_queue_dir(&dir)) {
+    if may_read_session_input(&selection.agent)
+        && let Some(queue_dir) = config_dir.map(|dir| input_queue_dir(&dir))
+    {
         command
             .env(AGENT_SESSION_ID_ENV, trace_session_id.to_string())
             .env(AGENT_SESSION_INPUT_ENV, "1")
@@ -2138,6 +2148,43 @@ mod tests {
             reports[2],
             AgentSessionReport::End { id: seen, .. } if *seen == id
         ));
+    }
+
+    #[test]
+    fn only_a_session_of_another_known_agent_has_no_input_channel() {
+        for (args, agent, reads) in [
+            (&["--", "pi", "-p"][..], "pi", true),
+            (&["--agent", "omp", "--", "./run.sh"], "omp", true),
+            // What tty7 does not recognize may well start a Pi.
+            (
+                &["--", "npx", "@earendil-works/pi-coding-agent"],
+                "generic",
+                true,
+            ),
+            (&["--", "npx", "@oh-my-pi/pi-coding-agent"], "generic", true),
+            (&["--", "npm", "exec", "--", "pi"], "generic", true),
+            (&["--", "./run.sh"], "generic", true),
+            (&["--agent", "reviewer", "--", "./run.sh"], "reviewer", true),
+            // No Pi either of them. That the first is taken for one gives it
+            // nothing that it would not get anyway.
+            (&["--", "node", "worker.js", "/tmp/pi/data"], "pi", true),
+            (&["--", "node", "worker.js", "/tmp/data"], "generic", true),
+            (&["--", "claude", "-p", "ask pi"], "claude", false),
+            (&["--", "npx", "@openai/codex", "exec"], "codex", false),
+            (&["--agent", "claude", "--", "./run.sh"], "claude", false),
+            (&["--agent", "Claude-Code", "--", "pi"], "claude", false),
+            (&["--agent", "goose", "--", "./run.sh"], "goose", false),
+            (
+                &["--agent", "claude", "--adapter", "pi", "--", "pi"],
+                "claude",
+                false,
+            ),
+        ] {
+            let args = trace_args(args);
+            let selection = select_trace(&args.agent, args.adapter, &args.cmd);
+            assert_eq!(selection.agent, agent, "{args:?}");
+            assert_eq!(may_read_session_input(agent), reads, "{args:?}");
+        }
     }
 
     #[cfg(unix)]
