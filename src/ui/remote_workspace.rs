@@ -1756,15 +1756,22 @@ impl RemoteLinks {
     }
 
     pub(crate) fn disconnect(cx: &mut gpui::App, host: HostId) {
+        let shown = workspaces_on(cx, host);
         let links = cx.default_global::<RemoteLinks>();
-        links.suspended.insert(host);
+        // With none of its workspaces in a window nothing would connect to it
+        // unasked, and opening one later is asking for it.
+        if !shown.is_empty() {
+            links.suspended.insert(host);
+        }
         links.engagements.entry(host).or_default().end();
         for (_, app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
             let _ = app.update(cx, |app, cx| app.call_off_connect(host, cx));
         }
-        for (workspace, _) in workspaces_on(cx, host) {
+        for (workspace, _) in shown {
             for view in panes_of(cx, workspace) {
-                view.update(cx, |view, cx| view.disconnect_link(cx));
+                if is_on_machine(&view, host, cx) {
+                    view.update(cx, |view, cx| view.disconnect_link(cx));
+                }
             }
             let links = cx.default_global::<RemoteLinks>();
             links.pane_retries.remove(&workspace);
@@ -2394,6 +2401,9 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
                 // on to send the same attach a second time over this link.
                 let mut sent: Vec<(String, ClaimOutcome)> = Vec::new();
                 for (key, claim) in claims {
+                    if for_claims.is_over() {
+                        break;
+                    }
                     let client = connected.host.client();
                     let outcome = claim_blocking(client, &key, claim, &for_claims);
                     match &outcome {

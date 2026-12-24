@@ -240,6 +240,37 @@ fn a_connect_is_not_answered_by_the_one_a_disconnect_ended(cx: &mut TestAppConte
     rig.assert_connected(cx);
 }
 
+/// Nobody had a workspace of the machine in a window when it was disconnected.
+#[gpui::test]
+fn a_workspace_opened_after_a_disconnect_connects_again(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let machine = FakeMachine::new();
+    let there = machine.workspace(&PANES);
+    let host = FakeMachine::target().host_id();
+    let asking = open_window(cx);
+    cx.update(|cx| WorkspaceStore::install_for_test(cx, Default::default()));
+    asking
+        .app
+        .update(cx, |app, cx| app.connect_to_host(build_box(), cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(link_is_live(cx, host));
+        RemoteLinks::disconnect(cx, host);
+        assert!(!link_is_live(cx, host));
+    });
+
+    let (win, here) = machine.window_on(cx, there, &PANES);
+    let rig = Rig {
+        machine,
+        host,
+        there,
+        here,
+        win,
+    };
+    cx.update(|cx| RemoteLinks::supervise(cx, here));
+    rig.assert_attached(cx);
+}
+
 /// A connect ended elsewhere takes along what it left waiting in this window,
 /// a create the server over there was too old for among it.
 #[gpui::test]
