@@ -720,6 +720,11 @@ pub(crate) fn trace(
         if let Some(adapter) = adapter {
             let finish = lock(&adapter).finish_with_outcome(outcome);
             for event in finish {
+                // A last record without a newline can bring a hundred, too. The
+                // end is reported all the same.
+                if child.output_is_late(false) {
+                    break;
+                }
                 reporter.handle_event(backend, event);
             }
         }

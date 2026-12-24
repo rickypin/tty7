@@ -615,10 +615,7 @@ fn what_the_child_leaves_behind_can_go_on_writing() {
     let writes = "i=0; while :; do i=$((i+1)); say $i; done";
     let mut cmd = server.trace(
         &["--adapter", "pi"],
-        &format!(
-            "{SAYS} trap '' TERM; ({writes}) & {}",
-            waits("trap 'exit 7' TERM")
-        ),
+        &format!("{SAYS} trap 'exit 7' TERM; ({writes}) & {}", waits(":")),
     );
     cmd.stdout(Stdio::null());
     let traced = Traced::new(cmd);
@@ -645,6 +642,31 @@ fn what_the_child_said_at_once_does_not_take_all_of_the_time() {
     assert_eq!(traced.status().code(), Some(7));
     assert!(server.has_an_end());
     let told = server.prompts().len();
+    assert!((1..200).contains(&told), "{told}");
+}
+
+/// Nor when that is one record, which is taken for one only at the end, since no
+/// newline follows it.
+#[test]
+fn a_last_record_with_a_lot_in_it_does_not_take_all_of_the_time() {
+    let server = Server::new(Silent::AtEveryEvent);
+    let tool = |n| format!(r#"{{"type":"tool_use","id":"{n}","name":"Read","input":{{}}}}"#);
+    let tools: Vec<String> = (0..200).map(tool).collect();
+    let record = format!(
+        r#"{{"type":"assistant","message":{{"content":[{}]}}}}"#,
+        tools.join(",")
+    );
+    std::fs::write(server.dir.path().join("said"), record).expect("write the record");
+    let traced = server.start(
+        &["--adapter", "claude"],
+        &waits("trap 'cat said; exit 7' TERM"),
+    );
+    traced.signal(libc::SIGTERM);
+    assert_eq!(traced.status().code(), Some(7));
+    assert!(server.has_an_end());
+    let seen = server.seen.0.lock().unwrap();
+    // The start and the end are there too.
+    let told = seen.reports.len() - 2;
     assert!((1..200).contains(&told), "{told}");
 }
 
