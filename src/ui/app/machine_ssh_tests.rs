@@ -213,8 +213,12 @@ impl Far {
         format!("{slots:?}; the tree: {:?}", self.tree())
     }
 
+    /// The layout on the machine, without the sidebar group the window files a
+    /// tab under: it writes that down whenever it has worked it out.
     fn tree(&self) -> Vec<TreeTab> {
-        self.store.workspace(self.machine_ws).unwrap().tabs
+        let mut tabs = self.store.workspace(self.machine_ws).unwrap().tabs;
+        tabs.iter_mut().for_each(|tab| tab.last_auto = None);
+        tabs
     }
 
     /// The host the machine's own records have `pane` down as connected to.
