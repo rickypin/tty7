@@ -491,6 +491,10 @@ mod tests {
         // Root's, with a mode that lets everybody read it.
         let somebody_elses = Path::new("/");
         let new = File::open(&path).unwrap();
+        let its_group = std::fs::metadata(somebody_elses).unwrap().gid();
+        if fchown(&new, None, Some(its_group)).is_ok() {
+            return; // One can be in that group without being root.
+        }
         assert!(try_to_take_on(somebody_elses, &new).is_err());
         assert_eq!(mode(&path), 0o600);
         // Nor is anything done that comes after the group. A list, which could

@@ -1901,10 +1901,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "config.json 读取失败。tty7 保留了当前在用的设置，文件也原样保留。修好权限或内容后会自动重载；在此之前保存设置会覆盖它。"
         }
         L10nKey::ServersBrokenStartup => {
-            "{path} 无法加载：{error}。修好之前看不到已保存的 SSH 主机。tty7 不会改动这个文件，修好后会自动重载。"
+            "{path} 无法加载：{error}。修好之前看不到其中保存的 SSH 主机。tty7 不会改动这个文件，修好后会自动重载。"
         }
         L10nKey::ServersBrokenReload => {
-            "{path} 无法加载：{error}。tty7 保留了已加载的 SSH 主机，不会改动这个文件。修好后会自动重载；在此之前不能更改主机，其他设置照常保存。"
+            "{path} 无法加载：{error}。tty7 保留了已加载的 SSH 主机，不会改动这个文件。修好后会自动重载；在此之前不能更改主机。"
         }
         L10nKey::ServersBrokenNoChange => {
             "{path} 有错误，暂时不能更改已保存的 SSH 主机：{error}。修好这个文件后，tty7 会自动重载。"

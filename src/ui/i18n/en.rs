@@ -2048,10 +2048,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "config.json could not be read. tty7 kept the settings it is running on and left the file exactly as it is. Fix its permissions or contents and tty7 reloads; saving a setting first overwrites it."
         }
         L10nKey::ServersBrokenStartup => {
-            "{path} could not be loaded: {error}. Your saved SSH hosts are missing until it is fixed. tty7 leaves the file as it is and reloads it then."
+            "{path} could not be loaded: {error}. The SSH hosts saved in it are missing until it is fixed. tty7 leaves the file as it is and reloads it then."
         }
         L10nKey::ServersBrokenReload => {
-            "{path} could not be loaded: {error}. tty7 kept the SSH hosts it had and leaves the file as it is. Fix it and tty7 reloads; until then hosts cannot be changed, and other settings are saved as usual."
+            "{path} could not be loaded: {error}. tty7 kept the SSH hosts it had and leaves the file as it is. Fix it and tty7 reloads; until then hosts cannot be changed."
         }
         L10nKey::ServersBrokenNoChange => {
             "Saved SSH hosts cannot be changed while {path} is broken: {error}. Fix the file and tty7 reloads it."
