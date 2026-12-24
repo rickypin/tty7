@@ -637,6 +637,32 @@ fn a_file_found_gone_during_a_reload_is_looked_for_again(cx: &mut TestAppContext
     }
 }
 
+/// Nobody clicked Reload: what is typed while the file is gone stays when it is
+/// found again.
+#[gpui::test]
+fn looking_again_for_a_file_found_gone_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.disk.write(b"two\n");
+    let seen = Some(DiskConflict::Changed(file.disk.meta().mtime));
+    let host = file.disk.id();
+    let disk = file.disk.clone();
+    let reading = disk.reading.lock().unwrap();
+    file.reload_and(|_, _, _, _| {});
+    file.wait(|_, _| disk.reads.load(Ordering::SeqCst) == 2);
+    file.app.update_in(&mut file.vcx, |app, window, cx| {
+        let path = Path::new(PATH);
+        app.editor_apply_external_change(host, path, Observed::Missing, window, cx);
+    });
+    file.paste("mine ");
+
+    drop(reading);
+    drop(disk);
+    let id = file.id;
+    file.wait(|app, _| app.buffer(id).unwrap().conflict != Some(DiskConflict::Deleted));
+    assert_eq!(file.text(), "mine one\n");
+    assert_eq!(file.conflict(), seen);
+}
+
 /// The disk is seen to have changed again while a reload is on its way, by an
 /// event or by a save. The banner is about that version from then on.
 #[gpui::test]
