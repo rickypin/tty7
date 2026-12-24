@@ -35,7 +35,7 @@ use crate::cli::{
     AgentSessionEventArgs, AgentSessionInputArgs, AgentSessionInputStatusArgs,
     AgentSessionStartArgs, OutcomeArg, ReportedByArg, WaitingKindArg,
 };
-use crate::commands::{Outcome, report};
+use crate::commands::{Outcome, not_filed, report, tab_made};
 use crate::output;
 use crate::resolve;
 
@@ -288,9 +288,11 @@ pub(crate) fn agent_session_command(
         AgentSessionCmd::Show(args) => show(&args.id, backend),
         AgentSessionCmd::Log(args) => log(&args.id, args.limit, args.local, ctx, backend),
         AgentSessionCmd::Resume(args) => {
-            resume_or_fork(&args.id, AgentSessionAction::Resume, backend)
+            resume_or_fork(&args.id, AgentSessionAction::Resume, ctx, backend)
         }
-        AgentSessionCmd::Fork(args) => resume_or_fork(&args.id, AgentSessionAction::Fork, backend),
+        AgentSessionCmd::Fork(args) => {
+            resume_or_fork(&args.id, AgentSessionAction::Fork, ctx, backend)
+        }
         AgentSessionCmd::Dismiss(args) => dismiss(&args.id, backend),
         AgentSessionCmd::Input(args) => input(args, backend),
         AgentSessionCmd::InputStatus(args) => input_status(args, backend),
@@ -532,6 +534,7 @@ fn log_local(id: AgentSessionId, limit: Option<u32>, ctx: &Context) -> Result<Ou
 fn resume_or_fork(
     raw_id: &str,
     action: AgentSessionAction,
+    ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
     let id = match parse_id(raw_id) {
@@ -556,7 +559,7 @@ fn resume_or_fork(
     // Never touch the old headless session or its row: opening a real pane is
     // a brand new process in the same workspace/cwd.
     let pane = backend.spawn_command(summary.workspace, plan.cwd.clone(), &plan.command)?;
-    let tab = match backend.control(ControlRequest::TabCreate {
+    let filed = backend.control(ControlRequest::TabCreate {
         workspace: summary.workspace,
         at: None,
         pane: PaneSeed {
@@ -567,9 +570,10 @@ fn resume_or_fork(
             shell: None,
         },
         tab: None,
-    })? {
-        ReplyOk::TabTree(tab) => *tab,
-        other => bail!("the server answered TabCreate with {other:?}"),
+    });
+    let tab = match tab_made(filed) {
+        Ok(tab) => tab,
+        Err(error) => return not_filed(pane, summary.workspace, error, ctx, backend),
     };
     let fork = action == AgentSessionAction::Fork;
     report(
@@ -1813,6 +1817,22 @@ mod tests {
             // The existing summary remains exactly as it was.
             let after = backend.machine.agent_session(id).cloned().unwrap();
             assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn a_resumed_agent_whose_tab_is_refused_is_ended() {
+        use tty7_core::daemon::control::{WireError, WireErrorKind};
+        for subcommand in ["resume", "fork"] {
+            let mut machine = two_workspace_machine();
+            let id = resumable_summary(&mut machine, "claude", "abc-123").to_string();
+            let mut backend = MockBackend::with_machine(machine);
+            let gone = WireError::new(WireErrorKind::NotFound, "no such workspace");
+            backend.control_errors.push_back(gone.into_io().into());
+            let args = ["tty7", "agent-session", subcommand, &id];
+            let err = run(&args, &Context::default(), &mut backend).expect_err(subcommand);
+            assert_eq!(backend.spawned_commands.len(), 1);
+            assert_eq!(backend.killed, [6], "{subcommand}: {err:#}");
         }
     }
 

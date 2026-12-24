@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 
 use super::RecordSplitter;
 use super::diff::FileStatus;
+use super::unasked;
 use crate::host::Host;
 
 /// Full hex object id. Kept as `String` rather than `[u8; 20]` because sha256
@@ -655,6 +656,8 @@ pub fn parse_branch_names(stdout: &[u8]) -> Vec<String> {
 /// instead of paying for this. What is left is the case the page cannot
 /// answer: a commit reached from a parent link, or from anywhere outside the
 /// window the graph happens to be holding.
+///
+/// Asked for, like [`commit_files`]: a partial clone may have to fetch it.
 pub fn load_commit(host: &dyn Host, root: &Path, rev: &str) -> Option<Commit> {
     if !is_rev(rev) {
         return None;
@@ -671,7 +674,7 @@ pub fn load_commit(host: &dyn Host, root: &Path, rev: &str) -> Option<Commit> {
         LOG_PRETTY,
         rev,
     ];
-    let out = host.git(root, &args).ok()?;
+    let out = host.git(root, &unasked::asked_if(true, &args)).ok()?;
     if !out.success() {
         return None;
     }
@@ -737,7 +740,7 @@ fn commit_diff(host: &dyn Host, root: &Path, rev: &str, what: &str) -> Option<Ve
         "--find-renames",
         rev,
     ];
-    let out = host.git(root, &args).ok()?;
+    let out = host.git(root, &unasked::asked_if(true, &args)).ok()?;
     out.success().then_some(out.stdout)
 }
 

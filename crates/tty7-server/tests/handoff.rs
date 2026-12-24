@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tty7_core::client::PaneClient;
+use tty7_core::client::{PaneClient, PaneSession};
 use tty7_core::daemon::protocol::{DaemonMsg, ShellSpec, WinSize};
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
@@ -121,13 +121,14 @@ fn windows_contain(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn collect_until(session: &mut tty7_core::client::PaneSession, marker: &[u8]) -> Vec<u8> {
+fn collect_until(session: &mut PaneSession, marker: &[u8]) -> Vec<u8> {
     let mut seen: Vec<u8> = Vec::new();
     loop {
         match session.recv() {
             Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
+                let from = seen.len().saturating_sub(marker.len());
                 seen.extend_from_slice(&bytes);
-                if windows_contain(&seen, marker) {
+                if windows_contain(&seen[from..], marker) {
                     return seen;
                 }
             }
@@ -257,6 +258,88 @@ fn a_handoff_to_something_that_will_not_exec_leaves_the_daemon_serving() {
     );
 
     session.kill().expect("kill the pane");
+}
+
+/// Panes that go on writing numbered lines, with a good deal of screen to hand
+/// over already. Whether the handoff happens or fails at its last step, every
+/// line is in the pane's replay after it, once.
+#[test]
+fn a_handoff_loses_no_line_of_a_pane_that_goes_on_writing() {
+    let daemon = Daemon::start();
+    let panes = daemon.panes();
+    let before_instance = daemon.instance();
+    // Told to stop by a file: a Ctrl-C now and then ends a loop's `sleep` alone.
+    let stop = |round: u32| daemon.dir.path().join(format!("stop-{round}"));
+    let count_on = |session: &mut PaneSession, from: u64, round: u32| {
+        let script = format!(
+            "i={from}; while :; do i=$((i+1)); echo tty7_line_$i; [ $((i%300)) -ne 0 ] || \
+             {{ [ ! -e '{}' ] || break; [ $i -lt 60000 ] || sleep 0.02; }}; done; \
+             echo tty7_last_$i; echo tty7_over_$(({round}))\r",
+            stop(round).display()
+        );
+        session
+            .input(script.as_bytes())
+            .expect("the shell takes input");
+    };
+    let ids: Vec<u64> = (0..6)
+        .map(|_| {
+            let mut session = panes
+                .spawn(None, size(), Some(interactive_shell()), None, None)
+                .expect("spawn an interactive pane");
+            session
+                .set_recv_timeout(Some(STREAM_WITHIN))
+                .expect("bound the stream reads");
+            count_on(&mut session, 0, 1);
+            // Past the lines that come without a pause.
+            collect_until(&mut session, b"tty7_line_60000\r");
+            session.pane_id()
+        })
+        .collect();
+    let assert_every_line = |round: u32, when: &str| {
+        std::fs::write(stop(round), "").unwrap();
+        for &id in &ids {
+            let mut session = panes.attach(id, size()).expect("the pane is there");
+            session
+                .set_recv_timeout(Some(STREAM_WITHIN))
+                .expect("bound the stream reads");
+            let seen = collect_until(&mut session, format!("tty7_over_{round}\r").as_bytes());
+            let seen = String::from_utf8_lossy(&seen);
+            let numbers = |label: &str| -> Vec<u64> {
+                seen.split("\r\n")
+                    .filter_map(|line| line.rsplit_once(label)?.1.parse().ok())
+                    .collect()
+            };
+            let lines = numbers("tty7_line_");
+            let wrong = lines.iter().zip(1..).find(|(line, n)| *line != n);
+            assert_eq!(wrong, None, "{when}, pane {id}: lost or repeated a line");
+            // What the shell itself counted: none is missing at the end either.
+            let last = *numbers("tty7_last_").last().expect("the shell's count");
+            assert_eq!(lines.len() as u64, last, "{when}, pane {id}");
+            count_on(&mut session, last, round + 1);
+            // The shell has it: what is still queued in the daemon goes with a
+            // handoff.
+            let next = format!("tty7_line_{}\r", last + 1);
+            collect_until(&mut session, next.as_bytes());
+        }
+    };
+
+    // An executable that the kernel then cannot run: the exec itself fails,
+    // with every pane written down and its reader stopped.
+    let unrunnable = daemon.dir.path().join("unrunnable");
+    std::fs::write(&unrunnable, "#!/nonexistent/interpreter\n").unwrap();
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&unrunnable, executable).unwrap();
+    let err = panes.hand_off(&unrunnable).expect_err("nothing to run");
+    assert!(err.to_string().contains("could not exec"), "{err}");
+    assert_eq!(daemon.instance(), before_instance);
+    assert_every_line(1, "after a handoff that failed");
+
+    panes
+        .hand_off(&Daemon::binary())
+        .expect("the daemon hands over");
+    daemon.await_ready();
+    assert_ne!(daemon.instance(), before_instance, "a new image answers");
+    assert_every_line(2, "after the handoff");
 }
 
 /// A pane in a directory whose name is not UTF-8 is listed, crosses a handoff,

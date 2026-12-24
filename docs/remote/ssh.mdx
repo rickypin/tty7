@@ -94,12 +94,23 @@ address — so the host that lands is the one you were already on.
 Saved hosts are kept in `servers.json`, beside `config.json` rather than in
 it, so a `config.json` you sync between machines does not carry them.
 Passwords and key passphrases go in the **OS keychain**, never in either file
-and never on disk in plain text. **Forget Password** in a
-profile's menu removes the stored one.
+and never on disk in plain text. A password is saved for a login — user, host
+and port — so hosts that have those in common share it, and a blank **User**
+counts as the name it logs in as. To remove a stored password, clear
+**Password** in the host's form and save.
 
-Deleting a profile drops its keychain credentials and forgets the remote
-workspace entries that connected through it — the confirmation counts them
-first. The sessions on the machine itself keep running; [what happens to its
+**Remove host** asks first, and the question says what is deleted along with
+the host: the password saved for its login, the passphrases saved for the keys
+its form names, and how many remote workspace entries connect through it. Hosts
+that use it as their jump host are named too. Of more than two keys or hosts it
+names two and counts the rest. For a host whose form names no key, the
+passphrases of the default ones in `~/.ssh` stay.
+
+If another saved host has the same login, or one of the same keys, that password
+or passphrase stays and is not in the question. A login or key that others use
+only by way of a `ProxyJump` value or an alias in `~/.ssh/config` does not count
+as theirs: its password or passphrase is deleted, and asked for the next time.
+The sessions on the machine itself keep running; [what happens to its
 entries →](/remote/workspaces#deleting-a-profile)
 
 ### Jump hosts
@@ -247,6 +258,11 @@ Closing the question about a password, a 2FA code or a host key ends the
 connection. Closing the one about a key's passphrase only passes over that key,
 and you may be asked for the password next. Leaving the pane's workspace closes
 its question in the same way. Closing the pane ends its connection too.
+
+Only connections made from this computer ask here. A pane on another machine
+cannot bring up a sheet or a login banner: if tty7 over there asks something for
+a connection of its own, it is told that nobody answered, and nothing in your
+keychain is read or changed for it.
 
 ## Host keys
 

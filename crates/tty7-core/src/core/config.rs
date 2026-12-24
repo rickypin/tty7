@@ -531,12 +531,14 @@ pub struct Config {
     /// permanent data loss (#537). Cleared only by a load that parses.
     #[serde(skip)]
     pub quarantined: bool,
-    /// [`SERVERS_FILE`] is there but could not be read or parsed. The hosts
-    /// in hand are not the ones in it, so [`Config::save`] refuses to run
-    /// rather than write them over it — the same rule, for the same reason,
-    /// as [`Self::quarantined`].
+    /// Why [`SERVERS_FILE`], which is there, could not be read or parsed, with
+    /// the line where it stops making sense. The hosts in hand are not the
+    /// ones in it, so [`Config::save`] leaves that file as it is — the same
+    /// rule, for the same reason, as [`Self::quarantined`] — and saves the
+    /// rest. A change to the hosts would not be saved, so whoever offers one
+    /// asks this first.
     #[serde(skip)]
-    pub servers_unreadable: bool,
+    pub servers_error: Option<String>,
 }
 
 /// Where the saved SSH hosts live, beside `config.json` (#911).
@@ -941,7 +943,7 @@ impl Default for Config {
             agent_session_history_ttl_secs: default_agent_session_history_ttl_secs(),
             per_pane_history: false,
             quarantined: false,
-            servers_unreadable: false,
+            servers_error: None,
         }
     }
 }
@@ -1071,10 +1073,10 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(e) => {
                 log::warn!(
-                    "failed to read {}: {e}; saved SSH hosts unavailable, writes suppressed",
+                    "failed to read {}: {e}; saved SSH hosts unavailable, leaving it as it is",
                     path.display()
                 );
-                self.servers_unreadable = true;
+                self.servers_error = Some(e.to_string());
                 return true;
             }
         };
@@ -1085,11 +1087,11 @@ impl Config {
             }
             Err(e) => {
                 log::warn!(
-                    "failed to parse {}: {e}; keeping it aside, writes suppressed",
+                    "failed to parse {}: {e}; keeping a copy, leaving it as it is",
                     path.display()
                 );
                 quarantine(path);
-                self.servers_unreadable = true;
+                self.servers_error = Some(e.to_string());
             }
         }
         true
@@ -1254,23 +1256,38 @@ impl Config {
                 "the existing configuration could not be read; repair it before saving",
             ));
         }
-        if self.servers_unreadable {
-            return Err(std::io::Error::other(format!(
-                "{SERVERS_FILE} could not be read; repair it before saving"
-            )));
-        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Hosts first, for the same reason the move out of `config.json`
-        // writes them first: a `config.json` that lands without them while
-        // their own file failed to would have dropped them.
-        self.write_servers(&path.with_file_name(SERVERS_FILE))?;
-        self.write_config(path)
+        // Hosts first, because `config.json` has to know whether they are safe.
+        // It is written either way: what is wrong with one file is no reason to
+        // lose a setting that belongs in the other.
+        let hosts = match self.servers_error {
+            None => self.write_servers(&path.with_file_name(SERVERS_FILE)),
+            Some(_) => Ok(()),
+        };
+        self.write_config(path, hosts.is_ok() && self.servers_error.is_none())?;
+        hosts
     }
 
-    fn write_config(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+    fn write_config(&self, path: &Path, hosts_are_safe: bool) -> std::io::Result<()> {
+        let mut text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        // A copy of the hosts that an older tty7 left in here falls out with a
+        // save, but not while it may be the only one that can be read.
+        if !hosts_are_safe
+            && let Ok(on_disk) = std::fs::read_to_string(path)
+            && has_legacy_server_keys(&on_disk)
+        {
+            let mut held: serde_json::Value =
+                serde_json::from_str(strip_bom(&on_disk)).map_err(std::io::Error::other)?;
+            let mut value = serde_json::to_value(self).map_err(std::io::Error::other)?;
+            for key in ["ssh_profiles", "ssh_profile_frecency"] {
+                if let Some(hosts) = held.get_mut(key) {
+                    value[key] = hosts.take();
+                }
+            }
+            text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
+        }
         write_atomic(path, text.as_bytes())
     }
 
@@ -1278,16 +1295,25 @@ impl Config {
     /// this, which is nearly every save: a dragged divider has nothing to do
     /// with the hosts, and rewriting the file anyway would wake the watcher a
     /// second time. No hosts and no file stays no file.
+    ///
+    /// Nor over a file that is broken: somebody can have edited it since it was
+    /// loaded, and a reload takes a moment or, without a watcher, never comes.
     fn write_servers(&self, path: &Path) -> std::io::Result<()> {
-        let on_disk = match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str::<ServersFile>(strip_bom(&text)).ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ServersFile::default()),
-            Err(_) => None,
+        let held = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                serde_json::from_str::<ServersFile>(strip_bom(&text)).map_err(std::io::Error::from)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ServersFile::default()),
+            Err(e) => Err(e),
         };
-        if on_disk.as_ref().is_some_and(|held| {
-            held.ssh_profiles == self.ssh_profiles
-                && held.ssh_profile_frecency == self.ssh_profile_frecency
-        }) {
+        let held = held.map_err(|e| {
+            std::io::Error::other(format!(
+                "{SERVERS_FILE} was left as it is, because it could not be read: {e}"
+            ))
+        })?;
+        if held.ssh_profiles == self.ssh_profiles
+            && held.ssh_profile_frecency == self.ssh_profile_frecency
+        {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&ServersFileRef {
@@ -3661,22 +3687,112 @@ mod tests {
 
         let (cfg, outcome) = Config::load_from(&config);
         assert_eq!(outcome, LoadOutcome::Parsed, "config.json itself is fine");
-        assert!(cfg.servers_unreadable);
+        let error = cfg.servers_error.as_deref().unwrap();
+        assert!(error.contains("line 1 column 3"), "{error}");
         assert_eq!(
             std::fs::read_to_string(servers.with_extension("json.corrupt")).unwrap(),
             "{ nope"
         );
-        // Nothing moved on top of it, and nothing saves over either file.
+        // Nothing moved on top of it.
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
             legacy_config(&profile)
         );
-        assert!(cfg.try_save_to(&config).is_err());
+
+        // The settings are saved all the same, and leave both the file and the
+        // hosts that `config.json` still has from before.
+        let mut changed = cfg.clone();
+        changed.font_size = 21.0;
+        changed.try_save_to(&config).unwrap();
         assert_eq!(std::fs::read_to_string(&servers).unwrap(), "{ nope");
-        assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
-            legacy_config(&profile)
+        assert_eq!(Config::load_from(&config).0.font_size, 21.0);
+        let held: Config =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(held.ssh_profiles, vec![profile.clone()]);
+        assert_eq!(held.ssh_profile_frecency[&profile.id].count, 3);
+
+        // Which is how they come back once the broken file is out of the way.
+        std::fs::remove_file(&servers).unwrap();
+        assert_eq!(Config::load_from(&config).0.ssh_profiles, vec![profile]);
+    }
+
+    /// The file breaks after it was loaded, and a setting is saved before
+    /// anybody has read it again.
+    #[test]
+    fn a_servers_file_that_broke_since_it_was_loaded_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let servers = dir.path().join(SERVERS_FILE);
+        let mut cfg = Config {
+            ssh_profiles: vec![host("prod-web", "10.0.0.5")],
+            ..Config::default()
+        };
+        cfg.try_save_to(&config).unwrap();
+        let good = std::fs::read_to_string(&servers).unwrap();
+        let broken = good.replacen("],", "]", 1);
+        assert_ne!(broken, good);
+        std::fs::write(&servers, &broken).unwrap();
+
+        cfg.font_size = 21.0;
+        let refused = cfg.try_save_to(&config).unwrap_err().to_string();
+        assert!(
+            refused.contains(SERVERS_FILE) && refused.contains("line"),
+            "{refused}"
         );
+        assert_eq!(std::fs::read_to_string(&servers).unwrap(), broken);
+        assert_eq!(Config::load_from(&config).0.font_size, 21.0);
+
+        std::fs::write(&servers, &good).unwrap();
+        cfg.try_save_to(&config).unwrap();
+    }
+
+    /// The file is mended, and a setting is saved before it is read again: the
+    /// hosts in hand are still the ones from before it broke.
+    #[test]
+    fn hosts_from_before_the_file_broke_are_not_written_over_the_mended_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let servers = dir.path().join(SERVERS_FILE);
+        std::fs::write(&servers, "{ nope").unwrap();
+        let (mut cfg, _) = Config::load_from(&config);
+        cfg.ssh_profiles = vec![host("before", "10.0.0.5")];
+
+        let mended = Config {
+            ssh_profiles: vec![host("after", "10.0.0.6")],
+            ..Config::default()
+        };
+        mended.write_servers(&dir.path().join("mended")).unwrap();
+        std::fs::rename(dir.path().join("mended"), &servers).unwrap();
+        cfg.try_save_to(&config).unwrap();
+        assert_eq!(
+            Config::load_from(&config).0.ssh_profiles,
+            mended.ssh_profiles
+        );
+    }
+
+    /// The other way around: hosts are there whatever becomes of `config.json`,
+    /// and a stand-in for that file still saves nothing at all.
+    #[test]
+    fn a_broken_config_json_takes_no_hosts_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let servers = dir.path().join(SERVERS_FILE);
+        let cfg = Config {
+            ssh_profiles: vec![host("prod-web", "10.0.0.5")],
+            ..Config::default()
+        };
+        cfg.try_save_to(&config).unwrap();
+        let hosts = std::fs::read_to_string(&servers).unwrap();
+        std::fs::write(&config, "{ nope").unwrap();
+
+        let (mut loaded, outcome) = Config::load_from(&config);
+        assert_eq!(outcome, LoadOutcome::Quarantined);
+        assert_eq!(loaded.ssh_profiles, cfg.ssh_profiles);
+        assert_eq!(loaded.servers_error, None);
+        loaded.ssh_profiles.clear();
+        assert!(loaded.try_save_to(&config).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "{ nope");
+        assert_eq!(std::fs::read_to_string(&servers).unwrap(), hosts);
     }
 
     #[test]

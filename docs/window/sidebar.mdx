@@ -131,3 +131,10 @@ that window. Files with unsaved edits in it are asked about there first, and
 its files. SSH tabs in the window of a workspace on another machine
 [end with it](/remote/workspaces#ssh-tabs-in-a-remote-workspaces-window), and
 the question names them.
+
+A workspace on another machine can be stopped only while that machine is
+connected; when it is not, tty7 says so and leaves the workspace as it is.
+Deleting one then only takes it off the list on this computer, which the
+question says: its shells keep running, and it is listed again the next time you
+connect to that machine. When a stop or a delete fails on the machine itself, a
+notification says why, and the workspace stays on the list.

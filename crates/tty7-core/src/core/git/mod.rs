@@ -5,6 +5,7 @@
 //! - [`diff`] — what a particular patch looks like
 //! - [`log`] — what the history looks like, and how to lay it out in lanes
 //! - [`ops`] — how to *change* the repository
+//! - [`unasked`] — what a read must not run when nobody asked for it
 //!
 //! Nothing here depends on gpui: the headless `tty7-server` answers the same
 //! questions for a remote workspace that `LocalHost` answers for this machine,
@@ -14,6 +15,7 @@ pub mod head;
 pub mod log;
 pub mod ops;
 pub mod status;
+pub mod unasked;
 
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -58,6 +60,13 @@ pub enum RepoProbe {
 const GIT_FATAL: i32 = 128;
 
 pub fn probe_repo(host: &dyn Host, cwd: &Path) -> RepoProbe {
+    probe_repo_asked(host, cwd, &|_| false)
+}
+
+/// [`probe_repo`], where `asked` says of the repository it finds whether the
+/// user asked to see what changed in it. Its own programs then have a part in
+/// the counts; see [`unasked`].
+pub fn probe_repo_asked(host: &dyn Host, cwd: &Path, asked: &dyn Fn(&Path) -> bool) -> RepoProbe {
     let (root, home, branch) = match host.repo_head(cwd) {
         Some(None) => return RepoProbe::NotARepo,
         Some(Some(head)) => (
@@ -77,11 +86,12 @@ pub fn probe_repo(host: &dyn Host, cwd: &Path) -> RepoProbe {
     let Some(branch) = branch.or_else(|| branch_name(host, cwd)) else {
         return RepoProbe::Failed;
     };
+    let counts = diff_numstat(host, cwd, asked(&root));
     RepoProbe::Repo(RepoSnapshot {
         home,
         root,
         branch,
-        counts: diff_numstat(host, cwd),
+        counts,
     })
 }
 
@@ -119,12 +129,36 @@ fn locate(host: &dyn Host, cwd: &Path) -> Result<(PathBuf, PathBuf), RepoProbe> 
     let Ok(paths) = String::from_utf8(out.stdout) else {
         return Err(RepoProbe::Failed);
     };
-    let mut lines = paths.lines().map(|l| l.trim_end_matches(['\n', '\r']));
-    let Some(root) = lines.next().map(|l| git_path(host, l)) else {
+    let Some(root) = root_of(host, cwd, &paths) else {
         return Err(RepoProbe::Failed);
     };
+    let mut lines = paths.lines().skip(1);
     let home = repo_home(host, &root, lines.next(), lines.next());
     Ok((root, home))
+}
+
+/// The root of `cwd`'s repository, which is the first of the three paths
+/// `rev-parse` has `printed`.
+///
+/// Not the first line, whatever there is: the name of a directory can hold a
+/// line end, and what stands before it is then the path of another repository,
+/// one the user may have asked about. So with other than three lines it is
+/// asked for by itself. A git older than 2.31 has four, as it prints the
+/// `--path-format` it does not know.
+pub(crate) fn root_of(host: &dyn Host, cwd: &Path, printed: &str) -> Option<PathBuf> {
+    match printed.split('\n').collect::<Vec<_>>()[..] {
+        [root, _, _, ""] => Some(git_path(host, root)),
+        _ => only_path(
+            host.id(),
+            &git(host, cwd, &["rev-parse", "--show-toplevel"])?,
+        ),
+    }
+}
+
+/// The path that is all git `printed`, for a repository on `host`.
+pub fn only_path(host: crate::host::HostId, printed: &str) -> Option<PathBuf> {
+    let path = printed.strip_suffix('\n').filter(|path| !path.is_empty())?;
+    Some(crate::core::path_spelling::spelling_on_buf(host, path))
 }
 
 /// [`probe_repo`] for a caller that only wants the snapshot.
@@ -132,6 +166,18 @@ pub fn probe(host: &dyn Host, cwd: &Path) -> Option<RepoSnapshot> {
     match probe_repo(host, cwd) {
         RepoProbe::Repo(snap) => Some(snap),
         RepoProbe::NotARepo | RepoProbe::Failed => None,
+    }
+}
+
+/// Where `cwd`'s repository lives, for a caller with no use for its branch or
+/// for what changed in it: finding those out runs `git`, over the whole working
+/// tree for the second.
+pub fn probe_home(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
+    match host.repo_head(cwd) {
+        Some(head) => {
+            head.map(|head| crate::core::path_spelling::spelling_on_buf(host.id(), &head.home))
+        }
+        None => locate(host, cwd).ok().map(|(_, home)| home),
     }
 }
 
@@ -186,8 +232,9 @@ pub fn branch_name(host: &dyn Host, cwd: &Path) -> Option<String> {
     (!sha.is_empty()).then(|| sha.to_string())
 }
 
-fn diff_numstat(host: &dyn Host, cwd: &Path) -> Option<(u32, u32)> {
-    let out = git(host, cwd, &["diff", "--numstat", "HEAD"])?;
+fn diff_numstat(host: &dyn Host, cwd: &Path, asked: bool) -> Option<(u32, u32)> {
+    let args = unasked::asked_if(asked, &["diff", "--numstat", "HEAD"]);
+    let out = git(host, cwd, &args)?;
     let mut added = 0u32;
     let mut removed = 0u32;
     for line in out.lines() {
@@ -235,10 +282,12 @@ pub fn git_output_with_env(
             format!("git cwd does not exist: {}", cwd.display()),
         ));
     }
+    let guarded = unasked::guard(cwd, args)?;
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(cwd)
-        .args(args)
+        .args(&guarded.args)
+        .envs(guarded.env.iter().copied())
         // Keeps `git status` from refreshing and writing back `.git/index`.
         // Beyond the obvious (never dirty a repo just by looking at it), this is
         // what stops the SCM panel's own probes from waking the `.git` watcher
@@ -275,10 +324,12 @@ pub fn git_stream(
             format!("git cwd does not exist: {}", cwd.display()),
         ));
     }
+    let guarded = unasked::guard(cwd, args)?;
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(cwd)
-        .args(args)
+        .args(&guarded.args)
+        .envs(guarded.env.iter().copied())
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")

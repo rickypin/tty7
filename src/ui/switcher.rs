@@ -4188,7 +4188,7 @@ mod gpui_tests {
         // task calls it — inside the entity's own update this would abort on
         // the reentrant read (#617's lesson).
         cx.update(|cx| {
-            crate::ui::windows::delete_workspace(cx, doomed);
+            crate::ui::windows::delete_here(cx, doomed);
         });
 
         app.update(cx, |app, cx| {

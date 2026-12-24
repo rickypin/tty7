@@ -100,6 +100,17 @@ closed, or when an install stopped for a reason that trying again would not
 change: no server here to install, none here that matches, a machine no server
 is built for, or an install that was not confirmed. Those wait for **Retry**.
 
+**Disconnect**, in the menu of the machine in the switcher, also calls off a
+reconnect that is under way. The machine then stays disconnected until you press
+**Connect**, in the strip or in the switcher. Once no window shows one of its
+workspaces any more, opening one of them connects again too.
+
+The strip is not about an SSH tab opened in that window. This computer makes
+that connection itself, so the tab carries on while the machine is disconnected
+and while someone else has the workspace. When the machine's own tabs are put up
+again, after **Take Back** or a reconnect that finds the server there restarted,
+the SSH tab stays among them.
+
 A reconnect that has to install the server first (its folder on that machine
 was emptied, say) asks in a window with a workspace on that machine open, once
 that window has no other question up. It comes up unbidden, so there
@@ -139,17 +150,20 @@ asking.
 ## Deleting a profile
 
 Deleting an SSH profile forgets every local workspace entry that connected
-through it. The confirmation names the profile's endpoint and counts the
-entries going with it, and the profile's keychain credentials go too. Only the
-bookmarks on this computer are touched — the sessions on the remote machine
-keep running, and connecting to that machine again under a new profile brings
-its workspaces back into the switcher from the machine's own list.
+through it. The confirmation counts the entries going with it and names the
+login they point at. The password goes too, and so do the passphrases of the
+keys the profile names, and it says that as well; what is [another saved host's
+too](/remote/ssh#profiles) stays. Of the workspaces themselves, only the
+bookmarks on this computer are touched — the sessions on the remote machine keep
+running, and connecting to that machine again under a new profile brings its
+workspaces back into the switcher from the machine's own list.
 
-An entry holding a live or in-flight connection is left alone, and parks once
-the link drops: it stops reconnecting on its own, keeps the name of the route
-that made it rather than falling back to an internal id, and its switcher row
-offers **Remove entry**. The sessions behind it are still on the machine,
-waiting for a new profile.
+An entry holding a live or in-flight connection is left alone, and so is one
+whose window is still open, connected or not. With the link down it parks: it
+stops reconnecting on its own, keeps the name of the route that made it rather
+than falling back to an internal id, and its switcher row offers **Remove
+entry**. The sessions behind it are still on the machine, waiting for a new
+profile.
 
 ## Keeping the server current
 

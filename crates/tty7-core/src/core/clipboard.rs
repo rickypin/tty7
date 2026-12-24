@@ -283,6 +283,25 @@ impl ClipboardSniffer {
         );
         Sniffed::Segments(segments.into_inner())
     }
+
+    /// The start of a sequence that is not all there yet, as it came in. Of a
+    /// clipboard write only the opening, not what was to be written.
+    pub fn kept_back(&self) -> Vec<u8> {
+        let buf = &self.tokenizer.buf;
+        let osc = || match buf.starts_with(b"5522;") {
+            true => b"\x1b]5522;".to_vec(),
+            false => [b"\x1b]", buf.as_slice()].concat(),
+        };
+        match self.tokenizer.state {
+            TokenState::Ground | TokenState::PassOsc | TokenState::PassOscEsc => Vec::new(),
+            TokenState::Esc => b"\x1b".to_vec(),
+            TokenState::Csi => [b"\x1b[", buf.as_slice()].concat(),
+            TokenState::Osc => osc(),
+            TokenState::OscEsc => [osc().as_slice(), b"\x1b"].concat(),
+            TokenState::Drop => b"\x1b]5522;".to_vec(),
+            TokenState::DropEsc => b"\x1b]5522;\x1b".to_vec(),
+        }
+    }
 }
 
 fn might_contain_protocol(bytes: &[u8]) -> bool {

@@ -299,6 +299,18 @@ impl ApcTokenizer {
         }
     }
 
+    /// The start of a sequence that is not all there yet, as it came in. Of a
+    /// graphics command only the opening, not its payload.
+    fn kept_back(&self) -> &'static [u8] {
+        match self.state {
+            State::Ground | State::PassApc => b"",
+            State::Esc | State::PassApcEsc => b"\x1b",
+            State::ApcStart => b"\x1b_",
+            State::ApcGraphics | State::ApcDrop => b"\x1b_G",
+            State::ApcGraphicsEsc | State::ApcDropEsc => b"\x1b_G\x1b",
+        }
+    }
+
     /// Append a run to the graphics buffer; returns `false` (and clears the
     /// buffer) if it would exceed [`MAX_APC_PAYLOAD`], signalling the caller to
     /// abandon the command.
@@ -348,6 +360,12 @@ impl GraphicsSniffer {
     /// is answered `OK` for file/shm transfer. Cheap enough to call per chunk.
     pub fn set_local(&mut self, local: bool) {
         self.parser.local = local;
+    }
+
+    /// The start of a sequence that is not all there yet. See
+    /// [`ApcTokenizer::kept_back`].
+    pub fn kept_back(&self) -> Vec<u8> {
+        self.tokenizer.kept_back().to_vec()
     }
 
     /// Feed one chunk of raw PTY output. `on_passthrough` receives the byte

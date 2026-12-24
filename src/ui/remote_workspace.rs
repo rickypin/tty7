@@ -668,6 +668,7 @@ impl Tty7App {
         cx.notify();
 
         let host_id = choice.target.host_id();
+        let engagement = RemoteLinks::engagement(cx, host_id);
         remote_connect::clear_install_progress(host_id);
         self.watch_for_install_consent(host_id, cx);
         cx.spawn(async move |this, cx| {
@@ -686,6 +687,9 @@ impl Tty7App {
             // A login that asked for nothing can be over before the first look
             // at its banner, which has this window to be shown in until then.
             cx.update(pump_auth_sheets);
+            if engagement.is_over() {
+                return;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.connect_came_back(host_id, result, window, cx)
             });
@@ -718,6 +722,20 @@ impl Tty7App {
             }
         })
         .detach();
+    }
+
+    /// This window's connect to `host` ends with a disconnect asked of another
+    /// one, and so does the create that was waiting on it, as they do in the
+    /// window that was asked (`switcher_disconnect`).
+    fn call_off_connect(&mut self, host: HostId, cx: &mut Context<Self>) {
+        let connect = self.connect.as_ref().and_then(ConnectFlow::choice);
+        if connect.is_some_and(|c| c.target.host_id() == host) {
+            self.connect = None;
+        }
+        for create in [&mut self.pending_create, &mut self.parked_create] {
+            create.take_if(|p| p.target.host_id() == host);
+        }
+        cx.notify();
     }
 
     /// The window may be connecting to another machine by the time an attempt
@@ -826,13 +844,21 @@ impl Tty7App {
     /// whatever the restart cut, and connects at the machine again if a create
     /// is still parked on it, so the workspace the user asked for finally
     /// exists; `finish_connect` finds the create via `take_create_waiting_on`.
+    ///
+    /// Not after a disconnect since the restart was asked for: what link there
+    /// is by now, the user has asked for anew.
     fn server_replaced(
         &mut self,
         target: &RemoteTarget,
         label: &str,
         origin: &str,
+        engagement: &Engagement,
         cx: &mut Context<Self>,
     ) {
+        if engagement.is_over() {
+            crate::daemon::install::forget_remote_mismatch(origin);
+            return;
+        }
         reconnect_after_restart(origin, cx);
         if self
             .parked_create
@@ -1094,6 +1120,7 @@ impl Tty7App {
         let host_id = target.host_id();
         let target_for_error = target.clone();
         log::info!("restarting tty7's server on {label} at the user's request");
+        let engagement = RemoteLinks::engagement(cx, host_id);
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         self.watch_for_restart_consent(host_id, running.clone(), cx);
         cx.spawn(async move |this, cx| {
@@ -1107,7 +1134,7 @@ impl Tty7App {
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} now runs a server of our dialect");
-                    this.server_replaced(&target_for_error, &label, &host, cx);
+                    this.server_replaced(&target_for_error, &label, &host, &engagement, cx);
                 }
                 Err(e) => {
                     log::warn!("could not restart tty7's server on {label}: {e}");
@@ -1223,6 +1250,7 @@ impl Tty7App {
         let host_id = target.host_id();
         let target_for_error = target.clone();
         log::info!("replacing tty7's server on {label} at the user's request");
+        let engagement = RemoteLinks::engagement(cx, host_id);
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         self.watch_for_restart_consent(host_id, running.clone(), cx);
         cx.spawn(async move |this, cx| {
@@ -1236,7 +1264,7 @@ impl Tty7App {
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} now runs a server of our dialect");
-                    this.server_replaced(&target_for_error, &label, &host, cx);
+                    this.server_replaced(&target_for_error, &label, &host, &engagement, cx);
                 }
                 Err(e) => {
                     log::warn!("could not replace tty7's server on {label}: {e}");
@@ -1496,9 +1524,27 @@ pub(crate) enum MachineStatus {
     Failed(String),
 }
 
+/// One stretch of being connected to a machine, or of trying to be: it lasts
+/// until the user disconnects. What sets out for the machine takes the
+/// engagement of its time along, and comes to nothing if that is over by the
+/// time it gets back, whatever the user has asked for since.
+#[derive(Clone, Default)]
+struct Engagement(Arc<AtomicBool>);
+
+impl Engagement {
+    fn is_over(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn end(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RemoteLinks {
     machines: std::collections::HashMap<HostId, MachineLink>,
+    engagements: std::collections::HashMap<HostId, Engagement>,
     /// Dead panes being asked for again, one clock per workspace — see
     /// [`PaneRetry`].
     pane_retries: std::collections::HashMap<WorkspaceId, PaneRetry>,
@@ -1715,11 +1761,37 @@ impl RemoteLinks {
         cx.refresh_windows();
     }
 
+    /// The engagement with `host` that is on, for something that sets out for
+    /// it now. After a disconnect that is the user's doing, and starts another.
+    fn engagement(cx: &mut gpui::App, host: HostId) -> Engagement {
+        let links = cx.default_global::<RemoteLinks>();
+        let engagement = links.engagements.entry(host).or_default();
+        if engagement.is_over() {
+            *engagement = Engagement::default();
+        }
+        engagement.clone()
+    }
+
     pub(crate) fn disconnect(cx: &mut gpui::App, host: HostId) {
-        cx.default_global::<RemoteLinks>().suspended.insert(host);
-        for (workspace, _) in workspaces_on(cx, host) {
-            release_panes(cx, workspace);
+        let shown = workspaces_on(cx, host);
+        let links = cx.default_global::<RemoteLinks>();
+        // With none of its workspaces in a window nothing would connect to it
+        // unasked, and opening one later is asking for it.
+        if !shown.is_empty() {
+            links.suspended.insert(host);
+        }
+        links.engagements.entry(host).or_default().end();
+        for (_, app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+            let _ = app.update(cx, |app, cx| app.call_off_connect(host, cx));
+        }
+        for (workspace, _) in shown {
+            for view in panes_of(cx, workspace) {
+                if is_on_machine(&view, host, cx) {
+                    view.update(cx, |view, cx| view.disconnect_link(cx));
+                }
+            }
             let links = cx.default_global::<RemoteLinks>();
+            links.pane_retries.remove(&workspace);
             links.preempted.remove(&workspace);
             links.reclaiming.remove(&workspace);
             links.attaching.remove(&workspace);
@@ -2007,6 +2079,7 @@ fn claim_blocking(
     client: &crate::daemon::control::ControlClient,
     key: &str,
     claim: Claim,
+    engagement: &Engagement,
 ) -> ClaimOutcome {
     if claim == Claim::IfFree
         && let Ok(workspace) = key.parse::<WorkspaceId>()
@@ -2019,6 +2092,10 @@ fn claim_blocking(
         // attach below is possible and harmless: that client is told it was
         // taken over, and keeps its Take Back.
         return ClaimOutcome::HeldBy(by);
+    }
+    // Asked for now, it would only be taken from somebody.
+    if engagement.is_over() {
+        return ClaimOutcome::Failed("the user has disconnected".into());
     }
     match client.call(ControlRequest::WorkspaceAttach {
         id: key.to_string(),
@@ -2061,12 +2138,16 @@ fn pump_attachments(cx: &mut gpui::App, host: HostId) {
         // Never on the UI thread: the request's deadline is ten seconds, and a
         // far end that has stopped answering would freeze every window.
         let client = Arc::clone(link.client());
+        let engagement = RemoteLinks::engagement(cx, host);
+        let for_claim = engagement.clone();
         cx.spawn(async move |cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { claim_blocking(&client, &key, claim) })
+                .spawn(async move { claim_blocking(&client, &key, claim, &for_claim) })
                 .await;
-            cx.update(|cx| finish_reclaim(cx, host, workspace, outcome));
+            if !engagement.is_over() {
+                cx.update(|cx| finish_reclaim(cx, host, workspace, outcome));
+            }
         })
         .detach();
     }
@@ -2325,6 +2406,8 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
     // the one that reaches this state, because it is the one that retries.
     remote_connect::clear_install_progress(host);
     let for_finish = target.clone();
+    let engagement = RemoteLinks::engagement(cx, host);
+    let for_claims = engagement.clone();
     cx.spawn(async move |cx| {
         let label_for_task = label.clone();
         let outcome = cx
@@ -2335,7 +2418,11 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
                 // on to send the same attach a second time over this link.
                 let mut sent: Vec<(String, ClaimOutcome)> = Vec::new();
                 for (key, claim) in claims {
-                    let outcome = claim_blocking(connected.host.client(), &key, claim);
+                    if for_claims.is_over() {
+                        break;
+                    }
+                    let client = connected.host.client();
+                    let outcome = claim_blocking(client, &key, claim, &for_claims);
                     match &outcome {
                         ClaimOutcome::Attached {
                             took_over_from: Some(who),
@@ -2356,6 +2443,11 @@ fn launch_attempt(cx: &mut gpui::App, host: HostId, target: RemoteTarget) {
                 Ok::<_, String>((connected, sent))
             })
             .await;
+        if engagement.is_over() {
+            log::info!("the user disconnected from {label} while it was being dialled");
+            remote_connect::clear_install_progress(host);
+            return;
+        }
         cx.update(|cx| finish_attempt(cx, host, &for_finish, outcome));
     })
     .detach();
@@ -2536,6 +2628,7 @@ struct PaneRelink {
     workspace: WorkspaceId,
     route: crate::terminal::PaneRoute,
     plan: (u64, crate::terminal::TermSize, u16, u16),
+    engagement: Engagement,
 }
 
 /// What a machine-level reconnect owes its panes, in two waves.
@@ -2559,7 +2652,15 @@ struct RelinkWaves {
 const FRONT_WAVE_HEAD_START: Duration = Duration::from_secs(15);
 const FRONT_WAVE_POLL: Duration = Duration::from_millis(50);
 
-/// Claims every pane of `workspace` for a relink and files it in `waves`.
+fn engagement_for(cx: &mut gpui::App, workspace: WorkspaceId) -> Engagement {
+    match WorkspaceStore::remote_ref(cx, workspace) {
+        Some(host) => RemoteLinks::engagement(cx, host.host_id()),
+        None => Engagement::default(),
+    }
+}
+
+/// Claims every pane `workspace` has on its machine for a relink and files it
+/// in `waves`. Nothing happened to the others: see [`is_on_machine`].
 ///
 /// Claimed here, before any dial, so the pump's sweep — which runs every
 /// 250 ms and sees these panes as dead until they adopt — does not fire a
@@ -2570,10 +2671,14 @@ fn claim_relinks(cx: &mut gpui::App, workspace: WorkspaceId, waves: &mut RelinkW
     if matches!(route, crate::terminal::PaneRoute::Local) {
         return;
     }
-    let (front, back) = panes_front_first_of(cx, workspace);
+    let host = WorkspaceStore::host_of(cx, workspace);
+    let (mut front, mut back) = panes_front_first_of(cx, workspace);
+    front.retain(|view| is_on_machine(view, host, cx));
+    back.retain(|view| is_on_machine(view, host, cx));
     if front.is_empty() && back.is_empty() {
         return;
     }
+    let engagement = engagement_for(cx, workspace);
     log::info!(
         "relinking {} pane(s) of workspace {workspace}, {} on screen first",
         front.len() + back.len(),
@@ -2590,6 +2695,7 @@ fn claim_relinks(cx: &mut gpui::App, workspace: WorkspaceId, waves: &mut RelinkW
                 workspace,
                 route: route.clone(),
                 plan,
+                engagement: engagement.clone(),
             });
         }
     }
@@ -2690,20 +2796,27 @@ fn dial_relink(cx: &mut gpui::App, relink: PaneRelink, slot: Option<FrontSlot>) 
         view,
         route,
         plan: (pane_id, size, cell_w, cell_h),
+        engagement,
         ..
     } = relink;
+    if engagement.is_over() {
+        return;
+    }
     let opening = route.clone();
+    let for_attach = engagement.clone();
     cx.spawn(async move |cx| {
         let opened = cx
             .background_executor()
             .spawn(async move {
+                let wanted = || !for_attach.is_over();
                 crate::terminal::RemoteTerminal::open_relink(
-                    &opening, pane_id, size, cell_w, cell_h,
+                    &opening, pane_id, size, cell_w, cell_h, wanted,
                 )
                 .map_err(|e| e.to_string())
             })
             .await;
         let state = match opened {
+            _ if engagement.is_over() => FrontState::Over,
             Ok((stream, buffered)) => view.update(cx, |view, cx| {
                 match view.adopt_relink(stream, buffered, &route, size, cell_w, cell_h, cx) {
                     Ok(()) => FrontState::Replaying(view.replay_settled()),
@@ -2824,14 +2937,17 @@ fn relink_dead_panes(
             (view.clone(), plan)
         })
         .collect();
+    let engagement = engagement_for(cx, workspace);
     cx.spawn(async move |cx| {
         let attempts: Vec<_> = plans
             .into_iter()
             .map(|(view, (pane_id, size, cell_w, cell_h))| {
                 let opening = route.clone();
+                let for_attach = engagement.clone();
                 let opened = cx.background_executor().spawn(async move {
+                    let wanted = || !for_attach.is_over();
                     crate::terminal::RemoteTerminal::open_relink(
-                        &opening, pane_id, size, cell_w, cell_h,
+                        &opening, pane_id, size, cell_w, cell_h, wanted,
                     )
                 });
                 (view, opened, pane_id, size, cell_w, cell_h)
@@ -2839,7 +2955,11 @@ fn relink_dead_panes(
             .collect();
         let mut misses = 0usize;
         for (view, opened, pane_id, size, cell_w, cell_h) in attempts {
-            match opened.await {
+            let opened = opened.await;
+            if engagement.is_over() {
+                return;
+            }
+            match opened {
                 Ok((stream, buffered)) => {
                     let adopted = view.update(cx, |view, cx| {
                         view.adopt_relink(stream, buffered, &route, size, cell_w, cell_h, cx)
@@ -2901,12 +3021,24 @@ fn refresh_window_shells(cx: &mut gpui::App, workspace: WorkspaceId) {
     app.update(cx, |app, cx| app.refresh_shells(cx));
 }
 
-/// Detaches every pane of `workspace`'s window from its daemon. A detach ends
-/// the stream only; the process in the pane runs on for whoever drives it next.
+/// Detaches every pane `workspace`'s window has on the workspace's machine. A
+/// detach ends the stream only; the process in the pane runs on for whoever
+/// drives it next. Nobody drives the others next: see [`is_on_machine`].
 pub(crate) fn release_panes(cx: &mut gpui::App, workspace: WorkspaceId) {
+    let host = WorkspaceStore::host_of(cx, workspace);
     for view in panes_of(cx, workspace) {
-        view.update(cx, |view, cx| view.detach_link(cx));
+        if is_on_machine(&view, host, cx) {
+            view.update(cx, |view, cx| view.detach_link(cx));
+        }
     }
+}
+
+/// Whether `view` shows a pane of `host`'s own. An SSH tab opened in a window
+/// on another machine does not: this computer dialled it and runs its pane, so
+/// it keeps its connection whatever becomes of the machine's, and its number
+/// means nothing there. The machine may have a different pane by that number.
+fn is_on_machine(view: &TerminalViewEntity, host: HostId, cx: &gpui::App) -> bool {
+    view.read(cx).host_id() == host
 }
 
 pub(crate) fn pump_auth_sheets(cx: &mut gpui::App) {
@@ -3188,6 +3320,9 @@ pub(crate) fn workspace_is_preempted(cx: &gpui::App, workspace: WorkspaceId) -> 
         .is_some_and(|links| links.preempted.contains_key(&workspace))
         || crate::ui::local_link::LocalLink::is_preempted(cx, workspace)
 }
+
+#[cfg(all(test, unix))]
+mod disconnect_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3506,7 +3641,7 @@ mod tests {
     /// A live `Connected` over a socketpair, served by a real control server in
     /// a thread — what a connect that finally landed hands `finish_connect`.
     #[cfg(unix)]
-    fn fake_connected(connection_key: &str) -> remote_connect::Connected {
+    pub(super) fn fake_connected(connection_key: &str) -> remote_connect::Connected {
         use tty7_core::daemon::control::ControlHello;
         use tty7_core::host::local::LocalHost;
         use tty7_core::host::server::{Services, serve_with};
@@ -3613,7 +3748,9 @@ mod tests {
         });
 
         app.update(cx, |app, cx| {
-            app.server_replaced(&target, "refused-box", "tty7-test-unknown-origin", cx);
+            let asked = Engagement::default();
+            let origin = "tty7-test-unknown-origin";
+            app.server_replaced(&target, "refused-box", origin, &asked, cx);
             // The old refusal is still `Failed { target }` too, so the target
             // alone proves nothing — what has to change is the failure itself:
             // a fresh attempt ran and left its own outcome in its place.
@@ -6166,5 +6303,208 @@ mod tests {
                 assert_eq!(answer(attempt, "closed"), AuthResponse::Cancelled);
             }
         }
+    }
+}
+
+/// A window on another machine can also hold SSH tabs that were dialled from
+/// this computer. Their panes are this computer's, and so are the numbers they
+/// go by: the machine may well have a pane of the same number.
+#[cfg(all(test, unix))]
+mod ssh_tabs_in_a_remote_window_tests {
+    use super::*;
+    use crate::daemon::protocol::{AuthResponse, ClientMsg};
+    use crate::daemon::transport::Stream;
+    use crate::terminal::view::{quiet_test_pane, quiet_test_ssh_pane};
+    use crate::ui::app::test_window::harness;
+    use crate::ui::app::unplaced_pane_gpui_tests::FakeDaemon;
+    use crate::ui::pane::{Pane, PaneSlot};
+    use crate::ui::ssh_prompt::test_questions::{
+        AskingPane, password, sheet_on_screen, ssh_tab, submit,
+    };
+    use gpui::{Entity, TestAppContext, VisualContext as _, VisualTestContext};
+
+    /// The numbers of the SSH tabs' panes, and of others the machine has too.
+    const IN_FRONT: u64 = 7;
+    const BEHIND: u64 = 9;
+    const THE_MACHINES: u64 = 8;
+
+    struct MixedWindow {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        target: RemoteTarget,
+        workspace: WorkspaceId,
+        ssh: AskingPane,
+        _behind: AskingPane,
+        /// The far end of the pane the window has on the machine.
+        machines: Stream,
+    }
+
+    impl MixedWindow {
+        /// A tab on the machine, an SSH tab and, in front of them, another one
+        /// whose connection is asking for a password.
+        fn asking(cx: &mut TestAppContext) -> Self {
+            let (app, mut vcx) = harness(cx);
+            let target = RemoteTarget::LocalStdio {
+                program: "tty7-server".into(),
+                args: Vec::new(),
+            };
+            let mut entry = crate::core::session::WindowView::on_remote(RemoteRef::new(
+                target.clone(),
+                WorkspaceId::new(),
+            ));
+            entry.open = true;
+            let workspace = entry.id;
+            let handle = vcx.window_handle();
+            let weak = app.downgrade();
+            let machines = app.update_in(&mut vcx, |app, window, cx| {
+                WorkspaceStore::install_for_test(
+                    cx,
+                    crate::core::session::WindowViews {
+                        views: vec![entry],
+                        active: None,
+                    },
+                );
+                crate::ui::windows::WindowRegistry::init(cx);
+                crate::ui::windows::WindowRegistry::register(cx, workspace, handle, weak);
+                app.workspace = workspace;
+                let (view, stream) = quiet_test_pane(THE_MACHINES, window, cx);
+                let on = pane_workspace_for(cx, workspace);
+                assert!(on.is_some(), "the window is on a machine");
+                view.update(cx, |view, _| view.set_workspace(on));
+                app.tabs
+                    .push(crate::ui::app::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                stream
+            });
+            let _behind = ssh_tab(BEHIND, &app, &mut vcx);
+            let mut ssh = ssh_tab(IN_FRONT, &app, &mut vcx);
+            app.update_in(&mut vcx, |app, window, cx| app.activate(2, window, cx));
+            ssh.ask(1, password("build-box"), &app, &mut vcx);
+            let mut window = Self {
+                app,
+                vcx,
+                target,
+                workspace,
+                ssh,
+                _behind,
+                machines,
+            };
+            window.still_asks();
+            window
+        }
+
+        fn still_asks(&mut self) {
+            assert_eq!(
+                sheet_on_screen(&self.app, &mut self.vcx),
+                Some(self.ssh.view.entity_id())
+            );
+        }
+
+        /// The password typed now goes to the connection that asked for it.
+        fn answers_where_it_was_asked(&mut self) {
+            self.still_asks();
+            self.vcx.simulate_input("hunter2");
+            submit(&mut self.vcx);
+            assert_eq!(
+                self.ssh.answer(),
+                Some((1, AuthResponse::Secret("hunter2".into())))
+            );
+        }
+    }
+
+    /// Whether the window let go of the pane at the far end of `stream`: said
+    /// so, or, on a machine too busy for that, hung up.
+    fn was_let_go(stream: &mut Stream) -> bool {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        loop {
+            match ClientMsg::read(stream) {
+                Ok(ClientMsg::Detach) => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    use std::io::ErrorKind::{TimedOut, WouldBlock};
+                    return !matches!(e.kind(), TimedOut | WouldBlock);
+                }
+            }
+        }
+    }
+
+    /// Asking the machine for the SSH tab's number would put the machine's
+    /// pane of that number in the tab, and take the password there.
+    #[gpui::test]
+    fn an_ssh_tab_keeps_its_connection_when_the_windows_machine_comes_back(
+        cx: &mut TestAppContext,
+    ) {
+        let machine = FakeDaemon::running(&[IN_FRONT, BEHIND, THE_MACHINES]);
+        let mut window = MixedWindow::asking(cx);
+        let target = window.target.clone();
+        let link = tests::fake_connected(&target.connection_key());
+        window
+            .vcx
+            .update(|_, cx| finish_attempt(cx, target.host_id(), &target, Ok((link, Vec::new()))));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !machine.attached().contains(&THE_MACHINES) {
+            assert!(
+                Instant::now() < deadline,
+                "the machine's own pane is asked back, not {:?}",
+                machine.attached()
+            );
+            // Panes behind the one on screen wait on this clock.
+            window.vcx.executor().advance_clock(FRONT_WAVE_POLL);
+            window.vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.vcx.run_until_parked();
+        assert_eq!(machine.attached(), [THE_MACHINES]);
+
+        window.answers_where_it_was_asked();
+        assert_eq!(machine.answered(), [0_u64; 0]);
+    }
+
+    #[gpui::test]
+    fn an_ssh_tab_outlasts_another_client_taking_the_workspace(cx: &mut TestAppContext) {
+        let mut window = MixedWindow::asking(cx);
+        let workspace = window.workspace;
+        window
+            .vcx
+            .update(|_, cx| yield_workspace(cx, workspace, "other".into()));
+        assert!(was_let_go(&mut window.machines));
+        window.answers_where_it_was_asked();
+    }
+
+    #[gpui::test]
+    fn an_ssh_tab_outlasts_disconnecting_from_the_windows_machine(cx: &mut TestAppContext) {
+        let mut window = MixedWindow::asking(cx);
+        let host = window.target.host_id();
+        window.vcx.update(|_, cx| RemoteLinks::disconnect(cx, host));
+        assert!(was_let_go(&mut window.machines));
+        window.answers_where_it_was_asked();
+    }
+
+    /// In a window on this computer the SSH tabs are part of what another
+    /// client takes over.
+    #[gpui::test]
+    fn a_window_on_this_computer_lets_go_of_its_ssh_tabs_too(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let handle = vcx.window_handle();
+        let weak = app.downgrade();
+        let mut streams = app.update_in(&mut vcx, |app, window, cx| {
+            WorkspaceStore::install_for_test(cx, crate::core::session::WindowViews::default());
+            crate::ui::windows::WindowRegistry::init(cx);
+            crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, weak);
+            let panes = [
+                quiet_test_pane(1, window, cx),
+                quiet_test_ssh_pane(2, window, cx),
+            ];
+            panes.map(|(view, stream)| {
+                app.tabs
+                    .push(crate::ui::app::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
+                stream
+            })
+        });
+        let workspace = app.read_with(&vcx, |app, _| app.workspace);
+        vcx.update(|_, cx| release_panes(cx, workspace));
+        assert_eq!(streams.each_mut().map(was_let_go), [true, true]);
     }
 }

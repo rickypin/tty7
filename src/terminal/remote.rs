@@ -936,14 +936,19 @@ impl RemoteTerminal {
     /// is what makes a relink's failure classifiable: fire-and-forget handed
     /// a "no such pane" refusal to the reader thread, which could only die
     /// with it — indistinguishable from the link dropping again.
+    ///
+    /// `wanted` is asked once the way there is open, which can take long: the
+    /// `Attach` takes the pane from whoever has it by then.
     pub fn open_relink(
         route: &PaneRoute,
         pane_id: u64,
         size: TermSize,
         cell_w: u16,
         cell_h: u16,
+        wanted: impl FnOnce() -> bool,
     ) -> anyhow::Result<(Stream, Vec<u8>)> {
         let mut stream = connect_routed(route)?;
+        anyhow::ensure!(wanted(), "nobody wants the pane back any more");
         ClientMsg::Attach {
             pane_id,
             size: win_size(size, cell_w, cell_h),
@@ -2339,10 +2344,16 @@ impl RemoteTerminal {
     }
 
     pub fn kill_pane_on(route: &PaneRoute, pane_id: u64) {
-        if let Ok(mut stream) = connect_routed(route) {
-            let _ = ClientMsg::Kill { pane_id }.encode(&mut stream);
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-        }
+        let _ = Self::try_kill_pane_on(route, pane_id);
+    }
+
+    /// [`Self::kill_pane_on`] for a caller who has to know that the pane's
+    /// daemon was there to be told.
+    pub fn try_kill_pane_on(route: &PaneRoute, pane_id: u64) -> anyhow::Result<()> {
+        let mut stream = connect_routed(route)?;
+        ClientMsg::Kill { pane_id }.encode(&mut stream)?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        Ok(())
     }
 
     /// End panes of this computer's daemon, and say which of them it still
@@ -2488,11 +2499,27 @@ impl RemoteTerminal {
         Ok((term, pane_id))
     }
 
+    /// The next question a login in this pane is waiting on, for the user to
+    /// answer.
+    ///
+    /// Only the daemon of this computer has any: every login this app starts
+    /// is dialled there, a jump and a pane of a remote window included. What
+    /// another machine's daemon asks is about a login of that machine's own.
+    /// It would come up looking like one of ours, so it is not handed out, and
+    /// is cancelled so that nothing over there waits for it.
     pub fn take_auth_prompt(&self) -> Option<(u64, AuthPromptKind)> {
-        self.auth_prompts
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
+        loop {
+            let (request_id, kind) = self.auth_prompts.lock().ok()?.pop_front()?;
+            if self.route.is_local() {
+                return Some((request_id, kind));
+            }
+            // Text to show, which nobody waits for.
+            if matches!(kind, AuthPromptKind::Banner { .. }) {
+                continue;
+            }
+            log::warn!("cancelled a login question from another machine's daemon");
+            self.respond_auth(request_id, AuthResponse::Cancelled);
+        }
     }
 
     pub fn has_pending_auth(&self) -> bool {

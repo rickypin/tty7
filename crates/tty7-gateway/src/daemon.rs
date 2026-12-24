@@ -10,7 +10,8 @@ use std::time::Duration;
 use tty7_core::client::{ControlClient, PaneClient, PaneInput, PaneOutput};
 use tty7_core::core::machine::{Machine, TabId};
 use tty7_core::daemon::control::{
-    ControlHello, ControlRequest, PaneAgentState, PaneSeed, ReplyOk, RouteInfo, WorkspaceId,
+    ControlHello, ControlRequest, PaneAgentState, PaneSeed, ReplyOk, RouteInfo, WireError,
+    WorkspaceId,
 };
 use tty7_core::daemon::protocol::{DaemonMsg, FEATURE_SIZE_LEASE, LeaseRequest, WinSize};
 use tty7_core::daemon::router::RouteTarget;
@@ -177,6 +178,71 @@ fn read_tree(
     Ok((tree, agents))
 }
 
+fn has_pane(tree: &Machine, pane: u64) -> bool {
+    let mut tabs = tree.workspaces.iter().flat_map(|ws| &ws.tabs);
+    tabs.any(|tab| tab.root.contains(pane))
+}
+
+/// The two steps `tty7 tab new` takes: `spawn` a shell for the workspace, then
+/// hang a tab on it. A shell that gets no tab shows up on neither the phone nor
+/// the desktop, so it is told to `end`, or named when it may still be running.
+fn tab_with_a_shell(
+    workspace: WorkspaceId,
+    cwd: Option<String>,
+    mut request: impl FnMut(ControlRequest) -> io::Result<ReplyOk>,
+    spawn: impl FnOnce() -> io::Result<u64>,
+    end: impl FnOnce(u64) -> io::Result<()>,
+) -> io::Result<TabCreated> {
+    match request(ControlRequest::MachineGet)? {
+        ReplyOk::MachineTree(tree) if tree.workspaces.iter().any(|ws| ws.id == workspace) => {}
+        ReplyOk::MachineTree(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "that workspace is not there any more",
+            ));
+        }
+        other => return Err(unexpected("MachineGet", &other)),
+    }
+    let pane = spawn()?;
+    let create = ControlRequest::TabCreate {
+        workspace,
+        at: None,
+        pane: PaneSeed {
+            pane,
+            cwd,
+            ssh_spec: None,
+            agent: None,
+            shell: None,
+        },
+        tab: None,
+    };
+    let error = match request(create) {
+        Ok(ReplyOk::TabTree(tab)) => {
+            return Ok(TabCreated {
+                tab_id: tab.id.to_string(),
+                pane_id: pane,
+            });
+        }
+        Ok(other) => unexpected("TabCreate", &other),
+        Err(e) => e,
+    };
+    // Without an answer the tab may be there, and its shell in use. So may a
+    // tab that somebody else put around the shell first, for which this one
+    // was then refused.
+    let nobodys = WireError::refused(&error)
+        && matches!(
+            request(ControlRequest::MachineGet),
+            Ok(ReplyOk::MachineTree(tree)) if !has_pane(&tree, pane)
+        );
+    if nobodys && end(pane).is_ok() {
+        return Err(error);
+    }
+    Err(io::Error::new(
+        error.kind(),
+        format!("{error} (the shell started for it may still be running, as pane %{pane})"),
+    ))
+}
+
 fn link_down(key: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
@@ -252,8 +318,7 @@ impl Backend for Daemon {
         self.panes_on(machine)?.send_input(pane_id, bytes)
     }
 
-    /// The two steps `tty7 tab new` takes: spawn a shell owned by the
-    /// workspace, then hang a tab on it — on whichever machine it lives on.
+    /// [`tab_with_a_shell`], on whichever machine the workspace lives on.
     fn new_tab(
         &self,
         machine: Option<&str>,
@@ -282,42 +347,37 @@ impl Backend for Daemon {
             (None, None) => std::env::home_dir(),
             (None, Some(_)) => None,
         };
-        let session =
-            self.panes_on(machine)?
-                .spawn(start, size, None, Some(owner.clone()), Some(owner))?;
-        let pane = session.pane_id();
-        session.detach()?;
-        // The tab is about to reach the desktop, which lays every tab out at
-        // its window's size; the shell's first screen — a banner, a prompt —
-        // would be drawn that wide and then squeezed onto the phone. Held
-        // at the phone's size from before the desktop hears of it, until
-        // the phone's own view of it takes over.
-        if for_phone {
-            match self.observe(machine, pane) {
-                Ok(feed) => hold_for_phone(feed, size),
-                Err(e) => log::debug!("mobile gateway: holding new pane {pane}: {e}"),
-            }
-        }
-        let seed = PaneSeed {
-            pane,
-            cwd,
-            ssh_spec: None,
-            agent: None,
-            shell: None,
-        };
-        let create = ControlRequest::TabCreate {
+        tab_with_a_shell(
             workspace,
-            at: None,
-            pane: seed,
-            tab: None,
-        };
-        match self.request_on(machine, create)? {
-            ReplyOk::TabTree(tab) => Ok(TabCreated {
-                tab_id: tab.id.to_string(),
-                pane_id: pane,
-            }),
-            other => Err(unexpected("TabCreate", &other)),
-        }
+            cwd,
+            |req| self.request_on(machine, req),
+            || {
+                let session = self.panes_on(machine)?.spawn(
+                    start,
+                    size,
+                    None,
+                    Some(owner.clone()),
+                    Some(owner.clone()),
+                )?;
+                let pane = session.pane_id();
+                // The shell is there either way, and gets its tab.
+                let _ = session.detach();
+                // The tab is about to reach the desktop, which lays every tab
+                // out at its window's size; the shell's first screen — a
+                // banner, a prompt — would be drawn that wide and then squeezed
+                // onto the phone. Held at the phone's size from before the
+                // desktop hears of it, until the phone's own view of it takes
+                // over.
+                if for_phone {
+                    match self.observe(machine, pane) {
+                        Ok(feed) => hold_for_phone(feed, size),
+                        Err(e) => log::debug!("mobile gateway: holding new pane {pane}: {e}"),
+                    }
+                }
+                Ok(pane)
+            },
+            |pane| self.panes_on(machine)?.end(pane, &owner),
+        )
     }
 
     /// What `tty7 pane close` does: take the pane out of its workspace's tree
@@ -537,5 +597,120 @@ mod tests {
             "the gateway also keeps agent sessions unnegotiated: {:?}",
             hello.features
         );
+    }
+}
+
+#[cfg(test)]
+mod new_tab_tests {
+    use super::*;
+    use tty7_core::core::machine::Tab;
+    use tty7_core::daemon::control::WireErrorKind;
+
+    /// What came of a new tab in a workspace: the answer, whether a shell was
+    /// started, and which pane was ended.
+    fn new_tab(
+        there: bool,
+        answer: io::Result<ReplyOk>,
+        ends: bool,
+    ) -> (io::Result<TabCreated>, bool, Option<u64>) {
+        new_tab_beside(there, None, answer, ends)
+    }
+
+    /// The same, with a pane somebody else gives a tab in the meantime.
+    fn new_tab_beside(
+        there: bool,
+        adopted: Option<u64>,
+        answer: io::Result<ReplyOk>,
+        ends: bool,
+    ) -> (io::Result<TabCreated>, bool, Option<u64>) {
+        let id = WorkspaceId::new();
+        let mut machine = Machine::default();
+        if there {
+            let workspace = serde_json::json!({ "id": id });
+            machine.workspaces = vec![serde_json::from_value(workspace).unwrap()];
+        }
+        let (mut started, mut ended) = (false, None);
+        let mut answer = Some(answer);
+        let made = tab_with_a_shell(
+            id,
+            None,
+            |req| match req {
+                ControlRequest::MachineGet => Ok(ReplyOk::MachineTree(Box::new(machine.clone()))),
+                ControlRequest::TabCreate { pane, .. } => {
+                    assert_eq!(pane.pane, 6);
+                    let tabs = &mut machine.workspaces[0].tabs;
+                    tabs.extend(adopted.map(Tab::leaf));
+                    answer.take().expect("asked for one tab")
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            || {
+                started = true;
+                Ok(6)
+            },
+            |pane| {
+                ended = Some(pane);
+                if ends {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("the daemon does not answer"))
+                }
+            },
+        );
+        (made, started, ended)
+    }
+
+    fn wire(kind: WireErrorKind) -> io::Result<ReplyOk> {
+        Err(WireError::new(kind, "no").into_io())
+    }
+
+    #[test]
+    fn no_shell_is_started_for_a_workspace_that_is_gone() {
+        let (made, started, _) = new_tab(false, wire(WireErrorKind::NotFound), true);
+        assert_eq!(made.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!started);
+    }
+
+    #[test]
+    fn a_shell_that_is_refused_a_tab_is_ended_or_named() {
+        let (made, _, ended) = new_tab(true, wire(WireErrorKind::NotFound), true);
+        let said = made.unwrap_err().to_string();
+        assert_eq!(ended, Some(6));
+        assert!(!said.contains("%6"), "nothing is left to name: {said}");
+
+        let (made, _, ended) = new_tab(true, wire(WireErrorKind::NotFound), false);
+        let error = made.unwrap_err();
+        assert_eq!(ended, Some(6));
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("%6"), "{error}");
+    }
+
+    #[test]
+    fn a_shell_somebody_else_gave_a_tab_first_is_left_there() {
+        let refused = || wire(WireErrorKind::InvalidInput);
+        let (made, _, ended) = new_tab_beside(true, Some(6), refused(), true);
+        assert!(made.unwrap_err().to_string().contains("%6"));
+        assert_eq!(ended, None);
+
+        let (_, _, ended) = new_tab_beside(true, Some(5), refused(), true);
+        assert_eq!(ended, Some(6), "another pane's tab is no reason");
+    }
+
+    #[test]
+    fn a_shell_whose_tab_nobody_answered_for_is_named_and_left_alone() {
+        for answer in [wire(WireErrorKind::ConnectionReset), Ok(ReplyOk::Unit)] {
+            let (made, _, ended) = new_tab(true, answer, true);
+            let said = made.unwrap_err().to_string();
+            assert!(said.contains("%6"), "{said}");
+            assert_eq!(ended, None);
+        }
+    }
+
+    #[test]
+    fn a_shell_with_its_tab_is_the_phones() {
+        let tab = ReplyOk::TabTree(Box::new(Tab::leaf(6)));
+        let (made, _, ended) = new_tab(true, Ok(tab), true);
+        assert_eq!(made.unwrap().pane_id, 6);
+        assert_eq!(ended, None);
     }
 }

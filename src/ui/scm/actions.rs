@@ -282,6 +282,7 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         if intent == ScmIntent::Refresh {
+            self.scm_note_asked(repo.host, &repo.root, cx);
             self.scm_invalidate(repo.host, &repo.root, cx);
             cx.notify();
             return;
@@ -891,8 +892,11 @@ mod target_gpui_tests {
     use super::*;
     use crate::daemon::protocol::DaemonMsg;
     use crate::terminal::git_data::status_of;
+    use crate::terminal::git_diff::DiffSource;
     use crate::ui::app::test_window::harness_with_tabs;
+    use crate::ui::diff_overlay::DiffLoad;
     use crate::ui::host_ops::HostId;
+    use crate::ui::scm::panel::RepoLookup;
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use gpui_component::WindowExt as _;
     use std::path::{Path, PathBuf};
@@ -1217,6 +1221,320 @@ mod target_gpui_tests {
         assert_eq!(git(&b, &["log", "-1", "--format=%s"]), "asked");
         assert_eq!(git(&b, &["rev-parse", "HEAD^"]), first);
         app.update(&mut vcx, |app, _| assert!(app.scm.amends(&key(&a))));
+    }
+
+    /// A pane in a repository, and the panel open on it, have it read again and
+    /// again. Its own filter has a part in that once the user asked to see what
+    /// changed, in whichever way, and not before.
+    #[gpui::test]
+    fn a_repositorys_filter_waits_for_the_user_to_ask(cx: &mut TestAppContext) {
+        type Ask = fn(&mut Tty7App, RepoKey, &mut Window, &mut Context<Tty7App>);
+        let ways: [(&str, Ask); 5] = [
+            ("refresh", |app, repo, window, cx| {
+                app.run_scm_action_on(repo, ScmIntent::Refresh, window, cx)
+            }),
+            ("retry", |app, repo, _, cx| {
+                let host = HostRegistry::get(cx, repo.host).unwrap();
+                app.scm_retry_status(host, repo.root, cx)
+            }),
+            ("a verb", |app, _, window, cx| {
+                app.run_scm_action(ScmIntent::Refresh, window, cx)
+            }),
+            ("an operation", |app, repo, window, cx| {
+                app.scm_op(repo, GitOp::StageAll, window, cx)
+            }),
+            ("a diff", |app, repo, window, cx| {
+                app.open_diff_overlay(repo.host, repo.root, DiffSource::Worktree, None, window, cx)
+            }),
+        ];
+        for (way, ask) in ways {
+            let repos = Repos::new();
+            let a = repos.root("a");
+            let mark = repos.dir.path().join("ran");
+            let filter = format!("echo x >'{}'; cat", mark.display());
+            git(&a, &["config", "filter.f.clean", &filter]);
+            std::fs::write(a.join(".git/info/attributes"), "* filter=f\n").unwrap();
+            let ran = || std::fs::remove_file(&mark).is_ok();
+            let (app, mut vcx, mut panes) = window_in(cx, &a, &repos.root("b"));
+            let mut cd = |vcx: &mut VisualTestContext, name: &str| {
+                let dir = a.join(name);
+                std::fs::create_dir(&dir).unwrap();
+                DaemonMsg::Cwd(dir.clone()).encode(&mut panes[0]).unwrap();
+                until(&app, vcx, "the pane was never counted", |vcx| {
+                    // A pane looks where it is now and then.
+                    vcx.executor()
+                        .advance_clock(std::time::Duration::from_secs(1));
+                    vcx.update(|_, cx| {
+                        cx.try_global::<crate::terminal::git_status::GitStatusCache>()
+                            .and_then(|cache| cache.status_for(HostId::LOCAL, &dir))
+                            .is_some_and(|status| (status.added, status.removed) == (1, 1))
+                    })
+                });
+            };
+            cd(&mut vcx, "first");
+            assert!(!ran(), "{way}: nobody asked");
+            close_the_panel(&app, &mut vcx);
+
+            let repo = RepoKey {
+                host: HostId::LOCAL,
+                root: a.clone(),
+            };
+            app.update_in(&mut vcx, |app, window, cx| ask(app, repo, window, cx));
+            until(&app, &mut vcx, "it was not taken for asking", |vcx| {
+                asked(vcx, HostId::LOCAL, &a)
+            });
+            if way == "refresh" {
+                let host = vcx.update(|_, cx| HostRegistry::get(cx, HostId::LOCAL).unwrap());
+                app.update(&mut vcx, |app, cx| app.scm_refresh(host, a.clone(), cx));
+                until(&app, &mut vcx, "the panel left the filter out", |_| ran());
+            }
+            if way == "an operation" {
+                until(&app, &mut vcx, "nothing was staged", |_| staged(&a) == "f");
+            }
+            // For all of them, a file that is not in the index as it is.
+            std::fs::write(a.join("f"), "three\n").unwrap();
+            ran();
+            cd(&mut vcx, "second");
+            assert!(ran(), "{way}: the pane left the filter out");
+            assert!(!asked(&mut vcx, HostId::LOCAL, &repos.root("b")));
+        }
+    }
+
+    fn asked(vcx: &mut VisualTestContext, host: HostId, root: &Path) -> bool {
+        vcx.update(|_, cx| crate::terminal::git_data::asked_on(cx, host)(root))
+    }
+
+    fn open_a_diff(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        host: HostId,
+        dir: &Path,
+        source: DiffSource,
+    ) {
+        app.update_in(vcx, |app, window, cx| {
+            app.open_diff_overlay(host, dir.to_path_buf(), source, None, window, cx)
+        });
+    }
+
+    /// The root, and the lines added and removed, of the diff on screen.
+    fn diff_on_screen(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> Option<(PathBuf, (u32, u32))> {
+        app.update(vcx, |app, _| {
+            let overlay = app.tabs[app.active].diff_overlay.as_ref()?;
+            match &overlay.load {
+                DiffLoad::Ready(snap) => Some((snap.root.clone(), snap.totals())),
+                _ => None,
+            }
+        })
+    }
+
+    /// The panel has read a file as changed that the repository's own filter
+    /// has as it is in the index. The diff the user opens says so, and the
+    /// panel then too, with nothing having happened to the repository.
+    #[gpui::test]
+    fn what_was_read_before_the_user_asked_is_read_again(cx: &mut TestAppContext) {
+        for in_flight in [false, true] {
+            let repos = Repos::new();
+            let a = repos.root("a");
+            git(&a, &["config", "filter.f.clean", "sed s/two/one/"]);
+            std::fs::write(a.join(".git/info/attributes"), "* filter=f\n").unwrap();
+            let (app, mut vcx, _panes) = window_in(cx, &a, &repos.root("b"));
+            let changed = |vcx: &mut VisualTestContext| {
+                vcx.update(|_, cx| status_of(cx, HostId::LOCAL, &a).unwrap().entries.len())
+            };
+            assert_eq!(changed(&mut vcx), 1, "nobody asked");
+
+            if in_flight {
+                // One more look, which does not land before the user asked.
+                app.update(&mut vcx, |app, cx| {
+                    let host = HostRegistry::get(cx, HostId::LOCAL).unwrap();
+                    app.scm_invalidate(HostId::LOCAL, &a, cx);
+                    app.scm_refresh(host, a.clone(), cx);
+                    app.scm_note_asked(HostId::LOCAL, &a, cx);
+                });
+            } else {
+                open_a_diff(&app, &mut vcx, HostId::LOCAL, &a, DiffSource::Worktree);
+                until(&app, &mut vcx, "the diff never came", |vcx| {
+                    diff_on_screen(&app, vcx) == Some((a.clone(), (0, 0)))
+                });
+            }
+            until(&app, &mut vcx, "the panel kept what it had read", |vcx| {
+                changed(vcx) == 0
+            });
+        }
+    }
+
+    /// A diff that is open is read again when the counts beside it move. The
+    /// directory it was opened in can be in another repository by then, and
+    /// that one nobody asked about.
+    #[gpui::test]
+    fn a_diff_that_is_read_again_by_itself_was_not_asked_for(cx: &mut TestAppContext) {
+        let repos = Repos::new();
+        let (a, b) = (repos.root("a"), repos.root("b"));
+        let mark = repos.dir.path().join("ran");
+        let filter = format!("echo x >'{}'; sed /three/d", mark.display());
+        git(&b, &["config", "filter.f.clean", &filter]);
+        std::fs::write(b.join(".git/info/attributes"), "* filter=f\n").unwrap();
+        std::fs::write(b.join("f"), "two\nthree\n").unwrap();
+        let ran = || std::fs::remove_file(&mark).is_ok();
+        let sub = a.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+
+        let (app, mut vcx, mut panes) = window_in(cx, &a, &a);
+        close_the_panel(&app, &mut vcx);
+        let mut cd = |vcx: &mut VisualTestContext, dir: &Path, counts: (u32, u32)| {
+            DaemonMsg::Cwd(dir.to_path_buf())
+                .encode(&mut panes[0])
+                .unwrap();
+            until(&app, vcx, "the pane was never counted", |vcx| {
+                vcx.executor()
+                    .advance_clock(std::time::Duration::from_secs(1));
+                let there = app.update_in(vcx, |app, window, cx| {
+                    app.scm_pane_target(window, cx)
+                        .is_some_and(|(_, cwd)| cwd == dir)
+                });
+                there
+                    && vcx.update(|_, cx| {
+                        cx.try_global::<crate::terminal::git_status::GitStatusCache>()
+                            .and_then(|cache| cache.status_for(HostId::LOCAL, dir))
+                            .is_some_and(|status| (status.added, status.removed) == counts)
+                    })
+            });
+        };
+        cd(&mut vcx, &sub, (1, 1));
+        open_a_diff(&app, &mut vcx, HostId::LOCAL, &sub, DiffSource::Head);
+        until(&app, &mut vcx, "the diff never came", |vcx| {
+            diff_on_screen(&app, vcx) == Some((a.clone(), (1, 1)))
+        });
+        assert!(asked(&mut vcx, HostId::LOCAL, &a));
+
+        cd(&mut vcx, &a, (1, 1));
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::rename(&b, &sub).unwrap();
+        cd(&mut vcx, &sub, (2, 1));
+        until(&app, &mut vcx, "the diff was not read again", |vcx| {
+            diff_on_screen(&app, vcx) == Some((sub.clone(), (2, 1)))
+        });
+        assert!(!ran(), "nobody asked");
+        assert!(!asked(&mut vcx, HostId::LOCAL, &sub));
+
+        // Opened once more, while it is being read by itself.
+        app.update(&mut vcx, |app, cx| {
+            let host = HostRegistry::get(cx, HostId::LOCAL).unwrap();
+            for by_user in [false, false, true, false] {
+                let (host, dir) = (host.clone(), sub.clone());
+                app.spawn_diff_probe_for(host, dir, DiffSource::Head, by_user, cx);
+            }
+        });
+        until(&app, &mut vcx, "it was not taken for asking", |vcx| {
+            diff_on_screen(&app, vcx) == Some((sub.clone(), (1, 1)))
+        });
+        assert!(ran());
+        assert!(asked(&mut vcx, HostId::LOCAL, &sub));
+
+        // By itself again, but now of a repository that was asked about.
+        cd(&mut vcx, &a, (1, 1));
+        std::fs::write(sub.join("f"), "two\nthree\nfour\n").unwrap();
+        cd(&mut vcx, &sub, (2, 1));
+        until(&app, &mut vcx, "it was read without the filter", |vcx| {
+            diff_on_screen(&app, vcx) == Some((sub.clone(), (2, 1)))
+        });
+    }
+
+    /// What stands before the line end in its path is another repository.
+    #[gpui::test]
+    fn the_panel_finds_the_repository_whose_path_has_a_line_end(cx: &mut TestAppContext) {
+        let repos = Repos::new();
+        let a = repos.root("a");
+        let (app, mut vcx, _panes) = window_in(cx, &a, &repos.root("b"));
+        let odd = a.with_file_name("a\nb");
+        std::fs::rename(repos.root("b"), &odd).unwrap();
+        let mut found = None;
+        until(&app, &mut vcx, "it was never looked up", |vcx| {
+            app.update(vcx, |app, cx| {
+                let host = HostRegistry::get(cx, HostId::LOCAL).unwrap();
+                if let RepoLookup::Root(root) = app.scm_repo_root(&host, &odd, cx) {
+                    found = Some(root);
+                }
+            });
+            found.is_some()
+        });
+        assert_eq!(found, Some(odd));
+    }
+
+    /// The next connection to the machine has the same id.
+    #[gpui::test]
+    fn what_was_asked_goes_with_the_connection(cx: &mut TestAppContext) {
+        let repos = Repos::new();
+        let a = repos.root("a");
+        let (app, mut vcx, _panes) = window_in(cx, &a, &repos.root("b"));
+        close_the_panel(&app, &mut vcx);
+        let connect = |vcx: &mut VisualTestContext| {
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                use tty7_core::host::{local::LocalHost, server::serve};
+                let _ = serve(server, LocalHost::new());
+            });
+            let hello = tty7_core::daemon::control::ControlHello::host_rpc("t", "h");
+            let host = tty7_core::host::remote::RemoteHost::over_unix(client, "test:away", &hello)
+                .unwrap();
+            let host = host.into_shared();
+            let id = host.id();
+            vcx.update(|_, cx| HostRegistry::insert(cx, host));
+            id
+        };
+        let landed = |vcx: &mut VisualTestContext| {
+            until(&app, vcx, "the diff never came", |vcx| {
+                app.update(vcx, |app, _| app.diff_probes_inflight.is_empty())
+            });
+        };
+
+        // Gone, and there again, before the first answer.
+        let away = connect(&mut vcx);
+        open_a_diff(&app, &mut vcx, away, &a, DiffSource::Worktree);
+        vcx.update(|_, cx| HostRegistry::remove(cx, away));
+        connect(&mut vcx);
+        landed(&mut vcx);
+        assert_eq!(diff_on_screen(&app, &mut vcx), Some((a.clone(), (1, 1))));
+        assert!(!asked(&mut vcx, away, &a), "the answer came too late");
+
+        // The same for what a verb reads first.
+        let read = std::rc::Rc::new(());
+        app.update_in(&mut vcx, |app, window, cx| {
+            let host = HostRegistry::get(cx, away).unwrap();
+            let read = std::rc::Rc::clone(&read);
+            let then = move |_: &mut Tty7App, _, _, _: &mut Window, _: &mut Context<Tty7App>| {
+                panic!("went on with the answer of another connection, {read:?}")
+            };
+            app.scm_read_now(host, a.clone(), None, window, cx, then);
+            HostRegistry::remove(cx, away);
+        });
+        connect(&mut vcx);
+        until(&app, &mut vcx, "it was never read", |_| {
+            std::rc::Rc::strong_count(&read) == 1
+        });
+        assert!(!asked(&mut vcx, away, &a), "nor there");
+
+        // The diff is all that was ever read there.
+        open_a_diff(&app, &mut vcx, away, &a, DiffSource::Head);
+        landed(&mut vcx);
+        assert!(asked(&mut vcx, away, &a));
+        vcx.update(|_, cx| HostRegistry::remove(cx, away));
+        until(&app, &mut vcx, "it was kept", |vcx| !asked(vcx, away, &a));
+        connect(&mut vcx);
+        vcx.background_executor.run_until_parked();
+        assert!(!asked(&mut vcx, away, &a));
+
+        // Opened once more on the new connection, before the answer of the old.
+        open_a_diff(&app, &mut vcx, away, &a, DiffSource::Staged);
+        vcx.update(|_, cx| HostRegistry::remove(cx, away));
+        connect(&mut vcx);
+        app.update(&mut vcx, |app, _| app.tabs[app.active].diff_overlay = None);
+        open_a_diff(&app, &mut vcx, away, &a, DiffSource::Staged);
+        landed(&mut vcx);
+        assert!(asked(&mut vcx, away, &a), "that one was asked too");
     }
 
     #[gpui::test]

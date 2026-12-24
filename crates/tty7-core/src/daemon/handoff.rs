@@ -24,6 +24,10 @@
 //! the same terminal output `scrollback` makes people opt in to storing. A
 //! handoff should not be a way to write it to disk behind their back.
 //!
+//! Panes go on writing all this while. Their readers are stopped before the
+//! rings are written down, so what comes later waits in the terminals, and the
+//! new image reads on from there. If the exec fails, this one does.
+//!
 //! Not everything can cross:
 //!
 //! - **Native SSH panes.** Their session is a cipher state and a set of tasks
@@ -36,6 +40,14 @@
 //!   cross nor be closed unasked. While one is open the handoff is refused,
 //!   before any pane is closed, and the daemon goes on serving. A broken
 //!   native-SSH pane is hung up like any other.
+//! - **A call the filesystem does not answer.** `execve` first waits for every
+//!   other thread to end, and one asking about a directory on a mount whose
+//!   server is gone may never do. While such a call made for a pane is out,
+//!   the handoff is refused in the same way ([`crate::daemon::fs_calls`]).
+//! - **What a reader is still busy with after half a second.** One pane does
+//!   not hold up the others: the handoff goes ahead without that one read.
+//! - **An image or a clipboard write that is not all there yet.** Only its
+//!   opening crosses, so that the rest of it is not shown as text.
 //! - **Client connections.** A window is holding a socket to us; that socket
 //!   dies with the image. Clients reconnect and reattach by pane id, which is
 //!   the path they already use after any restart — except that this time the

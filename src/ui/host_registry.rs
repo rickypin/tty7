@@ -31,6 +31,12 @@ impl HostRegistry {
         }
     }
 
+    /// Whether `host` is the connection to its machine now, and not one before
+    /// it, which had the same id.
+    pub fn is_current(cx: &App, host: &SharedHost) -> bool {
+        HostRegistry::lookup(cx, host.id()).is_some_and(|now| std::sync::Arc::ptr_eq(&now, host))
+    }
+
     pub fn local(cx: &mut App) -> SharedHost {
         HostRegistry::get(cx, HostId::LOCAL).expect("the local host is always registered")
     }

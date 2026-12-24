@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use crate::core::git::{GitStatus, RepoProbe, RepoSnapshot, probe_repo};
+pub use crate::core::git::{GitStatus, RepoProbe, RepoSnapshot};
 use crate::ui::host_ops::{ByHost, HostId, InFlight};
 
 /// The spelling a directory is keyed by in here.
