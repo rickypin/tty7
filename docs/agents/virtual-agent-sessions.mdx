@@ -768,7 +768,8 @@ Routing rules:
    app-server, so neither the hook's process nor its `$TTY7_PANE` says which pane
    a report is about. (A `codex exec`, `review` or `mcp-server` runs its own
    hooks. Its reports without an `agent_id` go to the pane it runs in, like any
-   other agent's, where the daemon can read the command line: Linux and macOS.) The daemon finds the pane by the report's session
+   other agent's. It is told by the words of its command line, which the daemon
+   reads on Linux and macOS only.) The daemon finds the pane by the report's session
    (`codex_report_target`), for a subagent as for the pane's own agent. A report
    with an `agent_id` goes to the row that subagent has, in whatever pane, also
    when that pane is gone. When it has none, its `SubagentStart` makes one: under
