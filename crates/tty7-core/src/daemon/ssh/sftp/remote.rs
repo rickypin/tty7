@@ -20,6 +20,7 @@ use russh_sftp::client::{Config, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::POSIX_RENAME_MARK;
@@ -57,6 +58,8 @@ pub(super) const WRITE: usize = 32 * 1024;
 
 /// Write requests under way at a time, for what one channel's window holds.
 const WRITES_AT_ONCE: usize = 64;
+
+const LOST: &str = "the connection was lost, or the server ended SFTP";
 
 /// What is known of the stream a session runs over.
 pub(super) struct Line {
@@ -157,6 +160,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         if this.let_go[0].is_over(cx) {
+            this.line.end();
             return Poll::Ready(Ok(()));
         }
         let before = buf.filled().len();
@@ -243,7 +247,9 @@ impl Sftp {
     /// Whether to open another session rather than ask this one for more. An
     /// answer that comes late goes by its request's number and is dropped, so
     /// it cannot be taken for another; but the server may be stuck on that
-    /// request for good, and what it opened for one is never closed.
+    /// request for good, and what it opened for one is never closed. The
+    /// library, too, can run out: it counts what is open up to what the server
+    /// allows, and a file given up or a listing refused stays in that count.
     pub(super) fn is_spent(&self) -> bool {
         self.spent.load(Ordering::SeqCst) || self.hold.line.has_ended()
     }
@@ -276,7 +282,10 @@ impl<'a> Remote<'a> {
             tokio::select! {
                 biased;
                 answer = &mut request => {
-                    if let Err(SftpError::UnexpectedPacket | SftpError::Timeout) = answer {
+                    if let Err(
+                        SftpError::UnexpectedPacket | SftpError::Timeout | SftpError::Limited(_),
+                    ) = answer
+                    {
                         self.sftp.spent.store(true, Ordering::SeqCst);
                     }
                     return answer;
@@ -297,7 +306,7 @@ impl<'a> Remote<'a> {
 
     fn unanswered(self) -> SftpError {
         SftpError::UnexpectedBehavior(match self.sftp.hold.line.has_ended() {
-            true => "the connection was lost, or the server ended SFTP".to_string(),
+            true => LOST.to_string(),
             false => format!("the server has not answered for {:?}", self.patience),
         })
     }
@@ -367,7 +376,11 @@ impl<'a> Remote<'a> {
             .session
             .open_with_flags_and_attributes(path, flags, attrs);
         let file = self.answer(open).await?;
-        Ok(RemoteFile { file, remote: self })
+        Ok(RemoteFile {
+            file: Some(file),
+            closing: None,
+            remote: self,
+        })
     }
 }
 
@@ -376,7 +389,9 @@ impl<'a> Remote<'a> {
 /// The library gives a refusal to read or write as text, so here an error does
 /// not say whether there was an answer.
 pub(super) struct RemoteFile<'a> {
-    file: LibraryFile,
+    /// `None` once it is being closed.
+    file: Option<LibraryFile>,
+    closing: Option<JoinHandle<Result<(), SftpError>>>,
     remote: Remote<'a>,
 }
 
@@ -384,18 +399,40 @@ fn as_text(e: std::io::Error) -> SftpError {
     SftpError::UnexpectedBehavior(e.to_string())
 }
 
+/// Closes `file` in a task of its own, which goes on when nobody waits for it
+/// any longer. The library asks for it a second time if it is broken off, and
+/// by then the server may know another file by the same number. And it takes a
+/// file off its count of open ones only here, not when that is dropped.
+fn close_apart(mut file: LibraryFile, line: Arc<Line>) -> JoinHandle<Result<(), SftpError>> {
+    tokio::spawn(async move {
+        tokio::select! {
+            closed = file.shutdown() => closed.map_err(as_text),
+            () = line.until_ended() => Err(SftpError::UnexpectedBehavior(LOST.to_string())),
+        }
+    })
+}
+
 impl RemoteFile<'_> {
+    fn file(&self) -> &LibraryFile {
+        self.file.as_ref().expect("asked of only while open")
+    }
+
+    fn file_mut(&mut self) -> &mut LibraryFile {
+        self.file.as_mut().expect("asked of only while open")
+    }
+
     pub(super) async fn metadata(&self) -> Result<FileAttributes, SftpError> {
-        self.remote.answer(self.file.metadata()).await
+        self.remote.answer(self.file().metadata()).await
     }
 
     pub(super) async fn set_metadata(&self, attrs: FileAttributes) -> Result<(), SftpError> {
-        self.remote.answer(self.file.set_metadata(attrs)).await
+        self.remote.answer(self.file().set_metadata(attrs)).await
     }
 
     pub(super) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, SftpError> {
-        let read = async { self.file.read(buf).await.map_err(as_text) };
-        self.remote.answer(read).await
+        let remote = self.remote;
+        let read = async { self.file_mut().read(buf).await.map_err(as_text) };
+        remote.answer(read).await
     }
 
     /// Sends `data`, saying after each part how much that was. The answers to
@@ -405,21 +442,57 @@ impl RemoteFile<'_> {
         data: &[u8],
         mut sent: impl FnMut(usize),
     ) -> Result<(), SftpError> {
+        let remote = self.remote;
         for part in data.chunks(WRITE) {
-            let write = async { self.file.write_all(part).await.map_err(as_text) };
-            self.remote.answer(write).await?;
+            let write = async { self.file_mut().write_all(part).await.map_err(as_text) };
+            remote.answer(write).await?;
             sent(part.len());
         }
         Ok(())
     }
 
     pub(super) async fn flush(&mut self) -> Result<(), SftpError> {
-        let flush = async { self.file.flush().await.map_err(as_text) };
-        self.remote.answer(flush).await
+        let remote = self.remote;
+        let flush = async { self.file_mut().flush().await.map_err(as_text) };
+        remote.answer(flush).await
     }
 
-    pub(super) async fn shutdown(&mut self) -> Result<(), SftpError> {
-        let close = async { self.file.shutdown().await.map_err(as_text) };
-        self.remote.answer(close).await
+    /// Closes the file, or waits on for that if it was begun before.
+    pub(super) async fn close(&mut self) -> Result<(), SftpError> {
+        let remote = self.remote;
+        if let Some(file) = self.file.take() {
+            self.closing = Some(close_apart(file, Arc::clone(&remote.sftp.hold.line)));
+        }
+        let closed = async {
+            let Some(closing) = &mut self.closing else {
+                return Ok(());
+            };
+            let closed = closing.await;
+            self.closing = None;
+            closed.unwrap_or_else(|e| Err(as_text(e.into())))
+        };
+        remote.answer(closed).await
+    }
+
+    /// Closes a file nothing is to come of. What is asked next comes after
+    /// that for the server.
+    ///
+    /// Unless it was being closed already, this leaves it to the library's
+    /// drop, for which the answers to the writes under way do not matter.
+    pub(super) async fn give_up(mut self) {
+        match self.file.take() {
+            Some(file) => drop(file),
+            None => drop(self.close().await),
+        }
+    }
+}
+
+impl Drop for RemoteFile<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            close_apart(file, Arc::clone(&self.remote.sftp.hold.line));
+        }
     }
 }

@@ -268,6 +268,26 @@ impl Job {
         }
     }
 
+    /// What comes of `request`, which a cancel does not break off: that shows
+    /// at once, and the request is waited out behind it. For one that opens
+    /// something on the server, which without the answer nobody could close.
+    async fn see_through<T>(&self, request: impl Future<Output = T>) -> T {
+        let mut request = pin!(request);
+        tokio::select! {
+            biased;
+            done = &mut request => return done,
+            () = self.cancelled() => self.show_stopped(CANCELLED),
+        }
+        request.await
+    }
+
+    fn still_wanted(&self) -> Result<(), Stopped> {
+        match self.is_cancelled() {
+            true => Err(CANCELLED),
+            false => Ok(()),
+        }
+    }
+
     fn set_total(&self, total: u64) {
         self.progress.lock().unwrap().set_total(total);
     }
@@ -434,7 +454,12 @@ impl SftpManager {
                 let conn = conn?;
                 // On its own, since a transfer does not wait for this to the
                 // end: an open given up halfway leaves the channel behind.
-                let open = async move { self.session_for(&conn).await.ok() };
+                let open = async move {
+                    match answers(&conn, self.patience.answer).await {
+                        true => self.session_for(&conn).await.ok(),
+                        false => None,
+                    }
+                };
                 tokio::spawn(open).await.ok().flatten()
             })
         })
@@ -511,13 +536,52 @@ impl SftpManager {
                 return Ok(cached.sftp.clone());
             }
         }
-        let sftp = open_sftp(conn).await?;
+        // Gone from here before another is opened, or a server with no room for
+        // both would refuse the new one for as long as the old one is kept.
+        let sftp = match guard.take() {
+            Some(old) => {
+                drop(old);
+                open_sftp_in_place(conn).await?
+            }
+            None => open_sftp(conn).await?,
+        };
         *guard = Some(CachedSession {
             conn: Arc::downgrade(conn),
             sftp: sftp.clone(),
         });
         Ok(sftp)
     }
+}
+
+/// Whether the server answers, or the connection is known to be gone. To be
+/// asked before opening a session nobody waits for: an open without an answer
+/// writes the connection off, and its forwards stop, where it might have come
+/// back. This only has a forward cancelled, one that nobody set up.
+async fn answers(conn: &SshConnection, patience: Duration) -> bool {
+    let asked = conn.cancel_remote_forward("tty7-asks-for-any-answer", 0);
+    tokio::time::timeout(patience, asked).await.is_ok()
+}
+
+/// How long to wait before asking again for a session in the place of one just
+/// given up, each time the server says that it has no room.
+const ROOM_AFTER: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
+
+/// [`open_sftp`] for when another session has just been let go of. sshd counts
+/// that one until the program behind it has ended, a moment after its channel
+/// was closed.
+async fn open_sftp_in_place(conn: &Arc<SshConnection>) -> Result<Arc<Sftp>, String> {
+    for wait in ROOM_AFTER {
+        match open_sftp(conn).await {
+            Err(_) if conn.is_alive() && conn.is_saturated() => tokio::time::sleep(wait).await,
+            opened => return opened,
+        }
+    }
+    open_sftp(conn).await
 }
 
 /// Whether to ask once more, on another session, when the first went without
@@ -929,10 +993,10 @@ async fn list_dir(sftp: Remote<'_>, path: &str) -> Result<Vec<SftpEntry>, String
 }
 
 /// What to say of a request that was to change something. No answer is not a
-/// no: the server may have done it.
+/// no: the server may have done it, unless the library kept it back.
 fn not_done(e: SftpError, what: &str) -> String {
     match e {
-        SftpError::Status(_) => format!("{e}"),
+        SftpError::Status(_) | SftpError::Limited(_) => format!("{e}"),
         _ => format!("the server did not say whether it {what}: {e}"),
     }
 }
@@ -959,7 +1023,7 @@ async fn run_op(sftp: Remote<'_>, op: &SftpOp) -> Result<SftpOpResult, String> {
                 .await
                 .map_err(|e| not_done(e, &format!("created {path}")))?;
             file.flush().await.ok();
-            file.shutdown().await.ok();
+            file.close().await.ok();
             SftpOpResult::Done
         }
         SftpOp::RemoveFile { path } => {
@@ -1083,7 +1147,7 @@ async fn put(
             on_progress(written);
         }
         file.flush().await?;
-        file.shutdown().await
+        file.close().await
     };
     write
         .await
@@ -1149,9 +1213,7 @@ async fn run_transfer(transfer: Transfer, spec: SftpTransferSpec) {
 }
 
 async fn download(sftp: Remote<'_>, spec: &SftpTransferSpec, job: &Job) -> Result<(), Stopped> {
-    let total = job
-        .unless_cancelled(remote_size(sftp, &spec.remote, spec.recursive))
-        .await?;
+    let total = remote_size(sftp, &spec.remote, spec.recursive, job).await?;
     job.set_total(total);
 
     let root_attrs = job
@@ -1160,9 +1222,7 @@ async fn download(sftp: Remote<'_>, spec: &SftpTransferSpec, job: &Job) -> Resul
         .map_err(|e| format!("{e}"))?;
     let mut stack = vec![(spec.remote.clone(), spec.local.clone(), root_attrs)];
     while let Some((rpath, lpath, attrs)) = stack.pop() {
-        if job.is_cancelled() {
-            return Err(CANCELLED);
-        }
+        job.still_wanted()?;
         if attrs.is_dir() {
             if !spec.recursive {
                 return Err("remote path is a directory (enable recursive)"
@@ -1172,10 +1232,9 @@ async fn download(sftp: Remote<'_>, spec: &SftpTransferSpec, job: &Job) -> Resul
             tokio::fs::create_dir_all(&lpath)
                 .await
                 .map_err(|e| format!("create local dir: {e}"))?;
-            let read_dir = job
-                .unless_cancelled(sftp.read_dir(rpath.clone()))
-                .await?
-                .map_err(|e| format!("{e}"))?;
+            let read_dir = job.see_through(sftp.read_dir(rpath.clone())).await;
+            job.still_wanted()?;
+            let read_dir = read_dir.map_err(|e| format!("{e}"))?;
             for entry in read_dir {
                 let name = entry.file_name();
                 if name == "." || name == ".." {
@@ -1215,10 +1274,9 @@ async fn download_file(
     let temp = download_temp_path(lpath);
     let result: Result<(), Stopped> = async {
         let open = sftp.open(rpath.to_string(), OpenFlags::READ, FileAttributes::empty());
-        let mut remote = job
-            .unless_cancelled(open)
-            .await?
-            .map_err(|e| format!("{e}"))?;
+        let remote = job.see_through(open).await;
+        job.still_wanted()?;
+        let mut remote = remote.map_err(|e| format!("{e}"))?;
         let mut local = tokio::fs::File::create(&temp)
             .await
             .map_err(|e| format!("create {}: {e}", temp.display()))?;
@@ -1268,9 +1326,7 @@ async fn upload(transfer: &Transfer, spec: &SftpTransferSpec) -> Result<(), Stop
         .is_dir();
     let mut stack = vec![(spec.local.clone(), spec.remote.clone(), root_is_dir)];
     while let Some((lpath, rpath, is_dir)) = stack.pop() {
-        if job.is_cancelled() {
-            return Err(CANCELLED);
-        }
+        job.still_wanted()?;
         if is_dir {
             if !spec.recursive {
                 return Err("local path is a directory (enable recursive)"
@@ -1338,35 +1394,34 @@ async fn upload_file(transfer: &Transfer, lpath: &Path, rpath: &str) -> Result<(
     if replaced.as_ref().and_then(mode_bits).is_some() {
         attrs.permissions = Some(PRIVATE_MODE);
     }
-    let opened = job
-        .unless_cancelled(sftp.open(temp.clone(), flags, attrs))
-        .await;
-    let remote = match opened {
-        Ok(Ok(remote)) => remote,
-        // What is at that name, if anything, is not this upload's.
-        Ok(Err(e @ SftpError::Status(_))) => {
-            return Err(format!("open remote temp {temp}: {e}").into());
+    let opened = job.see_through(sftp.open(temp.clone(), flags, attrs)).await;
+    let mut remote = match opened {
+        Ok(remote) => remote,
+        Err(e) => {
+            let why = match job.is_cancelled() {
+                true => CANCELLED,
+                false => format!("open remote temp {temp}: {e}").into(),
+            };
+            return Err(match e {
+                // What is at that name, if anything, is not this upload's.
+                SftpError::Status(_) | SftpError::Limited(_) => why,
+                _ => transfer.abandon(&temp, None, why).await,
+            });
         }
-        Ok(Err(e)) => {
-            let why = format!("open remote temp {temp}: {e}").into();
-            return Err(transfer.abandon(&temp, false, why).await);
-        }
-        Err(why) => return Err(transfer.abandon(&temp, false, why).await),
     };
     let replaces = replaced.as_ref().map(|before| (target.as_str(), before));
-    let written = job
-        .unless_cancelled(write_upload(sftp, &mut local, remote, &temp, replaces, job))
-        .await;
-    match written {
-        Ok(Ok(())) if job.is_cancelled() => Err(transfer.abandon(&temp, true, CANCELLED).await),
+    let write = write_upload(sftp, &mut local, &mut remote, &temp, replaces, job);
+    let why = match job.unless_cancelled(write).await {
+        Ok(Ok(())) if job.is_cancelled() => CANCELLED,
         Ok(Ok(())) => {
-            transfer
+            return transfer
                 .put_in_place(&temp, &target, replaced.is_some())
-                .await
+                .await;
         }
-        Ok(Err(e)) => Err(transfer.abandon(&temp, true, e.into()).await),
-        Err(why) => Err(transfer.abandon(&temp, true, why).await),
-    }
+        Ok(Err(e)) => e.into(),
+        Err(why) => why,
+    };
+    Err(transfer.abandon(&temp, Some(remote), why).await)
 }
 
 /// How long a cancel waits for an upload that is just being put in place. A
@@ -1434,9 +1489,18 @@ impl Transfer {
     }
 
     /// Clears the upload away and says how the transfer ended. A cancel shows
-    /// at once, whether it is why this is done or comes meanwhile.
-    async fn abandon(&self, temp: &str, made: bool, why: Stopped) -> Stopped {
-        let mut clearing = pin!(self.clear(temp, made));
+    /// at once, whether it is why this is done or comes meanwhile. The panel
+    /// then lists the folder, so the requests go out before that. `file` is
+    /// what the server opened, if it said so, and is closed first: Windows does
+    /// not delete an open file.
+    async fn abandon(&self, temp: &str, file: Option<RemoteFile<'_>>, why: Stopped) -> Stopped {
+        let made = file.is_some();
+        let mut clearing = pin!(async {
+            if let Some(file) = file {
+                file.give_up().await;
+            }
+            self.clear(temp, made).await
+        });
         let cleared = tokio::select! {
             biased;
             cleared = &mut clearing => cleared,
@@ -1453,18 +1517,19 @@ impl Transfer {
 
     /// Moves a finished upload to where it is to be. A cancel does not break
     /// this off, since the server may have deleted the file that was there to
-    /// make room, but it does not wait for it either, past [`LAST_STEP`].
+    /// make room, but it does not wait for it either, past [`LAST_STEP`]. Only
+    /// [`replace_by_deleting`] looks for one, before it deletes that file.
     async fn put_in_place(&self, temp: &str, target: &str, replaces: bool) -> Result<(), Stopped> {
         let placing = async {
             match replaces {
                 true => replace_file(self, temp, target).await,
-                false => place_new_file(self, temp, target).await,
+                false => Ok(place_new_file(self, temp, target).await?),
             }
         };
         let mut placing = pin!(placing);
         tokio::select! {
             biased;
-            placed = &mut placing => return placed.map_err(Stopped::Failed),
+            placed = &mut placing => return placed,
             () = async {
                 self.job.cancelled().await;
                 tokio::time::sleep(LAST_STEP).await;
@@ -1474,10 +1539,20 @@ impl Transfer {
             "cancelled while the server was putting the upload in place: {target} may already \
              be the new file"
         )));
-        Err(Stopped::Failed(match placing.await {
-            Ok(()) => format!("cancelled too late for {target}, which has been uploaded"),
-            Err(e) => e,
-        }))
+        Err(match placing.await {
+            Ok(()) => Stopped::Failed(format!(
+                "cancelled too late for {target}, which has been uploaded"
+            )),
+            // No longer to be shown as that, but as what the text says.
+            Err(Stopped::Cancelled(left)) => {
+                let why = Stopped::Failed(format!("cancelled, and {target} was left as it is"));
+                match left {
+                    Some(left) => why.leaving(left),
+                    None => why,
+                }
+            }
+            Err(failed) => failed,
+        })
     }
 
     /// For a rename to `target` that got no answer. Deleting the upload can
@@ -1597,13 +1672,13 @@ async fn upload_target(
 async fn write_upload(
     sftp: Remote<'_>,
     local: &mut tokio::fs::File,
-    mut remote: RemoteFile<'_>,
+    remote: &mut RemoteFile<'_>,
     temp: &str,
     replaces: Option<(&str, &FileAttributes)>,
     job: &Job,
 ) -> Result<(), String> {
     if let Some(mode) = replaces.and_then(|(_, before)| mode_bits(before)) {
-        keep_private(sftp, &remote, temp, mode).await?;
+        keep_private(sftp, remote, temp, mode).await?;
     }
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -1621,10 +1696,10 @@ async fn write_upload(
         .await
         .map_err(|e| format!("write remote: {e}"))?;
     if let Some((target, before)) = replaces {
-        match_replaced(sftp, &remote, target, before).await?;
+        match_replaced(sftp, remote, target, before).await?;
     }
     remote
-        .shutdown()
+        .close()
         .await
         .map_err(|e| format!("write remote: {e}"))
 }
@@ -1793,7 +1868,7 @@ async fn place_new_file(transfer: &Transfer, temp: &str, target: &str) -> Result
 
 /// Puts an upload in place of the file at `target`, which stays as it is when
 /// this fails, except as [`replace_by_deleting`] says.
-async fn replace_file(transfer: &Transfer, temp: &str, target: &str) -> Result<(), String> {
+async fn replace_file(transfer: &Transfer, temp: &str, target: &str) -> Result<(), Stopped> {
     match transfer.remote().posix_rename(temp, target).await {
         Some(Ok(())) => Ok(()),
         // Declared, and then not there after all.
@@ -1802,8 +1877,9 @@ async fn replace_file(transfer: &Transfer, temp: &str, target: &str) -> Result<(
         }
         Some(Err(e @ SftpError::Status(_))) => Err(transfer
             .failed(format!("rename failed: {e}"), &[temp])
-            .await),
-        Some(Err(e)) => Err(transfer.unanswered_rename(temp, target, e).await),
+            .await
+            .into()),
+        Some(Err(e)) => Err(transfer.unanswered_rename(temp, target, e).await.into()),
         None => replace_by_deleting(transfer, temp, target).await,
     }
 }
@@ -1812,12 +1888,12 @@ async fn replace_file(transfer: &Transfer, temp: &str, target: &str) -> Result<(
 /// there, which then has to be deleted first. From that moment the upload may
 /// be the only copy, so whatever goes wrong after it, the upload is kept and
 /// the error says where.
-async fn replace_by_deleting(transfer: &Transfer, temp: &str, target: &str) -> Result<(), String> {
+async fn replace_by_deleting(transfer: &Transfer, temp: &str, target: &str) -> Result<(), Stopped> {
     let sftp = transfer.remote();
     let refused = match sftp.rename(temp, target).await {
         Ok(()) => return Ok(()),
         Err(e @ SftpError::Status(_)) => e,
-        Err(e) => return Err(transfer.unanswered_rename(temp, target, e).await),
+        Err(e) => return Err(transfer.unanswered_rename(temp, target, e).await.into()),
     };
     // The status does not say why: a full disk and a file in the way are both
     // a plain failure. The file is in the way if it is there and the same
@@ -1830,7 +1906,14 @@ async fn replace_by_deleting(transfer: &Transfer, temp: &str, target: &str) -> R
         );
     if !in_the_way {
         let why = format!("rename failed: {refused}");
-        return Err(transfer.failed(why, &[temp, &upload]).await);
+        return Err(transfer.failed(why, &[temp, &upload]).await.into());
+    }
+    // The last moment for that: nothing has been given up yet.
+    if transfer.job.is_cancelled() {
+        return Err(match transfer.clear(&upload, true).await {
+            Cleared::Unknown => CANCELLED.leaving(still_there(&[&upload])),
+            Cleared::Deleted | Cleared::Missing => CANCELLED,
+        });
     }
     let mut at = upload.clone();
     let lost = match sftp.remove_file(target.to_string()).await {
@@ -1850,7 +1933,7 @@ async fn replace_by_deleting(transfer: &Transfer, temp: &str, target: &str) -> R
         },
         Err(e @ SftpError::Status(_)) => {
             let why = format!("{target} could not be replaced: {e}");
-            return Err(transfer.failed(why, &[&upload]).await);
+            return Err(transfer.failed(why, &[&upload]).await.into());
         }
         Err(e) => format!(
             "the server did not say whether it deleted {target} to make room for the upload ({e})"
@@ -1858,22 +1941,31 @@ async fn replace_by_deleting(transfer: &Transfer, temp: &str, target: &str) -> R
     };
     let error = format!("{lost}. The uploaded file is on the server as {at}");
     log::error!("sftp upload: {error}");
-    Err(error)
+    Err(error.into())
 }
 
-async fn remote_size(sftp: Remote<'_>, root: &str, recursive: bool) -> u64 {
+async fn remote_size(
+    sftp: Remote<'_>,
+    root: &str,
+    recursive: bool,
+    job: &Job,
+) -> Result<u64, Stopped> {
     let mut total = 0u64;
-    let root_attrs = match sftp.metadata(root.to_string()).await {
+    let root_attrs = match job
+        .unless_cancelled(sftp.metadata(root.to_string()))
+        .await?
+    {
         Ok(a) => a,
-        Err(_) => return 0,
+        Err(_) => return Ok(0),
     };
     let mut stack = vec![(root.to_string(), root_attrs)];
     while let Some((path, attrs)) = stack.pop() {
+        job.still_wanted()?;
         if attrs.is_dir() {
             if !recursive {
                 continue;
             }
-            if let Ok(read_dir) = sftp.read_dir(path.clone()).await {
+            if let Ok(read_dir) = job.see_through(sftp.read_dir(path.clone())).await {
                 for entry in read_dir {
                     let name = entry.file_name();
                     if name == "." || name == ".." {
@@ -1893,16 +1985,14 @@ async fn remote_size(sftp: Remote<'_>, root: &str, recursive: bool) -> u64 {
             total = total.saturating_add(attrs.size.unwrap_or(0));
         }
     }
-    total
+    Ok(total)
 }
 
 async fn local_size(root: &Path, recursive: bool, job: &Job) -> Result<u64, Stopped> {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
-        if job.is_cancelled() {
-            return Err(CANCELLED);
-        }
+        job.still_wanted()?;
         let meta = match tokio::fs::metadata(&path).await {
             Ok(m) => m,
             Err(_) => continue,

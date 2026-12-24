@@ -15,6 +15,8 @@ use russh::keys::PrivateKey;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::server::{self, Auth, ChannelOpenHandle, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 
 use crate::daemon::protocol::{NativeSshSpec, SshAuthMode, SshProxy};
 
@@ -64,6 +66,9 @@ struct Sshd {
     subsystem: Subsystem,
     channels: HashMap<ChannelId, Channel<server::Msg>>,
     max_sessions: Option<usize>,
+    /// How long the program behind a channel takes to end when that is closed.
+    /// It is one of the sessions until then.
+    ends_in: Duration,
     counts: Arc<Counts>,
     /// `Some` for a server that has stopped answering: each open is held
     /// here, neither accepted nor refused, the way a request sits when its
@@ -189,7 +194,15 @@ impl server::Handler for Sshd {
         _channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.counts.closed.fetch_add(1, Ordering::SeqCst);
+        let (counts, ends_in) = (Arc::clone(&self.counts), self.ends_in);
+        if ends_in.is_zero() {
+            counts.closed.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(ends_in).await;
+            counts.closed.fetch_add(1, Ordering::SeqCst);
+        });
         Ok(())
     }
 }
@@ -209,28 +222,52 @@ pub(crate) struct FakeSshd {
     pub(crate) conn: Arc<SshConnection>,
     counts: Arc<Counts>,
     server: server::Handle,
+    network: watch::Sender<bool>,
+}
+
+/// Passes on what comes in, whenever `network` is there.
+async fn pass_on(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    mut network: watch::Receiver<bool>,
+) {
+    let mut buf = [0u8; 16 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buf).await {
+        let gone = network.wait_for(|there| *there).await.is_err();
+        if gone || to.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
 }
 
 impl FakeSshd {
     pub(crate) async fn connect(exec: Exec, max_sessions: Option<usize>) -> FakeSshd {
-        Self::start(exec, Subsystem::Sftp, max_sessions, false).await
+        Self::start(exec, Subsystem::Sftp, max_sessions, Duration::ZERO, false).await
+    }
+
+    /// [`with_subsystem`](Self::with_subsystem) on a server that has room for
+    /// `max_sessions`, and for the next one only after a moment.
+    pub(crate) async fn with_room_for(max_sessions: usize, subsystem: Subsystem) -> FakeSshd {
+        let ends_in = Duration::from_millis(50);
+        Self::start(Exec::Hangs, subsystem, Some(max_sessions), ends_in, false).await
     }
 
     /// A server that answers the `sftp` subsystem request as `subsystem` says.
     pub(crate) async fn with_subsystem(subsystem: Subsystem) -> FakeSshd {
-        Self::start(Exec::Hangs, subsystem, None, false).await
+        Self::start(Exec::Hangs, subsystem, None, Duration::ZERO, false).await
     }
 
     /// A server that completes the handshake and then never answers a channel
     /// open: the connection stays up and nothing on it errors.
     pub(crate) async fn connect_unanswering() -> FakeSshd {
-        Self::start(Exec::Hangs, Subsystem::Sftp, None, true).await
+        Self::start(Exec::Hangs, Subsystem::Sftp, None, Duration::ZERO, true).await
     }
 
     async fn start(
         exec: Exec,
         subsystem: Subsystem,
         max_sessions: Option<usize>,
+        ends_in: Duration,
         unanswering: bool,
     ) -> FakeSshd {
         let counts = Arc::new(Counts::default());
@@ -253,13 +290,24 @@ impl FakeSshd {
             subsystem,
             channels: HashMap::new(),
             max_sessions,
+            ends_in,
             counts: Arc::clone(&counts),
             unanswered: unanswering.then(Vec::new),
         };
         let (started, server) = tokio::sync::oneshot::channel();
+        let (network, there) = watch::channel(true);
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.expect("accept the test client");
-            let running = server::run_stream(Arc::new(config), socket, handler)
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let ((from_client, to_client), (from_server, to_server)) =
+                    (tokio::io::split(socket), tokio::io::split(near));
+                tokio::select! {
+                    () = pass_on(from_client, to_server, there.clone()) => {}
+                    () = pass_on(from_server, to_client, there) => {}
+                }
+            });
+            let running = server::run_stream(Arc::new(config), far, handler)
                 .await
                 .expect("server handshake");
             let _ = started.send(running.handle());
@@ -291,7 +339,14 @@ impl FakeSshd {
             conn,
             counts,
             server: server.await.expect("the server is running"),
+            network,
         }
+    }
+
+    /// Whether anything gets through, in either direction. What is sent
+    /// meanwhile arrives once it does again.
+    pub(crate) fn network_is_there(&self, there: bool) {
+        self.network.send_replace(there);
     }
 
     /// Ends the connection from the server's side.

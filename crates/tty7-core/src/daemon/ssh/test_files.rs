@@ -4,12 +4,13 @@
 //! server without `posix-rename@openssh.com`, a rename that fails partway) is
 //! not something a test can arrange on the disk it runs on.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
+    StatusCode, Version,
 };
 
 const DIR: u32 = 0o040000;
@@ -32,6 +33,12 @@ impl Node {
     fn is(&self, kind: u32) -> bool {
         self.mode & FMT == kind
     }
+}
+
+/// Something open on the server.
+enum Opened {
+    File(u64),
+    Dir { path: String, listed: bool },
 }
 
 /// What a script does with a request instead of letting it through.
@@ -77,8 +84,10 @@ pub(crate) struct Tree {
     /// The states a temporary upload file has been in, contents and all, as
     /// seen after each request.
     pub(crate) temps: Vec<Node>,
-    /// The open folders that have been listed, for the end of the listing.
-    listed: HashSet<String>,
+    /// By handle.
+    opened: BTreeMap<u32, Opened>,
+    /// How many handles there can be at a time, for a server that says so.
+    pub(crate) max_open_handles: Option<u64>,
 }
 
 impl Tree {
@@ -89,6 +98,26 @@ impl Tree {
         attrs.gid = Some(node.gid);
         attrs.permissions = self.tells_modes.then_some(node.mode);
         attrs
+    }
+
+    /// The lowest number that is free, as with OpenSSH: that of a file closed
+    /// a moment ago goes out again with the next one opened.
+    fn hand_out(&mut self, opened: Opened) -> Result<String, StatusCode> {
+        if let Some(max) = self.max_open_handles
+            && self.opened.len() as u64 >= max
+        {
+            return Err(StatusCode::Failure);
+        }
+        let handle = (0..).find(|n| !self.opened.contains_key(n)).unwrap();
+        self.opened.insert(handle, opened);
+        Ok(handle.to_string())
+    }
+
+    fn opened_file(&self, handle: &str) -> Result<u64, StatusCode> {
+        match self.opened.get(&handle.parse().unwrap()) {
+            Some(Opened::File(node)) => Ok(*node),
+            _ => Err(StatusCode::Failure),
+        }
     }
 
     fn put(&mut self, path: &str, node: Node) {
@@ -261,7 +290,8 @@ impl RemoteFiles {
             windows: false,
             requests: Vec::new(),
             temps: Vec::new(),
-            listed: HashSet::new(),
+            opened: BTreeMap::new(),
+            max_open_handles: None,
         };
         let dir = Node {
             mode: DIR | 0o755,
@@ -358,6 +388,11 @@ impl RemoteFiles {
             .collect()
     }
 
+    /// How many files and folders are open.
+    pub(crate) fn open_handles(&self) -> usize {
+        self.tree().opened.len()
+    }
+
     pub(crate) fn requests(&self, name: &str) -> usize {
         self.tree()
             .requests
@@ -438,6 +473,9 @@ impl russh_sftp::server::Handler for RemoteFiles {
         if self.tree().posix_rename {
             declare("posix-rename@openssh.com", "1");
         }
+        if self.tree().max_open_handles.is_some() {
+            declare("limits@openssh.com", "1");
+        }
         Ok(version)
     }
 
@@ -469,14 +507,20 @@ impl russh_sftp::server::Handler for RemoteFiles {
                 let owner = (tree.uid, tree.gids[0]);
                 tree.add_file(&path, mode, owner, "");
             }
-            let handle = tree.names[&path].to_string();
+            let handle = tree.hand_out(Opened::File(tree.names[&path]))?;
             Ok(Handle { id, handle })
         })
         .await
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
-        self.serve(format!("close {handle}"), |_| Ok(ok(id))).await
+        self.serve(format!("close {handle}"), |tree| {
+            match tree.opened.remove(&handle.parse().unwrap()) {
+                Some(_) => Ok(ok(id)),
+                None => Err(StatusCode::NoSuchFile),
+            }
+        })
+        .await
     }
 
     async fn write(
@@ -487,7 +531,8 @@ impl russh_sftp::server::Handler for RemoteFiles {
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
         self.serve(format!("write {handle}"), |tree| {
-            let file = tree.nodes.get_mut(&handle.parse().unwrap()).unwrap();
+            let file = tree.opened_file(&handle)?;
+            let file = tree.nodes.get_mut(&file).unwrap();
             let end = offset as usize + data.len();
             if file.data.len() < end {
                 file.data.resize(end, 0);
@@ -506,7 +551,7 @@ impl russh_sftp::server::Handler for RemoteFiles {
         len: u32,
     ) -> Result<Data, StatusCode> {
         self.serve(format!("read {handle}"), |tree| {
-            let data = &tree.nodes[&handle.parse().unwrap()].data;
+            let data = &tree.nodes[&tree.opened_file(&handle)?].data;
             let from = data.len().min(offset as usize);
             let to = data.len().min(from + len as usize);
             match from == to {
@@ -523,13 +568,12 @@ impl russh_sftp::server::Handler for RemoteFiles {
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
         self.serve(format!("opendir {path}"), |tree| {
             let path = tree.resolve(&path, true)?;
-            match tree.node(&path, false)?.is(DIR) {
-                true => Ok(Handle {
-                    id,
-                    handle: format!("dir {path}"),
-                }),
-                false => Err(StatusCode::Failure),
+            if !tree.node(&path, false)?.is(DIR) {
+                return Err(StatusCode::Failure);
             }
+            let listed = false;
+            let handle = tree.hand_out(Opened::Dir { path, listed })?;
+            Ok(Handle { id, handle })
         })
         .await
     }
@@ -537,11 +581,14 @@ impl russh_sftp::server::Handler for RemoteFiles {
     /// Everything in the folder on the first call.
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
         self.serve(format!("readdir {handle}"), |tree| {
-            if !tree.listed.insert(handle.clone()) {
-                tree.listed.remove(&handle);
-                return Err(StatusCode::Eof);
-            }
-            let folder = format!("{}/", handle.strip_prefix("dir ").unwrap());
+            let folder = match tree.opened.get_mut(&handle.parse().unwrap()) {
+                Some(Opened::Dir { listed: true, .. }) => return Err(StatusCode::Eof),
+                Some(Opened::Dir { path, listed }) => {
+                    *listed = true;
+                    format!("{path}/")
+                }
+                _ => return Err(StatusCode::Failure),
+            };
             let entries = tree.names.iter().filter_map(|(path, node)| {
                 let name = path.strip_prefix(&folder)?;
                 let entry = || File::new(name, tree.attrs(&tree.nodes[node]));
@@ -594,7 +641,7 @@ impl russh_sftp::server::Handler for RemoteFiles {
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
         self.serve(format!("fstat {handle}"), |tree| {
-            let node = &tree.nodes[&handle.parse().unwrap()];
+            let node = &tree.nodes[&tree.opened_file(&handle)?];
             let mut attrs = tree.attrs(node);
             if tree.windows {
                 let writable = node.mode & 0o200 != 0;
@@ -625,8 +672,8 @@ impl russh_sftp::server::Handler for RemoteFiles {
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         self.serve(format!("fsetstat {handle}"), |tree| {
-            tree.setstat(handle.parse().unwrap(), attrs)
-                .map(|()| ok(id))
+            let node = tree.opened_file(&handle)?;
+            tree.setstat(node, attrs).map(|()| ok(id))
         })
         .await
     }
@@ -706,6 +753,13 @@ impl russh_sftp::server::Handler for RemoteFiles {
         request: String,
         data: Vec<u8>,
     ) -> Result<Packet, StatusCode> {
+        if request == "limits@openssh.com"
+            && let Some(max) = self.tree().max_open_handles
+        {
+            // Of packets, reads, writes and handles. Zero is for none known.
+            let data = [0, 0, 0, max].map(u64::to_be_bytes).concat();
+            return Ok(ExtendedReply { id, data }.into());
+        }
         if request != "posix-rename@openssh.com" {
             return Err(StatusCode::OpUnsupported);
         }

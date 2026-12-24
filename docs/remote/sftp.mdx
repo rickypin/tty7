@@ -88,7 +88,9 @@ happening — *"2 transferring · 64%"*.
 
 A transfer ends with an error when the connection drops, or when the server has
 sent nothing for 30 seconds. Only silence counts: a transfer that is slow but
-moving is left to finish. Cancelling does not wait for the server.
+moving is left to finish. With an upload, up to some 20 seconds more can pass
+before the error shows, while tty7 tries to delete what it left on the server.
+A cancel does not wait for the server.
 
 When an upload fails or is cancelled, tty7 deletes the temporary file, and a file
 that already had the name stays as it was. If the server does not confirm the

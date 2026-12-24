@@ -136,6 +136,29 @@ impl Fault {
     }
 }
 
+/// Holds back the answer to the `nth` request `which` applies to, and all
+/// after it, until the test sends word. The other end says when it came in.
+fn hold_back(
+    files: &RemoteFiles,
+    nth: usize,
+    mut which: impl FnMut(&str) -> bool + Send + 'static,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (tell, held) = tokio::sync::oneshot::channel();
+    let (wake, told) = tokio::sync::oneshot::channel();
+    let mut once = Some((tell, told));
+    let mut seen = 0;
+    files.on_request(move |request, _| {
+        seen += usize::from(which(request));
+        let (tell, told) = once.take_if(|_| seen > nth)?;
+        let _ = tell.send(());
+        Some(Answer::Until(told))
+    });
+    (held, wake)
+}
+
 struct Struck {
     notify: Arc<Notify>,
     /// Lets a server that [`Fault::Hangs`] go on where it was.
@@ -164,11 +187,20 @@ fn begin(
     another: AnotherSession,
     spec: SftpTransferSpec,
 ) -> (Arc<Job>, tokio::task::JoinHandle<()>) {
+    begin_within(USUAL, sftp, another, spec)
+}
+
+fn begin_within(
+    patience: Patience,
+    sftp: Arc<Sftp>,
+    another: AnotherSession,
+    spec: SftpTransferSpec,
+) -> (Arc<Job>, tokio::task::JoinHandle<()>) {
     let job = Arc::new(Job::new(1, &spec));
     let transfer = Transfer {
         sftp,
         job: Arc::clone(&job),
-        patience: USUAL,
+        patience,
         another,
     };
     (job, tokio::spawn(run_transfer(transfer, spec)))
@@ -384,11 +416,13 @@ async fn whichever_answer_a_download_misses_it_ends() {
                 let to = dir.path().join("d");
                 let download = spec(SftpTransferKind::Download, &to, "/srv/d");
                 let (job, task) = begin(sftp, no_other(), download);
-                let mut limit = fault.noticed_in(USUAL.transfer);
+                let limit = fault.noticed_in(USUAL.transfer);
                 if cancel {
                     let _ = timeout(SLACK, struck.notified()).await;
                     job.cancel();
-                    limit = Duration::from_millis(1);
+                    sleep(Duration::from_millis(1)).await;
+                    let now = job.snapshot().state;
+                    assert_ne!(now, SftpJobState::Running, "after a cancel: {case}");
                 }
                 let over = timeout(limit, task).await;
                 over.unwrap_or_else(|_| panic!("still going: {case}"))
@@ -402,7 +436,16 @@ async fn whichever_answer_a_download_misses_it_ends() {
                     );
                 }
                 match job.snapshot().state {
-                    SftpJobState::Done => break,
+                    SftpJobState::Done => {
+                        for name in ["a", "b"] {
+                            assert!(to.join(name).exists(), "{name} is missing: {case}");
+                        }
+                        // Both read to the end, there is only a file to close.
+                        match files.tree().requests.get(nth) {
+                            Some(missed) => assert!(missed.starts_with("close "), "{case}"),
+                            None => break,
+                        }
+                    }
                     SftpJobState::Cancelled if cancel => {}
                     // The connection may be lost, and seen to be, first.
                     SftpJobState::Error => {
@@ -624,6 +667,222 @@ async fn a_cancel_does_not_break_off_the_last_rename_or_wait_for_it() {
     }
 }
 
+/// On a server whose rename gives way to a file that is there, up to the
+/// request that deletes that file.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_while_making_room_leaves_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("f");
+    std::fs::write(&local, "new").unwrap();
+    let last = |files: &RemoteFiles| files.tree().requests.last().cloned().unwrap();
+    for step in 0..3 {
+        for slow in [false, true] {
+            let files = RemoteFiles::new();
+            files.tree().posix_rename = false;
+            files.file("/srv/f", 0o644, ME, "old");
+            let sftp = session_over(&Link::default(), &files).await;
+            // The two renames, and the look at what is in the way.
+            let mut renamed = false;
+            let (held, wake) = hold_back(&files, step, move |request| {
+                renamed |= request.starts_with("rename ");
+                renamed
+            });
+            let upload = spec(SftpTransferKind::Upload, &local, "/srv/f");
+            let (job, task) = begin(sftp, no_other(), upload);
+            held.await.unwrap();
+            let case = format!("cancelled at {:?}, slow {slow}", last(&files));
+            job.cancel();
+            if slow {
+                sleep(LAST_STEP + Duration::from_millis(1)).await;
+                let said = job.snapshot().error.unwrap();
+                assert!(said.contains("may already be the new file"), "{said}");
+            }
+            wake.send(()).unwrap();
+            task.await.unwrap();
+            let end = job.snapshot();
+            assert_eq!(files.text("/srv/f"), "old", "{case}");
+            assert_eq!(files.names(), ["/srv/f"], "{case}");
+            assert_eq!(files.requests("remove"), 1, "only of the upload: {case}");
+            match slow {
+                false => {
+                    let end = (end.state, end.error);
+                    assert_eq!(end, (SftpJobState::Cancelled, None), "{case}");
+                }
+                true => {
+                    assert_eq!(end.state, SftpJobState::Error, "{case}");
+                    let said = end.error.unwrap();
+                    assert_eq!(said, "cancelled, and /srv/f was left as it is", "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The server holds back one answer after another while the cancel comes, and
+/// then goes on. Whatever it was asked to open is closed, and once.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_whenever_it_comes_leaves_nothing_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("a"), "new").unwrap();
+    for kind in [SftpTransferKind::Download, SftpTransferKind::Upload] {
+        for nth in 0.. {
+            let case = format!("{kind:?}, cancelled at request {nth}");
+            let files = RemoteFiles::new();
+            files.dir("/srv/d");
+            files.dir("/srv/d/e");
+            for name in ["a", "e/a"] {
+                files.file(&format!("/srv/d/{name}"), 0o644, ME, "old");
+            }
+            let sftp = session_over(&Link::default(), &files).await;
+            let (held, wake) = hold_back(&files, nth, |_| true);
+            let to = tempfile::tempdir().unwrap();
+            let local = match kind {
+                SftpTransferKind::Download => to.path(),
+                SftpTransferKind::Upload => &from,
+            };
+            let (job, task) = begin(Arc::clone(&sftp), no_other(), spec(kind, local, "/srv/d"));
+            let hit = timeout(SLACK, held).await.is_ok();
+            let placing = files.requests("posix-rename") > 0;
+            job.cancel();
+            if placing {
+                sleep(LAST_STEP).await;
+            }
+            sleep(Duration::from_millis(1)).await;
+            assert_ne!(job.snapshot().state, SftpJobState::Running, "{case}");
+            let _ = wake.send(());
+            task.await.unwrap();
+            sleep(SLACK).await;
+            assert_eq!(files.open_handles(), 0, "{case}");
+            assert_eq!(
+                files.requests("close"),
+                files.requests("open") + files.requests("opendir"),
+                "{case}"
+            );
+            assert!(!sftp.is_spent(), "{case}");
+            let left = files
+                .names()
+                .into_iter()
+                .any(|name| name.contains(".tty7-"));
+            assert!(!left, "{case}: {:?}", files.names());
+            if !hit {
+                assert!(nth > 5, "{case}");
+                break;
+            }
+        }
+    }
+}
+
+/// The panel lists the folder once more, as soon as the cancel shows.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_upload_is_not_in_the_listing_that_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("f");
+    std::fs::write(&local, vec![b'x'; 8 << 20]).unwrap();
+    let files = RemoteFiles::new();
+    let link = Link {
+        pace: Duration::from_millis(1),
+        ..Link::default()
+    };
+    let sftp = session_over(&link, &files).await;
+    let upload = spec(SftpTransferKind::Upload, &local, "/srv/f");
+    let (job, task) = begin(Arc::clone(&sftp), no_other(), upload);
+    while files.requests("write") < 20 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    job.cancel();
+    // Without letting any time pass, or the clean-up is done by then.
+    for _ in 0..100 {
+        if job.snapshot().state != SftpJobState::Running {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(job.snapshot().state, SftpJobState::Cancelled);
+    let listed = list_dir(sftp.within(USUAL.answer), "/srv").await.unwrap();
+    assert!(listed.is_empty(), "{listed:?}");
+    task.await.unwrap();
+}
+
+/// The number the server knew a file by goes out again with the next one it
+/// opens, so a second request to close the first would close that one.
+#[tokio::test(start_paused = true)]
+async fn closing_a_file_does_not_close_the_next_one_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("f");
+    std::fs::write(&local, "new").unwrap();
+    for cancel in [true, false] {
+        let files = RemoteFiles::new();
+        let sftp = session_over(&Link::default(), &files).await;
+        let (closing, wake) = hold_back(&files, 0, |request| request.starts_with("close "));
+        let upload = spec(SftpTransferKind::Upload, &local, "/srv/f");
+        let (job, task) = begin(Arc::clone(&sftp), others_on(&files), upload);
+        closing.await.unwrap();
+        if !cancel {
+            sleep(USUAL.transfer - 5 * SLACK).await;
+        }
+        let save = {
+            let sftp = Arc::clone(&sftp);
+            async move { put(sftp.within(USUAL.transfer), "/srv/g", b"saved", &|_| {}).await }
+        };
+        let save = tokio::spawn(save);
+        sleep(SLACK).await;
+        match cancel {
+            true => job.cancel(),
+            false => sleep(10 * SLACK).await,
+        }
+        sleep(SLACK).await;
+        wake.send(()).expect("the server is there still");
+        assert_eq!(save.await.unwrap(), Ok(()), "cancel {cancel}");
+        assert_eq!(files.text("/srv/g"), "saved");
+        task.await.unwrap();
+        assert_eq!(files.requests("close"), files.requests("open"));
+        let end = match cancel {
+            true => SftpJobState::Cancelled,
+            false => SftpJobState::Error,
+        };
+        assert_eq!(job.snapshot().state, end);
+        assert_eq!(files.names(), ["/srv/g"]);
+    }
+}
+
+/// The library counts what is open against what the server says there can be,
+/// and asks for nothing more once it finds that many.
+#[tokio::test(start_paused = true)]
+async fn a_session_does_not_run_out_of_files_to_open() {
+    let files = RemoteFiles::new();
+    files.tree().max_open_handles = Some(4);
+    files.file("/srv/f", 0o644, ME, "whole");
+    files.file("/srv/bad", 0o644, ME, "");
+    files.on_request(|request, tree| {
+        if request.starts_with("read ") && tree.requests.iter().rev().nth(1)? == "open /srv/bad" {
+            return Some(Answer::Refuse(StatusCode::Failure));
+        }
+        None
+    });
+    let sftp = session_over(&Link::default(), &files).await;
+    let to = tempfile::tempdir().unwrap();
+    for n in 0..10 {
+        for (path, reads) in [("/srv/f", true), ("/srv/bad", false)] {
+            let download = spec(SftpTransferKind::Download, &to.path().join("f"), path);
+            let (job, task) = begin(Arc::clone(&sftp), no_other(), download);
+            task.await.unwrap();
+            let end = job.snapshot();
+            assert_eq!(end.state == SftpJobState::Done, reads, "{n}: {end:?}");
+            let read = SftpOp::ReadFile {
+                path: path.into(),
+                max_bytes: 1024,
+            };
+            let read = run_op(sftp.within(USUAL.answer), &read).await;
+            assert_eq!(read.is_ok(), reads, "{n}: {read:?}");
+            sleep(SLACK).await;
+            assert_eq!(files.open_handles(), 0);
+        }
+        assert!(!sftp.is_spent(), "{n}");
+    }
+}
+
 /// With an answer on its way there is no need to guess: a file that got there
 /// is done, and of a folder the rest is not sent.
 #[tokio::test(start_paused = true)]
@@ -686,6 +945,32 @@ async fn a_session_lets_go_of_a_stream_nobody_reads() {
     );
 }
 
+/// Nor does it leave a task behind that waits for a file to be closed.
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_on_for_a_session_that_is_gone() {
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    let files = RemoteFiles::new();
+    files.file("/srv/f", 0o644, ME, "old");
+    let sftp = session_over(&Link::default(), &files).await;
+    let (held, wake) = hold_back(&files, 0, |request| request.starts_with("close "));
+    let read = SftpOp::ReadFile {
+        path: "/srv/f".into(),
+        max_bytes: 1024,
+    };
+    run_op(sftp.within(USUAL.answer), &read).await.unwrap();
+    held.await.unwrap();
+    drop(sftp);
+    sleep(SLACK).await;
+    wake.send(()).unwrap();
+    sleep(SLACK).await;
+    assert_eq!(tasks(), before);
+}
+
 /// Over SSH, where the clock is the real one.
 const BRIEF: Patience = Patience {
     answer: Duration::from_millis(500),
@@ -738,6 +1023,189 @@ async fn a_silent_session_is_replaced_and_only_a_question_asked_again() {
     assert_eq!(sshd.opened(), 4, "a pane and three sessions");
     assert!(sshd.conn.is_alive());
     drop(pane);
+}
+
+/// The spent session is not to stand in the way of the next one, nor to be
+/// what is left when the server is well again.
+#[tokio::test]
+async fn a_server_with_room_for_one_session_gets_a_new_one_too() {
+    let files = a_bit_of_everything();
+    let sshd = FakeSshd::with_room_for(1, Subsystem::Files(files.clone())).await;
+    let manager = SftpManager::new(BRIEF);
+    let stat = SftpOp::Stat {
+        path: "/srv/f".into(),
+    };
+    let hang_once = || {
+        let mut once = Some(Answer::Silence);
+        files.on_request(move |_, _| once.take());
+    };
+    hang_once();
+    let answer = manager.run(&sshd.conn, &stat).await;
+    assert!(matches!(answer, SftpOpResult::Stat(_)), "{answer:?}");
+    assert_eq!(sshd.opened(), 2);
+
+    // As a transfer holds it, for as long as it waits.
+    let held = manager.session_for(&sshd.conn).await.unwrap();
+    hang_once();
+    let answer = manager.run(&sshd.conn, &stat).await;
+    assert!(matches!(answer, SftpOpResult::Error(_)), "{answer:?}");
+    assert!(held.is_spent());
+    assert_eq!(sshd.opened(), 2, "there is no room for another");
+    drop(held);
+    sshd.wait_for_closed(2).await;
+    let answer = manager.run(&sshd.conn, &stat).await;
+    assert!(matches!(answer, SftpOpResult::Stat(_)), "{answer:?}");
+    assert!(sshd.conn.is_alive());
+}
+
+/// The connection still counts as full for a while after it was refused one.
+#[tokio::test]
+async fn a_full_server_that_goes_silent_is_waited_for_once() {
+    let served = Subsystem::Files(RemoteFiles::new());
+    let sshd = FakeSshd::with_room_for(1, served).await;
+    let _held = sshd.conn.open_session_channel().await.unwrap();
+    assert!(open_sftp_in_place(&sshd.conn).await.is_err());
+    assert!(sshd.conn.is_alive() && sshd.conn.is_saturated());
+    sshd.network_is_there(false);
+
+    tokio::time::pause();
+    let start = Instant::now();
+    assert!(sshd.conn.open_session_channel().await.is_err());
+    let once = start.elapsed();
+    assert!(open_sftp_in_place(&sshd.conn).await.is_err());
+    assert!(start.elapsed() < 3 * once, "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn a_session_that_has_run_out_of_files_to_open_is_replaced() {
+    let files = a_bit_of_everything();
+    files.tree().max_open_handles = Some(2);
+    let served = Subsystem::Files(files.clone());
+    let sshd = FakeSshd::with_subsystem(served).await;
+    let manager = SftpManager::new(USUAL);
+    files.on_request(|request, _| {
+        let write = request.starts_with("write ");
+        write.then_some(Answer::Refuse(StatusCode::Failure))
+    });
+    // With several writes refused, the library loses count of the file.
+    let save = SftpOp::WriteFile {
+        path: "/srv/f".into(),
+        bytes: vec![b'x'; 4 * WRITE],
+    };
+    for _ in 0..2 {
+        let save = manager.run(&sshd.conn, &save).await;
+        assert!(matches!(save, SftpOpResult::Error(_)), "{save:?}");
+    }
+    let read = SftpOp::ReadFile {
+        path: "/srv/d/0".into(),
+        max_bytes: 1024,
+    };
+    let read = manager.run(&sshd.conn, &read).await;
+    assert!(matches!(read, SftpOpResult::File { .. }), "{read:?}");
+    assert_eq!(sshd.opened(), 2);
+}
+
+/// A laptop that changes networks. The clean-up asks for a session nobody
+/// else wanted, and the connection, with its panes and forwards, may be back
+/// in a moment.
+#[tokio::test]
+async fn a_clean_up_does_not_give_up_a_connection_that_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("f");
+    std::fs::write(&local, "new").unwrap();
+    let files = RemoteFiles::new();
+    let sshd = FakeSshd::with_subsystem(Subsystem::Files(files.clone())).await;
+    let manager: &'static SftpManager = Box::leak(Box::new(SftpManager::new(BRIEF)));
+    let (held, wake) = hold_back(&files, 0, |request| request.starts_with("write "));
+    let sftp = manager.session_for(&sshd.conn).await.unwrap();
+    let another = manager.another_session(&sshd.conn);
+    let upload = spec(SftpTransferKind::Upload, &local, "/srv/f");
+    let (job, task) = begin_within(BRIEF, sftp, another, upload);
+    held.await.unwrap();
+    sshd.network_is_there(false);
+    task.await.unwrap();
+    let said = job.snapshot().error.unwrap();
+    assert!(said.contains(&files.names()[0]), "{said}");
+
+    // Longer than an open waits before it writes the connection off.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    sleep(Duration::from_millis(10)).await;
+    assert!(sshd.conn.is_alive());
+    sshd.network_is_there(true);
+    let _ = wake.send(());
+    let realpath = SftpOp::Realpath {
+        path: "/srv".into(),
+    };
+    let answer = manager.run(&sshd.conn, &realpath).await;
+    assert!(matches!(answer, SftpOpResult::Link(_)), "{answer:?}");
+}
+
+/// Each says in its error how long it waited.
+#[test]
+fn a_save_and_a_transfer_are_waited_for_longer_than_a_listing() {
+    let Patience {
+        answer,
+        save,
+        transfer,
+    } = USUAL;
+    assert_eq!([answer, save, transfer].map(|t| t.as_secs()), [10, 20, 30]);
+
+    let manager: &'static SftpManager = Box::leak(Box::new(SftpManager::new(Patience {
+        answer: Duration::from_millis(51),
+        save: Duration::from_millis(102),
+        transfer: Duration::from_millis(153),
+    })));
+    let files = RemoteFiles::new();
+    files.on_request(|_, _| Some(Answer::Silence));
+    let sshd = FakeSshd::with_subsystem(Subsystem::Files(files));
+    let sshd = SshManager::global().handle().block_on(sshd);
+    let conn = &sshd.conn;
+    let op = |op: SftpOp| match manager.op(conn, &op) {
+        SftpOpResult::Error(e) => e,
+        other => panic!("{other:?}"),
+    };
+    let transfer = |kind| {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, "new").unwrap();
+        let id = manager.start_transfer(conn, spec(kind, &local, "/srv/f"));
+        let id = id.unwrap();
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(std::time::Instant::now() < give_up, "{kind:?} goes on");
+            std::thread::sleep(Duration::from_millis(5));
+            let jobs = manager.list_jobs(1);
+            let job = jobs.into_iter().find(|job| job.job_id == id).unwrap();
+            if let Some(e) = job.error {
+                break e;
+            }
+        }
+    };
+    let mut waits = vec![
+        ("listing", manager.list(conn, "/srv").unwrap_err(), 51),
+        (
+            "installer",
+            manager
+                .put_bytes(conn, "/srv/f", b"new", &|_| {})
+                .unwrap_err(),
+            153,
+        ),
+        ("upload", transfer(SftpTransferKind::Upload), 153),
+        ("download", transfer(SftpTransferKind::Download), 153),
+    ];
+    for request in one_of_each() {
+        let wait = match request {
+            SftpOp::WriteFile { .. } => 102,
+            _ => 51,
+        };
+        waits.push(("operation", op(request), wait));
+    }
+    for (what, said, wait) in waits {
+        let wait = format!("has not answered for {wait}ms");
+        assert!(said.contains(&wait), "{what}: {said}");
+    }
 }
 
 /// From the panel's request to the end it is shown, both sides of the
