@@ -297,7 +297,12 @@ struct ClaudeState {
     metadata_seen: bool,
     last_prompt: Option<String>,
     turn_had_reply: bool,
+    /// The main session's last reply since its last prompt.
+    last_reply: Option<String>,
     tool_uses: HashMap<String, ToolUseInfo>,
+    /// The subagent that each tool use started, for as long as the stream goes
+    /// on: one in the background is at work past the turn that started it.
+    subagents: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -326,6 +331,12 @@ impl ClaudeState {
     fn remember_tool_use(&mut self, id: String, info: ToolUseInfo) {
         if self.tool_uses.contains_key(&id) || self.tool_uses.len() < MAX_TRACKED_KEYS {
             self.tool_uses.insert(id, info);
+        }
+    }
+
+    fn remember_subagent(&mut self, tool_use_id: String, agent_id: String) {
+        if self.subagents.contains_key(&tool_use_id) || self.subagents.len() < MAX_TRACKED_KEYS {
+            self.subagents.insert(tool_use_id, agent_id);
         }
     }
 }
@@ -387,7 +398,9 @@ impl AgentStreamAdapter {
                 metadata_seen: false,
                 last_prompt: None,
                 turn_had_reply: false,
+                last_reply: None,
                 tool_uses: HashMap::new(),
+                subagents: HashMap::new(),
             }),
             AgentStreamAdapterKind::Codex => BackendState::Codex(CodexState {
                 metadata_seen: false,
@@ -1090,14 +1103,18 @@ enum ClaudeTargetDecision {
     Ignore,
 }
 
-fn claude_record_target(value: &Value) -> ClaudeTargetDecision {
+fn claude_record_target(state: &ClaudeState, value: &Value) -> ClaudeTargetDecision {
     let sidechain = get_bool(value, &["isSidechain", "is_sidechain"]).unwrap_or(false);
     let agent_id = get_nonempty_str(
         value,
         &["agent_id", "agentId", "sidechain_id", "sidechainId"],
     )
     .and_then(normalize_subagent_id);
-    match (agent_id, sidechain) {
+    // The tool use that the record comes from, which is `null` in the main
+    // session's own.
+    let parent = get_nonempty_str(value, &["parent_tool_use_id", "parentToolUseId"]);
+    let agent_id = agent_id.or_else(|| state.subagents.get(parent?).cloned());
+    match (agent_id, sidechain || parent.is_some()) {
         (Some(id), _) => ClaudeTargetDecision::Subagent(id),
         (None, true) => ClaudeTargetDecision::Ignore,
         (None, false) => ClaudeTargetDecision::Main,
@@ -1135,6 +1152,15 @@ fn process_claude(
     }
 
     match record_type {
+        Some("system") if subtype == Some("task_started") => {
+            let tool_use_id = get_nonempty_str(value, &["tool_use_id", "toolUseId"]);
+            let agent_id = get_nonempty_str(value, &["task_id", "taskId"]);
+            if let (Some(tool_use_id), Some(agent_id)) =
+                (tool_use_id, agent_id.and_then(normalize_subagent_id))
+            {
+                state.remember_subagent(tool_use_id.to_string(), agent_id);
+            }
+        }
         Some("user") => process_claude_user(common, state, value, out),
         Some("assistant") => process_claude_assistant(common, state, value, out),
         Some("result") => process_claude_result(common, state, value, out),
@@ -1153,6 +1179,7 @@ fn emit_claude_prompt_main(
     }
     state.last_prompt = Some(prompt.clone());
     state.turn_had_reply = false;
+    state.last_reply = None;
     state.tool_uses.clear();
     emit_main(common, AgentSessionEventKind::Prompt { text: prompt }, out);
 }
@@ -1163,7 +1190,7 @@ fn process_claude_user(
     value: &Value,
     out: &mut Vec<AgentStreamEvent>,
 ) {
-    let decision = claude_record_target(value);
+    let decision = claude_record_target(state, value);
     if matches!(decision, ClaudeTargetDecision::Ignore) {
         return;
     }
@@ -1275,7 +1302,7 @@ fn process_claude_assistant(
     value: &Value,
     out: &mut Vec<AgentStreamEvent>,
 ) {
-    let decision = claude_record_target(value);
+    let decision = claude_record_target(state, value);
     let Some(target) = claude_target(&decision) else {
         return;
     };
@@ -1334,6 +1361,7 @@ fn process_claude_assistant(
         match &target {
             AgentStreamTarget::Main => {
                 state.turn_had_reply = true;
+                state.last_reply = Some(text.clone());
                 state.last_prompt = None;
             }
             AgentStreamTarget::Subagent { .. } => {}
@@ -1377,6 +1405,14 @@ fn process_claude_result(
     value: &Value,
     out: &mut Vec<AgentStreamEvent>,
 ) {
+    // Claude writes none for a subagent. One that says so is not the end of the
+    // main session's turn in any case.
+    if !matches!(
+        claude_record_target(state, value),
+        ClaudeTargetDecision::Main
+    ) {
+        return;
+    }
     let subtype = get_str(value, &["subtype"]);
     let is_error = get_bool(value, &["is_error", "isError"]).unwrap_or(false)
         || subtype.is_some_and(|subtype| {
@@ -1390,8 +1426,12 @@ fn process_claude_result(
 
     if let Some(text) = result_text.as_deref().and_then(nonempty_normalized_reply)
         && !state.turn_had_reply
+        // With a subagent in the background the results of both turns come
+        // after the replies of both.
+        && state.last_reply.as_ref() != Some(&text)
     {
         state.turn_had_reply = true;
+        state.last_reply = Some(text.clone());
         state.last_prompt = None;
         emit_main(common, AgentSessionEventKind::Reply { text }, out);
     }
@@ -1523,7 +1563,7 @@ fn process_claude_hook(
         _ => {}
     }
 
-    let decision = claude_record_target(value);
+    let decision = claude_record_target(state, value);
     match hook {
         "UserPromptSubmit" => {
             let Some(raw) =
@@ -2580,6 +2620,10 @@ mod tests {
     const CLAUDE_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/claude.jsonl");
     const CLAUDE_HOOKS_FIXTURE: &str =
         include_str!("../../tests/fixtures/agent_stream/claude_hooks.jsonl");
+    const CLAUDE_SUBAGENT_FIXTURE: &str =
+        include_str!("../../tests/fixtures/agent_stream/claude_subagent.jsonl");
+    const CLAUDE_BACKGROUND_FIXTURE: &str =
+        include_str!("../../tests/fixtures/agent_stream/claude_subagent_background.jsonl");
     const CODEX_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/codex.jsonl");
     const GEMINI_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/gemini.jsonl");
     const QWEN_FIXTURE: &str = include_str!("../../tests/fixtures/agent_stream/qwen.jsonl");
@@ -2885,6 +2929,185 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// What Claude 2.1.358 wrote, with `take_out` left out of every record.
+    fn claude_run(fixture: &str, take_out: &[&str]) -> Vec<AgentStreamEvent> {
+        let mut stream = String::new();
+        for line in fixture.lines() {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            let fields = record.as_object_mut().unwrap();
+            fields.retain(|field, _| !take_out.contains(&field.as_str()));
+            stream += &format!("{record}\n");
+        }
+        let mut adapter = AgentStreamAdapter::claude();
+        replay_with_finish(
+            &mut adapter,
+            stream.as_bytes(),
+            11,
+            SessionOutcome::Succeeded,
+        )
+    }
+
+    #[test]
+    fn claude_subagent_records_are_not_the_main_sessions() {
+        let of_the_subagent = vec![
+            prompt("Run: echo from-the-subagent"),
+            activity(ActivityPhase::Start, "Bash", "echo from-the-subagent"),
+            activity(ActivityPhase::End, "Bash", "from-the-subagent"),
+        ];
+        let done = "Done. The subagent ran `echo from-the-subagent` with Bash, \
+                    and it printed `from-the-subagent`.";
+        let of_the_main = vec![
+            activity(ActivityPhase::Start, "Agent", ""),
+            activity(
+                ActivityPhase::End,
+                "Agent",
+                "The command `echo from-the-subagent` produced this output: from-the-subagent",
+            ),
+            reply(done),
+            AgentSessionEventKind::TurnDone,
+            AgentSessionEventKind::End {
+                outcome: SessionOutcome::Succeeded,
+            },
+        ];
+        // As they are, with one of the two ways to tell, and with the other.
+        for take_out in [&[][..], &["parent_tool_use_id"], &["agent_id"]] {
+            let events = claude_run(CLAUDE_SUBAGENT_FIXTURE, take_out);
+            assert_eq!(main_events(&events), of_the_main, "{take_out:?}");
+            let subagent = subagent_events(&events, "agent-1");
+            assert_eq!(subagent, of_the_subagent, "{take_out:?}");
+        }
+
+        // Whose they are is not known, but whose they are not is.
+        let unknown: String = CLAUDE_SUBAGENT_FIXTURE
+            .lines()
+            .filter(|line| !line.contains("task_started"))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let events = claude_run(&unknown, &["agent_id"]);
+        assert_eq!(main_events(&events), of_the_main);
+        assert_eq!(subagent_events(&events, "agent-1"), vec![]);
+    }
+
+    /// Claude goes on once a subagent in the background is done, by itself, and
+    /// says how both of its turns ended only at the end of the run.
+    #[test]
+    fn claude_run_with_two_inits_and_two_results_says_everything_once() {
+        let started = "I've started the subagent to run `echo from-the-subagent` with Bash. \
+                       It's running in the background, so I'll report its output when it finishes.";
+        let done = "The subagent reported that the command printed `from-the-subagent`. Done.";
+        for take_out in [&[][..], &["agent_id"]] {
+            let events = claude_run(CLAUDE_BACKGROUND_FIXTURE, take_out);
+            assert_eq!(
+                main_events(&events),
+                vec![
+                    activity(ActivityPhase::Start, "Agent", ""),
+                    activity(
+                        ActivityPhase::End,
+                        "Agent",
+                        "Async agent launched successfully.",
+                    ),
+                    reply(started),
+                    reply(done),
+                    AgentSessionEventKind::TurnDone,
+                    AgentSessionEventKind::TurnDone,
+                    AgentSessionEventKind::End {
+                        outcome: SessionOutcome::Succeeded
+                    },
+                ],
+                "{take_out:?}"
+            );
+            assert_eq!(
+                subagent_events(&events, "agent-1"),
+                vec![
+                    activity(ActivityPhase::Start, "Bash", "echo from-the-subagent"),
+                    activity(ActivityPhase::End, "Bash", "from-the-subagent"),
+                    reply("The command printed `from-the-subagent`."),
+                ],
+                "{take_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_result_that_repeats_the_reply_to_an_earlier_prompt_is_a_reply() {
+        let records = concat!(
+            r#"{"type":"user","message":{"content":"one"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Yes."}]}}"#,
+            "\n",
+            r#"{"type":"result","result":"Yes."}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"two"}}"#,
+            "\n",
+            r#"{"type":"result","result":"Yes."}"#,
+            "\n",
+        );
+        let mut adapter = AgentStreamAdapter::claude();
+        let events = replay(&mut adapter, records.as_bytes(), 9);
+        assert_eq!(
+            main_events(&events),
+            vec![
+                prompt("one"),
+                reply("Yes."),
+                AgentSessionEventKind::TurnDone,
+                prompt("two"),
+                reply("Yes."),
+                AgentSessionEventKind::TurnDone,
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_result_that_repeats_an_earlier_result_is_not_another_reply() {
+        let records = concat!(
+            r#"{"type":"result","result":"Yes."}"#,
+            "\n",
+            r#"{"type":"result","result":"Yes."}"#,
+            "\n",
+        );
+        let mut adapter = AgentStreamAdapter::claude();
+        let events = replay(&mut adapter, records.as_bytes(), 9);
+        assert_eq!(
+            main_events(&events),
+            vec![
+                reply("Yes."),
+                AgentSessionEventKind::TurnDone,
+                AgentSessionEventKind::TurnDone,
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_result_that_comes_from_a_tool_use_does_not_end_the_main_turn() {
+        // The subagent of the first is known, that of the second is not.
+        let records = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Agent","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"task_started","tool_use_id":"tool-1","task_id":"agent-1"}"#,
+            "\n",
+            r#"{"type":"result","parent_tool_use_id":"tool-1","result":"Theirs."}"#,
+            "\n",
+            r#"{"type":"result","parent_tool_use_id":"tool-2","is_error":true,"result":"Theirs."}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"result","parent_tool_use_id":null,"result":"Ours."}"#,
+            "\n",
+        );
+        let mut adapter = AgentStreamAdapter::claude();
+        let events = replay(&mut adapter, records.as_bytes(), 9);
+        assert_eq!(
+            main_events(&events),
+            vec![
+                activity(ActivityPhase::Start, "Agent", ""),
+                activity(ActivityPhase::End, "Agent", "ok"),
+                reply("Ours."),
+                AgentSessionEventKind::TurnDone,
+            ]
+        );
+        assert_eq!(subagent_events(&events, "agent-1"), vec![]);
     }
 
     #[test]
@@ -3292,11 +3515,16 @@ mod tests {
                 "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"tool-{i}\",\"name\":\"Read\",\"input\":{{\"file_path\":\"/tmp/f\"}}}}]}}}}\n"
             );
             let _ = claude.feed(record.as_bytes());
+            let record = format!(
+                "{{\"type\":\"system\",\"subtype\":\"task_started\",\"tool_use_id\":\"tool-{i}\",\"task_id\":\"agent-{i}\"}}\n"
+            );
+            let _ = claude.feed(record.as_bytes());
         }
         let BackendState::Claude(state) = &claude.backend else {
             panic!("claude backend");
         };
         assert_eq!(state.tool_uses.len(), MAX_TRACKED_KEYS);
+        assert_eq!(state.subagents.len(), MAX_TRACKED_KEYS);
 
         let mut codex = AgentStreamAdapter::codex();
         for i in 0..(MAX_TRACKED_KEYS * 2) {

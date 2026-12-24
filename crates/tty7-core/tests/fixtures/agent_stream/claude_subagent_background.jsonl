@@ -1,0 +1,16 @@
+{"type":"system","subtype":"init","cwd":"/repo","session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu-1","name":"Agent","input":{"description":"Run echo via Bash","subagent_type":"general-purpose","prompt":"Run: echo from-the-subagent"}}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"system","subtype":"task_started","task_id":"agent-1","tool_use_id":"toolu-1","subagent_type":"general-purpose","is_backgrounded":true,"session_id":"claude-session-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-1","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I've started the subagent to run `echo from-the-subagent` with Bash. It's running in the background, so I'll report its output when it finishes."}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu-2","name":"Bash","input":{"command":"echo from-the-subagent","description":"Echo the requested string"}}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-2","content":"from-the-subagent","is_error":false}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":""}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The command printed `from-the-subagent`."}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"system","subtype":"task_updated","task_id":"agent-1","session_id":"claude-session-1"}
+{"type":"system","subtype":"task_notification","task_id":"agent-1","tool_use_id":"toolu-1","status":"completed","session_id":"claude-session-1"}
+{"type":"system","subtype":"init","cwd":"/repo","session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":""}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The subagent reported that the command printed `from-the-subagent`. Done."}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"I've started the subagent to run `echo from-the-subagent` with Bash. It's running in the background, so I'll report its output when it finishes.","session_id":"claude-session-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"The subagent reported that the command printed `from-the-subagent`. Done.","session_id":"claude-session-1"}

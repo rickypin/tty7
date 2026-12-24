@@ -23,6 +23,8 @@ const CLAUDE_HOOKS_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_hooks.jsonl");
 const CLAUDE_MAIN_PERMISSION_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_main_permission.jsonl");
+const CLAUDE_BACKGROUND_FIXTURE: &str =
+    include_str!("../../tty7-core/tests/fixtures/agent_stream/claude_subagent_background.jsonl");
 const CODEX_FIXTURE: &str = include_str!("../../tty7-core/tests/fixtures/agent_stream/codex.jsonl");
 const GEMINI_FIXTURE: &str =
     include_str!("../../tty7-core/tests/fixtures/agent_stream/gemini.jsonl");
@@ -170,6 +172,10 @@ fn main() {
             trace_claude_hooks_route_subagent_rows,
         ),
         (
+            "trace_claude_run_of_two_turns_ends_one_row",
+            trace_claude_run_of_two_turns_ends_one_row,
+        ),
+        (
             "trace_claude_main_permission_request_sets_waiting",
             trace_claude_main_permission_request_sets_waiting,
         ),
@@ -180,6 +186,11 @@ fn main() {
         (
             "trace_streams_timely_and_maps_signals",
             trace_streams_timely_and_maps_signals,
+        ),
+        #[cfg(unix)]
+        (
+            "trace_in_a_pane_answers_to_its_terminal",
+            trace_in_a_pane_answers_to_its_terminal,
         ),
         (
             "trace_adapter_fails_open_and_reports_flag_errors",
@@ -361,6 +372,7 @@ fn run_trace_fixture() {
                 "pi" => PI_FIXTURE.as_bytes(),
                 "claude" => CLAUDE_FIXTURE.as_bytes(),
                 "claude_hooks" => CLAUDE_HOOKS_FIXTURE.as_bytes(),
+                "claude_background" => CLAUDE_BACKGROUND_FIXTURE.as_bytes(),
                 "codex" => CODEX_FIXTURE.as_bytes(),
                 "gemini" => GEMINI_FIXTURE.as_bytes(),
                 "qwen" => QWEN_FIXTURE.as_bytes(),
@@ -3316,6 +3328,50 @@ fn trace_claude_hooks_route_subagent_rows(daemon: &Daemon) {
     assert!(!all_logs.contains("ignored sidechain without id"));
 }
 
+/// Two `init` records and two `result` records, with a subagent in between.
+fn trace_claude_run_of_two_turns_ends_one_row(daemon: &Daemon) {
+    let ws = daemon.run_json(&["ws", "new", "twoturns"]);
+    let ws_id = ws["id"].as_str().expect("ws id");
+    let out = daemon
+        .cli(&["trace", "--agent", "claude", "--workspace", ws_id])
+        .args(["--name", "two turns", "--", &trace_fixture_path()])
+        .args([TRACE_FIXTURE_ARG, "agent", "claude_background"])
+        .output()
+        .expect("run trace");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let listed = daemon.run_json(&["agent-session", "ls"]);
+    assert_eq!(listed["agent_sessions"].as_array().unwrap().len(), 2);
+    let log = |session: &serde_json::Value| {
+        let id = session["id"].as_str().expect("session id");
+        daemon.run_json(&["agent-session", "log", id])
+    };
+    let main = session_by_title(&listed, "two turns");
+    assert_eq!(main["phase"], "ended", "{main}");
+    assert_eq!(main["status"], "done", "{main}");
+    assert_eq!(main["outcome"], "succeeded", "{main}");
+    let main_log = log(main);
+    let kinds = [
+        "start",
+        "activity",
+        "activity",
+        "reply",
+        "reply",
+        "turn_done",
+        "end",
+    ];
+    assert_eq!(log_kinds(&main_log), kinds, "{main_log}");
+
+    let sessions = listed["agent_sessions"].as_array().unwrap();
+    let subagent = sessions
+        .iter()
+        .find(|session| session["external_sub_id"] == "agent-1")
+        .expect("the row of the subagent");
+    let subagent_log = log(subagent);
+    let kinds = ["start", "activity", "activity", "reply", "end"];
+    assert_eq!(log_kinds(&subagent_log), kinds, "{subagent_log}");
+}
+
 fn trace_claude_main_permission_request_sets_waiting(daemon: &Daemon) {
     let ws = daemon.run_json(&["ws", "new", "mainpermws"]);
     let ws_id = ws["id"].as_str().expect("ws id").to_string();
@@ -3768,6 +3824,65 @@ fn trace_streams_timely_and_maps_signals(daemon: &Daemon) {
         );
         assert_eq!(log_events(&log, "end")[0]["outcome"], "cancelled");
     }
+}
+
+/// Ctrl-Z and `fg` as with any other program, Ctrl-C to what `trace` wraps, and
+/// a session that has ended once that has, also when its pane was closed.
+#[cfg(unix)]
+fn trace_in_a_pane_answers_to_its_terminal(daemon: &Daemon) {
+    let session = |name: &str, wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            let listed = daemon.run_json(&["agent-session", "ls"]);
+            let sessions = listed["agent_sessions"].as_array().expect("sessions");
+            let session = sessions.iter().find(|session| session["title"] == name);
+            if let Some(session) = session.filter(|session| wanted(session)) {
+                return session.clone();
+            }
+            assert!(Instant::now() < deadline, "{name}: {listed}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let ended = |session: &serde_json::Value| session["phase"] == "ended";
+    let open = |name: &str, script: &str| {
+        let created = daemon.run_json(&["new", &workdir()]);
+        let address = format!("%{}", created["pane"].as_u64().expect("the pane id"));
+        await_prompt(daemon, &address);
+        let line = format!(
+            "'{}' trace --name {name} -- sh -c '{script}'; echo code=$?",
+            env!("CARGO_BIN_EXE_tty7"),
+        );
+        daemon.run_ok(&["send", &address, &line, "--enter"]);
+        session(name, &|session| !ended(session));
+        address
+    };
+    let type_key = |address: &str, key: &str| {
+        daemon.run_ok(&["send", address, "--key", key]);
+    };
+
+    let address = open(
+        "stopped",
+        "trap \"exit 7\" INT; echo up-$((1+1)); while :; do sleep 0.05; done",
+    );
+    await_capture(daemon, &address, "up-2");
+    type_key(&address, "C-z");
+    // 128 and the number of SIGTSTP, which is not the same everywhere.
+    await_capture(daemon, &address, &format!("code={}", 128 + libc::SIGTSTP));
+    assert!(!ended(&session("stopped", &|_| true)));
+    daemon.run_ok(&["send", &address, "fg; echo then=$?", "--enter"]);
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    while daemon.run_json(&["procs", &address])["context"]["at_prompt"] != false {
+        assert!(Instant::now() < deadline, "fg never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    type_key(&address, "C-c");
+    await_capture(daemon, &address, "then=7");
+    assert_eq!(session("stopped", &ended)["outcome"], "failed");
+
+    let address = open("closed", "echo up-$((1+1)); exec sleep 600");
+    await_capture(daemon, &address, "up-2");
+    daemon.run_ok(&["pane", "close", &address]);
+    assert_eq!(session("closed", &ended)["outcome"], "cancelled");
 }
 
 fn trace_adapter_fails_open_and_reports_flag_errors(daemon: &Daemon) {

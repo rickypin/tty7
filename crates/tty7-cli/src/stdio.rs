@@ -41,7 +41,7 @@ const READER_GONE: i32 = 0;
 static MID_LINE: AtomicBool = AtomicBool::new(false);
 
 /// End this process the way a hung-up pipe ends `cat`.
-fn reader_gone() -> ! {
+pub fn reader_gone() -> ! {
     #[cfg(unix)]
     // SAFETY: neither call touches memory. SIG_DFL is the disposition every
     // other process starts with — Rust's runtime is the thing that changed it —
@@ -69,17 +69,32 @@ pub fn complain(message: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
+/// Whether [`complain`] would not have to wait for somebody to read.
+#[cfg(unix)]
+pub fn can_complain() -> bool {
+    let mut stderr = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one structure, which outlives the call. An error counts as ready,
+    // since the write then fails at once.
+    unsafe { libc::poll(&mut stderr, 1, 0) > 0 }
+}
+
+/// Not known there.
+#[cfg(not(unix))]
+pub fn can_complain() -> bool {
+    false
+}
+
 /// Write to stdout, leaving quietly if the reader has hung up.
 ///
 /// Exiting from this depth is deliberate — it is what the signal does on Unix,
 /// and it keeps every call site a plain statement. A `run` cut short this way
 /// leaves its pane behind, same as any other interrupted `run`.
 pub fn out(bytes: &[u8]) {
-    let mut stdout = std::io::stdout().lock();
-    // Flush here rather than at exit: `std::process::exit` runs no destructors,
-    // and stdout is a LineWriter, so anything not ending in a newline would be
-    // dropped on the floor.
-    if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+    if let Err(e) = try_out(bytes) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             reader_gone();
         }
@@ -89,9 +104,21 @@ pub fn out(bytes: &[u8]) {
         eprintln!("tty7: writing to stdout: {e}");
         std::process::exit(1);
     }
+}
+
+/// [`out`] for `trace`, which has a child to wait for and a session to end
+/// before it can go.
+pub fn try_out(bytes: &[u8]) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    // Flush here rather than at exit: `std::process::exit` runs no destructors,
+    // and stdout is a LineWriter, so anything not ending in a newline would be
+    // dropped on the floor.
+    stdout.write_all(bytes)?;
+    stdout.flush()?;
     if let Some(last) = bytes.last() {
         MID_LINE.store(*last != b'\n', Ordering::Relaxed);
     }
+    Ok(())
 }
 
 /// One line and its newline, in a single write, and none of it on the line

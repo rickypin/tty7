@@ -1,0 +1,11 @@
+{"type":"system","subtype":"init","cwd":"/repo","session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu-1","name":"Agent","input":{"description":"Run echo via Bash","subagent_type":"general-purpose","prompt":"Run: echo from-the-subagent"}}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"system","subtype":"task_started","task_id":"agent-1","tool_use_id":"toolu-1","subagent_type":"general-purpose","is_backgrounded":false,"session_id":"claude-session-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Run: echo from-the-subagent"}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu-2","name":"Bash","input":{"command":"echo from-the-subagent","description":"Print the requested test string"}}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-2","content":"from-the-subagent","is_error":false}]},"parent_tool_use_id":"toolu-1","agent_id":"agent-1","session_id":"claude-session-1"}
+{"type":"system","subtype":"task_updated","task_id":"agent-1","session_id":"claude-session-1"}
+{"type":"system","subtype":"task_notification","task_id":"agent-1","tool_use_id":"toolu-1","status":"completed","session_id":"claude-session-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-1","content":[{"type":"text","text":"The command `echo from-the-subagent` produced this output: from-the-subagent"}]}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done. The subagent ran `echo from-the-subagent` with Bash, and it printed `from-the-subagent`."}]},"parent_tool_use_id":null,"session_id":"claude-session-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Done. The subagent ran `echo from-the-subagent` with Bash, and it printed `from-the-subagent`.","session_id":"claude-session-1"}
