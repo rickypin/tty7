@@ -31,6 +31,7 @@ use crate::terminal::git_diff::DiffSource;
 use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_XS, TILE_SIZE_XS, Tty7App};
 use crate::ui::host_ops::{HostId, SharedHost};
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
+use crate::ui::own_window;
 use crate::ui::right_panel::{
     META, META_MONO, PANEL_ACTION_GAP, PanelAction, ROW_INSET, SEARCH_H, TEXT, TEXT_INSET,
     action_strip, git_badge, info_chip,
@@ -1601,14 +1602,15 @@ impl Tty7App {
                 });
                 // An `InputState` is its own entity; without this the list
                 // would never hear about the text typed into it.
-                self.scm.filter_sub =
-                    Some(
-                        cx.subscribe_in(&input, window, |_this, _input, ev, _window, cx| {
-                            if matches!(ev, gpui_component::input::InputEvent::Change) {
-                                cx.notify();
-                            }
-                        }),
-                    );
+                self.scm.filter_sub = Some(own_window::subscribe(
+                    &input,
+                    cx,
+                    |_this, _input, ev: &gpui_component::input::InputEvent, _window, cx| {
+                        if matches!(ev, gpui_component::input::InputEvent::Change) {
+                            cx.notify();
+                        }
+                    },
+                ));
                 self.scm.filter = Some(input.clone());
                 input
             }

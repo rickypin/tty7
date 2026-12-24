@@ -51,6 +51,7 @@ use crate::core::cli_agent::{AgentStatus, CLIAgent};
 use crate::core::shell_quote::{Quoting, quoting_for};
 use crate::ui::host_ops::{Host, HostId, HostOps};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::search::files::{FileIndex, FileList, IndexedFile, rank, walk};
 
 /// How tall the text may grow, in lines, before it scrolls instead.
@@ -2643,7 +2644,7 @@ impl TerminalView {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |view, window, cx| {
+                let _ = own_window::update(&this, cx, |view, window, cx| {
                     view.focus_composer(window, cx);
                     view.paste_local_paths(paths, cx);
                 });
@@ -3261,7 +3262,7 @@ impl TerminalView {
                     return;
                 };
                 if !unsent.is_empty() {
-                    let _ = this.update_in(cx, |view, window, cx| {
+                    let _ = own_window::update(&this, cx, |view, window, cx| {
                         view.put_back(unsent, window, cx);
                     });
                 }

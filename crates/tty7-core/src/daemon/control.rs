@@ -4380,17 +4380,25 @@ mod tests {
             wire
         }
 
+        /// Not a pause of a fixed length after each piece: there are machines
+        /// where ten milliseconds of sleep take fifty, and those add up.
+        fn sleep_until(when: Instant) {
+            thread::sleep(when.saturating_duration_since(Instant::now()));
+        }
+
         /// Sends `wire` a piece at a time, over `time` or longer, and says when
         /// the last piece was about to go, unless the client is gone before.
         fn trickle(sock: &mut TcpStream, wire: &[u8], time: Duration) -> Instant {
             let pieces = (time.as_millis() / PAUSE.as_millis()) as usize;
             let mut last = Instant::now();
+            let mut next = last;
             for piece in wire.chunks(wire.len().div_ceil(pieces)) {
                 last = Instant::now();
                 if sock.write_all(piece).is_err() {
                     break;
                 }
-                thread::sleep(PAUSE);
+                next += PAUSE;
+                sleep_until(next);
             }
             last
         }

@@ -627,7 +627,7 @@ impl Tty7App {
                     },
                     BtnKind::Secondary,
                 )
-                .on_click(cx.listener(|this, _, _w, cx| this.pick_theme_image(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.pick_theme_image(window, cx))),
             )
             .into_any_element();
         rows.push(

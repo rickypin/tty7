@@ -23,6 +23,7 @@ use crate::core::lsp_projects::Answer;
 use crate::ui::app::Tty7App;
 use crate::ui::code_editor::{BufferId, LocalFile};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::path_display;
 
 /// One buffer offered to the language servers.
@@ -168,7 +169,8 @@ impl Tty7App {
                 })
                 .await
                 .unwrap_or(position.character);
-            let _ = app.update_in(cx, |app, window, cx| open(app, character, window, cx));
+            let _ =
+                own_window::update(&app, cx, |app, window, cx| open(app, character, window, cx));
         })
         .detach();
     }
@@ -198,21 +200,23 @@ impl Tty7App {
                     ))
                 })
                 .collect();
-            let _ = app.update_in(cx, |app, window, cx| match places.as_slice() {
-                [] => {}
-                // One answer is followed straight away, through the same path
-                // a secondary-click takes.
-                [(path, position)] => {
-                    app.lsp_open_location(path.clone(), *position, encoding, window, cx)
+            let _ = own_window::update(&app, cx, |app, window, cx| {
+                match places.as_slice() {
+                    [] => {}
+                    // One answer is followed straight away, through the same path
+                    // a secondary-click takes.
+                    [(path, position)] => {
+                        app.lsp_open_location(path.clone(), *position, encoding, window, cx)
+                    }
+                    _ => app.lsp_show_places(
+                        L10nKey::SearchHeadingDefinitions,
+                        places,
+                        encoding,
+                        root,
+                        window,
+                        cx,
+                    ),
                 }
-                _ => app.lsp_show_places(
-                    L10nKey::SearchHeadingDefinitions,
-                    places,
-                    encoding,
-                    root,
-                    window,
-                    cx,
-                ),
             });
         })
         .detach();

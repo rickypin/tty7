@@ -36,6 +36,7 @@ use crate::core::config::{BellMode, Config, LinkFileOpen, MouseZoomModifier};
 use crate::core::shell_quote::{quote_for_shell, types_as_written};
 use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 
 mod copy_unwrap;
 mod ctrl_c_tests;
@@ -480,6 +481,7 @@ pub struct TerminalView {
     pub(super) scroll_handle: TerminalScrollHandle,
     pub search: Option<SearchState>,
     pub cursor_visible: bool,
+    own_window: gpui::AnyWindowHandle,
     pub(super) search_focused: bool,
     /// The message box docked under an agent, once it has been asked for —
     /// see [`super::composer`].
@@ -557,6 +559,9 @@ pub struct TerminalView {
     history_seed_pending: bool,
     /// Bumped by every history load, so only the latest one is installed.
     history_load_gen: u64,
+    /// When the latest one set out. What was run since is later than all it
+    /// brings, whatever the clock of the machine it reads from says.
+    history_load_began: Option<u64>,
     ranked_cwd: Option<std::path::PathBuf>,
     history_nav: Option<usize>,
     history_stash: String,
@@ -2030,25 +2035,24 @@ impl TerminalView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(530))
                     .await;
-                if this
-                    .update_in(cx, |view, window, cx| {
-                        // A pane can be focused once while it is being built, before
-                        // its leaf is attached to the window. Moving focus away in
-                        // that interval does not deliver the leaf a blur callback,
-                        // so no flag a callback maintains can be trusted to say
-                        // which pane the reader is on. The window's handle is
-                        // authoritative here, just as it is in the paint path.
-                        if view.focus_handle.is_focused(window) {
-                            if cx.global::<Config>().cursor_blink {
-                                view.cursor_visible = !view.cursor_visible;
-                                cx.notify();
-                            } else if !view.cursor_visible {
-                                view.cursor_visible = true;
-                                cx.notify();
-                            }
+                if own_window::update(&this, cx, |view, window, cx| {
+                    // A pane can be focused once while it is being built, before
+                    // its leaf is attached to the window. Moving focus away in
+                    // that interval does not deliver the leaf a blur callback,
+                    // so no flag a callback maintains can be trusted to say
+                    // which pane the reader is on. The window's handle is
+                    // authoritative here, just as it is in the paint path.
+                    if view.focus_handle.is_focused(window) {
+                        if cx.global::<Config>().cursor_blink {
+                            view.cursor_visible = !view.cursor_visible;
+                            cx.notify();
+                        } else if !view.cursor_visible {
+                            view.cursor_visible = true;
+                            cx.notify();
                         }
-                    })
-                    .is_err()
+                    }
+                })
+                .is_err()
                 {
                     break;
                 }
@@ -2061,9 +2065,10 @@ impl TerminalView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(300))
                     .await;
-                if this
-                    .update_in(cx, |view, window, cx| view.poll_foreground(window, cx))
-                    .is_err()
+                if own_window::update(&this, cx, |view, window, cx| {
+                    view.poll_foreground(window, cx)
+                })
+                .is_err()
                 {
                     break;
                 }
@@ -2158,6 +2163,7 @@ impl TerminalView {
             scroll_handle: TerminalScrollHandle::default(),
             search: None,
             cursor_visible: true,
+            own_window: window.window_handle(),
             dim: 1.,
             search_focused: false,
             composer: None,
@@ -2201,6 +2207,7 @@ impl TerminalView {
             history_ready: true,
             history_seed_pending: false,
             history_load_gen: 0,
+            history_load_began: None,
             ranked_cwd: None,
             history_nav: None,
             history_stash: String::new(),
@@ -4340,7 +4347,7 @@ impl TerminalView {
                     Err(_) => u.local.to_string_lossy().into_owned(),
                 })
                 .collect();
-            let pasted = this.update_in(cx, |view, window, cx| {
+            let pasted = own_window::update(&this, cx, |view, window, cx| {
                 view.paste_paths(spelled, cx);
                 for u in &uploads {
                     if let Err(reason) = &u.started {
@@ -4354,7 +4361,7 @@ impl TerminalView {
             for u in uploads {
                 let Ok(started) = u.started else { continue };
                 if let Err(reason) = Self::watch_upload(route.clone(), &started, cx).await {
-                    let _ = this.update_in(cx, |view, window, cx| {
+                    let _ = own_window::update(&this, cx, |view, window, cx| {
                         view.warn_paste_upload_failed(&u.local, &host, &reason, window, cx);
                     });
                 }
@@ -4377,7 +4384,7 @@ impl TerminalView {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        let _ = this.update_in(cx, |view, window, cx| {
+        let _ = own_window::update(this, cx, |view, window, cx| {
             view.paste_paths(spelled, cx);
             if let Some(first) = sources.first() {
                 view.warn_paste_upload_failed(first, host, reason, window, cx);
@@ -4850,6 +4857,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.history_load_began = Some(unix_now());
         let generation = self.history_load_gen;
         let loading = scope.clone();
         cx.spawn(async move |this, cx| {
@@ -4870,9 +4878,11 @@ impl TerminalView {
         .detach();
     }
 
-    /// Replace the list with a finished load, keeping anything run while it was
-    /// in flight that it does not already hold — as the most recent entries,
-    /// which is what they are.
+    /// Replace the list with a finished load, keeping what the load does not
+    /// know: a command run while it was in flight, and one that is never written
+    /// down because it begins with a space. Each goes where its time puts it,
+    /// which for the first is the end, and a run later than the one loaded counts
+    /// in its place.
     ///
     /// Every command moves, so whatever is open on one follows it by its text:
     /// the Ctrl+R menu, whose Enter would take another command otherwise, and
@@ -4893,21 +4903,47 @@ impl TerminalView {
         let mut meta = std::mem::replace(&mut self.history_meta, loaded.meta);
         if !previous.is_empty() {
             let known: std::collections::HashSet<String> = self.history.iter().cloned().collect();
+            let mut kept: Vec<(Option<u64>, String)> = Vec::new();
+            let mut again = std::collections::HashSet::new();
             for line in previous {
+                let ran = meta.get(&line).and_then(|m| m.ts);
                 if known.contains(&line) {
-                    continue;
+                    if ran <= self.history_meta.get(&line).and_then(|m| m.ts) {
+                        continue;
+                    }
+                    again.insert(line.clone());
                 }
                 if let Some(n) = counts.remove(&line) {
-                    self.history_counts.insert(line.clone(), n);
+                    let loaded = self.history_counts.entry(line.clone()).or_insert(0);
+                    *loaded = n.max(*loaded);
                 }
                 if let Some(dirs) = cwds.remove(&line) {
-                    self.history_cwds.insert(line.clone(), dirs);
+                    self.history_cwds
+                        .entry(line.clone())
+                        .or_default()
+                        .extend(dirs);
                 }
                 if let Some(m) = meta.remove(&line) {
                     self.history_meta.insert(line.clone(), m);
                 }
+                kept.push((ran, line));
+            }
+            // Both lists are in the order things ran, so one pass puts them
+            // together. What has no time is the oldest, as in `normalize`.
+            let began = self.history_load_began;
+            let before = |at: Option<u64>, ran| {
+                at < ran && at.is_none_or(|at| began.is_none_or(|began| at < began))
+            };
+            let loaded = std::mem::take(&mut self.history);
+            let mut kept = kept.into_iter().peekable();
+            for line in loaded.into_iter().filter(|line| !again.contains(line)) {
+                let ran = self.history_meta.get(&line).and_then(|m| m.ts);
+                while let Some((_, earlier)) = kept.next_if(|(at, _)| before(*at, ran)) {
+                    self.history.push(earlier);
+                }
                 self.history.push(line);
             }
+            self.history.extend(kept.map(|(_, line)| line));
         }
         self.history_nav = None;
         self.history_ready = true;
@@ -8706,6 +8742,12 @@ fn observe_typeahead_for_owner(
 pub enum PaneBusy {
     Command(String),
     Agent(&'static str),
+}
+
+impl own_window::OwnWindow for TerminalView {
+    fn own_window(&self) -> gpui::AnyWindowHandle {
+        self.own_window
+    }
 }
 
 impl Focusable for TerminalView {
@@ -22195,5 +22237,50 @@ mod dead_mount_tests {
         });
         assert_eq!(mount.threads(), 1, "it is still where it was");
         assert_eq!(mount.held_the_window(), before);
+    }
+}
+
+/// A page of settings reads every pane of the workspace, for the hosts that
+/// are connected. Drawn there last, a pane was no longer in any window once
+/// settings were shut, and its loops ended.
+#[cfg(test)]
+mod after_settings_gpui_tests {
+    use super::*;
+    use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
+    use crate::ui::app::quit_gpui_tests::{launch, open_window};
+    use crate::ui::settings::SettingsSection;
+    use gpui::TestAppContext;
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn a_pane_goes_on_once_settings_are_shut(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        let mut settings = win.open_settings();
+        let app = win.app.clone();
+        settings.update(|window, cx| {
+            let host = crate::core::ssh_profile::SshProfile::default();
+            cx.global_mut::<Config>().ssh_profiles = vec![host];
+            app.update(cx, |app, cx| {
+                app.navigate_settings(SettingsSection::Ssh, None, window, cx)
+            });
+        });
+        draw_and_close(&mut settings);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        cx.update(|cx| cx.refresh_windows());
+        cx.run_until_parked();
+        let pane = app.read_with(cx, |app, _| app.tabs[0].pane.terminals()[0].clone());
+        let shown = pane.update(cx, |pane, _| {
+            pane.last_at_prompt = true;
+            pane.cursor_visible
+        });
+        cx.executor().advance_clock(Duration::from_millis(540));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert_ne!(pane.cursor_visible, shown, "the cursor still blinks");
+            assert!(!pane.last_at_prompt, "the shell is still asked");
+        });
     }
 }

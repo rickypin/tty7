@@ -212,8 +212,15 @@ pub fn format_ago(now: u64, ts: u64) -> String {
     format!("{n}{unit}")
 }
 
+/// Record a command in tty7's own file.
+///
+/// One that begins with a space is left out: that is how bash
+/// (`ignorespace`), zsh (`HIST_IGNORE_SPACE`) and fish are told to keep a
+/// command off the disk, and a password in one must not end up here instead.
+/// Whether the pane's shell is set to do so is not known here, so it holds
+/// whatever the setting. The pane it ran in still recalls it.
 pub fn append(scope: &Scope, cmd: &str, cwd: Option<&Path>, ts: u64, exit: Option<i32>) {
-    if cmd.contains('\n') {
+    if cmd.contains('\n') || cmd.starts_with(' ') {
         return;
     }
     let Some(path) = scope.file() else {
@@ -1110,6 +1117,21 @@ mod tests {
             capped.entries.last().unwrap(),
             &format!("cmd{}", MAX_ENTRIES + 49)
         );
+    }
+
+    #[test]
+    fn a_command_that_begins_with_a_space_is_not_written_down() {
+        crate::core::config::pin_test_config_dir();
+        let far = Scope::remote("space-host");
+        for scope in [&Scope::Local, &far] {
+            append(scope, " export TOKEN=kept-out", None, 1_700_000_000, None);
+            append(scope, "echo  two spaces", None, 1_700_000_001, Some(0));
+
+            let path = scope.file().expect("a config dir resolves");
+            let written = std::fs::read_to_string(path).expect("the other command is there");
+            assert!(!written.contains("kept-out"), "{written:?}");
+            assert!(written.contains("echo  two spaces"), "{written:?}");
+        }
     }
 
     #[test]

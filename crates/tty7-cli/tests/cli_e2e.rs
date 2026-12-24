@@ -136,6 +136,16 @@ fn main() {
             "restart_in_place_names_every_pane_it_kept",
             restart_in_place_names_every_pane_it_kept,
         ),
+        #[cfg(unix)]
+        (
+            "events_end_with_a_reason_when_their_server_goes",
+            events_end_with_a_reason_when_their_server_goes,
+        ),
+        #[cfg(unix)]
+        (
+            "a_wait_outlives_a_restart_in_place",
+            a_wait_outlives_a_restart_in_place,
+        ),
         (
             "agent_session_commands_round_trip",
             agent_session_commands_round_trip,
@@ -1511,6 +1521,160 @@ fn restart_in_place_names_every_pane_it_kept(daemon: &Daemon) {
         running.contains(&first) && running.contains(&second),
         "the receipt says kept, the daemon lists {running:?}"
     );
+}
+
+/// `tty7 server` asked to do `what` with this test's own server. A server it
+/// starts is this test binary, as in `restart_in_place_names_every_pane_it_kept`.
+#[cfg(unix)]
+fn tell_the_server(daemon: &Daemon, what: &str) {
+    let own = std::env::current_exe().expect("own test binary path");
+    let mut cmd = daemon.cli(&["server", what]);
+    cmd.env("TTY7_SERVER_EXE", &own);
+    let out = output_in_time(cmd);
+    assert!(out.status.success(), "tty7 server {what}: {out:?}");
+}
+
+/// The stream has no end of its own. One that ends all the same leaves a gap,
+/// and a watcher told nothing of it would take what it saw for everything.
+#[cfg(unix)]
+fn events_end_with_a_reason_when_their_server_goes(daemon: &Daemon) {
+    for what in ["restart", "stop"] {
+        let mut watcher = start(daemon, &["events", "--json"]);
+        let stdout = watcher.stdout.take().expect("piped stdout");
+        let (tx, lines) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let _ = tx.send(line);
+            }
+        });
+        // It watches once it has seen something.
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            assert!(Instant::now() < deadline, "no event ever arrived");
+            daemon.run_ok(&["ws", "new", "evtws"]);
+            if lines.recv_timeout(Duration::from_millis(500)).is_ok() {
+                break;
+            }
+        }
+        tell_the_server(daemon, what);
+        let out = ended(watcher, "events");
+        assert_eq!(out.status.code(), Some(1), "server {what}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("lost the server"), "{what}: {stderr}");
+    }
+}
+
+/// Stands between a tty7 and the control socket of the test's server, and
+/// counts how often it is asked for the agent states on each connection. That
+/// is how far a wait has got, which nothing it prints says.
+#[cfg(unix)]
+struct Relay {
+    socket: PathBuf,
+    asked: std::sync::Arc<(std::sync::Mutex<Vec<usize>>, std::sync::Condvar)>,
+}
+
+#[cfg(unix)]
+impl Relay {
+    fn to(daemon: &Daemon) -> Relay {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use tty7_core::daemon::control::{ControlClientMsg, ControlRequest};
+
+        let socket = daemon.dir.path().join("relay.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the relay");
+        let server = daemon.control_endpoint();
+        let asked = <std::sync::Arc<(std::sync::Mutex<Vec<usize>>, std::sync::Condvar)>>::default();
+        let counts = asked.clone();
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                // Not there: the client is hung up on, and tries again.
+                let Ok(mut server) = UnixStream::connect(&server) else {
+                    continue;
+                };
+                let nth = {
+                    let mut asked = counts.0.lock().unwrap();
+                    asked.push(0);
+                    asked.len() - 1
+                };
+                let mut answers = server.try_clone().expect("clone");
+                let mut back = client.try_clone().expect("clone");
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut answers, &mut back);
+                    let _ = back.shutdown(std::net::Shutdown::Both);
+                });
+                let counts = counts.clone();
+                std::thread::spawn(move || {
+                    while let Ok(msg) = ControlClientMsg::read(&mut client) {
+                        if let ControlClientMsg::Request { req, .. } = &msg
+                            && *req == ControlRequest::AgentStates
+                        {
+                            counts.0.lock().unwrap()[nth] += 1;
+                            counts.1.notify_all();
+                        }
+                        if msg.encode(&mut server).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        Relay { socket, asked }
+    }
+
+    fn until(&self, what: &str, enough: impl Fn(&[usize]) -> bool) {
+        let (asked, timeout) = self
+            .asked
+            .1
+            .wait_timeout_while(self.asked.0.lock().unwrap(), SETTLE_WITHIN, |asked| {
+                !enough(asked)
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "{what}: {asked:?}");
+    }
+}
+
+/// The server a wait asks is replaced under it, and the pane is the same one.
+#[cfg(unix)]
+fn a_wait_outlives_a_restart_in_place(daemon: &Daemon) {
+    let pane = bare_pane(daemon, "/bin/cat");
+    let address = format!("%{pane}");
+    let wait = [
+        "wait",
+        &address,
+        "--until",
+        "exit",
+        "--json",
+        "--interval",
+        "50",
+    ];
+    let relay = Relay::to(daemon);
+    let waiting = daemon
+        .cli(&wait)
+        .env("TTY7_CONTROL_SOCK", &relay.socket)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run tty7 wait");
+    // Which process is the pane's, it asks before the second time.
+    relay.until("the wait never looked twice", |asked| {
+        asked.first().is_some_and(|times| *times >= 2)
+    });
+    tell_the_server(daemon, "restart");
+    // Only a wait that has found its pane on the new server asks for more.
+    relay.until("the wait never came back", |asked| {
+        asked.iter().skip(1).any(|times| *times > 0)
+    });
+    PaneClient::at(daemon.pane_endpoint())
+        .kill(pane)
+        .expect("the new server has the pane");
+    let out = ended(waiting, "wait");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a report");
+    assert_eq!(json["status"], "exit", "{json}");
+    assert_eq!(json["matched"], true, "{json}");
 }
 
 /// A pane running `program` with no shell in front of it — so no prompt marks

@@ -12,6 +12,7 @@ use crate::ui::file_copy;
 use crate::ui::host_ops::{ByHost, HostId, HostOps, InFlight, SharedHost, WatchSub};
 use crate::ui::host_registry::HostRegistry;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, git_badge};
 use crate::ui::scm::status::{status_color, status_glyph};
 use gpui::prelude::*;
@@ -1553,10 +1554,10 @@ impl Tty7App {
             st
         });
         input.update(cx, |st, cx| st.focus(window, cx));
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
-            |this: &mut Tty7App, _input, ev, window, cx| match ev {
+            cx,
+            |this: &mut Tty7App, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.file_tree_commit_edit(window, cx),
                 InputEvent::Blur => this.file_tree_cancel_edit(cx),
                 _ => {}
@@ -1774,6 +1775,9 @@ impl Tty7App {
         } else {
             t(L10nKey::FileTreeDeleteFileBody)
         };
+        // Not asked again after the answer: the window can be on another
+        // machine by then, which can have a file at the same path.
+        let id = self.spawn_host(cx);
         let answer = window.prompt(
             PromptLevel::Warning,
             &t_fmt(L10nKey::FileTreeDeleteTitle, &[("name", &name)]),
@@ -1783,11 +1787,12 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |app, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| {
-                let Some(host) = app.active_host(cx) else {
+            let _ = own_window::update(&app, cx, |app, window, cx| {
+                let Some(host) = HostRegistry::lookup(cx, id) else {
+                    let failed = t_fmt(L10nKey::FileTreeDeleteFailed, &[("name", &name)]);
+                    HostOps::notify_err(window, cx, &failed, &host_gone());
                     return;
                 };
-                let id = host.id();
                 let Some(parent) = path.parent().map(Path::to_path_buf) else {
                     return;
                 };
@@ -1800,7 +1805,8 @@ impl Tty7App {
                 let rollback = app
                     .file_tree
                     .optimistic(id, &parent, &TreeWrite::Delete, &row);
-                if let Some(code) = app.tab_code_mut()
+                if app.spawn_host(cx) == id
+                    && let Some(code) = app.tab_code_mut()
                     && code.selected.as_deref() == Some(&path)
                 {
                     code.selected = None;
@@ -1858,11 +1864,13 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.file_tree_copy_into(sources, dir, None, window, cx);
+        let id = self.spawn_host(cx);
+        self.file_tree_copy_into(id, sources, dir, None, window, cx);
     }
 
     fn file_tree_copy_into(
         &mut self,
+        id: HostId,
         sources: Vec<PathBuf>,
         dir: PathBuf,
         agreed: Option<Vec<String>>,
@@ -1872,10 +1880,12 @@ impl Tty7App {
         if sources.is_empty() {
             return;
         }
-        let Some(host) = self.active_host(cx) else {
+        let Some(host) = HostRegistry::lookup(cx, id) else {
+            let name = sources[0].file_name().unwrap_or_default();
+            let failed = drop_failed(&name.to_string_lossy(), sources.len());
+            HostOps::notify_err(window, cx, &failed, &host_gone());
             return;
         };
-        let id = host.id();
         let asked_for = sources.clone();
         let target = dir.clone();
         HostOps::run_in(
@@ -1888,7 +1898,8 @@ impl Tty7App {
                     app.file_tree.invalidate_dir(id, &dir);
                 }
                 if !report.conflicts.is_empty() {
-                    app.file_tree_confirm_replace(asked_for, dir, report.conflicts, window, cx);
+                    let conflicts = report.conflicts;
+                    app.file_tree_confirm_replace(id, asked_for, dir, conflicts, window, cx);
                 } else if let Some((name, what)) = report.unknown.first() {
                     let title = match report.unknown.len() + report.errors.len() {
                         1 => t_fmt(L10nKey::FileDropUnknown, &[("name", name)]),
@@ -1901,13 +1912,7 @@ impl Tty7App {
                 } else if let Some((name, e)) = report.errors.first() {
                     // One notification for the drop, not one per file: a folder
                     // of unreadable files would otherwise bury the screen.
-                    let context = match report.errors.len() {
-                        1 => t_fmt(L10nKey::FileDropFailed, &[("name", name)]),
-                        n => t_fmt(
-                            L10nKey::FileDropFailedMany,
-                            &[("name", name), ("n", &(n - 1).to_string())],
-                        ),
-                    };
+                    let context = drop_failed(name, report.errors.len());
                     let why = report.told(crate::ui::host_ops::explain_io(e));
                     let why = std::io::Error::other(why);
                     HostOps::notify_err(window, cx, &context, &why);
@@ -1919,6 +1924,7 @@ impl Tty7App {
 
     fn file_tree_confirm_replace(
         &mut self,
+        id: HostId,
         sources: Vec<PathBuf>,
         dir: PathBuf,
         conflicts: Vec<String>,
@@ -1941,8 +1947,8 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |app, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = app.update_in(cx, |app, window, cx| {
-                app.file_tree_copy_into(sources, dir, Some(conflicts), window, cx);
+            let _ = own_window::update(&app, cx, |app, window, cx| {
+                app.file_tree_copy_into(id, sources, dir, Some(conflicts), window, cx);
             });
         })
         .detach();
@@ -2025,6 +2031,21 @@ impl Tty7App {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
     }
+}
+
+fn drop_failed(name: &str, failed: usize) -> String {
+    match failed {
+        1 => t_fmt(L10nKey::FileDropFailed, &[("name", name)]),
+        n => t_fmt(
+            L10nKey::FileDropFailedMany,
+            &[("name", name), ("n", &(n - 1).to_string())],
+        ),
+    }
+}
+
+/// Why nothing was done on a machine that is no longer connected.
+fn host_gone() -> std::io::Error {
+    std::io::Error::other(t(L10nKey::PanelSearchHostGone))
 }
 
 /// Whether `path` holds a control character, and is then not to be typed or
@@ -5073,7 +5094,7 @@ mod unanswered_gpui_tests {
             let sources = names.iter().map(|name| from.join(name)).collect();
             let agreed = names.iter().map(|name| name.to_string()).collect();
             panel.app.update_in(&mut panel.vcx, |app, window, cx| {
-                app.file_tree_copy_into(sources, root, Some(agreed), window, cx);
+                app.file_tree_copy_into(HostId::LOCAL, sources, root, Some(agreed), window, cx);
             });
             let (title, body) = panel.told();
             let body = file_copy::without_id(&body);
@@ -5158,5 +5179,235 @@ mod unanswered_gpui_tests {
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
         let note = std::fs::read_to_string(panel.root.join("note.txt"));
         assert_eq!(note.unwrap(), "new");
+    }
+}
+
+/// A question is about files of the machine the window was on when it came up,
+/// whatever machine it is on by the time of the answer.
+#[cfg(test)]
+mod asked_of_a_machine_gpui_tests {
+    use super::render_idle_gpui_tests::{files_panel_on, scratch, serial};
+    use super::*;
+    use crate::core::session::{WindowViews, WorkspaceStore};
+    use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
+    use crate::ui::host_ops::said;
+    use crate::ui::mute_host::MuteHost;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use tty7_core::core::session::RemoteTarget;
+
+    /// A window on this machine, and another machine it can go to. They have
+    /// the same files at the same paths.
+    struct Two {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        here: Arc<MuteHost>,
+        there: Arc<MuteHost>,
+        root: PathBuf,
+        _pane: crate::daemon::transport::Stream,
+    }
+
+    fn away() -> RemoteTarget {
+        RemoteTarget::Alias {
+            alias: "tty7-test-asked-box".into(),
+        }
+    }
+
+    impl Two {
+        fn new(cx: &mut TestAppContext, name: &str) -> Self {
+            let root = scratch(name);
+            std::fs::write(root.join("note.txt"), "old").unwrap();
+            let (app, mut vcx, pane) = files_panel_on(cx, &root);
+            crate::ui::i18n::set_locale("en");
+            let here = MuteHost::new(HostId::LOCAL);
+            let there = MuteHost::new(away().host_id());
+            let handle = vcx.window_handle();
+            let weak = app.downgrade();
+            app.update(&mut vcx, |app, cx| {
+                WorkspaceStore::install_for_test(cx, WindowViews::default());
+                crate::ui::windows::WindowRegistry::init(cx);
+                crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, weak);
+                HostRegistry::insert(cx, here.clone());
+                HostRegistry::insert(cx, there.clone());
+                app.file_tree.watch = None;
+                app.file_tree.watched.clear();
+            });
+            said::take();
+            Two {
+                app,
+                vcx,
+                here,
+                there,
+                root,
+                _pane: pane,
+            }
+        }
+
+        /// What a workspace asked for on a machine that was not connected does
+        /// once it is, whatever has come up in the window meanwhile.
+        fn go_away(&mut self) {
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                let home = PathBuf::from("/tmp");
+                app.enter_new_remote_workspace(away(), home, None, window, cx);
+                assert_eq!(app.spawn_host(cx), away().host_id());
+            });
+            self.vcx.run_until_parked();
+        }
+
+        fn delete_note(&mut self) {
+            let note = self.root.join("note.txt");
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                app.file_tree_delete(note, false, window, cx);
+            });
+        }
+
+        fn drop_note(&mut self, from: &Path) {
+            let (sources, root) = (vec![from.join("note.txt")], self.root.clone());
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                app.file_tree_drop_paths(sources, root, window, cx);
+            });
+            self.until("it asks", |two| two.vcx.has_pending_prompt());
+        }
+
+        fn note(&self) -> Option<String> {
+            std::fs::read_to_string(self.root.join("note.txt")).ok()
+        }
+
+        fn until(&mut self, what: &str, done: impl Fn(&Two) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                self.vcx.run_until_parked();
+                if done(self) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "never: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Two {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[gpui::test]
+    fn a_delete_is_made_on_the_machine_it_was_asked_about(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let mut two = Two::new(cx, "asked-delete");
+        two.delete_note();
+        let tab = two.app.update(&mut two.vcx, |app, _| app.tabs.remove(0));
+        two.go_away();
+        assert!(two.vcx.has_pending_prompt(), "it is still up");
+        let theirs = Some(two.root.join("note.txt"));
+        two.app.update(&mut two.vcx, |app, _| {
+            app.tabs.push(tab);
+            app.tab_code_mut_or_init().expect("a tab").selected = theirs.clone();
+        });
+        two.vcx.simulate_prompt_answer(t(L10nKey::Delete));
+        two.until("the file is deleted", |two| two.note().is_none());
+        two.app.read_with(&two.vcx, |app, _| {
+            assert_eq!(app.tab_code().expect("a tab").selected, theirs)
+        });
+        assert_eq!(two.there.asked(), [""; 0]);
+        assert_eq!(two.here.asked(), ["remove"]);
+    }
+
+    #[gpui::test]
+    fn a_file_is_replaced_on_the_machine_it_was_asked_about(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("note.txt"), "new").unwrap();
+        let mut two = Two::new(cx, "asked-replace");
+        two.drop_note(from.path());
+        two.go_away();
+        assert!(two.vcx.has_pending_prompt(), "it is still up");
+        two.vcx.simulate_prompt_answer(t(L10nKey::FileDropReplace));
+        two.until("the file is replaced", |two| {
+            two.note().as_deref() == Some("new")
+        });
+        assert_eq!(two.there.asked(), [""; 0]);
+        assert!(!two.here.asked().is_empty());
+    }
+
+    /// Its connection can end while the question is up.
+    #[gpui::test]
+    fn an_answer_about_a_machine_that_is_gone_says_so(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("note.txt"), "new").unwrap();
+        let mut two = Two::new(cx, "asked-gone");
+        two.go_away();
+        for (answer, title) in [
+            (L10nKey::Delete, "Could not delete note.txt"),
+            (L10nKey::FileDropReplace, "Could not copy note.txt"),
+        ] {
+            let there = two.there.clone();
+            two.vcx.update(|_, cx| HostRegistry::insert(cx, there));
+            match answer {
+                L10nKey::Delete => two.delete_note(),
+                _ => two.drop_note(from.path()),
+            }
+            two.vcx
+                .update(|_, cx| HostRegistry::remove(cx, away().host_id()));
+            two.vcx.simulate_prompt_answer(t(answer));
+            two.vcx.run_until_parked();
+            let why = t(L10nKey::PanelSearchHostGone).to_string();
+            assert_eq!(said::take(), [(title.to_string(), why)]);
+        }
+        assert_eq!(two.note().as_deref(), Some("old"));
+        assert_eq!(two.here.asked(), [""; 0]);
+        assert_eq!(two.there.asked(), [""; 0]);
+    }
+
+    /// The settings window draws the app too, and an answer used to be for the
+    /// window that did last.
+    #[gpui::test]
+    fn an_answer_is_heard_once_settings_are_shut(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("note.txt"), "new").unwrap();
+        let mut two = Two::new(cx, "asked-settings");
+        for (answer, left) in [
+            (L10nKey::FileDropReplace, Some("new")),
+            (L10nKey::Delete, None),
+        ] {
+            match answer {
+                L10nKey::Delete => two.delete_note(),
+                _ => two.drop_note(from.path()),
+            }
+            two.app.update_in(&mut two.vcx, |app, window, cx| {
+                app.settings_window = None;
+                app.open_settings_window_then(window, cx, None)
+            });
+            two.vcx.run_until_parked();
+            let opened = two.app.read_with(&two.vcx, |app, _| app.settings_window);
+            let (settings, _) = opened.expect("the settings window is open");
+            two.vcx.simulate_prompt_answer(t(answer));
+            draw_and_close(&mut VisualTestContext::from_window(settings, &two.vcx));
+            two.until("it is done", |two| two.note().as_deref() == left);
+        }
+    }
+
+    /// A name being typed is not a question, and does not wait: it goes with
+    /// the tree it was typed in.
+    #[gpui::test]
+    fn a_name_being_typed_does_not_go_along_to_another_machine(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let mut two = Two::new(cx, "asked-name");
+        let note = two.root.join("note.txt");
+        two.app.update_in(&mut two.vcx, |app, window, cx| {
+            app.file_tree_begin_edit(TreeEditKind::Rename, &note, false, window, cx);
+        });
+        two.vcx.run_until_parked();
+        let typing = |two: &Two| {
+            let app = two
+                .app
+                .read_with(&two.vcx, |app, _| app.file_tree.editing.is_some());
+            app
+        };
+        assert!(typing(&two));
+        two.go_away();
+        assert!(!typing(&two));
     }
 }

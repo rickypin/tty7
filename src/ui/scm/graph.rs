@@ -61,6 +61,7 @@ use tty7_core::core::git::ops::{GitOp, ResetMode};
 
 use crate::ui::app::{CONTENT_INSET, Tty7App};
 use crate::ui::i18n::{L10nKey, t};
+use crate::ui::own_window;
 use crate::ui::presets::{ActiveLanes, LANE_SLOTS, Lanes};
 use crate::ui::right_panel::{META, META_MONO, ROW_INSET, TEXT, TEXT_INSET, info_chip};
 use crate::ui::scm::panel::GROUP_CHEVRON;
@@ -828,14 +829,15 @@ impl Tty7App {
         });
         // Without this the box would take text the list never sees: an
         // `InputState` is its own entity, and its changes are its own events.
-        self.scm.graph.search_sub =
-            Some(
-                cx.subscribe_in(&input, window, |_this, _input, ev, _window, cx| {
-                    if matches!(ev, gpui_component::input::InputEvent::Change) {
-                        cx.notify();
-                    }
-                }),
-            );
+        self.scm.graph.search_sub = Some(own_window::subscribe(
+            &input,
+            cx,
+            |_this, _input, ev: &gpui_component::input::InputEvent, _window, cx| {
+                if matches!(ev, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         let handle = input.read(cx).focus_handle(cx);
         self.scm.graph.search = Some(input);
         // A field that appears without the caret in it is a field you have to

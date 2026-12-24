@@ -1312,6 +1312,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpTransferCancelledNote => "отменено. {note}",
         L10nKey::SftpTransferError => "ошибка",
         L10nKey::SftpTransferListFailed => "Не удалось проверить передачи: {error}",
+        L10nKey::SftpCancelFailed => "Не удалось отменить: {error}",
         L10nKey::SftpPasteUploadFailed => "Не удалось загрузить {name} на {host}: {error}",
         L10nKey::LinkFileOpenFailed => "Не удалось открыть {path}: {error}",
         L10nKey::ForwardDisconnected => "Отключено",

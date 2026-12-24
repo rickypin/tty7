@@ -1,8 +1,8 @@
 mod control;
 mod pane;
 
-pub use control::{ControlClient, ControlEvents};
-pub use pane::{PaneClient, PaneInput, PaneOutput, PaneSession};
+pub use control::{ControlClient, ControlEvents, connect_local_control};
+pub use pane::{InputSent, PaneClient, PaneInput, PaneOutput, PaneSession};
 
 pub use crate::daemon::control::{
     ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ControlResponse, ReplyOk,
