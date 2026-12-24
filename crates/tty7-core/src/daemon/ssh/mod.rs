@@ -13,6 +13,8 @@ mod handler;
 pub(crate) mod test_support;
 
 #[cfg(test)]
+mod dial_tests;
+#[cfg(test)]
 mod host_key_trust_tests;
 
 pub use connect::ProcessStream;
@@ -38,6 +40,7 @@ use crate::daemon::remote_link::{self, RemoteEntry, RemoteLink};
 use crate::daemon::router::{RouteChannel, RouteSetup};
 use crate::daemon::shell_integration::remote;
 
+use auth::AuthLimits;
 use forward::RemoteForwardTable;
 use handler::ClientHandler;
 use session::drive_channel;
@@ -121,6 +124,7 @@ pub struct SshManager {
     conns: Mutex<HashMap<ConnectionKey, ConnSlot>>,
     forwards: SshForwardRegistry,
     probes: Mutex<HashMap<ConnectionKey, Option<(remote::RemoteShell, String)>>>,
+    auth_limits: AuthLimits,
 }
 
 impl SshManager {
@@ -138,6 +142,7 @@ impl SshManager {
                 conns: Mutex::new(HashMap::new()),
                 forwards: SshForwardRegistry::default(),
                 probes: Mutex::new(HashMap::new()),
+                auth_limits: AuthLimits::default(),
             }
         })
     }
@@ -762,33 +767,21 @@ impl SshManager {
                 cut.keep();
                 Ok::<_, anyhow::Error>(handle)
             };
-            let mut handshake = std::pin::pin!(handshake);
-            let mut remaining = budget;
-            const TICK: Duration = Duration::from_millis(200);
-            let mut handle = loop {
-                match tokio::time::timeout(TICK, handshake.as_mut()).await {
-                    Ok(Ok(h)) => break h,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) if broker.has_pending() => {}
-                    Err(_) => {
-                        remaining = remaining.saturating_sub(TICK);
-                        if remaining.is_zero() {
-                            if transport_up.load(std::sync::atomic::Ordering::Relaxed) {
-                                return Err(anyhow::anyhow!(
-                                    "connection timed out: {}:{} accepted the connection \
-                                     but the SSH handshake never finished",
-                                    spec.host,
-                                    spec.port
-                                ));
-                            }
-                            return Err(anyhow::anyhow!("connection timed out"));
-                        }
-                    }
+            let mut handle = match broker.within(budget, handshake).await {
+                Some(handshake) => handshake?,
+                None if transport_up.load(std::sync::atomic::Ordering::Relaxed) => {
+                    return Err(anyhow::anyhow!(
+                        "connection timed out: {}:{} accepted the connection \
+                         but the SSH handshake never finished",
+                        spec.host,
+                        spec.port
+                    ));
                 }
+                None => return Err(anyhow::anyhow!("connection timed out")),
             };
 
             broker.status(SshPhase::Authenticating);
-            auth::authenticate(&mut handle, spec, broker)
+            auth::authenticate(&mut handle, spec, broker, &self.auth_limits)
                 .await
                 .map_err(anyhow::Error::msg)?;
 
@@ -938,6 +931,7 @@ mod tests {
             conns: Mutex::new(HashMap::new()),
             forwards: SshForwardRegistry::default(),
             probes: Mutex::new(HashMap::new()),
+            auth_limits: AuthLimits::default(),
         }
     }
 
@@ -1010,6 +1004,7 @@ mod tests {
             conns: Mutex::new(HashMap::new()),
             forwards: SshForwardRegistry::default(),
             probes: Mutex::new(HashMap::new()),
+            auth_limits: AuthLimits::default(),
         }
     }
 
@@ -1073,6 +1068,7 @@ mod tests {
             conns: Mutex::new(HashMap::new()),
             forwards: SshForwardRegistry::default(),
             probes: Mutex::new(HashMap::new()),
+            auth_limits: AuthLimits::default(),
         };
         assert!(mgr.routes().is_empty());
 
@@ -1111,6 +1107,7 @@ mod tests {
             conns: Mutex::new(HashMap::new()),
             forwards: SshForwardRegistry::default(),
             probes: Mutex::new(HashMap::new()),
+            auth_limits: AuthLimits::default(),
         };
         let slot: ConnSlot = ConnSlot::default();
         mgr.conns

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +32,31 @@ impl PromptBroker {
 
     pub fn has_pending(&self) -> bool {
         !self.pending.lock().unwrap().is_empty()
+    }
+
+    /// Runs `work` for `budget` at most, not counting the time a question is
+    /// out: how long a person takes says nothing about the host. `None` when
+    /// the budget ran out, with `work` dropped.
+    pub(super) async fn within<T>(
+        &self,
+        budget: Duration,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        const TICK: Duration = Duration::from_millis(200);
+        let mut work = std::pin::pin!(work);
+        let mut remaining = budget;
+        loop {
+            match tokio::time::timeout(TICK, work.as_mut()).await {
+                Ok(done) => return Some(done),
+                Err(_) if self.has_pending() => {}
+                Err(_) => {
+                    remaining = remaining.saturating_sub(TICK);
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 
     pub async fn prompt(&self, kind: AuthPromptKind) -> AuthResponse {
