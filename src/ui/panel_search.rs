@@ -31,6 +31,7 @@ use crate::ui::app::Tty7App;
 use crate::ui::host_ops::HostOps;
 use crate::ui::host_registry::HostRegistry;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{META, ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, TEXT_MONO};
 
 use model::{FileGroup, Outcome, SearchKey, SearchRun};
@@ -71,7 +72,7 @@ impl PanelSearchState {
         window: &mut Window,
         cx: &mut Context<Tty7App>,
     ) -> Self {
-        let sub = cx.subscribe_in(&input, window, |app, _input, ev, _window, cx| {
+        let sub = own_window::subscribe(&input, cx, |app, _input, ev: &InputEvent, _window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 app.panel_search_refresh(cx)
             }

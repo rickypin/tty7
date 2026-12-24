@@ -1429,10 +1429,10 @@ impl Tty7App {
         });
         let id = input.entity_id();
         let git_gutter = gutter::BufferGutter::attach(&input, id, cx);
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
-            move |this: &mut Tty7App, _input, ev, _window, cx| {
+            cx,
+            move |this: &mut Tty7App, _input, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.editor_note_edit(id, cx);
                 }
@@ -2212,10 +2212,10 @@ impl Tty7App {
                 .placeholder(placeholder)
                 .default_value(initial)
         });
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
-            |this: &mut Tty7App, _input, ev, window, cx| {
+            cx,
+            |this: &mut Tty7App, _input, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::PressEnter { .. } => this.editor_submit_bar(window, cx),
                     // Clicking away from a go-to-line box is how you say never
@@ -4718,6 +4718,11 @@ mod written_outside_gpui_tests {
 
         cx.update(|cx| cx.refresh_windows());
         std::fs::write(&path, "two\n").unwrap();
+        // The time of a file can be too coarse to tell the two writes apart.
+        let later = std::time::SystemTime::now() + Duration::from_secs(10);
+        let file = std::fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
         let _ = events.try_send(vec![path.clone()]);
         until(cx, "it is read again", &|app, cx| {
             app.editor.buffers[0].input.read(cx).value() == "two\n"

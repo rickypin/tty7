@@ -3372,9 +3372,9 @@ impl Tty7App {
             return;
         };
         let input = Self::rename_box(current, window, cx);
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.commit_group_rename(window, cx)

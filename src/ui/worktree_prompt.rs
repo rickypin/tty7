@@ -207,15 +207,11 @@ impl Tty7App {
         let subs = [&name, &branch, &base, &task]
             .into_iter()
             .map(|input| {
-                cx.subscribe_in(
-                    input,
-                    window,
-                    |this, _, ev: &InputEvent, window, cx| match ev {
-                        InputEvent::PressEnter { .. } => this.submit_worktree_prompt(window, cx),
-                        InputEvent::Change => cx.notify(),
-                        _ => {}
-                    },
-                )
+                own_window::subscribe(input, cx, |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.submit_worktree_prompt(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                })
             })
             .collect();
         let agents = self.offered_agents(cx);

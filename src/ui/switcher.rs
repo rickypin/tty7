@@ -18,6 +18,7 @@ use crate::daemon::install::InstallPhase;
 use crate::terminal::pane_liveness::Liveness;
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::remote_connect::{self, HostChoice, RemoteWorkspaceRow};
 use crate::ui::remote_workspace::{ConnectFlow, MachineStatus, RemoteLinks};
 
@@ -491,9 +492,9 @@ impl Tty7App {
                 .context_menu(false)
         });
         query.update(cx, |state, cx| state.focus(window, cx));
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &query,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     // A narrower list can strand the cursor past its end. Land
@@ -1150,9 +1151,9 @@ impl Tty7App {
     fn switcher_rename(&mut self, id: WorkspaceId, window: &mut Window, cx: &mut Context<Self>) {
         let current = crate::ui::machine_mirror::display_name_for(cx, id).unwrap_or_default();
         let input = Self::rename_box(current, window, cx);
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
+            cx,
             move |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.switcher_commit_rename(window, cx)
@@ -1242,30 +1243,23 @@ impl Tty7App {
         });
         // Create is enabled by what the box says, so the card redraws as it
         // goes from blank to named and back.
-        let name_sub = cx.subscribe_in(
-            &name,
-            window,
-            |_this, _input, ev: &InputEvent, _window, cx| {
+        let name_sub =
+            own_window::subscribe(&name, cx, |_this, _input, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
-            },
-        );
+            });
         let host = cx.new(|cx| InputState::new(window, cx).placeholder(t(L10nKey::FilterHosts)));
         // Retyping the filter moves the dropdown cursor back onto the first hit.
-        let sub = cx.subscribe_in(
-            &host,
-            window,
-            |this, _input, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change)
-                    && let Some(sw) = this.switcher.as_mut()
-                    && let Page::Create(form) = &mut sw.page
-                {
-                    form.sel = 0;
-                    cx.notify();
-                }
-            },
-        );
+        let sub = own_window::subscribe(&host, cx, |this, _input, ev: &InputEvent, _window, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(sw) = this.switcher.as_mut()
+                && let Page::Create(form) = &mut sw.page
+            {
+                form.sel = 0;
+                cx.notify();
+            }
+        });
         name.update(cx, |state, cx| state.focus(window, cx));
         if let Some(sw) = self.switcher.as_mut() {
             sw.page = Page::Create(CreateForm {

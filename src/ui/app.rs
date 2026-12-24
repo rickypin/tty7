@@ -1844,7 +1844,7 @@ impl Tty7App {
             InputState::new(window, cx).placeholder(t(crate::ui::i18n::L10nKey::SearchTabs))
         });
         let sidebar_search_sub =
-            cx.subscribe_in(&sidebar_search, window, |_this, _i, ev, _w, cx| {
+            own_window::subscribe(&sidebar_search, cx, |_this, _i, ev: &InputEvent, _w, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
@@ -1852,18 +1852,19 @@ impl Tty7App {
         let file_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(crate::ui::i18n::L10nKey::SearchFiles))
         });
-        let file_search_sub = cx.subscribe_in(&file_search, window, |_this, _i, ev, _w, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let file_search_sub =
+            own_window::subscribe(&file_search, cx, |_this, _i, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let agent_session_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(crate::ui::i18n::L10nKey::AgentSessionInputPlaceholder))
         });
-        let agent_session_input_sub = cx.subscribe_in(
+        let agent_session_input_sub = own_window::subscribe(
             &agent_session_input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.submit_agent_session_input(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -4657,9 +4658,9 @@ impl Tty7App {
         self.loopback_panel.mf_subs = inputs
             .iter()
             .map(|input| {
-                cx.subscribe_in(
+                own_window::subscribe(
                     input,
-                    window,
+                    cx,
                     move |this, _input, ev: &InputEvent, _window, cx| {
                         if let InputEvent::PressEnter { .. } = ev {
                             // A no-op when the fields do not make a rule yet:
@@ -7405,9 +7406,9 @@ impl Tty7App {
         let current = self.tab_label(&self.tabs[index], index, Some(&*window), cx);
         let prefill = current.to_string();
         let input = Self::rename_box(current, window, cx);
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
                 _ => {}
@@ -7442,9 +7443,9 @@ impl Tty7App {
         let current =
             crate::ui::machine_mirror::display_name_for(cx, self.workspace).unwrap_or_default();
         let input = Self::rename_box(current, window, cx);
-        let subs = vec![cx.subscribe_in(
+        let subs = vec![own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.commit_workspace_rename(window, cx)
@@ -7809,7 +7810,7 @@ impl Tty7App {
             let tabs = self.editor_search_tabs();
             view.update(cx, |view, cx| view.set_editor_tabs(tabs, cx));
         }
-        self.search_sub = Some(cx.subscribe_in(&view, window, Self::on_search_event));
+        self.search_sub = Some(own_window::subscribe(&view, cx, Self::on_search_event));
         self.search = Some(view.clone());
         self.refresh_search_sessions(view, window, cx);
         self.refresh_file_index(window, cx);
@@ -16412,6 +16413,31 @@ pub(crate) mod last_drawn_gpui_tests {
                 assert_eq!(said(&mut settings), 1);
             }
         }
+    }
+
+    /// Drawn after the workspace, settings took over the commands picked in its
+    /// search: this one closed them, and a new pane counted as one of theirs.
+    #[gpui::test]
+    fn the_search_acts_in_the_window_it_is_in(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let mut win = open_window(cx);
+        let workspace = win.vcx.update(|window, _| window.window_handle());
+        let mut settings = win.open_settings();
+        let app = win.app.clone();
+        win.vcx
+            .update(|window, cx| app.update(cx, |app, cx| app.toggle_search(window, cx)));
+        cx.run_until_parked();
+        settings.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        app.update(cx, |app, cx| {
+            let search = app.search.clone().expect("the search is open");
+            let close = super::SearchEvent::Confirm(super::CommandKind::CloseWindow);
+            search.update(cx, |_, cx| cx.emit(close));
+        });
+        until(cx, "the workspace window closes", |cx| {
+            !cx.windows().contains(&workspace)
+        });
     }
 
     /// Until then the switcher said that it is connecting, and went on to.

@@ -1554,10 +1554,10 @@ impl Tty7App {
             st
         });
         input.update(cx, |st, cx| st.focus(window, cx));
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
-            |this: &mut Tty7App, _input, ev, window, cx| match ev {
+            cx,
+            |this: &mut Tty7App, _input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.file_tree_commit_edit(window, cx),
                 InputEvent::Blur => this.file_tree_cancel_edit(cx),
                 _ => {}
@@ -5285,6 +5285,12 @@ mod asked_of_a_machine_gpui_tests {
         }
     }
 
+    impl Drop for Two {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     #[gpui::test]
     fn a_delete_is_made_on_the_machine_it_was_asked_about(cx: &mut TestAppContext) {
         let _serial = serial();
@@ -5310,10 +5316,10 @@ mod asked_of_a_machine_gpui_tests {
     #[gpui::test]
     fn a_file_is_replaced_on_the_machine_it_was_asked_about(cx: &mut TestAppContext) {
         let _serial = serial();
-        let from = scratch("asked-replace-source");
-        std::fs::write(from.join("note.txt"), "new").unwrap();
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("note.txt"), "new").unwrap();
         let mut two = Two::new(cx, "asked-replace");
-        two.drop_note(&from);
+        two.drop_note(from.path());
         two.go_away();
         assert!(two.vcx.has_pending_prompt(), "it is still up");
         two.vcx.simulate_prompt_answer(t(L10nKey::FileDropReplace));
@@ -5328,8 +5334,8 @@ mod asked_of_a_machine_gpui_tests {
     #[gpui::test]
     fn an_answer_about_a_machine_that_is_gone_says_so(cx: &mut TestAppContext) {
         let _serial = serial();
-        let from = scratch("asked-gone-source");
-        std::fs::write(from.join("note.txt"), "new").unwrap();
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("note.txt"), "new").unwrap();
         let mut two = Two::new(cx, "asked-gone");
         two.go_away();
         for (answer, title) in [
@@ -5340,7 +5346,7 @@ mod asked_of_a_machine_gpui_tests {
             two.vcx.update(|_, cx| HostRegistry::insert(cx, there));
             match answer {
                 L10nKey::Delete => two.delete_note(),
-                _ => two.drop_note(&from),
+                _ => two.drop_note(from.path()),
             }
             two.vcx
                 .update(|_, cx| HostRegistry::remove(cx, away().host_id()));
@@ -5359,8 +5365,8 @@ mod asked_of_a_machine_gpui_tests {
     #[gpui::test]
     fn an_answer_is_heard_once_settings_are_shut(cx: &mut TestAppContext) {
         let _serial = serial();
-        let from = scratch("asked-settings-source");
-        std::fs::write(from.join("note.txt"), "new").unwrap();
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("note.txt"), "new").unwrap();
         let mut two = Two::new(cx, "asked-settings");
         for (answer, left) in [
             (L10nKey::FileDropReplace, Some("new")),
@@ -5368,7 +5374,7 @@ mod asked_of_a_machine_gpui_tests {
         ] {
             match answer {
                 L10nKey::Delete => two.delete_note(),
-                _ => two.drop_note(&from),
+                _ => two.drop_note(from.path()),
             }
             two.app.update_in(&mut two.vcx, |app, window, cx| {
                 app.settings_window = None;
