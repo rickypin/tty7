@@ -272,15 +272,8 @@ impl Far {
     /// The window itself ended no pane, whichever its machine has ended.
     #[track_caller]
     fn assert_ended_none(&self) {
-        const NOBODY: u64 = 1;
-        let local = crate::terminal::PaneRoute::Local;
-        crate::terminal::RemoteTerminal::kill_pane_on(&local, NOBODY);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.daemon.killed().contains(&NOBODY) {
-            assert!(Instant::now() < deadline, "it is not heard");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(self.daemon.killed(), [NOBODY]);
+        self.vcx.background_executor.run_until_parked();
+        assert_eq!(self.daemon.killed_by_now(), [0_u64; 0]);
     }
 
     /// This computer connected to nothing and started nothing.
@@ -953,7 +946,7 @@ fn a_disconnect_lets_go_of_them_and_of_none_connected_from_here(cx: &mut TestApp
     let (gone, kept) = ((true, true), (false, false));
     assert_eq!(let_go(&far), [gone, gone, gone, kept]);
     assert_eq!(far.daemon.dialled(), ["mine.example.com"]);
-    assert_eq!(far.daemon.killed(), [0_u64; 0]);
+    far.assert_ended_none();
 }
 
 /// The machine ends the SSH panes of a workspace that is stopped or deleted along

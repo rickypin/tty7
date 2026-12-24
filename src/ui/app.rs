@@ -15025,6 +15025,8 @@ pub(crate) mod unplaced_pane_gpui_tests {
         lists: usize,
         /// Connections it has not seen the end of.
         open: u32,
+        /// Those of them it has not taken a request off yet.
+        unheard: u32,
     }
 
     pub(crate) struct FakeDaemon {
@@ -15052,10 +15054,17 @@ pub(crate) mod unplaced_pane_gpui_tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let machine = served.clone();
-                    machine.lock().unwrap().open += 1;
+                    {
+                        let mut machine = machine.lock().unwrap();
+                        machine.open += 1;
+                        machine.unheard += 1;
+                    }
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &machine);
-                        machine.lock().unwrap().open -= 1;
+                        let mut heard = false;
+                        let _ = serve(stream, &machine, &mut heard);
+                        let mut machine = machine.lock().unwrap();
+                        machine.open -= 1;
+                        machine.unheard -= u32::from(!heard);
                     });
                 }
             });
@@ -15173,6 +15182,32 @@ pub(crate) mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().says.insert(pane, what);
         }
 
+        /// The panes it was told to end, now that everything sent to it so far
+        /// has reached it.
+        pub(super) fn killed_by_now(&self) -> Vec<u64> {
+            const NOBODY: u64 = 1;
+            // Connections are taken in turn, so with this one heard the rest
+            // are at least counted.
+            crate::terminal::RemoteTerminal::kill_pane_on(
+                &crate::terminal::PaneRoute::Local,
+                NOBODY,
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let machine = self.machine.lock().unwrap();
+                if machine.unheard == 0
+                    && let Some(at) = machine.killed.iter().position(|p| *p == NOBODY)
+                {
+                    let mut killed = machine.killed.clone();
+                    killed.remove(at);
+                    return killed;
+                }
+                assert!(Instant::now() < deadline, "it is not heard: {machine:?}");
+                drop(machine);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         pub(super) fn directory(&self) -> impl tty7_core::host::server::PaneDirectory + use<> {
             Directory(self.machine.clone())
         }
@@ -15224,7 +15259,11 @@ pub(crate) mod unplaced_pane_gpui_tests {
         }
     }
 
-    fn serve(mut stream: transport::Stream, machine: &Mutex<Machine>) -> std::io::Result<()> {
+    fn serve(
+        mut stream: transport::Stream,
+        machine: &Mutex<Machine>,
+        heard: &mut bool,
+    ) -> std::io::Result<()> {
         transport::authenticate(&mut stream)?;
         let mut pane = None;
         loop {
@@ -15244,6 +15283,9 @@ pub(crate) mod unplaced_pane_gpui_tests {
                 continue;
             }
             let mut machine = machine.lock().unwrap();
+            if !std::mem::replace(heard, true) {
+                machine.unheard -= 1;
+            }
             let asked = ClientMsg::from_frame(kind, payload)?;
             if let ClientMsg::SpawnNativeSsh { spec, .. } = &asked {
                 machine.dialled.push(spec.host.clone());
