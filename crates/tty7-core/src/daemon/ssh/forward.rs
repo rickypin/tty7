@@ -226,11 +226,10 @@ impl RemoteForwardTable {
         if let Some(f) = map.get(&(connected_address.to_string(), connected_port)) {
             return wanted(f).then(|| f.target.clone());
         }
-        let mut same_port = map
-            .iter()
-            .filter(|((_, p), f)| *p == connected_port && wanted(f));
+        // One that is not wanted counts here: it may be the one this came in by.
+        let mut same_port = map.iter().filter(|((_, p), _)| *p == connected_port);
         match (same_port.next(), same_port.next()) {
-            (Some((_, f)), None) => Some(f.target.clone()),
+            (Some((_, f)), None) if wanted(f) => Some(f.target.clone()),
             _ => None,
         }
     }
@@ -1724,12 +1723,17 @@ mod tests {
         }
         assert!(table.register("", 4022, "127.0.0.1", 22).is_none());
 
-        // It is not in the way of another on that port, either.
+        // Nor does anybody who comes in by it get to where another on that port
+        // goes, which has only those that are surely its own.
         let other = table.register("localhost", 4022, "127.0.0.1", 22);
         other.expect("another address").told();
         let target = Some(("127.0.0.1".to_string(), 22));
+        assert_eq!(table.lookup("localhost", 4022), target);
+        for address in ["", "127.0.0.1"] {
+            assert_eq!(table.lookup(address, 4022), None, "{address:?}");
+        }
+        table.unregister("", 4022);
         assert_eq!(table.lookup("127.0.0.1", 4022), target);
-        assert_eq!(table.lookup("", 4022), None);
     }
 
     fn push_disabled(

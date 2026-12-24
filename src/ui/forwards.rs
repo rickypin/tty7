@@ -276,21 +276,22 @@ impl ForwardRequests {
         self.last_id
     }
 
-    /// The request that is out for just this rule, in the place of the same
-    /// one.
-    pub(crate) fn asks_for(
-        &self,
-        owner: ForwardOwnerKey,
-        wanted: &SshForwardRule,
-        instead_of: Option<&ManagedForward>,
-    ) -> Option<u64> {
-        let same = |r: &&ForwardRequest| {
-            matches!(&r.wanted, Wanted::Rule { rule, replaces, .. }
-                if rule == wanted
-                    && replaces.as_ref().map(|f| f.id) == instead_of.map(|f| f.id))
-        };
+    /// The request that is out for just this: the same rule, in the place of the
+    /// same one, and as strict about its port.
+    pub(crate) fn asks_for(&self, owner: ForwardOwnerKey, wanted: &Wanted) -> Option<u64> {
+        fn asked(wanted: &Wanted) -> Option<(&SshForwardRule, Option<u64>, bool)> {
+            match wanted {
+                Wanted::Rule {
+                    rule,
+                    replaces,
+                    any_port,
+                } => Some((rule, replaces.as_ref().map(|f| f.id), *any_port)),
+                _ => None,
+            }
+        }
+        let wanted = asked(wanted)?;
         let mut out = self.list.iter().filter(|r| r.is_out() && r.owner == owner);
-        out.find(same).map(|r| r.id)
+        out.find(|r| asked(&r.wanted) == Some(wanted)).map(|r| r.id)
     }
 
     fn land(&mut self, id: u64) -> Option<ForwardRequest> {
@@ -2402,24 +2403,30 @@ mod forward_request_tests {
         let owner = ForwardOwnerKey::Pane(1);
         let rule = rule_of(&forward(0, 9000));
         let mut requests = ForwardRequests::default();
-        let wanted = |replaces| Wanted::Rule {
+        let wanted = |rule: &SshForwardRule, replaces, any_port| Wanted::Rule {
             rule: rule.clone(),
             replaces,
-            any_port: false,
+            any_port,
         };
-        let id = requests.send(owner, 1, wanted(None));
-        assert_eq!(requests.asks_for(owner, &rule, None), Some(id));
+        let just_that = wanted(&rule, None, false);
+        let id = requests.send(owner, 1, wanted(&rule, None, false));
+        assert_eq!(requests.asks_for(owner, &just_that), Some(id));
+        // The short form takes another port when that one is taken. The full one
+        // was told which it is to be.
+        let any_port = wanted(&rule, None, true);
+        assert_eq!(requests.asks_for(owner, &any_port), None);
         let named = SshForwardRule {
             description: Some("the staging box".into()),
             ..rule.clone()
         };
-        assert_eq!(requests.asks_for(owner, &named, None), None);
+        assert_eq!(requests.asks_for(owner, &wanted(&named, None, false)), None);
         let old = forward(1, 8080);
-        assert_eq!(requests.asks_for(owner, &rule, Some(&old)), None);
+        let edit = wanted(&rule, Some(old), false);
+        assert_eq!(requests.asks_for(owner, &edit), None);
         let elsewhere = ForwardOwnerKey::Pane(2);
-        assert_eq!(requests.asks_for(elsewhere, &rule, None), None);
+        assert_eq!(requests.asks_for(elsewhere, &just_that), None);
         requests.list[0].progress = Progress::Failed("no".into());
-        assert_eq!(requests.asks_for(owner, &rule, None), None);
+        assert_eq!(requests.asks_for(owner, &just_that), None);
 
         // Two that differ in nothing but that, put up at once.
         let mut mine = forward(2, 9000);

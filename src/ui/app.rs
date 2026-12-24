@@ -4354,17 +4354,17 @@ impl Tty7App {
         self.loopback_panel.mf_error = None;
         // Closing the form does not call its rule back, so this may be out.
         let owner = self.forward_route(pane_id, cx).owner_key();
-        let requests = &self.loopback_panel.requests;
-        if let Some(out) = requests.asks_for(owner, &rule, replaces.as_ref()) {
-            self.loopback_panel.mf_request = Some(out);
-            cx.notify();
-            return;
-        }
         let wanted = Wanted::Rule {
             rule,
             replaces,
             any_port,
         };
+        let requests = &self.loopback_panel.requests;
+        if let Some(out) = requests.asks_for(owner, &wanted) {
+            self.loopback_panel.mf_request = Some(out);
+            cx.notify();
+            return;
+        }
         self.loopback_panel.mf_request = Some(self.ask_for_forward(pane_id, wanted, cx));
     }
 
