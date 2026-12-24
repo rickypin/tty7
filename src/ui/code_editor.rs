@@ -272,6 +272,11 @@ pub(crate) enum AfterUnsaved {
     CloseFiles(TabId, Vec<BufferId>),
     ClosePane(gpui::EntityId),
     CloseWindow,
+    /// Stop or delete this workspace, with the function that does it.
+    EndWorkspace(
+        crate::core::session::WorkspaceId,
+        fn(&mut gpui::App, crate::core::session::WorkspaceId),
+    ),
     Quit(crate::ui::windows::ServerAtQuit),
 }
 
@@ -1285,7 +1290,7 @@ impl Tty7App {
         code.show(id);
         code.visible = true;
         if tab_ix == self.active {
-            self.editor.bar = None;
+            self.editor_drop_bar();
             self.focus_editor(window, cx);
         }
         cx.notify();
@@ -1506,7 +1511,7 @@ impl Tty7App {
         if code.visible {
             code.visible = false;
             self.editor.had_focus = None;
-            self.editor.bar = None;
+            self.editor_drop_bar();
             self.file_tree.editing = None;
             self.focus_active(window, cx);
             cx.notify();
@@ -1556,7 +1561,7 @@ impl Tty7App {
             return;
         }
         code.active = pos;
-        self.editor.bar = None;
+        self.editor_drop_bar();
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -2104,6 +2109,7 @@ impl Tty7App {
             },
         );
         input.update(cx, |st, cx| st.focus(window, cx));
+        self.editor_drop_bar();
         self.editor.bar = Some(EditorBar {
             kind,
             input,
@@ -2126,13 +2132,19 @@ impl Tty7App {
     }
 
     fn editor_close_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(BarKind::SaveAs { id, .. }) = self.editor.bar.as_ref().map(|b| &b.kind) {
-            let id = *id;
-            self.editor_saves_failed(id);
-        }
-        self.editor.bar = None;
+        self.editor_drop_bar();
         self.focus_editor(window, cx);
         cx.notify();
+    }
+
+    /// Takes the bar down unanswered. A close that was waiting for the save it
+    /// asked about must not go ahead on some later, unrelated one.
+    fn editor_drop_bar(&mut self) {
+        if let Some(bar) = self.editor.bar.take()
+            && let BarKind::SaveAs { id, .. } = bar.kind
+        {
+            self.editor_saves_failed(id);
+        }
     }
 
     fn editor_submit_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2204,6 +2216,7 @@ impl Tty7App {
                         );
                         cx.spawn_in(window, async move |app, cx| {
                             if !matches!(answer.await, Ok(0)) {
+                                let _ = app.update(cx, |app, _cx| app.editor_saves_failed(id));
                                 return;
                             }
                             let _ = app.update_in(cx, |app, window, cx| {
@@ -2537,7 +2550,7 @@ impl Tty7App {
         if code.files.is_empty() {
             code.visible = false;
             self.editor.had_focus = None;
-            self.editor.bar = None;
+            self.editor_drop_bar();
             self.file_tree.editing = None;
             self.focus_active(window, cx);
             cx.notify();
@@ -2728,6 +2741,9 @@ impl Tty7App {
             }
             AfterUnsaved::ClosePane(pane) => self.close_pane_after_unsaved(pane, window, cx),
             AfterUnsaved::CloseWindow => self.close_window_after_unsaved(window, cx),
+            AfterUnsaved::EndWorkspace(workspace, end) => {
+                crate::ui::windows::end_workspace(cx, workspace, end)
+            }
             // Not with `window`: a save lands in whichever window drew the app
             // last, and the settings window draws it too.
             AfterUnsaved::Quit(server) => {
@@ -4121,6 +4137,138 @@ mod tests {
             4,
             "a file already listed is not listed twice"
         );
+    }
+}
+
+#[cfg(test)]
+mod save_bar_gpui_tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    use super::nav::gpui_tests::open_rs;
+    use super::tests::test_real_dir;
+    use super::*;
+    use crate::ui::app::test_window::harness_with_tabs;
+
+    /// Asks for a path to save `id` to, with a close waiting for the save.
+    fn ask_for_a_path(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        id: BufferId,
+        path: &Path,
+    ) {
+        app.update_in(vcx, |app, window, cx| {
+            let tab = app.tabs[0].tree_id.get();
+            app.editor.waiters = vec![SaveWaiter {
+                ids: vec![id],
+                then: AfterUnsaved::CloseFiles(tab, vec![id]),
+            }];
+            let bar = BarKind::SaveAs {
+                id,
+                then_close: false,
+            };
+            app.editor_open_bar(bar, path.display().to_string(), window, cx);
+        });
+    }
+
+    /// The path bar goes when something else is brought up in its place, and
+    /// nothing has been saved then.
+    #[gpui::test]
+    fn a_path_bar_left_unanswered_ends_the_close_that_waited_for_it(cx: &mut TestAppContext) {
+        type Leave = fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>);
+        let ways: [(&str, Leave); 7] = [
+            ("the other file", |app, window, cx| {
+                app.editor_activate(1, window, cx)
+            }),
+            ("a file opened", |app, window, cx| {
+                let (tab, id) = (app.tabs[0].tree_id.get(), app.editor.buffers[1].id());
+                app.editor_show_in_tab(tab, id, true, window, cx)
+            }),
+            ("another bar", |app, window, cx| {
+                app.editor_go_to_line(window, cx)
+            }),
+            ("a split", |app, window, cx| {
+                assert!(app.editor_split(window, cx))
+            }),
+            ("the other group", |app, window, cx| {
+                assert!(app.editor_focus_group(true, window, cx))
+            }),
+            ("the panel closed", |app, window, cx| {
+                app.toggle_code_panel(window, cx)
+            }),
+            ("an empty panel closed", |app, window, cx| {
+                app.active = 1;
+                app.tab_code_mut_or_init().unwrap().visible = true;
+                app.editor.empty_focus.focus(window, cx);
+                assert!(app.editor_close_active_if_focused(window, cx))
+            }),
+        ];
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        crate::ui::i18n::set_locale("en");
+        let id = open_rs(&app, &mut vcx, "/bar/a.rs");
+        open_rs(&app, &mut vcx, "/bar/b.rs");
+        let mut still_waiting = Vec::new();
+        for (way, leave) in ways {
+            ask_for_a_path(&app, &mut vcx, id, Path::new("/bar/c.rs"));
+            app.update_in(&mut vcx, |app, window, cx| {
+                leave(app, window, cx);
+                let bar = app.editor.bar.as_ref().map(|b| &b.kind);
+                assert!(!matches!(bar, Some(BarKind::SaveAs { .. })), "{way}");
+                if !app.editor.waiters.is_empty() {
+                    still_waiting.push(way);
+                }
+            });
+        }
+        assert_eq!(still_waiting, [""; 0]);
+    }
+
+    /// Keeping the file that is already at the path is not a save either.
+    /// Replacing it is, and the close goes ahead then.
+    #[gpui::test]
+    fn keeping_the_file_at_the_path_ends_the_close_that_waited(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let taken = test_real_dir(tmp.path()).join("taken.rs");
+        std::fs::write(&taken, "theirs\n").unwrap();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        let id = open_rs(&app, &mut vcx, "/bar/a.rs");
+
+        for answer in [L10nKey::Cancel, L10nKey::EditorReplace] {
+            app.update(&mut vcx, |app, _| app.buffer_mut(id).unwrap().dirty = true);
+            ask_for_a_path(&app, &mut vcx, id, &taken);
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.editor_submit_bar(window, cx)
+            });
+            wait_until(&mut vcx, "nothing asked about the file there", |vcx| {
+                vcx.has_pending_prompt()
+            });
+            vcx.simulate_prompt_answer(t(answer));
+            if answer == L10nKey::Cancel {
+                vcx.run_until_parked();
+                app.read_with(&vcx, |app, _| {
+                    assert!(app.editor.waiters.is_empty());
+                    assert!(app.buffer(id).unwrap().dirty);
+                });
+                assert_eq!(std::fs::read_to_string(&taken).unwrap(), "theirs\n");
+            } else {
+                wait_until(&mut vcx, "the close never went ahead", |vcx| {
+                    app.read_with(vcx, |app, _| app.buffer(id).is_none())
+                });
+                assert_ne!(std::fs::read_to_string(&taken).unwrap(), "theirs\n");
+            }
+        }
+    }
+
+    fn wait_until(
+        vcx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done(vcx) {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
     }
 }
 

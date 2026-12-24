@@ -750,7 +750,7 @@ fn confirm_destructive(
         };
 
         if live == LiveShells::Counted(0) && verb == "Stop" {
-            let _ = cx.update(|cx| act(cx, workspace));
+            cx.update(|cx| end_workspace(cx, workspace, act));
             return;
         }
 
@@ -778,10 +778,64 @@ fn confirm_destructive(
         };
 
         if let Ok(0) = answer.await {
-            let _ = cx.update(|cx| act(cx, workspace));
+            cx.update(|cx| end_workspace(cx, workspace, act));
         }
     })
     .detach();
+}
+
+/// Stop or delete `workspace` with `end`, once the unsaved files its window
+/// would take along have been asked about.
+///
+/// The last question before it, so that saying no to either one leaves
+/// everything as it was, the files included. Deferred: the answer comes inside
+/// the update of the very window that is to close.
+pub(crate) fn end_workspace(cx: &mut App, workspace: WorkspaceId, end: fn(&mut App, WorkspaceId)) {
+    cx.defer(move |cx| {
+        if !ask_about_files_in(cx, workspace, end) {
+            end(cx, workspace);
+        }
+    });
+}
+
+/// Ask about the unsaved files in the window that ending `workspace` closes,
+/// and say whether there were any: the answer then carries the end out. The
+/// only window is not closed but goes on with a fresh workspace, and keeps its
+/// files (see [`close_window_for`]).
+fn ask_about_files_in(
+    cx: &mut App,
+    workspace: WorkspaceId,
+    end: fn(&mut App, WorkspaceId),
+) -> bool {
+    if WindowRegistry::count(cx) <= 1 {
+        return false;
+    }
+    let window = WindowRegistry::window_for(cx, workspace);
+    let app = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade());
+    let (Some(window), Some(app)) = (window, app) else {
+        return false;
+    };
+    window
+        .update(cx, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let unsaved = app.editor_unsaved();
+                if unsaved.is_empty() {
+                    return false;
+                }
+                cx.activate(true);
+                window.activate_window();
+                // As for a quit: a question that is up there goes first, and
+                // one raised over it would answer it with nothing.
+                crate::ui::prompt::is_open_in(window, cx)
+                    || app.editor_guard_unsaved(
+                        unsaved,
+                        crate::ui::code_editor::AfterUnsaved::EndWorkspace(workspace, end),
+                        window,
+                        cx,
+                    )
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub fn stop_workspace(cx: &mut App, workspace: WorkspaceId) {
@@ -1592,5 +1646,230 @@ mod tests {
                 "delete_from_tree noted the remove it fired"
             );
         });
+    }
+}
+
+/// Stopping or deleting a workspace whose window holds unsaved files.
+#[cfg(test)]
+mod end_workspace_gpui_tests {
+    use super::*;
+    use crate::core::session::{WindowView, WindowViews};
+    use crate::ui::app::quit_gpui_tests::{Asked, Win, launch, open_window};
+    use gpui::TestAppContext;
+    use std::time::{Duration, Instant};
+    use tty7_core::core::machine::{Machine, Workspace as TreeWorkspace};
+
+    /// Two windows, the second with a file nobody has saved, on workspaces
+    /// whose machine says that nothing runs in them.
+    fn two_windows(cx: &mut TestAppContext, file: Option<&std::path::Path>) -> [Win; 2] {
+        let mut wins = [open_window(cx), open_window(cx)];
+        known_to_the_machine(cx, &wins);
+        wins[1].edit(file);
+        wins[0].vcx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        wins
+    }
+
+    fn known_to_the_machine(cx: &mut TestAppContext, wins: &[Win]) {
+        let ids: Vec<_> = wins.iter().map(|win| workspace_of(win)).collect();
+        cx.update(|cx| {
+            let views = ids.iter().map(|id| WindowView {
+                id: *id,
+                open: true,
+                ..WindowView::default()
+            });
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: views.collect(),
+                    active: None,
+                },
+            );
+            let workspaces = ids.iter().map(|id| TreeWorkspace {
+                id: *id,
+                ..TreeWorkspace::default()
+            });
+            crate::ui::machine_mirror::MachineMirrors::install(
+                cx,
+                crate::ui::host_ops::HostId::LOCAL,
+                Machine {
+                    workspaces: workspaces.collect(),
+                    panes: Vec::new(),
+                },
+            );
+        });
+    }
+
+    fn workspace_of(win: &Win) -> WorkspaceId {
+        win.app.read_with(&win.vcx, |app, _| app.workspace)
+    }
+
+    /// Ask for the end of `workspace` in `win`, as its switcher does.
+    fn press(win: &mut Win, workspace: WorkspaceId, ask: fn(&mut App, &mut Window, WorkspaceId)) {
+        win.vcx.update(|window, cx| ask(cx, window, workspace));
+        win.vcx.run_until_parked();
+    }
+
+    fn unsaved(win: &Win) -> usize {
+        win.app
+            .read_with(&win.vcx, |app, _| app.editor_unsaved().len())
+    }
+
+    fn is_open(cx: &mut TestAppContext, workspace: WorkspaceId) -> bool {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            WindowRegistry::window_for(cx, workspace).is_some()
+                && WorkspaceStore::all(cx)
+                    .get(workspace)
+                    .is_some_and(|view| view.open)
+        })
+    }
+
+    #[gpui::test]
+    fn a_stop_asks_in_the_window_that_would_lose_a_file(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let [mut here, mut there] = two_windows(cx, None);
+        let doomed = workspace_of(&there);
+        for _ in 0..2 {
+            press(&mut here, doomed, confirm_and_stop);
+            assert!(is_open(cx, doomed), "the file went with its window");
+            assert_eq!(here.asked(), Asked::Nothing);
+            assert_eq!(there.asked(), Asked::SomethingElse);
+            let front = cx.update(|cx| cx.active_window()).map(|w| w.window_id());
+            let window = there.vcx.update(|window, _| window.window_handle());
+            assert_eq!(front, Some(window.window_id()), "and it comes forward");
+
+            // Pressed again while that is up, it leaves the question alone.
+            press(&mut here, doomed, confirm_and_stop);
+            assert_eq!(there.asked(), Asked::SomethingElse);
+            there.vcx.simulate_keystrokes("escape");
+            assert_eq!(there.asked(), Asked::Nothing);
+            assert!(is_open(cx, doomed), "Cancel stops nothing");
+            assert_eq!(unsaved(&there), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn a_stop_leaves_a_question_that_is_up_to_its_answer(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let [mut here, mut there] = two_windows(cx, None);
+        let doomed = workspace_of(&there);
+        let mut answer = there.vcx.update(|window, cx| {
+            let answers = crate::ui::confirm_answers("Delete", "Cancel");
+            window.prompt(gpui::PromptLevel::Warning, "Delete it?", None, &answers, cx)
+        });
+        there.vcx.run_until_parked();
+        press(&mut here, doomed, confirm_and_stop);
+        assert!(is_open(cx, doomed));
+        assert_eq!(answer.try_recv(), Ok(None), "still waiting for its answer");
+        there.vcx.simulate_keystrokes("enter");
+        assert_eq!(answer.try_recv(), Ok(Some(0)), "and gets the one given");
+        assert!(is_open(cx, doomed));
+        assert_eq!(unsaved(&there), 1);
+    }
+
+    #[gpui::test]
+    fn discarding_the_file_carries_the_stop_on(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let [mut here, mut there] = two_windows(cx, None);
+        let doomed = workspace_of(&there);
+        press(&mut here, doomed, confirm_and_stop);
+        // A file edited since is asked about in its turn.
+        there.app.update_in(&mut there.vcx, |app, window, cx| {
+            app.editor_new_file(window, cx)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsaved(&there) < 2 {
+            assert!(Instant::now() < deadline, "the editor never took the text");
+            let _ = there.vcx.update(|window, cx| window.draw(cx));
+            there.vcx.simulate_input("draft");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for left in [1, 0] {
+            assert!(is_open(cx, doomed));
+            cx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+            cx.run_until_parked();
+            assert_eq!(cx.has_pending_prompt(), left == 1);
+        }
+        assert!(!is_open(cx, doomed), "the stop went no further");
+        assert!(
+            cx.update(|cx| WorkspaceStore::all(cx).get(doomed).is_some()),
+            "stopped, not deleted"
+        );
+    }
+
+    /// The question about the shells comes first, and neither is answered by
+    /// the other.
+    #[gpui::test]
+    fn a_delete_waits_for_the_file_to_be_saved(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let [_here, mut there] = two_windows(cx, Some(&path));
+        let doomed = workspace_of(&there);
+
+        // From the window's own menu this time.
+        press(&mut there, doomed, confirm_and_delete);
+        cx.simulate_prompt_answer(t(L10nKey::Cancel));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "nothing is left to ask");
+        assert!(is_open(cx, doomed));
+
+        press(&mut there, doomed, confirm_and_delete);
+        cx.simulate_prompt_answer(t(L10nKey::WindowDelete));
+        cx.run_until_parked();
+        assert!(is_open(cx, doomed), "the file was not asked about");
+        cx.simulate_prompt_answer(t(L10nKey::Save));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cx.update(|cx| WorkspaceStore::all(cx).get(doomed).is_some()) {
+            assert!(Instant::now() < deadline, "the delete stopped at the save");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!is_open(cx, doomed));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("draft"));
+    }
+
+    /// Another client can close the last tab, or delete the workspace: that is
+    /// done, and the window stays with what it holds.
+    #[gpui::test]
+    fn an_end_from_elsewhere_leaves_the_window_and_its_files(cx: &mut TestAppContext) {
+        use tty7_core::core::machine::LayoutDelta;
+
+        launch(cx, true);
+        let [_here, mut there] = two_windows(cx, None);
+        let doomed = workspace_of(&there);
+        there.app.update_in(&mut there.vcx, |app, window, cx| {
+            let tab = app.tabs[0].tree_id.get();
+            assert!(app.apply_layout_delta(&LayoutDelta::TabClosed { tab }, window, cx));
+            assert!(app.tabs.is_empty());
+        });
+        let _ = there.vcx.update(|window, cx| window.draw(cx));
+        cx.update(|cx| {
+            crate::ui::tree_sync::on_layout_delta(
+                cx,
+                crate::ui::host_ops::HostId::LOCAL,
+                &doomed.to_string(),
+                LayoutDelta::WorkspaceDeleted,
+            )
+        });
+        assert!(is_open(cx, doomed));
+        assert_eq!(there.asked(), Asked::Nothing);
+        assert_eq!(unsaved(&there), 1);
+    }
+
+    /// The only window stays, and so does what is open in it.
+    #[gpui::test]
+    fn the_only_window_keeps_its_files_without_a_question(cx: &mut TestAppContext) {
+        launch(cx, true);
+        let mut win = open_window(cx);
+        known_to_the_machine(cx, std::slice::from_ref(&win));
+        win.edit(None);
+        let stopped = workspace_of(&win);
+        press(&mut win, stopped, confirm_and_stop);
+        assert_eq!(win.asked(), Asked::Nothing);
+        assert_ne!(workspace_of(&win), stopped, "it goes on with a fresh one");
+        assert_eq!(unsaved(&win), 1);
     }
 }

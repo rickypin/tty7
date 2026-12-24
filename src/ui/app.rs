@@ -15187,7 +15187,7 @@ pub(crate) mod quit_gpui_tests {
         }
 
         /// Type a line nobody has saved: into `file`, or into a new one.
-        fn edit(&mut self, file: Option<&std::path::Path>) {
+        pub(crate) fn edit(&mut self, file: Option<&std::path::Path>) {
             let app = self.app.clone();
             self.vcx.update(|window, cx| {
                 window.activate_window();

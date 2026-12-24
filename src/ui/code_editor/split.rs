@@ -270,7 +270,7 @@ impl Tty7App {
             return false;
         };
         code.split_with(id);
-        self.editor.bar = None;
+        self.editor_drop_bar();
         self.focus_editor(window, cx);
         cx.notify();
         true
@@ -292,7 +292,7 @@ impl Tty7App {
             return false;
         }
         code.swap_focus();
-        self.editor.bar = None;
+        self.editor_drop_bar();
         self.focus_editor(window, cx);
         cx.notify();
         true
