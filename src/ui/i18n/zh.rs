@@ -78,7 +78,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopySshCommand => "复制 ssh 命令",
         L10nKey::SettingsStoredInTty7 => "保存在 tty7 设置中",
-        L10nKey::SettingsClickAgainToRemove => "再次点击以删除",
         L10nKey::SettingsRemoveHost => "删除主机",
         L10nKey::SettingsEditHost => "编辑",
         L10nKey::SettingsLive => "已连接",
@@ -378,13 +377,16 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "还有 {count} 个主机配置同样使用 {endpoint}，那些连接也需要重新输入密码。"
         }
         L10nKey::SettingsForgotPasswordFor => "已清除 {endpoint} 的已保存密码",
-        L10nKey::SettingsDeleteProfileBody => {
-            "为它保存的密码也会一并删除，除非还有别的连接用着同一个地址。"
+        L10nKey::SettingsRemoveHostTitle => "删除“{name}”？",
+        L10nKey::SettingsDeleteProfileBody => "为 {endpoint} 保存的密码会从系统钥匙串里删除。",
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "为这些密钥保存的口令会从系统钥匙串里删除：{keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "有 {count} 个已保存的远程工作区条目指向 {endpoint}，会一并从本机清除。远端机器上的会话照常跑——新建配置连上去就能在工作区列表里找回。"
         }
         L10nKey::SettingsCouldntForgetPassword => "无法清除 {endpoint} 的已保存密码：{error}",
+        L10nKey::SettingsCouldntForgetPassphrase => "无法清除 {key} 的已保存口令：{error}",
         L10nKey::SettingsSecurity => "安全",
         L10nKey::SettingsSecurityIntro => "主机可以在自己的高级选项中覆盖这些设置。",
         L10nKey::SettingsVerifyHostKeys => "校验主机密钥",

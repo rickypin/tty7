@@ -99,9 +99,17 @@ and port — so hosts that have those in common share it, and a blank **User**
 counts as the name it logs in as. To remove a stored password, clear
 **Password** in the host's form and save.
 
-Deleting a profile drops its keychain credentials and forgets the remote
-workspace entries that connected through it — the confirmation counts them
-first. The sessions on the machine itself keep running; [what happens to its
+**Remove host** asks first, and the question says what is deleted along with
+the host: the password saved for its login, the passphrases saved for its keys,
+and how many remote workspace entries connect through it. Hosts that use it as
+their jump host are named too. Of more than two keys or hosts it names two and
+counts the rest.
+
+If another saved host has the same login, or one of the same keys, that password
+or passphrase stays and is not in the question. A login or key that others use
+only by way of a `ProxyJump` value or an alias in `~/.ssh/config` does not count
+as theirs: its password or passphrase is deleted, and asked for the next time.
+The sessions on the machine itself keep running; [what happens to its
 entries →](/remote/workspaces#deleting-a-profile)
 
 ### Jump hosts

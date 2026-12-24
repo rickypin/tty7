@@ -18,7 +18,7 @@ use crate::core::config::Config;
 use crate::ui::app::Tty7App;
 
 /// Big enough for the navigation column and a comfortable page beside it.
-const DEFAULT_SIZE: (f32, f32) = (960., 700.);
+pub(crate) const DEFAULT_SIZE: (f32, f32) = (960., 700.);
 const MIN_SIZE: (f32, f32) = (720., 480.);
 
 pub(crate) fn window_options(cx: &mut App) -> WindowOptions {

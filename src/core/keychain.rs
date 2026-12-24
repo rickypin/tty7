@@ -108,6 +108,8 @@ pub struct OsCredentialStore;
 thread_local! {
     /// How many secrets a test's own thread has asked the system for.
     pub(crate) static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Set, the system refuses a test's own thread to delete any.
+    pub(crate) static NO_DELETING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static KEYCHAIN: InMemoryCredentialStore = InMemoryCredentialStore::new();
 }
 
@@ -123,6 +125,9 @@ impl CredentialStore for OsCredentialStore {
     }
 
     fn delete(&self, service: &str, account: &str) -> CredentialResult<()> {
+        if NO_DELETING.get() {
+            return Err(CredentialError::Backend("locked".into()));
+        }
         KEYCHAIN.with(|keychain| keychain.delete(service, account))
     }
 }

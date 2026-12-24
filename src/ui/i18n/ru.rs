@@ -88,7 +88,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopySshCommand => "Копировать команду ssh",
         L10nKey::SettingsStoredInTty7 => "Сохранён в настройках tty7",
-        L10nKey::SettingsClickAgainToRemove => "Нажмите ещё раз, чтобы удалить",
         L10nKey::SettingsRemoveHost => "Удалить хост",
         L10nKey::SettingsEditHost => "Изменить",
         L10nKey::SettingsLive => "Подключён",
@@ -426,14 +425,21 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "Другие профили ({count}) тоже используют {endpoint}. Для этих подключений также потребуется снова ввести пароль."
         }
         L10nKey::SettingsForgotPasswordFor => "Сохранённый пароль для {endpoint} забыт",
+        L10nKey::SettingsRemoveHostTitle => "Удалить «{name}»?",
         L10nKey::SettingsDeleteProfileBody => {
-            "Сохранённый пароль тоже удалится, если этот адрес не используется другим подключением."
+            "Пароль для {endpoint} будет удалён из системной связки ключей."
+        }
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "Парольные фразы этих ключей будут удалены из системной связки ключей: {keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "Сохранённые удалённые рабочие области ({count}) с адресом {endpoint} тоже удалятся. Сеансы на удалённом компьютере продолжат работать и снова появятся в списке после подключения с новым профилем."
         }
         L10nKey::SettingsCouldntForgetPassword => {
             "Не удалось забыть пароль для {endpoint}: {error}"
+        }
+        L10nKey::SettingsCouldntForgetPassphrase => {
+            "Не удалось забыть парольную фразу для {key}: {error}"
         }
         L10nKey::SettingsSecurity => "Безопасность",
         L10nKey::SettingsSecurityIntro => {

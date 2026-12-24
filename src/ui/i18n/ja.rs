@@ -96,7 +96,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopySshCommand => "ssh コマンドをコピー",
         L10nKey::SettingsStoredInTty7 => "tty7 の設定に保存",
-        L10nKey::SettingsClickAgainToRemove => "もう一度クリックで削除",
         L10nKey::SettingsRemoveHost => "ホストを削除",
         L10nKey::SettingsEditHost => "編集",
         L10nKey::SettingsLive => "接続中",
@@ -428,14 +427,21 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "他にも {count} 件のホストプロファイルが {endpoint} を使っているため、それらの接続でもパスワードの再入力が必要になります"
         }
         L10nKey::SettingsForgotPasswordFor => "{endpoint} の保存されたパスワードを消去しました",
+        L10nKey::SettingsRemoveHostTitle => "「{name}」を削除しますか？",
         L10nKey::SettingsDeleteProfileBody => {
-            "保存されたパスワードも一緒に削除されます。同じアドレスを使う接続が他にある場合は残ります。"
+            "{endpoint} のパスワードはシステムのキーチェーンから削除されます。"
+        }
+        L10nKey::SettingsDeleteProfilePassphrases => {
+            "次の鍵のパスフレーズはシステムのキーチェーンから削除されます: {keys}"
         }
         L10nKey::SettingsDeleteProfileCascade => {
             "{endpoint} を参照するリモートワークスペースのエントリが {count} 件あり、一緒に削除されます。リモートマシン上のセッションは動いたままで、新しいプロファイルで接続すれば一覧に戻ります。"
         }
         L10nKey::SettingsCouldntForgetPassword => {
             "{endpoint} のパスワードを消去できませんでした: {error}"
+        }
+        L10nKey::SettingsCouldntForgetPassphrase => {
+            "{key} のパスフレーズを消去できませんでした: {error}"
         }
         L10nKey::SettingsSecurity => "セキュリティ",
         L10nKey::SettingsSecurityIntro => "ホストは詳細設定でこれらを上書きできます",

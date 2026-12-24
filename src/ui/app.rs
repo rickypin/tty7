@@ -8617,7 +8617,6 @@ impl Tty7App {
             ssh_form: None,
             ssh_open: None,
             ssh_show_all: false,
-            ssh_confirm_remove: false,
             ssh_copied: None,
             mobile_pairing: None,
             mobile_paired: None,
