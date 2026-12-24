@@ -248,6 +248,11 @@ connection. Closing the one about a key's passphrase only passes over that key,
 and you may be asked for the password next. Leaving the pane's workspace closes
 its question in the same way. Closing the pane ends its connection too.
 
+Only connections made from this computer ask here. A pane on another machine
+cannot bring up a sheet or a login banner: if tty7 over there asks something for
+a connection of its own, it is told that nobody answered, and nothing in your
+keychain is read or changed for it.
+
 ## Host keys
 
 Host keys are verified against `known_hosts` by default. The system-wide
