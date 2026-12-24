@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use crate::daemon::ssh::sftp::{remote_basename, remote_join, remote_parent, safe
 use crate::terminal::RemoteTerminal;
 use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, Tty7App};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 use crate::ui::right_panel::{
     HEADING, META, ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, TEXT, TEXT_INSET,
 };
@@ -217,17 +218,24 @@ pub(crate) struct SftpPanelState {
     /// that could not reach the daemon says nothing about the listing already
     /// on screen, and the transfer tray is the only place it belongs.
     jobs_error: Option<String>,
-    /// Uploads this panel started whose landing it has not listed yet.
+    /// Uploads this panel started whose landing it has not listed yet, by the
+    /// pane they go through: only that pane's list says how they are doing.
     ///
     /// An upload is written to `<name>.tty7-upload-<hex>` and renamed into
     /// place at the very end, so any listing taken while one is in flight
     /// shows the temporary name. These are the jobs a listing is owed to.
-    uploads_awaiting_listing: HashSet<u64>,
+    uploads_awaiting_listing: HashMap<u64, HashSet<u64>>,
     /// Local names handed to a download that has not created its file yet.
     /// Two quick downloads of the same remote file would otherwise both find
     /// the name free and the second would write over the first.
     claimed_downloads: HashSet<PathBuf>,
-    dismissed_jobs: HashSet<u64>,
+    /// The transfers put away with the tray, by pane, until a list of the pane
+    /// comes in without them: a daemon that has been restarted counts from 1
+    /// again.
+    dismissed_jobs: HashMap<u64, HashSet<u64>>,
+    /// The transfers whose cancel failed, and why. If only the answer got lost,
+    /// the transfer may be stopping all the same, which the next list shows.
+    cancel_failed: HashMap<u64, String>,
     show_history: bool,
     tray_expanded: bool,
     pub(crate) loading: bool,
@@ -250,11 +258,15 @@ impl SftpPanelState {
             InputState::new(window, cx)
                 .placeholder(crate::ui::i18n::t(crate::ui::i18n::L10nKey::SearchFiles))
         });
-        let sub = cx.subscribe_in(&filter_input, window, |_this, _input, ev, _w, cx| {
-            if matches!(ev, gpui_component::input::InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let sub = own_window::subscribe(
+            &filter_input,
+            cx,
+            |_this, _input, ev: &gpui_component::input::InputEvent, _w, cx| {
+                if matches!(ev, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         Self {
             open_pane_id: None,
             open_workspace: None,
@@ -268,9 +280,10 @@ impl SftpPanelState {
             action_error: None,
             jobs: Vec::new(),
             jobs_error: None,
-            uploads_awaiting_listing: HashSet::new(),
+            uploads_awaiting_listing: HashMap::new(),
             claimed_downloads: HashSet::new(),
-            dismissed_jobs: HashSet::new(),
+            dismissed_jobs: HashMap::new(),
+            cancel_failed: HashMap::new(),
             show_history: false,
             tray_expanded: false,
             loading: false,
@@ -285,6 +298,14 @@ impl SftpPanelState {
             transfers_scroll: gpui::ScrollHandle::new(),
             _subs: vec![sub],
         }
+    }
+
+    /// That a cancel failed is of no use once the transfer is over.
+    fn forget_moot_cancels(&mut self) {
+        self.cancel_failed.retain(|id, _| {
+            let mut jobs = self.jobs.iter();
+            jobs.any(|job| job.job_id == *id && matches!(job.state, SftpJobState::Running))
+        });
     }
 }
 
@@ -494,6 +515,7 @@ impl Tty7App {
         self.sftp_panel.editing_path_sub.clear();
         self.sftp_panel.jobs.clear();
         self.sftp_panel.jobs_error = None;
+        self.sftp_panel.cancel_failed.clear();
         self.sftp_panel.open_workspace = None;
         self.sftp_panel.login = None;
         self.sftp_panel.poll_gen = self.sftp_panel.poll_gen.wrapping_add(1);
@@ -760,9 +782,9 @@ impl Tty7App {
         let cwd = self.sftp_panel.cwd.clone();
         let input = crate::ui::prefill::filled_box(cwd, window, cx);
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe_in(
+        let sub = own_window::subscribe(
             &input,
-            window,
+            cx,
             |this, _input, ev: &InputEvent, _window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.sftp_commit_edit_path(cx),
                 InputEvent::Blur => this.sftp_cancel_edit_path(cx),
@@ -918,7 +940,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_panel.open_pane_id != Some(pane_id) {
                     return;
                 }
@@ -981,7 +1003,7 @@ impl Tty7App {
         let route = self.sftp_route();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { route.op(op) }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_panel.open_pane_id != Some(pane_id) {
                     return;
                 }
@@ -1013,17 +1035,18 @@ impl Tty7App {
             return;
         };
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.sftp_commit_edit(window, cx),
-                // OK is disabled while the box is empty, so the form has to
-                // redraw as the name is typed.
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        );
+        let sub =
+            own_window::subscribe(
+                &input,
+                cx,
+                |this, _input, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.sftp_commit_edit(window, cx),
+                    // OK is disabled while the box is empty, so the form has to
+                    // redraw as the name is typed.
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            );
         self.sftp_panel.editing = Some(edit);
         self.sftp_panel.editing_target = Some(target);
         self.sftp_panel.editing_sub = vec![sub];
@@ -1188,7 +1211,7 @@ impl Tty7App {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = own_window::update(&this, cx, |this, window, cx| {
                     this.sftp_upload_to(target, paths, window, cx)
                 });
             }
@@ -1247,7 +1270,7 @@ impl Tty7App {
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_still_shows(&target, window, cx) {
                     this.sftp_upload_confirmed(target, paths, cx);
                 }
@@ -1280,7 +1303,9 @@ impl Tty7App {
             };
             match target.route.transfer_start(spec) {
                 Ok(job_id) => {
-                    self.sftp_panel.uploads_awaiting_listing.insert(job_id);
+                    let owed = &mut self.sftp_panel.uploads_awaiting_listing;
+                    let owed = owed.entry(target.route.pane_id).or_default();
+                    owed.insert(job_id);
                 }
                 Err(e) => self.sftp_panel.action_error = Some(e),
             }
@@ -1293,7 +1318,20 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
-        self.sftp_panel.jobs = RemoteTerminal::sftp_transfer_cancel(job_id);
+        match RemoteTerminal::sftp_transfer_cancel(job_id) {
+            Ok(jobs) => {
+                self.sftp_panel.cancel_failed.remove(&job_id);
+                // A daemon that does not know the transfer names none at all,
+                // also if the pane has others. The next poll tells.
+                if jobs.iter().any(|job| job.job_id == job_id) {
+                    self.sftp_panel.jobs = jobs;
+                    self.sftp_panel.forget_moot_cancels();
+                }
+            }
+            Err(e) => {
+                self.sftp_panel.cancel_failed.insert(job_id, e);
+            }
+        }
         cx.notify();
     }
 
@@ -1308,9 +1346,17 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_dismiss_tray(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<u64> = self.sftp_panel.jobs.iter().map(|j| j.job_id).collect();
-        self.sftp_panel.dismissed_jobs.extend(ids);
-        self.sftp_panel.show_history = false;
+        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+            return;
+        };
+        let panel = &mut self.sftp_panel;
+        // The history is a tray too, also without a transfer in it.
+        if !panel.jobs.is_empty() {
+            let ids = panel.jobs.iter().map(|job| job.job_id);
+            let dismissed = panel.dismissed_jobs.entry(pane_id).or_default();
+            dismissed.extend(ids);
+        }
+        panel.show_history = false;
         cx.notify();
     }
 
@@ -1343,6 +1389,9 @@ impl Tty7App {
         reply: Result<Vec<SftpJobProgress>, String>,
         cx: &mut Context<Self>,
     ) {
+        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+            return;
+        };
         let previous = std::mem::take(&mut self.sftp_panel.jobs);
         let (jobs, failure) = apply_poll(previous, reply);
         let failed = failure.is_some();
@@ -1352,13 +1401,36 @@ impl Tty7App {
             cx.notify();
             return;
         }
-        let owed = &self.sftp_panel.uploads_awaiting_listing;
-        let still_running = uploads_still_running(owed, &self.sftp_panel.jobs);
-        let settled = still_running.len() != owed.len();
-        self.sftp_panel.uploads_awaiting_listing = still_running;
+        let panel = &mut self.sftp_panel;
+        // One that is over and forgotten does not come back, but its number
+        // can: a restarted daemon counts transfers from 1, and may give a pane
+        // the number of an earlier one too. This tells them apart only if a
+        // list without the number came in between.
+        panel.dismissed_jobs.retain(|pane, ids| {
+            if *pane == pane_id {
+                ids.retain(|id| panel.jobs.iter().any(|job| job.job_id == *id));
+            }
+            !ids.is_empty()
+        });
+        panel.forget_moot_cancels();
         cx.notify();
-        if settled {
-            let cwd = self.sftp_panel.cwd.clone();
+        let Some(owed) = panel.uploads_awaiting_listing.get(&pane_id) else {
+            return;
+        };
+        let still_running = uploads_still_running(owed, &panel.jobs);
+        let settled = still_running.len() != owed.len();
+        // A listing that is on its way may have been taken before the upload
+        // got its name, and is not to be called off either. The next poll finds
+        // the same again.
+        if settled && !panel.loading {
+            if still_running.is_empty() {
+                panel.uploads_awaiting_listing.remove(&pane_id);
+            } else {
+                panel
+                    .uploads_awaiting_listing
+                    .insert(pane_id, still_running);
+            }
+            let cwd = panel.cwd.clone();
             self.sftp_list(cwd, cx);
         }
     }
@@ -2062,13 +2134,14 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_transfers_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.sftp_panel.open_pane_id?;
+        let pane_id = self.sftp_panel.open_pane_id?;
         let history = self.sftp_panel.show_history;
+        let dismissed = self.sftp_panel.dismissed_jobs.get(&pane_id);
         let jobs: Vec<&SftpJobProgress> = self
             .sftp_panel
             .jobs
             .iter()
-            .filter(|j| history || !self.sftp_panel.dismissed_jobs.contains(&j.job_id))
+            .filter(|j| history || !dismissed.is_some_and(|ids| ids.contains(&j.job_id)))
             .collect();
         // A poll that failed is worth a tray of its own. Without one the whole
         // footer vanishes at the moment the panel stops being able to say
@@ -2280,6 +2353,7 @@ impl Tty7App {
             && matches!(job.kind, SftpTransferKind::Download)
             && !job.local.is_empty();
         let local = job.local.clone();
+        let cancel_failed = self.sftp_panel.cancel_failed.get(&job_id);
 
         v_flex()
             .gap_0p5()
@@ -2343,6 +2417,15 @@ impl Tty7App {
                     .text_color(status_color)
                     .child(status),
             )
+            .children(cancel_failed.map(|error| {
+                div()
+                    .when(cfg!(test), |b| {
+                        b.debug_selector(|| format!("sftp-cancel-failed-{job_id}"))
+                    })
+                    .text_size(rems(META))
+                    .text_color(danger)
+                    .child(t_fmt(L10nKey::SftpCancelFailed, &[("error", error)]))
+            }))
     }
 }
 
@@ -2987,6 +3070,9 @@ mod gpui_tests {
         assert_eq!(panel(&app, &mut vcx), (true, RightPanelTab::Files));
     }
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 /// Two SSH panes in two tabs, the panel open over the first, and a daemon that
 /// answers for both and keeps what it was asked to change.

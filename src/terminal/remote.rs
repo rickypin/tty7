@@ -2687,18 +2687,21 @@ impl RemoteTerminal {
         query(spec).unwrap_or_else(|e| Err(e.to_string()))
     }
 
-    pub fn sftp_transfer_cancel(job_id: u64) -> Vec<SftpJobProgress> {
-        fn query(job_id: u64) -> anyhow::Result<Vec<SftpJobProgress>> {
+    /// The transfers of the pane after one of them was told to stop, which it
+    /// may not have done yet. An empty list if the daemon does not know that
+    /// one. An error does not mean that it was not told: the answer may have
+    /// got lost.
+    pub fn sftp_transfer_cancel(job_id: u64) -> Result<Vec<SftpJobProgress>, String> {
+        fn query(job_id: u64) -> anyhow::Result<Result<Vec<SftpJobProgress>, String>> {
             let mut stream = connect()?;
             ClientMsg::SftpTransferCancel { job_id }.encode(&mut stream)?;
-            match DaemonMsg::read(&mut stream)? {
+            Ok(match DaemonMsg::read(&mut stream)? {
                 DaemonMsg::SftpTransferProgress(jobs) => Ok(jobs),
-                other => Err(anyhow::anyhow!(
-                    "unexpected reply to SftpTransferCancel: {other:?}"
-                )),
-            }
+                DaemonMsg::Error(msg) => Err(msg),
+                other => Err(format!("unexpected reply to SftpTransferCancel: {other:?}")),
+            })
         }
-        query(job_id).unwrap_or_default()
+        query(job_id).unwrap_or_else(|e| Err(e.to_string()))
     }
 
     /// A failed poll is not an empty transfer list: the caller has to be able
