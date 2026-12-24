@@ -124,6 +124,17 @@ impl FakeMachine {
         id
     }
 
+    /// Another client opens a tab with `pane` in `workspace`.
+    pub(crate) fn open(&self, workspace: WorkspaceId, pane: u64) {
+        open_pane(&self.tree, &self.state, workspace, pane);
+    }
+
+    /// `pane` runs on this computer: its daemon is played here as well, and
+    /// tells the panes of both apart by nothing but their numbers.
+    pub(crate) fn run_locally(&self, pane: u64) {
+        self.state().running.insert(pane);
+    }
+
     /// The connections to its panes go by `pane_route`, an attach by `attach` and
     /// the pane's number, and control requests by the names they have on the wire.
     pub(crate) fn asked(&self) -> Vec<String> {

@@ -1275,3 +1275,132 @@ fn the_questions_have_room_in_the_smallest_window(cx: &mut TestAppContext) {
         win.vcx.run_until_parked();
     }
 }
+
+/// With the machine of the workspace there, and connected.
+#[cfg(unix)]
+mod connected {
+    use super::*;
+    use crate::ui::fake_machine::FakeMachine;
+    use crate::ui::remote_workspace::{PUMP_TICK, RemoteLinks, RemoteStatus};
+    use crate::ui::windows::{confirm_and_delete, confirm_and_stop};
+
+    const PANES: [u64; 2] = [1, 2];
+
+    struct Rig {
+        machine: FakeMachine,
+        there: WorkspaceId,
+        here: WorkspaceId,
+        win: Win,
+        /// To end the workspace from.
+        other: Win,
+        _stream: Stream,
+    }
+
+    fn rig(cx: &mut TestAppContext) -> Rig {
+        launch(cx, false);
+        let machine = FakeMachine::new();
+        let there = machine.workspace(&PANES);
+        let (mut win, here) = machine.window_on(cx, there, &PANES);
+        machine.run_locally(SSH);
+        let _stream = ssh_tab(&mut win, SSH);
+        let other = open_window(cx);
+        let mut rig = Rig {
+            machine,
+            there,
+            here,
+            win,
+            other,
+            _stream,
+        };
+        rig.connect(cx);
+        rig
+    }
+
+    impl Rig {
+        fn status(&self, cx: &mut TestAppContext) -> Option<RemoteStatus> {
+            cx.run_until_parked();
+            cx.executor().advance_clock(PUMP_TICK);
+            cx.update(|cx| RemoteLinks::status_of(cx, self.here))
+        }
+
+        /// What **Connect** and **Take Back** in the strip do.
+        fn connect(&mut self, cx: &mut TestAppContext) {
+            cx.update(|cx| RemoteLinks::retry_now(cx, self.here));
+            until(cx, "connected", |cx| {
+                self.status(cx) == Some(RemoteStatus::Attached)
+                    && PANES.iter().all(|p| self.machine.attached().contains(p))
+            });
+        }
+
+        fn ask(
+            &mut self,
+            cx: &mut TestAppContext,
+            ask: fn(&mut gpui::App, &mut gpui::Window, WorkspaceId),
+        ) -> Option<String> {
+            let here = self.here;
+            self.other.vcx.update(|window, cx| ask(cx, window, here));
+            cx.run_until_parked();
+            cx.pending_prompt().map(|(_, detail)| detail)
+        }
+
+        fn is_open(&self, cx: &mut TestAppContext) -> bool {
+            cx.update(|cx| WindowRegistry::window_for(cx, self.here).is_some())
+        }
+    }
+
+    /// The one question is about the shells there and the sessions from here.
+    #[gpui::test]
+    fn a_stop_on_its_machine_ends_them_too(cx: &mut TestAppContext) {
+        let mut rig = rig(cx);
+        let said = rig.ask(cx, confirm_and_stop).expect("a question");
+        assert!(said.contains("2 running shells will be ended"), "{said}");
+        assert!(said.contains("also ends 1 SSH session"), "{said}");
+        answer(cx, "Stop");
+        until(cx, "all of them end", |cx| {
+            assert!(!cx.has_pending_prompt(), "asked twice");
+            rig.machine.running().is_empty()
+        });
+        assert!(!rig.is_open(cx));
+        assert!(rig.machine.has(rig.there));
+    }
+
+    /// A stop that is refused, for want of a connection, ends nothing here
+    /// either; a delete is of what is here, and that the sessions are.
+    #[gpui::test]
+    fn without_its_machine_only_a_delete_ends_them(cx: &mut TestAppContext) {
+        let mut rig = rig(cx);
+        rig.machine.set_away(true);
+        until(cx, "the link is lost", |cx| {
+            rig.status(cx) != Some(RemoteStatus::Attached)
+        });
+        assert_eq!(rig.ask(cx, confirm_and_stop), None);
+        assert!(rig.is_open(cx) && rig.machine.running().contains(&SSH));
+
+        let said = rig.ask(cx, confirm_and_delete).expect("a question");
+        assert!(said.contains("keep running"), "{said}");
+        assert!(said.contains("also ends 1 SSH session"), "{said}");
+        answer(cx, "Delete");
+        until(cx, "the window closes", |cx| !rig.is_open(cx));
+        assert_eq!(rig.machine.running(), PANES);
+    }
+
+    /// The window has its tabs from the machine again, as they are there by now.
+    #[gpui::test]
+    fn taking_the_workspace_back_keeps_them(cx: &mut TestAppContext) {
+        let mut rig = rig(cx);
+        let taker = rig.machine.taken_by("other", rig.there);
+        until(cx, "it is taken", |cx| {
+            matches!(rig.status(cx), Some(RemoteStatus::Preempted { .. }))
+        });
+        rig.machine.open(rig.there, 3);
+        drop(taker);
+        rig.connect(cx);
+        until(cx, "the new tab is there", |_| {
+            let tabs = rig.win.app.read_with(&rig.win.vcx, |app, _| app.tabs.len());
+            tabs == PANES.len() + 2
+        });
+        let shown: Vec<_> = ssh_shown(&rig.win).into_iter().flatten().collect();
+        assert_eq!(shown, [SSH]);
+        assert!(rig.machine.running().contains(&SSH));
+    }
+}
