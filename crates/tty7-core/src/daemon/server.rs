@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::daemon::fs_calls;
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind, write_frame,
@@ -245,7 +246,7 @@ impl Registry {
     /// meant: the pane then starts where one with a missing directory does.
     fn directory_meant(&self, asked: std::path::PathBuf) -> std::path::PathBuf {
         let is_copy = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
-        if !asked.to_str().is_some_and(is_copy) || asked.is_dir() {
+        if !asked.to_str().is_some_and(is_copy) || fs_calls::is_dir(&asked) {
             return asked;
         }
         let mut meant: Vec<_> = self
@@ -253,7 +254,7 @@ impl Registry {
             .iter()
             .filter_map(|pane| pane.local_cwd())
             .filter(|cwd| cwd.to_str().is_none() && asked.as_os_str() == &*cwd.to_string_lossy())
-            .filter(|cwd| cwd.is_dir())
+            .filter(|cwd| fs_calls::is_dir(cwd))
             .collect();
         meant.sort_unstable();
         meant.dedup();
@@ -1100,6 +1101,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
     // Held until this returns: see `Crossing`.
     let Crossing {
         staged,
+        calls: _calls,
         pinned: _pinned,
     } = match ready_crossing(registry, panes) {
         Ok(crossing) => crossing,
@@ -1141,8 +1143,16 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
 #[cfg(unix)]
 struct Crossing {
     staged: crate::daemon::handoff::Staged,
+    /// The exec would never be over with one of these out: see [`fs_calls`].
+    calls: fs_calls::Stopped<'static>,
     pinned: Vec<Arc<DaemonPane>>,
 }
+
+/// How long a handoff waits for the panes' filesystem calls to come back. A
+/// filesystem that is there answers in a moment; for the rest of the time a
+/// SIGTERM waits too.
+#[cfg(unix)]
+const FS_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Readies `panes` for a handoff: carries each across, or closes it before
 /// the exec ([`DaemonPane::carry`]). Every pane is asked before any is closed,
@@ -1156,11 +1166,25 @@ struct Crossing {
 /// reason: that can fail, on a full disk for one, and a failure after it left
 /// the native-SSH panes hung up for a handoff that never happened.
 ///
+/// Nor does it go ahead with one of the panes' filesystem calls out. The exec
+/// would wait for it with nothing served, for good if the filesystem never
+/// answers; refused, the daemon and every pane go on.
+///
 /// `panes` are those that were open a moment ago ([`Registry::settled`]). One
 /// opened since is neither carried nor closed, and the exec ends it; one whose
 /// close has begun since is carried, and the exec cuts its close short.
 #[cfg(unix)]
 fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Crossing, String> {
+    let calls = fs_calls::CALLS.stop(FS_ANSWER_LIMIT).map_err(|mut stuck| {
+        stuck.sort_unstable();
+        stuck.dedup();
+        let stuck: Vec<String> = stuck.iter().map(|p| p.display().to_string()).collect();
+        format!(
+            "the filesystem does not answer about {}, and the daemon would hang waiting for \
+                 it; try again once it answers, or once its mount is gone (umount -f)",
+            stuck.join(", ")
+        )
+    })?;
     let mut crossing = Vec::new();
     let mut pinned = Vec::new();
     let mut closing = Vec::new();
@@ -1200,7 +1224,11 @@ fn ready_crossing(registry: &Registry, panes: Vec<Arc<DaemonPane>>) -> Result<Cr
         }
         crate::daemon::scrollback::forget(id);
     }
-    Ok(Crossing { staged, pinned })
+    Ok(Crossing {
+        staged,
+        calls,
+        pinned,
+    })
 }
 
 #[cfg(not(unix))]
@@ -3771,6 +3799,77 @@ mod tests {
         ready_crossing(&reg, reg.all()).expect("without that pane the handoff goes ahead");
         assert!(reg.get(closable_id).is_none(), "closed by the handoff");
         drop(terminal);
+    }
+
+    /// A handoff does not go ahead while a filesystem call made for a pane is
+    /// out: the exec would wait for it, for good on a mount whose server is
+    /// gone, with no pane served.
+    #[cfg(unix)]
+    #[test]
+    fn a_filesystem_that_does_not_answer_refuses_a_handoff() {
+        let (open_id, closable_id) = (90_731, 90_732);
+        let reg = Registry::new();
+        let open = cat_pane(open_id);
+        let closable = cat_pane(closable_id);
+        // What a handoff closes, as it does a native-SSH pane.
+        let terminal = closable.uncarriable_for_test();
+        reg.insert(open);
+        reg.insert(closable);
+        let gone = std::path::Path::new("/mnt/its-server-is-gone");
+        let out = fs_calls::CALLS.begin(gone);
+
+        let why = ready_crossing(&reg, reg.all())
+            .err()
+            .expect("the call that is out refuses the handoff");
+        assert!(why.contains("/mnt/its-server-is-gone"), "{why}");
+        for id in [open_id, closable_id] {
+            assert!(
+                reg.get(id).is_some(),
+                "pane {id} closed by a refused handoff"
+            );
+        }
+
+        drop(out);
+        let crossing = ready_crossing(&reg, reg.all()).expect("nothing is out any more");
+        assert_eq!(crossing.staged.panes.len(), 1);
+        assert!(reg.get(closable_id).is_none(), "closed by the handoff");
+        drop(terminal);
+    }
+
+    /// The directory a client means is looked for on disk as a call a handoff
+    /// knows of, and with nothing held that others need meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_directory_a_client_means_is_looked_for_with_nothing_held() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let id = 90_733;
+        let tmp = tempfile::tempdir().unwrap();
+        let named = std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
+        let dir = tmp.path().canonicalize().unwrap().join(named);
+        std::fs::create_dir(&dir).unwrap();
+        let reg = Registry::new();
+        reg.insert(script_pane_in(id, "exec cat", dir.clone()));
+        let asked = std::path::PathBuf::from(dir.to_string_lossy().into_owned());
+        let begun = |path: &std::path::Path| fs_calls::CALLS.begun(path);
+        let before = begun(&dir);
+
+        let silent = fs_calls::CALLS
+            .stop(std::time::Duration::from_secs(20))
+            .expect("no call is out");
+        let (meant, waited) = std::thread::scope(|scope| {
+            let looked = scope.spawn(|| reg.directory_meant(asked.clone()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let waited = !looked.is_finished();
+            assert!(reg.panes.try_lock().is_ok(), "the registry is held");
+            assert_eq!(reg.list().len(), 1);
+            drop(silent);
+            (looked.join().unwrap(), waited)
+        });
+        assert!(waited, "looked while calls are stopped");
+        assert_eq!(meant, dir);
+        assert_eq!((begun(&asked), begun(&dir) - before), (1, 1));
+        kill_pane(&reg, id);
     }
 
     /// An agent hook's report while a pane is broken. A shared Codex server's

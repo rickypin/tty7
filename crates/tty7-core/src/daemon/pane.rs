@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -20,10 +20,12 @@ use crate::daemon::protocol::{
     AuthResponse, DaemonMsg, LeaseRequest, MAX_FRAME, NativeSshSpec, PaneInfo, RemoteContext,
     RemoteKind, ShellSpec, WinSize,
 };
-use crate::daemon::shell_integration;
+use crate::daemon::{fs_calls, shell_integration};
 
+mod cwd_check;
 mod input;
 
+use cwd_check::CwdCheck;
 use input::PaneInput;
 
 #[cfg(windows)]
@@ -131,6 +133,9 @@ struct SpawnConfig {
     /// been resolved against each other. Recorded so the machine tree can name
     /// it — see [`crate::core::machine::PaneRecord::shell`].
     shell: Option<ShellSpec>,
+    /// Finding the program looks at the disk in several places, and so does
+    /// starting it: to be held until it is started.
+    looking: fs_calls::Call<'static>,
 }
 
 /// Why a configured shell cannot be run, in one sentence, before anything
@@ -169,6 +174,10 @@ fn build_spawn_config(
 ) -> anyhow::Result<SpawnConfig> {
     let initial_cwd = initial_working_directory(cwd);
     let configured = choose_shell(shell, crate::core::config::shell_command());
+    let looking = fs_calls::CALLS.begin(&match &configured {
+        Some(chosen) => PathBuf::from(&chosen.program),
+        None => std::env::var_os("SHELL").map_or("the login shell".into(), PathBuf::from),
+    });
     if let Some(problem) = configured
         .as_ref()
         .and_then(|c| shell_program_problem(&c.program))
@@ -191,6 +200,7 @@ fn build_spawn_config(
         integration_dir,
         remote,
         shell,
+        looking,
     })
 }
 
@@ -282,7 +292,7 @@ fn initial_working_directory(cwd: Option<PathBuf>) -> Option<PathBuf> {
     // the reason, at the moment it actually costs something (an explicit cwd
     // that resolves never consults the config, so that case stays quiet).
     if let Some(dir) = &forced {
-        if !dir.is_dir() && cwd.as_ref().is_none_or(|d| !d.is_dir()) {
+        if !fs_calls::is_dir(dir) && cwd.as_ref().is_none_or(|d| !fs_calls::is_dir(d)) {
             log::warn!(
                 "configured working directory {} is not a directory; new panes fall back",
                 dir.display()
@@ -292,7 +302,7 @@ fn initial_working_directory(cwd: Option<PathBuf>) -> Option<PathBuf> {
     [cwd, forced, fallback]
         .into_iter()
         .flatten()
-        .find(|d| d.is_dir())
+        .find(|d| fs_calls::is_dir(d))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -860,6 +870,10 @@ struct PaneState {
     /// Reset with every new controller.
     lease_watch: bool,
     cwd: Option<PathBuf>,
+    /// Counts what the pane itself has said of its directory, the same one
+    /// again included, so that an answer to a question asked before that can
+    /// be told ([`CwdCheck`]).
+    cwd_reports: u64,
     /// The last title the pane reported over OSC 0/2, for the machine tree to
     /// record. See [`crate::core::machine::PaneRecord::osc_title`].
     osc_title: Option<String>,
@@ -902,6 +916,9 @@ struct PaneState {
     /// When a reattach last made the program on this pane repaint; see
     /// [`redraw_nudge`].
     last_redraw_nudge: Option<std::time::Instant>,
+    /// Held by whoever writes this pane into the machine tree, one at a time:
+    /// see [`publishing`].
+    publishing: Arc<Mutex<()>>,
 }
 
 /// When the agent session last heard from the agent, for the two conclusions
@@ -1249,7 +1266,8 @@ struct ForegroundProbes {
     group: Box<dyn Fn() -> Option<i32> + Send>,
     remote: Box<dyn Fn() -> Option<RemoteContext> + Send>,
     agent: Box<dyn Fn() -> Option<Option<ForegroundAgentProbe>> + Send>,
-    cwd: Box<dyn Fn() -> Option<PathBuf> + Send>,
+    /// Names only, the likeliest first ([`foreground_cwd`]).
+    cwd: Box<dyn Fn() -> Option<Vec<PathBuf>> + Send>,
 }
 
 struct PtyBackend {
@@ -1359,14 +1377,14 @@ impl DeathReporter {
         };
         st.alive = false;
         st.exit_code = code;
-        let pane = st.id;
         log::info!(
-            "pane {pane} exited; exit_code={code:?} shutdown_requested={}",
+            "pane {} exited; exit_code={code:?} shutdown_requested={}",
+            st.id,
             shutting_down.load(Ordering::SeqCst)
         );
         if shutting_down.load(Ordering::SeqCst) {
             drop(st);
-            crate::core::machine::observe_pane(pane, |p| p.live = false);
+            publish_death(state);
             return;
         }
         let subscribed = st.subscriber.is_some();
@@ -1375,7 +1393,7 @@ impl DeathReporter {
         }
         notify(&mut st, DaemonMsg::Exited { code });
         drop(st);
-        crate::core::machine::observe_pane(pane, |p| p.live = false);
+        publish_death(state);
         if subscribed {
             return;
         }
@@ -1494,7 +1512,11 @@ fn process_graphics_output(
                         push_image_frame(frames, image.encode_frame());
                     }
                     Segment::ImageFromMedium(transfer) => {
-                        if let Some(image) = transfer.resolve() {
+                        let name = String::from_utf8_lossy(&transfer.name);
+                        let call = fs_calls::CALLS.begin(Path::new(&*name));
+                        let image = transfer.resolve();
+                        drop(call);
+                        if let Some(image) = image {
                             push_image_frame(frames, image.encode_frame());
                         }
                     }
@@ -1996,6 +2018,7 @@ impl DaemonPane {
         let spawn = build_spawn_config(id, cwd, shell, workspace.as_deref())?;
 
         let child = pair.slave.spawn_command(spawn.cmd)?;
+        drop(spawn.looking);
         let shell_pid = child.process_id();
         log::info!("pane {id} child started; child_pid={shell_pid:?}");
         let child = Arc::new(Mutex::new(child));
@@ -2038,6 +2061,7 @@ impl DaemonPane {
                 lease: None,
                 lease_watch: false,
                 cwd: spawn.initial_cwd,
+                cwd_reports: 0,
                 osc_title: restored_title,
                 shell: ShellState::default(),
                 remote_prompt_seen: false,
@@ -2053,6 +2077,7 @@ impl DaemonPane {
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
+                publishing: Arc::default(),
             },
             owner,
             on_dead,
@@ -2154,7 +2179,7 @@ impl DaemonPane {
                 group: Box::new(move || pty_foreground_pgid(&group_master)),
                 remote: Box::new(move || foreground_remote_context(&remote_master)),
                 agent: Box::new(move || foreground_agent(&agent_master)),
-                cwd: Box::new(move || foreground_cwd(&cwd_master, shell_pid)),
+                cwd: Box::new(move || Some(foreground_cwd(&cwd_master, shell_pid))),
             },
             death,
         );
@@ -2289,6 +2314,7 @@ impl DaemonPane {
                 lease: None,
                 lease_watch: false,
                 cwd: carried.cwd,
+                cwd_reports: 0,
                 osc_title: carried.osc_title,
                 shell_spec: carried.shell_spec,
                 shell: ShellState {
@@ -2315,6 +2341,7 @@ impl DaemonPane {
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
+                publishing: Arc::default(),
             },
             carried.owner,
             on_dead,
@@ -2367,6 +2394,7 @@ impl DaemonPane {
             // it is, `ssh_spec` already says.
             shell_spec: None,
             cwd: None,
+            cwd_reports: 0,
             osc_title: None,
             shell: ShellState::default(),
             remote_prompt_seen: false,
@@ -2381,6 +2409,7 @@ impl DaemonPane {
             alive: true,
             exit_code: None,
             last_redraw_nudge: None,
+            publishing: Arc::default(),
         }));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let input = start_input(writer, &state);
@@ -2506,6 +2535,7 @@ impl DaemonPane {
                 let mut tr_disp_t = std::time::Duration::ZERO;
                 let mut next_remote_check = std::time::Instant::now();
                 let mut last_group = None;
+                let cwd_check = CwdCheck::new(&state, &shutting_down);
 
                 loop {
                     if trace && tr_last.elapsed() >= std::time::Duration::from_secs(1) {
@@ -2632,12 +2662,15 @@ impl DaemonPane {
                                 || signals.notification.is_some()
                                 || !signals.shell.is_empty()
                                 || remote.is_some()
-                                || agent.is_some()
-                                || probed_cwd.is_some();
+                                || agent.is_some();
                             // Read off `signals` before `apply_signals` consumes
                             // it; spent after the hop below — see the function.
                             let saw_prompt_mark =
                                 signals.shell.iter().any(|s| s.mark_at_prompt);
+                            #[cfg(windows)]
+                            if !signals.shell.is_empty() {
+                                signals.aliases = crate::core::config::agent_detection_aliases();
+                            }
                             let mut st = state.lock().unwrap();
                             let facts_before = may_change_facts.then(|| observed_facts(&st));
                             record_output(&mut st, bytes);
@@ -2656,20 +2689,22 @@ impl DaemonPane {
                             if let Some(agent) = agent {
                                 apply_foreground_probe(&mut st, agent);
                             }
-                            apply_probed_cwd(&mut st, probed_cwd);
+                            let check_cwd =
+                                probed_cwd.is_some_and(|names| cwd_check.probed(&st, names));
                             if let Some(tr1) = tr1 {
                                 tr_disp_t += tr1.elapsed();
                             }
-                            let pane = st.id;
-                            let alive = st.alive;
                             let facts_after = may_change_facts.then(|| observed_facts(&st));
                             drop(st);
+                            if check_cwd {
+                                cwd_check.start();
+                            }
                             answer_queries(&input, &owed);
                             if !shutting_down.load(Ordering::SeqCst)
                                 && let (Some(before), Some(after)) = (facts_before, facts_after)
                                 && facts_changed(&before, &after)
                             {
-                                publish_facts(pane, alive, after);
+                                publish_facts(&state);
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -2902,48 +2937,29 @@ impl DaemonPane {
     /// Only what is known is written. The client's seed may name an agent and
     /// the session to resume, before anything has been seen to run here.
     pub fn publish_registered(&self) {
-        let look = || {
-            let st = even_if_broken(&self.state);
-            (observed_facts(&st), st.alive)
-        };
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let mut last = look();
-        crate::core::machine::observe_pane(self.id, |p| {
-            let (facts, alive) = &last;
-            if facts.cwd.is_some() {
-                p.cwd = facts.cwd.clone();
-            }
-            if facts.osc_title.is_some() {
-                p.osc_title = facts.osc_title.clone();
-            }
-            if let Some(mut agent) = facts.agent.clone() {
-                if let Some(seed) = p.agent.take().filter(|seed| seed.agent == agent.agent) {
-                    agent.session_id = agent.session_id.or(seed.session_id);
+        publishing(&self.state, |pane, facts, alive| {
+            crate::core::machine::observe_pane(pane, |p| {
+                if facts.cwd.is_some() {
+                    p.cwd = facts.cwd;
                 }
-                p.agent = Some(agent);
-            }
-            if facts.shell.is_some() {
-                p.shell = facts.shell.clone();
-            }
-            p.live &= alive;
+                if facts.osc_title.is_some() {
+                    p.osc_title = facts.osc_title;
+                }
+                if let Some(mut agent) = facts.agent {
+                    if let Some(seed) = p.agent.take().filter(|seed| seed.agent == agent.agent) {
+                        agent.session_id = agent.session_id.or(seed.session_id);
+                    }
+                    p.agent = Some(agent);
+                }
+                if facts.shell.is_some() {
+                    p.shell = facts.shell;
+                }
+                p.live &= alive;
+            });
         });
-        // The reader reports changes without holding the state's lock, so one
-        // made since the look above may already be in the tree, and have just
-        // been written over. Write until nothing moved meanwhile.
-        loop {
-            let now = look();
-            if now == last || self.shutting_down.load(Ordering::SeqCst) {
-                return;
-            }
-            last = now;
-            let (facts, alive) = &last;
-            publish_facts(self.id, false, facts.clone());
-            if !alive {
-                crate::core::machine::observe_pane(self.id, |p| p.live = false);
-            }
-        }
     }
 
     pub fn agent_state(&self) -> Option<crate::daemon::control::PaneAgentState> {
@@ -3268,7 +3284,7 @@ impl DaemonPane {
         let after = observed_facts(&st);
         drop(st);
         if !self.shutting_down.load(Ordering::SeqCst) && facts_changed(&before, &after) {
-            publish_facts(self.id, true, after);
+            publish_facts(&self.state);
         }
         Ok(())
     }
@@ -3775,9 +3791,13 @@ impl DaemonPane {
         }
     }
 
+    /// By name: a pane whose directory no longer answers must not hold up
+    /// who asks, a list of every pane for one.
     fn foreground_cwd(&self) -> Option<PathBuf> {
         let pty = self.pty()?;
         foreground_cwd(&pty.master, pty.shell_pid)
+            .into_iter()
+            .find(|name| !names_a_deleted_directory(name))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4540,21 +4560,51 @@ fn observed_facts(st: &PaneState) -> ObservedFacts {
     }
 }
 
-fn publish_facts(pane: u64, alive: bool, after: ObservedFacts) {
-    crate::core::machine::observe_pane(pane, |p| {
-        if after.cwd.is_some() {
-            p.cwd = after.cwd;
-        }
-        // Unlike the others this one is also cleared by a reset, so it is
-        // assigned either way.
-        p.osc_title = after.osc_title;
-        p.agent = after.agent;
-        if after.shell.is_some() {
-            p.shell = after.shell;
-        }
-        if alive {
-            p.live = true;
-        }
+/// Writes a pane into the machine tree as it is now, if `write` does: its id,
+/// what is known of it, and whether its shell runs.
+///
+/// Several threads do that for one pane, each after changing its state and
+/// letting go of it. One at a time, and each with the state as it is when its
+/// turn comes, not as it was after the change: else the one that comes last
+/// could put back what another has replaced meanwhile, down to a shell that
+/// has ended since.
+///
+/// The turn is waited for without the state locked, and the tree is written to
+/// without it too.
+fn publishing(state: &Mutex<PaneState>, write: impl FnOnce(u64, ObservedFacts, bool)) {
+    let turn = even_if_broken(state).publishing.clone();
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    let (pane, facts, alive) = {
+        let st = even_if_broken(state);
+        (st.id, observed_facts(&st), st.alive)
+    };
+    write(pane, facts, alive);
+}
+
+fn publish_facts(state: &Mutex<PaneState>) {
+    publishing(state, |pane, facts, alive| {
+        crate::core::machine::observe_pane(pane, |p| {
+            if facts.cwd.is_some() {
+                p.cwd = facts.cwd;
+            }
+            // Unlike the others this one is also cleared by a reset, so it is
+            // assigned either way.
+            p.osc_title = facts.osc_title;
+            p.agent = facts.agent;
+            if facts.shell.is_some() {
+                p.shell = facts.shell;
+            }
+            if alive {
+                p.live = true;
+            }
+        });
+    });
+}
+
+/// To be called once the state says that the shell has ended.
+fn publish_death(state: &Mutex<PaneState>) {
+    publishing(state, |pane, _, _| {
+        crate::core::machine::observe_pane(pane, |p| p.live = false);
     });
 }
 
@@ -4583,6 +4633,7 @@ fn agent_facts_changed(
 
 fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
     if let Some(cwd) = signals.cwd {
+        st.cwd_reports += 1;
         if st.cwd.as_ref() != Some(&cwd) {
             notify(st, DaemonMsg::Cwd(cwd.clone()));
             st.cwd = Some(cwd);
@@ -4596,10 +4647,7 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
     for shell in signals.shell {
         #[cfg(windows)]
         if shell_mark_capture_changed(&st.shell, &shell) {
-            apply_agent(
-                st,
-                agent_from_shell_mark(&shell, &crate::core::config::agent_detection_aliases()),
-            );
+            apply_agent(st, agent_from_shell_mark(&shell, &signals.aliases));
         }
         st.shell = shell.clone();
         notify(
@@ -4797,20 +4845,6 @@ fn unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn apply_probed_cwd(st: &mut PaneState, probed: Option<PathBuf>) {
-    let Some(probed) = probed else {
-        return;
-    };
-    if st.remote.is_some() {
-        return;
-    }
-    if st.cwd.as_deref().is_some_and(|cur| same_dir(cur, &probed)) {
-        return;
-    }
-    notify(st, DaemonMsg::Cwd(probed.clone()));
-    st.cwd = Some(probed);
-}
-
 /// Whether a report from a process outside the pane it names still belongs
 /// to it, because the agent it is about runs its hooks there by design.
 ///
@@ -4901,12 +4935,22 @@ pub fn codex_report_target(
     }
 }
 
+/// Can block for good, on a mount that does not answer: never to be asked
+/// with a pane's state locked.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || match (a.canonicalize(), b.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
+    same_dir_while(a, b, &|| true) == Some(true)
+}
+
+/// [`same_dir`], and `None` once nobody wants to know any more.
+fn same_dir_while(a: &Path, b: &Path, wanted: &dyn Fn() -> bool) -> Option<bool> {
+    if a == b {
+        return Some(true);
+    }
+    // Each counted as itself: a refused handoff names the one that does not
+    // answer.
+    let a = fs_calls::ask(a, wanted, Path::canonicalize)?;
+    let b = fs_calls::ask(b, wanted, Path::canonicalize)?;
+    Some(matches!((a, b), (Ok(a), Ok(b)) if a == b))
 }
 
 /// Take a batch of prompt marks out of the local line editor's reach.
@@ -4949,6 +4993,7 @@ fn apply_remote_context(st: &mut PaneState, remote: Option<RemoteContext>) {
         return;
     }
     st.cwd = None;
+    st.cwd_reports += 1;
     // A new far side has to prove its own shell integration. The mark that is
     // standing right now belongs to whatever the pane was before this hop —
     // the near shell's "I started `ssh`", or the previous host's prompt.
@@ -5079,11 +5124,13 @@ fn is_foreground_command(fg_pgid: Option<i32>, shell_pid: Option<u32>) -> bool {
     }
 }
 
+/// The directory of the pty's foreground program, then the shell's, as the
+/// system names them. No filesystem is asked, so neither has to be there.
 #[cfg(target_os = "macos")]
 fn foreground_cwd(
     master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
     shell_pid: Option<u32>,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
     use std::ffi::CStr;
 
     let read_cwd = |pid: i32| -> Option<PathBuf> {
@@ -5114,34 +5161,48 @@ fn foreground_cwd(
         }
     };
 
-    pty_foreground_pgid(master)
-        .and_then(read_cwd)
-        .or_else(|| read_cwd(shell_pid.map(|p| p as i32).unwrap_or(0)))
+    foreground_then_shell(master, shell_pid, read_cwd)
 }
 
 #[cfg(target_os = "linux")]
 fn foreground_cwd(
     master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
     shell_pid: Option<u32>,
-) -> Option<PathBuf> {
-    let read_cwd = |pid: i32| -> Option<PathBuf> {
-        if pid <= 0 {
-            return None;
-        }
-        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-        cwd.is_dir().then_some(cwd)
-    };
-    pty_foreground_pgid(master)
-        .and_then(read_cwd)
-        .or_else(|| read_cwd(shell_pid.map(|p| p as i32).unwrap_or(0)))
+) -> Vec<PathBuf> {
+    foreground_then_shell(master, shell_pid, |pid| {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn foreground_then_shell(
+    master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+    shell_pid: Option<u32>,
+    read_cwd: impl Fn(i32) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let front = pty_foreground_pgid(master);
+    let shell = shell_pid.map(|pid| pid as i32);
+    let mut names: Vec<PathBuf> = front
+        .into_iter()
+        .chain(shell.filter(|shell| front != Some(*shell)))
+        .filter(|pid| *pid > 0)
+        .filter_map(read_cwd)
+        .collect();
+    names.dedup();
+    names
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn foreground_cwd(
     _master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
     _shell_pid: Option<u32>,
-) -> Option<PathBuf> {
-    None
+) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// How Linux names the directory of a process when it is gone.
+fn names_a_deleted_directory(name: &Path) -> bool {
+    cfg!(target_os = "linux") && name.to_string_lossy().ends_with(" (deleted)")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5220,6 +5281,10 @@ struct SniffSignals {
     shell: Vec<ShellState>,
     agent_events: Vec<crate::core::cli_agent::AgentEvent>,
     notification: Option<String>,
+    /// What the user calls their agents, to read `shell` by. From the config
+    /// file, so it is looked up before the pane's state is locked.
+    #[cfg(windows)]
+    aliases: Arc<std::collections::HashMap<String, String>>,
 }
 
 struct OscSniffer {
@@ -7777,6 +7842,7 @@ mod tests {
             lease_watch: false,
             shell_spec: None,
             cwd: None,
+            cwd_reports: 0,
             osc_title: None,
             shell: ShellState::default(),
             remote_prompt_seen: false,
@@ -7791,6 +7857,7 @@ mod tests {
             alive,
             exit_code: None,
             last_redraw_nudge: None,
+            publishing: Arc::default(),
         }
     }
 
@@ -8114,7 +8181,7 @@ mod tests {
             )
             .unwrap();
         publish_observations(&store);
-        publish_facts(PANE, true, observed_facts(&pane.state.lock().unwrap()));
+        publish_facts(&pane.state);
         let record_before = store.pane(PANE).expect("pane record");
         assert_eq!(
             record_before.agent.as_ref().map(|a| &a.session_id),
@@ -8770,19 +8837,32 @@ mod tests {
         );
     }
 
+    /// What the reader does with the names one probe got, the filesystem asked
+    /// here and now.
+    fn probe_cwd(st: PaneState, names: &[&Path]) -> PaneState {
+        let state = Arc::new(Mutex::new(st));
+        let check = CwdCheck::new(&state, &Arc::default());
+        let names = names.iter().map(|name| name.to_path_buf()).collect();
+        let start = check.probed(&state.lock().unwrap(), names);
+        if start {
+            check.run();
+        }
+        Arc::into_inner(state).unwrap().into_inner().unwrap()
+    }
+
     #[test]
     fn probed_cwd_corrects_a_pane_whose_shell_never_reports_osc7() {
+        let gone = tempfile::tempdir().unwrap();
+        let went_to = tempfile::tempdir().unwrap();
         let mut st = test_state(true);
-        st.cwd = Some(PathBuf::from("/Users/alice"));
+        st.cwd = Some(gone.path().into());
         let (tx, rx) = mpsc::channel();
         st.subscriber = Some(controller(tx));
 
-        apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
+        let st = probe_cwd(st, &[went_to.path()]);
 
-        assert_eq!(st.cwd.as_deref(), Some(Path::new("/Users/alice/dev/tty7")));
-        assert!(
-            matches!(rx.try_recv(), Ok(DaemonMsg::Cwd(p)) if p == PathBuf::from("/Users/alice/dev/tty7"))
-        );
+        assert_eq!(st.cwd.as_deref(), Some(went_to.path()));
+        assert!(matches!(rx.try_recv(), Ok(DaemonMsg::Cwd(p)) if p == went_to.path()));
     }
 
     #[cfg(unix)]
@@ -8800,7 +8880,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         st.subscriber = Some(controller(tx));
 
-        apply_probed_cwd(&mut st, Some(real.canonicalize().unwrap()));
+        let st = probe_cwd(st, &[&real.canonicalize().unwrap()]);
 
         assert_eq!(st.cwd.as_deref(), Some(link.as_path()));
         assert!(rx.try_recv().is_err(), "same directory → nothing to tell");
@@ -8815,7 +8895,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         st.subscriber = Some(controller(tx));
 
-        apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
+        let st = probe_cwd(st, &[Path::new("/Users/alice/dev/tty7")]);
 
         assert_eq!(st.cwd.as_deref(), Some(Path::new("/Users/alice/dev/tty7")));
         assert!(rx.try_recv().is_err());
@@ -8833,7 +8913,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         st.subscriber = Some(controller(tx));
 
-        apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
+        let here = tempfile::tempdir().unwrap();
+        let st = probe_cwd(st, &[here.path()]);
 
         assert_eq!(st.cwd, None);
         assert!(rx.try_recv().is_err());
@@ -8846,7 +8927,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         st.subscriber = Some(controller(tx));
 
-        apply_probed_cwd(&mut st, None);
+        let st = probe_cwd(st, &[]);
 
         assert_eq!(st.cwd.as_deref(), Some(Path::new("/work")));
         assert!(rx.try_recv().is_err());
@@ -10800,6 +10881,8 @@ mod tests {
 
     #[test]
     fn reader_poll_applies_the_probed_cwd() {
+        let went_to = tempfile::tempdir().unwrap();
+        let probed = went_to.path().to_path_buf();
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
         {
@@ -10808,30 +10891,29 @@ mod tests {
             st.subscriber = Some(controller(sub_tx));
         }
 
+        let (output, mut shell) = std::io::pipe().unwrap();
+        shell.write_all(b"alice@host ~ % ").unwrap();
         let handle = DaemonPane::spawn_reader(
             state.clone(),
             Arc::new(AtomicBool::new(false)),
-            Box::new(std::io::Cursor::new(b"alice@host ~ % ".to_vec())),
+            Box::new(output),
             null_writer(),
             || false,
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
                 agent: Box::new(|| None),
-                cwd: Box::new(|| Some(PathBuf::from("/Users/alice/dev/tty7"))),
+                cwd: Box::new(move || Some(vec![probed.clone()])),
             },
             Arc::new(DeathReporter::new(|| {})),
         );
-        handle.join().unwrap();
 
-        assert_eq!(
-            state.lock().unwrap().cwd.as_deref(),
-            Some(Path::new("/Users/alice/dev/tty7"))
-        );
-        assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(_))));
-        assert!(
-            matches!(sub_rx.try_recv(), Ok(DaemonMsg::Cwd(p)) if p == PathBuf::from("/Users/alice/dev/tty7"))
-        );
+        let next = || sub_rx.recv_timeout(Duration::from_secs(20));
+        assert!(matches!(next(), Ok(DaemonMsg::Output(_))));
+        assert!(matches!(next(), Ok(DaemonMsg::Cwd(p)) if p == went_to.path()));
+        assert_eq!(state.lock().unwrap().cwd.as_deref(), Some(went_to.path()));
+        drop(shell);
+        handle.join().unwrap();
     }
 
     #[test]
@@ -11915,5 +11997,600 @@ mod tests {
             shell.wait().expect("its status").exit_code(),
             128 + libc::SIGKILL as u32
         );
+    }
+
+    /// A pane in a directory that does not answer, as on a mount whose server
+    /// is gone.
+    mod silent_directory {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        fn within(limit: Duration, met: impl Fn() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + limit;
+            while !met() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+
+        const AMPLE: Duration = Duration::from_secs(20);
+
+        /// The pane's shell calls the directory by a link to it, so that only
+        /// the filesystem can tell that it is still there. It goes on showing
+        /// its output, and saying what it is, while the filesystem is silent;
+        /// a move it made meanwhile is seen once the filesystem answers.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[test]
+        fn the_pane_goes_on_while_its_directory_is_silent() {
+            let tmp = tempfile::tempdir().unwrap();
+            let tmp = tmp.path().canonicalize().unwrap();
+            let link = tmp.join("link");
+            std::os::unix::fs::symlink(&tmp, &link).unwrap();
+            let go = tmp.join("go");
+            let script = format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done; \
+                 cd '{}' && printf '\\033]7;file://%s\\007' '{}'; \
+                 i=0; while :; do i=$((i+1)); echo line $i; sleep 0.02; done",
+                go.display(),
+                tmp.display(),
+                link.display(),
+            );
+            let pane = DaemonPane::spawn(
+                1,
+                Some(PathBuf::from("/")),
+                ws(80, 24),
+                Some(ShellSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script],
+                    args_are_tty7_defaults: false,
+                }),
+                None,
+                None,
+                None,
+                false,
+                || {},
+            )
+            .expect("spawn pane");
+            let silent = fs_calls::CALLS.stop(AMPLE).expect("no call is out");
+            std::fs::write(&go, "").unwrap();
+
+            // The reader has the lock now and then; only one who asks the
+            // filesystem under it has it for good.
+            let locked = || {
+                let deadline = std::time::Instant::now() + AMPLE;
+                loop {
+                    if let Ok(st) = pane.state.try_lock() {
+                        return Some(st);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let known = || locked().map(|st| (st.cwd.clone(), st.ring.appended));
+            let reported = within(AMPLE, || {
+                known().is_some_and(|(cwd, _)| cwd == Some(link.clone()))
+            });
+            // Long enough for the reader to have asked about it twice over.
+            std::thread::sleep(REMOTE_CONTEXT_POLL_INTERVAL * 2);
+            let before = known().map(|(_, appended)| appended);
+            let shown = within(AMPLE, || known().map(|(_, appended)| appended) > before);
+            let list = |cwd: Option<PathBuf>| {
+                locked()?.cwd = cwd;
+                let pane = pane.clone();
+                let (told, tell) = mpsc::channel();
+                std::thread::spawn(move || told.send(pane.info().cwd));
+                tell.recv_timeout(AMPLE).ok()?
+            };
+            let listed = list(Some(link.clone()));
+            // Nor does a list ask about a directory the system names.
+            let named = list(None);
+            drop(silent);
+            pane.kill();
+
+            assert!(reported, "the shell's own report did not get through");
+            assert!(before.is_some(), "the pane's state stayed locked");
+            assert!(shown, "no output while the directory is silent");
+            assert_eq!(listed, Some(link));
+            assert_eq!(named, Some(tmp));
+        }
+
+        /// A handoff has to know of every such call made for a pane, so none
+        /// begins while they are stopped.
+        #[cfg(unix)]
+        #[test]
+        fn what_asks_the_filesystem_for_a_pane_is_counted() {
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let image = a.path().join("image");
+            std::fs::write(&image, [0u8; 4]).unwrap();
+            let transfer = {
+                use base64::Engine as _;
+                let name = base64::engine::general_purpose::STANDARD
+                    .encode(image.to_str().unwrap().as_bytes());
+                format!("\x1b_Ga=T,t=f,f=32,s=1,v=1;{name}\x1b\\")
+            };
+            let hook = [CodexCandidate {
+                pane: 1,
+                runs_codex: true,
+                cwd: Some(a.path().into()),
+                session: None,
+                broken: false,
+            }];
+            let elsewhere = b.path().to_path_buf();
+            let new = a.path().to_path_buf();
+            let silent = fs_calls::CALLS
+                .stop(Duration::ZERO)
+                .expect("no call is out");
+
+            let shown = std::thread::spawn(move || {
+                let mut frames = Vec::new();
+                lift_out_of_band(
+                    transfer.as_bytes(),
+                    &mut ClipboardSniffer::default(),
+                    &mut GraphicsSniffer::new_local(true),
+                    false,
+                    &null_writer(),
+                    &mut frames,
+                );
+                frames.len()
+            });
+            let found = std::thread::spawn(move || {
+                codex_report_target(&hook, 1, None, Some(&elsewhere), false)
+            });
+            let began = std::thread::spawn({
+                let new = new.clone();
+                move || initial_working_directory(Some(new))
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let asked = [
+                shown.is_finished(),
+                found.is_finished(),
+                began.is_finished(),
+            ];
+            drop(silent);
+
+            assert_eq!(shown.join().unwrap(), 1, "the image is shown");
+            assert_eq!(found.join().unwrap(), Some(1));
+            assert_eq!(began.join().unwrap(), Some(new));
+            assert_eq!(asked, [false; 3], "asked while calls are stopped");
+        }
+
+        /// Finding a new pane's program and starting it is one call, out until
+        /// the program runs.
+        #[cfg(unix)]
+        #[test]
+        fn starting_a_pane_is_counted_until_its_program_runs() {
+            let shell = |program: &str| ShellSpec {
+                program: program.into(),
+                args: Vec::new(),
+                args_are_tty7_defaults: false,
+            };
+            let started =
+                build_spawn_config(1, Some(PathBuf::from("/")), Some(shell("/bin/sh")), None)
+                    .expect("a shell to start");
+            let out = fs_calls::CALLS.stop(Duration::ZERO).err();
+            assert_eq!(out, Some(vec![PathBuf::from("/bin/sh")]));
+            drop(started);
+            assert!(fs_calls::CALLS.stop(Duration::ZERO).is_ok());
+
+            let nowhere = "/nowhere/sh";
+            let refused = build_spawn_config(1, Some("/".into()), Some(shell(nowhere)), None);
+            assert!(refused.is_err());
+            let looked = fs_calls::CALLS.begun(Path::new(nowhere));
+            assert_eq!(looked, 1, "looked for first");
+        }
+
+        /// The directory a handoff is refused for is the one that does not
+        /// answer, not the one it is compared with.
+        #[cfg(unix)]
+        #[test]
+        fn each_directory_asked_about_is_the_one_named() {
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let named = Mutex::new(Vec::new());
+            let name_it = || {
+                let out = fs_calls::CALLS.stop(Duration::ZERO).err();
+                named.lock().unwrap().extend(out.expect("a call is out"));
+                true
+            };
+            assert_eq!(same_dir_while(a.path(), b.path(), &name_it), Some(false));
+            assert_eq!(*named.lock().unwrap(), [a.path(), b.path()]);
+        }
+
+        /// Whether a directory is there is asked like the rest, and not at all
+        /// if the pane was closed while the calls were stopped.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_directory_is_not_looked_for_once_nobody_wants_to_know() {
+            let tmp = tempfile::tempdir().unwrap();
+            let names = [tmp.path().to_path_buf()];
+            let look = |closed: bool| {
+                let silent = fs_calls::CALLS.stop(AMPLE).expect("no call is out");
+                let wanted = AtomicBool::new(true);
+                let (answer, waited) = std::thread::scope(|scope| {
+                    let looked = scope.spawn(|| {
+                        cwd_check::moved_to(None, &names, &|| wanted.load(Ordering::SeqCst))
+                    });
+                    std::thread::sleep(Duration::from_millis(100));
+                    let waited = !looked.is_finished();
+                    wanted.store(!closed, Ordering::SeqCst);
+                    drop(silent);
+                    (looked.join().unwrap(), waited)
+                });
+                assert!(waited, "asked while calls are stopped");
+                answer
+            };
+            assert_eq!(look(false).as_ref(), Some(&names[0]));
+            assert_eq!(look(true), None);
+        }
+
+        /// No question is taken up for a pane that is closed, that has ended or
+        /// that is gone: it could keep a handoff from going ahead for good.
+        #[test]
+        fn nothing_is_asked_for_a_pane_that_is_over() {
+            type End = fn(&mut Option<Arc<Mutex<PaneState>>>, &AtomicBool);
+            let ends: [End; 3] = [
+                |_, shutting_down| shutting_down.store(true, Ordering::SeqCst),
+                |state, _| state.as_ref().unwrap().lock().unwrap().alive = false,
+                |state, _| *state = None,
+            ];
+            for end in ends {
+                let mut state = Some(Arc::new(Mutex::new(test_state(true))));
+                let shutting_down = Arc::new(AtomicBool::new(false));
+                let asked = Arc::new(AtomicUsize::new(0));
+                let (answer, answers) = mpsc::channel::<()>();
+                let answers = Mutex::new(answers);
+                let check = CwdCheck::looking_with(
+                    state.as_ref().unwrap(),
+                    &shutting_down,
+                    Box::new({
+                        let asked = asked.clone();
+                        move |_, _, _| {
+                            asked.fetch_add(1, Ordering::SeqCst);
+                            let _ = answers.lock().unwrap().recv();
+                            None
+                        }
+                    }),
+                );
+                let probe = |name: &str| {
+                    let st = state.as_ref().unwrap().lock().unwrap();
+                    check.probed(&st, vec![name.into()])
+                };
+                assert!(probe("/one"));
+                check.start();
+                assert!(within(AMPLE, || asked.load(Ordering::SeqCst) == 1));
+                assert!(!probe("/two"));
+                end(&mut state, &shutting_down);
+                drop(answer);
+                assert!(within(AMPLE, || Arc::strong_count(&check) == 1));
+                assert_eq!(asked.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        /// A directory that was deleted is not one a pane can be listed under.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_deleted_directory_is_not_where_a_pane_is() {
+            assert!(names_a_deleted_directory(Path::new("/tmp/x (deleted)")));
+            assert!(!names_a_deleted_directory(Path::new("/tmp/x")));
+
+            let tmp = tempfile::tempdir().unwrap();
+            let gone = tmp.path().join("gone");
+            std::fs::create_dir(&gone).unwrap();
+            let mut child = std::process::Command::new("sleep")
+                .arg("600")
+                .current_dir(&gone)
+                .spawn()
+                .unwrap();
+            std::fs::remove_dir(&gone).unwrap();
+            let name = std::fs::read_link(format!("/proc/{}/cwd", child.id()));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(names_a_deleted_directory(&name.unwrap()));
+        }
+
+        /// One thread at most waits for an answer, however often the reader
+        /// asks, and an answer that comes after the pane has been seen
+        /// somewhere else changes nothing.
+        #[test]
+        fn one_thread_waits_and_a_late_answer_is_dropped() {
+            let mut st = test_state(true);
+            st.cwd = Some(PathBuf::from("/reported"));
+            let state = Arc::new(Mutex::new(st));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let (answer, answers) = mpsc::channel::<()>();
+            let answers = Mutex::new(answers);
+            let check = CwdCheck::looking_with(
+                &state,
+                &Arc::default(),
+                Box::new({
+                    let asked = asked.clone();
+                    move |_, names, _| {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        answers.lock().unwrap().recv().unwrap();
+                        Some(names[0].clone())
+                    }
+                }),
+            );
+            let probe = |name: &str| check.probed(&state.lock().unwrap(), vec![name.into()]);
+            let cwd = || state.lock().unwrap().cwd.clone().unwrap();
+
+            assert!(probe("/silent"));
+            check.start();
+            assert!(within(AMPLE, || asked.load(Ordering::SeqCst) == 1));
+            // One is waited for already, and nobody is to be told to start.
+            assert!(!probe("/silent"));
+            // Back where the shell said it was: nothing to ask any more.
+            assert!(!probe("/reported"));
+            answer.send(()).unwrap();
+            assert!(within(AMPLE, || Arc::strong_count(&check) == 1));
+            assert_eq!(cwd(), Path::new("/reported"), "a late answer was taken");
+
+            // The thread is gone, and the next question gets one of its own. It
+            // is answered though the reader looks again and sees the same.
+            assert!(probe("/elsewhere"));
+            check.start();
+            assert!(within(AMPLE, || asked.load(Ordering::SeqCst) == 2));
+            assert!(!probe("/elsewhere"));
+            answer.send(()).unwrap();
+            assert!(within(AMPLE, || cwd() == Path::new("/elsewhere")));
+            assert!(within(AMPLE, || Arc::strong_count(&check) == 1));
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+        }
+
+        /// What the pane itself says while the filesystem is asked stands,
+        /// though it be what was known before.
+        #[test]
+        fn a_report_made_meanwhile_stands() {
+            let report = |st: &mut PaneState, cwd: &str| {
+                let cwd = Some(cwd.into());
+                apply_signals(
+                    st,
+                    SniffSignals {
+                        cwd,
+                        ..Default::default()
+                    },
+                );
+            };
+            let left_for = |st: &mut PaneState| {
+                let far = RemoteContext {
+                    kind: RemoteKind::Ssh,
+                    argv: Vec::new(),
+                    target: "far".into(),
+                };
+                apply_remote_context(st, Some(far));
+            };
+            type Said<'a> = &'a (dyn Fn(&mut PaneState) + Sync);
+            let cases: [(Option<&str>, Said, Option<&str>); 3] = [
+                (
+                    Some("/old"),
+                    &|st| report(st, "/reported"),
+                    Some("/reported"),
+                ),
+                (Some("/old"), &|st| report(st, "/old"), Some("/old")),
+                (None, &left_for, None),
+            ];
+            for (known, said, stands) in cases {
+                let mut st = test_state(true);
+                st.cwd = known.map(PathBuf::from);
+                let state = Arc::new(Mutex::new(st));
+                let (asked, is_asked) = mpsc::channel::<()>();
+                let (answer, answers) = mpsc::channel::<()>();
+                let answers = Mutex::new(answers);
+                let check = CwdCheck::looking_with(
+                    &state,
+                    &Arc::default(),
+                    Box::new(move |_, names, _| {
+                        asked.send(()).unwrap();
+                        answers.lock().unwrap().recv().unwrap();
+                        Some(names[0].clone())
+                    }),
+                );
+                assert!(check.probed(&state.lock().unwrap(), vec!["/probed".into()]));
+                std::thread::scope(|scope| {
+                    scope.spawn(|| check.run());
+                    is_asked.recv().unwrap();
+                    said(&mut state.lock().unwrap());
+                    answer.send(()).unwrap();
+                });
+                assert_eq!(state.lock().unwrap().cwd.as_deref(), stands.map(Path::new));
+            }
+        }
+    }
+
+    /// Several threads write one pane into the machine tree. Each test keeps
+    /// one of them waiting right before it writes.
+    mod written_by_several {
+        use super::*;
+        use crate::core::machine::{
+            MACHINE_FILE, MachineStore, OBSERVE_SLOT, PaneRecord, PaneSeed, observe_pane,
+            publish_observations, withdraw_observations,
+        };
+
+        const PANE: u64 = 91_703;
+
+        /// A tree with [`PANE`] in it, which the panes are written into until
+        /// this is dropped.
+        struct Tree {
+            store: Arc<MachineStore>,
+            _dir: tempfile::TempDir,
+            _slot: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Tree {
+            fn new() -> Self {
+                let slot = OBSERVE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+                let dir = tempfile::tempdir().unwrap();
+                let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+                let ws = store.workspace_create(None, None, None).unwrap();
+                store
+                    .tab_create(ws.id, None, PaneSeed::bare(PANE), None, None)
+                    .unwrap();
+                publish_observations(&store);
+                Self {
+                    store,
+                    _dir: dir,
+                    _slot: slot,
+                }
+            }
+
+            fn record(&self) -> PaneRecord {
+                self.store.pane(PANE).unwrap()
+            }
+        }
+
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                withdraw_observations();
+            }
+        }
+
+        fn state(cwd: &str) -> Arc<Mutex<PaneState>> {
+            let mut st = test_state(true);
+            st.id = PANE;
+            st.cwd = Some(cwd.into());
+            Arc::new(Mutex::new(st))
+        }
+
+        fn await_state(state: &Mutex<PaneState>, met: impl Fn(&PaneState) -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !met(&state.lock().unwrap()) {
+                assert!(std::time::Instant::now() < deadline, "never came to that");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// A pane whose shell ended is not brought back to life by one who saw
+        /// it running just before.
+        #[test]
+        fn an_ended_pane_stays_ended() {
+            for shutting_down in [false, true] {
+                let tree = Tree::new();
+                let state = state("/");
+                publish_facts(&state);
+                assert!(tree.record().live);
+
+                let (writes, writing) = mpsc::channel::<()>();
+                let (go, gone) = mpsc::channel::<()>();
+                let state = &state;
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        publishing(state, |pane, _, alive| {
+                            writes.send(()).unwrap();
+                            gone.recv().unwrap();
+                            observe_pane(pane, |p| p.live = alive);
+                        });
+                    });
+                    writing.recv().unwrap();
+                    scope.spawn(|| {
+                        DeathReporter::new(|| {}).report(state, &AtomicBool::new(shutting_down));
+                    });
+                    await_state(state, |st| !st.alive);
+                    // For a report that waits for nobody to be there first.
+                    std::thread::sleep(Duration::from_millis(100));
+                    go.send(()).unwrap();
+                });
+                assert!(!tree.record().live, "shutting down: {shutting_down}");
+            }
+        }
+
+        /// The thread that looked at the directory comes last, after the pane
+        /// got a title and ended.
+        #[test]
+        fn a_new_directory_takes_nothing_newer_back() {
+            let tree = Tree::new();
+            let state = state("/old");
+            publish_facts(&state);
+            let check = CwdCheck::looking_with(
+                &state,
+                &Arc::default(),
+                Box::new(|_, names, _| Some(names[0].clone())),
+            );
+            assert!(check.probed(&state.lock().unwrap(), vec!["/new".into()]));
+            let turn = state.lock().unwrap().publishing.clone();
+            std::thread::scope(|scope| {
+                let turn = turn.lock().unwrap();
+                scope.spawn(|| check.run());
+                await_state(&state, |st| st.cwd.as_deref() == Some(Path::new("/new")));
+                {
+                    let mut st = state.lock().unwrap();
+                    st.osc_title = Some("newer".into());
+                    st.alive = false;
+                }
+                observe_pane(PANE, |p| {
+                    p.osc_title = Some("newer".into());
+                    p.live = false;
+                });
+                drop(turn);
+            });
+            let record = tree.record();
+            assert_eq!(record.cwd.as_deref(), Some("/new"));
+            assert_eq!(record.osc_title.as_deref(), Some("newer"));
+            assert!(!record.live);
+        }
+
+        /// The reader comes last, after the directory was found to be another;
+        /// and so does one who takes the pane into the tree.
+        #[cfg(unix)]
+        #[test]
+        fn a_new_title_takes_no_older_directory_back() {
+            let tree = Tree::new();
+            let pane = DaemonPane::spawn(
+                PANE,
+                Some(PathBuf::from("/")),
+                ws(80, 24),
+                Some(ShellSpec {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "stty -echo; read x; printf '\\033]2;titled\\007'; read x".into(),
+                    ],
+                    args_are_tty7_defaults: false,
+                }),
+                None,
+                None,
+                None,
+                false,
+                || {},
+            )
+            .expect("spawn pane");
+            let turn = pane.state.lock().unwrap().publishing.clone();
+            let find = |dir: &str| {
+                pane.state.lock().unwrap().cwd = Some(dir.into());
+                observe_pane(PANE, |p| p.cwd = Some(dir.into()));
+            };
+
+            let held = turn.lock().unwrap();
+            pane.write_input(
+                b"
+",
+            )
+            .unwrap();
+            await_state(&pane.state, |st| st.osc_title.is_some());
+            find("/found");
+            drop(held);
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while tree.record().osc_title.is_none() {
+                assert!(std::time::Instant::now() < deadline, "never written");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(tree.record().cwd.as_deref(), Some("/found"));
+
+            let held = turn.lock().unwrap();
+            observe_pane(PANE, |p| p.cwd = Some("/seeded".into()));
+            std::thread::scope(|scope| {
+                scope.spawn(|| pane.publish_registered());
+                std::thread::sleep(Duration::from_millis(100));
+                let early = tree.record().cwd;
+                find("/found/later");
+                drop(held);
+                assert_eq!(early.as_deref(), Some("/seeded"), "written out of turn");
+            });
+            assert_eq!(tree.record().cwd.as_deref(), Some("/found/later"));
+            pane.kill();
+        }
     }
 }
