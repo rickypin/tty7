@@ -14446,7 +14446,9 @@ mod missing_jump_gpui_tests {
         let (app, mut vcx, _, bastion, _stream) = window_on_web(cx);
         let _shell = app.update_in(&mut vcx, |app, window, cx| {
             // The one login that asks the keychain, once.
-            cx.global_mut::<Config>().ssh_profiles[0].auth = AuthMode::Password;
+            let web = &mut cx.global_mut::<Config>().ssh_profiles[0];
+            web.auth = AuthMode::Password;
+            web.user = crate::core::keychain::another_user();
             let (shell, stream) = crate::terminal::view::quiet_test_pane(2, window, cx);
             let web = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
             let shell = Pane::leaf(PaneSlot::Ready(shell));

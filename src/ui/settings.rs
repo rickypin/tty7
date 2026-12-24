@@ -1407,6 +1407,13 @@ fn ssh_row_matches(p: &SshProfile, query: &str) -> bool {
     hit(&p.name) || hit(&p.host) || hit(&p.user) || hit(&p.port.to_string())
 }
 
+/// The login a profile's password is saved for. By the user it logs in as, as
+/// the keychain has it: left blank, that is this machine's.
+fn password_endpoint(profile: &SshProfile) -> (String, &str, u16) {
+    let user = crate::core::ssh_profile::login_user(&profile.user);
+    (user, &profile.host, profile.port)
+}
+
 /// How many *other* profiles reach the same `user@host:port` as this one.
 ///
 /// The keychain is keyed by the endpoint, not by the profile, so two hosts that
@@ -1422,9 +1429,7 @@ fn profiles_sharing_endpoint(cfg: &Config, id: Uuid) -> usize {
     };
     cfg.ssh_profiles
         .iter()
-        .filter(|p| {
-            p.id != id && (&p.user, &p.host, p.port) == (&profile.user, &profile.host, profile.port)
-        })
+        .filter(|p| p.id != id && password_endpoint(p) == password_endpoint(profile))
         .count()
 }
 
@@ -2673,10 +2678,11 @@ impl Tty7App {
         let typed = form.password.read(cx).value().to_string();
         let typed_passphrase = form.passphrase.read(cx).value().to_string();
         let (old_user, old_host, old_port) = form.loaded_endpoint.clone();
+        let old_user = crate::core::ssh_profile::login_user(&old_user);
         let was = form.loaded_password.clone();
         let was_passphrase = form.loaded_passphrase.clone();
-        let moved = (old_user.as_str(), old_host.as_str(), old_port)
-            != (profile.user.as_str(), profile.host.as_str(), profile.port);
+        let (user, host, port) = password_endpoint(profile);
+        let moved = (old_user.as_str(), old_host.as_str(), old_port) != (user.as_str(), host, port);
 
         let mut failures: Vec<String> = Vec::new();
         let endpoint = |u: &str, h: &str, p: u16| format!("{u}@{h}:{p}");
@@ -2684,10 +2690,14 @@ impl Tty7App {
 
         // The entry the form read from, once it is no longer the entry the
         // form would write to. Left alone when another profile still dials the
-        // same address — the keychain accounts by endpoint, not by profile.
+        // address this one moved away from — the keychain accounts by endpoint,
+        // not by profile. A field cleared in place is the user forgetting that
+        // login's password, whichever of its hosts they do it in, the same as
+        // typing a new one there changes it for all of them.
         let stranded = plan.drop_old && !old_host.trim().is_empty();
         if stranded
-            && !self.endpoint_still_in_use(&old_user, &old_host, old_port, profile.id, cx)
+            && (!moved
+                || !self.endpoint_still_in_use(&old_user, &old_host, old_port, profile.id, cx))
             && let Err(e) = OsCredentialStore.delete_password(&old_user, &old_host, old_port)
         {
             failures.push(t_fmt(
@@ -2699,17 +2709,13 @@ impl Tty7App {
             ));
         }
         if plan.store
-            && !profile.host.trim().is_empty()
-            && let Err(e) =
-                OsCredentialStore.set_password(&profile.user, &profile.host, profile.port, &typed)
+            && !host.trim().is_empty()
+            && let Err(e) = OsCredentialStore.set_password(&user, host, port, &typed)
         {
             failures.push(t_fmt(
                 L10nKey::SettingsCouldntSavePassword,
                 &[
-                    (
-                        "endpoint",
-                        &endpoint(&profile.user, &profile.host, profile.port),
-                    ),
+                    ("endpoint", &endpoint(&user, host, port)),
                     ("error", &e.to_string()),
                 ],
             ));
@@ -2790,7 +2796,7 @@ impl Tty7App {
         cx.global::<Config>()
             .ssh_profiles
             .iter()
-            .any(|p| p.id != except && p.user == user && p.host == host && p.port == port)
+            .any(|p| p.id != except && password_endpoint(p) == (user.to_string(), host, port))
     }
 
     /// Whether the SSH profile form on screen holds edits that were never
@@ -4769,5 +4775,219 @@ mod gpui_tests {
         });
         assert!(prompt_editor);
         assert!(tab_completion, "the completion menu comes back with it");
+    }
+}
+
+/// The passwords and passphrases of saved hosts, through the ways the app has
+/// of saving, using and letting go of them.
+#[cfg(test)]
+mod host_secrets_tests {
+    use super::*;
+    use crate::core::keychain::SERVICE_PASSWORD;
+    use crate::core::ssh_profile::login_user;
+    use crate::daemon::protocol::{AuthPromptKind, AuthResponse};
+    use crate::ui::app::test_window::harness;
+    use crate::ui::remote_connect::PendingAuth;
+    use crate::ui::ssh_prompt::PromptEndpoint;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn host(name: &str, user: &str) -> SshProfile {
+        let mut profile = SshProfile::new(name);
+        profile.host = "build.example.com".into();
+        profile.user = user.into();
+        profile.auth = AuthMode::Password;
+        profile
+    }
+
+    fn window_with(
+        profiles: &[SshProfile],
+        cx: &mut TestAppContext,
+    ) -> (Entity<Tty7App>, VisualTestContext) {
+        let me = login_user("");
+        assert!(!me.is_empty(), "the environment names this machine's user");
+        let (app, mut vcx) = harness(cx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = profiles.to_vec();
+            app.open_settings_section(SettingsSection::Ssh, window, cx);
+        });
+        (app, vcx)
+    }
+
+    /// The password the next connection to `profile` is made with.
+    fn dialled_with(
+        profile: &SshProfile,
+        app: &Entity<Tty7App>,
+        vcx: &VisualTestContext,
+    ) -> Option<String> {
+        app.read_with(vcx, |app, cx| {
+            app.native_ssh_spec_for_profile(profile, cx)
+                .expect("nothing is in the way of it")
+                .password
+        })
+    }
+
+    /// The daemon asks for the password of `profile`, and gets `typed`.
+    /// `turned_down`: the connection was made with a saved one, in vain.
+    fn answer_the_sheet(
+        profile: &SshProfile,
+        typed: &str,
+        turned_down: bool,
+        remember: bool,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) {
+        let user = login_user(&profile.user);
+        let question = AuthPromptKind::Password {
+            user: user.clone(),
+            host: profile.host.clone(),
+        };
+        let (mut pending, rx, _asker) = PendingAuth::for_test(HostId(7), question);
+        pending.auto_supplied_password = turned_down;
+        pending.endpoint = Some(PromptEndpoint {
+            user,
+            host: profile.host.clone(),
+            port: profile.port,
+        });
+        app.update_in(vcx, |app, window, cx| {
+            app.raise_routed_auth(pending, window, cx);
+            if remember {
+                app.toggle_ssh_remember(cx);
+            }
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input(typed);
+        app.update_in(vcx, |app, window, cx| app.submit_ssh_prompt(window, cx));
+        vcx.run_until_parked();
+        assert_eq!(rx.try_recv(), Ok(AuthResponse::Secret(typed.into())));
+    }
+
+    /// Open `profile` in the editor, set one field and save. Returns what the
+    /// field had in it.
+    fn edit(
+        profile: &SshProfile,
+        field: fn(&SshProfileForm) -> &Entity<InputState>,
+        text: &str,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> String {
+        let was = app.update_in(vcx, |app, window, cx| {
+            app.ssh_form_load(profile, window, cx);
+            let form = app.active_settings().unwrap().ssh_form.as_ref().unwrap();
+            let field = field(form).clone();
+            let was = field.read(cx).value().to_string();
+            field.update(cx, |input, cx| {
+                input.set_value(text.to_string(), window, cx)
+            });
+            app.save_editing_profile(window, cx).expect("it is saved");
+            app.cancel_ssh_form(cx);
+            was
+        });
+        vcx.run_until_parked();
+        was
+    }
+
+    #[gpui::test]
+    fn a_password_remembered_at_the_prompt_is_used_with_no_user_in_the_host(
+        cx: &mut TestAppContext,
+    ) {
+        let web = host("web", "");
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        assert_eq!(dialled_with(&web, &app, &vcx), None);
+        answer_the_sheet(&web, "hunter2", false, true, &app, &mut vcx);
+        assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("hunter2"));
+
+        // And it is what the host's editor shows, and lets go of.
+        let shown = edit(&web, |form| &form.password, "", &app, &mut vcx);
+        assert_eq!(shown, "hunter2");
+        assert_eq!(dialled_with(&web, &app, &vcx), None);
+    }
+
+    /// A wrong one, saved in the editor by this version or an earlier one, is
+    /// gone once the user has answered the prompt it led to.
+    #[gpui::test]
+    fn a_password_saved_wrong_in_the_editor_is_forgotten_at_the_prompt(cx: &mut TestAppContext) {
+        let web = host("web", "");
+        let (app, mut vcx) = window_with(&[web.clone()], cx);
+        for remember in [false, true] {
+            for earlier in [false, true] {
+                if earlier {
+                    let account = "@build.example.com:22";
+                    OsCredentialStore
+                        .set(SERVICE_PASSWORD, account, "wrong")
+                        .unwrap();
+                } else {
+                    edit(&web, |form| &form.password, "wrong", &app, &mut vcx);
+                }
+                assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("wrong"));
+                answer_the_sheet(&web, "right", true, remember, &app, &mut vcx);
+                let left = dialled_with(&web, &app, &vcx);
+                assert_eq!(left.as_deref(), remember.then_some("right"), "{earlier}");
+                OsCredentialStore
+                    .delete_password("", &web.host, web.port)
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The one way to forget a password without the server turning it down, so
+    /// it does also when another host has the same login: each of them edits
+    /// what they share.
+    #[gpui::test]
+    fn a_password_cleared_in_the_editor_is_forgotten_for_all_its_hosts(cx: &mut TestAppContext) {
+        let (web, spare) = (host("web", ""), host("spare", &login_user("")));
+        let (app, mut vcx) = window_with(&[web.clone(), spare.clone()], cx);
+        for (edited, other) in [(&web, &spare), (&spare, &web)] {
+            for account in [
+                "@build.example.com:22",
+                &format!("{}@build.example.com:22", spare.user),
+            ] {
+                OsCredentialStore
+                    .set(SERVICE_PASSWORD, account, "hunter2")
+                    .unwrap();
+                let shown = edit(edited, |form| &form.password, "", &app, &mut vcx);
+                assert_eq!(shown, "hunter2", "{account}");
+                assert_eq!(dialled_with(edited, &app, &vcx), None, "{account}");
+                assert_eq!(dialled_with(other, &app, &vcx), None, "{account}");
+            }
+        }
+    }
+
+    /// Writing out the name a host logs in as anyway changes nothing about its
+    /// password, and another host with the same login still has it afterwards.
+    #[gpui::test]
+    fn two_ways_to_write_one_login_are_one_password(cx: &mut TestAppContext) {
+        let me = login_user("");
+        let (web, spare, third) = (host("web", ""), host("spare", ""), host("third", &me));
+        let (app, mut vcx) = window_with(&[web.clone(), spare.clone(), third.clone()], cx);
+        answer_the_sheet(&web, "hunter2", false, true, &app, &mut vcx);
+
+        edit(&web, |form| &form.user, &me, &app, &mut vcx);
+        let web = saved_host(web.id, &app, &vcx);
+        assert_eq!(web.user, me);
+        assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("hunter2"));
+
+        edit(&web, |form| &form.host, "new.example.com", &app, &mut vcx);
+        let web = saved_host(web.id, &app, &vcx);
+        assert_eq!(dialled_with(&web, &app, &vcx).as_deref(), Some("hunter2"));
+        assert_eq!(
+            dialled_with(&spare, &app, &vcx).as_deref(),
+            Some("hunter2"),
+            "it was spare's password as well"
+        );
+
+        edit(&spare, |form| &form.host, "other.example.com", &app, &mut vcx);
+        assert_eq!(
+            dialled_with(&third, &app, &vcx).as_deref(),
+            Some("hunter2"),
+            "and third's, which has the name written out"
+        );
+    }
+
+    fn saved_host(id: Uuid, app: &Entity<Tty7App>, vcx: &VisualTestContext) -> SshProfile {
+        app.read_with(vcx, |_, cx| {
+            let saved = &cx.global::<Config>().ssh_profiles;
+            saved.iter().find(|p| p.id == id).cloned()
+        })
+        .expect("it is saved")
     }
 }

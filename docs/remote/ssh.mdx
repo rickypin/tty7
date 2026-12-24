@@ -94,8 +94,10 @@ address — so the host that lands is the one you were already on.
 Saved hosts are kept in `servers.json`, beside `config.json` rather than in
 it, so a `config.json` you sync between machines does not carry them.
 Passwords and key passphrases go in the **OS keychain**, never in either file
-and never on disk in plain text. **Forget Password** in a
-profile's menu removes the stored one.
+and never on disk in plain text. A password is saved for a login — user, host
+and port — so hosts that have those in common share it, and a blank **User**
+counts as the name it logs in as. To remove a stored password, clear
+**Password** in the host's form and save.
 
 Deleting a profile drops its keychain credentials and forgets the remote
 workspace entries that connected through it — the confirmation counts them
