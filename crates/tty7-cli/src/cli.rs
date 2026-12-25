@@ -934,13 +934,21 @@ pub enum WsCmd {
         ws: String,
     },
 
-    #[command(about = "Become the workspace's controlling client")]
+    // Hidden and refused. They stay for the scripts that still call them,
+    // which are better told why than given a usage error.
+    #[command(
+        hide = true,
+        about = "Refused: a command cannot hold a workspace; open it in a tty7 window"
+    )]
     Attach {
         #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
     },
 
-    #[command(about = "Let go without interrupting anything")]
+    #[command(
+        hide = true,
+        about = "Refused: only the client that has a workspace can let go of it"
+    )]
     Detach {
         #[arg(value_name = "WORKSPACE", value_parser = given)]
         ws: String,
@@ -1391,6 +1399,18 @@ mod tests {
             parse(&["tty7", "ws", "detach", "api"]).command,
             Some(Command::Ws(WsCmd::Detach { ws })) if ws == "api"
         ));
+    }
+
+    #[test]
+    fn the_help_for_ws_does_not_offer_what_it_refuses() {
+        use clap::CommandFactory as _;
+        let mut cli = Cli::command();
+        let ws = cli.find_subcommand_mut("ws").expect("the ws verbs");
+        let help = ws.render_long_help().to_string();
+        assert!(help.contains("rename"), "{help}");
+        for verb in ["attach", "detach"] {
+            assert!(!help.contains(verb), "{help}");
+        }
     }
 
     #[test]

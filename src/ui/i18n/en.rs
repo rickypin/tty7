@@ -407,8 +407,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{path} names no hosts to import — only wildcard or Match rules."
         }
         L10nKey::SettingsImportSummary => {
-            "{count} hosts added — {updated} updated, {unchanged} already current"
+            "{count} hosts added — {updated} updated, {unchanged} unchanged"
         }
+        L10nKey::SettingsImportChanged => "Changed to match the file: {hosts}",
+        L10nKey::SettingsImportKept => "Not changed, though the file differs: {hosts}",
         L10nKey::SettingsImportIgnored => {
             "{count} options have no setting in tty7 and were left in the file: {options}"
         }
@@ -2736,13 +2738,13 @@ pub fn translate_variant_en(key: L10nKey, branch: &'static str) -> Option<&'stat
         (L10nKey::SettingsAliasesLinked, "one") => "1 alias linked.",
         (L10nKey::SettingsAliasesLinked, "other") => "{count} aliases linked.",
         (L10nKey::SettingsImportSummary, "zero") => {
-            "Nothing new — {updated} updated, {unchanged} already current"
+            "Nothing new — {updated} updated, {unchanged} unchanged"
         }
         (L10nKey::SettingsImportSummary, "one") => {
-            "1 host added — {updated} updated, {unchanged} already current"
+            "1 host added — {updated} updated, {unchanged} unchanged"
         }
         (L10nKey::SettingsImportSummary, "other") => {
-            "{count} hosts added — {updated} updated, {unchanged} already current"
+            "{count} hosts added — {updated} updated, {unchanged} unchanged"
         }
         (L10nKey::SettingsImportIgnored, "zero") => "Every option in the file has a tty7 setting.",
         (L10nKey::SettingsImportIgnored, "one") => {

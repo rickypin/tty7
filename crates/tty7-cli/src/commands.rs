@@ -12,7 +12,7 @@ use tty7_core::daemon::control::{
 };
 use tty7_core::daemon::protocol::{PROTOCOL_VERSION, PaneProcs};
 
-use crate::address::{self, Context, WorkspaceAddress};
+use crate::address::{self, Context};
 use crate::backend::{Backend, RunSpec};
 use crate::cli::{
     CaptureArgs, Cli, Command, ExecArgs, MachineCmd, PaneCmd, RunArgs, SendArgs, ServerCmd,
@@ -164,10 +164,21 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
              workspace-stop request; it arrives with the multi-subscriber slice"
         ),
         Some(Command::Ws(WsCmd::Rm { ws })) => ws_rm(&ws, backend),
-        Some(Command::Ws(WsCmd::Attach { ws })) => {
-            ws_attach(address::parse_workspace(&ws), backend)
-        }
-        Some(Command::Ws(WsCmd::Detach { ws })) => ws_detach(&ws, backend),
+        // A workspace is held over a connection, and ours ends with the
+        // command: an attach would only take the workspace from its window,
+        // and a detach would find nothing of ours to let go of.
+        Some(Command::Ws(WsCmd::Attach { .. })) => bail!(
+            "`tty7 ws attach` is refused and nothing was changed: a command cannot hold a \
+             workspace, it would only take it from the window that has it and let go of it \
+             again as it ends — to show a workspace, open it from the switcher in a tty7 \
+             window; `send`, `capture` and `exec` reach its panes without that"
+        ),
+        Some(Command::Ws(WsCmd::Detach { .. })) => bail!(
+            "`tty7 ws detach` is refused and nothing was changed: only the client that has a \
+             workspace, usually a tty7 window, can let go of it, and a command never has one — \
+             `{} ls` shows which host has it, if any",
+            ctx.tty7()
+        ),
         Some(Command::New { path, open }) => new_workspace(path, open, ctx, backend),
         Some(Command::Run(args)) => run(args, ctx, backend),
         Some(Command::Split(args)) | Some(Command::Pane(PaneCmd::Split(args))) => {
@@ -457,31 +468,6 @@ fn ws_rm(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
     let reply = backend.control(ControlRequest::WorkspaceRemove { workspace: id })?;
     hang_up_removed_panes("WorkspaceRemove", reply, backend)?;
     report("", json!({ "removed": id.to_string() }))
-}
-
-fn ws_attach(addr: WorkspaceAddress, backend: &mut dyn Backend) -> Result<Outcome> {
-    let machine = fetch_machine(backend)?;
-    let id = resolve::workspace(&machine, &addr)?.id;
-    match backend.control(ControlRequest::WorkspaceAttach { id: id.to_string() })? {
-        ReplyOk::Attached { took_over_from } => {
-            let human = took_over_from
-                .as_ref()
-                .map(|host| format!("took over from {host}"))
-                .unwrap_or_default();
-            report(
-                human,
-                json!({ "attached": id.to_string(), "took_over_from": took_over_from }),
-            )
-        }
-        other => bail!("the server answered WorkspaceAttach with {other:?}"),
-    }
-}
-
-fn ws_detach(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
-    let machine = fetch_machine(backend)?;
-    let id = resolve::workspace(&machine, &address::parse_workspace(ws))?.id;
-    backend.control(ControlRequest::WorkspaceDetach { id: id.to_string() })?;
-    report("", json!({ "detached": id.to_string() }))
 }
 
 fn new_workspace(
@@ -3182,7 +3168,7 @@ mod tests {
     }
 
     #[test]
-    fn ws_rename_rm_attach_detach_build_their_requests() {
+    fn ws_rename_and_rm_build_their_requests() {
         let ctx = Context::default();
         let mut backend = mock();
         let api = backend.machine.workspaces[0].id;
@@ -3208,28 +3194,6 @@ mod tests {
             backend.killed,
             vec![3, 4],
             "removing a workspace must hang up the panes it held"
-        );
-
-        backend.control_calls.clear();
-        backend.replies.push_back(ReplyOk::Attached {
-            took_over_from: Some("laptop".into()),
-        });
-        let out = run_cli(&["tty7", "ws", "attach", "api"], &ctx, &mut backend);
-        assert_eq!(
-            backend.control_calls[1],
-            ControlRequest::WorkspaceAttach {
-                id: api.to_string(),
-            }
-        );
-        assert_eq!(human(out), "took over from laptop");
-
-        backend.control_calls.clear();
-        run_cli(&["tty7", "ws", "detach", "api"], &ctx, &mut backend);
-        assert_eq!(
-            backend.control_calls[1],
-            ControlRequest::WorkspaceDetach {
-                id: api.to_string(),
-            }
         );
     }
 
@@ -4510,6 +4474,27 @@ mod tests {
                 backend.control_calls.is_empty(),
                 "{args:?} must not invent protocol traffic"
             );
+        }
+    }
+
+    /// Refusing is not enough: an attach that is sent has already taken the
+    /// workspace from its window, whatever the command then says.
+    #[test]
+    fn ws_attach_and_detach_are_refused_without_touching_the_wire() {
+        for args in [
+            vec!["tty7", "ws", "attach", "api"],
+            vec!["tty7", "ws", "detach", "api"],
+            vec!["tty7", "-m", "devbox", "ws", "attach", "api"],
+            vec!["tty7", "-m", "devbox", "ws", "detach", "api"],
+        ] {
+            let mut backend = mock();
+            let err = execute(cli(&args), &Context::default(), &mut backend)
+                .expect_err("neither can do what it says");
+            assert!(
+                err.to_string().contains("nothing was changed"),
+                "{args:?}: {err}"
+            );
+            assert!(backend.control_calls.is_empty(), "{args:?}");
         }
     }
 

@@ -1260,7 +1260,8 @@ pub struct Tty7App {
     >,
     /// Errors reported for a remote host that should be shown inside that host's
     /// switcher group instead of as a global modal or toast.
-    pub(crate) remote_host_errors: std::collections::HashMap<String, String>,
+    pub(crate) remote_host_errors:
+        std::collections::HashMap<String, (crate::core::session::RemoteTarget, String)>,
     /// Parked switcher groups (#485) whose notice the user dismissed by key —
     /// the entries stay, only the "will not reconnect" block is hidden.
     pub(crate) parked_dismissed: std::collections::HashSet<String>,
@@ -4700,23 +4701,8 @@ impl Tty7App {
     fn open_typed_ssh_connect(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
         match parse_ssh_connect_input(input) {
             Ok(parsed) => {
-                let (profile, proxy_jump) =
-                    match ssh_config::resolve_alias_to_profile(&parsed.profile.host) {
-                        Some(resolved) => {
-                            let mut p = resolved.profile;
-                            if !parsed.profile.user.is_empty() {
-                                p.user = parsed.profile.user;
-                            }
-                            if parsed.profile.port != 22 {
-                                p.port = parsed.profile.port;
-                            }
-                            if !parsed.profile.identity_files.is_empty() {
-                                p.identity_files = parsed.profile.identity_files;
-                            }
-                            (p, parsed.proxy_jump.or(resolved.proxy_jump))
-                        }
-                        None => (parsed.profile, parsed.proxy_jump),
-                    };
+                let resolved = ssh_config::resolve_alias_to_profile(&parsed.profile.host);
+                let (profile, proxy_jump) = parsed.over(resolved);
                 let verify = cx.global::<Config>().verify_host_keys;
                 let spec = crate::ui::ssh_connect::native_spec_from_transient_profile(
                     &profile,
@@ -12921,7 +12907,37 @@ pub(crate) fn parse_ssh_option_words(input: &str) -> Result<Vec<String>, ()> {
 
 pub(crate) struct ParsedSshConnect {
     pub profile: crate::core::ssh_profile::SshProfile,
+    /// As typed: `none` is not the same as no word about it.
     pub proxy_jump: Option<String>,
+}
+
+impl ParsedSshConnect {
+    /// What to connect to, and through what: the config's answer for the host,
+    /// if it has one, with what was typed in its place.
+    fn over(
+        self,
+        resolved: Option<ssh_config::ResolvedAlias>,
+    ) -> (crate::core::ssh_profile::SshProfile, Option<String>) {
+        let typed = self.profile;
+        let (profile, configured) = match resolved {
+            Some(resolved) => {
+                let mut p = resolved.profile;
+                if !typed.user.is_empty() {
+                    p.user = typed.user;
+                }
+                if typed.port != 22 {
+                    p.port = typed.port;
+                }
+                if !typed.identity_files.is_empty() {
+                    p.identity_files = typed.identity_files;
+                }
+                (p, resolved.proxy_jump)
+            }
+            None => (typed, None),
+        };
+        let jump = self.proxy_jump.or(configured);
+        (profile, jump.filter(|v| !ssh_config::is_none(v)))
+    }
 }
 
 pub(crate) fn parse_ssh_connect_input(input: &str) -> Result<ParsedSshConnect, String> {
@@ -13029,7 +13045,8 @@ fn apply_ssh_o_option(
     port: &mut Option<u16>,
     jump: &mut Option<String>,
 ) -> Result<(), String> {
-    let Some((name, val)) = value.split_once('=') else {
+    // `-o 'Port 2222'` is as good as `-o Port=2222`: it is a config line.
+    let Some((name, val)) = ssh_config::split_keyword(value) else {
         return Ok(());
     };
     match name.to_ascii_lowercase().as_str() {
@@ -14045,6 +14062,44 @@ mod tests {
         let p = parse_ssh_connect_input("host -p2222 -o User=deploy -o Port=2200").unwrap();
         assert_eq!(p.profile.user, "deploy");
         assert_eq!(p.profile.port, 2200);
+    }
+
+    #[test]
+    fn a_typed_option_is_cut_like_a_config_line() {
+        for option in ["Port 2200", "Port = 2200", "port= 2200", "Port\t2200"] {
+            let input = format!("host -o '{option}' -o 'ProxyJump bastion' -o 'User = deploy'");
+            let p = parse_ssh_connect_input(&input).unwrap();
+            assert_eq!(p.profile.port, 2200, "{option:?}");
+            assert_eq!(p.profile.user, "deploy");
+            assert_eq!(p.proxy_jump.as_deref(), Some("bastion"));
+        }
+        assert!(parse_ssh_connect_input("host -o Port").is_err());
+        assert!(parse_ssh_connect_input("host -o ServerAliveInterval=5").is_ok());
+    }
+
+    #[test]
+    fn a_typed_jump_of_none_goes_without_the_one_in_the_config() {
+        use crate::core::ssh_config::ResolvedAlias;
+        let way = |options: &str, configured: Option<&str>| {
+            let alias = configured.map(|jump| ResolvedAlias {
+                profile: crate::core::ssh_profile::SshProfile::new("web"),
+                proxy_jump: Some(jump.to_string()),
+            });
+            let typed = parse_ssh_connect_input(&format!("ssh {options} web")).unwrap();
+            typed.over(alias).1
+        };
+        for none in [
+            "-J none",
+            "-o ProxyJump=none",
+            "-o 'ProxyJump none'",
+            "-o 'ProxyJump = NONE'",
+        ] {
+            assert_eq!(way(none, None), None, "{none}");
+            assert_eq!(way(none, Some("bastion")), None, "{none}");
+        }
+        assert_eq!(way("", Some("bastion")).as_deref(), Some("bastion"));
+        assert_eq!(way("-J b", Some("bastion")).as_deref(), Some("b"));
+        assert_eq!(way("-J b", None).as_deref(), Some("b"));
     }
 
     #[test]

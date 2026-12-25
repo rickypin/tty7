@@ -405,14 +405,17 @@ prefix is an error that lists the candidates.
 | `ws new [NAME]` | an empty workspace (no tab, no pane) | `{"id","name"}` |
 | `ws rename WORKSPACE NAME` | name or rename | `{"id","name"}` |
 | `ws rm WORKSPACE` | delete the workspace and hang up its panes | `{"removed"}` |
-| `ws attach WORKSPACE` | become its controlling client | `{"attached","took_over_from"}` |
-| `ws detach WORKSPACE` | let go without interrupting anything | `{"detached"}` |
 
 `ws rm` hangs up the panes the workspace held, so removing a scratch workspace
 is enough on its own; if it reports panes it could not hang up, those keep
 running and show up as orphans in `pane ls --all`. What else leaks is an
 interrupted `tty7 run`: that pane keeps running with nothing referencing it.
 `pane ls --all` finds those.
+
+There is no command to take a workspace over or let go of one, and no need:
+`send`, `capture` and `exec` reach the panes of any workspace. `ws attach` and
+`ws detach` exit 1 and change nothing. To have an existing workspace shown, ask
+the user to open it from the switcher.
 
 Prefer `tty7 new <path>` over `ws new` when you want something usable: `ws new`
 leaves you with an empty workspace you then have to populate, while

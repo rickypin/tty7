@@ -3106,11 +3106,6 @@ impl Tty7App {
         // what it said last time instead of stacking a second toast on top of
         // an answer that is now out of date.
         const NOTIFICATION: &str = "ssh-config-import";
-        // A toast is 448pt wide. A config with a dozen unsupported keywords in
-        // it would push the counts out of view, so the notification names the
-        // first few and the log line below carries the whole list, with the
-        // hosts each keyword was set on.
-        const OPTIONS_SHOWN: usize = 5;
 
         if !self.can_change_hosts(window, cx) {
             return;
@@ -3140,10 +3135,11 @@ impl Tty7App {
 
         let read = report.profiles.len();
         let ignored = report.ignored;
-        let mut stats = crate::core::ssh_config::MergeStats::default();
+        let mut merge = crate::core::ssh_config::MergeReport::default();
         self.update_config(cx, |cfg| {
-            stats = crate::core::ssh_config::merge_imported(&mut cfg.ssh_profiles, report.profiles);
+            merge = crate::core::ssh_config::merge_imported(&mut cfg.ssh_profiles, report.profiles);
         });
+        let stats = merge.stats;
 
         let dropped: Vec<String> = ignored
             .iter()
@@ -3151,11 +3147,13 @@ impl Tty7App {
             .collect();
         log::info!(
             "imported {read} alias(es) from {source} ({} file(s) read): {} added, {} updated, \
-             {} unchanged; no tty7 setting for: [{}]",
+             {} unchanged; changed: [{}]; left unlike the file: [{}]; no tty7 setting for: [{}]",
             report.files_read,
             stats.added,
             stats.updated,
             stats.unchanged,
+            joined(&merge.changed, "; "),
+            joined(&merge.kept, "; "),
             dropped.join("; ")
         );
 
@@ -3170,31 +3168,109 @@ impl Tty7App {
                 ],
             ))
             .id1::<Self>(NOTIFICATION);
-        if !ignored.is_empty() {
-            let mut options: Vec<String> = ignored
-                .iter()
-                .take(OPTIONS_SHOWN)
-                .map(|opt| opt.option.clone())
-                .collect();
-            let rest = ignored.len() - options.len();
-            if rest > 0 {
-                options.push(t_fmt(
-                    L10nKey::SettingsImportMoreOptions,
-                    &[("count", &rest.to_string())],
-                ));
-            }
+        let details = import_details(&merge, &ignored);
+        if !details.is_empty() {
             notification = notification
-                .message(t_plural(
-                    L10nKey::SettingsImportIgnored,
-                    ignored.len(),
-                    &[("options", &options.join(", "))],
-                ))
-                // A list of what the import could not carry is something to
-                // read and act on, and four seconds is not long enough to do
-                // either. The counts alone still fade on their own.
+                .message(details.join("\n"))
+                // What the import changed, left alone or could not carry is
+                // something to read and act on, and four seconds is not long
+                // enough to do either. The counts alone still fade on their
+                // own.
                 .autohide(false);
         }
         window.push_notification(notification, cx);
+    }
+}
+
+fn joined<T: ToString>(items: &[T], separator: &str) -> String {
+    let items: Vec<String> = items.iter().map(T::to_string).collect();
+    items.join(separator)
+}
+
+/// What the notification about an import says below its counts, a line each: the
+/// options that saved hosts took from the file, the ones they did not, and the
+/// ones tty7 has no setting for.
+fn import_details(
+    merge: &crate::core::ssh_config::MergeReport,
+    ignored: &[crate::core::ssh_config::IgnoredOption],
+) -> Vec<String> {
+    // A toast is 448pt wide. A config with a dozen unsupported keywords in it
+    // would push the counts out of view, so the notification names the first few
+    // and the log line carries the whole list, with the hosts each keyword was
+    // set on.
+    const SHOWN: usize = 5;
+    let first_few = |names: Vec<String>| {
+        let rest = names.len().saturating_sub(SHOWN);
+        let mut shown: Vec<String> = names.into_iter().take(SHOWN).collect();
+        if rest > 0 {
+            shown.push(t_fmt(
+                L10nKey::SettingsImportMoreOptions,
+                &[("count", &rest.to_string())],
+            ));
+        }
+        shown.join(", ")
+    };
+
+    let mut lines = Vec::new();
+    for (key, hosts) in [
+        (L10nKey::SettingsImportChanged, &merge.changed),
+        (L10nKey::SettingsImportKept, &merge.kept),
+    ] {
+        if !hosts.is_empty() {
+            let hosts = first_few(hosts.iter().map(ToString::to_string).collect());
+            lines.push(t_fmt(key, &[("hosts", &hosts)]));
+        }
+    }
+    if !ignored.is_empty() {
+        let options = first_few(ignored.iter().map(|opt| opt.option.clone()).collect());
+        lines.push(t_plural(
+            L10nKey::SettingsImportIgnored,
+            ignored.len(),
+            &[("options", &options)],
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod import_details_tests {
+    use super::import_details;
+    use crate::core::ssh_config::{HostOptions, IgnoredOption, MergeReport};
+
+    fn web(option: &str) -> HostOptions {
+        HostOptions {
+            host: "web".into(),
+            options: vec!["Port".into(), option.into()],
+        }
+    }
+
+    #[test]
+    fn an_import_names_the_hosts_it_changed_and_the_ones_it_left() {
+        crate::ui::i18n::set_locale("en");
+        assert!(import_details(&MergeReport::default(), &[]).is_empty());
+
+        let mut merge = MergeReport {
+            changed: vec![web("User")],
+            kept: vec![web("StrictHostKeyChecking")],
+            ..MergeReport::default()
+        };
+        let ignored = IgnoredOption {
+            option: "IdentityAgent".into(),
+            hosts: vec!["web".into()],
+        };
+        let lines = import_details(&merge, &[ignored]);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "Changed to match the file: web (Port, User)");
+        assert_eq!(
+            lines[1],
+            "Not changed, though the file differs: web (Port, StrictHostKeyChecking)"
+        );
+        assert!(lines[2].contains("IdentityAgent"), "{}", lines[2]);
+
+        merge.changed = vec![web("User"); 7];
+        let lines = import_details(&merge, &[]);
+        assert_eq!(lines[0].matches("web").count(), 5);
+        assert!(lines[0].ends_with(", +2 more"), "{}", lines[0]);
     }
 }
 

@@ -38,7 +38,8 @@ instead of a password echoing into your shell.
     Type an alias you already have and tty7 resolves it natively — common fields,
     best effort — then connects over russh. **Settings → SSH → Import from
     ~/.ssh/config** turns aliases into real profiles, and keeps the
-    [jump hosts](#jump-hosts) they are reached through.
+    [jump hosts](#jump-hosts) they are reached through. You can
+    [import again](#importing-again) when the file has changed.
 
     <Note>
       `Match`, `canonicalize*`, and GSSAPI directives are not supported, and
@@ -126,9 +127,10 @@ followed hop by hop, with each hop looked up in `~/.ssh/config` at connect time.
 The field shows such a value and can be cleared or changed to a profile's name,
 but a new one cannot be typed there.
 
-Importing again brings a host's jump up to date with the file, unless you set it
-yourself in the form: then yours stays, as long as that profile is saved. A
-`ProxyJump` line that is gone from the file changes nothing.
+[Importing again](#importing-again) brings a host's jump up to date with the
+file, unless you set it yourself in the form: then yours stays, as long as that
+profile is saved. When the file no longer has a jump for the host, the saved one
+stays until you clear the field, and the import says so.
 
 A jump host that is missing never turns into a direct connection. If the profile
 a host jumps through has been deleted, or a hop is blank or not an address, the
@@ -179,6 +181,33 @@ a whole, so the programs in everything that is on the same one may be able to
 use it. That is over when the last pane on it that forwards the agent is closed,
 or its session ends, and what still uses the agent then is cut off. Up to 32
 programs can use it at once over one connection.
+
+### Importing again
+
+An import adds the hosts that are new in `~/.ssh/config` and brings the ones
+saved under the same name up to date. An option the file sets is taken from it,
+and one it does not set goes back to the default, also where you had changed it
+in tty7. The notification names the hosts that changed, with the options. A host
+that is gone from the file stays.
+
+Three things are not simply taken over:
+
+- **Host key checking** is not turned off for a host that was saved with it on,
+  even if the file now has `StrictHostKeyChecking no` for it. If you want that,
+  remove the host and import again: a host that is new to tty7 does follow the
+  file. The other way round, a host that was saved with checking turned off goes
+  by tty7's own [**Verify host keys**](#host-keys) once the file no longer turns
+  it off. If that is off as well, its key is still not checked.
+- A **jump host** that you set in the form stays, and none is removed.
+- **Port forwards** are added, and get the target the file has for them, but
+  none is removed. One that you [switched
+  off](/remote/port-forwarding#switching-a-rule-off) stays off. Port 0
+  stands for any free port, so there a forward to another target is another
+  forward.
+
+Where a saved host is left to differ from the file, the notification names it
+too, except for a jump host set in the form and for forwards that are off. Of
+more than five hosts it names five and counts the rest.
 
 ### Advanced
 
@@ -340,7 +369,9 @@ nothing remembers how that one was connected.
 ## What is not supported
 
 - No fallback to the system `ssh` binary
-- No `Match` or `canonicalize*` directives from `~/.ssh/config`
+- No `Match` or `canonicalize*` directives from `~/.ssh/config`. What stands
+  under a `Match` is skipped, an `Include` too
+- In an `Include`, only `*` and `?` in the name of the file are wildcards
 - No X11 forwarding, and `ForwardAgent` with the path of a socket forwards
   nothing: tty7 uses the one agent. The import names these lines among the options
   it did not keep, but only those under the name of a host, and not the ones under

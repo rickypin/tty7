@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tty7_core::client::{ControlClient, PaneClient};
 use tty7_core::core::agent_session::{AgentSessionIdentity, ReportedBy, SessionCapabilities};
 use tty7_core::core::session::WorkspaceId;
-use tty7_core::daemon::control::{AgentSessionReport, ControlHello};
+use tty7_core::daemon::control::{AgentSessionReport, ControlEvent, ControlHello, ControlRequest};
 use tty7_core::daemon::protocol::{DaemonMsg, PROTOCOL_VERSION, ShellSpec, WinSize};
 
 const DAEMON_ENV: &str = "TTY7_CLI_E2E_DAEMON";
@@ -244,6 +244,10 @@ fn main() {
         (
             "run_reports_on_a_line_of_its_own",
             run_reports_on_a_line_of_its_own,
+        ),
+        (
+            "ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace",
+            ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace,
         ),
     ];
 
@@ -1771,6 +1775,11 @@ fn exec_returns_the_commands_output_and_exit_code(daemon: &Daemon) {
         !stdout.contains("6*7") && !stdout.contains("exit 3"),
         "the typed line is not the command's output: {stdout:?}"
     );
+
+    // From the first line on, however many came after it.
+    let out = daemon.run_ok(&["exec", &address, "--timeout", "60", "--", "seq", "12000"]);
+    let said: Vec<&str> = out.lines().map(str::trim_end).collect();
+    assert_eq!((said.len(), said[0]), (12_000, "1"), "{:?}", said.last());
 
     // The pane is back at its prompt, so it takes the next one straight away.
     // `--json` ahead of `--`: after it, it would be an argument to `true`.
@@ -5222,4 +5231,68 @@ fn run_reports_on_a_line_of_its_own(daemon: &Daemon) {
     let json: serde_json::Value =
         serde_json::from_str(last).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
     assert!(json["pane"].is_u64(), "{json}");
+}
+
+/// A workspace is held over a connection, and a command's ends with it. So
+/// `ws attach` took the workspace from the window that had it and dropped it
+/// again, and `ws detach` reported a success for letting go of nothing.
+fn ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace(daemon: &Daemon) {
+    let made = daemon.run_json(&["ws", "new", "held"]);
+    let ws = made["id"].as_str().expect("a workspace id").to_string();
+    let held_by = || daemon.run_json(&["ws", "ls"])["workspaces"][0]["attached"].clone();
+    let window = ControlClient::connect_at(
+        &daemon.control_endpoint(),
+        &ControlHello::gui("e2e-window", "e2e-desk"),
+    )
+    .expect("connect as a window does");
+
+    let mut wrong = Vec::new();
+    let mut refuses = |args: &[&str]| {
+        let out = output_in_time(daemon.cli(args));
+        let why = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1)
+            || !out.stdout.is_empty()
+            || !why.contains("nothing was changed")
+        {
+            wrong.push(format!("{args:?} was not refused: {out:?}"));
+        }
+    };
+    let verbs = [
+        &["ws", "attach", &ws][..],
+        &["ws", "attach", &ws, "--json"],
+        &["ws", "detach", &ws],
+        &["ws", "detach", &ws, "--json"],
+    ];
+
+    // Nobody has it.
+    for args in verbs {
+        refuses(args);
+    }
+
+    let mut disturbed = Vec::new();
+    for args in verbs {
+        window
+            .request(ControlRequest::WorkspaceAttach { id: ws.clone() })
+            .expect("claim the workspace");
+        assert_eq!(held_by(), "e2e-desk");
+        refuses(args);
+        // The word that somebody took it goes out before the taker has its
+        // answer, so it is here before the answer to this.
+        window
+            .request(ControlRequest::MachineGet)
+            .expect("the window's connection still answers");
+        while let Some(event) = window.next_event(Duration::ZERO) {
+            if matches!(event, ControlEvent::Preempted { .. }) {
+                disturbed.push(format!("{args:?}: the window was told {event:?}"));
+            }
+        }
+        let holder = held_by();
+        if holder != "e2e-desk" {
+            disturbed.push(format!("{args:?}: {holder} has it afterwards"));
+        }
+    }
+    assert!(
+        wrong.is_empty() && disturbed.is_empty(),
+        "{wrong:#?} {disturbed:#?}"
+    );
 }

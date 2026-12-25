@@ -23,11 +23,14 @@
 //! So this parses, using the same crate and rev the GUI renders panes with —
 //! meaning `capture --plain` and the window agree about what a pane says.
 
+use std::time::Duration;
+
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions as _;
-use alacritty_terminal::index::{Column, Point};
-use alacritty_terminal::term::{Config, Term};
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Processor, Timeout};
 use tty7_core::daemon::protocol::WinSize;
 
 use crate::backend::CaptureSegment;
@@ -82,23 +85,120 @@ pub fn render(segments: &[CaptureSegment]) -> String {
     out
 }
 
+/// How many rows may lie above the screen before they are made into text, and
+/// how much is read between two looks at how many there are. Alacritty keeps a
+/// thousand rows to use again. Past that it lets go of what is taken, and
+/// makes every row anew.
+const TAKE_AT: usize = 500;
+const CHUNK: usize = 256;
+
+/// Rows take memory only once they are there, and a few bytes can ask for
+/// thousands of them (`CSI b` repeats a character), so there is no number that
+/// a chunk is sure to stay below. Lines are counted in an `i32`.
+const NO_LIMIT: usize = i32::MAX as usize;
+
+/// The scrollback is output this segment pushed off its own screen, and all of
+/// it is wanted: dropping what scrolled away would answer a different question
+/// than the raw form does. Kept as rows it would be out of proportion to the
+/// output, since the shortest line takes a whole row of cells, so it becomes
+/// text as it comes. What is up there stays as it is, but for the end of the
+/// newest row (see [`take_scrollback`]), until the program clears all of it.
 fn render_segment(size: WinSize, bytes: &[u8]) -> String {
     let size = GridSize::of(size);
-    // The scrollback the grid keeps is for output this segment pushed off its
-    // own screen: a segment can be far longer than one screenful, and dropping
-    // what scrolled away would answer a different question than the raw form
-    // does. `Config::default()` allows 10k lines, which is the daemon ring's
-    // order of magnitude.
-    let mut term = Term::new(Config::default(), &size, VoidListener);
-    // Spelled out because `Processor` is generic over its sync-timeout policy
-    // and nothing here pins it; the default is the one the GUI parses with.
-    let mut parser: Processor = Processor::new();
-    parser.advance(&mut term, bytes);
+    let config = Config {
+        scrolling_history: NO_LIMIT,
+        ..Config::default()
+    };
+    let mut term = Term::new(config, &size, VoidListener);
+    let mut parser: Processor<AtOnce> = Processor::new();
+    let mut taken = String::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (chunk, after) = rest.split_at(chunk_of(rest));
+        rest = after;
+        parser.advance(&mut term, chunk);
+        // The other screen has no scrollback, and this one's stands still.
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            continue;
+        }
+        if !starts_with_a_mark(&term) {
+            taken.clear();
+        }
+        if term.history_size() >= TAKE_AT {
+            take_scrollback(&mut term, &mut taken);
+        }
+    }
 
-    let start = Point::new(term.topmost_line(), Column(0));
+    if term.mode().contains(TermMode::ALT_SCREEN) || !starts_with_a_mark(&term) {
+        taken.clear();
+    }
     let end = Point::new(term.bottommost_line(), term.last_column());
-    let text = term.bounds_to_string(start, end);
-    trim_blank_edges(&text)
+    taken.push_str(&term.bounds_to_string(first_row(&term), end));
+    trim_blank_edges(&taken)
+}
+
+/// How much of `bytes` to read now. Not up to the middle of a character: vte
+/// 0.15 can lose what follows one that comes in two parts.
+fn chunk_of(bytes: &[u8]) -> usize {
+    let goes_on = |at: &usize| bytes.get(*at).is_some_and(|byte| byte & 0xc0 == 0x80);
+    let end = CHUNK.min(bytes.len());
+    // Four bytes at most make one, and whatever else is there is not text.
+    (end - 3.min(end - 1)..=end)
+        .rev()
+        .find(|at| !goes_on(at))
+        .unwrap_or(end)
+}
+
+/// No program can print it into a cell.
+const MARK: char = '\n';
+
+/// Whether the oldest row is the one that [`take_scrollback`] left behind. It
+/// is until the scrollback is cleared, and what was taken goes with it.
+fn starts_with_a_mark(term: &Term<VoidListener>) -> bool {
+    term.grid()[term.topmost_line()][Column(0)].c == MARK
+}
+
+/// The start of what has not been taken.
+fn first_row(term: &Term<VoidListener>) -> Point {
+    let marked = starts_with_a_mark(term) as i32;
+    Point::new(term.topmost_line() + marked, Column(0))
+}
+
+/// Moves what is above the screen to the end of `text`, but for the newest row
+/// and one before it that says so. Of a row that ends a cell early, for a wide
+/// character that did not fit, that cell becomes a blank when the character is
+/// written over, and it is on the screen while its row is the newest one here.
+fn take_scrollback(term: &mut Term<VoidListener>, text: &mut String) {
+    let last = Line(-2);
+    let end = Point::new(last, term.last_column());
+    text.push_str(&term.bounds_to_string(first_row(term), end));
+    let flags = term.grid()[last][end.column].flags;
+    // A wide character that did not fit in the last row it is asked for is
+    // added to it, though here it comes with the next.
+    if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && term.columns() >= 2 {
+        text.pop();
+    }
+    if !flags.contains(Flags::WRAPLINE) {
+        text.push('\n');
+    }
+    let grid = term.grid_mut();
+    grid.update_history(2);
+    grid.update_history(NO_LIMIT);
+    grid[last][Column(0)].c = MARK;
+}
+
+/// A synchronized update keeps a half-drawn screen from being shown. Nobody
+/// looks before the end here, and one that never ends must not hold back what
+/// came after it.
+#[derive(Default)]
+struct AtOnce;
+
+impl Timeout for AtOnce {
+    fn set_timeout(&mut self, _: Duration) {}
+    fn clear_timeout(&mut self) {}
+    fn pending_timeout(&self) -> bool {
+        false
+    }
 }
 
 /// Drop the blank lines a rectangle leaves at either end of the text.
@@ -253,5 +353,125 @@ mod tests {
         }]);
         assert!(text.starts_with("ok "), "{text:?}");
         assert!(text.ends_with("done"), "{text:?}");
+    }
+
+    /// `n` lines that can be told apart.
+    fn lines(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\r\n")).collect()
+    }
+
+    #[test]
+    fn output_of_many_lines_is_there_from_the_first_to_the_last() {
+        let text = plain(80, 24, &lines(20_000));
+        assert_eq!(text.lines().count(), 20_000);
+        assert!(text.lines().eq((1..=20_000).map(|i| format!("line {i}"))));
+    }
+
+    #[test]
+    fn one_line_longer_than_any_scrollback_stays_one_line() {
+        let long = "0123456789".repeat(40_000);
+        assert_eq!(plain(20, 5, &long), long);
+        // In an odd number of columns every row ends a cell early.
+        let wide = "宽".repeat(40_000);
+        assert_eq!(plain(21, 5, &wide), wide);
+    }
+
+    #[test]
+    fn a_character_repeated_by_the_terminal_is_there_every_time() {
+        let text = plain(80, 24, "A\x1b[65535b\r\nB\x1b[65535b");
+        let all = |c: &str| c.repeat(65_536);
+        assert!(text == format!("{}\n{}", all("A"), all("B")));
+    }
+
+    #[test]
+    fn a_wide_character_written_over_after_its_row_was_wrapped_leaves_a_blank() {
+        let bytes = "ab宽\rX\r\n".repeat(20_000);
+        let text = plain(3, 1, &bytes);
+        assert!(text == with_every_row(size(3, 1), bytes.as_bytes()));
+        assert!(text.lines().all(|line| line == "ab X"));
+    }
+
+    #[test]
+    fn a_program_that_clears_the_scrollback_leaves_only_what_came_after() {
+        for clear in ["\x1b[H\x1b[2J\x1b[3J", "\x1bc"] {
+            let text = plain(80, 24, &format!("{}{clear}after\r\n", lines(5_000)));
+            assert_eq!(text, "after", "{clear:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_screen_program_does_not_cost_the_lines_before_it() {
+        let vim = "\x1b[?1049h~\r\n~\r\n";
+        let text = plain(80, 24, &format!("{}{vim}\x1b[?1049lafter", lines(5_000)));
+        assert_eq!(text.lines().count(), 5_001);
+        assert!(text.starts_with("line 1\n") && text.ends_with("line 5000\nafter"));
+        // While it runs, its screen is what the pane shows.
+        assert_eq!(plain(80, 24, &format!("{}{vim}", lines(5_000))), "~\n~");
+    }
+
+    #[test]
+    fn a_synchronized_update_that_never_ends_holds_nothing_back() {
+        let text = plain(80, 24, &format!("a\r\n\x1b[?2026h{}", lines(3)));
+        assert_eq!(text, "a\nline 1\nline 2\nline 3");
+    }
+
+    /// What a grid that keeps every row says.
+    fn with_every_row(size: WinSize, bytes: &[u8]) -> String {
+        let size = GridSize::of(size);
+        let config = Config {
+            scrolling_history: 1_000_000,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &size, VoidListener);
+        Processor::<AtOnce>::new().advance(&mut term, bytes);
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        trim_blank_edges(&term.bounds_to_string(start, end))
+    }
+
+    #[test]
+    fn taking_the_scrollback_along_the_way_changes_nothing() {
+        let mut taken = 0;
+        for seed in 1..=40u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n) as usize
+            };
+            let size = size([7, 20, 33][below(3)], [1, 5, 12][below(3)]);
+            let mut bytes = String::new();
+            for i in 0..9_000 {
+                match below(400) {
+                    0..150 => bytes.push_str(&format!("{i} said\r\n")),
+                    150..200 => bytes.push_str("\r\n"),
+                    200..260 => bytes.push_str(&"宽e\u{301}x".repeat(below(30))),
+                    260..300 => bytes.push_str(&"long ".repeat(below(20))),
+                    300..320 => bytes.push_str("\t|"),
+                    320..340 => bytes.push_str("\rover"),
+                    340..350 => bytes.push_str("\x1b[2A"),
+                    350..360 => bytes.push_str("\x1b[3;2H"),
+                    360..370 => bytes.push_str("\x1b[2S"),
+                    370..375 => bytes.push_str("\x1b[2J"),
+                    375..380 => bytes.push_str("\x1b[90b"),
+                    380..385 => bytes.push_str("\x1b[2;4r"),
+                    385..391 => bytes.push_str("\x1b[r"),
+                    391 => bytes.push_str("\x1b[?1049h"),
+                    392..398 => bytes.push_str("\x1b[?1049l"),
+                    398 => bytes.push_str("\x1b[?2026h"),
+                    _ if below(30) == 0 => bytes.push_str(["\x1b[3J", "\x1bc"][below(2)]),
+                    _ => {}
+                }
+            }
+            if below(4) > 0 {
+                bytes.push_str("\x1b[?1049l");
+            }
+            let whole = with_every_row(size, bytes.as_bytes());
+            taken += whole.lines().count() / TAKE_AT;
+            let text = render_segment(size, bytes.as_bytes());
+            assert!(text == whole, "seed {seed}, {size:?}");
+        }
+        assert!(taken > 40, "too little of it ever left the screen: {taken}");
     }
 }
