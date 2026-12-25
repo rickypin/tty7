@@ -241,25 +241,34 @@ fn text_copied_before_a_window_came_is_not_copied_again(cx: &mut TestAppContext)
     assert_eq!(clipboard_after(cx, |_| {}, replay), KEPT);
 }
 
+fn frame(mime: &str, data: &[u8]) -> DaemonMsg {
+    let write = ClipboardWrite {
+        mime: mime.into(),
+        data: data.to_vec(),
+        id: None,
+    };
+    DaemonMsg::ClipboardWrite(write.encode_frame())
+}
+
 /// A server built from upstream takes the text out itself and sends it as it
-/// sends an image. Unlike an image, the program is not told what came of it.
+/// sends an image. Unlike an image, the program is not told what came of it, and
+/// the next one need not wait for it: the last one is what is copied.
 #[gpui::test]
 fn text_sent_as_a_frame_is_copied_only_where_its_host_may(cx: &mut TestAppContext) {
     for allowed in [true, false] {
-        let write = |data: &[u8]| {
-            let write = ClipboardWrite {
-                mime: TEXT_PLAIN_MIME.into(),
-                data: data.to_vec(),
-                id: None,
-            };
-            DaemonMsg::ClipboardWrite(write.encode_frame())
-        };
-        let got = clipboard_after(
-            cx,
-            |view| view.set_workspace(on_machine(over_ssh(), Ok(spec(allowed)))),
-            vec![write(b"copied"), write(b"\xff not text")],
-        );
-        assert_eq!(got, if allowed { "copied" } else { KEPT });
+        for (copies, kept) in [
+            (&[&b"copied"[..]][..], "copied"),
+            (&[b"copied", b"again", b"last"], "last"),
+            (&[b"copied", b"\xff not text"], "copied"),
+            (&[b"\xff not text"], KEPT),
+        ] {
+            let got = clipboard_after(
+                cx,
+                |view| view.set_workspace(on_machine(over_ssh(), Ok(spec(allowed)))),
+                copies.iter().map(|c| frame(TEXT_PLAIN_MIME, c)).collect(),
+            );
+            assert_eq!(got, if allowed { kept } else { KEPT });
+        }
     }
 }
 
@@ -393,4 +402,32 @@ fn the_daemon_takes_out_exactly_what_the_emulator_would_copy() {
             .collect();
         assert_only_writes_are_taken_out(&stream);
     }
+}
+
+/// One image waits for the window at a time, however many come: a frame that
+/// cannot be read is not the one that waits, and does not make room for another.
+#[test]
+fn a_frame_that_cannot_be_read_makes_no_room_for_another_image() {
+    let (client_side, mut daemon) = test_stream_pair();
+    let terminal = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+    for msg in [
+        frame("image/png", b"first"),
+        DaemonMsg::ClipboardWrite(vec![0]),
+        frame("image/png", b"second"),
+        DaemonMsg::Output(b"read".to_vec()),
+    ] {
+        msg.encode(&mut daemon).unwrap();
+    }
+    let read = || terminal.term.lock().grid()[Line(0)][Column(3)].c == 'd';
+    for _ in 0..1000 {
+        if read() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(read());
+    let waiting: Vec<_> = std::iter::from_fn(|| terminal.pop_clipboard_write())
+        .map(|write| write.data)
+        .collect();
+    assert_eq!(waiting, [b"first".to_vec()]);
 }

@@ -306,6 +306,7 @@ fn spec_from(
             Ok(crate::ui::ssh_connect::native_spec_from_transient_profile(
                 &resolved.profile,
                 resolved.proxy_jump,
+                &cfg.ssh_profiles,
                 store,
                 cfg.verify_host_keys,
                 &crate::ui::ssh_connect::config_alias_resolver,

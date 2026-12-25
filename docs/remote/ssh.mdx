@@ -242,7 +242,14 @@ clipboard.
 
 The switch counts for SSH panes and for the panes of a [remote
 workspace](/remote/workspaces) on that host, once they are opened or reconnected
-after you save it. A pane that is open stays as it is. While it is off:
+after you save it. A pane that is open stays as it is, and so does the session of
+an SSH pane that went on while tty7's window was closed.
+
+A machine that you reach by an alias from `~/.ssh/config` or by its address goes
+by the saved host that is the same login: the same user, address and port, over
+the same jump host or proxy. While none is saved, the switch is off for it.
+
+While it is off:
 
 - text is dropped without a word, to you or to the program. For an SSH pane, the
   phone does not offer to copy it either.
@@ -252,7 +259,7 @@ An `ssh` that you type into a local pane is a program on this machine like any
 other. The switch is not asked, and what is copied at its far end with OSC 52
 reaches the clipboard; images do not.
 
-Either way, a program that asks what is on the clipboard gets no answer.
+Either way, no program is told what is on the clipboard.
 
 ### Images
 

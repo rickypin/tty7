@@ -5934,6 +5934,25 @@ mod host_clipboard_tests {
         }
     }
 
+    /// The menu of a machine that is reached by its address offers its form.
+    /// Once saved, it is that host's, and not another one to be saved.
+    #[gpui::test]
+    fn the_form_of_a_machine_reached_by_address_is_its_saved_hosts(cx: &mut TestAppContext) {
+        use crate::core::session::RemoteTarget;
+        let (app, mut vcx) = page_with(true, cx);
+        for (host, saved) in [("build.example.com", true), ("other.example.com", false)] {
+            let target = RemoteTarget::direct("ana", host, 22);
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.edit_ssh_host_of_target(&target, window, cx)
+            });
+            vcx.run_until_parked();
+            assert_eq!(shown(&app, &mut vcx), saved);
+            save(&app, &mut vcx);
+            let hosts = app.read_with(&vcx, |_, cx| cx.global::<Config>().ssh_profiles.len());
+            assert_eq!(hosts, if saved { 1 } else { 2 }, "{host}");
+        }
+    }
+
     /// In every language all of it is under the switch, in the rows it takes.
     #[gpui::test]
     fn what_the_switch_lets_in_is_said_in_full(cx: &mut TestAppContext) {

@@ -2907,23 +2907,11 @@ impl TerminalView {
                 break write;
             }
             self.terminal.finish_clipboard_write();
-            if write.mime != tty7_core::core::clipboard::TEXT_PLAIN_MIME {
-                self.terminal.write(tty7_core::core::clipboard::response(
-                    write.id.as_deref(),
-                    "EPERM",
-                ));
-            }
+            self.terminal.write(tty7_core::core::clipboard::response(
+                write.id.as_deref(),
+                "EPERM",
+            ));
         };
-
-        if write.mime == tty7_core::core::clipboard::TEXT_PLAIN_MIME {
-            self.terminal.finish_clipboard_write();
-            match String::from_utf8(write.data) {
-                Ok(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                Err(_) => log::warn!("refusing remote clipboard text: not valid UTF-8"),
-            }
-            self.poll_remote_clipboard_write(cx);
-            return;
-        }
 
         let generation = self.remote_clipboard_write_generation;
         self.remote_clipboard_write_in_flight = Some(generation);
@@ -22307,7 +22295,12 @@ mod prompt_handover_tests {
         });
         let mods = Modifiers::default();
         window
-            .update(cx, |v, _, _| v.mouse_motion(0, 0, &mods))
+            .update(cx, |v, _, _| {
+                v.mouse_motion(0, 0, &mods);
+                v.report_mouse_motion = Some(false);
+                v.mouse_motion(1, 0, &mods);
+                v.report_mouse_motion = None;
+            })
             .unwrap();
         DaemonMsg::Agent(Some(CLIAgent::Claude))
             .encode(&mut daemon)
@@ -22410,13 +22403,18 @@ mod prompt_handover_tests {
             }
             cx.run_until_parked();
         };
-        let a_frame_on = |cx: &mut TestAppContext| {
+        let later = |cx: &mut TestAppContext, ms: u64| {
             cx.executor()
-                .advance_clock(std::time::Duration::from_millis(17));
+                .advance_clock(std::time::Duration::from_millis(ms));
             cx.run_until_parked();
         };
+        let a_frame_on = |cx: &mut TestAppContext| later(cx, 17);
         burst(cx);
         assert_eq!(repaints.get(), 1, "the first of it, at once");
+        later(cx, 8);
+        burst(cx);
+        later(cx, 8);
+        assert_eq!(repaints.get(), 1, "the frame is not over");
         a_frame_on(cx);
         assert_eq!(repaints.get(), 2, "and the rest, although no more came");
         burst(cx);

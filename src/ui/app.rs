@@ -4765,6 +4765,7 @@ impl Tty7App {
                 let spec = crate::ui::ssh_connect::native_spec_from_transient_profile(
                     &profile,
                     proxy_jump,
+                    &cx.global::<Config>().ssh_profiles,
                     &crate::core::keychain::OsCredentialStore,
                     verify,
                     &crate::ui::ssh_connect::config_alias_resolver,
