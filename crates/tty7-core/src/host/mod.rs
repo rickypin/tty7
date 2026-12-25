@@ -273,6 +273,10 @@ pub trait WatchHandle: Send + Sync {
     /// deleted and made anew; either is reported as a change of the directory
     /// itself, for what was in it by then. (Not on Windows, where one that is
     /// deleted has to be below another of `dirs` for that.)
+    ///
+    /// Reading a directory that is new in `dirs` is up to the caller, once this
+    /// has returned. One that was watched before is reported itself where the
+    /// others coming and going interrupted its watch, as on macOS.
     fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()>;
 }
 
