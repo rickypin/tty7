@@ -353,8 +353,19 @@ fn link_path_style(
 #[derive(Clone, Copy, Debug)]
 struct EditorHandoff {
     cycle: u64,
+    /// The last prompt that is no newer than the line: what
+    /// [`TerminalView::prompts_due`] was when the shell got it.
     prompt_start_seq: u64,
     interrupt_seq: Option<u64>,
+}
+
+/// The prompts the shell has been asked for and may not have begun yet, by an
+/// Enter on an empty line say.
+#[derive(Clone, Copy, Debug)]
+struct PromptsDue {
+    cycle: u64,
+    /// What `prompt_start_seq` is once the last of them has begun.
+    until: u64,
 }
 
 pub struct TerminalView {
@@ -590,6 +601,7 @@ pub struct TerminalView {
     line_notice: Option<String>,
     completion_generation: u64,
     editor_handoff: Option<EditorHandoff>,
+    prompts_due: Option<PromptsDue>,
     reverse_search: Option<ReverseSearch>,
     integration_notice: Option<String>,
     integration_notice_shown: bool,
@@ -2224,6 +2236,7 @@ impl TerminalView {
             completion: None,
             completion_generation: 0,
             editor_handoff: None,
+            prompts_due: None,
             remote_completion_inflight: false,
             remote_completion_notice: None,
             late_tab: None,
@@ -3573,6 +3586,7 @@ impl TerminalView {
                 self.history_nav = None;
                 let _ = self.typeahead.drain();
                 let _ = self.hold.engage();
+                self.expect_prompt();
                 self.terminal.write(vec![0x03]);
             }
             "d" => {
@@ -5493,7 +5507,7 @@ impl TerminalView {
             return false;
         };
         handoff.cycle == self.terminal.prompt_cycle()
-            && handoff.prompt_start_seq == self.terminal.prompt_start_seq()
+            && self.terminal.prompt_start_seq() <= handoff.prompt_start_seq
             && handoff
                 .interrupt_seq
                 .is_none_or(|seq| self.terminal.prompt_seq() <= seq)
@@ -5504,8 +5518,32 @@ impl TerminalView {
     fn arm_editor_handoff(&mut self) {
         self.editor_handoff = Some(EditorHandoff {
             cycle: self.terminal.prompt_cycle(),
-            prompt_start_seq: self.terminal.prompt_start_seq(),
+            prompt_start_seq: self.prompts_due(),
             interrupt_seq: None,
+        });
+    }
+
+    /// What `prompt_start_seq` is once the shell has begun every prompt it was
+    /// asked for. A command answers for all that was asked before it: the
+    /// prompt after one is known by its `prompt_cycle`.
+    fn prompts_due(&self) -> u64 {
+        let begun = self.terminal.prompt_start_seq();
+        match self.prompts_due {
+            Some(due) if due.cycle == self.terminal.prompt_cycle() => begun.max(due.until),
+            _ => begun,
+        }
+    }
+
+    /// Before an Enter or a Ctrl-C goes from the editor to the shell. The
+    /// shell may answer it with no more than its next prompt, and that can
+    /// come when it has the next line already. Which it will be is not known
+    /// here: a comment or a syntax error is no command either. Counting one
+    /// too many leaves the line in the shell's hands for a prompt longer; one
+    /// too few would have the editor take half of it.
+    fn expect_prompt(&mut self) {
+        self.prompts_due = Some(PromptsDue {
+            cycle: self.terminal.prompt_cycle(),
+            until: self.prompts_due() + 1,
         });
     }
 
@@ -5796,6 +5834,7 @@ impl TerminalView {
         self.close_completion();
 
         let pasted = self.cmd.pasted();
+        self.expect_prompt();
         self.terminal.write(submit_bytes(&line, bracketed, pasted));
         self.cmd.clear();
         self.cursor_visible = true;
@@ -16133,6 +16172,9 @@ mod gpui_tests {
     fn fresh_prompt_start_mark_after_tab_handoff_returns_the_editor(cx: &mut TestAppContext) {
         crate::core::config::pin_test_config_dir();
         let (window, mut daemon) = harness(cx);
+        DaemonMsg::Output(b"\x1b]133;V;0\x07\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
         DaemonMsg::Prompt {
             active: true,
             at_prompt: true,

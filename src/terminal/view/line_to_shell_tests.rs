@@ -31,13 +31,7 @@ fn pane_at_prompt(
             .encode(&mut daemon)
             .unwrap();
     }
-    DaemonMsg::Prompt {
-        active: true,
-        at_prompt: true,
-        last_exit: None,
-    }
-    .encode(&mut daemon)
-    .unwrap();
+    send_marks(&mut daemon, NEW_PROMPT, true);
     for _ in 0..1000 {
         cx.run_until_parked();
         let ready = window
@@ -547,6 +541,150 @@ fn a_prompt_that_has_the_line_is_the_shell_s_until_there_is_a_new_one(cx: &mut T
         settle(cx, &window, &mut daemon, 'z');
         let editor_s = window.update(cx, |view, _, _| view.input_active()).unwrap();
         assert!(editor_s, "{before:?}, then {then:?}");
+    }
+}
+
+const NEW_PROMPT: &str = "\r\n\x1b]133;V;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+
+fn editor_has_the_line(cx: &mut TestAppContext, window: &gpui::WindowHandle<TerminalView>) -> bool {
+    window.update(cx, |view, _, _| view.input_active()).unwrap()
+}
+
+/// The shell answers these with a prompt and no command. One that comes once
+/// the next line is in the shell's hands is not the end of that line.
+#[gpui::test]
+fn the_answer_to_an_enter_before_the_line_does_not_take_it_back(cx: &mut TestAppContext) {
+    let enter: Send = |view, cx| view.submit_command(cx);
+    let comment: Send = |view, cx| {
+        view.cmd.set("# later");
+        view.submit_command(cx);
+    };
+    let interrupt: Send = |view, cx| view.handle_editor_key(&key("ctrl-c"), cx);
+    for (what, keys) in [
+        ("Enter on an empty line", &[enter][..]),
+        ("Enter three times", &[enter, enter, enter]),
+        ("a comment", &[comment]),
+        ("Ctrl-C", &[interrupt]),
+        ("Ctrl-C and Enter", &[interrupt, enter]),
+    ] {
+        // Of the prompts these are answered with, how many the pane has read
+        // by the time the line goes to the shell.
+        for early in 0..=keys.len() {
+            let (window, mut daemon) = pane_at_prompt(cx, false);
+            for press in keys {
+                window.update(cx, |view, _, cx| press(view, cx)).unwrap();
+            }
+            for _ in 0..early {
+                send_marks(&mut daemon, NEW_PROMPT, true);
+            }
+            settle(cx, &window, &mut daemon, 'x');
+            window
+                .update(cx, |view, _, cx| {
+                    assert!(view.input_active(), "{what}, {early} answered");
+                    view.cmd.set("git ch");
+                    view.handoff_tab_to_shell(false, cx);
+                })
+                .unwrap();
+            let mut answered = early;
+            loop {
+                assert!(
+                    !editor_has_the_line(cx, &window),
+                    "{what}, {early} answered, and {answered} by now"
+                );
+                if answered == keys.len() {
+                    break;
+                }
+                answered += 1;
+                send_marks(&mut daemon, NEW_PROMPT, true);
+                let name = char::from_digit(answered as u32, 10).unwrap();
+                settle(cx, &window, &mut daemon, name);
+            }
+
+            send_marks(&mut daemon, NEW_PROMPT, true);
+            settle(cx, &window, &mut daemon, 'z');
+            assert!(editor_has_the_line(cx, &window), "{what}, {early} answered");
+        }
+    }
+}
+
+/// An Enter that ran a command was answered by the command, and one that was
+/// swallowed by it is not waited for at the next prompt.
+#[gpui::test]
+fn a_command_answers_every_enter_before_it(cx: &mut TestAppContext) {
+    let (window, mut daemon) = pane_at_prompt(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.cmd.set("read a b");
+            view.submit_command(cx);
+            view.submit_command(cx);
+        })
+        .unwrap();
+    send_marks(&mut daemon, "\x1b]133;C;read a b\x07", false);
+    send_marks(&mut daemon, "\x1b]133;D;0\x07", true);
+    send_marks(&mut daemon, NEW_PROMPT, true);
+    settle(cx, &window, &mut daemon, 'x');
+    window
+        .update(cx, |view, _, cx| {
+            assert!(view.input_active());
+            view.cmd.set("git ch");
+            view.handoff_tab_to_shell(false, cx);
+        })
+        .unwrap();
+    send_marks(&mut daemon, NEW_PROMPT, true);
+    settle(cx, &window, &mut daemon, 'y');
+    assert!(editor_has_the_line(cx, &window));
+}
+
+/// The link can drop anywhere in what the shell writes, and the next one
+/// begins with a replay of it up to there.
+#[gpui::test]
+fn a_new_link_knows_which_prompt_the_line_was_given_to(cx: &mut TestAppContext) {
+    let ran = "\x1b]133;C;ls\x07\r\n\x1b]133;D;0\x07";
+    let drawn = format!("{NEW_PROMPT}{ran}{NEW_PROMPT}");
+    let undrawn = format!("{NEW_PROMPT}{ran}");
+    let half_a_mark = format!("{undrawn}\r\n\x1b]133;V");
+    for (replay, rest) in [
+        (drawn.as_str(), ""),
+        (undrawn.as_str(), NEW_PROMPT),
+        (half_a_mark.as_str(), ";0\x07\x1b]133;A\x07$ \x1b]133;B\x07"),
+        // The daemon keeps only so much of it.
+        ("", NEW_PROMPT),
+    ] {
+        let (window, _old) = pane_at_prompt(cx, false);
+        let (client_side, mut daemon) = test_stream_pair();
+        window
+            .update(cx, |view, _, cx| {
+                view.adopt_relink(
+                    client_side,
+                    Vec::new(),
+                    &crate::terminal::PaneRoute::Local,
+                    TermSize::new(80, 24),
+                    8,
+                    17,
+                    cx,
+                )
+                .expect("the swap itself cannot fail");
+            })
+            .unwrap();
+        DaemonMsg::Snapshot(replay.as_bytes().to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        send_marks(&mut daemon, "", true);
+        settle(cx, &window, &mut daemon, 'x');
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.input_active(), "{replay:?}");
+                view.cmd.set("git ch");
+                view.handoff_tab_to_shell(false, cx);
+            })
+            .unwrap();
+        send_marks(&mut daemon, rest, true);
+        settle(cx, &window, &mut daemon, 'y');
+        assert!(!editor_has_the_line(cx, &window), "{replay:?}");
+
+        send_marks(&mut daemon, NEW_PROMPT, true);
+        settle(cx, &window, &mut daemon, 'z');
+        assert!(editor_has_the_line(cx, &window), "{replay:?}");
     }
 }
 

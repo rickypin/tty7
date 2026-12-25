@@ -625,7 +625,6 @@ fn send_loop(
 /// each prompt.
 ///
 /// [`prompt_cycle`]: RemoteTerminal::prompt_cycle
-#[derive(Default)]
 struct PromptStarts {
     reported_mode: bool,
     /// A command has run whose prompt is yet to begin. The pane is at that
@@ -635,15 +634,23 @@ struct PromptStarts {
 }
 
 impl PromptStarts {
+    /// Before any mark. The next prompt may be the one the pane says it is at
+    /// already, as it is on a link made between a command's end and that.
+    fn new() -> Self {
+        Self {
+            reported_mode: false,
+            command_ran: true,
+        }
+    }
+
     /// Takes the next mark, without its `133;`. `true` if it begins such a
     /// prompt.
     fn saw(&mut self, mark: &[u8]) -> bool {
+        let after_mode = std::mem::take(&mut self.reported_mode);
         match mark.first() {
             Some(b'V') => self.reported_mode = true,
             Some(b'C' | b'D') => self.command_ran = true,
-            Some(b'A') if std::mem::take(&mut self.reported_mode) => {
-                return !std::mem::take(&mut self.command_ran);
-            }
+            Some(b'A') if after_mode => return !std::mem::take(&mut self.command_ran),
             _ => {}
         }
         false
@@ -1378,7 +1385,7 @@ impl RemoteTerminal {
                 let mut osc = OscNotifyScanner::default();
                 let mut mode_tok = OscTokenizer::new(&[b"133"]);
                 let mut zle_tok = OscTokenizer::new(&[b"133"]);
-                let mut prompt_starts = PromptStarts::default();
+                let mut prompt_starts = PromptStarts::new();
                 // #889: an OSC 0/2 the emulator above has already adopted, read
                 // a second time only to learn whether the program that wrote it
                 // has since exited. `TitleLifetime` is the daemon's rule too,
@@ -1526,6 +1533,12 @@ impl RemoteTerminal {
                                     osc.feed(&out_batch, &mut *notes);
                                 }
                                 mode_tok.feed(&out_batch, |payload| {
+                                    if payload
+                                        .strip_prefix(b"133;")
+                                        .is_some_and(|mark| prompt_starts.saw(mark))
+                                    {
+                                        prompt_start_seq.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     if let Some(mode) = payload.strip_prefix(b"133;V;") {
                                         shell_vi_mode.store(
                                             mode.first() == Some(&b'1'),
@@ -1535,9 +1548,6 @@ impl RemoteTerminal {
                                 });
                                 zle_tok.feed(&out_batch, |payload| {
                                     if let Some(mark) = payload.strip_prefix(b"133;") {
-                                        if prompt_starts.saw(mark) {
-                                            prompt_start_seq.fetch_add(1, Ordering::Relaxed);
-                                        }
                                         match mark.first() {
                                             Some(b'B') => {
                                                 zle_reading.store(true, Ordering::Relaxed);
@@ -1717,6 +1727,12 @@ impl RemoteTerminal {
                                     processor.stop_sync(&mut *term);
                                 }
                                 mode_tok.feed(&bytes, |payload| {
+                                    // The prompts in it have begun, so none
+                                    // counts. Whether the last one is still to
+                                    // come is what matters of them.
+                                    if let Some(mark) = payload.strip_prefix(b"133;") {
+                                        prompt_starts.saw(mark);
+                                    }
                                     if let Some(mode) = payload.strip_prefix(b"133;V;") {
                                         shell_vi_mode.store(
                                             mode.first() == Some(&b'1'),
@@ -8150,26 +8166,28 @@ mod tests {
         crate::core::config::pin_test_config_dir();
         let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
         let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
-        // What a replay has in it was over before this link began.
-        DaemonMsg::Snapshot(b"\x1b]133;V;0\x07\x1b]133;A\x07\x1b]133;B\x07".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
         for (what, marks, count) in [
-            ("the shell's first prompt", &["V;0", "A", "B"][..], 1),
-            ("Enter on an empty line", &["V;0", "A", "B"], 2),
+            // The pane goes from no prompt to one with it, as after a command.
+            ("the shell's first prompt", &["V;0", "A", "B"][..], 0),
+            ("Enter on an empty line", &["V;0", "A", "B"], 1),
             // zsh and bash put `B` in the prompt, and draw it again with it.
-            ("the prompt drawn again", &["B"], 2),
+            ("the prompt drawn again", &["B"], 1),
             // The prompts of iTerm2's integration and of PowerShell hold an
             // `A` too, and one of fish's own has parameters.
-            ("the prompt drawn again, `A` and all", &["A", "B"], 2),
-            ("fish's own mark", &["A;click_events=1", "B"], 2),
-            ("vi mode", &["V;1", "A", "B"], 3),
+            ("the prompt drawn again, `A` and all", &["A", "B"], 1),
+            ("fish's own mark", &["A;click_events=1", "B"], 1),
+            ("vi mode", &["V;1", "A", "B"], 2),
+            (
+                "the mode on its own, and the prompt drawn again",
+                &["V;1", "B", "A", "B"],
+                2,
+            ),
             (
                 "a command, and the prompt after it",
                 &["C;ls", "D;0", "V;0", "A", "B"],
-                3,
+                2,
             ),
-            ("Enter once more", &["V;0", "A", "B"], 4),
+            ("Enter once more", &["V;0", "A", "B"], 3),
         ] {
             // Any other mark takes `zle_reading` down, so that the `B` at the
             // end of these is what puts it up again.
