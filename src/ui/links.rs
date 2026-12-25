@@ -269,50 +269,93 @@ fn named_target(url: &str) -> Option<String> {
 /// Whether every link the text view finds in `html` opens a web page, a mail
 /// address or nothing.
 ///
-/// The view parses HTML, writes out what it got and parses that, and the text
-/// it draws is from the second time. In the writing
-/// (`text/format/html5minify` in gpui-component) an escape can be lost: a `<`
-/// in some elements' text then begins a tag, and an entity made of an escaped
-/// `&` is one. So the first parse's `href`s are judged whatever they are on,
-/// and once a tag may begin in a text, the word may be nowhere else: a quote in
-/// that tag makes attributes of what follows, names and values alike.
+/// The first parse's `href`s are judged whatever they are on. Once a tag may
+/// begin in a text, the word may be nowhere else: a quote in that tag makes
+/// attributes of what follows, names and values alike.
 fn leads_only_to_the_web(html: &str) -> bool {
-    /// The elements whose text is written out as it is.
-    const BARE: [&str; 4] = ["pre", "textarea", "script", "style"];
-    let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(html);
-    let (mut bare_tag, mut text) = (false, String::new());
-    let mut nodes = vec![dom.document.clone()];
-    while let Some(node) = nodes.pop() {
-        let children = node.children.borrow();
-        match &node.data {
-            NodeData::Text { contents } => text.push_str(&contents.borrow()),
-            NodeData::Element { name, attrs, .. } => {
-                text.push_str(&name.local);
-                bare_tag |= BARE.contains(&&*name.local)
-                    && children.iter().any(|child| match &child.data {
-                        NodeData::Text { contents } => contents.borrow().contains('<'),
-                        _ => false,
-                    });
-                for attr in attrs.borrow().iter() {
-                    match &*attr.name.local {
-                        "href" | "xlink:href" if !opens_the_web_at_most(&attr.value) => {
-                            return false;
+    let first = FirstParse::of(html);
+    first.hrefs.iter().all(|href| opens_the_web_at_most(href))
+        && !first.named_as_value
+        && !(first.tag_in_text && first.words.contains("href"))
+}
+
+/// Whether the text view finds no image in `html`, whatever its address. Once a
+/// tag may begin in a text or a value, its name may be nowhere.
+pub(crate) fn has_no_image(html: &str) -> bool {
+    let first = FirstParse::of(html);
+    !first.image
+        && !((first.tag_in_text || first.tag_in_value)
+            && IMAGES.iter().any(|name| first.words.contains(name)))
+}
+
+/// How a tag for an image can be spelled.
+const IMAGES: [&str; 2] = ["img", "image"];
+
+/// What the text view's first parse of some HTML finds, as far as it says what
+/// the second can.
+///
+/// The view parses HTML, writes out what it got and parses that, and what it
+/// draws is from the second time. In the writing (`text/format/html5minify` in
+/// gpui-component) an escape can be lost: a `<` in some elements' text or in a
+/// value then begins a tag, and an entity made of an escaped `&` is one.
+#[derive(Default)]
+struct FirstParse {
+    hrefs: Vec<String>,
+    /// An attribute's name begins with `=`. After an attribute without a value
+    /// it reads as one.
+    named_as_value: bool,
+    image: bool,
+    /// There is a `<` in a text that is written out as it is.
+    tag_in_text: bool,
+    /// There is one in a value. It is written out as it is if the value needs
+    /// no quotes.
+    tag_in_value: bool,
+    /// All names but those of the `hrefs`, all values and texts, in lower case,
+    /// one after the other and without the blanks: those at the ends of a text
+    /// are dropped, and comments between two.
+    words: String,
+}
+
+impl FirstParse {
+    fn of(html: &str) -> Self {
+        /// The elements whose text is written out as it is.
+        const BARE: [&str; 4] = ["pre", "textarea", "script", "style"];
+        let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(html);
+        let (mut found, mut words) = (Self::default(), String::new());
+        let mut nodes = vec![dom.document.clone()];
+        while let Some(node) = nodes.pop() {
+            let children = node.children.borrow();
+            match &node.data {
+                NodeData::Text { contents } => words.push_str(&contents.borrow()),
+                NodeData::Element { name, attrs, .. } => {
+                    words.push_str(&name.local);
+                    found.image |= IMAGES.contains(&&*name.local);
+                    found.tag_in_text |= BARE.contains(&&*name.local)
+                        && children.iter().any(|child| match &child.data {
+                            NodeData::Text { contents } => contents.borrow().contains('<'),
+                            _ => false,
+                        });
+                    for attr in attrs.borrow().iter() {
+                        found.tag_in_value |= attr.value.contains('<');
+                        match &*attr.name.local {
+                            "href" | "xlink:href" => found.hrefs.push(attr.value.to_string()),
+                            name => {
+                                found.named_as_value |= name.starts_with('=');
+                                words.push_str(name);
+                            }
                         }
-                        "href" | "xlink:href" => {}
-                        // After an attribute without a value it reads as one.
-                        name if name.starts_with('=') => return false,
-                        name => text.push_str(name),
+                        words.push_str(&attr.value);
                     }
-                    text.push_str(&attr.value);
                 }
+                _ => {}
             }
-            _ => {}
+            nodes.extend(children.iter().rev().cloned());
         }
-        nodes.extend(children.iter().rev().cloned());
+        words.retain(|c| !c.is_ascii_whitespace());
+        words.make_ascii_lowercase();
+        found.words = words;
+        found
     }
-    // Blanks at the ends of a text are dropped, and comments between two.
-    text.retain(|c| !c.is_ascii_whitespace());
-    !(bare_tag && text.to_ascii_lowercase().contains("href"))
 }
 
 fn opens_the_web_at_most(href: &str) -> bool {
@@ -631,6 +674,27 @@ mod tests {
             assert!(!opened.contains(&url), "{source}: {opened:?}");
             let (opened, _) = clicks::everywhere(cx, view(source.clone().into()));
             assert!(opened.contains(&url), "{source} is a link: {opened:?}");
+        }
+    }
+
+    #[test]
+    fn html_with_an_escape_and_no_image_is_no_image() {
+        for html in [
+            "<pre>let x: Vec&lt;u8&gt; = 1 &lt; 2;</pre>",
+            "<details><summary>The image</summary>x &lt; y</details>",
+            "<p align=\"center\" title=\"an image\">1 &lt; 2</p>",
+            "<p title=\"a &lt; b\">x</p>",
+            "</b>",
+        ] {
+            assert!(has_no_image(html), "{html}");
+        }
+        for html in [
+            "<img>",
+            "<p><IMAGE src=\"x.png\"></p>",
+            "<svg><image/></svg>",
+            "<a href=\"https://example.com/&gt;&lt;img/\" src=\"x.png\">x</a>",
+        ] {
+            assert!(!has_no_image(html), "{html}");
         }
     }
 

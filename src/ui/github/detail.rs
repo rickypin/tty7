@@ -1084,7 +1084,7 @@ const UNSAFE_BLOCK: &str = "tty7-github-unsafe-block";
 /// Whether `node` and everything under it is what
 /// `core::github::markdown::sanitize` promises: no images but `images`, links
 /// (and link definitions) only to web and mail targets, and raw HTML with no
-/// `<img>` or unsafe `href`/`src`.
+/// `<img>` or unsafe `href`/`src`, nor text that the view makes an image of.
 fn renders_safely(node: &gpui_component::text::markdown_ast::Node, images: Images) -> bool {
     use gpui_component::text::markdown_ast::Node;
     use tty7_core::core::github::markdown::{html_is_safe, is_safe_target};
@@ -1094,7 +1094,7 @@ fn renders_safely(node: &gpui_component::text::markdown_ast::Node, images: Image
         Node::ImageReference(_) => false,
         Node::Link(link) => is_safe_target(&link.url),
         Node::Definition(def) => is_safe_target(&def.url),
-        Node::Html(html) => html_is_safe(&html.value),
+        Node::Html(html) => html_is_safe(&html.value) && links::has_no_image(&html.value),
         _ => true,
     };
     here && node
@@ -1234,5 +1234,65 @@ mod link_tests {
         let opened: Vec<_> = opened.iter().filter(|url| *url != "#").collect();
         assert_eq!(opened, ["https://example.com/a"]);
         assert_eq!(asked, Vec::<String>::new());
+    }
+
+    /// What drawing `build` asks the web for.
+    fn fetched(
+        cx: &mut TestAppContext,
+        build: impl Fn(&mut Window, &mut gpui::App) -> AnyElement + 'static,
+    ) -> Vec<String> {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = {
+            let asked = asked.clone();
+            gpui::http_client::FakeHttpClient::create(move |request| {
+                asked.lock().unwrap().push(request.uri().to_string());
+                async { anyhow::bail!("there is no web in a test") }
+            })
+        };
+        cx.update(|cx| cx.set_http_client(client));
+        everywhere(cx, build);
+        let asked = asked.lock().unwrap();
+        asked.clone()
+    }
+
+    /// The view reads HTML twice, and the second time can find a tag in what
+    /// was text to the first, and to the check of the source.
+    #[gpui::test]
+    fn no_image_from_elsewhere_is_loaded_however_it_is_written(cx: &mut TestAppContext) {
+        let sources = [
+            "<pre>&lt;img src=\"URL\"&gt;</pre>",
+            "<pre>&lt;IMAGE src=\"URL\"&gt;</pre>",
+            "<pre>&lt;i<!-- -->&#109;g src=\"URL\"&gt;</pre>",
+            "<textarea>&lt;/textarea&gt;&lt;img src=\"URL\"&gt;</textarea>",
+            "<p><svg><style>&lt;/style&gt;&lt;/svg&gt;&lt;img src=\"URL\"&gt;",
+            // In the value of an attribute, with the address in the next one.
+            "<p title=\"x&gt;&lt;img/\" src=\"URL\">one two three</p>",
+            "<p title=\"x&gt;&lt;image/\" src=\"URL\">one two three</p>",
+            "<p><a href=\"https://example.com/&gt;&lt;img/\" src=\"URL\">one two three</a></p>",
+            "one <b title=\"x&gt;&lt;img/\" src=\"URL\">two</b> three",
+        ];
+        for (i, source) in sources.into_iter().enumerate() {
+            let url = |of: &str| format!("https://{of}.example.com/{i}.png");
+            for images in [Images::None, Images::GitHubHosted] {
+                let text = source.replace("URL", &url("shown"));
+                let got = fetched(cx, move |_, cx| {
+                    safe_markdown("text".into(), &text, images, cx)
+                });
+                assert_eq!(got, Vec::<String>::new(), "{source}");
+            }
+            // As the view has it on its own.
+            let text = SharedString::from(source.replace("URL", &url("plain")));
+            let got = fetched(cx, move |_, _| {
+                gpui_component::text::TextView::markdown("text", text.clone()).into_any_element()
+            });
+            assert_eq!(got, [url("plain")], "{source} is an image");
+        }
+
+        let hosted = "https://github.com/user-attachments/assets/1";
+        let text = format!("![one]({hosted}) <pre>two &lt;three&gt;</pre>");
+        let got = fetched(cx, move |_, cx| {
+            safe_markdown("text".into(), &text, Images::GitHubHosted, cx)
+        });
+        assert_eq!(got, [hosted]);
     }
 }
