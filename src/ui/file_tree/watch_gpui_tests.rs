@@ -2,6 +2,8 @@
 //! a folder in it cannot be watched.
 #![cfg(test)]
 
+use std::sync::atomic::Ordering;
+
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::render_idle_gpui_tests::{files_panel_on, scratch, serial};
@@ -67,17 +69,19 @@ impl Tree {
     fn watched_by(&mut self, refused: Option<std::io::ErrorKind>) -> Arc<Watches> {
         let machine = MuteHost::new(HostId::LOCAL);
         let watches = machine.watches(refused);
-        self.app.update(&mut self.vcx, |app, cx| {
-            crate::ui::host_registry::HostRegistry::insert(cx, machine);
-            cx.notify();
-            app.file_tree.watch = None;
-            app.file_tree.watched.clear();
-        });
+        self.goes_to(machine);
         let asked = watches.clone();
         self.until("it is asked to watch", move |app, _| {
             app.file_tree.watch.is_some() && !asked.asked.lock().unwrap().is_empty()
         });
         watches
+    }
+
+    fn goes_to(&mut self, machine: Arc<MuteHost>) {
+        self.app.update(&mut self.vcx, |_, cx| {
+            crate::ui::host_registry::HostRegistry::insert(cx, machine);
+            cx.notify();
+        });
     }
 
     fn idle(&mut self) {
@@ -195,4 +199,96 @@ fn a_tree_with_no_folder_left_gives_up_those_it_had(cx: &mut TestAppContext) {
     tree.until("it is asked to watch nothing", |_, _| {
         watches.asked.lock().unwrap().iter().any(Vec::is_empty)
     });
+}
+
+/// The folders have the same paths on both machines, so nothing but the machine
+/// tells the answer of the one from that of the other.
+#[gpui::test]
+fn an_answer_of_the_machine_before_is_not_one_of_this(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let mut tree = Tree::new(cx, "other-machine");
+    let before = tree.watched_by(None);
+    tree.idle();
+    let watch = (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watch.clone().unwrap());
+    // Whoever waits for an answer of it knows it by one of these.
+    let waiting = Arc::weak_count(&watch);
+    let late = before.answers.lock().unwrap();
+    let asked = before.asked.lock().unwrap().len();
+    tree.toggle("gen");
+    tree.until("the one before is asked", |_, _| {
+        before.asked.lock().unwrap().len() > asked
+    });
+
+    // This one is asked whatever the other does, and refuses.
+    let now = tree.watched_by(Some(std::io::ErrorKind::Other));
+    tree.until("it says that something is not refreshed", |app, cx| {
+        app.file_tree_watch_failing(cx)
+    });
+    assert_eq!(Arc::weak_count(&watch), waiting + 1);
+    drop(late);
+    tree.until("the answer of the one before is in", |_, _| {
+        Arc::weak_count(&watch) == waiting
+    });
+    assert!(tree.failing(), "the one before did not refuse");
+    // Another refusal of this one can have come in since, but not undo this.
+    let watched = (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watched.clone());
+    assert_eq!(watched, HashSet::new(), "this one has watched nothing yet");
+    *now.refused.lock().unwrap() = None;
+    let root = HashSet::from([tree.root.clone()]);
+    tree.until("this one watches", |app, cx| {
+        app.file_tree.watched == root && !app.file_tree_watch_failing(cx)
+    });
+}
+
+/// Nor does the one there is now have to wait because that one refused.
+#[gpui::test]
+fn a_refusal_of_the_connection_before_is_not_one_of_this(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let mut tree = Tree::new(cx, "other-connection");
+    let (before, now) = (MuteHost::new(HostId::LOCAL), MuteHost::new(HostId::LOCAL));
+    let (refusing, watches) = (before.watches(None), now.watches(None));
+    let mut unopened = refusing.unopened.lock().unwrap();
+    tree.goes_to(before);
+    tree.until("the one before is asked", |_, _| {
+        refusing.opens.load(Ordering::SeqCst) > 0
+    });
+    tree.goes_to(now);
+    tree.vcx.run_until_parked();
+    *unopened = Some(std::io::ErrorKind::Other);
+    drop(unopened);
+    tree.until("this one watches", |app, cx| {
+        assert!(!app.file_tree_watch_failing(cx), "this one did not refuse");
+        app.file_tree.watch.is_some() && !watches.asked.lock().unwrap().is_empty()
+    });
+}
+
+/// What came to be in it between its listing and its watch is told by nobody.
+#[gpui::test]
+fn a_folder_is_listed_again_once_it_is_watched(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let mut tree = Tree::new(cx, "listed-before");
+    let watches = tree.watched_by(None);
+    tree.toggle("gen");
+    let (root, gen_dir) = (tree.root.clone(), tree.root.join("gen"));
+    tree.until("only the root is watched", |app, _| {
+        app.file_tree.watched == HashSet::from([root.clone()])
+    });
+
+    let answers = watches.answers.lock().unwrap();
+    tree.toggle("gen");
+    tree.shows(&["gen", "a.txt"]);
+    tree.until("it is asked to watch the folder", |_, _| {
+        let asked = watches.asked.lock().unwrap();
+        asked.last().is_some_and(|dirs| dirs.contains(&gen_dir))
+    });
+    // One under way would put the listing right by itself.
+    tree.until("no listing is under way", |app, _| {
+        app.file_tree.loads.is_empty()
+    });
+    tree.app.update(&mut tree.vcx, |app, _| {
+        let children = &mut app.file_tree.children;
+        children.insert(HostId::LOCAL, gen_dir.clone(), Vec::new());
+    });
+    drop(answers);
+    tree.shows(&["gen", "a.txt"]);
 }

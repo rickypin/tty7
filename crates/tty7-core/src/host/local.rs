@@ -813,6 +813,9 @@ struct LocalWatchInner {
     poller: Option<notify::PollWatcher>,
     handler: RawHandler,
     dirs: Arc<Mutex<WatchedDirs>>,
+    /// The watcher was told to add or drop a directory, which may have failed,
+    /// since this was last looked at.
+    touched: bool,
 }
 
 /// What [`LocalWatchInner::settle`] came to.
@@ -821,6 +824,9 @@ struct Settled {
     /// The directories that were asked for and have a watch only now. What
     /// happened in them until then was reported to nobody.
     late: Vec<PathBuf>,
+    /// The directories that had a watch and still do, but may have missed
+    /// something in between.
+    interrupted: Vec<PathBuf>,
     /// Why a directory that is there has no watch, unless it is closed to the
     /// user. The others have theirs.
     failed: Option<io::Error>,
@@ -881,6 +887,7 @@ impl LocalWatchInner {
                 };
             }
         }
+        self.touched = true;
         let Err(mut e) = (self.watcher_for(dir)).watch(dir, RecursiveMode::NonRecursive) else {
             return Ok(true);
         };
@@ -894,6 +901,7 @@ impl LocalWatchInner {
     }
 
     fn let_go(&mut self, dir: &Path, held: &mut HashSet<PathBuf>) {
+        self.touched = true;
         let _ = self.watcher_for(dir).unwatch(dir);
         held.remove(dir);
     }
@@ -904,6 +912,8 @@ impl LocalWatchInner {
     fn settle(&mut self) -> Settled {
         let dirs = Arc::clone(&self.dirs);
         let set = &mut *lock(&dirs);
+        let before = set.held.clone();
+        self.touched = false;
         for d in std::mem::take(&mut set.lost) {
             self.let_go(&d, &mut set.held);
         }
@@ -984,6 +994,11 @@ impl LocalWatchInner {
             }
         }
         set.map_canonical();
+        if WATCHES_GO_BY_PATH && self.touched {
+            // FSEvents has one stream for all of them, and that starts over
+            // for each path added or taken away, also where that fails.
+            settled.interrupted = set.held.intersection(&before).cloned().collect();
+        }
         settled
     }
 }
@@ -994,11 +1009,13 @@ impl WatchHandle for LocalWatch {
         let before = lock(&inner.dirs).give(dirs);
         let Settled {
             mut late,
+            interrupted,
             failed,
             retry,
         } = inner.settle();
         // One that is new is the caller's to read once this returns.
         late.retain(|d| before.contains(d));
+        late.extend(interrupted);
         if retry || !late.is_empty() {
             let _ = self.raw_tx.send(Raw::Settled { late, retry });
         }
@@ -1053,6 +1070,7 @@ fn start_watch(
             poller: None,
             handler,
             dirs: Arc::clone(&watched),
+            touched: false,
         })),
         raw_tx,
         batch_tx: batch_tx.clone(),
@@ -1160,12 +1178,8 @@ fn coalesce(
             && let Some(inner) = inner.upgrade()
         {
             let settled = lock(&inner).settle();
-            if WATCHES_GO_BY_PATH && !settled.late.is_empty() {
-                // FSEvents has one stream for all of them, and that starts over
-                // for each path added.
-                batch.push_late(lock(&watched).held.iter().cloned().collect());
-            }
             batch.push_late(settled.late);
+            batch.push_late(settled.interrupted);
             let failed = settled.failed.map(|e| e.to_string());
             if let Some(e) = &failed
                 && failed != known

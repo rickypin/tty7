@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::core::config::RightPanelTab;
@@ -416,17 +416,28 @@ impl FileTreeState {
         (self.watch.is_some() && !asked) || !self.watch_retry.blocks(host, now)
     }
 
-    fn sync_watch(&mut self, host: SharedHost, dirs: HashSet<PathBuf>, cx: &mut Context<Tty7App>) {
+    /// Lets go of a watch that is not on `host`, but on another machine or on
+    /// the connection before this one. What that covers says nothing about
+    /// `host`, even where the folders have the same paths.
+    fn leave_other_watch(&mut self, host: &SharedHost) {
         if !self
             .watch_host
             .as_ref()
-            .is_some_and(|opened_with| Arc::ptr_eq(opened_with, &host))
+            .is_some_and(|opened_with| Arc::ptr_eq(opened_with, host))
         {
             self.watch = None;
             self.watch_host = None;
             self.watch_busy = false;
             self.watched.clear();
         }
+    }
+
+    /// Whether `sub` is the watch there is now.
+    fn is_watch(&self, sub: &Weak<WatchSub>) -> bool {
+        (self.watch.as_ref()).is_some_and(|w| std::ptr::eq(Arc::as_ptr(w), sub.as_ptr()))
+    }
+
+    fn sync_watch(&mut self, host: SharedHost, dirs: HashSet<PathBuf>, cx: &mut Context<Tty7App>) {
         // Whichever is under way looks again at what is wanted once it is done.
         if self.watch_opening || (self.watch.is_some() && self.watch_busy) {
             return;
@@ -437,15 +448,19 @@ impl FileTreeState {
         if let Some(sub) = self.watch.clone() {
             self.watch_busy = true;
             let asked = self.watch_want.clone();
+            let this_sub = Arc::downgrade(&sub);
             HostOps::run(
                 host,
                 cx,
                 move |_| sub.set_dirs(&want),
                 move |app: &mut Tty7App, result: std::io::Result<()>, cx| {
-                    app.file_tree.watch_busy = false;
-                    match result {
-                        Ok(()) => app.file_tree_watch_ok(asked, cx),
-                        Err(e) => app.file_tree_watch_refused(host_id, &e, cx),
+                    // The window can be on another machine by now.
+                    if app.file_tree.is_watch(&this_sub) {
+                        app.file_tree.watch_busy = false;
+                        match result {
+                            Ok(()) => app.file_tree_watch_ok(host_id, asked, cx),
+                            Err(e) => app.file_tree_watch_refused(host_id, &e, cx),
+                        }
                     }
                     if let Some(host) = app.active_host(cx) {
                         app.file_tree_sync_watch(host, cx);
@@ -471,6 +486,15 @@ impl FileTreeState {
             },
             move |app, result: std::io::Result<(Arc<WatchSub>, std::io::Result<()>)>, cx| {
                 app.file_tree.watch_opening = false;
+                // The window can be on another machine by now, or on another
+                // connection to this one. That is neither watched nor refused.
+                let now = app.active_host(cx);
+                if !(now.as_ref()).is_some_and(|now| Arc::ptr_eq(now, &opened_host)) {
+                    if let Some(now) = now {
+                        app.file_tree_sync_watch(now, cx);
+                    }
+                    return;
+                }
                 let (sub, covered) = match result {
                     Ok(sub) => sub,
                     Err(e) => {
@@ -497,12 +521,7 @@ impl FileTreeState {
                     // tree would sit there believing it is being told about
                     // changes.
                     let _ = app.update(cx, |app, cx| {
-                        let current = app
-                            .file_tree
-                            .watch
-                            .as_ref()
-                            .is_some_and(|w| std::ptr::eq(Arc::as_ptr(w), this_sub.as_ptr()));
-                        if current {
+                        if app.file_tree.is_watch(&this_sub) {
                             log::warn!("file tree: the watcher closed");
                             app.file_tree.watch = None;
                             app.file_tree.watch_host = None;
@@ -513,7 +532,7 @@ impl FileTreeState {
                 })
                 .detach();
                 match covered {
-                    Ok(()) => app.file_tree_watch_ok(opened_with, cx),
+                    Ok(()) => app.file_tree_watch_ok(host_id, opened_with, cx),
                     Err(e) => app.file_tree_watch_refused(host_id, &e, cx),
                 }
                 if let Some(host) = app.active_host(cx) {
@@ -1085,6 +1104,7 @@ impl Tty7App {
             .filter_map(|t| t.code.as_deref())
             .flat_map(|c| c.roots.iter().chain(c.expanded.iter()).cloned())
             .collect();
+        self.file_tree.leave_other_watch(&host);
         if self
             .file_tree
             .watch_needs_sync(host.id(), &union, Instant::now())
@@ -1093,15 +1113,27 @@ impl Tty7App {
         }
     }
 
-    fn file_tree_watch_ok(&mut self, covered: HashSet<PathBuf>, cx: &mut Context<Self>) {
-        self.file_tree.watched = covered;
-        if !self.file_tree.watch_retry.succeed() {
-            return;
-        }
+    fn file_tree_watch_ok(
+        &mut self,
+        host: HostId,
+        covered: HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let before = std::mem::replace(&mut self.file_tree.watched, covered.clone());
         // Whatever changed while nothing was listening never arrived as an
         // event, so every listing on screen is suspect.
-        self.file_tree.invalidate_all();
-        cx.notify();
+        let mut suspect = self.file_tree.watch_retry.succeed();
+        if suspect {
+            self.file_tree.invalidate_all();
+        } else {
+            // And so is that of a folder nothing listened to until now.
+            for dir in covered.difference(&before) {
+                suspect |= self.file_tree.invalidate_dir(host, dir);
+            }
+        }
+        if suspect {
+            cx.notify();
+        }
     }
 
     /// Some folder got no watch. The others have theirs, and keep it.

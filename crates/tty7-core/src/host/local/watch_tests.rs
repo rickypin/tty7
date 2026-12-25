@@ -136,6 +136,9 @@ impl Watcher for Stand {
 
     fn watch(&mut self, dir: &Path, _: RecursiveMode) -> notify::Result<()> {
         (self.before)(dir);
+        if !dir.is_dir() {
+            return Err(notify::Error::path_not_found());
+        }
         if self.watched.len() == self.room {
             return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
         }
@@ -164,6 +167,7 @@ fn bare(room: usize, before: fn(&Path)) -> LocalWatchInner {
         poller: None,
         handler: Arc::new(|_| {}),
         dirs: Default::default(),
+        touched: false,
     }
 }
 
@@ -221,20 +225,16 @@ fn a_directory_that_comes_while_the_one_above_gets_its_watch_is_seen() {
     }
 }
 
-/// The caller knows the directory as watched since long ago, and does not read
-/// it because it asked once more.
-#[test]
-fn asking_again_reports_what_was_missed() {
-    let (tmp, []) = dirs([]);
-    let dir = tmp.path().join("gen");
+/// A watch without the thread that tries again by itself, and what it has
+/// reported since that was last asked.
+fn unthreaded(before: fn(&Path)) -> (LocalWatch, impl Fn() -> Vec<PathBuf>) {
     let (raw_tx, raw_rx) = mpsc::channel();
     let watch = LocalWatch {
-        inner: Arc::new(Mutex::new(bare(9, |_| {}))),
+        inner: Arc::new(Mutex::new(bare(9, before))),
         raw_tx,
         batch_tx: smol::channel::unbounded().0,
     };
-    // Without the watchers to try again with.
-    let reported = || {
+    let reported = move || {
         let (tx, rx) = mpsc::channel();
         raw_rx.try_iter().for_each(|raw| tx.send(raw).unwrap());
         drop(tx);
@@ -248,11 +248,75 @@ fn asking_again_reports_what_was_missed() {
         );
         batch_rx.try_recv().unwrap_or_default()
     };
+    (watch, reported)
+}
+
+/// The caller knows the directory as watched since long ago, and does not read
+/// it because it asked once more.
+#[test]
+fn asking_again_reports_what_was_missed() {
+    let (tmp, []) = dirs([]);
+    let dir = tmp.path().join("gen");
+    let (watch, reported) = unthreaded(|_| {});
     watch.set_dirs(&[dir.clone()]).unwrap();
     assert!(reported().is_empty());
     fs::create_dir(&dir).unwrap();
     watch.set_dirs(&[dir.clone()]).unwrap();
     assert_eq!(reported(), [dir]);
+}
+
+/// Where one stream tells of all directories, it starts over for each that is
+/// added or taken away, and what happens in the others meanwhile is lost.
+#[test]
+fn those_that_another_one_interrupts_are_reported() {
+    let (_tmp, [kept, other]) = dirs(["kept", "other"]);
+    let both = [kept.clone(), other];
+    let interrupted: &[PathBuf] = if WATCHES_GO_BY_PATH { &both[..1] } else { &[] };
+    let (watch, reported) = unthreaded(|_| {});
+    watch.set_dirs(&[kept.clone()]).unwrap();
+    assert!(reported().is_empty());
+    watch.set_dirs(&both).unwrap();
+    assert_eq!(reported(), interrupted);
+    watch.set_dirs(&both).unwrap();
+    assert!(reported().is_empty(), "nothing was added or taken away");
+    watch.set_dirs(&[kept]).unwrap();
+    assert_eq!(reported(), interrupted);
+}
+
+/// The stream has started over by the time the other one turns out to be gone.
+#[test]
+fn those_that_a_failed_watch_interrupts_are_reported() {
+    let (_tmp, [kept, gone]) = dirs(["kept", "gone"]);
+    let both = [kept.clone(), gone];
+    let interrupted: &[PathBuf] = if WATCHES_GO_BY_PATH { &both[..1] } else { &[] };
+    let (watch, reported) = unthreaded(|dir| {
+        if dir.ends_with("gone") {
+            fs::remove_dir(dir).unwrap();
+        }
+    });
+    watch.set_dirs(&[kept]).unwrap();
+    assert!(reported().is_empty());
+    watch.set_dirs(&both).unwrap();
+    assert_eq!(reported(), interrupted);
+    watch.set_dirs(&both).unwrap();
+    assert!(reported().is_empty(), "it is known to be gone");
+}
+
+#[test]
+fn nothing_is_missed_while_another_directory_comes_and_goes() {
+    let (_tmp, [kept, other]) = dirs(["kept", "other"]);
+    let both = [kept.clone(), other];
+    let sub = LocalHost::new().watch(&both[..1]).unwrap();
+    let mut names = Vec::new();
+    for round in 0..20 {
+        names.push(format!("{round:02}"));
+        std::thread::scope(|s| {
+            s.spawn(|| sub.set_dirs(&both[..1 + (round + 1) % 2]).unwrap());
+            fs::write(kept.join(&names[round]), b"x").unwrap();
+        });
+        let want: Vec<&str> = names.iter().map(String::as_str).collect();
+        follow(&sub, &kept, &want);
+    }
 }
 
 /// What the file tree remembers may never come back, and is not to wake

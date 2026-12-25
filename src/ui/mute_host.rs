@@ -49,6 +49,11 @@ pub(crate) struct MuteHost {
 #[derive(Default)]
 pub(crate) struct Watches {
     pub(crate) refused: Mutex<Option<io::ErrorKind>>,
+    /// How often it was asked to open a watch.
+    pub(crate) opens: AtomicUsize,
+    /// Why it does not open a watch at all, if it does not. Whoever holds this
+    /// keeps it from answering that.
+    pub(crate) unopened: Mutex<Option<io::ErrorKind>>,
     /// The sets of directories it was asked to watch.
     pub(crate) asked: Mutex<Vec<Vec<PathBuf>>>,
     /// Whoever holds this keeps it from answering.
@@ -223,6 +228,10 @@ impl Host for MuteHost {
         let Some(watches) = self.watches.lock().unwrap().clone() else {
             return self.machine.watch(&[]);
         };
+        watches.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(why) = *watches.unopened.lock().unwrap() {
+            return Err(why.into());
+        }
         let sub = self.machine.watch(dirs)?;
         let events = sub.events().clone();
         Ok(WatchSub::new(events, Box::new(Watching(sub, watches))))
