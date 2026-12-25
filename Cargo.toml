@@ -359,10 +359,10 @@ version = "26.10.0+rp.1"
 # that, since a path dependency can't resolve on CI.
 #
 # `tree-sitter-languages` compiles the grammars the code editor highlights with.
-gpui-component = { git = "https://github.com/rickypin/gpui-component", rev = "f5d9ab30c31ebbd01dd3787d51499743e0d6043d", version = "0.5.2", features = [
+gpui-component = { git = "https://github.com/rickypin/gpui-component", rev = "d02674f07bbecb2261000d7c8a678eeba8b47453", version = "0.5.2", features = [
     "tree-sitter-languages",
 ] }
-gpui-component-assets = { git = "https://github.com/rickypin/gpui-component", rev = "f5d9ab30c31ebbd01dd3787d51499743e0d6043d", version = "0.5.1" }
+gpui-component-assets = { git = "https://github.com/rickypin/gpui-component", rev = "d02674f07bbecb2261000d7c8a678eeba8b47453", version = "0.5.1" }
 
 gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
 # Base features are cross-platform (`font-kit`, `runtime_shaders` only map to the

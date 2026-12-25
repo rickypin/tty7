@@ -3876,7 +3876,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.5.2"
-source = "git+https://github.com/rickypin/gpui-component?rev=f5d9ab30c31ebbd01dd3787d51499743e0d6043d#f5d9ab30c31ebbd01dd3787d51499743e0d6043d"
+source = "git+https://github.com/rickypin/gpui-component?rev=d02674f07bbecb2261000d7c8a678eeba8b47453#d02674f07bbecb2261000d7c8a678eeba8b47453"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3959,7 +3959,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-assets"
 version = "0.5.1"
-source = "git+https://github.com/rickypin/gpui-component?rev=f5d9ab30c31ebbd01dd3787d51499743e0d6043d#f5d9ab30c31ebbd01dd3787d51499743e0d6043d"
+source = "git+https://github.com/rickypin/gpui-component?rev=d02674f07bbecb2261000d7c8a678eeba8b47453#d02674f07bbecb2261000d7c8a678eeba8b47453"
 dependencies = [
  "anyhow",
  "gpui",
@@ -3973,7 +3973,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.5.1"
-source = "git+https://github.com/rickypin/gpui-component?rev=f5d9ab30c31ebbd01dd3787d51499743e0d6043d#f5d9ab30c31ebbd01dd3787d51499743e0d6043d"
+source = "git+https://github.com/rickypin/gpui-component?rev=d02674f07bbecb2261000d7c8a678eeba8b47453#d02674f07bbecb2261000d7c8a678eeba8b47453"
 dependencies = [
  "proc-macro2",
  "quote",
