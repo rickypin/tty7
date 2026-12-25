@@ -209,6 +209,9 @@ fn an_answer_of_the_machine_before_is_not_one_of_this(cx: &mut TestAppContext) {
     let mut tree = Tree::new(cx, "other-machine");
     let before = tree.watched_by(None);
     tree.idle();
+    let watch = (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watch.clone().unwrap());
+    // Whoever waits for an answer of it knows it by one of these.
+    let waiting = Arc::weak_count(&watch);
     let late = before.answers.lock().unwrap();
     let asked = before.asked.lock().unwrap().len();
     tree.toggle("gen");
@@ -221,15 +224,12 @@ fn an_answer_of_the_machine_before_is_not_one_of_this(cx: &mut TestAppContext) {
     tree.until("it says that something is not refreshed", |app, cx| {
         app.file_tree_watch_failing(cx)
     });
+    assert_eq!(Arc::weak_count(&watch), waiting + 1);
     drop(late);
-    tree.until("the one before has answered", |_, _| {
-        before.answered.load(Ordering::SeqCst) == before.asked.lock().unwrap().len()
+    tree.until("the answer of the one before is in", |_, _| {
+        Arc::weak_count(&watch) == waiting
     });
-    for _ in 0..20 {
-        tree.vcx.run_until_parked();
-        assert!(tree.failing(), "the one before did not refuse");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    assert!(tree.failing(), "the one before did not refuse");
     *now.refused.lock().unwrap() = None;
     let root = HashSet::from([tree.root.clone()]);
     tree.until("this one watches", |app, cx| {
@@ -246,8 +246,8 @@ fn a_refusal_of_the_connection_before_is_not_one_of_this(cx: &mut TestAppContext
     let (refusing, watches) = (before.watches(None), now.watches(None));
     let mut unopened = refusing.unopened.lock().unwrap();
     tree.goes_to(before);
-    tree.until("the one before is asked", |app, _| {
-        app.file_tree.watch_opening
+    tree.until("the one before is asked", |_, _| {
+        refusing.opens.load(Ordering::SeqCst) > 0
     });
     tree.goes_to(now);
     tree.vcx.run_until_parked();
