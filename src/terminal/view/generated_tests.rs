@@ -1,6 +1,6 @@
 //! Tab at a word whose candidates a command has to be asked for: what it
-//! prints is offered, and with nothing from it the shell gets the Tab, as it
-//! does when there was nothing to ask.
+//! prints is offered, and with nothing from it the line stays in the editor,
+//! as it does when there was nothing to ask.
 #![cfg(all(test, unix))]
 
 use super::*;
@@ -66,6 +66,23 @@ fn tab(cx: &mut TestAppContext, window: &WindowHandle<TerminalView>, line: &str)
         .unwrap();
 }
 
+/// The Tab found nothing, and `line` is still the editor's to finish.
+fn assert_line_stays(
+    cx: &mut TestAppContext,
+    window: &WindowHandle<TerminalView>,
+    daemon: &mut Stream,
+    line: &str,
+) {
+    window
+        .update(cx, |view, _, _| {
+            assert!(view.completion.is_none(), "{line}");
+            assert!(view.input_active(), "{line}");
+            assert_eq!(view.cmd.text(), line);
+        })
+        .unwrap();
+    assert_eq!(sent(daemon), "", "{line}");
+}
+
 /// What the pane has sent to its shell by now.
 fn sent(daemon: &mut Stream) -> String {
     daemon
@@ -109,14 +126,14 @@ fn a_package_s_scripts_come_into_the_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn with_nothing_from_its_generators_the_tab_goes_to_the_shell(cx: &mut TestAppContext) {
+fn with_nothing_from_its_generators_the_line_stays_in_the_editor(cx: &mut TestAppContext) {
     let bare = package("");
     let (window, mut daemon) = pane_in(cx, bare.path());
     tab(cx, &window, "npm run ");
     until(cx, &window, "the menu to close", |view| {
         view.completion.is_none()
     });
-    assert_eq!(sent(&mut daemon), "npm run \t");
+    assert_line_stays(cx, &window, &mut daemon, "npm run ");
 }
 
 /// The answer may be a second away, and the line is the user's meanwhile.
@@ -143,14 +160,12 @@ fn a_generator_that_is_not_run_does_not_hold_the_tab(cx: &mut TestAppContext) {
     std::fs::write(bare.path().join("notes.md"), b"").unwrap();
     let (window, mut daemon) = pane_in(cx, bare.path());
     tab(cx, &window, "yarn why ");
-    let waits = window
-        .update(cx, |view, _, _| view.completion.is_some())
-        .unwrap();
-    assert!(!waits, "there is nothing to wait for");
-    assert_eq!(sent(&mut daemon), "yarn why \t");
+    // No menu to wait in, and no file's name in place of a package's.
+    assert_line_stays(cx, &window, &mut daemon, "yarn why ");
 }
 
-/// Nor does it take the line to a shell that would hang.
+/// A directory that does not answer is named, where the Tab would otherwise do
+/// nothing and not say why.
 #[gpui::test]
 fn without_a_generator_to_run_the_directory_has_to_answer_too(cx: &mut TestAppContext) {
     let bare = tempfile::tempdir().unwrap();
@@ -174,38 +189,21 @@ fn without_a_generator_to_run_the_directory_has_to_answer_too(cx: &mut TestAppCo
     assert_eq!(sent(&mut daemon), "");
 }
 
-/// One that does not come back may be stuck in the directory, whenever the
-/// others are done.
+/// The menu is there for as long as one of them may still have something, and
+/// what the others had is no reason to give the line away.
 #[gpui::test]
-fn every_generator_has_to_answer_before_the_shell_gets_the_tab(cx: &mut TestAppContext) {
-    let nothing = || Some(Vec::new());
-    for (answers, left) in [
-        ([nothing(), nothing()], ""),
-        ([None, nothing()], "brew install "),
-        ([nothing(), None], "brew install "),
-    ] {
-        let bare = tempfile::tempdir().unwrap();
-        let (window, mut daemon) = pane_in(cx, bare.path());
-        let what = format!("{answers:?}");
-        let line = window
-            .update(cx, |view, _, cx| {
-                view.cmd.set("brew install ");
-                let tab = TabPress {
-                    line: view.cmd.text(),
-                    cursor: view.cmd.cursor(),
-                    prompt: view.terminal.prompt_cycle(),
-                    dirs: view.tab_dirs(),
-                };
-                let menu = CompletionSession::new(13, String::new(), Vec::new(), 2);
-                let generation = view.open_completion(menu);
-                for answer in answers {
-                    view.generator_came_back(generation, answer, tab.clone(), cx);
-                }
-                assert!(view.completion.is_none(), "{what}");
-                view.cmd.text()
-            })
-            .unwrap();
-        assert_eq!(line, left, "{what}");
-        assert_eq!(sent(&mut daemon).is_empty(), !left.is_empty(), "{what}");
-    }
+fn the_menu_waits_for_every_generator(cx: &mut TestAppContext) {
+    let bare = tempfile::tempdir().unwrap();
+    let (window, mut daemon) = pane_in(cx, bare.path());
+    window
+        .update(cx, |view, _, cx| {
+            view.cmd.set("brew install ");
+            let menu = CompletionSession::new(13, String::new(), Vec::new(), 2);
+            let generation = view.open_completion(menu);
+            view.completion_merge(generation, Vec::new(), cx);
+            assert!(view.completion.is_some(), "one is still out");
+            view.completion_merge(generation, Vec::new(), cx);
+        })
+        .unwrap();
+    assert_line_stays(cx, &window, &mut daemon, "brew install ");
 }

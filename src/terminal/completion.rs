@@ -634,8 +634,8 @@ pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) 
 /// on a foreign pane for a word that starts with `~` once unquoted, the way
 /// complete_path reads it. `~` is the *shell's* home there, and resolve_dir
 /// would expand it to this machine's; so no path source sees such a word,
-/// whether a command's spec asks for paths or not, and it is left to the
-/// shell instead of listing the wrong home.
+/// whether a command's spec asks for paths or not: no candidates, rather than
+/// those of the wrong home.
 fn path_cwd<'a>(
     word: &str,
     cwd: Option<&'a Path>,
@@ -835,8 +835,9 @@ fn collect_generators(arg: &Arg, cwd: &Path) -> Vec<PendingGenerator> {
             script: g.script.clone(),
         })
         .collect();
-    // With none to run, nothing has asked for this directory yet, and the
-    // shell must not get the line if it does not answer.
+    // With none to run, nothing has asked for this directory yet. Asked here,
+    // one that does not answer is named, where the Tab would do nothing and
+    // not say why.
     if pending.is_empty()
         && generates(arg)
         && let Some(_reading) = local_fs::read(cwd)
@@ -933,8 +934,6 @@ pub(super) struct CompletionSession {
     pub(super) filtered: Vec<usize>,
     pub(super) index: Option<usize>,
     pub(super) pending_generators: usize,
-    /// One of them did not answer, whatever the others had.
-    pub(super) unanswered: bool,
 }
 
 pub(super) struct Replacement {
@@ -971,7 +970,6 @@ impl CompletionSession {
             filtered,
             index: Some(0),
             pending_generators,
-            unanswered: false,
         }
     }
 
@@ -1579,7 +1577,7 @@ mod tests {
             );
         }
 
-        // `~` is the distro's home, not this machine's — leave it to the shell,
+        // `~` is the distro's home, not this machine's, so nothing is offered,
         // also where a command's spec asks for paths (as `vim`'s argument and
         // as the value of `git -C`), and however the word is quoted.
         for line in ["cat ~/ap", "vim ~/", "git -C ~/", "vim '~'/", "cat \\~/"] {

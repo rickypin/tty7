@@ -6270,11 +6270,11 @@ impl TerminalView {
             cursor,
             dirs: TabDirs { cwd, share_cwd },
             ..
-        } = tab.clone();
+        } = tab;
         let comp = match looked {
             Ok(comp) => comp,
-            // Not a line for the shell either: it would list the same
-            // directory, and hang there with the line in its hands.
+            // Said, where a Tab with no candidates says nothing: this one may
+            // have some once the directory answers again.
             Err(dir) => {
                 log::warn!("nothing to complete without an answer from {dir:?}");
                 self.remote_completion_notice = Some(match dir {
@@ -6322,7 +6322,7 @@ impl TerminalView {
         let Some(cwd) = cwd else { return };
         for pending in comp.pending {
             let script = pending.script;
-            let (cwd, tab) = (cwd.clone(), tab.clone());
+            let cwd = cwd.clone();
             cx.spawn(async move |this, cx| {
                 // A shell cannot be started in a directory that does not
                 // answer, and trying to holds the thread it is tried on.
@@ -6334,7 +6334,8 @@ impl TerminalView {
                 let overdue = std::time::Instant::now() + completion::GENERATOR_OVERDUE;
                 let results = local_fs::next(&from, overdue).await.flatten();
                 let _ = this.update(cx, |view, cx| {
-                    view.generator_came_back(generation, results, tab, cx);
+                    // One that did not answer has nothing for the menu.
+                    view.completion_merge(generation, results.unwrap_or_default(), cx);
                 });
             })
             .detach();
@@ -6540,41 +6541,14 @@ impl TerminalView {
         s
     }
 
-    /// Takes what a generator has for the menu that `tab` opened, `None` if it
-    /// did not answer.
-    fn generator_came_back(
-        &mut self,
-        generation: u64,
-        results: Option<Vec<super::generator::Parsed>>,
-        tab: TabPress,
-        cx: &mut Context<Self>,
-    ) {
-        if self.completion_generation != generation {
-            return;
-        }
-        let Some(menu) = self.completion.as_mut() else {
-            return;
-        };
-        menu.unanswered |= results.is_none();
-        let unanswered = menu.unanswered;
-        let spent = self.completion_merge(generation, results.unwrap_or_default(), cx);
-        // The same as no candidates to begin with. If one did not answer it is
-        // not: the shell would hang in the same directory.
-        if spent && !unanswered {
-            self.finish_late_tab(tab, Ok(None), cx);
-        }
-    }
-
-    /// `true` if that was the last answer and the menu closed for want of a
-    /// candidate.
     fn completion_merge(
         &mut self,
         generation: u64,
         results: Vec<super::generator::Parsed>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.completion_generation != generation || self.completion.is_none() {
-            return false;
+            return;
         }
         let word_start = self.completion.as_ref().map(|s| s.word_start).unwrap_or(0);
         let chars: Vec<char> = self.cmd.text().chars().collect();
@@ -6608,7 +6582,6 @@ impl TerminalView {
             self.close_completion();
         }
         cx.notify();
-        spent
     }
 
     fn completion_tab_step(&mut self, forward: bool, cx: &mut Context<Self>) {
