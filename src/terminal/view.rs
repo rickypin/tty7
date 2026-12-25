@@ -14259,6 +14259,8 @@ mod gpui_tests {
         });
     }
 
+    /// Lets the test's clock run as well, a frame a round: a repaint for output
+    /// soon after another waits for its frame (`repaint_on_output`).
     fn wait_for_view(
         cx: &mut TestAppContext,
         view: &Entity<TerminalView>,
@@ -14266,6 +14268,9 @@ mod gpui_tests {
         mut done: impl FnMut(&mut TerminalView, &mut Context<TerminalView>) -> bool,
     ) {
         for _ in 0..1000 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(17));
             cx.run_until_parked();
             if view.update(cx, |view, cx| done(view, cx)) {
                 return;
