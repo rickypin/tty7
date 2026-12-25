@@ -539,7 +539,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsIdentityFiles => "秘密鍵ファイル",
         L10nKey::SettingsIdentityFilesDesc => "秘密鍵のパス（1 行に 1 つ。%h/%r は展開されます）",
         L10nKey::SettingsAgentForwarding => "エージェント転送",
-        L10nKey::SettingsAgentForwardingDesc => "ローカルの ssh-agent を接続先へ転送します",
+        L10nKey::SettingsAgentForwardingDesc => {
+            "接続を切るまで、このホスト上のプログラムが SSH エージェントの鍵で署名できるようにします。新しく開いたペインと再接続したペインに適用されます"
+        }
         L10nKey::SettingsProxyCommand => "ProxyCommand",
         L10nKey::SettingsProxyCommandDesc => "転送コマンド（%h/%p/%r は置換されます）",
         L10nKey::SettingsSocks5Proxy => "SOCKS5 プロキシ",

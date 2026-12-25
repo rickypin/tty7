@@ -64,6 +64,7 @@ instead of a password echoing into your shell.
 | **User** | Login user — blank resolves at connect time |
 | **Auth** | *Auto* (tries every applicable method), *GSSAPI*, *Password*, *Key*, *Agent*, or *2FA* |
 | **Jump host** | Another profile, or the `ProxyJump` the host was imported with — see [Jump hosts](#jump-hosts) |
+| **ForwardAgent** | Let programs on the host use your SSH agent, off by default — see [Agent forwarding](#agent-forwarding) |
 | **Port forwarding** | Rules opened with the connection |
 
 **Defaults** at the top of the list is inherited by every host, so a setting you
@@ -151,11 +152,12 @@ here: the host sends what is to be signed and gets the signature back.
 
 It is off by default, and on for
 
+- a saved host with **ForwardAgent** switched on in its form under **Settings →
+  SSH → Hosts**. That counts for panes opened or reconnected after you save it,
+  and one that is open stays as it is. Importing the host again sets it to what
+  `~/.ssh/config` says.
 - a host with `ForwardAgent yes` in `~/.ssh/config`, whether you import it or
   connect to its alias
-- a saved host with `"agent_forward": true` in
-  [servers.json](/reference/configuration#ssh). The host form has no field for
-  it, and importing a host again sets it to what `~/.ssh/config` says.
 
 <Warning>
   While a pane that forwards the agent is open, whoever administers the host, or

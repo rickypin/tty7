@@ -469,7 +469,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsIdentityFiles => "身份文件",
         L10nKey::SettingsIdentityFilesDesc => "私钥路径，每行一个（支持 %h/%r 展开）。",
         L10nKey::SettingsAgentForwarding => "ssh-agent 转发",
-        L10nKey::SettingsAgentForwardingDesc => "将本机 ssh-agent 转发到该连接。",
+        L10nKey::SettingsAgentForwardingDesc => {
+            "允许此主机上的程序用你的 ssh-agent 里的密钥签名，直到你断开连接。对新打开或重新连接的窗格生效。"
+        }
         L10nKey::SettingsProxyCommand => "代理命令",
         L10nKey::SettingsProxyCommandDesc => "传输命令（%h/%p/%r 会被替换）。",
         L10nKey::SettingsSocks5Proxy => "SOCKS5 代理",

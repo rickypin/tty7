@@ -526,7 +526,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsIdentityFiles => "Identity files",
         L10nKey::SettingsIdentityFilesDesc => "Private-key paths, one per line (%h/%r expand).",
         L10nKey::SettingsAgentForwarding => "Agent forwarding",
-        L10nKey::SettingsAgentForwardingDesc => "Forward the local ssh-agent to the connection.",
+        L10nKey::SettingsAgentForwardingDesc => {
+            "Lets programs on this host sign with the keys in your SSH agent until you disconnect. Applies to newly opened or reconnected panes."
+        }
         L10nKey::SettingsProxyCommand => "ProxyCommand",
         L10nKey::SettingsProxyCommandDesc => "Transport command (%h/%p/%r substituted).",
         L10nKey::SettingsSocks5Proxy => "SOCKS5 proxy",

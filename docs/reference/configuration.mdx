@@ -227,7 +227,7 @@ Each object in `ssh_profiles` can also set:
 | Key | Type | Default | |
 |---|---|---|---|
 | `warn_on_close` | bool | — | `ssh_warn_on_close` for this host. `false` also ends its sessions without asking when a remote workspace's window leaves them behind. |
-| `agent_forward` | bool | `false` | [Agent forwarding](/remote/ssh#agent-forwarding): programs on that host can use this machine's SSH agent. |
+| `agent_forward` | bool | `false` | [Agent forwarding](/remote/ssh#agent-forwarding): programs on that host can use this machine's SSH agent. **ForwardAgent** in the host's form. |
 | `remote_clipboard_write` | bool | `false` | Allow programs on that SSH host to write PNG, JPEG, GIF, or WebP images to this machine's clipboard with OSC 5522. |
 
 ## Updates and network

@@ -761,6 +761,51 @@ impl Tty7App {
                         .max_w(px(FORM_FIELD_W)),
                 )
         };
+        // The one row here that is not typed into. It says what it lets the host
+        // do, which the keyword does not, and is in view whenever the address
+        // is: a host that is given another one keeps what it is set to.
+        let agent_forward = h_flex()
+            .items_start()
+            .child(
+                div()
+                    .w(px(SSH_LABEL_W))
+                    .flex_shrink_0()
+                    .text_size(fs(12.))
+                    .text_color(tk.muted)
+                    .child("ForwardAgent"),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(FORM_FIELD_W))
+                    .gap(px(4.))
+                    .child(
+                        h_flex().child(
+                            div()
+                                .debug_selector(|| "ssh-form-agent-forward".into())
+                                .child(
+                                    kit::switch("ssh-form-agent-forward")
+                                        .checked(form.agent_forward)
+                                        .label(t(L10nKey::SettingsAgentForwarding))
+                                        .on_click(cx.listener(|this, on: &bool, _window, cx| {
+                                            if let Some(form) = this.ssh_form_mut() {
+                                                form.agent_forward = *on;
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "ssh-form-agent-forward-desc".into())
+                            .w_full()
+                            .text_size(fs(11.5))
+                            .text_color(tk.muted)
+                            .child(t(L10nKey::SettingsAgentForwardingDesc)),
+                    ),
+            );
         let fields = v_flex()
             .gap(px(6.))
             .child(field("Alias", &form.name, false))
@@ -775,6 +820,7 @@ impl Tty7App {
                 v.child(secret(t(L10nKey::SettingsKeyPassphrase), &form.passphrase))
             })
             .child(field("ProxyJump", &form.jump, errors.jump.is_some()))
+            .child(agent_forward)
             // The algorithm overrides, folded away behind their group's name.
             // The labels are the ssh_config keywords like the rows above;
             // each box's placeholder says what blank means.
