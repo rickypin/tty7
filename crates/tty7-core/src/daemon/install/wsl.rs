@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt as _;
 
 use super::{
-    ExecOutput, InstallError, Installer, LoadedBinary, RemoteOps, RemoteStat, ServerBinarySource,
-    install_confirm, shell_quote,
+    ExecOutput, InstallError, Installer, LoadedBinary, NotRenamed, RemoteOps, RemoteStat,
+    ServerBinarySource, install_confirm, shell_quote,
 };
 
 pub const WSL_EXE: &str = "wsl.exe";
@@ -366,6 +366,17 @@ async fn invoke_async(
     })
 }
 
+/// What came of an `mv`. 1 is its own way to say no; any other end can be
+/// `wsl.exe`'s, which says nothing of what `mv` did before it.
+fn renamed(mv: Result<ExecOutput, String>) -> Result<(), NotRenamed> {
+    match mv {
+        Ok(out) if out.success() => Ok(()),
+        Ok(out) if out.status == Some(1) => Err(NotRenamed::Refused(out.failure_reason())),
+        Ok(out) => Err(NotRenamed::Unanswered(out.failure_reason())),
+        Err(e) => Err(NotRenamed::Unanswered(e)),
+    }
+}
+
 impl RemoteOps for WslRemoteOps {
     fn home_dir(&self) -> Result<String, String> {
         let out = self.sh(HOME_SCRIPT, COMMAND_TIMEOUT)?;
@@ -428,16 +439,14 @@ impl RemoteOps for WslRemoteOps {
         }
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), String> {
-        self.sh_ok(&format!(
-            "mv -f {} {}\n",
-            shell_quote(from),
-            shell_quote(to)
-        ))
+    fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
+        let script = format!("mv -f {} {}\n", shell_quote(from), shell_quote(to));
+        renamed(self.sh(&script, COMMAND_TIMEOUT))
     }
 
     fn remove_file(&self, path: &str) -> Result<(), String> {
-        self.sh_ok(&format!("rm -f {}\n", shell_quote(path)))
+        // Without -f, which calls a file that is not there deleted.
+        self.sh_ok(&format!("rm {}\n", shell_quote(path)))
     }
 
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>, String> {
@@ -1296,6 +1305,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn only_an_mv_that_says_no_counts_as_refused() {
+        let ended = |status| {
+            renamed(Ok(ExecOutput {
+                status,
+                stdout: String::new(),
+                stderr: String::new(),
+            }))
+        };
+        assert_eq!(ended(Some(0)), Ok(()));
+        assert!(matches!(ended(Some(1)), Err(NotRenamed::Refused(_))));
+        for status in [None, Some(-1i32 as u32)] {
+            let what = ended(status);
+            assert!(matches!(what, Err(NotRenamed::Unanswered(_))), "{what:?}");
+        }
+        assert!(matches!(
+            renamed(Err("did not answer within 30s".into())),
+            Err(NotRenamed::Unanswered(_))
+        ));
+    }
+
     #[derive(Default)]
     struct FakeDistro {
         files: StdMutex<BTreeMap<String, (Vec<u8>, u32)>>,
@@ -1405,9 +1435,11 @@ mod tests {
             Ok(())
         }
 
-        fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
             let mut files = self.files.lock().unwrap();
-            let entry = files.remove(from).ok_or("no such file")?;
+            let entry = files
+                .remove(from)
+                .ok_or(NotRenamed::Refused("no such file".into()))?;
             files.insert(to.to_string(), entry);
             Ok(())
         }
@@ -1613,7 +1645,7 @@ mod tests {
             fn put(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
                 self.0.put(path, bytes)
             }
-            fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+            fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
                 self.0.rename(from, to)
             }
             fn remove_file(&self, path: &str) -> Result<(), String> {

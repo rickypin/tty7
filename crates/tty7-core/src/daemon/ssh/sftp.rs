@@ -434,6 +434,37 @@ impl SftpManager {
         })
     }
 
+    /// [`SftpOp::Rename`], for a caller that has to know whether the server
+    /// refused it.
+    pub fn rename(
+        &self,
+        conn: &Arc<SshConnection>,
+        from: &str,
+        to: &str,
+    ) -> Result<(), NotRenamed> {
+        SshManager::global()
+            .handle()
+            .block_on(self.ask_to_rename(conn, from, to))
+    }
+
+    async fn ask_to_rename(
+        &self,
+        conn: &Arc<SshConnection>,
+        from: &str,
+        to: &str,
+    ) -> Result<(), NotRenamed> {
+        let sftp = match self.session_for(conn).await {
+            Ok(sftp) => sftp,
+            // Nothing was asked yet, so unlike the rename this can be tried
+            // again.
+            Err(_) => self
+                .session_for(conn)
+                .await
+                .map_err(NotRenamed::Unanswered)?,
+        };
+        rename(sftp.within(self.patience.answer), from, to).await
+    }
+
     pub fn op(&self, conn: &Arc<SshConnection>, op: &SftpOp) -> SftpOpResult {
         SshManager::global().handle().block_on(self.run(conn, op))
     }
@@ -1032,6 +1063,31 @@ fn not_done(e: SftpError, what: &str) -> String {
     }
 }
 
+/// Why a rename does not count as done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRenamed {
+    /// The server said no, and both names are as they were.
+    Refused(String),
+    /// The server did not say. It may have done it, or may yet, unless it was
+    /// never asked.
+    Unanswered(String),
+}
+
+impl From<NotRenamed> for String {
+    fn from(why: NotRenamed) -> Self {
+        match why {
+            NotRenamed::Refused(e) | NotRenamed::Unanswered(e) => e,
+        }
+    }
+}
+
+async fn rename(sftp: Remote<'_>, from: &str, to: &str) -> Result<(), NotRenamed> {
+    sftp.rename(from, to).await.map_err(|e| match e {
+        SftpError::Status(_) => NotRenamed::Refused(format!("rename failed: {e}")),
+        _ => NotRenamed::Unanswered(not_done(e, &format!("renamed {from} to {to}"))),
+    })
+}
+
 async fn run_op(sftp: Remote<'_>, op: &SftpOp) -> Result<SftpOpResult, String> {
     Ok(match op {
         SftpOp::Stat { path } => {
@@ -1070,10 +1126,7 @@ async fn run_op(sftp: Remote<'_>, op: &SftpOp) -> Result<SftpOpResult, String> {
             SftpOpResult::Done
         }
         SftpOp::Rename { from, to } => {
-            sftp.rename(from, to).await.map_err(|e| match e {
-                SftpError::Status(_) => format!("rename failed: {e}"),
-                _ => not_done(e, &format!("renamed {from} to {to}")),
-            })?;
+            rename(sftp, from, to).await?;
             SftpOpResult::Done
         }
         SftpOp::Chmod { path, mode } => {

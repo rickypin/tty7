@@ -6,7 +6,7 @@ use russh::ChannelMsg;
 use crate::daemon::protocol::{SftpOp, SftpOpResult};
 use crate::daemon::ssh::{SshConnection, SshManager, sftp::SftpManager};
 
-use super::{ExecOutput, RemoteOps, RemoteStat};
+use super::{ExecOutput, NotRenamed, RemoteOps, RemoteStat};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -123,12 +123,8 @@ impl RemoteOps for SshRemoteOps {
         SftpManager::global().put_bytes(&self.conn, path, bytes, on_progress)
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), String> {
-        self.sftp_op(SftpOp::Rename {
-            from: from.to_string(),
-            to: to.to_string(),
-        })
-        .map(|_| ())
+    fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
+        SftpManager::global().rename(&self.conn, from, to)
     }
 
     fn remove_file(&self, path: &str) -> Result<(), String> {

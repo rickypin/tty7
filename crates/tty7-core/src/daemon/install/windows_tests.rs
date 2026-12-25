@@ -65,6 +65,12 @@ struct FakeWindows {
     /// The image of the running daemon, in SFTP spelling.
     running: Mutex<Option<String>>,
     steps: Mutex<Vec<Step>>,
+    /// Moving the running image aside gets no answer, and is done or not.
+    aside_unanswered: Option<bool>,
+    /// The first rename of an upload is refused, whatever is in its way.
+    refuse_first_upload: Mutex<bool>,
+    /// What was moved aside cannot be looked at.
+    aside_unseen: bool,
 }
 
 impl FakeWindows {
@@ -80,6 +86,9 @@ impl FakeWindows {
             uploads_speak: ours(),
             running: Mutex::new(None),
             steps: Mutex::new(Vec::new()),
+            aside_unanswered: None,
+            refuse_first_upload: Mutex::new(false),
+            aside_unseen: false,
         }
     }
 
@@ -244,6 +253,9 @@ impl RemoteOps for FakeWindows {
     }
 
     fn stat(&self, path: &str) -> Result<Option<RemoteStat>, String> {
+        if self.aside_unseen && path.ends_with(".old") {
+            return Err("4: Failure".into());
+        }
         // Windows OpenSSH reports no execute bits for an .exe.
         Ok(self
             .files
@@ -290,17 +302,25 @@ impl RemoteOps for FakeWindows {
         Ok(())
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+    fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
         self.step(Step::Rename {
             from: from.to_string(),
             to: to.to_string(),
         });
         let mut files = self.files.lock().unwrap();
         // Windows OpenSSH renames without replacing.
-        if files.contains_key(to) {
-            return Err("4: Failure".into());
+        let refuse = to == BINARY && std::mem::take(&mut *self.refuse_first_upload.lock().unwrap());
+        if refuse || files.contains_key(to) {
+            return Err(NotRenamed::Refused("4: Failure".into()));
         }
-        let file = files.remove(from).ok_or("2: No such file")?;
+        let unanswered = self.aside_unanswered.filter(|_| to.ends_with(".old"));
+        let no_answer = || Err(NotRenamed::Unanswered("the server did not say".into()));
+        if unanswered == Some(false) {
+            return no_answer();
+        }
+        let file = files
+            .remove(from)
+            .ok_or(NotRenamed::Refused("2: No such file".into()))?;
         files.insert(to.to_string(), file);
         let mut speaks = self.speaks.lock().unwrap();
         if let Some(spoken) = speaks.remove(from) {
@@ -311,7 +331,10 @@ impl RemoteOps for FakeWindows {
         if running.as_deref() == Some(from) {
             *running = Some(to.to_string());
         }
-        Ok(())
+        match unanswered {
+            Some(_) => no_answer(),
+            None => Ok(()),
+        }
     }
 
     fn remove_file(&self, path: &str) -> Result<(), String> {
@@ -626,6 +649,67 @@ fn an_update_moves_the_running_image_aside_and_the_next_one_sweeps_it() {
     // The old image has stopped; the next update clears it away.
     installer(&host, &release, &user).replace_forced().unwrap();
     assert!(!host.has(&aside), "the moved-aside image was swept");
+}
+
+/// When the server does not say whether it moved the running image aside,
+/// that is looked up. Not moved, it may yet be, and by then it would be the
+/// new one.
+#[test]
+fn an_update_goes_on_only_if_the_old_image_was_moved_aside() {
+    for moved in [true, false] {
+        let mut host = FakeWindows::new("AMD64")
+            .installed(BINARY, ours())
+            .serving(BINARY);
+        host.aside_unanswered = Some(moved);
+        let release = Release::new();
+        let user = Approve(Mutex::new(Vec::new()));
+
+        let done = installer(&host, &release, &user).replace_forced();
+
+        assert_eq!(done.is_ok(), moved, "{:?}", done.err());
+        assert!(host.has(BINARY), "moved: {moved}");
+        let steps = host.steps();
+        assert!(
+            !steps.contains(&Step::Remove(BINARY.to_string())),
+            "{steps:?}"
+        );
+        let left: Vec<String> = host.files.lock().unwrap().keys().cloned().collect();
+        assert!(!left.iter().any(|f| f.ends_with(".tmp.exe")), "{left:?}");
+    }
+}
+
+/// Moved aside without an answer, and not to be seen there either: the upload
+/// is still put in place, or there would be no server under its name.
+#[test]
+fn an_update_goes_on_when_it_cannot_see_whether_the_old_image_was_moved() {
+    let mut host = FakeWindows::new("AMD64")
+        .installed(BINARY, ours())
+        .serving(BINARY);
+    host.aside_unanswered = Some(true);
+    host.aside_unseen = true;
+    let release = Release::new();
+    let user = Approve(Mutex::new(Vec::new()));
+
+    installer(&host, &release, &user)
+        .replace_forced()
+        .expect("the update goes through");
+    assert!(host.has(BINARY));
+}
+
+/// With no old image there, its name being free says nothing of a move that
+/// got no answer.
+#[test]
+fn a_first_install_does_not_take_a_free_name_for_a_finished_move() {
+    let mut host = FakeWindows::new("AMD64");
+    host.aside_unanswered = Some(false);
+    host.refuse_first_upload = Mutex::new(true);
+    let release = Release::new();
+    let user = Approve(Mutex::new(Vec::new()));
+
+    installer(&host, &release, &user)
+        .run()
+        .expect_err("a move may still be on its way");
+    assert!(!host.has(BINARY));
 }
 
 #[test]

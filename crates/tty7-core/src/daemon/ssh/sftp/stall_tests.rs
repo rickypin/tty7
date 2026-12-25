@@ -1043,6 +1043,56 @@ const BRIEF: Patience = Patience {
     transfer: Duration::from_millis(500),
 };
 
+/// The installer deletes the file in the way of a rename that was refused, and
+/// after one that was not answered that can be the renamed file.
+#[tokio::test]
+async fn a_rename_without_an_answer_is_not_a_refused_one() {
+    let files = a_bit_of_everything();
+    let sshd = FakeSshd::with_subsystem(Subsystem::Files(files.clone())).await;
+    let pane = sshd.conn.open_command_channel().await.unwrap();
+    let manager = SftpManager::new(BRIEF);
+    let rename = |from, to| manager.ask_to_rename(&sshd.conn, from, to);
+
+    let refused = rename("/srv/nothing", "/srv/g").await;
+    assert!(
+        matches!(refused, Err(NotRenamed::Refused(ref said)) if said.starts_with("rename failed")),
+        "{refused:?}"
+    );
+    assert_eq!(rename("/srv/f", "/srv/g").await, Ok(()));
+
+    files.on_request(|request, _| {
+        request
+            .starts_with("rename ")
+            .then_some(Answer::Late(FOR_GOOD))
+    });
+    let unanswered = rename("/srv/g", "/srv/h").await;
+    assert!(
+        matches!(unanswered, Err(NotRenamed::Unanswered(ref said)) if said.contains("did not say")),
+        "{unanswered:?}"
+    );
+    assert!(files.at("/srv/h").is_some(), "done all the same");
+    drop(pane);
+
+    // No session to ask on says nothing of the file either.
+    sshd.hang_up().await;
+    let unasked = rename("/srv/h", "/srv/i").await;
+    assert!(
+        matches!(unasked, Err(NotRenamed::Unanswered(_))),
+        "{unasked:?}"
+    );
+}
+
+/// No session, no rename asked for: that can be tried again, and is.
+#[tokio::test]
+async fn a_rename_that_was_never_sent_is_tried_again() {
+    let files = a_bit_of_everything();
+    let sshd = FakeSshd::with_subsystem(Subsystem::RefusedOnce(files.clone())).await;
+    let manager = SftpManager::new(BRIEF);
+    let renamed = manager.ask_to_rename(&sshd.conn, "/srv/f", "/srv/g").await;
+    assert_eq!(renamed, Ok(()));
+    assert_eq!(files.requests("rename"), 1);
+}
+
 #[tokio::test]
 async fn a_silent_session_is_replaced_and_only_a_question_asked_again() {
     let files = a_bit_of_everything();

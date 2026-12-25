@@ -47,6 +47,8 @@ pub(crate) enum Subsystem {
     Files(RemoteFiles),
     /// CHANNEL_FAILURE: sshd with no `Subsystem sftp` line.
     Refused,
+    /// [`Self::Refused`] the first time, and then [`Self::Files`].
+    RefusedOnce(RemoteFiles),
     /// Success, then the program behind it exits without a byte: a
     /// `Subsystem` line naming an sftp-server that is not installed.
     Exits,
@@ -118,6 +120,10 @@ impl server::Handler for Sshd {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         match &self.subsystem {
+            Subsystem::RefusedOnce(files) => {
+                session.channel_failure(channel)?;
+                self.subsystem = Subsystem::Files(files.clone());
+            }
             Subsystem::Refused => session.channel_failure(channel)?,
             Subsystem::Exits => {
                 session.channel_success(channel)?;

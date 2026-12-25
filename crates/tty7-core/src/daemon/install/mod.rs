@@ -17,6 +17,7 @@ pub use asset::{RemotePaths, RemotePlatform, UnsupportedTarget};
 pub use checksums::ChecksumError;
 
 use crate::daemon::ssh::SshConnection;
+pub use crate::daemon::ssh::sftp::NotRenamed;
 
 pub fn client_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -83,7 +84,7 @@ pub trait RemoteOps: Send + Sync {
         }
         result
     }
-    fn rename(&self, from: &str, to: &str) -> Result<(), String>;
+    fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed>;
     fn remove_file(&self, path: &str) -> Result<(), String>;
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>, String>;
 }
@@ -1148,32 +1149,87 @@ impl<'a> Installer<'a> {
             }
         };
 
-        if let Err(reason) = self.ops.rename(&temp, &paths.binary) {
-            match paths.platform {
-                RemotePlatform::Unix => {
-                    let _ = self.ops.remove_file(&paths.binary);
-                }
-                // Windows will not delete an image that is running — and the
-                // one at this path is running whenever this is an update — but
-                // it will rename one. Moving it aside frees the name while the
-                // old daemon keeps executing from the moved file until the
-                // restart that follows.
-                RemotePlatform::Windows => {
-                    let aside = moved_aside(&paths.binary);
-                    if self.ops.rename(&paths.binary, &aside).is_err() {
-                        let _ = self.ops.remove_file(&paths.binary);
-                    }
-                }
-            }
-            self.ops
-                .rename(&temp, &paths.binary)
-                .map_err(|_| InstallError::Write {
-                    path: paths.binary.clone(),
-                    reason,
-                })?;
-        }
+        self.put_in_place(paths, &temp, total)
+            .map_err(|reason| InstallError::Write {
+                path: paths.binary.clone(),
+                reason,
+            })?;
 
         Ok((confirmed, spoke))
+    }
+
+    /// Renames the upload at `temp`, `size` bytes long, to the server's own
+    /// name. The binary that has the name now makes way only once the server
+    /// has refused to rename over it: without an answer, the file there may be
+    /// the upload.
+    fn put_in_place(&self, paths: &RemotePaths, temp: &str, size: u64) -> Result<(), String> {
+        let refused = match self.ops.rename(temp, &paths.binary) {
+            Ok(()) => return Ok(()),
+            Err(NotRenamed::Unanswered(why)) => {
+                return self.after_no_answer(paths, temp, size, why);
+            }
+            Err(NotRenamed::Refused(why)) => why,
+        };
+        match paths.platform {
+            RemotePlatform::Unix => {
+                let _ = self.ops.remove_file(&paths.binary);
+            }
+            // Windows will not delete an image that is running — and the
+            // one at this path is running whenever this is an update — but
+            // it will rename one. Moving it aside frees the name while the
+            // old daemon keeps executing from the moved file until the
+            // restart that follows.
+            RemotePlatform::Windows => {
+                let aside = moved_aside(&paths.binary);
+                match self.ops.rename(&paths.binary, &aside) {
+                    Ok(()) => {}
+                    Err(NotRenamed::Refused(_)) => {
+                        let _ = self.ops.remove_file(&paths.binary);
+                    }
+                    // Still to be done, it would take away what is put there
+                    // now. Where that cannot be seen, it more likely was done,
+                    // and the name is not to be left empty.
+                    Err(NotRenamed::Unanswered(why))
+                        if matches!(self.ops.stat(&aside), Ok(None)) =>
+                    {
+                        let _ = self.ops.remove_file(temp);
+                        return Err(why);
+                    }
+                    Err(NotRenamed::Unanswered(_)) => {}
+                }
+            }
+        }
+        match self.ops.rename(temp, &paths.binary) {
+            Ok(()) => Ok(()),
+            Err(NotRenamed::Unanswered(why)) => self.after_no_answer(paths, temp, size, why),
+            Err(NotRenamed::Refused(_)) => Err(refused),
+        }
+    }
+
+    /// For a rename of the upload that got no answer. Nothing but that takes
+    /// the upload from its name, which is this install's own; and deleted
+    /// there, it cannot be renamed any more.
+    fn after_no_answer(
+        &self,
+        paths: &RemotePaths,
+        temp: &str,
+        size: u64,
+        why: String,
+    ) -> Result<(), String> {
+        match self.ops.stat(temp) {
+            Ok(None) => match self.ops.stat(&paths.binary) {
+                Ok(Some(there)) if !there.is_dir && there.size == size => {
+                    log::info!("{why}; the upload is at {}, so it did", paths.binary);
+                    Ok(())
+                }
+                _ => Err(why),
+            },
+            Ok(Some(_)) if self.ops.remove_file(temp).is_ok() => Err(format!(
+                "{why}. It had not: the upload was still under its temporary name, and has been \
+                 deleted"
+            )),
+            _ => Err(why),
+        }
     }
 
     /// Best-effort removal of images [`Installer::install`] moved aside on
