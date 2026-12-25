@@ -408,6 +408,7 @@ fn the_daemon_takes_out_exactly_what_the_emulator_would_copy() {
 /// cannot be read is not the one that waits, and does not make room for another.
 #[test]
 fn a_frame_that_cannot_be_read_makes_no_room_for_another_image() {
+    crate::core::config::pin_test_config_dir();
     let (client_side, mut daemon) = test_stream_pair();
     let terminal = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
     for msg in [
