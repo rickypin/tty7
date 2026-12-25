@@ -614,6 +614,42 @@ fn send_loop(
     }
 }
 
+/// Tells the prompts a shell begins without having run a command. Those that
+/// follow one are known by the command's own marks ([`prompt_cycle`]).
+///
+/// An `A` alone does not say so. A shell draws the prompt it is at again as it
+/// sees fit, and what it draws may hold an `A`: PowerShell's and nushell's
+/// prompts do, one the user's own integration has written to can, and fish has
+/// one of its own. But tty7's integration for zsh, bash and fish reports the
+/// editing mode (`V`) right before the `A` it writes, and that only once for
+/// each prompt.
+///
+/// [`prompt_cycle`]: RemoteTerminal::prompt_cycle
+#[derive(Default)]
+struct PromptStarts {
+    reported_mode: bool,
+    /// A command has run whose prompt is yet to begin. The pane is at that
+    /// prompt already: `D` came as the command ended, and the shell's own
+    /// hooks run between the two.
+    command_ran: bool,
+}
+
+impl PromptStarts {
+    /// Takes the next mark, without its `133;`. `true` if it begins such a
+    /// prompt.
+    fn saw(&mut self, mark: &[u8]) -> bool {
+        match mark.first() {
+            Some(b'V') => self.reported_mode = true,
+            Some(b'C' | b'D') => self.command_ran = true,
+            Some(b'A') if std::mem::take(&mut self.reported_mode) => {
+                return !std::mem::take(&mut self.command_ran);
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 pub struct RemoteTerminal {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     pub events: smol::channel::Receiver<AlacEvent>,
@@ -1342,6 +1378,7 @@ impl RemoteTerminal {
                 let mut osc = OscNotifyScanner::default();
                 let mut mode_tok = OscTokenizer::new(&[b"133"]);
                 let mut zle_tok = OscTokenizer::new(&[b"133"]);
+                let mut prompt_starts = PromptStarts::default();
                 // #889: an OSC 0/2 the emulator above has already adopted, read
                 // a second time only to learn whether the program that wrote it
                 // has since exited. `TitleLifetime` is the daemon's rule too,
@@ -1498,11 +1535,10 @@ impl RemoteTerminal {
                                 });
                                 zle_tok.feed(&out_batch, |payload| {
                                     if let Some(mark) = payload.strip_prefix(b"133;") {
+                                        if prompt_starts.saw(mark) {
+                                            prompt_start_seq.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         match mark.first() {
-                                            Some(b'A') => {
-                                                prompt_start_seq.fetch_add(1, Ordering::Relaxed);
-                                                zle_reading.store(false, Ordering::Relaxed);
-                                            }
                                             Some(b'B') => {
                                                 zle_reading.store(true, Ordering::Relaxed);
                                                 // Back at a prompt: whatever
@@ -2335,7 +2371,9 @@ impl RemoteTerminal {
         self.shell_vi_mode.load(Ordering::Relaxed)
     }
 
-    /// Count of live `OSC 133;A` prompt-start marks observed on this pane.
+    /// How often the shell on this link has begun a prompt with no command
+    /// before it, as it does after Enter on an empty line: see
+    /// [`PromptStarts`].
     pub fn prompt_start_seq(&self) -> u64 {
         self.prompt_start_seq.load(Ordering::Relaxed)
     }
@@ -8108,45 +8146,47 @@ mod tests {
     }
 
     #[test]
-    fn prompt_start_seq_counts_live_osc_133_a_marks_only() {
+    fn prompt_start_seq_counts_prompts_that_no_command_came_before() {
         crate::core::config::pin_test_config_dir();
         let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
         let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
-        let poll = |want: u64| {
-            for _ in 0..200 {
-                if term.prompt_start_seq() == want {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+        // What a replay has in it was over before this link began.
+        DaemonMsg::Snapshot(b"\x1b]133;V;0\x07\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        for (what, marks, count) in [
+            ("the shell's first prompt", &["V;0", "A", "B"][..], 1),
+            ("Enter on an empty line", &["V;0", "A", "B"], 2),
+            // zsh and bash put `B` in the prompt, and draw it again with it.
+            ("the prompt drawn again", &["B"], 2),
+            // The prompts of iTerm2's integration and of PowerShell hold an
+            // `A` too, and one of fish's own has parameters.
+            ("the prompt drawn again, `A` and all", &["A", "B"], 2),
+            ("fish's own mark", &["A;click_events=1", "B"], 2),
+            ("vi mode", &["V;1", "A", "B"], 3),
+            (
+                "a command, and the prompt after it",
+                &["C;ls", "D;0", "V;0", "A", "B"],
+                3,
+            ),
+            ("Enter once more", &["V;0", "A", "B"], 4),
+        ] {
+            // Any other mark takes `zle_reading` down, so that the `B` at the
+            // end of these is what puts it up again.
+            for (marks, zle) in [(&["X"][..], false), (marks, true)] {
+                let marks: String = marks.iter().map(|m| format!("\x1b]133;{m}\x07")).collect();
+                DaemonMsg::Output(marks.into_bytes())
+                    .encode(&mut daemon_side)
+                    .unwrap();
+                daemon_side.flush().unwrap();
+                let arrived = (0..1000).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    term.zle_reading() == zle
+                });
+                assert!(arrived, "{what}");
             }
-            false
-        };
-        assert_eq!(term.prompt_start_seq(), 0);
-
-        // Snapshot replay must not advance the live counter.
-        DaemonMsg::Snapshot(b"\x1b]133;A\x07\x1b]133;B\x07".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        // Live non-A marks must not advance it either.
-        DaemonMsg::Output(b"\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        // A single live A mark advances it by 1.
-        DaemonMsg::Output(b"\x1b]133;A\x07\x1b]133;B\x07".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        daemon_side.flush().unwrap();
-        assert!(
-            poll(1),
-            "expected prompt_start_seq=1 after one live 133;A, got {}",
-            term.prompt_start_seq()
-        );
-
-        DaemonMsg::Output(b"\x1b]133;A\x07".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        daemon_side.flush().unwrap();
-        assert!(poll(2), "second live 133;A should increment to 2");
+            assert_eq!(term.prompt_start_seq(), count, "{what}");
+        }
     }
 
     #[test]

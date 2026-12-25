@@ -16145,9 +16145,9 @@ mod gpui_tests {
             })
             .unwrap();
 
-        // A fresh prompt (empty Enter / Ctrl+G / comment) emits live 133;A + 133;B
-        // without 133;C and must return ownership to the native editor.
-        DaemonMsg::Output(b"\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+        // A fresh prompt (empty Enter / Ctrl+G / comment) emits live 133;V + 133;A
+        // + 133;B without 133;C and must return ownership to the native editor.
+        DaemonMsg::Output(b"\x1b]133;V;0\x07\x1b]133;A\x07\x1b]133;B\x07".to_vec())
             .encode(&mut daemon)
             .unwrap();
         wait_for_input_active(&window, cx);

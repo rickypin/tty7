@@ -505,3 +505,84 @@ mod with_a_real_bash {
         assert_eq!(files_after(&out), ["done", "one", "two", "三"], "{out:?}");
     }
 }
+
+/// The line is in the shell's hands until the shell is done with it, so the
+/// editor keeps out for as long as this is the same prompt, however the shell
+/// marks it.
+#[gpui::test]
+fn a_prompt_that_has_the_line_is_the_shell_s_until_there_is_a_new_one(cx: &mut TestAppContext) {
+    let drawn_again = ["\x1b]133;A\x07$ \x1b]133;B\x07"].as_slice();
+    // The editor takes the prompt when the command ends, and the shell has
+    // yet to draw it: a git prompt can take a while.
+    let drawn_late = &["\x1b]133;V;0\x07\x1b]133;A\x07$ \x1b]133;B\x07"];
+    let after_a_command = ["\x1b]133;C;ls\x07", "\x1b]133;D;0\x07"].as_slice();
+    for (before, then) in [(&[][..], drawn_again), (after_a_command, drawn_late)] {
+        let (window, mut daemon) = pane_at_prompt(cx, false);
+        for marks in before {
+            send_marks(&mut daemon, marks, marks.contains("133;D"));
+        }
+        settle(cx, &window, &mut daemon, 'x');
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.input_active(), "{before:?}");
+                view.cmd.set("git ch");
+                view.handoff_tab_to_shell(false, cx);
+            })
+            .unwrap();
+        for marks in then {
+            send_marks(&mut daemon, marks, true);
+        }
+        settle(cx, &window, &mut daemon, 'y');
+        let shell_s = window
+            .update(cx, |view, _, _| !view.input_active())
+            .unwrap();
+        assert!(shell_s, "{before:?}, then {then:?}");
+
+        // Enter on what is an empty line by now, say.
+        send_marks(
+            &mut daemon,
+            "\r\n\x1b]133;V;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+            true,
+        );
+        settle(cx, &window, &mut daemon, 'z');
+        let editor_s = window.update(cx, |view, _, _| view.input_active()).unwrap();
+        assert!(editor_s, "{before:?}, then {then:?}");
+    }
+}
+
+/// `marks` as the shell writes them, and what the daemon makes of them.
+fn send_marks(daemon: &mut Stream, marks: &str, at_prompt: bool) {
+    DaemonMsg::Output(marks.as_bytes().to_vec())
+        .encode(daemon)
+        .unwrap();
+    DaemonMsg::Prompt {
+        active: true,
+        at_prompt,
+        last_exit: None,
+    }
+    .encode(daemon)
+    .unwrap();
+}
+
+/// Waits until the pane has read everything sent so far: a working directory
+/// of the test's own closes it.
+fn settle(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<TerminalView>,
+    daemon: &mut Stream,
+    name: char,
+) {
+    let last = std::path::PathBuf::from(format!("/{name}"));
+    DaemonMsg::Cwd(last.clone()).encode(daemon).unwrap();
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        let read = window
+            .update(cx, |view, _, _| view.cwd() == Some(last.clone()))
+            .unwrap();
+        if read {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the pane has not read everything");
+}
