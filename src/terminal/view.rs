@@ -22348,6 +22348,64 @@ mod prompt_handover_tests {
             .unwrap();
     }
 
+    /// Only the repaint waits for the next frame. What a program says in the
+    /// middle of a burst is dealt with as it comes, and a pane closed in the
+    /// middle of one leaves nothing behind.
+    #[gpui::test]
+    fn a_held_repaint_holds_nothing_else_back(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness(cx);
+        let view = window.root(cx).unwrap();
+        let repaints = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = repaints.clone();
+        cx.update(|cx| cx.observe(&view, move |_, _| counted.set(counted.get() + 1)))
+            .detach();
+        // The first of these is drawn at once, and the clock stands still.
+        view.update(cx, |v, cx| {
+            v.handle_event(AlacEvent::Wakeup, cx);
+            v.handle_event(AlacEvent::Wakeup, cx);
+            assert!(v.output_paint_pending);
+        });
+        drain(&mut daemon);
+        repaints.set(0);
+
+        view.update(cx, |v, cx| {
+            v.handle_event(AlacEvent::PtyWrite("\x1b[?62c".into()), cx);
+            let copied = "copied".to_string();
+            v.handle_event(
+                AlacEvent::ClipboardStore(
+                    alacritty_terminal::term::ClipboardType::Clipboard,
+                    copied,
+                ),
+                cx,
+            );
+            v.handle_event(AlacEvent::Title("vim".into()), cx);
+            assert!(v.pending_title.is_some() || v.title == "vim");
+        });
+        assert_eq!(drain(&mut daemon), b"\x1b[?62c");
+        let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("copied"));
+        assert_eq!(repaints.get(), 0, "none of these is drawn");
+
+        view.update(cx, |v, cx| {
+            v.handle_event(AlacEvent::Exit, cx);
+            assert!(v.terminal.exited);
+            assert!(v.output_paint_pending, "the frame it waits for is not over");
+        });
+        assert_eq!(repaints.get(), 1, "the end of the program is shown at once");
+
+        let closed = view.downgrade();
+        drop(view);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(closed.upgrade().is_none(), "the timer keeps no pane");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(17));
+        cx.run_until_parked();
+        assert_eq!(repaints.get(), 1);
+    }
+
     /// #1131: a wheel turned over one part of a TUI scrolled whichever part
     /// was last clicked. The wheel report carried the cell of the last button
     /// press, and only a click — or motion, for the few programs that ask for
