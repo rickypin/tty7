@@ -315,7 +315,11 @@ pub(crate) enum AfterUnsaved {
     /// the Right.
     CloseFiles(TabId, Vec<BufferId>),
     ClosePane(gpui::EntityId),
-    CloseWindow,
+    /// `keep_workspace` for a close that leaves the workspace even when it is
+    /// empty.
+    CloseWindow {
+        keep_workspace: bool,
+    },
     /// Stop or delete this workspace, with the function that does it.
     EndWorkspace(
         crate::core::session::WorkspaceId,
@@ -2964,7 +2968,9 @@ impl Tty7App {
                 }
             }
             AfterUnsaved::ClosePane(pane) => self.close_pane_after_unsaved(pane, window, cx),
-            AfterUnsaved::CloseWindow => self.close_window_after_unsaved(window, cx),
+            AfterUnsaved::CloseWindow { keep_workspace } => {
+                self.close_window_after_unsaved(keep_workspace, window, cx)
+            }
             AfterUnsaved::EndWorkspace(workspace, end) => {
                 crate::ui::windows::end_workspace(cx, workspace, end)
             }

@@ -2097,7 +2097,7 @@ impl Tty7App {
             // Unsaved editor buffers hold the window open until the question
             // about them is answered; the answer closes it.
             let asked = app.update(cx, |app, cx| {
-                app.close_waits_for_an_answer(Default::default(), window, cx)
+                app.close_waits_for_an_answer(false, Default::default(), window, cx)
             });
             if asked {
                 return false;
@@ -2200,9 +2200,11 @@ impl Tty7App {
     }
 
     /// Whether something in the window has to be asked about, or ended, before
-    /// it can close. That closes it then.
+    /// it can close. That closes it then, and leaves the workspace alone if
+    /// this close was to.
     fn close_waits_for_an_answer(
         &mut self,
+        keep_workspace: bool,
         agreed: crate::ui::ssh_leave::Agreed,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2214,15 +2216,18 @@ impl Tty7App {
             return true;
         }
         let unsaved = self.editor_unsaved();
-        let then = AfterUnsaved::CloseWindow;
+        let then = AfterUnsaved::CloseWindow { keep_workspace };
         let then = self.and_ending_ssh(Leaves::ThisWindow, agreed.clone(), then, cx);
-        let again = crate::ui::ssh_leave::in_this_window(window, cx, Self::close_window_agreed);
+        let again =
+            crate::ui::ssh_leave::in_this_window(window, cx, move |app, agreed, window, cx| {
+                app.close_window_agreed(keep_workspace, agreed, window, cx)
+            });
         self.editor_guard_unsaved(unsaved, then, window, cx)
             || self.ends_ssh_first(Leaves::ThisWindow, agreed, window, cx, again)
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_window_agreed(Default::default(), window, cx);
+        self.close_window_agreed(false, Default::default(), window, cx);
     }
 
     /// The window close ⌘W makes on the home page. It is the close button's
@@ -2231,27 +2236,18 @@ impl Tty7App {
     /// one press too many, must not take its name and its closed-tab history
     /// with it.
     fn close_window_keeping_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_window_inner(true, Default::default(), window, cx);
+        self.close_window_agreed(true, Default::default(), window, cx);
     }
 
     /// Close the window, the SSH sessions in `agreed` having been asked about.
     pub(crate) fn close_window_agreed(
-        &mut self,
-        agreed: crate::ui::ssh_leave::Agreed,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_window_inner(false, agreed, window, cx);
-    }
-
-    fn close_window_inner(
         &mut self,
         keep_workspace: bool,
         agreed: crate::ui::ssh_leave::Agreed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.close_waits_for_an_answer(agreed, window, cx) {
+        if self.close_waits_for_an_answer(keep_workspace, agreed, window, cx) {
             return;
         }
         self.prepare_window_close(keep_workspace, cx);
@@ -2293,10 +2289,11 @@ impl Tty7App {
     /// The window close a question about unsaved files was holding up.
     pub(crate) fn close_window_after_unsaved(
         &mut self,
+        keep_workspace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_window(window, cx);
+        self.close_window_agreed(keep_workspace, Default::default(), window, cx);
     }
 
     /// Have the panes this window is still reattaching to ended when they land:
@@ -18303,7 +18300,16 @@ mod close_window_action_tests {
         cx: &mut TestAppContext,
         close: impl FnOnce(&mut VisualTestContext),
     ) -> bool {
-        let (app, mut vcx, _streams) = registered_window(cx, 0);
+        let (app, vcx, _streams) = registered_window(cx, 0);
+        workspace_survives_in(cx, app, vcx, close)
+    }
+
+    fn workspace_survives_in(
+        cx: &mut TestAppContext,
+        app: gpui::Entity<Tty7App>,
+        mut vcx: VisualTestContext,
+        close: impl FnOnce(&mut VisualTestContext),
+    ) -> bool {
         let workspace = app.read_with(&vcx, |app, _| app.workspace);
         vcx.update(|_, cx| {
             use crate::core::session::{WindowView, WindowViews, WorkspaceStore};
@@ -18351,6 +18357,45 @@ mod close_window_action_tests {
     #[gpui::test]
     fn the_close_button_still_deletes_an_empty_workspace(cx: &mut TestAppContext) {
         assert!(!workspace_survives(cx, |vcx| vcx.dispatch_action(CloseWindow)));
+    }
+
+    /// Unsaved files outlast their tabs while the server restarts, so a window
+    /// on the home page can have a question to ask first. The answer goes on
+    /// with the close that asked: ⌘W's keeps the workspace, `CloseWindow`'s
+    /// deletes it.
+    #[gpui::test]
+    fn the_answer_about_unsaved_files_closes_the_window_as_it_was_asked(cx: &mut TestAppContext) {
+        use crate::ui::i18n::{L10nKey, t};
+
+        for keeps in [true, false] {
+            let (app, mut vcx, _streams) = registered_window(cx, 1);
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.editor_new_file(window, cx);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.read_with(&vcx, |app, _| app.editor_unsaved().is_empty()) {
+                assert!(std::time::Instant::now() < deadline, "never took the text");
+                vcx.run_until_parked();
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.simulate_input("draft");
+            }
+            app.update(&mut vcx, |app, cx| {
+                app.tabs.clear();
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let survives = workspace_survives_in(cx, app, vcx, |vcx| {
+                match keeps {
+                    true => vcx.simulate_keystrokes(close_chord()),
+                    false => vcx.dispatch_action(CloseWindow),
+                }
+                vcx.run_until_parked();
+                assert!(vcx.has_pending_prompt(), "the draft is asked about");
+                vcx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+            });
+            assert_eq!(survives, keeps);
+        }
     }
 }
 
