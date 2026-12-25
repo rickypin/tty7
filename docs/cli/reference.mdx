@@ -501,14 +501,18 @@ is an error that lists the candidates.
 | `ws new [NAME]` | An empty workspace (no tab, no pane) | `{"id","name"}` |
 | `ws rename WORKSPACE NAME` | Name or rename | `{"id","name"}` |
 | `ws rm WORKSPACE` | Delete the workspace and hang up its panes | `{"removed"}` |
-| `ws attach WORKSPACE` | Become its controlling client | `{"attached","took_over_from"}` |
-| `ws detach WORKSPACE` | Let go without interrupting anything | `{"detached"}` |
 
 <Warning>
   `ws rm` hangs up the panes the workspace held. If the command reports that
   some panes could not be hung up, they keep running as orphans with no
   workspace — find them with `pane ls --all` and close them one by one.
 </Warning>
+
+No command can hold a workspace: that takes a connection that stays, such as a
+window's, and a command's ends with the command. `ws attach` and `ws detach`,
+which earlier versions had, exit 1 with an explanation and change nothing. To
+show a workspace that exists, open it from the switcher in a window. `send`,
+`capture` and `exec` reach its panes without that.
 
 Prefer `tty7 new <path>` over `ws new` when you want something usable: `ws new`
 leaves an empty workspace you then have to populate, while `tty7 new --json`
