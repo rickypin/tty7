@@ -63,16 +63,31 @@ against the directory the pane is working in, and then against the repository
 around it — which is what makes a path a build tool printed from the workspace
 root resolve while the shell sits in a member directory.
 
-A coding agent often works somewhere other than the pane's directory - the
-repository next door, or a subfolder - and names files from there. When a
-clicked relative path is under neither root, the click goes looking for it:
-first in the folders above the pane's directory, then anywhere inside the pane's
-directory and its repository (a file whose path ends in what was printed), then
-in each folder beside the repository. The first match opens, and the folder it
-was measured from is remembered for that pane, so the next path the agent
-prints underlines straight away. Only a path with a folder in it is looked for
-this way; a bare file name could be any of a dozen files. A path the search
-cannot find either says so rather than doing nothing.
+A coding agent often works somewhere other than the pane's directory — the
+repository next door, or a subfolder — and names files from there. When a
+clicked relative path is under neither root, the click looks for a file whose
+path ends in what was printed:
+
+1. In the repository around the pane's directory, or in that directory if it is
+   in none.
+2. If there is no such file there, in up to four folders above that and in each
+   folder beside it.
+
+The file opens if it is the only one at that step. If there are several, or the
+search could not be finished in four seconds, nothing opens and a notification
+says which it was: tty7 does not guess. Nothing opens either if you have gone to
+another pane or directory by then.
+
+Hidden folders, and those a `.gitignore` leaves out, are only looked into for a
+path that begins with their name, like `dist/index.html`, and on another machine
+not even then. Your home directory is not searched as a whole: a pane that is in
+it looks nowhere, and one in a folder directly in it looks only inside that
+folder. A bare file name could be any of a dozen files, so only a path with a
+folder in it is looked for this way.
+
+After a file was found, other paths that exist when measured from the same place
+underline too, as long as the pane is in the same directory. A click on one
+looks again.
 
 Paths in a pane connected to another machine are resolved *on that machine*,
 so the underline appears a moment after the pointer settles rather than

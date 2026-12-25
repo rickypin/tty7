@@ -54,7 +54,8 @@ pub(super) const LOOK_AGAIN_AFTER: Duration =
     STUCK_AFTER.saturating_add(Duration::from_millis(200));
 
 /// How many threads one kind of question may hold. Only paths that do not
-/// answer ever hold one for longer than a moment.
+/// answer ever hold one for longer than a moment, and a hunt for a clicked
+/// path, which has [an end](super::link_hunt::time) to it.
 pub(super) struct Room {
     what: &'static str,
     most: usize,
@@ -63,6 +64,7 @@ pub(super) struct Room {
 
 pub(super) static LISTINGS: Room = Room::of("tty7-tab-listing", 8);
 pub(super) static GENERATORS: Room = Room::of("tty7-tab-generator", 16);
+pub(super) static HUNTS: Room = Room::of("tty7-link-hunt", 4);
 const LINK_THREADS: usize = 8;
 
 struct Place(&'static Room);

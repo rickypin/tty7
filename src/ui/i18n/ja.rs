@@ -672,6 +672,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "{path} — このペインはどのディレクトリにいるかを報告していないため、相対パスの起点がありません"
         }
         L10nKey::LinkFileMissing => "{path} — そのパスには何もありません",
+        L10nKey::LinkFileSeveral => {
+            "{path} — 開きませんでした: {one} と {other} のどちらの可能性もあります"
+        }
+        L10nKey::LinkFileUnfinished => {
+            "{path} — 開きませんでした: このペインのディレクトリにはなく、ほかの場所の検索も完了しませんでした"
+        }
         L10nKey::LinkFileFarEnd => {
             "{target} — このファイルは別のマシン上にあり、このペインからは開けません"
         }

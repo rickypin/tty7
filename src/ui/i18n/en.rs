@@ -657,6 +657,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "{path} — this pane has not said which directory it is in, so a relative path has no base"
         }
         L10nKey::LinkFileMissing => "{path} — nothing at that path",
+        L10nKey::LinkFileSeveral => "{path} — not opened: it could be {one} or {other}",
+        L10nKey::LinkFileUnfinished => {
+            "{path} — not opened: it is not in this pane's directory, and the search for it was not finished"
+        }
         L10nKey::LinkFileFarEnd => {
             "{target} — the file is on another machine, and this pane has no way to open it"
         }

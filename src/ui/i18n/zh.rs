@@ -580,6 +580,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LinkFileNotUnder => "{path}：{dir} 下没有这个文件",
         L10nKey::LinkFileNoDirectory => "{path}：当前窗格未上报工作目录，无法解析相对路径",
         L10nKey::LinkFileMissing => "{path}：路径不存在",
+        L10nKey::LinkFileSeveral => "{path}：未打开，可能是 {one}，也可能是 {other}",
+        L10nKey::LinkFileUnfinished => {
+            "{path}：未打开，当前窗格的目录下没有它，在别处的查找也没有完成"
+        }
         L10nKey::LinkFileFarEnd => "{target}：文件在另一台机器上，当前窗格无法打开",
         L10nKey::LinkOpenAsk => "用其他应用打开这个链接？",
         L10nKey::LinkTooLongToShow => "链接未打开：目标有 {count} 个字符，无法完整显示",
