@@ -20,9 +20,9 @@ The sidebar groups tabs by repository automatically. Pin what you want to keep.
 
 **Auto groups** sit below the pinned ones. Every tab you have not pinned is
 filed under the git repository its working directory is in — a linked worktree
-under the repository it belongs to, a submodule under itself — and an SSH tab
-under the host it is connected to, so `/home/ubuntu` on two machines is two
-groups.
+under the repository it belongs to, a submodule under itself, a directory inside
+`.git` under the repository around it — and an SSH tab under the host it is
+connected to, so `/home/ubuntu` on two machines is two groups.
 Everything else collects in a trailing **Ungrouped** section. An auto group
 follows the tab's working directory, not its history: `cd` into another
 repository and the row moves; switching branches never does. When its last tab

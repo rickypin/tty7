@@ -5254,6 +5254,53 @@ mod virtual_session_tests {
         });
     }
 
+    /// An agent whose `cd` ended in `.git` keeps its place in the project, and
+    /// the sessions it started keep theirs under it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_agent_in_a_git_dir_keeps_its_children_under_it(cx: &mut TestAppContext) {
+        use crate::terminal::git_status::GitStatusCache;
+
+        let (app, mut vcx, _streams, _dir) = harness_with_virtuals(cx);
+        let ws = app.read_with(&vcx, |app, _| app.workspace);
+        let child = AgentSessionSummary {
+            parent: Some(ParentRef::Pane { pane: 1 }),
+            project_root: Some("/w/a".into()),
+            group: Some(SessionGroup::Repo {
+                root: "/w/a".into(),
+            }),
+            ..summary(ws, 1)
+        };
+        vcx.update(|_, cx| install_sessions(cx, ws, vec![child.clone()]));
+        app.update_in(&mut vcx, |app, window, cx| {
+            let cwd = PathBuf::from("/w/a/.git/rr-cache");
+            let leaf = app.tabs[0].pane.first_leaf().expect("test tab has a pane");
+            leaf.terminal()
+                .expect("test pane is a terminal")
+                .update(cx, |view, _| {
+                    view.set_git_status_cwd_for_test(Some(cwd.clone()))
+                });
+            cx.update_global::<GitStatusCache, _>(|cache, _| {
+                cache.finish_git_dir(HostId::LOCAL, &cwd, Path::new("/w/a"))
+            });
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/a"));
+            assert!(
+                !app.tab_is_in_repo(0, window, cx),
+                "nor is it offered a worktree, which git would refuse to make"
+            );
+            cx.notify();
+        });
+        vcx.background_executor.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let row = bounds(&mut vcx, &virtual_row_selector(&child)).expect("the child is drawn");
+        let tab = app.read_with(&vcx, |app, _| app.sidebar_slots.borrow()[0]);
+        assert_eq!(row.origin.x - tab.origin.x, px(16.), "nested under its tab");
+        assert!(row.origin.y > tab.origin.y);
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn a_virtual_only_workspace_opens_the_sidebar_without_tabs(cx: &mut TestAppContext) {

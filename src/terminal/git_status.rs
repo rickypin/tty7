@@ -29,6 +29,9 @@ fn key(host: HostId, path: &Path) -> Cow<'_, Path> {
 pub struct GitStatusCache {
     roots: ByHost<PathBuf, Option<PathBuf>>,
     homes: ByHost<PathBuf, PathBuf>,
+    /// The home of the repository a cwd is in the git directory of. Such a cwd
+    /// has no root, so `roots` has it down as in no working tree.
+    git_dirs: ByHost<PathBuf, PathBuf>,
     status: ByHost<PathBuf, GitStatus>,
     probes: InFlight<(HostId, PathBuf)>,
     last_probe: ByHost<PathBuf, Instant>,
@@ -42,14 +45,17 @@ impl GitStatusCache {
         self.status.get(host, root.as_path()).cloned()
     }
 
+    /// The home of the repository `cwd` belongs to: `Some(None)` when it is
+    /// known to belong to none, `None` when nobody has found out yet.
+    ///
+    /// Which project, not which working tree: from inside a git directory this
+    /// names the repository and [`GitStatusCache::repo_root_for`] has nothing.
     pub fn known_repo_for(&self, host: HostId, cwd: &Path) -> Option<Option<PathBuf>> {
-        let root = self.roots.get(host, &*key(host, cwd))?;
-        Some(root.as_ref().map(|root| {
-            self.homes
-                .get(host, root)
-                .cloned()
-                .unwrap_or_else(|| root.clone())
-        }))
+        let cwd = key(host, cwd);
+        Some(match self.roots.get(host, &*cwd)? {
+            Some(root) => Some(self.homes.get(host, root).unwrap_or(root).clone()),
+            None => self.git_dirs.get(host, &*cwd).cloned(),
+        })
     }
 
     /// The working tree `cwd` is in, if this cache has already found out.
@@ -67,6 +73,7 @@ impl GitStatusCache {
     pub fn clear_host(&mut self, host: HostId) {
         self.roots.clear_host(host);
         self.homes.clear_host(host);
+        self.git_dirs.clear_host(host);
         self.status.clear_host(host);
         self.last_probe.clear_host(host);
     }
@@ -118,7 +125,7 @@ impl GitStatusCache {
     /// Recheck unresolved and negative answers: repository metadata can be
     /// temporarily unreadable, or a repository can be created in an idle cwd.
     pub fn retry_due(&self, host: HostId, cwd: &Path, min_interval: Duration) -> bool {
-        !matches!(self.roots.get(host, &*key(host, cwd)), Some(Some(_)))
+        !matches!(self.known_repo_for(host, cwd), Some(Some(_)))
             && self.probe_due(host, cwd, min_interval)
     }
 
@@ -207,6 +214,7 @@ impl GitStatusCache {
             None => cwd.to_path_buf(),
         };
         self.last_probe.insert(host, throttle, Instant::now());
+        self.git_dirs.remove(host, &*cwd);
         match snapshot {
             Some(snap) => {
                 let (added, removed) = snap.counts.unwrap_or_else(|| {
@@ -231,6 +239,18 @@ impl GitStatusCache {
                 self.roots.insert(host, cwd.to_path_buf(), None);
             }
         }
+        rerun
+    }
+
+    /// Land a probe from inside the git directory of the repository at `home`
+    /// ([`RepoProbe::GitDir`]).
+    pub fn finish_git_dir(&mut self, host: HostId, cwd: &Path, home: &Path) -> bool {
+        let rerun = self.finish_probe(host, cwd, None);
+        self.git_dirs.insert(
+            host,
+            key(host, cwd).into_owned(),
+            key(host, home).into_owned(),
+        );
         rerun
     }
 
@@ -532,6 +552,35 @@ mod tests {
         );
         assert_eq!(cache.known_repo_for(L, plain), Some(None));
         assert_eq!(cache.known_repo_for(L, unseen), None);
+    }
+
+    /// The project is known and there is no working tree, so nothing offers to
+    /// do there what `git` refuses to.
+    #[test]
+    fn a_git_dir_has_a_project_and_no_root() {
+        let mut cache = GitStatusCache::default();
+        let cwd = Path::new("/repo/.git/rr-cache");
+        let project = Some(Some(PathBuf::from("/repo")));
+        cache.finish_probe(L, Path::new("/repo"), Some(snap("/repo", "main", None)));
+
+        assert!(cache.begin_probe(L, cwd));
+        assert!(!cache.finish_git_dir(L, cwd, Path::new("/repo")));
+        assert_eq!(cache.known_repo_for(L, cwd), project);
+        assert_eq!(cache.repo_root_for(L, cwd), None);
+        assert_eq!(cache.status_for(L, cwd), None);
+        assert!(
+            !cache.retry_due(L, cwd, Duration::ZERO),
+            "it is an answer, not to be asked for again and again"
+        );
+
+        cache.fail_probe(L, cwd);
+        assert_eq!(cache.known_repo_for(L, cwd), project, "still known");
+        cache.finish_probe(L, cwd, None);
+        assert_eq!(cache.known_repo_for(L, cwd), Some(None), "it was deleted");
+
+        cache.finish_git_dir(L, cwd, Path::new("/repo"));
+        cache.clear_host(L);
+        assert_eq!(cache.known_repo_for(L, cwd), None);
     }
 
     #[test]

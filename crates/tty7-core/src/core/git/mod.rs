@@ -50,6 +50,10 @@ pub struct RepoSnapshot {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RepoProbe {
     Repo(RepoSnapshot),
+    /// Inside a git directory, of the repository with this home. That says
+    /// which project the directory belongs to and nothing more: `git` refuses
+    /// to diff or to add from there, so there is no root and no status.
+    GitDir(PathBuf),
     NotARepo,
     Failed,
 }
@@ -67,17 +71,12 @@ pub fn probe_repo(host: &dyn Host, cwd: &Path) -> RepoProbe {
 /// user asked to see what changed in it. Its own programs then have a part in
 /// the counts; see [`unasked`].
 pub fn probe_repo_asked(host: &dyn Host, cwd: &Path, asked: &dyn Fn(&Path) -> bool) -> RepoProbe {
-    let (root, home, branch) = match host.repo_head(cwd) {
-        Some(None) => return RepoProbe::NotARepo,
-        Some(Some(head)) => (
-            crate::core::path_spelling::spelling_on_buf(host.id(), &head.root),
-            crate::core::path_spelling::spelling_on_buf(host.id(), &head.home),
-            head.branch,
-        ),
-        None => match locate(host, cwd) {
-            Ok((root, home)) => (root, home, None),
-            Err(outcome) => return outcome,
-        },
+    let head::RepoHead { root, home, branch } = match find(host, cwd) {
+        Ok(head) => head,
+        Err(RepoProbe::NotARepo) if in_git_dir(cwd) => {
+            return home_of_git_dir(host, cwd).map_or_else(|outcome| outcome, RepoProbe::GitDir);
+        }
+        Err(outcome) => return outcome,
     };
     // A branch the files could not spell plainly — a detached HEAD above all —
     // is `git`'s to name, so it matches what the diff views print for it.
@@ -95,46 +94,103 @@ pub fn probe_repo_asked(host: &dyn Host, cwd: &Path, asked: &dyn Fn(&Path) -> bo
     })
 }
 
+/// The repository whose working tree `cwd` is in, or why there is none to name.
+fn find(host: &dyn Host, cwd: &Path) -> Result<head::RepoHead, RepoProbe> {
+    match host.repo_head(cwd) {
+        Some(Some(head)) => Ok(head::RepoHead {
+            root: crate::core::path_spelling::spelling_on_buf(host.id(), &head.root),
+            home: crate::core::path_spelling::spelling_on_buf(host.id(), &head.home),
+            branch: head.branch,
+        }),
+        // Except in a `.git`: a submodule's git directory is in the one of the
+        // repository around it, and names its own working tree in its
+        // configuration, which is `git`'s to read.
+        Some(None) if !in_git_dir(cwd) => Err(RepoProbe::NotARepo),
+        _ => locate(host, cwd).map(|(root, home)| head::RepoHead {
+            root,
+            home,
+            branch: None,
+        }),
+    }
+}
+
+/// The home of the repository `cwd` belongs to, from its working tree or from
+/// inside its git directory.
+fn find_home(host: &dyn Host, cwd: &Path) -> Result<PathBuf, RepoProbe> {
+    match find(host, cwd) {
+        Err(RepoProbe::NotARepo) if in_git_dir(cwd) => home_of_git_dir(host, cwd),
+        found => found.map(|head| head.home),
+    }
+}
+
+/// The home of the repository whose git directory `cwd` is in, once [`find`]
+/// has no working tree for it.
+///
+/// `git` says whose it is, and not the path: a `.git` can hold a repository of
+/// its own, a bare one or a submodule that is damaged, which would pass for the
+/// repository around it.
+fn home_of_git_dir(host: &dyn Host, cwd: &Path) -> Result<PathBuf, RepoProbe> {
+    // What git keeps in there comes and goes, the notes of a rebase say.
+    if is_gone(host, cwd) {
+        return find_home(host, cwd.parent().ok_or(RepoProbe::NotARepo)?);
+    }
+    let printed = rev_parse(host, cwd, &["--path-format=absolute", "--git-common-dir"])?;
+    let common = only_path(host.id(), &printed).ok_or(RepoProbe::Failed)?;
+    match common.parent() {
+        Some(beside) if common.file_name().is_some_and(|name| name == ".git") => {
+            find(host, beside).map(|head| head.home)
+        }
+        _ => Err(RepoProbe::NotARepo),
+    }
+}
+
+/// Whether `cwd` may be in a git directory, by its name. Not every one that is
+/// has that name, but asking `git` about every plain directory costs a process.
+fn in_git_dir(cwd: &Path) -> bool {
+    cwd.components().any(|part| part.as_os_str() == ".git")
+}
+
+fn is_gone(host: &dyn Host, cwd: &Path) -> bool {
+    host.stat(cwd)
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 /// Root and home of `cwd`'s repository, asked of `git` — for a host that
 /// cannot read them in-process ([`Host::repo_head`]).
 fn locate(host: &dyn Host, cwd: &Path) -> Result<(PathBuf, PathBuf), RepoProbe> {
-    let out = match host.git(
+    let paths = rev_parse(
+        host,
         cwd,
         &[
-            "rev-parse",
             "--path-format=absolute",
             "--show-toplevel",
             "--git-dir",
             "--git-common-dir",
         ],
-    ) {
-        Ok(out) => out,
-        // A directory that is gone — a worktree removed under a pane still
-        // sitting in it — is not a repository, and never will be again.
-        Err(_)
-            if host
-                .stat(cwd)
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Err(RepoProbe::NotARepo);
-        }
-        Err(_) => return Err(RepoProbe::Failed),
-    };
-    if !out.success() {
-        return Err(match out.status {
-            Some(GIT_FATAL) => RepoProbe::NotARepo,
-            _ => RepoProbe::Failed,
-        });
-    }
-    let Ok(paths) = String::from_utf8(out.stdout) else {
-        return Err(RepoProbe::Failed);
-    };
+    )?;
     let Some(root) = root_of(host, cwd, &paths) else {
         return Err(RepoProbe::Failed);
     };
     let mut lines = paths.lines().skip(1);
     let home = repo_home(host, &root, lines.next(), lines.next());
     Ok((root, home))
+}
+
+/// What `git rev-parse` prints in `cwd`, or what it says about `cwd` that it
+/// prints nothing.
+fn rev_parse(host: &dyn Host, cwd: &Path, what: &[&str]) -> Result<String, RepoProbe> {
+    let out = match host.git(cwd, &[&["rev-parse"][..], what].concat()) {
+        Ok(out) => out,
+        // A directory that is gone — a worktree removed under a pane still
+        // sitting in it — is not a repository, and never will be again.
+        Err(_) if is_gone(host, cwd) => return Err(RepoProbe::NotARepo),
+        Err(_) => return Err(RepoProbe::Failed),
+    };
+    match out.status {
+        _ if out.success() => String::from_utf8(out.stdout).map_err(|_| RepoProbe::Failed),
+        Some(GIT_FATAL) => Err(RepoProbe::NotARepo),
+        _ => Err(RepoProbe::Failed),
+    }
 }
 
 /// The root of `cwd`'s repository, which is the first of the three paths
@@ -165,20 +221,15 @@ pub fn only_path(host: crate::host::HostId, printed: &str) -> Option<PathBuf> {
 pub fn probe(host: &dyn Host, cwd: &Path) -> Option<RepoSnapshot> {
     match probe_repo(host, cwd) {
         RepoProbe::Repo(snap) => Some(snap),
-        RepoProbe::NotARepo | RepoProbe::Failed => None,
+        RepoProbe::GitDir(_) | RepoProbe::NotARepo | RepoProbe::Failed => None,
     }
 }
 
-/// Where `cwd`'s repository lives, for a caller with no use for its branch or
-/// for what changed in it: finding those out runs `git`, over the whole working
-/// tree for the second.
+/// Where the repository `cwd` belongs to lives, for a caller with no use for
+/// its branch or for what changed in it: finding those out runs `git`, over the
+/// whole working tree for the second.
 pub fn probe_home(host: &dyn Host, cwd: &Path) -> Option<PathBuf> {
-    match host.repo_head(cwd) {
-        Some(head) => {
-            head.map(|head| crate::core::path_spelling::spelling_on_buf(host.id(), &head.home))
-        }
-        None => locate(host, cwd).ok().map(|(_, home)| home),
-    }
+    find_home(host, cwd).ok()
 }
 
 /// A path `git` just printed, in the spelling the rest of tty7 keys by.
@@ -650,6 +701,112 @@ mod tests {
             RepoProbe::NotARepo,
             "a removed worktree is not a failed probe"
         );
+    }
+
+    /// An agent that has gone into `.git` to look at something is still at work
+    /// on that repository, whichever way the host finds out where it is.
+    #[test]
+    fn a_git_directory_belongs_to_its_repository() {
+        use super::test_support::PINS;
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        // Not by `git_output`, which has a command it does not know clone nothing.
+        let git = |cwd: &Path, args: &[&str]| {
+            let mut git = Command::new("git");
+            git.args(PINS).args(["-c", "protocol.file.allow=always"]);
+            git.args(args).current_dir(cwd).stdin(Stdio::null());
+            git.output().is_ok_and(|out| out.status.success())
+        };
+        let [main, lib] = ["main", "lib"].map(|name| top.join(name));
+        for repo in [&main, &lib] {
+            std::fs::create_dir(repo).unwrap();
+            if !git(repo, &["init", "--quiet"]) {
+                return; // no git on this machine
+            }
+            assert!(git(
+                repo,
+                &["commit", "--quiet", "--allow-empty", "-m", "one"]
+            ));
+        }
+        for args in [
+            &["worktree", "add", "--quiet", "--detach", "../linked"][..],
+            &["worktree", "add", "--quiet", "--detach", ".git/kept/inner"],
+            &["submodule", "--quiet", "add", "../lib", "mod"],
+            &["submodule", "--quiet", "add", "../lib", "bad"],
+            &["clone", "--quiet", "--bare", "../lib", "../bare.git"],
+            &["clone", "--quiet", "--bare", "../lib", ".git/bare.git"],
+        ] {
+            assert!(git(&main, args), "{args:?}");
+        }
+        std::fs::create_dir_all(main.join(".git/rr-cache/abc")).unwrap();
+        std::fs::create_dir_all(top.join("plain/.git/empty")).unwrap();
+        std::fs::write(main.join(".git/modules/bad/config"), "[bad").unwrap();
+
+        let look = |host: &dyn Host| {
+            let at = |path: &str| {
+                let cwd = top.join(path);
+                let found = probe_repo(host, &cwd);
+                let home = match &found {
+                    RepoProbe::Repo(repo) => Some(repo.home.clone()),
+                    RepoProbe::GitDir(home) => Some(home.clone()),
+                    RepoProbe::NotARepo | RepoProbe::Failed => None,
+                };
+                assert_eq!(probe_home(host, &cwd), home, "home of {path}");
+                (found, home.map(|home| one_spelling(&home)))
+            };
+            let spelled = |path: &Path| Some(one_spelling(path));
+            for inside in [
+                "main/.git",
+                "main/.git/rr-cache/abc",
+                "main/.git/modules",
+                "main/.git/worktrees/linked",
+                // What git keeps in there comes and goes, a rebase's notes say.
+                "main/.git/rebase-merge",
+            ] {
+                let (found, home) = at(inside);
+                assert!(matches!(found, RepoProbe::GitDir(_)), "{inside}: {found:?}");
+                assert_eq!(home, spelled(&main), "{inside}");
+            }
+            // These two have a working tree git can name.
+            for (inside, root, home) in [
+                ("main/.git/modules/mod/refs", "main/mod", "main/mod"),
+                ("main/.git/kept/inner", "main/.git/kept/inner", "main"),
+            ] {
+                let (found, found_home) = at(inside);
+                let RepoProbe::Repo(repo) = found else {
+                    panic!("{inside}: {found:?}");
+                };
+                assert_eq!(spelled(&repo.root), spelled(&top.join(root)), "{inside}");
+                assert_eq!(found_home, spelled(&top.join(home)), "{inside}");
+            }
+            assert_eq!(
+                at("main/.git/modules/mod/rebase-merge").1,
+                spelled(&main.join("mod")),
+                "what is gone was the submodule's"
+            );
+            for outside in [
+                "bare.git",
+                "bare.git/refs",
+                // In there, and all the same not of the repository around them.
+                "main/.git/bare.git/refs",
+                "main/.git/modules/bad",
+            ] {
+                assert_eq!(at(outside).0, RepoProbe::NotARepo, "{outside}");
+            }
+            // A temp directory can be in a repository on somebody's machine.
+            if at("plain").0 == RepoProbe::NotARepo {
+                assert_eq!(at("plain/.git/empty").0, RepoProbe::NotARepo);
+            }
+        };
+        look(&*h());
+        #[cfg(unix)]
+        {
+            use crate::host::{local::LocalHost, remote::RemoteHost, server::serve};
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || serve(server, LocalHost::new()));
+            let hello = crate::daemon::control::ControlHello::host_rpc("t", "h");
+            look(&*RemoteHost::over_unix(client, "test:git-dir", &hello).unwrap());
+        }
     }
 
     #[test]
