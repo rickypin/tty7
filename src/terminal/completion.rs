@@ -2156,7 +2156,7 @@ mod tests {
         let offered = texts("tool");
         assert_eq!(offered[..3], ["tool", "tool-x", "toolbox"]);
         assert!(offered.contains(&"tool-0000".to_string()));
-        assert!(offered.len() <= MAX_CANDIDATES, "{}", offered.len());
+        assert_eq!(offered.len(), MAX_CANDIDATES / 2 + 2, "and the two on PATH");
     }
 
     #[test]

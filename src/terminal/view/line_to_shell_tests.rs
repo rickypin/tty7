@@ -559,17 +559,23 @@ fn the_answer_to_an_enter_before_the_line_does_not_take_it_back(cx: &mut TestApp
         view.cmd.set("# later");
         view.submit_command(cx);
     };
+    // To a shell without bracketed paste each line goes with an Enter.
+    let two_comments: Send = |view, cx| {
+        view.cmd.set("# later\n# today");
+        view.submit_command(cx);
+    };
     let interrupt: Send = |view, cx| view.handle_editor_key(&key("ctrl-c"), cx);
-    for (what, keys) in [
-        ("Enter on an empty line", &[enter][..]),
-        ("Enter three times", &[enter, enter, enter]),
-        ("a comment", &[comment]),
-        ("Ctrl-C", &[interrupt]),
-        ("Ctrl-C and Enter", &[interrupt, enter]),
+    for (what, keys, prompts) in [
+        ("Enter on an empty line", &[enter][..], 1),
+        ("Enter three times", &[enter, enter, enter], 3),
+        ("a comment", &[comment], 1),
+        ("two comments at once", &[two_comments], 2),
+        ("Ctrl-C", &[interrupt], 1),
+        ("Ctrl-C and Enter", &[interrupt, enter], 2),
     ] {
         // Of the prompts these are answered with, how many the pane has read
         // by the time the line goes to the shell.
-        for early in 0..=keys.len() {
+        for early in 0..=prompts {
             let (window, mut daemon) = pane_at_prompt(cx, false);
             for press in keys {
                 window.update(cx, |view, _, cx| press(view, cx)).unwrap();
@@ -591,7 +597,7 @@ fn the_answer_to_an_enter_before_the_line_does_not_take_it_back(cx: &mut TestApp
                     !editor_has_the_line(cx, &window),
                     "{what}, {early} answered, and {answered} by now"
                 );
-                if answered == keys.len() {
+                if answered == prompts {
                     break;
                 }
                 answered += 1;

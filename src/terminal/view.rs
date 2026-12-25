@@ -3586,7 +3586,7 @@ impl TerminalView {
                 self.history_nav = None;
                 let _ = self.typeahead.drain();
                 let _ = self.hold.engage();
-                self.expect_prompt();
+                self.expect_prompts(1);
                 self.terminal.write(vec![0x03]);
             }
             "d" => {
@@ -5534,16 +5534,16 @@ impl TerminalView {
         }
     }
 
-    /// Before an Enter or a Ctrl-C goes from the editor to the shell. The
-    /// shell may answer it with no more than its next prompt, and that can
+    /// Before `keys` Enters or a Ctrl-C go from the editor to the shell. The
+    /// shell may answer one with no more than its next prompt, and that can
     /// come when it has the next line already. Which it will be is not known
     /// here: a comment or a syntax error is no command either. Counting one
     /// too many leaves the line in the shell's hands for a prompt longer; one
     /// too few would have the editor take half of it.
-    fn expect_prompt(&mut self) {
+    fn expect_prompts(&mut self, keys: u64) {
         self.prompts_due = Some(PromptsDue {
             cycle: self.terminal.prompt_cycle(),
-            until: self.prompts_due() + 1,
+            until: self.prompts_due() + keys,
         });
     }
 
@@ -5834,8 +5834,10 @@ impl TerminalView {
         self.close_completion();
 
         let pasted = self.cmd.pasted();
-        self.expect_prompt();
-        self.terminal.write(submit_bytes(&line, bracketed, pasted));
+        let bytes = submit_bytes(&line, bracketed, pasted);
+        // Unframed, every line of it ends in an Enter of its own.
+        self.expect_prompts(bytes.iter().filter(|&&b| b == b'\r').count() as u64);
+        self.terminal.write(bytes);
         self.cmd.clear();
         self.cursor_visible = true;
         self.jump_to_prompt();
