@@ -229,8 +229,8 @@ fn gateway_command_for(exe: &Path, path: Option<std::ffi::OsString>) -> Option<C
         cmd.args(["serve", EXIT_WITH_STDIN_FLAG]);
         return Some(cmd);
     }
-    // A tarball ships `tty7-app` beside `tty7-server` and no `tty7-gateway`:
-    // the app runs the gateway itself.
+    // Where `tty7-server` was put beside `tty7-app` and there is no
+    // `tty7-gateway`, the app runs the gateway itself.
     let app = exe.with_file_name(format!("tty7-app{}", std::env::consts::EXE_SUFFIX));
     app.is_file().then(|| {
         let mut cmd = Command::new(app);
