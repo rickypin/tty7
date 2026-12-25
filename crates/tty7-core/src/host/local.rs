@@ -38,8 +38,8 @@ const WATCHES_ABOVE: bool = cfg!(target_os = "linux");
 
 /// How long a directory without a watch waits to be tried again, where nothing
 /// that is watched will tell when to. The wait doubles up to the longest one,
-/// at which a try costs one wakeup, and a `stat` and at most one refused watch
-/// for each such directory. With none of them there is no timer.
+/// at which a try costs one wakeup, and a `stat` and a refused watch for each
+/// such directory. With none of them there is no timer.
 const REWATCH_FIRST: Duration = Duration::from_secs(1);
 const REWATCH_LONGEST: Duration = Duration::from_secs(30);
 
@@ -683,8 +683,13 @@ struct WatchedDirs {
     given: HashSet<PathBuf>,
     /// `given`, and every directory above one of them.
     chain: HashSet<PathBuf>,
-    /// What there is a watch for: all of `given` that could be watched, and
-    /// what [`WATCHES_ABOVE`] adds.
+    /// What [`WATCHES_ABOVE`] adds, by the path of the watch, with the names
+    /// that `chain` has for it. By its canonical path, unless it is one of
+    /// `given`: a directory has one watch whatever it is called, and giving up
+    /// one name would end it for the others.
+    above: HashMap<PathBuf, HashSet<PathBuf>>,
+    /// What there is a watch for: of `given` and `above`, all that could be
+    /// watched.
     held: HashSet<PathBuf>,
     /// Those of `held` whose directory is not there any more, or is another
     /// one. A watch that is left of them is on the wrong directory.
@@ -717,15 +722,22 @@ impl WatchedDirs {
     /// Takes in an event at `p`, where something `moved` if it came to be there
     /// or went from there. Says whether the watches have to be settled again.
     fn note(&mut self, p: &Path, moved: bool) -> bool {
-        if !self.chain.contains(p) {
+        let named = |watch: &Path| self.above.get(watch).into_iter().flatten();
+        let mut names = vec![p.to_path_buf()];
+        names.extend(named(p).cloned());
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+            names.extend(named(dir).map(|dir| dir.join(name)));
+        }
+        names.retain(|name| self.chain.contains(name));
+        if names.is_empty() {
             return false;
         }
+        let under = |d: &PathBuf| names.iter().any(|name| d.starts_with(name));
         if moved && !WATCHES_GO_BY_PATH {
-            let gone = |d: &&PathBuf| d.starts_with(p) && !is_wsl_share(d);
+            let gone = |d: &&PathBuf| (under(d) || named(d).any(under)) && !is_wsl_share(d);
             self.lost.extend(self.held.iter().filter(gone).cloned());
         }
-        !self.lost.is_empty()
-            || (self.given.iter()).any(|d| d.starts_with(p) && !self.held.contains(d))
+        !self.lost.is_empty() || (self.given.iter()).any(|d| under(d) && !self.held.contains(d))
     }
 
     fn map_canonical(&mut self) {
@@ -737,16 +749,13 @@ impl WatchedDirs {
         }
     }
 
-    /// The nearest directory above `d` that is there. `None` too where it is
-    /// one of those asked for under another name: the two would share a watch,
-    /// and giving one up would end it for both.
-    fn above(&self, d: &Path) -> Option<PathBuf> {
+    /// The nearest directory above `d` that is there, and the path to watch it
+    /// by.
+    fn nearest_above(&self, d: &Path) -> Option<(PathBuf, PathBuf)> {
         let above = d.ancestors().skip(1).find(|a| a.is_dir())?;
-        let shared = || {
-            let real = fs::canonicalize(above);
-            real.is_ok_and(|real| self.by_canonical.contains_key(&real))
-        };
-        (self.given.contains(above) || !shared()).then(|| above.to_path_buf())
+        let real = fs::canonicalize(above).ok()?;
+        let watch = self.by_canonical.get(&real).cloned().unwrap_or(real);
+        Some((above.to_path_buf(), watch))
     }
 }
 
@@ -778,7 +787,7 @@ impl Drop for LocalWatch {
 }
 
 struct LocalWatchInner {
-    watcher: notify::RecommendedWatcher,
+    watcher: Box<dyn Watcher + Send>,
     /// The directories no change notification ever arrives for, re-read on a
     /// timer instead. Made the first time one is watched: most sessions never
     /// open a WSL tree, and an idle poller is still a thread.
@@ -793,7 +802,8 @@ struct Settled {
     /// The directories that were asked for and have a watch only now. What
     /// happened in them until then was reported to nobody.
     late: Vec<PathBuf>,
-    /// Why a directory that is there has no watch. The others have theirs.
+    /// Why a directory that is there has no watch, unless it is closed to the
+    /// user. The others have theirs.
     failed: Option<io::Error>,
     /// Some directory has none, and nothing will tell when to try again.
     retry: bool,
@@ -820,7 +830,7 @@ pub fn is_wsl_share(dir: &Path) -> bool {
 impl LocalWatchInner {
     fn watcher_for(&mut self, dir: &Path) -> &mut dyn Watcher {
         if !is_wsl_share(dir) {
-            return &mut self.watcher;
+            return &mut *self.watcher;
         }
         if self.poller.is_none() {
             let handler = Arc::clone(&self.handler);
@@ -832,7 +842,7 @@ impl LocalWatchInner {
         }
         match &mut self.poller {
             Some(poller) => poller,
-            None => &mut self.watcher,
+            None => &mut *self.watcher,
         }
     }
 
@@ -859,6 +869,7 @@ impl LocalWatchInner {
         match &e.kind {
             notify::ErrorKind::PathNotFound => Ok(false),
             notify::ErrorKind::Io(io) => cannot(io.kind(), e.to_string()),
+            notify::ErrorKind::MaxFilesWatch => cannot(io::ErrorKind::QuotaExceeded, e.to_string()),
             _ => cannot(io::ErrorKind::Other, e.to_string()),
         }
     }
@@ -884,36 +895,61 @@ impl LocalWatchInner {
         };
         for _ in 0..SETTLE_ROUNDS {
             set.map_canonical();
-            let above: HashMap<PathBuf, PathBuf> = (set.given.iter().filter(|_| WATCHES_ABOVE))
-                .filter_map(|d| Some((d.clone(), set.above(d)?)))
-                .collect();
-            let wanted: HashSet<&PathBuf> = set.given.iter().chain(above.values()).collect();
-            let unwanted = set.held.iter().filter(|d| !wanted.contains(d));
+            let above: HashMap<PathBuf, (PathBuf, PathBuf)> =
+                (set.given.iter().filter(|_| WATCHES_ABOVE))
+                    .filter_map(|d| Some((d.clone(), set.nearest_above(d)?)))
+                    .collect();
+            set.above.clear();
+            for (name, watch) in above.values() {
+                let names = set.above.entry(watch.clone()).or_default();
+                names.insert(name.clone());
+            }
+            let wanted = |d: &PathBuf| set.given.contains(d) || set.above.contains_key(d);
+            let unwanted = set.held.iter().filter(|d| !wanted(d));
             for d in &unwanted.cloned().collect::<Vec<_>>() {
                 self.let_go(d, &mut set.held);
             }
 
-            // These first: there may not be enough watches for the others.
+            let mut more = false;
+            let mut refused = false;
             settled.failed = None;
             let without: Vec<PathBuf> = set.given.difference(&set.held).cloned().collect();
             for d in without {
-                match self.hold(&d) {
+                let mut held = self.hold(&d);
+                if matches!(&held, Err(e) if e.kind() == io::ErrorKind::QuotaExceeded) {
+                    // Those above are only for word of these, and may have
+                    // taken the last watches there were.
+                    let spare: Vec<PathBuf> = set.held.difference(&set.given).cloned().collect();
+                    for d in &spare {
+                        self.let_go(d, &mut set.held);
+                    }
+                    if !spare.is_empty() {
+                        held = self.hold(&d);
+                    }
+                }
+                match held {
                     Ok(true) => {
                         set.held.insert(d.clone());
                         settled.late.push(d);
+                        more = true;
                     }
                     Ok(false) => {}
-                    // A folder closed to the user is known to be from its
-                    // listing, so any other reason is the one to report.
-                    Err(e) => match &settled.failed {
-                        Some(known) if known.kind() != io::ErrorKind::PermissionDenied => {}
-                        _ => settled.failed = Some(e),
-                    },
+                    Err(e) => {
+                        refused = true;
+                        if e.kind() == io::ErrorKind::PermissionDenied {
+                            log::debug!("watch: {e}");
+                        } else {
+                            settled.failed.get_or_insert(e);
+                        }
+                    }
                 }
             }
-            let mut more = false;
-            for d in above.values() {
-                if !set.held.contains(d) && matches!(self.hold(d), Ok(true)) {
+            // Last, with what is left.
+            for d in set.above.keys() {
+                if !set.given.contains(d)
+                    && !set.held.contains(d)
+                    && matches!(self.hold(d), Ok(true))
+                {
                     set.held.insert(d.clone());
                     more = true;
                 }
@@ -921,10 +957,10 @@ impl LocalWatchInner {
 
             // What came to be below a directory before it was watched is not
             // going to be reported, so a new one means another look.
-            let told = |d| above.get(d).is_some_and(|a| set.held.contains(a));
+            let told = |d| (above.get(d)).is_some_and(|(_, watch)| set.held.contains(watch));
             let mut without = set.given.difference(&set.held).peekable();
             if without.peek().is_none() || !more {
-                settled.retry = settled.failed.is_some() || !without.all(told);
+                settled.retry = refused || !without.all(told);
                 break;
             }
         }
@@ -994,7 +1030,7 @@ fn start_watch(
 
     let handle = LocalWatch {
         inner: Arc::new(Mutex::new(LocalWatchInner {
-            watcher,
+            watcher: Box::new(watcher),
             poller: None,
             handler,
             dirs: Arc::clone(&watched),
@@ -1002,11 +1038,9 @@ fn start_watch(
         raw_tx,
         batch_tx: batch_tx.clone(),
     };
-    // Not a reason to go without the others. It is tried again, and whoever
-    // has to know asks `set_dirs`.
-    if let Err(e) = handle.set_dirs(dirs) {
-        log::warn!("watch: {e}");
-    }
+    // An error is not a reason to go without the others. The thread tries again
+    // and logs it, and whoever has to know asks `set_dirs`.
+    let _ = handle.set_dirs(dirs);
 
     let inner = Arc::downgrade(&handle.inner);
     let thread = std::thread::Builder::new()
@@ -1046,6 +1080,8 @@ fn coalesce(
 
     // When to try for the watches that are missing, and the wait before that.
     let mut again: Option<(Instant, Duration)> = None;
+    // The error of the try before, not to log it with each one.
+    let mut known: Option<String> = None;
     loop {
         let first = match again {
             None => match raw_rx.recv() {
@@ -1111,6 +1147,13 @@ fn coalesce(
                 batch.push_late(lock(&watched).held.iter().cloned().collect());
             }
             batch.push_late(settled.late);
+            let failed = settled.failed.map(|e| e.to_string());
+            if let Some(e) = &failed
+                && failed != known
+            {
+                log::warn!("watch: {e}");
+            }
+            known = failed;
             again = settled.retry.then(|| {
                 let wait = match again {
                     Some((_, wait)) if due => (wait * 2).min(REWATCH_LONGEST),

@@ -268,10 +268,11 @@ pub trait WatchHandle: Send + Sync {
     /// itself too, now and then, and reports the directory itself as changed
     /// when that works out.
     ///
-    /// A directory that is not there is no error. It is watched once it is, and
-    /// again after it was deleted and made anew; either is reported as a change
-    /// of the directory itself, for what was in it by then. (Not on Windows,
-    /// where one that is deleted has to be below another of `dirs` for that.)
+    /// A directory that is not there is no error, and neither is one that is
+    /// closed to the user. It is watched once it can be, and again after it was
+    /// deleted and made anew; either is reported as a change of the directory
+    /// itself, for what was in it by then. (Not on Windows, where one that is
+    /// deleted has to be below another of `dirs` for that.)
     fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()>;
 }
 

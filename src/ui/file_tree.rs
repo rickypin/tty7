@@ -330,9 +330,9 @@ pub(crate) struct FileTreeState {
     watch_host: Option<SharedHost>,
     watch_opening: bool,
     watch_busy: bool,
-    watch_dirty: bool,
     /// The folders the last open or update was asked to cover. In flight, this
-    /// is what the answer will be compared against.
+    /// is what the answer will be compared against. A set that comes up in the
+    /// meantime is not in here: nobody has asked for it yet.
     watch_want: HashSet<PathBuf>,
     /// The folders the watcher is known to cover. Recorded only once the host
     /// says yes: written up front, a refused open left this matching the tree,
@@ -390,7 +390,6 @@ impl FileTreeState {
             watch: None,
             watch_opening: false,
             watch_busy: false,
-            watch_dirty: false,
             watch_want: HashSet::new(),
             watched: HashSet::new(),
             watch_retry: WatchRetry::default(),
@@ -402,7 +401,10 @@ impl FileTreeState {
     /// Whether a call to [`Self::sync_watch`] for `dirs` on `host` would do
     /// anything. Kept apart so the retry rules are testable without a host.
     fn watch_needs_sync(&self, host: HostId, dirs: &HashSet<PathBuf>, now: Instant) -> bool {
-        if *dirs == self.watched {
+        // After a refusal it is not known which of them are, nor whether the
+        // ones before still are.
+        let unsure = self.watch.is_some() && self.watch_retry.failing(host);
+        if *dirs == self.watched && !unsure {
             return false;
         }
         let asked = *dirs == self.watch_want;
@@ -423,17 +425,16 @@ impl FileTreeState {
             self.watch = None;
             self.watch_host = None;
             self.watch_busy = false;
-            self.watch_dirty = false;
             self.watched.clear();
+        }
+        // Whichever is under way looks again at what is wanted once it is done.
+        if self.watch_opening || (self.watch.is_some() && self.watch_busy) {
+            return;
         }
         self.watch_want = dirs;
         let want: Vec<PathBuf> = self.watch_want.iter().cloned().collect();
         let host_id = host.id();
         if let Some(sub) = self.watch.clone() {
-            if self.watch_busy {
-                self.watch_dirty = true;
-                return;
-            }
             self.watch_busy = true;
             let asked = self.watch_want.clone();
             HostOps::run(
@@ -444,18 +445,13 @@ impl FileTreeState {
                     app.file_tree.watch_busy = false;
                     match result {
                         Ok(()) => app.file_tree_watch_ok(asked, cx),
-                        Err(e) => app.file_tree_watch_refused(host_id, asked, &e, cx),
+                        Err(e) => app.file_tree_watch_refused(host_id, &e, cx),
                     }
-                    if std::mem::take(&mut app.file_tree.watch_dirty)
-                        && let Some(host) = app.active_host(cx)
-                    {
+                    if let Some(host) = app.active_host(cx) {
                         app.file_tree_sync_watch(host, cx);
                     }
                 },
             );
-            return;
-        }
-        if self.watch_opening {
             return;
         }
         self.watch_opening = true;
@@ -518,7 +514,7 @@ impl FileTreeState {
                 .detach();
                 match covered {
                     Ok(()) => app.file_tree_watch_ok(opened_with, cx),
-                    Err(e) => app.file_tree_watch_refused(host_id, opened_with, &e, cx),
+                    Err(e) => app.file_tree_watch_refused(host_id, &e, cx),
                 }
                 if let Some(host) = app.active_host(cx) {
                     app.file_tree_sync_watch(host, cx);
@@ -1112,22 +1108,10 @@ impl Tty7App {
     fn file_tree_watch_refused(
         &mut self,
         host: HostId,
-        asked: HashSet<PathBuf>,
         e: &std::io::Error,
         cx: &mut Context<Self>,
     ) {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            // A folder closed to the user says so in its own row, and there is
-            // no listing of it to go stale. That the tree does not refresh
-            // would be wrong about all the others.
-            log::debug!("file tree: {e}");
-            self.file_tree_watch_ok(asked, cx);
-            return;
-        }
         log::warn!("file tree: could not update the watched set: {e}");
-        // Which of them is covered is not known, so going back to the set
-        // before has to be asked for as well.
-        self.file_tree.watched.clear();
         self.file_tree_watch_failed(host, cx);
     }
 

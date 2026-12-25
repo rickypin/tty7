@@ -49,8 +49,10 @@ pub(crate) struct MuteHost {
 #[derive(Default)]
 pub(crate) struct Watches {
     pub(crate) refused: Mutex<Option<io::ErrorKind>>,
-    /// How often it was asked to watch a set of directories.
-    pub(crate) asked: AtomicUsize,
+    /// The sets of directories it was asked to watch.
+    pub(crate) asked: Mutex<Vec<Vec<PathBuf>>>,
+    /// Whoever holds this keeps it from answering.
+    pub(crate) answers: Mutex<()>,
 }
 
 struct Watching(WatchSub, Arc<Watches>);
@@ -58,7 +60,8 @@ struct Watching(WatchSub, Arc<Watches>);
 impl WatchHandle for Watching {
     fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()> {
         self.0.set_dirs(dirs)?;
-        self.1.asked.fetch_add(1, Ordering::SeqCst);
+        self.1.asked.lock().unwrap().push(dirs.to_vec());
+        drop(self.1.answers.lock());
         let refused = *self.1.refused.lock().unwrap();
         refused.map_or(Ok(()), |why| Err(why.into()))
     }

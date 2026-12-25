@@ -121,15 +121,138 @@ fn two_watches_of_one_directory_do_not_share_its_fate() {
     follow(&one, &dir, &["a.txt", "b.txt"]);
 }
 
-fn bare(given: &[PathBuf]) -> LocalWatchInner {
-    let dirs = Arc::new(Mutex::new(WatchedDirs::default()));
-    lock(&dirs).give(given);
+/// A watcher that has room for so many directories, and lets something happen
+/// just before it watches one.
+struct Stand {
+    room: usize,
+    before: fn(&Path),
+    watched: HashSet<PathBuf>,
+}
+
+impl Watcher for Stand {
+    fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+        unimplemented!()
+    }
+
+    fn watch(&mut self, dir: &Path, _: RecursiveMode) -> notify::Result<()> {
+        (self.before)(dir);
+        if self.watched.len() == self.room {
+            return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+        }
+        self.watched.insert(dir.to_path_buf());
+        Ok(())
+    }
+
+    fn unwatch(&mut self, dir: &Path) -> notify::Result<()> {
+        self.watched.remove(dir);
+        Ok(())
+    }
+
+    fn kind() -> notify::WatcherKind {
+        notify::WatcherKind::NullWatcher
+    }
+}
+
+/// What [`start_watch`] makes, without the thread that tries again by itself.
+fn bare(room: usize, before: fn(&Path)) -> LocalWatchInner {
     LocalWatchInner {
-        watcher: notify::recommended_watcher(|_| {}).unwrap(),
+        watcher: Box::new(Stand {
+            room,
+            before,
+            watched: HashSet::new(),
+        }),
         poller: None,
         handler: Arc::new(|_| {}),
-        dirs,
+        dirs: Default::default(),
     }
+}
+
+impl LocalWatchInner {
+    fn settle_for(&mut self, given: &[PathBuf]) -> Settled {
+        lock(&self.dirs).give(given);
+        self.settle()
+    }
+
+    fn held(&self) -> HashSet<PathBuf> {
+        lock(&self.dirs).held.clone()
+    }
+}
+
+/// The directories above are watched for word of the ones asked for, and are
+/// not to cost one of those its own watch.
+#[test]
+fn the_directories_asked_for_come_before_those_above() {
+    let (_tmp, [ax, by, cz]) = dirs(["a/x", "b/y", "c/z"]);
+    let mut inner = bare(2, |_| {});
+    let one = [ax.clone()];
+    let two = [ax.clone(), by.clone()];
+    assert!(inner.settle_for(&one).failed.is_none());
+    assert_eq!(inner.held().len(), if WATCHES_ABOVE { 2 } else { 1 });
+
+    let settled = inner.settle_for(&two);
+    assert!(settled.failed.is_none(), "{:?}", settled.failed);
+    assert!(!settled.retry);
+    assert_eq!(inner.held(), two.iter().cloned().collect());
+
+    let settled = inner.settle_for(&[ax, by, cz]);
+    assert_eq!(settled.failed.unwrap().kind(), io::ErrorKind::QuotaExceeded);
+    assert!(settled.retry);
+    assert_eq!(inner.held().len(), 2);
+}
+
+/// Whether `new` is looked for before or after `a` is watched, it was not there
+/// yet, and by then nobody told.
+#[test]
+fn a_directory_that_comes_while_the_one_above_gets_its_watch_is_seen() {
+    let (_tmp, [dir]) = dirs(["src"]);
+    let (a, new) = (dir.join("a"), dir.join("a").join("new"));
+    // The order is another one each time.
+    for _ in 0..20 {
+        fs::create_dir(&a).unwrap();
+        let mut inner = bare(9, |dir| {
+            if dir.ends_with("a") {
+                fs::create_dir(dir.join("new")).unwrap();
+            }
+        });
+        inner.settle_for(&[dir.clone()]);
+        inner.settle_for(&[dir.clone(), a.clone(), new.clone()]);
+        assert!(inner.held().contains(&new));
+        fs::remove_dir_all(&a).unwrap();
+    }
+}
+
+/// The caller knows the directory as watched since long ago, and does not read
+/// it because it asked once more.
+#[test]
+fn asking_again_reports_what_was_missed() {
+    let (tmp, []) = dirs([]);
+    let dir = tmp.path().join("gen");
+    let (raw_tx, raw_rx) = mpsc::channel();
+    let watch = LocalWatch {
+        inner: Arc::new(Mutex::new(bare(9, |_| {}))),
+        raw_tx,
+        batch_tx: smol::channel::unbounded().0,
+    };
+    // Without the watchers to try again with.
+    let reported = || {
+        let (tx, rx) = mpsc::channel();
+        raw_rx.try_iter().for_each(|raw| tx.send(raw).unwrap());
+        drop(tx);
+        let (batch_tx, batch_rx) = smol::channel::unbounded();
+        coalesce(
+            rx,
+            batch_tx,
+            Default::default(),
+            Weak::new(),
+            Default::default(),
+        );
+        batch_rx.try_recv().unwrap_or_default()
+    };
+    watch.set_dirs(&[dir.clone()]).unwrap();
+    assert!(reported().is_empty());
+    fs::create_dir(&dir).unwrap();
+    watch.set_dirs(&[dir.clone()]).unwrap();
+    assert_eq!(reported(), [dir]);
 }
 
 /// What the file tree remembers may never come back, and is not to wake
@@ -138,8 +261,8 @@ fn bare(given: &[PathBuf]) -> LocalWatchInner {
 fn a_missing_directory_is_polled_for_only_where_nothing_would_tell() {
     let (tmp, [there]) = dirs(["there"]);
     let missing = tmp.path().join("src").join("gen");
-    let mut inner = bare(&[there.clone(), missing.clone()]);
-    let settled = inner.settle();
+    let mut inner = bare(9, |_| {});
+    let settled = inner.settle_for(&[there.clone(), missing.clone()]);
     assert!(settled.failed.is_none());
     assert_eq!(settled.late, [there.clone()]);
     assert_eq!(settled.retry, !WATCHES_ABOVE);
@@ -149,13 +272,10 @@ fn a_missing_directory_is_polled_for_only_where_nothing_would_tell() {
     assert_eq!(settled.late, [missing]);
     assert!(!settled.retry);
 
-    lock(&inner.dirs).give(&[there.clone()]);
-    inner.settle();
-    let held = lock(&inner.dirs).held.clone();
-    let above = tmp.path().to_path_buf();
-    let kept = [there, above];
+    inner.settle_for(&[there.clone()]);
+    let kept = [there, fs::canonicalize(tmp.path()).unwrap()];
     let kept = &kept[..if WATCHES_ABOVE { 2 } else { 1 }];
-    assert_eq!(held, kept.iter().cloned().collect());
+    assert_eq!(inner.held(), kept.iter().cloned().collect());
 }
 
 #[cfg(target_os = "linux")]
@@ -178,19 +298,118 @@ fn one_directory_under_two_names_keeps_its_watch() {
     follow(&sub, &link, &["c.txt", "gen"]);
 }
 
-/// inotify wants to read a directory it watches, so one that is closed to us
-/// stands in for every reason a watch can be refused.
+/// The two directories are below the same one, and neither name of that is
+/// asked for. It has one watch, which must not go along with one of the two.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_directory_above_under_two_names_keeps_its_watch() {
+    let (tmp, [real]) = dirs(["real"]);
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for kept in [real.join("a"), link.join("b"), real.clone()] {
+        let _ = (
+            fs::remove_dir(real.join("a")),
+            fs::remove_dir(real.join("b")),
+        );
+        let both = [real.join("a"), link.join("b")];
+        let sub = LocalHost::new().watch(&both).unwrap();
+        sub.set_dirs(&[kept.clone()]).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("a.txt"), b"x").unwrap();
+        follow(&sub, &kept, &["a.txt"]);
+        fs::remove_file(kept.join("a.txt")).unwrap();
+    }
+}
+
+/// The one above is watched by its real path, and the link is what is asked for.
+/// What is told of either is about both.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_above_that_goes_is_watched_again_under_its_other_name() {
+    let (tmp, [x]) = dirs(["real/x"]);
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(tmp.path().join("real"), &link).unwrap();
+    let dir = link.join("x").join("gen");
+    for given in [vec![dir.clone()], vec![dir.clone(), link.clone()]] {
+        let sub = LocalHost::new().watch(&given).unwrap();
+        // With the link watched too, there is word of it even if it is held.
+        let held = (given.len() > 1).then(|| fs::File::open(&x));
+        fs::remove_dir(&x).unwrap();
+        fs::create_dir(&x).unwrap();
+        std::thread::sleep(COALESCE_WINDOW * 3);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.txt"), b"x").unwrap();
+        follow(&sub, &dir, &["a.txt"]);
+        drop(held);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod refused {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
 
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct Logger;
+
+    impl log::Log for Logger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            lock(&LOGGED).push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A link to itself is there, and nobody can say what it is. It stands in for
+    /// whatever else keeps a directory from being watched.
+    #[test]
+    fn a_directory_that_cannot_be_watched_is_an_error_until_it_can() {
+        log::set_logger(&Logger).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+        let (tmp, [open]) = dirs(["open"]);
+        let (dir, new) = (tmp.path().join("circle"), tmp.path().join("new"));
+        let circle = |at: &Path| std::os::unix::fs::symlink(&dir, at).unwrap();
+        circle(&dir);
+        let both = [open.clone(), dir.clone()];
+        let sub = LocalHost::new().watch(&both).expect("one of them is");
+        for _ in 0..2 {
+            let refused = sub.set_dirs(&both).unwrap_err();
+            assert!(refused.to_string().contains("circle"), "{refused}");
+        }
+        fs::write(open.join("a.txt"), b"x").unwrap();
+        follow(&sub, &open, &["a.txt"]);
+
+        // Each time it is another one, the watch is tried again. The log has the
+        // error once.
+        for _ in 0..3 {
+            circle(&new);
+            fs::rename(&new, &dir).unwrap();
+            follow(&sub, &dir, &[]);
+        }
+        let logged = lock(&LOGGED).clone();
+        let of_it = logged.iter().filter(|line| line.contains("circle"));
+        assert_eq!(of_it.count(), 1, "{logged:?}");
+
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        sub.set_dirs(&both).unwrap();
+        fs::write(dir.join("b.txt"), b"x").unwrap();
+        follow(&sub, &dir, &["b.txt"]);
+    }
+
     fn set_mode(dir: &Path, mode: u32) {
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// A directory that is closed to us, until it has to be deleted.
+    /// A directory that is closed to us, until it has to be deleted. inotify
+    /// wants to read what it watches, so it has no watch.
     struct Shut {
         tmp: tempfile::TempDir,
         dir: PathBuf,
@@ -217,25 +436,23 @@ mod refused {
     }
 
     #[test]
-    fn a_directory_that_cannot_be_watched_is_an_error_until_it_can() {
+    fn a_directory_that_is_closed_to_the_user_is_no_error() {
         if root() {
             return;
         }
         let closed = Shut::new(0o000);
         let (open, shut) = (closed.tmp.path().join("open"), closed.dir.clone());
+        let settled = bare(9, |_| {}).settle_for(&[shut.join("gen")]);
+        assert!(settled.failed.is_none(), "{:?}", settled.failed);
+        assert!(settled.retry);
+
         fs::create_dir(&open).unwrap();
         let both = [open.clone(), shut.clone()];
-        let sub = LocalHost::new().watch(&both).expect("one of them is");
-        for _ in 0..2 {
-            let refused = sub.set_dirs(&both).unwrap_err();
-            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-            assert!(refused.to_string().contains("shut"), "{refused}");
-        }
+        let sub = LocalHost::new().watch(&both).unwrap();
+        sub.set_dirs(&both).unwrap();
         fs::write(open.join("a.txt"), b"x").unwrap();
         follow(&sub, &open, &["a.txt"]);
-
         set_mode(&shut, 0o755);
-        sub.set_dirs(&both).unwrap();
         fs::write(shut.join("b.txt"), b"x").unwrap();
         follow(&sub, &shut, &["b.txt"]);
     }
@@ -286,39 +503,6 @@ mod refused {
             fs::write(busy.join("log"), b"x").unwrap();
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    /// The tree takes a folder that is closed to the user for no trouble of its
-    /// watcher, so that must not be all it hears of.
-    #[test]
-    fn of_two_reasons_the_one_that_is_not_about_the_user_is_given() {
-        if root() {
-            return;
-        }
-        let shut = Shut::new(0o000);
-        let circle = shut.tmp.path().join("circle");
-        std::os::unix::fs::symlink(&circle, &circle).unwrap();
-        for _ in 0..20 {
-            let sub = LocalHost::new().watch(&[]).unwrap();
-            let refused = sub
-                .set_dirs(&[shut.dir.clone(), circle.clone()])
-                .unwrap_err();
-            assert_ne!(refused.kind(), io::ErrorKind::PermissionDenied);
-        }
-    }
-
-    /// The caller knows the directory as watched since long ago, and does not
-    /// read it because it asked once more.
-    #[test]
-    fn asking_again_reports_what_was_missed() {
-        if root() {
-            return;
-        }
-        let (_shut, dir) = nothing_tells();
-        let sub = LocalHost::new().watch(&[dir.clone()]).unwrap();
-        make_whole(&dir);
-        sub.set_dirs(&[dir.clone()]).unwrap();
-        follow(&sub, &dir, &["a.txt"]);
     }
 
     #[test]

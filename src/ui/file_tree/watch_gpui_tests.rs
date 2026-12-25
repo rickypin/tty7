@@ -2,8 +2,6 @@
 //! a folder in it cannot be watched.
 #![cfg(test)]
 
-use std::sync::atomic::Ordering;
-
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::render_idle_gpui_tests::{files_panel_on, scratch, serial};
@@ -77,9 +75,15 @@ impl Tree {
         });
         let asked = watches.clone();
         self.until("it is asked to watch", move |app, _| {
-            app.file_tree.watch.is_some() && asked.asked.load(Ordering::SeqCst) > 0
+            app.file_tree.watch.is_some() && !asked.asked.lock().unwrap().is_empty()
         });
         watches
+    }
+
+    fn idle(&mut self) {
+        self.until("no request is under way", |app, _| {
+            !app.file_tree.watch_busy
+        });
     }
 
     fn failing(&mut self) -> bool {
@@ -130,29 +134,40 @@ fn a_folder_that_gets_no_watch_costs_the_others_nothing(cx: &mut TestAppContext)
     tree.shows(&["gen", "a.txt", "b.txt", "new", "newer"]);
 
     // It does not ask again with every frame.
-    let asked = watches.asked.load(Ordering::SeqCst);
+    let asked = || watches.asked.lock().unwrap().len();
+    let before = asked();
     for _ in 0..20 {
         tree.app.update(&mut tree.vcx, |_, cx| cx.notify());
         tree.vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(watches.asked.load(Ordering::SeqCst) <= asked + 2);
+    assert!(asked() <= before + 2);
 
-    // A folder that is opened does not wait for the next try.
-    tree.until("no request is under way", |app, _| {
-        !app.file_tree.watch_busy
-    });
-    let newer = tree.root.join("newer");
+    // A folder that is opened does not wait for the next try, not even one that
+    // is opened before the answer to the last.
+    tree.idle();
+    let failures =
+        |tree: &Tree| (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watch_retry.failures);
+    let before = failures(&tree);
+    let answers = watches.answers.lock().unwrap();
+    (tree.app).update(&mut tree.vcx, |app, cx| app.file_tree_retry_watch(cx));
     tree.toggle("newer");
     tree.vcx.run_until_parked();
-    let asked_for = (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watch_want.clone());
-    assert!(asked_for.contains(&newer));
+    assert_eq!(failures(&tree), before);
+    drop(answers);
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while failures(&tree) == before {
+        assert!(Instant::now() < deadline, "never: it is refused");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tree.vcx.run_until_parked();
+    }
+    let newer = tree.root.join("newer");
+    let known = (watches.asked.lock().unwrap().iter()).any(|dirs| dirs.contains(&newer));
+    assert!(known || (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watch_busy));
 
     // With both closed, the folders are those that were all watched before.
     tree.toggle("new");
-    tree.until("no request is under way", |app, _| {
-        !app.file_tree.watch_busy
-    });
+    tree.idle();
     *watches.refused.lock().unwrap() = None;
     tree.toggle("newer");
     tree.until("it is all watched", |app, cx| {
@@ -160,16 +175,24 @@ fn a_folder_that_gets_no_watch_costs_the_others_nothing(cx: &mut TestAppContext)
     });
 }
 
-/// Its row says why it is not listed, and the rest of the tree is fine.
+/// Which it may watch still, though it did not say so when it refused another.
 #[gpui::test]
-fn a_folder_closed_to_the_user_is_not_a_tree_that_does_not_refresh(cx: &mut TestAppContext) {
+fn a_tree_with_no_folder_left_gives_up_those_it_had(cx: &mut TestAppContext) {
     let _serial = serial();
-    let mut tree = Tree::new(cx, "closed-folder");
-    let watches = tree.watched_by(Some(std::io::ErrorKind::PermissionDenied));
-    assert!(!tree.failing());
-    let asked = watches.asked.load(Ordering::SeqCst);
-    tree.vcx.executor().advance_clock(WATCH_RETRY_MAX);
-    std::fs::write(tree.root.join("gen/b.txt"), "").unwrap();
-    tree.shows(&["gen", "a.txt", "b.txt"]);
-    assert_eq!(watches.asked.load(Ordering::SeqCst), asked);
+    let mut tree = Tree::new(cx, "none-left");
+    let watches = tree.watched_by(None);
+    *watches.refused.lock().unwrap() = Some(std::io::ErrorKind::Other);
+    tree.toggle("gen");
+    tree.until("it says that something is not refreshed", |app, cx| {
+        app.file_tree_watch_failing(cx)
+    });
+    tree.idle();
+    tree.app.update(&mut tree.vcx, |app, cx| {
+        app.tabs.iter_mut().for_each(|tab| tab.code = None);
+        let host = app.active_host(cx).unwrap();
+        app.file_tree_sync_watch(host, cx);
+    });
+    tree.until("it is asked to watch nothing", |_, _| {
+        watches.asked.lock().unwrap().iter().any(Vec::is_empty)
+    });
 }
