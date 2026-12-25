@@ -7431,10 +7431,10 @@ impl Tty7App {
         let Some(cwd) = view.git_status_cwd() else {
             return false;
         };
+        // A working tree and not just a project: what asks this offers to make
+        // a worktree, which `git` will not do from inside a git directory.
         cx.try_global::<crate::terminal::git_status::GitStatusCache>()
-            .and_then(|cache| cache.known_repo_for(view.host_id(), cwd))
-            .flatten()
-            .is_some()
+            .is_some_and(|cache| cache.repo_root_for(view.host_id(), cwd).is_some())
     }
 
     pub(crate) fn new_worktree_tab(

@@ -5210,6 +5210,7 @@ impl TerminalView {
                 use crate::terminal::git_status::RepoProbe;
                 let rerun = cx.update_global::<GitStatusCache, _>(|cache, _| match result {
                     RepoProbe::Repo(snap) => cache.finish_probe(id, &cwd, Some(snap)),
+                    RepoProbe::GitDir(home) => cache.finish_git_dir(id, &cwd, &home),
                     RepoProbe::NotARepo => cache.finish_probe(id, &cwd, None),
                     RepoProbe::Failed => cache.fail_probe(id, &cwd),
                 });

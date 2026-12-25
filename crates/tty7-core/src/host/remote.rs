@@ -1402,7 +1402,7 @@ mod tests {
                     ("/repo", "rev-parse") => out(0, "/repo\n/repo/.git\n/repo/.git\n"),
                     ("/repo", "symbolic-ref") => out(0, "main\n"),
                     ("/repo", _) => out(0, "3\t1\tsrc/main.rs\n"),
-                    ("/plain", _) => out(128, ""),
+                    ("/plain" | "/repo/.git/rr-cache" | "/shim/.git", _) => out(128, ""),
                     ("/shim", _) => out(1, ""),
                     ("/gone", _) => {
                         ControlReply::Err(WireError::new(WireErrorKind::NotFound, "no cwd"))
@@ -1433,6 +1433,15 @@ mod tests {
         assert_eq!(probe_repo(h, Path::new("/flaky")), RepoProbe::Failed);
         assert_eq!(probe_home(h, Path::new("/repo")), Some("/repo".into()));
         assert_eq!(probe_home(h, Path::new("/plain")), None);
+
+        let inside = Path::new("/repo/.git/rr-cache");
+        assert_eq!(probe_repo(h, inside), RepoProbe::GitDir("/repo".into()));
+        assert_eq!(probe_home(h, inside), Some("/repo".into()));
+        assert_eq!(
+            probe_repo(h, Path::new("/shim/.git")),
+            RepoProbe::Failed,
+            "nor is it no repository when that is what could not be found out"
+        );
     }
 
     #[test]

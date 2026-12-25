@@ -17,7 +17,7 @@ use tty7_core::core::agent_session_history::{
 };
 use tty7_core::core::cli_agent::{CLIAgent, command_argv};
 use tty7_core::core::config::{Config, config_dir_path};
-use tty7_core::core::git::{RepoProbe, probe_repo};
+use tty7_core::core::git::probe_home;
 use tty7_core::core::group_key::{AutoKey, pinned_folder_for};
 use tty7_core::core::machine::PaneSeed;
 use tty7_core::core::machine::{Machine, Workspace};
@@ -177,10 +177,7 @@ fn canonical_project(raw: &str) -> Result<String> {
 
 fn cwd_repo_root(cwd: Option<&str>) -> Option<String> {
     let cwd = cwd.filter(|cwd| !cwd.is_empty())?;
-    match probe_repo(&*LocalHost::new(), Path::new(cwd)) {
-        RepoProbe::Repo(snapshot) => Some(snapshot.home.to_string_lossy().into_owned()),
-        RepoProbe::NotARepo | RepoProbe::Failed => None,
-    }
+    probe_home(&*LocalHost::new(), Path::new(cwd)).map(|home| home.to_string_lossy().into_owned())
 }
 
 fn parent_fallback(

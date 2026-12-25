@@ -615,7 +615,8 @@ Project/group resolution, reusing `group_key.rs`; the summary's
 
 1. `project_root`: explicit `--project <DIR>` (canonicalized) wins; otherwise
    the cwd's repository home from the existing repo-root/`group_key` logic
-   (linked worktrees map to the main repo home, submodules to themselves).
+   (linked worktrees map to the main repo home, submodules to themselves, a
+   directory inside `.git` to the repository around it).
    Only when neither exists (for example a neutral cwd with no `--project`)
    fall back to the parent tab's resolved project/auto group; otherwise `None`.
    A neutral cwd never guesses itself as a project.

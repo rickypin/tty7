@@ -32,7 +32,8 @@ pub struct RepoHead {
 ///
 /// A bare repository counts as none, and so does a `.git` directory itself —
 /// `git rev-parse --show-toplevel` refuses both, and there is no working tree
-/// for a tab to be grouped under. So does a directory that does not exist.
+/// to name. So does a directory that does not exist. Which project a `.git`
+/// belongs to all the same is for [`super::probe_repo`] to say.
 pub fn read_head(cwd: &Path) -> Option<RepoHead> {
     let options = gix_discover::upwards::Options::default().apply_environment();
     let (path, _trust) = gix_discover::upwards_opts(cwd, options).ok()?;
