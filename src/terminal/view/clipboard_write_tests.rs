@@ -366,6 +366,14 @@ fn the_daemon_takes_out_exactly_what_the_emulator_would_copy() {
         writes += usize::from(assert_only_writes_are_taken_out(&stream));
     }
     assert!(writes > 1000, "{writes}");
+    // Every byte there is, at every place in a write.
+    const WRITE_IN_FULL: &[u8] = b"\x1b]52;c;eA==\x07";
+    for byte in 0..=u8::MAX {
+        for at in 0..=WRITE_IN_FULL.len() {
+            let (before, after) = WRITE_IN_FULL.split_at(at);
+            assert_only_writes_are_taken_out(&[before, &[byte], after]);
+        }
+    }
     // And some of the longer ones.
     let mut random = 0x2545_f491_4f6c_dd1d_u64;
     for _ in 0..5000 {
