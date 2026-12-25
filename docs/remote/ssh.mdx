@@ -156,12 +156,14 @@ Three things are not simply taken over:
 - **Host key checking** is not turned off for a host that was saved with it on,
   even if the file now has `StrictHostKeyChecking no` for it. If you want that,
   remove the host and import again: a host that is new to tty7 does follow the
-  file. The other way round, a host saved with checking turned off no longer has
-  it turned off once the file does not say so.
+  file. The other way round, a host that was saved with checking turned off goes
+  by tty7's own [**Verify host keys**](#host-keys) once the file no longer turns
+  it off. If that is off as well, its key is still not checked.
 - A **jump host** that you set in the form stays, and none is removed.
 - **Port forwards** are added, and get the target the file has for them, but
   none is removed. One that you [switched
-  off](/remote/port-forwarding#switching-a-rule-off) stays off.
+  off](/remote/port-forwarding#switching-a-rule-off) stays off. With port 0 the
+  server picks the port, so there a forward to another target is another forward.
 
 Where a saved host is left to differ from the file, the notification names it
 too, except for a jump host set in the form and for forwards that are off. Of

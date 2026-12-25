@@ -624,12 +624,14 @@ fn follow_forwards(saved: &mut Vec<ForwardRule>, file: &[ForwardRule], merged: &
         ForwardKind::Dynamic => "DynamicForward",
     };
     // Two rules cannot listen at one address, so that is what tells them apart.
+    // Port 0 is whichever is free, so there it takes the target as well.
     let same = |a: &ForwardRule, b: &ForwardRule| {
         let host = |rule: &ForwardRule| match rule.bind.host.as_str() {
             "" | "localhost" => "127.0.0.1".to_string(),
             host => host.to_string(),
         };
         (a.kind, a.bind.port, host(a)) == (b.kind, b.bind.port, host(b))
+            && (a.bind.port != 0 || a.target == b.target)
     };
     for rule in saved.iter() {
         if rule.enabled && !file.iter().any(|f| same(f, rule)) {
@@ -1073,7 +1075,8 @@ fn resolve_alias(alias: &str, blocks: &[HostBlock]) -> ResolvedHost {
     r
 }
 
-fn is_none(value: &str) -> bool {
+/// Whether a `ProxyJump` or `ProxyCommand` says that there is none.
+pub(crate) fn is_none(value: &str) -> bool {
     value.eq_ignore_ascii_case("none")
 }
 

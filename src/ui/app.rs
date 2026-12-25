@@ -4700,23 +4700,8 @@ impl Tty7App {
     fn open_typed_ssh_connect(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
         match parse_ssh_connect_input(input) {
             Ok(parsed) => {
-                let (profile, proxy_jump) =
-                    match ssh_config::resolve_alias_to_profile(&parsed.profile.host) {
-                        Some(resolved) => {
-                            let mut p = resolved.profile;
-                            if !parsed.profile.user.is_empty() {
-                                p.user = parsed.profile.user;
-                            }
-                            if parsed.profile.port != 22 {
-                                p.port = parsed.profile.port;
-                            }
-                            if !parsed.profile.identity_files.is_empty() {
-                                p.identity_files = parsed.profile.identity_files;
-                            }
-                            (p, parsed.proxy_jump.or(resolved.proxy_jump))
-                        }
-                        None => (parsed.profile, parsed.proxy_jump),
-                    };
+                let resolved = ssh_config::resolve_alias_to_profile(&parsed.profile.host);
+                let (profile, proxy_jump) = parsed.over(resolved);
                 let verify = cx.global::<Config>().verify_host_keys;
                 let spec = crate::ui::ssh_connect::native_spec_from_transient_profile(
                     &profile,
@@ -12921,7 +12906,37 @@ pub(crate) fn parse_ssh_option_words(input: &str) -> Result<Vec<String>, ()> {
 
 pub(crate) struct ParsedSshConnect {
     pub profile: crate::core::ssh_profile::SshProfile,
+    /// As typed: `none` is not the same as no word about it.
     pub proxy_jump: Option<String>,
+}
+
+impl ParsedSshConnect {
+    /// What to connect to, and through what: the config's answer for the host,
+    /// if it has one, with what was typed in its place.
+    fn over(
+        self,
+        resolved: Option<ssh_config::ResolvedAlias>,
+    ) -> (crate::core::ssh_profile::SshProfile, Option<String>) {
+        let typed = self.profile;
+        let (profile, configured) = match resolved {
+            Some(resolved) => {
+                let mut p = resolved.profile;
+                if !typed.user.is_empty() {
+                    p.user = typed.user;
+                }
+                if typed.port != 22 {
+                    p.port = typed.port;
+                }
+                if !typed.identity_files.is_empty() {
+                    p.identity_files = typed.identity_files;
+                }
+                (p, resolved.proxy_jump)
+            }
+            None => (typed, None),
+        };
+        let jump = self.proxy_jump.or(configured);
+        (profile, jump.filter(|v| !ssh_config::is_none(v)))
+    }
 }
 
 pub(crate) fn parse_ssh_connect_input(input: &str) -> Result<ParsedSshConnect, String> {
@@ -14059,6 +14074,31 @@ mod tests {
         }
         assert!(parse_ssh_connect_input("host -o Port").is_err());
         assert!(parse_ssh_connect_input("host -o ServerAliveInterval=5").is_ok());
+    }
+
+    #[test]
+    fn a_typed_jump_of_none_goes_without_the_one_in_the_config() {
+        use crate::core::ssh_config::ResolvedAlias;
+        let way = |options: &str, configured: Option<&str>| {
+            let alias = configured.map(|jump| ResolvedAlias {
+                profile: crate::core::ssh_profile::SshProfile::new("web"),
+                proxy_jump: Some(jump.to_string()),
+            });
+            let typed = parse_ssh_connect_input(&format!("ssh {options} web")).unwrap();
+            typed.over(alias).1
+        };
+        for none in [
+            "-J none",
+            "-o ProxyJump=none",
+            "-o 'ProxyJump none'",
+            "-o 'ProxyJump = NONE'",
+        ] {
+            assert_eq!(way(none, None), None, "{none}");
+            assert_eq!(way(none, Some("bastion")), None, "{none}");
+        }
+        assert_eq!(way("", Some("bastion")).as_deref(), Some("bastion"));
+        assert_eq!(way("-J b", Some("bastion")).as_deref(), Some("b"));
+        assert_eq!(way("-J b", None).as_deref(), Some("b"));
     }
 
     #[test]

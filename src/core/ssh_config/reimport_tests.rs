@@ -98,15 +98,20 @@ fn every_option_an_import_reads_is_brought_up_to_date() {
     let mut hosts = saved(BARE);
     let report = import(&mut hosts, FULL);
     as_new(&hosts, FULL);
-    let keywords: Vec<_> = FULL
+    let sorted = |mut options: Vec<String>| {
+        options.sort();
+        options
+    };
+    let mut keywords: Vec<String> = FULL
         .lines()
         .skip(1)
-        .map(|line| line.split_whitespace().next().unwrap())
+        .map(|line| line.split_whitespace().next().unwrap().to_string())
         .collect();
-    let mut changed = report.changed[0].options.clone();
-    assert_eq!(changed.len(), keywords.len());
-    changed.retain(|option| !keywords.contains(&option.as_str()));
-    assert_eq!(changed, [""; 0], "spelled as in a config");
+    assert_eq!(
+        sorted(report.changed[0].options.clone()),
+        sorted(keywords.clone()),
+        "each by its own name, spelled as in a config"
+    );
     for keyword in &keywords {
         assert!(option_is_supported(&keyword.to_ascii_lowercase()));
     }
@@ -117,8 +122,13 @@ fn every_option_an_import_reads_is_brought_up_to_date() {
 
     // And back. The jump and the three forwards stay, see below.
     let report = import(&mut hosts, &command);
-    assert_eq!(report.changed[0].options.len(), keywords.len() - 4 + 1);
-    assert_eq!(report.kept[0].options.len(), 4);
+    keywords.retain(|k| k != "ProxyJump" && !k.ends_with("Forward"));
+    keywords.push("ProxyCommand".into());
+    assert_eq!(sorted(report.changed[0].options.clone()), sorted(keywords));
+    assert_eq!(
+        named(&report.kept),
+        ["web (LocalForward 8080, RemoteForward 9000, DynamicForward 1080, ProxyJump)"]
+    );
     hosts[0].proxy_jump = None;
     hosts[0].forwards.clear();
     as_new(&hosts, &command);
@@ -163,6 +173,29 @@ fn a_forward_is_added_or_led_elsewhere_but_not_taken_away() {
     let report = import(&mut hosts, "Host web\n");
     assert_eq!(hosts[0].forwards.len(), 2);
     assert_eq!(named(&report.kept), ["web (LocalForward 8080)"]);
+}
+
+/// Port 0 has the other end pick a free one, so several rules can have it.
+#[test]
+fn forwards_from_port_0_are_told_apart_by_where_they_go() {
+    let config = "Host web\n  RemoteForward 0 a:80\n  RemoteForward 0 b:80\n";
+    let mut hosts = saved("Host web\n");
+    for changed in [&["web (RemoteForward)"][..], &[]] {
+        let report = import(&mut hosts, config);
+        assert_eq!(
+            hosts[0].forwards,
+            [
+                rule(ForwardKind::Remote, 0, "a"),
+                rule(ForwardKind::Remote, 0, "b"),
+            ]
+        );
+        assert_eq!(named(&report.changed), changed);
+        assert!(report.kept.is_empty());
+    }
+
+    let report = import(&mut hosts, "Host web\n  RemoteForward 0 b:80\n");
+    assert_eq!(hosts[0].forwards.len(), 2);
+    assert_eq!(named(&report.kept), ["web (RemoteForward 0)"]);
 }
 
 /// Without its jump a host would be dialled at an address that may belong to

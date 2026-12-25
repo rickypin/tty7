@@ -418,7 +418,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "В {path} нет хостов для импорта, только шаблоны или правила Match."
         }
         L10nKey::SettingsImportSummary => {
-            "Добавлено хостов: {count}. Обновлено: {updated}, уже актуальны: {unchanged}"
+            "Добавлено хостов: {count}. Обновлено: {updated}, без изменений: {unchanged}"
         }
         L10nKey::SettingsImportChanged => "Изменено по файлу: {hosts}",
         L10nKey::SettingsImportKept => "Отличается от файла, но не изменено: {hosts}",
@@ -2856,19 +2856,19 @@ pub fn translate_variant_ru(key: L10nKey, branch: &'static str) -> Option<&'stat
         (L10nKey::SettingsAliasesLinked, "many") => "Связано {count} псевдонимов.",
         (L10nKey::SettingsAliasesLinked, "other") => "Связано {count} псевдонимов.",
         (L10nKey::SettingsImportSummary, "zero") => {
-            "Новых хостов нет. Обновлено: {updated}, уже актуальны: {unchanged}"
+            "Новых хостов нет. Обновлено: {updated}, без изменений: {unchanged}"
         }
         (L10nKey::SettingsImportSummary, "one") => {
-            "Добавлен {count} хост. Обновлено: {updated}, уже актуальны: {unchanged}"
+            "Добавлен {count} хост. Обновлено: {updated}, без изменений: {unchanged}"
         }
         (L10nKey::SettingsImportSummary, "few") => {
-            "Добавлено {count} хоста. Обновлено: {updated}, уже актуальны: {unchanged}"
+            "Добавлено {count} хоста. Обновлено: {updated}, без изменений: {unchanged}"
         }
         (L10nKey::SettingsImportSummary, "many") => {
-            "Добавлено {count} хостов. Обновлено: {updated}, уже актуальны: {unchanged}"
+            "Добавлено {count} хостов. Обновлено: {updated}, без изменений: {unchanged}"
         }
         (L10nKey::SettingsImportSummary, "other") => {
-            "Добавлено {count} хостов. Обновлено: {updated}, уже актуальны: {unchanged}"
+            "Добавлено {count} хостов. Обновлено: {updated}, без изменений: {unchanged}"
         }
         (L10nKey::SettingsImportIgnored, "zero") => {
             "Для всех параметров файла есть настройки tty7."
