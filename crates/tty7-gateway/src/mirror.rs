@@ -23,6 +23,7 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use std::fmt::Write as _;
+use tty7_core::core::split_char::split_char_rest;
 
 /// How much history a fresh drawing carries: what the phone keeps itself
 /// (main.ts `scrollback`).
@@ -71,6 +72,8 @@ impl Mirror {
     /// stale while the program ran.
     pub fn feed(&mut self, bytes: &[u8]) -> bool {
         let was_alt = self.alt();
+        let (rest, bytes) = split_char_rest(bytes);
+        self.parser.advance(&mut self.term, rest);
         self.parser.advance(&mut self.term, bytes);
         was_alt && !self.alt()
     }
@@ -344,6 +347,19 @@ mod tests {
         let mut m = Mirror::new(20, 4);
         assert!(!m.feed(b"\x1b[?1049hhi"));
         assert!(m.feed(b"\x1b[?1049l$ "));
+    }
+
+    #[test]
+    fn output_cut_inside_a_character_draws_the_same_screen() {
+        let bytes = "é é\né\r\nñа宽 и\n🗂 éx宽é\r\nend".as_bytes();
+        let mut whole = Mirror::new(12, 6);
+        whole.feed(bytes);
+        for at in 0..=bytes.len() {
+            let mut m = Mirror::new(12, 6);
+            m.feed(&bytes[..at]);
+            m.feed(&bytes[at..]);
+            assert_eq!(screen(&m), screen(&whole), "cut at byte {at}");
+        }
     }
 
     #[test]

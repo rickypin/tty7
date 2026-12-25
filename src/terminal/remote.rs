@@ -30,6 +30,7 @@ use crate::daemon::protocol::{
 };
 use crate::daemon::transport::{self, Stream};
 use gpui::EntityId;
+use tty7_core::core::split_char::split_char_rest;
 use tty7_core::core::term_modes::{COLOR_SCHEME_UPDATES, Query, TerminalModes};
 
 use super::size::TermSize;
@@ -4059,11 +4060,13 @@ mod chunking_tests {
 
     fn parse(chunks: &[&[u8]]) -> Vec<String> {
         let config = terminal_config_from_user(&crate::core::config::Config::default());
-        let mut term = Term::new(config, &TermSize::new(COLS, ROWS), VoidListener);
+        let term = FairMutex::new(Term::new(config, &TermSize::new(COLS, ROWS), VoidListener));
         let mut processor: ansi::Processor = ansi::Processor::new();
+        let quit = AtomicBool::new(false);
         for chunk in chunks {
-            processor.advance(&mut term, chunk);
+            feed_grid(&term, &mut processor, chunk, Vec::new(), &quit, |_, _| {});
         }
+        let term = term.lock();
         assert!(
             processor.sync_timeout().sync_timeout().is_none(),
             "every frame closes its synchronized update"
@@ -4121,6 +4124,44 @@ mod chunking_tests {
         }
         let bytewise: Vec<&[u8]> = bytes.chunks(1).collect();
         assert_eq!(parse(&bytewise), whole, "a byte at a time");
+    }
+
+    /// Characters of every length, each next to the others and to a line feed.
+    const MIXED: &str = "é é\né\r\nñа宽 и\n🗂 éx宽é\r\n一б\t二🗂é ü";
+
+    #[test]
+    fn text_of_every_length_parses_the_same_at_every_split() {
+        let bytes = MIXED.as_bytes();
+        let whole = parse(&[bytes]);
+        for first in 0..=bytes.len() {
+            for second in first..=bytes.len() {
+                assert_eq!(
+                    parse(&[&bytes[..first], &bytes[first..second], &bytes[second..]]),
+                    whole,
+                    "split at bytes {first} and {second}"
+                );
+            }
+        }
+    }
+
+    /// Nor where the reader itself stops, to let go of the grid.
+    #[test]
+    fn text_of_every_length_parses_the_same_across_lock_holds() {
+        for before in 0..=MIXED.len() {
+            let mut bytes = vec![b'.'; MAX_LOCKED_FEED - before];
+            bytes.extend_from_slice(MIXED.as_bytes());
+            let mut term = fresh();
+            ansi::Processor::<ansi::StdSyncHandler>::new().advance(&mut term, &bytes);
+            let fed = FairMutex::new(fresh());
+            let mut processor: ansi::Processor = ansi::Processor::new();
+            let quit = AtomicBool::new(false);
+            feed_grid(&fed, &mut processor, &bytes, Vec::new(), &quit, |_, _| {});
+            assert_eq!(
+                screen(&fed.lock()),
+                screen(&term),
+                "{before} bytes before the slice ends"
+            );
+        }
     }
 
     /// A batch several lock-holds long, colored and multi-byte so slices end
@@ -4268,8 +4309,9 @@ const MAX_LOCKED_FEED: usize = 64 * 1024;
 /// as it took.
 ///
 /// The lock is fair, so re-taking it queues behind whoever arrived meanwhile.
-/// vte keeps its own state across `advance` calls, so where a slice ends — mid
-/// escape sequence, mid UTF-8 — makes no difference to what is parsed.
+/// vte keeps its own state across `advance` calls, so a slice, or `bytes`
+/// itself, may end mid escape sequence, and mid UTF-8 too: that is what
+/// [`split_char_rest`] is for.
 ///
 /// Returns how long it spent waiting for the lock, or `None` if `quit` was
 /// raised while it waited: a retired reader must not write into a grid its
@@ -4303,7 +4345,9 @@ fn feed_grid<T: EventListener>(
                 held = 0;
             }
             let end = stop.min(at + MAX_LOCKED_FEED - held);
-            processor.advance(&mut *grid, &bytes[at..end]);
+            let (rest, slice) = split_char_rest(&bytes[at..end]);
+            processor.advance(&mut *grid, rest);
+            processor.advance(&mut *grid, slice);
             held += end - at;
             at = end;
         }

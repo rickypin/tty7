@@ -30,6 +30,7 @@ pub mod regular_file;
 pub mod session;
 pub mod shell_quote;
 pub mod shells;
+pub mod split_char;
 #[allow(dead_code)]
 pub mod ssh_profile;
 pub mod tab_view;
