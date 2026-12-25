@@ -374,6 +374,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsImportSummary => {
             "新增 {count} 个主机——更新 {updated} 个，{unchanged} 个已是最新"
         }
+        L10nKey::SettingsImportChanged => "已按文件修改：{hosts}",
+        L10nKey::SettingsImportKept => "与文件不同，但没有改动：{hosts}",
         L10nKey::SettingsImportIgnored => {
             "有 {count} 个选项在 tty7 中没有对应设置，仍留在文件里：{options}"
         }

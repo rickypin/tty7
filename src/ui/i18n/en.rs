@@ -409,6 +409,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsImportSummary => {
             "{count} hosts added — {updated} updated, {unchanged} already current"
         }
+        L10nKey::SettingsImportChanged => "Changed to match the file: {hosts}",
+        L10nKey::SettingsImportKept => "Not changed, though the file differs: {hosts}",
         L10nKey::SettingsImportIgnored => {
             "{count} options have no setting in tty7 and were left in the file: {options}"
         }

@@ -13029,7 +13029,8 @@ fn apply_ssh_o_option(
     port: &mut Option<u16>,
     jump: &mut Option<String>,
 ) -> Result<(), String> {
-    let Some((name, val)) = value.split_once('=') else {
+    // `-o 'Port 2222'` is as good as `-o Port=2222`: it is a config line.
+    let Some((name, val)) = ssh_config::split_keyword(value) else {
         return Ok(());
     };
     match name.to_ascii_lowercase().as_str() {
@@ -14045,6 +14046,19 @@ mod tests {
         let p = parse_ssh_connect_input("host -p2222 -o User=deploy -o Port=2200").unwrap();
         assert_eq!(p.profile.user, "deploy");
         assert_eq!(p.profile.port, 2200);
+    }
+
+    #[test]
+    fn a_typed_option_is_cut_like_a_config_line() {
+        for option in ["Port 2200", "Port = 2200", "port= 2200", "Port\t2200"] {
+            let input = format!("host -o '{option}' -o 'ProxyJump bastion' -o 'User = deploy'");
+            let p = parse_ssh_connect_input(&input).unwrap();
+            assert_eq!(p.profile.port, 2200, "{option:?}");
+            assert_eq!(p.profile.user, "deploy");
+            assert_eq!(p.proxy_jump.as_deref(), Some("bastion"));
+        }
+        assert!(parse_ssh_connect_input("host -o Port").is_err());
+        assert!(parse_ssh_connect_input("host -o ServerAliveInterval=5").is_ok());
     }
 
     #[test]

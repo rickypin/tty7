@@ -420,6 +420,8 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsImportSummary => {
             "Добавлено хостов: {count}. Обновлено: {updated}, уже актуальны: {unchanged}"
         }
+        L10nKey::SettingsImportChanged => "Изменено по файлу: {hosts}",
+        L10nKey::SettingsImportKept => "Отличается от файла, но не изменено: {hosts}",
         L10nKey::SettingsImportIgnored => {
             "В tty7 нет настроек для {count} параметров. Они оставлены в файле: {options}"
         }

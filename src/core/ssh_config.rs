@@ -8,8 +8,12 @@ use crate::core::ssh_profile::{
     proxy_jump_hops,
 };
 
-const MAX_INCLUDE_DEPTH: usize = 8;
-const MAX_CONFIG_FILES: usize = 256;
+/// As deep as `ssh` follows them, before it gives up on files that include each
+/// other.
+const MAX_INCLUDE_DEPTH: usize = 16;
+/// Files read in one parse. One that is included in several places is read, and
+/// counted, for each of them.
+const MAX_CONFIG_READS: usize = 1024;
 
 pub const IMPORTED_GROUP: &str = "Imported from ssh_config";
 
@@ -49,35 +53,49 @@ fn expand_hostname_tokens(hostname: &str, alias: &str) -> String {
     out
 }
 
-fn strip_comment(line: &str) -> &str {
-    if line.trim_start().starts_with('#') {
-        ""
-    } else {
-        line
+/// A line as OpenSSH cuts it: the keyword, then whitespace or one `=` with or
+/// without whitespace around it, then the rest. A quoted value starts with its
+/// quote here; [`split_words`] takes it apart.
+pub(crate) fn split_keyword(line: &str) -> Option<(&str, &str)> {
+    const BLANK: [char; 3] = [' ', '\t', '\r'];
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
     }
+    let end = line
+        .find(|ch| ch == '=' || BLANK.contains(&ch))
+        .unwrap_or(line.len());
+    let rest = line[end..].trim_start_matches(BLANK);
+    let rest = rest.strip_prefix('=').unwrap_or(rest);
+    Some((
+        line[..end].trim_matches('"'),
+        rest.trim_start_matches(BLANK),
+    ))
 }
 
-fn split_keyword(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim_start();
-    let ix = line.find(char::is_whitespace)?;
-    Some((&line[..ix], line[ix..].trim_start()))
-}
-
+/// The arguments of a line, as OpenSSH's `argv_split` finds them: quoted with
+/// `"` or `'`, up to a `#` that starts one. A backslash escapes a quote, another
+/// backslash and, outside quotes, a space; before anything else it is a
+/// character like the others, as in a Windows path.
+///
+/// None at all for a quote that is never closed. `ssh` refuses the whole file
+/// for that, so there is no meaning to guess at.
 fn split_words(input: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut quote = None;
-    let mut chars = input.chars();
+    let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), '\\') => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
+            (_, '\\') => {
+                let escaped = chars
+                    .next_if(|&c| matches!(c, '\'' | '"' | '\\') || (quote.is_none() && c == ' '));
+                current.push(escaped.unwrap_or(ch));
             }
+            (Some(q), c) if c == q => quote = None,
             (Some(_), c) => current.push(c),
             (None, '\'' | '"') => quote = Some(ch),
+            (None, '#') if current.is_empty() => break,
             (None, c) if c.is_whitespace() => {
                 if !current.is_empty() {
                     words.push(std::mem::take(&mut current));
@@ -85,6 +103,9 @@ fn split_words(input: &str) -> Vec<String> {
             }
             (None, c) => current.push(c),
         }
+    }
+    if quote.is_some() {
+        return Vec::new();
     }
     if !current.is_empty() {
         words.push(current);
@@ -98,12 +119,14 @@ fn concrete_host_alias(alias: &str) -> bool {
         && !alias.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
 }
 
-fn expand_include(pattern: &str, base: &Path, home: &Path) -> Vec<PathBuf> {
+/// A relative path is relative to `~/.ssh`, also in a file that is somewhere
+/// else itself.
+fn expand_include(pattern: &str, home: &Path) -> Vec<PathBuf> {
     let pattern = expand_path(&PathBuf::from(pattern), home);
     let pattern = if pattern.is_absolute() {
         pattern
     } else {
-        base.join(pattern)
+        home.join(".ssh").join(pattern)
     };
     let text = pattern.to_string_lossy();
     if !text.contains('*') && !text.contains('?') {
@@ -140,7 +163,9 @@ fn expand_one_glob(pattern: &Path) -> Vec<PathBuf> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if glob_match(file_pattern, name) {
+        // A wildcard does not stand for the dot of a hidden file.
+        let hidden = name.starts_with('.') && !file_pattern.starts_with('.');
+        if !hidden && glob_match(file_pattern, name) {
             out.push(path);
         }
     }
@@ -250,9 +275,9 @@ fn profiles_from_blocks(blocks: &[HostBlock]) -> Vec<ImportedProfile> {
     let mut aliases: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     for block in blocks {
-        for pat in &block.patterns {
-            if concrete_host_alias(pat) && seen.insert(pat.clone()) {
-                aliases.push(pat.clone());
+        for alias in named_hosts(block) {
+            if seen.insert(alias.clone()) {
+                aliases.push(alias.clone());
             }
         }
     }
@@ -431,87 +456,228 @@ pub struct MergeStats {
     pub unchanged: usize,
 }
 
+/// Options of one saved host, spelled as in an ssh config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostOptions {
+    pub host: String,
+    pub options: Vec<String>,
+}
+
+impl std::fmt::Display for HostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.host, self.options.join(", "))
+    }
+}
+
+/// The counts of a merge, and what became of the hosts that were saved before.
+///
+/// Nothing in a saved host says whether a value came from an earlier import or
+/// was put there by hand, the jump aside. So the person who pressed the button
+/// is told which ones the file replaced (`changed`), and which ones still differ
+/// from it (`kept`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    pub stats: MergeStats,
+    pub changed: Vec<HostOptions>,
+    pub kept: Vec<HostOptions>,
+}
+
+/// What one saved host took from the file, and what it did not.
+#[derive(Default)]
+struct Merged {
+    changed: Vec<String>,
+    kept: Vec<String>,
+}
+
+impl Merged {
+    fn take<T: PartialEq>(&mut self, saved: &mut T, file: T, option: &str) {
+        if *saved != file {
+            *saved = file;
+            self.changed.push(option.to_string());
+        }
+    }
+}
+
+/// Bring the saved hosts up to date with the file, and add the ones it has and
+/// tty7 does not.
+///
+/// The file has the say in every option it can set, and leaving one out is
+/// saying that it is not set: a line that was removed is not to stay with the
+/// host for good (#997). Three things are not the file's alone:
+///
+/// - host key checking is not turned off for a host that was saved with it on;
+/// - a jump host set in the form stays, and no jump is taken away: without it
+///   the host's address would be dialled from here;
+/// - port forwards are added and led to where the file has them go, but none is
+///   taken away, and one that was switched off stays off.
 #[allow(dead_code)]
 pub fn merge_imported(
     existing: &mut Vec<ManagedProfile>,
     imported: Vec<ImportedProfile>,
-) -> MergeStats {
-    let mut stats = MergeStats::default();
-    // Resolved after the hosts are all in, because a jump may name one that
-    // comes later. With each goes whether its host was counted as unchanged.
-    let mut jumps: Vec<(String, String, bool)> = Vec::new();
+) -> MergeReport {
+    let mut report = MergeReport::default();
+    let stats = &mut report.stats;
+    // The jumps wait until the hosts are all in, because one may name a host
+    // that comes later. A host that is new has nothing to report.
+    let mut jumps: Vec<(usize, Option<String>, Option<Merged>)> = Vec::new();
 
     for entry in imported {
         let ImportedProfile {
             profile,
             proxy_jump,
         } = entry;
-        let name = profile.name.clone();
-        let mut unchanged = false;
-        match existing.iter_mut().find(|p| p.name == profile.name) {
-            Some(current) => {
-                // Asked before the assignments below, and only about the fields
-                // they write: afterwards every one of them agrees by
-                // construction, so the answer would always be "updated".
-                let changed = current.host != profile.host
-                    || current.port != profile.port
-                    || current.user != profile.user
-                    || current.identity_files != profile.identity_files
-                    || current.proxy_command != profile.proxy_command
-                    || current.agent_forward != profile.agent_forward
-                    || current.algorithms != profile.algorithms;
-                if changed {
-                    stats.updated += 1;
-                } else {
-                    unchanged = true;
-                    stats.unchanged += 1;
-                }
-                current.host = profile.host;
-                current.port = profile.port;
-                current.user = profile.user;
-                current.identity_files = profile.identity_files;
-                current.proxy_command = profile.proxy_command;
-                current.agent_forward = profile.agent_forward;
-                // ssh config owns these just like host/port/user: without this a
-                // `Compression yes` or `Ciphers` line removed from the file stuck
-                // to the saved profile for good (#997).
-                current.algorithms = profile.algorithms;
+        match existing.iter().position(|p| p.name == profile.name) {
+            Some(ix) => {
+                let mut merged = Merged::default();
+                follow_file(&mut existing[ix], profile, &mut merged);
+                jumps.push((ix, proxy_jump, Some(merged)));
             }
             None => {
                 stats.added += 1;
                 existing.push(profile);
+                jumps.push((existing.len() - 1, proxy_jump, None));
             }
         }
-        if let Some(raw) = proxy_jump {
-            jumps.push((name, raw, unchanged));
-        }
     }
 
-    for (name, raw, unchanged) in jumps {
-        let Some(ix) = existing.iter().position(|p| p.name == name) else {
-            continue;
-        };
-        if jump_was_chosen(&existing[ix], &raw, existing) {
+    for (ix, raw, merged) in jumps {
+        let saved = merged.is_some();
+        let mut merged = merged.unwrap_or_default();
+        follow_jump(existing, ix, raw.as_deref(), &mut merged);
+        if !saved {
             continue;
         }
-        let (jump_host, proxy_jump) = jump_from_config(existing[ix].id, &raw, existing);
-        let current = &mut existing[ix];
-        // Where the link came from is a note for the next import, not a change
-        // to the host.
-        let way = |jump: Option<Uuid>, text: &Option<String>| match jump {
-            Some(id) => (Some(id), None),
-            None => (None, text.clone()),
-        };
-        if unchanged && way(current.jump_host, &current.proxy_jump) != way(jump_host, &proxy_jump) {
-            stats.unchanged -= 1;
+        if merged.changed.is_empty() {
+            stats.unchanged += 1;
+        } else {
             stats.updated += 1;
         }
-        current.jump_host = jump_host;
-        current.proxy_jump = proxy_jump;
-        current.jump_chosen = false;
+        for (options, hosts) in [
+            (merged.changed, &mut report.changed),
+            (merged.kept, &mut report.kept),
+        ] {
+            if !options.is_empty() {
+                hosts.push(HostOptions {
+                    host: existing[ix].name.clone(),
+                    options,
+                });
+            }
+        }
     }
 
-    stats
+    report
+}
+
+fn follow_file(saved: &mut ManagedProfile, file: ManagedProfile, merged: &mut Merged) {
+    merged.take(&mut saved.host, file.host, "HostName");
+    merged.take(&mut saved.port, file.port, "Port");
+    merged.take(&mut saved.user, file.user, "User");
+    merged.take(
+        &mut saved.identity_files,
+        file.identity_files,
+        "IdentityFile",
+    );
+    merged.take(&mut saved.proxy_command, file.proxy_command, "ProxyCommand");
+    merged.take(&mut saved.agent_forward, file.agent_forward, "ForwardAgent");
+    merged.take(&mut saved.x11, file.x11, "ForwardX11");
+    merged.take(
+        &mut saved.connect_timeout_s,
+        file.connect_timeout_s,
+        "ConnectTimeout",
+    );
+    merged.take(
+        &mut saved.keepalive_interval_s,
+        file.keepalive_interval_s,
+        "ServerAliveInterval",
+    );
+    merged.take(
+        &mut saved.keepalive_count_max,
+        file.keepalive_count_max,
+        "ServerAliveCountMax",
+    );
+    let (algorithms, wanted) = (&mut saved.algorithms, file.algorithms);
+    merged.take(&mut algorithms.cipher, wanted.cipher, "Ciphers");
+    merged.take(&mut algorithms.mac, wanted.mac, "MACs");
+    merged.take(&mut algorithms.kex, wanted.kex, "KexAlgorithms");
+    merged.take(&mut algorithms.hostkey, wanted.hostkey, "HostKeyAlgorithms");
+    merged.take(
+        &mut algorithms.compression,
+        wanted.compression,
+        "Compression",
+    );
+    // An import only ever saves `None` or `Some(false)`, so `Some(true)` is the
+    // user's own, and nothing in a file is a reason to replace it.
+    let off = |verify: Option<bool>| verify == Some(false);
+    const CHECKING: &str = "StrictHostKeyChecking";
+    match (off(saved.verify_host_keys), off(file.verify_host_keys)) {
+        (true, false) => merged.take(&mut saved.verify_host_keys, file.verify_host_keys, CHECKING),
+        (false, true) => merged.kept.push(CHECKING.to_string()),
+        _ => {}
+    }
+    follow_forwards(&mut saved.forwards, &file.forwards, merged);
+}
+
+fn follow_forwards(saved: &mut Vec<ForwardRule>, file: &[ForwardRule], merged: &mut Merged) {
+    let keyword = |rule: &ForwardRule| match rule.kind {
+        ForwardKind::Local => "LocalForward",
+        ForwardKind::Remote => "RemoteForward",
+        ForwardKind::Dynamic => "DynamicForward",
+    };
+    // Two rules cannot listen at one address, so that is what tells them apart.
+    let same = |a: &ForwardRule, b: &ForwardRule| {
+        let host = |rule: &ForwardRule| match rule.bind.host.as_str() {
+            "" | "localhost" => "127.0.0.1".to_string(),
+            host => host.to_string(),
+        };
+        (a.kind, a.bind.port, host(a)) == (b.kind, b.bind.port, host(b))
+    };
+    for rule in saved.iter() {
+        if rule.enabled && !file.iter().any(|f| same(f, rule)) {
+            let option = format!("{} {}", keyword(rule), rule.bind.port);
+            merged.kept.push(option);
+        }
+    }
+    for (ix, rule) in file.iter().enumerate() {
+        if file[..ix].iter().any(|earlier| same(earlier, rule)) {
+            continue;
+        }
+        match saved.iter_mut().find(|s| same(s, rule)) {
+            Some(known) if known.target == rule.target => continue,
+            Some(known) => known.target = rule.target.clone(),
+            None => saved.push(rule.clone()),
+        }
+        if !merged.changed.iter().any(|option| option == keyword(rule)) {
+            merged.changed.push(keyword(rule).to_string());
+        }
+    }
+}
+
+fn follow_jump(existing: &mut [ManagedProfile], ix: usize, raw: Option<&str>, merged: &mut Merged) {
+    const JUMP: &str = "ProxyJump";
+    let Some(raw) = raw else {
+        let host = &existing[ix];
+        if !host.jump_chosen && (host.jump_host.is_some() || host.proxy_jump.is_some()) {
+            merged.kept.push(JUMP.to_string());
+        }
+        return;
+    };
+    if jump_was_chosen(&existing[ix], raw, existing) {
+        return;
+    }
+    let (jump_host, proxy_jump) = jump_from_config(existing[ix].id, raw, existing);
+    let current = &mut existing[ix];
+    // Where the link came from is a note for the next import, not a change
+    // to the host.
+    let way = |jump: Option<Uuid>, text: &Option<String>| match jump {
+        Some(id) => (Some(id), None),
+        None => (None, text.clone()),
+    };
+    if way(current.jump_host, &current.proxy_jump) != way(jump_host, &proxy_jump) {
+        merged.changed.push(JUMP.to_string());
+    }
+    current.jump_host = jump_host;
+    current.proxy_jump = proxy_jump;
+    current.jump_chosen = false;
 }
 
 /// What a `ProxyJump` value makes of the host `own`: the saved host to link it
@@ -567,7 +733,11 @@ fn jump_was_chosen(host: &ManagedProfile, raw: &str, profiles: &[ManagedProfile]
 }
 
 struct HostBlock {
-    patterns: Vec<String>,
+    /// The patterns of each `Host` line that has to match for `options` to
+    /// count: the one they stand under, after the ones around the `Include`s
+    /// that led to their file. None for options before any of them, which are
+    /// for every host.
+    hosts: Vec<Vec<String>>,
     options: Vec<ConfigOption>,
 }
 
@@ -602,6 +772,13 @@ struct ResolvedHost {
     forwards: Vec<ForwardRule>,
 }
 
+impl ResolvedHost {
+    fn add_forward(&mut self, rule: Option<ForwardRule>) {
+        self.forwards
+            .extend(rule.filter(|rule| !self.forwards.contains(rule)));
+    }
+}
+
 struct ParsedConfig {
     blocks: Vec<HostBlock>,
     root_read: bool,
@@ -613,108 +790,107 @@ struct ParsedConfig {
 }
 
 fn parse_config(root: &Path, home: &Path) -> ParsedConfig {
-    let mut blocks = Vec::new();
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    let root_read = parse_config_file(root, home, 0, &mut blocks, &mut seen, &mut files);
+    let mut parser = Parser {
+        home,
+        reads: 0,
+        blocks: Vec::new(),
+        files: Vec::new(),
+    };
+    let root_read = parser.read(root, &[], 0);
     ParsedConfig {
-        blocks,
+        blocks: parser.blocks,
         root_read,
-        files,
+        files: parser.files,
     }
 }
 
-/// Returns whether this file was read, which only the root's answer is worth
-/// anything: an include that resolves to nothing is a normal config, a root
-/// that does not is a failed import.
-fn parse_config_file(
-    path: &Path,
-    home: &Path,
-    depth: usize,
-    blocks: &mut Vec<HostBlock>,
-    seen: &mut HashSet<PathBuf>,
-    files: &mut Vec<PathBuf>,
-) -> bool {
-    if depth > MAX_INCLUDE_DEPTH || seen.len() >= MAX_CONFIG_FILES {
-        return false;
-    }
-    let path = expand_path(path, home);
-    if !seen.insert(path.clone()) {
-        return false;
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    files.push(path.clone());
-    let base = path.parent().unwrap_or(home).to_path_buf();
+/// Reads the files in the order `ssh` does, an included one where its `Include`
+/// stands, so that the first value among `blocks` is the one that counts.
+struct Parser<'a> {
+    home: &'a Path,
+    reads: usize,
+    blocks: Vec<HostBlock>,
+    files: Vec<PathBuf>,
+}
 
-    let mut current: Option<HostBlock> = None;
-    let mut global: Option<HostBlock> = None;
-    let mut in_match = false;
-
-    for line in text.lines() {
-        let line = strip_comment(line).trim();
-        if line.is_empty() {
-            continue;
+impl Parser<'_> {
+    /// Returns whether this file was read, which only the root's answer is worth
+    /// anything: an include that resolves to nothing is a normal config, a root
+    /// that does not is a failed import.
+    ///
+    /// `hosts` are the `Host` lines around the `Include` that names this file.
+    fn read(&mut self, path: &Path, hosts: &[Vec<String>], depth: usize) -> bool {
+        if depth > MAX_INCLUDE_DEPTH || self.reads >= MAX_CONFIG_READS {
+            return false;
         }
-        let Some((key, rest)) = split_keyword(line) else {
-            continue;
+        let path = expand_path(path, self.home);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
         };
+        self.reads += 1;
+        if !self.files.contains(&path) {
+            self.files.push(path);
+        }
 
-        if key.eq_ignore_ascii_case("host") {
-            in_match = false;
-            if let Some(block) = current.take() {
-                blocks.push(block);
-            }
-            current = Some(HostBlock {
-                patterns: split_words(rest),
-                options: Vec::new(),
-            });
-        } else if key.eq_ignore_ascii_case("match") {
-            if let Some(block) = current.take() {
-                blocks.push(block);
-            }
-            in_match = true;
-        } else if key.eq_ignore_ascii_case("include") {
-            if in_match {
+        let block = |hosts: &[Vec<String>]| HostBlock {
+            hosts: hosts.to_vec(),
+            options: Vec::new(),
+        };
+        // `None` under a `Match`, whose conditions tty7 cannot answer.
+        let mut current = Some(block(hosts));
+        for line in text.lines() {
+            let Some((key, rest)) = split_keyword(line) else {
                 continue;
-            }
-            if let Some(block) = current.take() {
-                blocks.push(block);
-            }
-            if let Some(block) = global.take() {
-                blocks.push(block);
-            }
-            for token in split_words(rest) {
-                for include in expand_include(&token, &base, home) {
-                    parse_config_file(&include, home, depth + 1, blocks, seen, files);
-                }
-            }
-        } else if !in_match {
-            let opt = ConfigOption {
-                key: key.to_ascii_lowercase(),
-                spelled: key.to_string(),
-                value: rest.to_string(),
             };
-            match current.as_mut() {
-                Some(block) => block.options.push(opt),
-                None => global
-                    .get_or_insert_with(|| HostBlock {
-                        patterns: vec!["*".to_string()],
-                        options: Vec::new(),
-                    })
-                    .options
-                    .push(opt),
+            if key.eq_ignore_ascii_case("host") {
+                self.close(current.take());
+                let mut under = block(hosts);
+                under.hosts.push(split_words(rest));
+                current = Some(under);
+            } else if key.eq_ignore_ascii_case("match") {
+                self.close(current.take());
+            } else if key.eq_ignore_ascii_case("include") {
+                let Some(before) = current.take() else {
+                    continue;
+                };
+                // What follows the `Include` is still under the same `Host`.
+                let after = block(&before.hosts);
+                self.close(Some(before));
+                for token in split_words(rest) {
+                    for include in expand_include(&token, self.home) {
+                        self.read(&include, &after.hosts, depth + 1);
+                    }
+                }
+                current = Some(after);
+            } else if let Some(block) = current.as_mut() {
+                block.options.push(ConfigOption {
+                    key: key.to_ascii_lowercase(),
+                    spelled: key.to_string(),
+                    value: rest.to_string(),
+                });
             }
         }
+        self.close(current);
+        true
     }
-    if let Some(block) = current.take() {
-        blocks.push(block);
+
+    fn close(&mut self, block: Option<HostBlock>) {
+        // A file that starts with a `Host` line has nothing to say about every
+        // host, and a block that did would make any name an alias.
+        self.blocks
+            .extend(block.filter(|b| !(b.hosts.is_empty() && b.options.is_empty())));
     }
-    if let Some(block) = global.take() {
-        blocks.push(block);
-    }
-    true
+}
+
+/// The aliases a block's own `Host` line spells out, less those that the line
+/// itself or one around its file rules out.
+fn named_hosts(block: &HostBlock) -> impl Iterator<Item = &String> {
+    block
+        .hosts
+        .last()
+        .into_iter()
+        .flatten()
+        .filter(|pat| concrete_host_alias(pat) && block_matches(block, pat))
 }
 
 /// Group the keywords no `SshProfile` field can hold, by keyword, over the
@@ -731,11 +907,7 @@ fn parse_config_file(
 fn ignored_options(blocks: &[HostBlock]) -> Vec<IgnoredOption> {
     let mut by_keyword: BTreeMap<&str, IgnoredOption> = BTreeMap::new();
     for block in blocks {
-        let mut hosts: Vec<&String> = block
-            .patterns
-            .iter()
-            .filter(|pat| concrete_host_alias(pat))
-            .collect();
+        let mut hosts: Vec<&String> = named_hosts(block).collect();
         if hosts.is_empty() {
             continue;
         }
@@ -828,41 +1000,46 @@ fn resolve_alias(alias: &str, blocks: &[HostBlock]) -> ResolvedHost {
                         }
                     }
                 }
-                "proxyjump" if r.proxy_jump.is_none() => {
-                    let v = val.trim();
-                    if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
-                        r.proxy_jump = Some(v.to_string());
-                    }
+                // The first of the two is the way to the host, and `none` is a
+                // value like any other until all of them have been seen. The
+                // one exception is `ssh`'s own: a command counts after a
+                // `ProxyJump none`.
+                "proxyjump" if r.proxy_jump.is_none() && r.proxy_command.is_none() => {
+                    r.proxy_jump = val
+                        .split([' ', '\t', '#'])
+                        .next()
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
                 }
-                "proxycommand" if r.proxy_command.is_none() => {
-                    let v = val.trim();
-                    if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
-                        r.proxy_command = Some(v.to_string());
-                    }
+                "proxycommand"
+                    if r.proxy_command.is_none() && r.proxy_jump.as_deref().is_none_or(is_none) =>
+                {
+                    let v = val.trim_start_matches([' ', '\t', '=']);
+                    r.proxy_command = (!v.is_empty()).then(|| v.to_string());
                 }
                 "forwardagent" if r.forward_agent.is_none() => {
                     r.forward_agent = first_word(val).map(|v| yes_no(&v));
                 }
                 "connecttimeout" if r.connect_timeout.is_none() => {
-                    r.connect_timeout = first_word(val).and_then(|v| v.parse::<u32>().ok());
+                    r.connect_timeout = first_word(val).and_then(|v| seconds(&v));
                 }
                 "serveraliveinterval" if r.keepalive_interval.is_none() => {
-                    r.keepalive_interval = first_word(val).and_then(|v| v.parse::<u32>().ok());
+                    r.keepalive_interval = first_word(val).and_then(|v| seconds(&v));
                 }
                 "serveralivecountmax" if r.keepalive_count_max.is_none() => {
                     r.keepalive_count_max = first_word(val).and_then(|v| v.parse::<u32>().ok());
                 }
                 "ciphers" if r.ciphers.is_none() => {
-                    r.ciphers = parse_algorithm_list(val);
+                    r.ciphers = Some(parse_algorithm_list(val));
                 }
                 "macs" if r.macs.is_none() => {
-                    r.macs = parse_algorithm_list(val);
+                    r.macs = Some(parse_algorithm_list(val));
                 }
                 "kexalgorithms" if r.kex.is_none() => {
-                    r.kex = parse_algorithm_list(val);
+                    r.kex = Some(parse_algorithm_list(val));
                 }
                 "hostkeyalgorithms" if r.hostkey_algorithms.is_none() => {
-                    r.hostkey_algorithms = parse_algorithm_list(val);
+                    r.hostkey_algorithms = Some(parse_algorithm_list(val));
                 }
                 "compression" if r.compression.is_none() => {
                     r.compression = first_word(val).map(|v| yes_no(&v));
@@ -879,30 +1056,59 @@ fn resolve_alias(alias: &str, blocks: &[HostBlock]) -> ResolvedHost {
                     }
                 }
                 "localforward" => {
-                    if let Some(rule) = parse_forward_rule(ForwardKind::Local, val) {
-                        r.forwards.push(rule);
-                    }
+                    r.add_forward(parse_forward_rule(ForwardKind::Local, val));
                 }
                 "remoteforward" => {
-                    if let Some(rule) = parse_forward_rule(ForwardKind::Remote, val) {
-                        r.forwards.push(rule);
-                    }
+                    r.add_forward(parse_forward_rule(ForwardKind::Remote, val));
                 }
                 "dynamicforward" => {
-                    if let Some(rule) = parse_forward_rule(ForwardKind::Dynamic, val) {
-                        r.forwards.push(rule);
-                    }
+                    r.add_forward(parse_forward_rule(ForwardKind::Dynamic, val));
                 }
                 _ => {}
             }
         }
     }
+    r.proxy_jump = r.proxy_jump.filter(|v| !is_none(v));
+    r.proxy_command = r.proxy_command.filter(|v| !is_none(v));
     r
 }
 
+fn is_none(value: &str) -> bool {
+    value.eq_ignore_ascii_case("none")
+}
+
+/// A time as OpenSSH writes one: seconds, or numbers with a unit that add up,
+/// as in `1m30s`.
+fn seconds(value: &str) -> Option<u32> {
+    let mut total = 0u32;
+    let mut rest = value;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let number = rest[..digits].parse::<u32>().ok()?;
+        let mut unit = rest[digits..].chars();
+        let scale = match unit.next().map(|c| c.to_ascii_lowercase()) {
+            None | Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 60 * 60,
+            Some('d') => 24 * 60 * 60,
+            Some('w') => 7 * 24 * 60 * 60,
+            Some(_) => return None,
+        };
+        total = total.checked_add(number.checked_mul(scale)?)?;
+        rest = unit.as_str();
+    }
+    (!value.is_empty()).then_some(total)
+}
+
 fn block_matches(block: &HostBlock, alias: &str) -> bool {
+    block.hosts.iter().all(|line| line_matches(line, alias))
+}
+
+fn line_matches(patterns: &[String], alias: &str) -> bool {
     let mut positive = false;
-    for pat in &block.patterns {
+    for pat in patterns {
         if let Some(neg) = pat.strip_prefix('!') {
             if glob_match(neg, alias) {
                 return false;
@@ -922,17 +1128,17 @@ fn yes_no(value: &str) -> bool {
     matches!(value.to_ascii_lowercase().as_str(), "yes" | "true")
 }
 
-fn parse_algorithm_list(value: &str) -> Option<Vec<String>> {
-    let token = first_word(value)?;
+/// Empty, the default list, for a value that only adds to it or takes from it.
+fn parse_algorithm_list(value: &str) -> Vec<String> {
+    let token = first_word(value).unwrap_or_default();
     if token.starts_with(['+', '-', '^']) {
-        return None;
+        return Vec::new();
     }
-    let list: Vec<String> = token
+    token
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect();
-    (!list.is_empty()).then_some(list)
+        .collect()
 }
 
 fn parse_forward_rule(kind: ForwardKind, value: &str) -> Option<ForwardRule> {
@@ -982,6 +1188,12 @@ fn forward_bind_host(host: String) -> String {
         host
     }
 }
+
+#[cfg(test)]
+mod openssh_tests;
+
+#[cfg(test)]
+mod reimport_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1131,7 +1343,7 @@ mod tests {
         let prod_id = existing[0].id;
 
         let imported = import_profiles_from(ssh.join("config"), &root);
-        let stats = merge_imported(&mut existing, imported);
+        let stats = merge_imported(&mut existing, imported).stats;
         assert_eq!(
             stats,
             MergeStats {
@@ -1154,7 +1366,7 @@ mod tests {
 
         let snapshot = existing.clone();
         let imported_again = import_profiles_from(ssh.join("config"), &root);
-        let stats = merge_imported(&mut existing, imported_again);
+        let stats = merge_imported(&mut existing, imported_again).stats;
         assert_eq!(existing, snapshot);
         // The same invariant the line above pins, said in the words the button
         // reports: a second import of an unedited file updates nothing.
@@ -1188,7 +1400,8 @@ mod tests {
         assert_eq!(existing[0].algorithms.cipher, vec!["aes256-ctr"]);
 
         std::fs::write(&config, "Host prod\n  HostName 10.0.0.5\n").unwrap();
-        let stats = merge_imported(&mut existing, import_profiles_from(config.clone(), &root));
+        let stats =
+            merge_imported(&mut existing, import_profiles_from(config.clone(), &root)).stats;
         assert_eq!(
             stats,
             MergeStats {
@@ -1235,7 +1448,7 @@ mod tests {
     fn import_into(existing: &mut Vec<ManagedProfile>, root: &Path, config: &str) -> MergeStats {
         let file = root.join("config");
         std::fs::write(&file, config).unwrap();
-        merge_imported(existing, import_profiles_from(file, root))
+        merge_imported(existing, import_profiles_from(file, root)).stats
     }
 
     fn named<'a>(profiles: &'a [ManagedProfile], name: &str) -> &'a ManagedProfile {
