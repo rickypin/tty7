@@ -6318,14 +6318,7 @@ impl TerminalView {
                 let overdue = std::time::Instant::now() + completion::GENERATOR_OVERDUE;
                 let results = local_fs::next(&from, overdue).await.flatten();
                 let _ = this.update(cx, |view, cx| {
-                    let answered = results.is_some();
-                    let spent = view.completion_merge(generation, results.unwrap_or_default(), cx);
-                    // The same as no candidates to begin with. Without an
-                    // answer it is not: the shell would hang in the same
-                    // directory.
-                    if spent && answered {
-                        view.finish_late_tab(tab, Ok(None), cx);
-                    }
+                    view.generator_came_back(generation, results, tab, cx);
                 });
             })
             .detach();
@@ -6527,6 +6520,31 @@ impl TerminalView {
             self.completion_generation = self.completion_generation.wrapping_add(1);
         }
         s
+    }
+
+    /// Takes what a generator has for the menu that `tab` opened, `None` if it
+    /// did not answer.
+    fn generator_came_back(
+        &mut self,
+        generation: u64,
+        results: Option<Vec<super::generator::Parsed>>,
+        tab: TabPress,
+        cx: &mut Context<Self>,
+    ) {
+        if self.completion_generation != generation {
+            return;
+        }
+        let Some(menu) = self.completion.as_mut() else {
+            return;
+        };
+        menu.unanswered |= results.is_none();
+        let unanswered = menu.unanswered;
+        let spent = self.completion_merge(generation, results.unwrap_or_default(), cx);
+        // The same as no candidates to begin with. If one did not answer it is
+        // not: the shell would hang in the same directory.
+        if spent && !unanswered {
+            self.finish_late_tab(tab, Ok(None), cx);
+        }
     }
 
     /// `true` if that was the last answer and the menu closed for want of a

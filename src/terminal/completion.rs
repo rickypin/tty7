@@ -8,6 +8,7 @@ use crate::core::shell_quote::{Quoting, unquote_word};
 
 use super::generator;
 use super::local_fs::{self, LOOK_AGAIN_AFTER};
+use super::search::local_probe;
 use super::signature::{self, Arg, CmdNode, Signature};
 
 struct WordCand {
@@ -599,7 +600,7 @@ fn complete_signature(
             }
         }
         let pending = match cwd {
-            Some(_) => collect_generators(arg),
+            Some(cwd) => collect_generators(arg, cwd),
             None => Vec::new(),
         };
         if out.is_empty() && !(cwd.is_some() && generates(arg)) && arg.suggestions.is_empty() {
@@ -636,8 +637,8 @@ fn complete_signature(
                 out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
             }
         }
-        if cwd.is_some() {
-            pending = collect_generators(arg);
+        if let Some(cwd) = cwd {
+            pending = collect_generators(arg, cwd);
         }
         claims_slot = !arg.suggestions.is_empty() || (cwd.is_some() && generates(arg));
     }
@@ -657,14 +658,24 @@ fn generates(arg: &Arg) -> bool {
     arg.generators.iter().any(|g| !g.script.is_empty())
 }
 
-fn collect_generators(arg: &Arg) -> Vec<PendingGenerator> {
-    arg.generators
+fn collect_generators(arg: &Arg, cwd: &Path) -> Vec<PendingGenerator> {
+    let pending: Vec<_> = arg
+        .generators
         .iter()
         .filter(|g| generator::is_run(&g.script))
         .map(|g| PendingGenerator {
             script: g.script.clone(),
         })
-        .collect()
+        .collect();
+    // With none to run, nothing has asked for this directory yet, and the
+    // shell must not get the line if it does not answer.
+    if pending.is_empty()
+        && generates(arg)
+        && let Some(_reading) = local_fs::read(cwd)
+    {
+        local_probe(cwd, false);
+    }
+    pending
 }
 
 fn walk_signature<'a>(sig: &'a Signature, rest: &[&str]) -> (&'a dyn CmdNode, Option<&'a Arg>) {
@@ -754,6 +765,8 @@ pub(super) struct CompletionSession {
     pub(super) filtered: Vec<usize>,
     pub(super) index: Option<usize>,
     pub(super) pending_generators: usize,
+    /// One of them did not answer, whatever the others had.
+    pub(super) unanswered: bool,
 }
 
 pub(super) struct Replacement {
@@ -790,6 +803,7 @@ impl CompletionSession {
             filtered,
             index: Some(0),
             pending_generators,
+            unanswered: false,
         }
     }
 

@@ -6,6 +6,7 @@
 use super::*;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg};
 use crate::daemon::transport::Stream;
+use crate::terminal::local_fs::dead::Mount;
 use gpui::{TestAppContext, WindowHandle};
 use std::path::Path;
 use std::time::Duration;
@@ -79,14 +80,18 @@ fn sent(daemon: &mut Stream) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// A package of its own: `npm run` looks for one in the directories above,
+/// too.
+fn package(scripts: &str) -> tempfile::TempDir {
+    let package = tempfile::tempdir().unwrap();
+    let json = format!(r#"{{"scripts": {{{scripts}}}}}"#);
+    std::fs::write(package.path().join("package.json"), json).unwrap();
+    package
+}
+
 #[gpui::test]
 fn a_package_s_scripts_come_into_the_menu(cx: &mut TestAppContext) {
-    let package = tempfile::tempdir().unwrap();
-    std::fs::write(
-        package.path().join("package.json"),
-        r#"{"scripts": {"build": "tsc", "test": "jest"}}"#,
-    )
-    .unwrap();
+    let package = package(r#""build": "tsc", "test": "jest""#);
     let (window, mut daemon) = pane_in(cx, package.path());
     tab(cx, &window, "npm run ");
     until(cx, &window, "the scripts", |view| {
@@ -105,7 +110,7 @@ fn a_package_s_scripts_come_into_the_menu(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn with_nothing_from_its_generators_the_tab_goes_to_the_shell(cx: &mut TestAppContext) {
-    let bare = tempfile::tempdir().unwrap();
+    let bare = package("");
     let (window, mut daemon) = pane_in(cx, bare.path());
     tab(cx, &window, "npm run ");
     until(cx, &window, "the menu to close", |view| {
@@ -117,7 +122,7 @@ fn with_nothing_from_its_generators_the_tab_goes_to_the_shell(cx: &mut TestAppCo
 /// The answer may be a second away, and the line is the user's meanwhile.
 #[gpui::test]
 fn a_line_that_has_moved_on_is_not_taken_to_the_shell(cx: &mut TestAppContext) {
-    let bare = tempfile::tempdir().unwrap();
+    let bare = package("");
     let (window, mut daemon) = pane_in(cx, bare.path());
     tab(cx, &window, "npm run ");
     window
@@ -143,4 +148,65 @@ fn a_generator_that_is_not_run_does_not_hold_the_tab(cx: &mut TestAppContext) {
         .unwrap();
     assert!(!waits, "there is nothing to wait for");
     assert_eq!(sent(&mut daemon), "yarn why \t");
+}
+
+/// Nor does it take the line to a shell that would hang.
+#[gpui::test]
+fn without_a_generator_to_run_the_directory_has_to_answer_too(cx: &mut TestAppContext) {
+    let bare = tempfile::tempdir().unwrap();
+    let (window, mut daemon) = pane_in(cx, bare.path());
+    let mount = Mount::at(bare.path(), Duration::ZERO);
+    // The first Tab finds out, and the second is told.
+    for _ in 0..2 {
+        tab(cx, &window, "yarn why ");
+        until(cx, &window, "the notice", |view| {
+            view.remote_completion_notice.is_some()
+        });
+        let line = window
+            .update(cx, |view, _, _| {
+                view.remote_completion_notice = None;
+                view.cmd.text()
+            })
+            .unwrap();
+        assert_eq!(line, "yarn why ");
+    }
+    assert_eq!(mount.asked(), 1);
+    assert_eq!(sent(&mut daemon), "");
+}
+
+/// One that does not come back may be stuck in the directory, whenever the
+/// others are done.
+#[gpui::test]
+fn every_generator_has_to_answer_before_the_shell_gets_the_tab(cx: &mut TestAppContext) {
+    let nothing = || Some(Vec::new());
+    for (answers, left) in [
+        ([nothing(), nothing()], ""),
+        ([None, nothing()], "brew install "),
+        ([nothing(), None], "brew install "),
+    ] {
+        let bare = tempfile::tempdir().unwrap();
+        let (window, mut daemon) = pane_in(cx, bare.path());
+        let what = format!("{answers:?}");
+        let line = window
+            .update(cx, |view, _, cx| {
+                view.cmd.set("brew install ");
+                let tab = TabPress {
+                    line: view.cmd.text(),
+                    cursor: view.cmd.cursor(),
+                    forward: true,
+                    prompt: view.terminal.prompt_cycle(),
+                    dirs: view.tab_dirs(),
+                };
+                let menu = CompletionSession::new(13, String::new(), Vec::new(), 2);
+                let generation = view.open_completion(menu);
+                for answer in answers {
+                    view.generator_came_back(generation, answer, tab.clone(), cx);
+                }
+                assert!(view.completion.is_none(), "{what}");
+                view.cmd.text()
+            })
+            .unwrap();
+        assert_eq!(line, left, "{what}");
+        assert_eq!(sent(&mut daemon).is_empty(), !left.is_empty(), "{what}");
+    }
 }
