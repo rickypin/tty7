@@ -382,8 +382,9 @@ fn the_menu_offers_a_copy_only_of_a_drawn_selection(cx: &mut TestAppContext) {
     assert!(offered(cx, |view, cx| clicks(view, (2, 0), 2, cx)));
 }
 
-/// Cmd is nothing to a program, so a Cmd+C with nothing to copy has nowhere
-/// to go: at a prompt it would only scroll the pane back down.
+/// Cmd is nothing to a program without the kitty protocol, so a Cmd+C with
+/// nothing to copy has nowhere to go: at a prompt it would only scroll the pane
+/// back down.
 #[gpui::test]
 fn cmd_c_after_a_click_stays_a_copy_of_nothing(cx: &mut TestAppContext) {
     let (window, _daemon) = pane_showing(cx, "hello world\r\n");
@@ -398,6 +399,54 @@ fn cmd_c_after_a_click_stays_a_copy_of_nothing(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(clipboard(cx), KEPT);
+}
+
+/// A program that speaks the kitty protocol can be told of the copy chords as
+/// they are, and may have a selection of its own to copy.
+#[gpui::test]
+fn a_copy_chord_after_a_click_reaches_a_kitty_program(cx: &mut TestAppContext) {
+    let (window, mut daemon) = pane_showing(cx, "\x1b[>1uhello world\r\n");
+    cx.update(crate::ui::keymap::init);
+    window
+        .update(cx, |view, window, cx| {
+            assert!(view.key_flags().kitty_active());
+            window.activate_window();
+            view.focus_handle.focus(window, cx);
+        })
+        .unwrap();
+    let mut chord = |cx: &mut TestAppContext, chord: &str| {
+        VisualTestContext::from_window(window.into(), cx).simulate_keystrokes(chord);
+        written(cx, &window, &mut daemon)
+    };
+    for (keys, sent) in [
+        ("cmd-c", &b"\x1b[99;9u"[..]),
+        ("ctrl-shift-c", b"\x1b[99;6u"),
+        ("ctrl-c", b"\x1b[99;5u"),
+    ] {
+        click(cx, &window, (2, 0), false);
+        let selected = |view: &mut TerminalView, _: &mut Window, _: &mut Context<TerminalView>| {
+            view.has_selection()
+        };
+        assert!(window.update(cx, selected).unwrap(), "the click selected");
+        assert_eq!(
+            chord(cx, keys).escape_ascii().to_string(),
+            sent.escape_ascii().to_string(),
+            "{keys}"
+        );
+        assert_eq!(clipboard(cx), KEPT, "{keys}");
+    }
+
+    // Text in the pane's own selection is still the pane's to copy.
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-shift-c"
+    };
+    window
+        .update(cx, |view, _, cx| drag(view, (0, 0), (4, 0), cx))
+        .unwrap();
+    assert_eq!(chord(cx, copy), b"");
+    assert_eq!(clipboard(cx), "hello");
 }
 
 /// On macOS the chord is the program's whatever is selected.

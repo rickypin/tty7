@@ -4196,10 +4196,11 @@ impl TerminalView {
         false
     }
 
-    /// Answers whether the chord behind it is used up. Ctrl+C, the one that
-    /// clears what it copies, is only if there was text to copy: a click alone
-    /// leaves a selection too, an empty one for a Shift-click to extend, and the
-    /// program would miss its interrupt.
+    /// Answers whether the chord behind it is used up. A click alone leaves a
+    /// selection too, an empty one for a Shift-click to extend. That uses up a
+    /// chord the program could not be sent anyway, but not Ctrl+C, the one that
+    /// clears what it copies, nor any chord while the program can be told of it
+    /// as it was pressed: there, no text is as good as nothing selected.
     pub fn copy_contextual(
         &mut self,
         clear_on_copy: bool,
@@ -4222,7 +4223,9 @@ impl TerminalView {
                 self.terminal.term.lock().selection = None;
                 cx.notify();
             }
-            return copied || !clear_on_copy;
+            let programs =
+                clear_on_copy || (!self.input_active() && self.key_flags().kitty_active());
+            return copied || !programs;
         }
         false
     }
