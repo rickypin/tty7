@@ -33,7 +33,7 @@ use crate::core::actions::{
     SendBackTab, SendTab, SplitDown, SplitRight, ToggleMaximizePane,
 };
 use crate::core::config::{BellMode, Config, LinkFileOpen, MouseZoomModifier};
-use crate::core::shell_quote::{quote_for_shell, types_as_written};
+use crate::core::shell_quote::{quote_command_for_shell, quote_for_shell, types_as_written};
 use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::own_window;
@@ -350,6 +350,24 @@ fn link_path_style(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EditorHandoff {
+    cycle: u64,
+    /// The last prompt that is no newer than the line: what
+    /// [`TerminalView::prompts_due`] was when the shell got it.
+    prompt_start_seq: u64,
+    interrupt_seq: Option<u64>,
+}
+
+/// The prompts the shell has been asked for and may not have begun yet, by an
+/// Enter on an empty line say.
+#[derive(Clone, Copy, Debug)]
+struct PromptsDue {
+    cycle: u64,
+    /// What `prompt_start_seq` is once the last of them has begun.
+    until: u64,
+}
+
 pub struct TerminalView {
     pub terminal: RemoteTerminal,
     host_id: crate::ui::host_ops::HostId,
@@ -582,8 +600,8 @@ pub struct TerminalView {
     /// Dismissed the same way.
     line_notice: Option<String>,
     completion_generation: u64,
-    editor_handoff: Option<u64>,
-    editor_handoff_interrupt_seq: Option<u64>,
+    editor_handoff: Option<EditorHandoff>,
+    prompts_due: Option<PromptsDue>,
     reverse_search: Option<ReverseSearch>,
     integration_notice: Option<String>,
     integration_notice_shown: bool,
@@ -622,7 +640,6 @@ struct LinkAnswers {
 struct TabPress {
     line: String,
     cursor: usize,
-    forward: bool,
     /// [`RemoteTerminal::prompt_cycle`]: which prompt this is.
     prompt: u64,
     dirs: TabDirs,
@@ -2226,7 +2243,7 @@ impl TerminalView {
             completion: None,
             completion_generation: 0,
             editor_handoff: None,
-            editor_handoff_interrupt_seq: None,
+            prompts_due: None,
             remote_completion_inflight: false,
             remote_completion_notice: None,
             late_tab: None,
@@ -3109,7 +3126,10 @@ impl TerminalView {
             // a fresh prompt whose A/B report is consequently true -> true and
             // does not advance prompt_cycle. Remember this report boundary so
             // that fresh prompt can still return ownership to the local editor.
-            self.editor_handoff_interrupt_seq = Some(self.terminal.prompt_seq());
+            let seq = self.terminal.prompt_seq();
+            if let Some(handoff) = self.editor_handoff.as_mut() {
+                handoff.interrupt_seq = Some(seq);
+            }
         }
 
         let kitty = self.key_flags();
@@ -3573,6 +3593,7 @@ impl TerminalView {
                 self.history_nav = None;
                 let _ = self.typeahead.drain();
                 let _ = self.hold.engage();
+                self.expect_prompts(1);
                 self.terminal.write(vec![0x03]);
             }
             "d" => {
@@ -5489,12 +5510,48 @@ impl TerminalView {
     }
 
     fn handoff_active(&self) -> bool {
-        self.editor_handoff == Some(self.terminal.prompt_cycle())
-            && self
-                .editor_handoff_interrupt_seq
+        let Some(handoff) = self.editor_handoff else {
+            return false;
+        };
+        handoff.cycle == self.terminal.prompt_cycle()
+            && self.terminal.prompt_start_seq() <= handoff.prompt_start_seq
+            && handoff
+                .interrupt_seq
                 .is_none_or(|seq| self.terminal.prompt_seq() <= seq)
             && self.terminal.at_prompt()
             && !self.on_alt_screen()
+    }
+
+    fn arm_editor_handoff(&mut self) {
+        self.editor_handoff = Some(EditorHandoff {
+            cycle: self.terminal.prompt_cycle(),
+            prompt_start_seq: self.prompts_due(),
+            interrupt_seq: None,
+        });
+    }
+
+    /// What `prompt_start_seq` is once the shell has begun every prompt it was
+    /// asked for. A command answers for all that was asked before it: the
+    /// prompt after one is known by its `prompt_cycle`.
+    fn prompts_due(&self) -> u64 {
+        let begun = self.terminal.prompt_start_seq();
+        match self.prompts_due {
+            Some(due) if due.cycle == self.terminal.prompt_cycle() => begun.max(due.until),
+            _ => begun,
+        }
+    }
+
+    /// Before `keys` Enters or a Ctrl-C go from the editor to the shell. The
+    /// shell may answer one with no more than its next prompt, and that can
+    /// come when it has the next line already. Which it will be is not known
+    /// here: a comment or a syntax error is no command either. Counting one
+    /// too many leaves the line in the shell's hands for a prompt longer; one
+    /// too few would have the editor take half of it.
+    fn expect_prompts(&mut self, keys: u64) {
+        self.prompts_due = Some(PromptsDue {
+            cycle: self.terminal.prompt_cycle(),
+            until: self.prompts_due() + keys,
+        });
     }
 
     fn shell_owns_prompt(&self) -> bool {
@@ -5784,7 +5841,10 @@ impl TerminalView {
         self.close_completion();
 
         let pasted = self.cmd.pasted();
-        self.terminal.write(submit_bytes(&line, bracketed, pasted));
+        let bytes = submit_bytes(&line, bracketed, pasted);
+        // Unframed, every line of it ends in an Enter of its own.
+        self.expect_prompts(bytes.iter().filter(|&&b| b == b'\r').count() as u64);
+        self.terminal.write(bytes);
         self.cmd.clear();
         self.cursor_visible = true;
         self.jump_to_prompt();
@@ -6098,8 +6158,7 @@ impl TerminalView {
             }
         }
         self.cmd.clear();
-        self.editor_handoff = Some(self.terminal.prompt_cycle());
-        self.editor_handoff_interrupt_seq = None;
+        self.arm_editor_handoff();
         self.send_to_pty(chord, cx);
     }
 
@@ -6146,7 +6205,6 @@ impl TerminalView {
         let tab = TabPress {
             line: self.cmd.text(),
             cursor: self.cmd.cursor(),
-            forward,
             prompt: self.terminal.prompt_cycle(),
             dirs: self.tab_dirs(),
         };
@@ -6258,14 +6316,13 @@ impl TerminalView {
         let TabPress {
             line,
             cursor,
-            forward,
             dirs: TabDirs { cwd, share_cwd },
             ..
-        } = tab.clone();
+        } = tab;
         let comp = match looked {
             Ok(comp) => comp,
-            // Not a line for the shell either: it would list the same
-            // directory, and hang there with the line in its hands.
+            // Said, where a Tab with no candidates says nothing: this one may
+            // have some once the directory answers again.
             Err(dir) => {
                 log::warn!("nothing to complete without an answer from {dir:?}");
                 self.remote_completion_notice = Some(match dir {
@@ -6280,16 +6337,16 @@ impl TerminalView {
             }
         };
         let Some(comp) = comp else {
-            if self.spawn_remote_path_completion(&line, cursor, forward, cx) {
+            if self.spawn_remote_path_completion(&line, cursor, cx) {
                 return;
             }
             log::debug!(
                 target: "tty7::completion",
-                "handing the line to the shell: no candidates for {line:?} at {cursor} \
-                 (local cwd {cwd:?}, share cwd {share_cwd:?}, remote cwd {:?})",
+                "no candidates for {line:?} at {cursor} \
+                 (local cwd {cwd:?}, share cwd {share_cwd:?}, remote cwd {:?}); \
+                 keeping native prompt",
                 self.remote_ssh_cwd(),
             );
-            self.handoff_tab_to_shell(!forward, cx);
             return;
         };
 
@@ -6313,7 +6370,7 @@ impl TerminalView {
         let Some(cwd) = cwd else { return };
         for pending in comp.pending {
             let script = pending.script;
-            let (cwd, tab) = (cwd.clone(), tab.clone());
+            let cwd = cwd.clone();
             cx.spawn(async move |this, cx| {
                 // A shell cannot be started in a directory that does not
                 // answer, and trying to holds the thread it is tried on.
@@ -6325,7 +6382,8 @@ impl TerminalView {
                 let overdue = std::time::Instant::now() + completion::GENERATOR_OVERDUE;
                 let results = local_fs::next(&from, overdue).await.flatten();
                 let _ = this.update(cx, |view, cx| {
-                    view.generator_came_back(generation, results, tab, cx);
+                    // One that did not answer has nothing for the menu.
+                    view.completion_merge(generation, results.unwrap_or_default(), cx);
                 });
             })
             .detach();
@@ -6406,7 +6464,6 @@ impl TerminalView {
         &mut self,
         line: &str,
         cursor: usize,
-        forward: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(cwd) = self.remote_ssh_cwd() else {
@@ -6452,8 +6509,9 @@ impl TerminalView {
                         L10nKey::CompletionRemoteListingFailed,
                         &[("error", &error)],
                     ));
+                } else {
+                    view.remote_path_results(req, &line, cursor, entries, cx);
                 }
-                view.remote_path_results(req, &line, cursor, entries, forward, cx);
                 // An empty listing closes the menu without one — the pill
                 // still has to come down.
                 cx.notify();
@@ -6469,7 +6527,6 @@ impl TerminalView {
         line: &str,
         cursor: usize,
         listed: Vec<crate::daemon::protocol::SftpEntry>,
-        forward: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(reason) = self
@@ -6505,7 +6562,10 @@ impl TerminalView {
             cands.len()
         );
         if cands.is_empty() {
-            self.handoff_tab_to_shell(!forward, cx);
+            log::debug!(
+                target: "tty7::completion",
+                "no remote path candidates for {line:?}; keeping native prompt"
+            );
             return;
         }
         self.offer_candidates(line, req.word_start, req.cursor, cands, 0, cx);
@@ -6529,41 +6589,14 @@ impl TerminalView {
         s
     }
 
-    /// Takes what a generator has for the menu that `tab` opened, `None` if it
-    /// did not answer.
-    fn generator_came_back(
-        &mut self,
-        generation: u64,
-        results: Option<Vec<super::generator::Parsed>>,
-        tab: TabPress,
-        cx: &mut Context<Self>,
-    ) {
-        if self.completion_generation != generation {
-            return;
-        }
-        let Some(menu) = self.completion.as_mut() else {
-            return;
-        };
-        menu.unanswered |= results.is_none();
-        let unanswered = menu.unanswered;
-        let spent = self.completion_merge(generation, results.unwrap_or_default(), cx);
-        // The same as no candidates to begin with. If one did not answer it is
-        // not: the shell would hang in the same directory.
-        if spent && !unanswered {
-            self.finish_late_tab(tab, Ok(None), cx);
-        }
-    }
-
-    /// `true` if that was the last answer and the menu closed for want of a
-    /// candidate.
     fn completion_merge(
         &mut self,
         generation: u64,
         results: Vec<super::generator::Parsed>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.completion_generation != generation || self.completion.is_none() {
-            return false;
+            return;
         }
         let word_start = self.completion.as_ref().map(|s| s.word_start).unwrap_or(0);
         let chars: Vec<char> = self.cmd.text().chars().collect();
@@ -6597,7 +6630,6 @@ impl TerminalView {
             self.close_completion();
         }
         cx.notify();
-        spent
     }
 
     fn completion_tab_step(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -6650,7 +6682,15 @@ impl TerminalView {
         let line = self.cmd.text();
         let len = line.chars().count();
         let cursor = self.cmd.cursor().min(len);
-        let mut text = quote_for_shell(&cand.text, self.shell_program().as_deref());
+        let shell = self.shell_program();
+        // With more of the word behind it, a `!` is no longer at its end.
+        let ends_word = line.chars().nth(cursor).is_none_or(char::is_whitespace);
+        let mut text = match cand.kind {
+            CandidateKind::Command if ends_word => {
+                quote_command_for_shell(&cand.text, shell.as_deref())
+            }
+            _ => quote_for_shell(&cand.text, shell.as_deref()),
+        };
         if cand.is_dir() {
             if !text.ends_with('/') {
                 text.push('/');
@@ -13720,7 +13760,7 @@ mod gpui_tests {
                     share_cwd: None,
                 };
                 assert_eq!(view.tab_dirs(), nowhere, "nor what a Tab is to offer");
-                assert!(!view.spawn_remote_path_completion("ls /et", 6, true, cx));
+                assert!(!view.spawn_remote_path_completion("ls /et", 6, cx));
 
                 assert!(!view.ssh_ended_on_its_machine());
                 view.relink_abandoned = true;
@@ -15619,7 +15659,7 @@ mod gpui_tests {
                 }
                 view.handle_editor_key(&key("left"), cx);
                 view.handle_editor_key(&key("left"), cx);
-                view.complete_tab(true, cx);
+                view.handoff_tab_to_shell(false, cx);
             })
             .unwrap();
         assert_eq!(
@@ -15634,7 +15674,43 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn tab_with_no_candidates_hands_the_line_to_the_shell(cx: &mut TestAppContext) {
+    fn tab_with_no_candidates_keeps_the_native_prompt_active(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, _, cx| {
+                for line in ["cat srcc", "ls --col", "zzqqx", ""] {
+                    view.cmd.set(line);
+                    view.complete_tab(true, cx);
+                    assert!(
+                        view.input_active(),
+                        "0-match Tab on {line:?} must keep the native prompt active"
+                    );
+                    assert!(view.editor_handoff.is_none());
+                    assert_eq!(view.cmd.text(), line);
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "0-match Tab must not hand the line to the shell PTY"
+        );
+    }
+
+    #[gpui::test]
+    fn handoff_stays_active_on_same_prompt_redraw_and_clears_on_command_cycle(
+        cx: &mut TestAppContext,
+    ) {
         let (window, mut daemon) = harness(cx);
         DaemonMsg::Prompt {
             active: true,
@@ -15651,7 +15727,7 @@ mod gpui_tests {
                     type_char(view, ch, window, cx);
                 }
                 assert_eq!(view.cmd.text(), "zzqqx");
-                view.complete_tab(true, cx);
+                view.handoff_tab_to_shell(false, cx);
                 assert_eq!(view.cmd.text(), "", "the line moved to the shell");
                 assert!(
                     !view.input_active(),
@@ -15731,7 +15807,7 @@ mod gpui_tests {
                 for ch in ["z", "z", "q", "q", "x"] {
                     type_char(view, ch, window, cx);
                 }
-                view.complete_tab(true, cx);
+                view.handoff_tab_to_shell(false, cx);
                 assert!(!view.input_active(), "Tab handed this line to the shell");
                 view.on_key_down(
                     &KeyDownEvent {
@@ -15797,12 +15873,12 @@ mod gpui_tests {
         window
             .update(cx, |view, _, cx| {
                 view.cmd.set("ls /nope/");
-                view.editor_handoff = Some(view.terminal.prompt_cycle());
+                view.arm_editor_handoff();
                 assert!(!view.input_active(), "the shell owns this prompt already");
 
                 let req =
                     super::completion::remote_path_request("ls /nope/", 9, "/home/u").unwrap();
-                view.remote_path_results(req, "ls /nope/", 9, Vec::new(), true, cx);
+                view.remote_path_results(req, "ls /nope/", 9, Vec::new(), cx);
 
                 assert_eq!(
                     view.cmd.text(),
@@ -16004,6 +16080,191 @@ mod gpui_tests {
                 assert_eq!(s.filtered.len(), 1);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn case_insensitive_path_tab_keeps_the_native_prompt_active(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_path_buf();
+        std::fs::write(dir.join("README.md"), b"").unwrap();
+        std::fs::write(dir.join("README.zh-CN.md"), b"").unwrap();
+
+        DaemonMsg::Cwd(dir.clone()).encode(&mut daemon).unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_input_active(&window, cx);
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    view.local_cwd().as_deref() == Some(dir.as_path())
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                for ch in ["c", "a", "t", " ", "r", "e", "a", "d", "m", "e"] {
+                    type_char(view, ch, window, cx);
+                }
+                view.complete_tab(true, cx);
+                assert!(
+                    view.input_active(),
+                    "case-insensitive path completion must keep the native prompt active"
+                );
+                assert!(view.editor_handoff.is_none());
+                assert_eq!(view.cmd.text(), "cat README.");
+                assert!(view.completion.is_some());
+
+                view.commit_text("m", cx);
+                let s = view
+                    .completion
+                    .as_ref()
+                    .expect("completion should stay open after typing 'm'");
+                assert_eq!(s.filtered.len(), 1);
+                assert_eq!(s.selected().unwrap().text, "README.md");
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "nothing should be handed to the shell PTY"
+        );
+    }
+
+    /// oh-my-zsh names several of its aliases like this one. In quotes it is a
+    /// command that is not there.
+    #[gpui::test]
+    fn an_alias_is_completed_without_quotes(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, _daemon) = harness(cx);
+        window
+            .update(cx, |view, _, _| {
+                view.shell_spec = Some(ShellSpec {
+                    program: "/bin/zsh".to_string(),
+                    args: Vec::new(),
+                    args_are_tty7_defaults: true,
+                });
+                let mut c = completion::Candidate {
+                    text: "gca!".to_string(),
+                    kind: CandidateKind::Command,
+                    start: 0,
+                    end: 3,
+                    description: None,
+                    icon: None,
+                };
+                view.cmd.set("gca");
+                view.completion_insert(&c, 0);
+                assert_eq!(view.cmd.text(), "gca! ");
+
+                for (line, completed) in [("gca -m x", "gca! -m x"), ("gcaxy", "'gca!'xy")] {
+                    view.cmd.set_with_cursor(line, 3);
+                    view.completion_insert(&c, 0);
+                    assert_eq!(view.cmd.text(), completed);
+                }
+
+                c.kind = CandidateKind::File;
+                view.cmd.set("gca");
+                view.completion_insert(&c, 0);
+                assert_eq!(view.cmd.text(), "'gca!' ", "a file is no alias");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn fresh_prompt_start_mark_after_tab_handoff_returns_the_editor(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Output(b"\x1b]133;V;0\x07\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, window, cx| {
+                for ch in ["z", "z", "q", "q", "x"] {
+                    type_char(view, ch, window, cx);
+                }
+                view.handoff_tab_to_shell(false, cx);
+                assert!(!view.input_active(), "Tab handed this line to the shell");
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"zzqqx".to_vec())
+        );
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(b"\t".to_vec()));
+
+        // Same-prompt redraw (only 133;B, no 133;A) must keep the handoff active.
+        DaemonMsg::Output(b"\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let applied = window
+                .update(cx, |view, _, _| view.terminal.prompt_seq() >= 2)
+                .unwrap();
+            if applied {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    !view.input_active(),
+                    "same-prompt 133;B redraw must not re-engage the editor"
+                );
+            })
+            .unwrap();
+
+        // A fresh prompt (empty Enter / Ctrl+G / comment) emits live 133;V + 133;A
+        // + 133;B without 133;C and must return ownership to the native editor.
+        DaemonMsg::Output(b"\x1b]133;V;0\x07\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, window, cx| {
+                type_char(view, "n", window, cx);
+                assert_eq!(
+                    view.cmd.text(),
+                    "n",
+                    "typing on the fresh prompt must go to tty7's editor"
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "fresh prompt typing must not go raw to the shell"
+        );
     }
 
     #[gpui::test]
@@ -22221,7 +22482,7 @@ mod dead_mount_tests {
     #[gpui::test]
     fn a_late_answer_leaves_a_line_in_other_hands_alone(cx: &mut TestAppContext) {
         let taken: [Act; 2] = [
-            |view, _, _| view.editor_handoff = Some(view.terminal.prompt_cycle()),
+            |view, _, _| view.arm_editor_handoff(),
             |view, window, cx| {
                 let search = KeyDownEvent {
                     keystroke: gpui::Keystroke::parse("ctrl-r").unwrap(),
@@ -22393,6 +22654,36 @@ mod dead_mount_tests {
         until(cx, &window, "the command", |view| {
             view.cmd.text().starts_with("tty7-only-here")
         });
+    }
+
+    /// The names the shell reports are read from the config directory, which may
+    /// be in a home that is on a server.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_dead_config_directory_costs_only_the_names_the_shell_reported(cx: &mut TestAppContext) {
+        let dir = Dir::new("dead-config");
+        let commands = Dir::new("dead-config-commands");
+        std::fs::write(commands.0.join("tty7-only-here"), b"").unwrap();
+        // SAFETY: each test has a process of its own, and this one has yet to
+        // start the threads a pane has.
+        unsafe { std::env::set_var("PATH", &commands.0) };
+        let (window, _daemon) = pane(cx, &dir.0);
+        window
+            .update(cx, |view, _, _| {
+                view.shell_spec = Some(ShellSpec {
+                    program: "/bin/bash".to_string(),
+                    args: Vec::new(),
+                    args_are_tty7_defaults: true,
+                });
+            })
+            .unwrap();
+        let config = crate::core::config::config_dir_path().expect("a config directory");
+        let mount = Mount::at(config, Duration::ZERO);
+        tab(cx, &window, "tty7-on");
+        until(cx, &window, "the command", |view| {
+            view.cmd.text().starts_with("tty7-only-here")
+        });
+        assert_eq!(mount.asked(), 1, "it was asked for the reported names");
     }
 
     #[cfg(unix)]

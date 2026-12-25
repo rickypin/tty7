@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -102,6 +102,7 @@ struct ReaderSignals {
     child_exited: Arc<AtomicBool>,
     zle_reading: Arc<AtomicBool>,
     shell_vi_mode: Arc<AtomicBool>,
+    prompt_start_seq: Arc<AtomicU64>,
     running_command: Arc<Mutex<String>>,
     auth: Arc<Mutex<VecDeque<(u64, AuthPromptKind)>>>,
     phase: Arc<Mutex<Option<SshPhase>>>,
@@ -613,6 +614,49 @@ fn send_loop(
     }
 }
 
+/// Tells the prompts a shell begins without having run a command. Those that
+/// follow one are known by the command's own marks ([`prompt_cycle`]).
+///
+/// An `A` alone does not say so. A shell draws the prompt it is at again as it
+/// sees fit, and what it draws may hold an `A`: PowerShell's and nushell's
+/// prompts do, one the user's own integration has written to can, and fish has
+/// one of its own. But tty7's integration for zsh, bash and fish reports the
+/// editing mode (`V`) right before the `A` it writes, and that only once for
+/// each prompt.
+///
+/// [`prompt_cycle`]: RemoteTerminal::prompt_cycle
+struct PromptStarts {
+    reported_mode: bool,
+    /// A command has run whose prompt is yet to begin. The pane is at that
+    /// prompt already: `D` came as the command ended, and the shell's own
+    /// hooks run between the two.
+    command_ran: bool,
+}
+
+impl PromptStarts {
+    /// Before any mark. The next prompt may be the one the pane says it is at
+    /// already, as it is on a link made between a command's end and that.
+    fn new() -> Self {
+        Self {
+            reported_mode: false,
+            command_ran: true,
+        }
+    }
+
+    /// Takes the next mark, without its `133;`. `true` if it begins such a
+    /// prompt.
+    fn saw(&mut self, mark: &[u8]) -> bool {
+        let after_mode = std::mem::take(&mut self.reported_mode);
+        match mark.first() {
+            Some(b'V') => self.reported_mode = true,
+            Some(b'C' | b'D') => self.command_ran = true,
+            Some(b'A') if after_mode => return !std::mem::take(&mut self.command_ran),
+            _ => {}
+        }
+        false
+    }
+}
+
 pub struct RemoteTerminal {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     pub events: smol::channel::Receiver<AlacEvent>,
@@ -640,6 +684,7 @@ pub struct RemoteTerminal {
     child_exited: Arc<AtomicBool>,
     zle_reading: Arc<AtomicBool>,
     shell_vi_mode: Arc<AtomicBool>,
+    prompt_start_seq: Arc<AtomicU64>,
     /// The line the shell said it is running, from the OSC 133;C mark, still
     /// percent-escaped as the integration sent it. Empty while at a prompt.
     ///
@@ -1053,6 +1098,7 @@ impl RemoteTerminal {
                 child_exited: self.child_exited.clone(),
                 zle_reading: self.zle_reading.clone(),
                 shell_vi_mode: self.shell_vi_mode.clone(),
+                prompt_start_seq: self.prompt_start_seq.clone(),
                 running_command: self.running_command.clone(),
                 auth: self.auth_prompts.clone(),
                 phase: self.ssh_phase.clone(),
@@ -1159,6 +1205,7 @@ impl RemoteTerminal {
         let child_exited = Arc::new(AtomicBool::new(false));
         let zle_reading = Arc::new(AtomicBool::new(false));
         let shell_vi_mode = Arc::new(AtomicBool::new(false));
+        let prompt_start_seq = Arc::new(AtomicU64::new(0));
         let running_command: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let auth_prompts: Arc<Mutex<VecDeque<(u64, AuthPromptKind)>>> =
             Arc::new(Mutex::new(VecDeque::new()));
@@ -1192,6 +1239,7 @@ impl RemoteTerminal {
                 child_exited: child_exited.clone(),
                 zle_reading: zle_reading.clone(),
                 shell_vi_mode: shell_vi_mode.clone(),
+                prompt_start_seq: prompt_start_seq.clone(),
                 running_command: running_command.clone(),
                 auth: auth_prompts.clone(),
                 phase: ssh_phase.clone(),
@@ -1236,6 +1284,7 @@ impl RemoteTerminal {
             child_exited,
             zle_reading,
             shell_vi_mode,
+            prompt_start_seq,
             running_command,
             auth_prompts,
             ssh_phase,
@@ -1312,6 +1361,7 @@ impl RemoteTerminal {
                     child_exited,
                     zle_reading,
                     shell_vi_mode,
+                    prompt_start_seq,
                     running_command,
                     auth,
                     phase,
@@ -1335,6 +1385,7 @@ impl RemoteTerminal {
                 let mut osc = OscNotifyScanner::default();
                 let mut mode_tok = OscTokenizer::new(&[b"133"]);
                 let mut zle_tok = OscTokenizer::new(&[b"133"]);
+                let mut prompt_starts = PromptStarts::new();
                 // #889: an OSC 0/2 the emulator above has already adopted, read
                 // a second time only to learn whether the program that wrote it
                 // has since exited. `TitleLifetime` is the daemon's rule too,
@@ -1482,6 +1533,12 @@ impl RemoteTerminal {
                                     osc.feed(&out_batch, &mut *notes);
                                 }
                                 mode_tok.feed(&out_batch, |payload| {
+                                    if payload
+                                        .strip_prefix(b"133;")
+                                        .is_some_and(|mark| prompt_starts.saw(mark))
+                                    {
+                                        prompt_start_seq.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     if let Some(mode) = payload.strip_prefix(b"133;V;") {
                                         shell_vi_mode.store(
                                             mode.first() == Some(&b'1'),
@@ -1670,6 +1727,12 @@ impl RemoteTerminal {
                                     processor.stop_sync(&mut *term);
                                 }
                                 mode_tok.feed(&bytes, |payload| {
+                                    // The prompts in it have begun, so none
+                                    // counts. Whether the last one is still to
+                                    // come is what matters of them.
+                                    if let Some(mark) = payload.strip_prefix(b"133;") {
+                                        prompt_starts.saw(mark);
+                                    }
                                     if let Some(mode) = payload.strip_prefix(b"133;V;") {
                                         shell_vi_mode.store(
                                             mode.first() == Some(&b'1'),
@@ -2322,6 +2385,13 @@ impl RemoteTerminal {
 
     pub fn shell_vi_mode(&self) -> bool {
         self.shell_vi_mode.load(Ordering::Relaxed)
+    }
+
+    /// How often the shell on this link has begun a prompt with no command
+    /// before it, as it does after Enter on an empty line: see
+    /// [`PromptStarts`].
+    pub fn prompt_start_seq(&self) -> u64 {
+        self.prompt_start_seq.load(Ordering::Relaxed)
     }
 
     /// The line the shell reported running, still percent-escaped. Empty at a
@@ -8089,6 +8159,52 @@ mod tests {
             .unwrap();
         daemon_side.flush().unwrap();
         assert!(poll(""), "an unnamed command start does not inherit a name");
+    }
+
+    #[test]
+    fn prompt_start_seq_counts_prompts_that_no_command_came_before() {
+        crate::core::config::pin_test_config_dir();
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+        for (what, marks, count) in [
+            // The pane goes from no prompt to one with it, as after a command.
+            ("the shell's first prompt", &["V;0", "A", "B"][..], 0),
+            ("Enter on an empty line", &["V;0", "A", "B"], 1),
+            // zsh and bash put `B` in the prompt, and draw it again with it.
+            ("the prompt drawn again", &["B"], 1),
+            // The prompts of iTerm2's integration and of PowerShell hold an
+            // `A` too, and one of fish's own has parameters.
+            ("the prompt drawn again, `A` and all", &["A", "B"], 1),
+            ("fish's own mark", &["A;click_events=1", "B"], 1),
+            ("vi mode", &["V;1", "A", "B"], 2),
+            (
+                "the mode on its own, and the prompt drawn again",
+                &["V;1", "B", "A", "B"],
+                2,
+            ),
+            (
+                "a command, and the prompt after it",
+                &["C;ls", "D;0", "V;0", "A", "B"],
+                2,
+            ),
+            ("Enter once more", &["V;0", "A", "B"], 3),
+        ] {
+            // Any other mark takes `zle_reading` down, so that the `B` at the
+            // end of these is what puts it up again.
+            for (marks, zle) in [(&["X"][..], false), (marks, true)] {
+                let marks: String = marks.iter().map(|m| format!("\x1b]133;{m}\x07")).collect();
+                DaemonMsg::Output(marks.into_bytes())
+                    .encode(&mut daemon_side)
+                    .unwrap();
+                daemon_side.flush().unwrap();
+                let arrived = (0..1000).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    term.zle_reading() == zle
+                });
+                assert!(arrived, "{what}");
+            }
+            assert_eq!(term.prompt_start_seq(), count, "{what}");
+        }
     }
 
     #[test]

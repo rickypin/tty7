@@ -130,13 +130,15 @@ src/terminal/history.rs|p.is_file()
 # Completion is already remote-aware: a remote pane is signalled by `cwd: None`,
 # which disables exactly these local-filesystem candidate sources in favour of
 # `remote_path_request` / `remote_path_candidates`. A WSL pane lists its
-# `\\wsl$` share, a translated path this machine reads, and leaves a `~` word,
-# quoted or not, to the shell, since this machine's home is not the distro's.
+# `\\wsl$` share, a translated path this machine reads, and lists nothing for a
+# `~` word, quoted or not, since this machine's home is not the distro's.
 # (On Windows a `C:/...` word still resolves on this machine's disk there:
-# tty7-alc.) The `$PATH` scan is this machine's `$PATH`, withheld from both. A listed entry's kind
-# comes from its `FileType`, and a symlink's from following it in the same
+# tty7-alc.) The `$PATH` scan and `shell-commands-{zsh,bash}` (under the local
+# config dir) are this machine's state, withheld from both. A listed entry's
+# kind comes from its `FileType`, and a symlink's from following it in the same
 # directory.
 src/terminal/completion.rs:2|std::fs::read_dir
+src/terminal/completion.rs|std::fs::File::open(path)
 src/terminal/completion.rs|.is_absolute()
 src/terminal/completion.rs|t.is_dir() || (t.is_symlink() && entry.path().is_dir())
 # Completion generators run in the pane's cwd only when the pane's paths are
