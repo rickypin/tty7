@@ -32,8 +32,10 @@ const WATCHES_GO_BY_PATH: bool = cfg!(target_os = "macos");
 /// Whether the directory above each one asked for is watched along with it, for
 /// word of that one going and coming. inotify keeps quiet about a directory
 /// that is deleted while a process still sits in it, and nothing else would
-/// tell. FSEvents has no need of it, and would report the whole tree below; on
-/// Windows it would be one more open handle in the user's way.
+/// tell. FSEvents goes on by itself once a directory is back, and would report
+/// the whole tree below; all that can be missing there is word of a directory
+/// that went along with the one above it. On Windows it would be one more open
+/// handle in the user's way.
 const WATCHES_ABOVE: bool = cfg!(target_os = "linux");
 
 /// How long a directory without a watch waits to be tried again, where nothing

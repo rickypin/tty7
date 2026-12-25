@@ -189,6 +189,11 @@ impl FakeMachine {
         self.tree.workspace(workspace).is_ok()
     }
 
+    /// What `workspace` is called there.
+    pub(crate) fn name(&self, workspace: WorkspaceId) -> Option<String> {
+        self.tree.workspace(workspace).ok()?.name
+    }
+
     pub(crate) fn delete(&self, workspace: WorkspaceId) {
         self.tree.workspace_delete(workspace, None).unwrap();
     }
