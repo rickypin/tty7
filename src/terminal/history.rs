@@ -97,7 +97,9 @@ pub fn load_with_shell_files(scope: &Scope, shell_files: Vec<(String, Vec<u8>)>)
     } else {
         let mut out = Vec::new();
         for (name, bytes) in &shell_files {
+            let start = out.len();
             parse_history_file(name, bytes, &mut out);
+            stamp_missing(&mut out[start..], None);
         }
         out
     };
@@ -1306,6 +1308,30 @@ mod tests {
                 exit: None,
             }),
             "zsh's second field is elapsed seconds, not an exit code"
+        );
+    }
+
+    /// zsh writes a time only while `EXTENDED_HISTORY` is on, so one file can
+    /// hold both kinds of line.
+    #[test]
+    fn a_remote_command_without_a_time_stays_next_to_its_neighbours() {
+        crate::core::config::pin_test_config_dir();
+
+        let zsh = b": 1700000000:0;first\nsecond\n: 1700000005:0;third\n".to_vec();
+        let bash = b"elsewhere\n".to_vec();
+        let loaded = load_with_shell_files(
+            &Scope::remote("me@mixedfile"),
+            vec![
+                (".zsh_history".to_string(), zsh),
+                (".bash_history".to_string(), bash),
+            ],
+        );
+
+        assert_eq!(loaded.entries, ["elsewhere", "first", "second", "third"]);
+        assert_eq!(
+            loaded.meta.get("elsewhere").and_then(|m| m.ts),
+            None,
+            "a time is borrowed within a file, not from the one before it"
         );
     }
 
