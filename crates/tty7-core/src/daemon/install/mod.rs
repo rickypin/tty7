@@ -1186,9 +1186,11 @@ impl<'a> Installer<'a> {
                     Err(NotRenamed::Refused(_)) => {
                         let _ = self.ops.remove_file(&paths.binary);
                     }
-                    // Still to be done, it would take away what is put there now.
+                    // Still to be done, it would take away what is put there
+                    // now. Where that cannot be seen, it more likely was done,
+                    // and the name is not to be left empty.
                     Err(NotRenamed::Unanswered(why))
-                        if !matches!(self.ops.stat(&aside), Ok(Some(_))) =>
+                        if matches!(self.ops.stat(&aside), Ok(None)) =>
                     {
                         let _ = self.ops.remove_file(temp);
                         return Err(why);

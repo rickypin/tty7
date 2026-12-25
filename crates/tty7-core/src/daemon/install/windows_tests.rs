@@ -69,6 +69,8 @@ struct FakeWindows {
     aside_unanswered: Option<bool>,
     /// The first rename of an upload is refused, whatever is in its way.
     refuse_first_upload: Mutex<bool>,
+    /// What was moved aside cannot be looked at.
+    aside_unseen: bool,
 }
 
 impl FakeWindows {
@@ -86,6 +88,7 @@ impl FakeWindows {
             steps: Mutex::new(Vec::new()),
             aside_unanswered: None,
             refuse_first_upload: Mutex::new(false),
+            aside_unseen: false,
         }
     }
 
@@ -250,6 +253,9 @@ impl RemoteOps for FakeWindows {
     }
 
     fn stat(&self, path: &str) -> Result<Option<RemoteStat>, String> {
+        if self.aside_unseen && path.ends_with(".old") {
+            return Err("4: Failure".into());
+        }
         // Windows OpenSSH reports no execute bits for an .exe.
         Ok(self
             .files
@@ -670,6 +676,24 @@ fn an_update_goes_on_only_if_the_old_image_was_moved_aside() {
         let left: Vec<String> = host.files.lock().unwrap().keys().cloned().collect();
         assert!(!left.iter().any(|f| f.ends_with(".tmp.exe")), "{left:?}");
     }
+}
+
+/// Moved aside without an answer, and not to be seen there either: the upload
+/// is still put in place, or there would be no server under its name.
+#[test]
+fn an_update_goes_on_when_it_cannot_see_whether_the_old_image_was_moved() {
+    let mut host = FakeWindows::new("AMD64")
+        .installed(BINARY, ours())
+        .serving(BINARY);
+    host.aside_unanswered = Some(true);
+    host.aside_unseen = true;
+    let release = Release::new();
+    let user = Approve(Mutex::new(Vec::new()));
+
+    installer(&host, &release, &user)
+        .replace_forced()
+        .expect("the update goes through");
+    assert!(host.has(BINARY));
 }
 
 /// With no old image there, its name being free says nothing of a move that
