@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Div, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
-    Stateful, Subscription, Window, div, prelude::*, px, rems,
+    AnyElement, App, Context, Div, Entity, ExternalPaths, FontWeight, PathPromptOptions,
+    SharedString, Stateful, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -18,9 +18,11 @@ use crate::daemon::protocol::{
     SftpEntry, SftpEntryKind, SftpJobProgress, SftpJobState, SftpOp, SftpOpResult,
     SftpTransferKind, SftpTransferSpec,
 };
+use crate::daemon::ssh::ConnectionKey;
 use crate::daemon::ssh::sftp::{
     numbered_names, remote_basename, remote_join, remote_parent, safe_local_name,
 };
+use crate::terminal::view::TerminalView;
 use crate::terminal::{LocalPane, RemoteTerminal};
 use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, Tty7App};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
@@ -228,9 +230,13 @@ pub(crate) struct SftpPanelState {
     /// The last directory listed over the open pane. Empty until the first
     /// one is: a path from the pane before means nothing on this one's server.
     pub(crate) cwd: String,
-    /// The last one of every pane, by its number and its `login`: the number
-    /// alone can have been that of a pane on another server.
-    cwds: HashMap<(u64, Option<String>), String>,
+    /// What the open pane's directory is remembered by: its number, and the
+    /// server it is on, as the number alone can have been that of a pane on
+    /// another one. `None` when it cannot be told which server that is, and
+    /// then nothing is remembered.
+    known_by: Option<(u64, ConnectionKey)>,
+    /// The last directory of every pane, by its `known_by`.
+    cwds: HashMap<(u64, ConnectionKey), String>,
     /// The side panel has been closed since the browser last opened, so the
     /// next open is the user asking to look at files again rather than the
     /// browser following a pane switch. See [`sftp_start_dir`].
@@ -309,6 +315,7 @@ impl SftpPanelState {
             open_workspace: None,
             login: None,
             cwd: String::new(),
+            known_by: None,
             cwds: HashMap::new(),
             panel_was_closed: true,
             entries: Vec::new(),
@@ -513,18 +520,17 @@ impl Tty7App {
 
     pub(crate) fn sftp_sync_pane(
         &mut self,
-        pane: Option<LocalPane>,
-        window: &mut Window,
+        leaf: Option<&Entity<TerminalView>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(pane) = pane else {
+        let Some(leaf) = leaf else {
             if self.sftp_panel.open_pane.is_some() {
                 self.sftp_close_browser(cx);
             }
             return false;
         };
-        if !self.sftp_is_over(&pane) {
-            self.sftp_open_at(pane, window, cx);
+        if !self.sftp_is_over(&leaf.read(cx).local_pane()) {
+            self.sftp_open_at(leaf, cx);
         }
         true
     }
@@ -532,9 +538,8 @@ impl Tty7App {
     /// What drawing the panel does.
     #[cfg(test)]
     fn sftp_to_the_pane_in_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let front = self.tabs[self.active].pane.focused_or_first(window, cx);
-        let pane = front.unwrap().read(cx).local_pane();
-        self.sftp_sync_pane(Some(pane), window, cx);
+        let front = self.tabs[self.active].detail_pane(window, cx);
+        self.sftp_sync_pane(front.as_ref(), cx);
     }
 
     pub(crate) fn sftp_close_browser(&mut self, cx: &mut Context<Self>) {
@@ -553,6 +558,7 @@ impl Tty7App {
         self.sftp_panel.cancel_failed.clear();
         self.sftp_panel.open_workspace = None;
         self.sftp_panel.login = None;
+        self.sftp_panel.known_by = None;
         self.sftp_panel.poll_gen = self.sftp_panel.poll_gen.wrapping_add(1);
         cx.notify();
     }
@@ -620,26 +626,18 @@ impl Tty7App {
         shows
     }
 
-    fn pane_workspace(
-        &self,
-        pane_id: u64,
-        window: &Window,
-        cx: &App,
-    ) -> Option<crate::terminal::PaneWorkspace> {
-        let leaf = self
-            .tabs
-            .get(self.active)?
-            .pane
-            .focused_or_first(window, cx)?;
-        let leaf = leaf.read(cx);
-        (leaf.pane_id == pane_id).then(|| leaf.workspace().cloned())?
-    }
-
-    fn sftp_open_at(&mut self, pane: LocalPane, window: &mut Window, cx: &mut Context<Self>) {
-        let pane_id = pane.id();
+    /// All that there is to know about the pane is taken from `leaf` itself.
+    /// Beside it in the tab can be one of the same number, on the machine that
+    /// the window is on.
+    fn sftp_open_at(&mut self, leaf: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let view = leaf.read(cx);
+        let pane = view.local_pane();
+        let shell = sftp_shell_cwd(view);
+        let server = crate::ui::code_editor::server_of(view, cx);
         self.sftp_panel.open_pane = Some(pane.clone());
-        self.sftp_panel.open_workspace = self.pane_workspace(pane_id, window, cx);
-        self.sftp_panel.login = self.pane_scp_login(pane_id, window, cx);
+        self.sftp_panel.open_workspace = view.workspace().cloned();
+        self.sftp_panel.login = sftp_scp_login(view);
+        self.sftp_panel.known_by = server.map(|server| (pane.id(), server));
         self.sftp_panel.cwd.clear();
         self.sftp_panel.entries.clear();
         self.sftp_panel.list_error = None;
@@ -659,9 +657,8 @@ impl Tty7App {
         self.sftp_start_polling(cx);
 
         let fresh_open = std::mem::take(&mut self.sftp_panel.panel_was_closed);
-        let known_by = (pane_id, self.sftp_panel.login.clone());
-        let remembered = self.sftp_panel.cwds.get(&known_by).cloned();
-        let shell = self.pane_shell_cwd(pane_id, window, cx);
+        let known_by = self.sftp_panel.known_by.as_ref();
+        let remembered = known_by.and_then(|by| self.sftp_panel.cwds.get(by).cloned());
         if let Some(start) = sftp_start_dir(fresh_open, shell, remembered) {
             self.sftp_navigate(start, cx);
             return;
@@ -690,34 +687,11 @@ impl Tty7App {
         .detach();
     }
 
-    /// The browsed pane's SSH login as `scp` spells it: the spec it was dialled
-    /// with, else what the session reported once it connected.
-    fn pane_scp_login(&self, pane_id: u64, window: &Window, cx: &App) -> Option<String> {
-        let leaf = self.tabs.get(self.active)?.detail_pane(window, cx)?;
-        let view = leaf.read(cx);
-        if view.pane_id != pane_id {
-            return None;
-        }
-        if let Some(spec) = view.ssh_spec() {
-            return scp_login(&spec.user, &spec.host);
-        }
-        let (host, _) = view.terminal.ssh_endpoint()?;
-        scp_login(&view.terminal.ssh_user().unwrap_or_default(), &host)
-    }
-
-    fn pane_shell_cwd(&self, pane_id: u64, window: &Window, cx: &App) -> Option<String> {
-        let leaf = self
-            .tabs
-            .get(self.active)?
-            .pane
-            .focused_or_first(window, cx)?;
-        let leaf = leaf.read(cx);
-        if leaf.pane_id != pane_id {
-            return None;
-        }
-        let path = leaf.cwd()?;
-        let s = path.to_string_lossy().to_string();
-        s.starts_with('/').then_some(s)
+    /// The pane the panel is open over, if it is still in the tab in front.
+    fn sftp_open_leaf(&self, cx: &App) -> Option<Entity<TerminalView>> {
+        let panes = self.tabs.get(self.active)?.pane.terminals();
+        let mut panes = panes.into_iter();
+        panes.find(|leaf| self.sftp_is_over(&leaf.read(cx).local_pane()))
     }
 
     /// Goes somewhere the user asked to go. Whatever failed before was about
@@ -758,8 +732,9 @@ impl Tty7App {
                 match result {
                     Ok(mut entries) => {
                         entries.sort_by(|a, b| a.name.cmp(&b.name));
-                        let known_by = (pane.id(), this.sftp_panel.login.clone());
-                        this.sftp_panel.cwds.insert(known_by, path.clone());
+                        if let Some(by) = this.sftp_panel.known_by.clone() {
+                            this.sftp_panel.cwds.insert(by, path.clone());
+                        }
                         this.sftp_panel.cwd = path;
                         this.sftp_panel.entries = entries;
                         this.sftp_panel.list_error = None;
@@ -1793,8 +1768,8 @@ impl Tty7App {
             SftpMenuAction::NewFile => self.sftp_begin_new_file(window, cx),
             SftpMenuAction::Upload => self.sftp_pick_upload(window, cx),
             SftpMenuAction::GotoShellCwd => {
-                if let Some(pane) = &self.sftp_panel.open_pane
-                    && let Some(cwd) = self.pane_shell_cwd(pane.id(), window, cx)
+                if let Some(leaf) = self.sftp_open_leaf(cx)
+                    && let Some(cwd) = sftp_shell_cwd(leaf.read(cx))
                 {
                     self.sftp_navigate(cwd, cx);
                 }
@@ -2630,6 +2605,23 @@ fn sftp_start_dir(
     } else {
         remembered.or(shell_cwd)
     }
+}
+
+/// The pane's SSH login as `scp` spells it: the spec it was dialled with, else
+/// what the session reported once it connected.
+fn sftp_scp_login(view: &TerminalView) -> Option<String> {
+    if let Some(spec) = view.ssh_spec() {
+        return scp_login(&spec.user, &spec.host);
+    }
+    let (host, _) = view.terminal.ssh_endpoint()?;
+    scp_login(&view.terminal.ssh_user().unwrap_or_default(), &host)
+}
+
+/// The directory the pane's shell is in, as far as it is one of the server's.
+fn sftp_shell_cwd(view: &TerminalView) -> Option<String> {
+    let path = view.cwd()?;
+    let s = path.to_string_lossy().to_string();
+    s.starts_with('/').then_some(s)
 }
 
 /// A menu item that puts `text` on the clipboard.

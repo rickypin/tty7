@@ -2521,6 +2521,7 @@ impl TerminalView {
         if let Some(Ok(spec)) = self.workspace.as_mut().map(|ws| ws.spec.as_mut()) {
             spec.remote_clipboard_write = route.allow_remote_clipboard_write();
         }
+        self.learn_its_daemon(cx);
         self.relink_abandoned = false;
         self.relink_inflight = false;
         self.title = self.default_title.clone();
@@ -2768,15 +2769,21 @@ impl TerminalView {
 
     /// For an SSH pane that was attached to: its daemon does not say how it was
     /// connected.
-    ///
-    /// Finds out which daemon that is, while the pane's link is there to tell:
-    /// what is asked about the pane once the link is down needs it.
     pub(crate) fn set_ssh_spec(
         &mut self,
         spec: Box<crate::daemon::protocol::NativeSshSpec>,
         cx: &mut Context<Self>,
     ) {
         self.ssh_spec = Some(spec);
+        self.learn_its_daemon(cx);
+    }
+
+    /// Finds out which daemon an SSH pane is on, while its link is there to
+    /// tell: what is asked about the pane once the link is down needs it.
+    fn learn_its_daemon(&self, cx: &mut Context<Self>) {
+        if self.ssh_spec.is_none() || self.workspace.is_some() {
+            return;
+        }
         let pane = self.local_pane();
         cx.background_executor()
             .spawn(async move { crate::terminal::LocalPane::learn(&[pane]) })

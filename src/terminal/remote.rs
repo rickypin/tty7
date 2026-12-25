@@ -33,7 +33,7 @@ use gpui::EntityId;
 use tty7_core::core::split_char::split_char_rest;
 use tty7_core::core::term_modes::{COLOR_SCHEME_UPDATES, Query, TerminalModes};
 
-use super::local_pane::{LocalPane, PaneLink};
+use super::local_pane::{DaemonNow, LocalPane, NotItsDaemon, PaneLink};
 use super::size::TermSize;
 
 #[derive(Clone)]
@@ -2455,9 +2455,15 @@ impl RemoteTerminal {
     /// [`Self::list_panes`] for a caller who must not take silence for an
     /// empty list, nor wait on it for good, to connect included.
     pub fn list_local_panes_in_time() -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
+        Self::list_local_panes_within(attach_reply_wait(&PaneRoute::Local))
+    }
+
+    fn list_local_panes_within(
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
         let mut stream = connected(transport::connect_now())?;
         ClientMsg::List.encode(&mut stream)?;
-        match spawn_reply(&mut stream, attach_reply_wait(&PaneRoute::Local), "List")? {
+        match spawn_reply(&mut stream, wait, "List")? {
             DaemonMsg::PaneList(list) => Ok(list),
             other => Err(anyhow::anyhow!("unexpected reply to List: {other:?}")),
         }
@@ -2508,28 +2514,43 @@ impl RemoteTerminal {
     /// With nobody listening there is no daemon, and so no pane either. A
     /// daemon that took the place of the pane's does not have it, whatever it
     /// has under that number.
+    ///
+    /// The time is for all of them together, however many there are: the caller
+    /// goes nowhere until this returns.
     pub(crate) fn end_local_panes(panes: &[LocalPane]) -> Vec<LocalPane> {
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+        let given_up = std::time::Instant::now() + PATIENCE;
+        // A socket takes no wait of nothing.
+        let time_left = || {
+            let left = given_up.saturating_duration_since(std::time::Instant::now());
+            left.max(std::time::Duration::from_millis(1))
+        };
 
         LocalPane::learn(panes);
-        for pane in panes {
-            // Not waiting to connect either: the caller goes nowhere until
-            // this returns.
-            let told = pane
-                .connect_as_known(transport::connect_now)
-                .and_then(|stream| Self::kill_over(stream, pane.id()));
+        // Every connection there is to be before the daemon is asked once which
+        // it is. See `LocalPane::connect`.
+        let dialled: Vec<_> = panes.iter().map(|_| transport::connect_now()).collect();
+        let now = DaemonNow::ask_within(time_left());
+        for (pane, stream) in panes.iter().zip(dialled) {
+            let told = connected(stream).and_then(|stream| {
+                pane.is_on(&now)?;
+                Self::kill_over(stream, pane.id())
+            });
             if let Err(e) = told {
                 log::warn!("could not tell the daemon to end pane {pane:?}: {e:#}");
             }
         }
-        let given_up = std::time::Instant::now() + PATIENCE;
         let mut left = panes.to_vec();
         loop {
-            match Self::list_local_panes_in_time() {
-                Ok(listed) => left.retain(|pane| {
-                    listed.iter().any(|p| p.alive && p.pane_id == pane.id())
-                        && !pane.ended_with_its_daemon()
-                }),
+            let wait = time_left().min(attach_reply_wait(&PaneRoute::Local));
+            match Self::list_local_panes_within(wait) {
+                Ok(listed) => {
+                    let now = DaemonNow::ask_within(time_left());
+                    left.retain(|pane| {
+                        listed.iter().any(|p| p.alive && p.pane_id == pane.id())
+                            && pane.is_on(&now) != Err(NotItsDaemon::Another)
+                    });
+                }
                 Err(e) if daemon_not_listening(&e) => left.clear(),
                 Err(e) => {
                     log::warn!("could not confirm that panes {left:?} ended: {e:#}");
@@ -4081,20 +4102,21 @@ fn local_daemon_answers() -> bool {
 }
 
 fn local_pane_daemon_instance() -> Option<String> {
-    instance_over(transport::connect()).filter(|instance| !instance.is_empty())
+    let wait = std::time::Duration::from_secs(1);
+    instance_over(transport::connect(), wait).filter(|instance| !instance.is_empty())
 }
 
 /// The same without waiting for a daemon that takes no connections, and empty
 /// for one that answers and predates the field.
-pub(super) fn instance_of_local_daemon() -> Option<String> {
-    instance_over(transport::connect_now())
+pub(super) fn instance_of_local_daemon(wait: std::time::Duration) -> Option<String> {
+    instance_over(transport::connect_now(), wait)
 }
 
-fn instance_over(stream: std::io::Result<Stream>) -> Option<String> {
+fn instance_over(stream: std::io::Result<Stream>, wait: std::time::Duration) -> Option<String> {
     use std::io::Write as _;
 
     let mut stream = stream.ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    let _ = stream.set_read_timeout(Some(wait));
     ClientMsg::Version.encode(&mut stream).ok()?;
     stream.flush().ok()?;
     match DaemonMsg::read(&mut stream) {

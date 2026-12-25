@@ -12,7 +12,9 @@ use crate::daemon::protocol::{
     SshForwardKind, SshForwardRule, SshPhase,
 };
 use crate::daemon::transport;
-use crate::terminal::view::{TerminalView, quiet_test_ssh_pane_with, test_stream_pair};
+use crate::terminal::view::{
+    TerminalView, quiet_test_pane, quiet_test_ssh_pane_with, test_stream_pair,
+};
 use crate::terminal::{PaneRoute, PaneWorkspace, TermSize};
 use crate::ui::app::{ForwardRoute, Tab, Tty7App, test_window};
 use crate::ui::i18n::{L10nKey, t};
@@ -152,8 +154,19 @@ impl Desk {
 
     /// A tab in front, for a pane that the daemon has under `pane`.
     fn tab(&mut self, pane: u64, server: &str) -> Entity<TerminalView> {
+        self.tab_by_way_of(pane, server, server, 22)
+    }
+
+    /// The same for one that gets to `server` at another address.
+    fn tab_by_way_of(
+        &mut self,
+        pane: u64,
+        server: &str,
+        host: &str,
+        port: u16,
+    ) -> Entity<TerminalView> {
         self.daemon().servers.insert(pane, server.into());
-        let json = format!(r#"{{"host":"{server}","port":22,"user":"me","auth_mode":"auto"}}"#);
+        let json = format!(r#"{{"host":"{host}","port":{port},"user":"me","auth_mode":"auto"}}"#);
         let spec: NativeSshSpec = serde_json::from_str(&json).unwrap();
         let (view, link) = self.app.update_in(&mut self.vcx, |app, window, cx| {
             let (view, mut link) = quiet_test_ssh_pane_with(pane, spec, window, cx);
@@ -222,6 +235,11 @@ impl Desk {
     fn click(&mut self, click: impl FnOnce(&mut Tty7App, &mut Window, &mut Context<Tty7App>)) {
         self.app.update_in(&mut self.vcx, click);
         self.vcx.run_until_parked();
+    }
+
+    fn folder(&self) -> String {
+        self.app
+            .read_with(&self.vcx, |app, _| app.sftp_panel.cwd.clone())
     }
 
     fn listed(&self) -> Vec<String> {
@@ -311,8 +329,15 @@ fn over() -> Option<String> {
 #[gpui::test]
 fn a_panel_left_open_changes_nothing_on_the_server_that_got_its_number(cx: &mut TestAppContext) {
     let mut s = Desk::new(cx);
+    let transfers = |s: &mut Desk| {
+        s.click(|app, _, cx| app.sftp_poll_jobs(cx));
+        let panel = |app: &Tty7App, _: &gpui::App| app.sftp_panel.jobs_error.clone();
+        s.app.read_with(&s.vcx, panel)
+    };
+    assert_eq!(transfers(&mut s), None);
     s.cold_start(&[(1, "db")]);
     assert_eq!(s.title().as_deref(), Some("web"), "the panel is still open");
+    assert_eq!(transfers(&mut s), over());
     for (what, click) in CHANGES {
         s.click(|app, _, cx| app.sftp_dismiss_action_error(cx));
         s.click(click);
@@ -395,6 +420,28 @@ fn a_pane_that_got_a_new_link_is_asked_about_where_that_leads(cx: &mut TestAppCo
     }
 }
 
+/// Nothing has been asked about it since it got its new link.
+#[gpui::test]
+fn a_new_link_can_drop_before_anything_is_asked_about_the_pane(cx: &mut TestAppContext) {
+    let mut s = Desk::new(cx);
+    s.cold_start(&[(1, "web")]);
+    let (link, theirs) = test_stream_pair();
+    s.daemon().links.push(theirs);
+    s.pane(0).update(&mut s.vcx, |view, cx| {
+        let size = TermSize::new(80, 24);
+        view.adopt_relink(link, Vec::new(), &PaneRoute::Local, size, 8, 17, cx)
+            .unwrap();
+    });
+    s.vcx.run_until_parked();
+    s.drop_links();
+    let (_, new_folder) = CHANGES[0];
+    s.click(new_folder);
+    assert_eq!(
+        (s.take_changed(), s.refusal()),
+        (vec!["web: Mkdir".into()], None)
+    );
+}
+
 /// Before the update that restarts it, a daemon can be one that does not say
 /// which it is.
 #[gpui::test]
@@ -421,8 +468,7 @@ fn two_panes_of_one_number_each_list_their_own_server(cx: &mut TestAppContext) {
     s.tab(1, "db");
     s.until("the panel lists db", |s| s.listed() == ["on-db.txt"]);
     assert_eq!(s.title().as_deref(), Some("db"));
-    let folder = |s: &Desk| s.app.read_with(&s.vcx, |app, _| app.sftp_panel.cwd.clone());
-    assert_eq!(folder(&s), DIR, "not the one that was open on web");
+    assert_eq!(s.folder(), DIR, "not the one that was open on web");
 
     s.app.update(&mut s.vcx, |app, _| app.active = 0);
     s.until("the panel is over web's again", |s| {
@@ -436,6 +482,79 @@ fn two_panes_of_one_number_each_list_their_own_server(cx: &mut TestAppContext) {
     let (_, new_folder) = CHANGES[0];
     s.click(new_folder);
     assert_eq!(s.take_changed(), ["db: Mkdir"]);
+}
+
+/// Behind one address there can be a server for each port.
+#[gpui::test]
+fn a_folder_is_remembered_for_the_server_it_is_on(cx: &mut TestAppContext) {
+    let mut s = Desk::new(cx);
+    s.cold_start(&[]);
+    s.tab_by_way_of(1, "a", "gateway", 2201);
+    s.until("the panel lists a", |s| s.listed() == ["on-a.txt"]);
+    s.click(|app, _, cx| app.sftp_navigate("/srv/only-on-a".into(), cx));
+    s.until("the folder is open", |s| s.folder() == "/srv/only-on-a");
+
+    s.cold_start(&[]);
+    s.tab_by_way_of(1, "b", "gateway", 2202);
+    s.until("the panel lists b", |s| s.listed() == ["on-b.txt"]);
+    assert_eq!(s.folder(), DIR, "not the one that was open on a");
+
+    s.cold_start(&[]);
+    s.tab_by_way_of(1, "a", "gateway", 2201);
+    s.until("the panel lists a", |s| s.listed() == ["on-a.txt"]);
+    assert_eq!(s.folder(), "/srv/only-on-a", "as it is that server");
+}
+
+/// The window is on another machine, whose pane has the number as well and is
+/// beside the one from here. With the focus out of both, the panel is about
+/// the one that had it last, in all that it takes from a pane.
+#[gpui::test]
+fn the_panel_is_about_one_pane_of_two_side_by_side(cx: &mut TestAppContext) {
+    let mut s = Desk::new(cx);
+    let ours = s.pane(0);
+    let spec = r#"{"host":"box","port":22,"user":"me","auth_mode":"auto"}"#;
+    let workspace = PaneWorkspace {
+        workspace: WorkspaceId::new(),
+        target: RemoteTarget::direct("me", "box", 22),
+        spec: Ok(serde_json::from_str(spec).unwrap()),
+        label: None,
+        resize_echo: false,
+        size_lease: false,
+    };
+    let in_front = ours.entity_id();
+    let theirs = s.app.update_in(&mut s.vcx, |app, window, cx| {
+        let (view, mut link) = quiet_test_pane(1, window, cx);
+        view.update(cx, |view, _| view.set_workspace(Some(workspace)));
+        let there = DaemonMsg::Cwd("/on/the/box".into());
+        there.encode(&mut link).unwrap();
+        let [a, b] = [&view, &ours].map(|view| Pane::leaf(PaneSlot::Ready(view.clone())));
+        let mut tab = Tab::new(Pane::split_node(gpui::Axis::Horizontal, 0.5, a, b));
+        tab.last_focused = Some(in_front);
+        app.tabs = vec![tab];
+        app.active = 0;
+        app.sftp_close_browser(cx);
+        app.sftp_panel.panel_was_closed = true;
+        window.blur();
+        (view, link)
+    });
+    s.until("the other machine's is in a folder there", |_| {
+        theirs.0.read_with(cx, |view, _| view.cwd().is_some())
+    });
+    s.until("the panel is over ours", |s| s.listed() == ["on-web.txt"]);
+    assert_eq!(s.title().as_deref(), Some("web"));
+    assert_eq!(s.folder(), DIR, "not where the shell beside it is");
+    let place = s.app.read_with(&s.vcx, |app, _| {
+        let target = app.sftp_target().expect("a folder is listed");
+        assert!(target.route.workspace.is_none());
+        target.place
+    });
+    assert_eq!(place, "me@web:/srv");
+    let (_, new_folder) = CHANGES[0];
+    s.click(new_folder);
+    assert_eq!(
+        (s.take_changed(), s.refusal()),
+        (vec!["web: Mkdir".into()], None)
+    );
 }
 
 fn rule() -> SshForwardRule {

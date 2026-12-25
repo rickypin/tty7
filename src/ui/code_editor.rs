@@ -37,6 +37,7 @@ mod split;
 mod strip;
 
 pub(crate) use nav::KEY_CONTEXT as NAV_KEY_CONTEXT;
+pub(crate) use sftp_route::server_of;
 
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 

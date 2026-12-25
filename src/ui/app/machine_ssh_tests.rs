@@ -1404,7 +1404,7 @@ fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestApp
             app.set_managed_forward_enabled(5, 1, false, cx);
             let of = app.forward_route(5, cx).owner_key();
             assert!(app.loopback_panel.requests.any_out(of), "asked of its own");
-            match &app.loopback_panel.requests.about(1).unwrap().wanted {
+            match &app.loopback_panel.requests.about(of, 1).unwrap().wanted {
                 Wanted::Enabled { profile, .. } => (of, *profile),
                 other => panic!("{other:?}"),
             }

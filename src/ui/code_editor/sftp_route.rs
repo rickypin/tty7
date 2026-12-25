@@ -28,7 +28,7 @@ use crate::ui::sftp_host::SftpHost;
 /// `None` when it cannot be told, which is no match for anything. That goes
 /// for every pane of a remote workspace: it was dialled from the machine it
 /// runs on, where an address can lead somewhere else than it does from here.
-fn server_of(view: &TerminalView, cx: &App) -> Option<ConnectionKey> {
+pub(crate) fn server_of(view: &TerminalView, cx: &App) -> Option<ConnectionKey> {
     if view.workspace().is_some() {
         return None;
     }

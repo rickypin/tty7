@@ -13,9 +13,11 @@
 //! name. The SSH panes, which are what the requests are about, end with that.
 //! Any other pane gets a new link, and with it the new name.
 
+use std::cell::OnceCell;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use super::remote;
 use crate::daemon::transport::Stream;
@@ -37,6 +39,8 @@ struct Current {
     /// The daemon process the link leads to, by the instance it gives. Empty
     /// for a daemon too old to give one.
     daemon: Option<String>,
+    /// What the link before this one led to, as far as that was known.
+    before: Option<String>,
 }
 
 impl PaneLink {
@@ -48,15 +52,19 @@ impl PaneLink {
             current: Mutex::new(Current {
                 retired,
                 daemon: None,
+                before: None,
             }),
         })
     }
 
     /// The terminal has another link, which can lead to another daemon.
     pub(super) fn replaced(&self, retired: Arc<AtomicBool>) {
-        *self.current() = Current {
+        let mut current = self.current();
+        let before = current.daemon.take().or(current.before.take());
+        *current = Current {
             retired,
             daemon: None,
+            before,
         };
     }
 
@@ -141,10 +149,18 @@ impl LocalPane {
             current: Mutex::new(Current {
                 retired: exited.clone(),
                 daemon: None,
+                before: None,
             }),
             exited,
         };
         Self::new(id, Arc::new(link))
+    }
+
+    /// The daemon it is on has answered that it is `daemon`.
+    #[cfg(test)]
+    pub(crate) fn leads_to_for_test(&self, daemon: &str) {
+        let link = self.link.unknown().expect("a link that nobody knows");
+        self.link.leads_to(&link, daemon);
     }
 
     /// Whether its link is up.
@@ -164,11 +180,12 @@ impl LocalPane {
         }
     }
 
-    /// The number, and the daemon it is good on, if that has been found out.
-    /// The same for every link that leads to the pane, so for longer than
-    /// [`Self::key`]: a window can let go of a pane and attach to it again.
-    pub(crate) fn on_its_daemon(&self) -> (u64, Option<String>) {
-        (self.id, self.link.current().daemon.clone())
+    /// The daemon that gave the number out, if that has ever been found out.
+    /// With the number it tells a pane for longer than [`Self::key`] does: a
+    /// window can let go of a pane and attach to it again.
+    pub(crate) fn daemon(&self) -> Option<String> {
+        let current = self.link.current();
+        current.daemon.clone().or_else(|| current.before.clone())
     }
 
     /// Finds out which daemon the links of `panes` lead to, for the ones where
@@ -181,7 +198,7 @@ impl LocalPane {
         if unknown.is_empty() {
             return;
         }
-        let Some(daemon) = remote::instance_of_local_daemon() else {
+        let Some(daemon) = remote::instance_of_local_daemon(ANSWER_WAIT) else {
             return;
         };
         for (pane, link) in unknown {
@@ -191,37 +208,25 @@ impl LocalPane {
 
     /// A connection to the daemon the pane is on, for a request that names the
     /// pane by its number.
-    pub(super) fn connect(
-        &self,
-        dial: impl FnOnce() -> io::Result<Stream>,
-    ) -> anyhow::Result<Stream> {
-        Self::learn(std::slice::from_ref(self));
-        self.connect_as_known(dial)
-    }
-
-    /// [`Self::connect`], without finding out first where the pane's link leads.
     ///
     /// It connects before it looks, so what it finds holds for the connection
     /// that the request goes out on: the daemon was the pane's before it was
     /// made and still is after that. What is left is the moment between the end
     /// of the pane's link and this side noticing, in which another daemon would
     /// have to start and give the number out.
-    pub(super) fn connect_as_known(
+    pub(super) fn connect(
         &self,
         dial: impl FnOnce() -> io::Result<Stream>,
     ) -> anyhow::Result<Stream> {
+        Self::learn(std::slice::from_ref(self));
         let stream = remote::connected(dial())?;
-        self.is_on_the_daemon_there_is()?;
+        self.is_on(&DaemonNow::ask_within(ANSWER_WAIT))?;
         Ok(stream)
     }
 
-    /// Whether the pane is gone for good, with the daemon it was on: there is
-    /// another one now.
-    pub(super) fn ended_with_its_daemon(&self) -> bool {
-        self.is_on_the_daemon_there_is() == Err(NotItsDaemon::Another)
-    }
-
-    fn is_on_the_daemon_there_is(&self) -> Result<(), NotItsDaemon> {
+    /// Whether `now` is the daemon the pane is on. For a connection that was
+    /// made before `now` was asked, it says where that leads.
+    pub(super) fn is_on(&self, now: &DaemonNow) -> Result<(), NotItsDaemon> {
         let known = {
             let current = self.link.current();
             if self.link.is_up(&current) {
@@ -232,7 +237,7 @@ impl LocalPane {
         let Some(known) = known else {
             return Err(NotItsDaemon::Unknown);
         };
-        match remote::instance_of_local_daemon() {
+        match now.instance() {
             Some(now) if now != known => Err(NotItsDaemon::Another),
             Some(_) if !known.is_empty() => Ok(()),
             _ => Err(NotItsDaemon::Unknown),
@@ -240,9 +245,34 @@ impl LocalPane {
     }
 }
 
+/// How long the daemon has to say which it is.
+const ANSWER_WAIT: Duration = Duration::from_secs(1);
+
+/// Which daemon takes connections here. Asked when the first pane needs it, and
+/// not again, however many do.
+pub(super) struct DaemonNow {
+    wait: Duration,
+    instance: OnceCell<Option<String>>,
+}
+
+impl DaemonNow {
+    /// It has no longer than `wait` to answer, nor than it ever has.
+    pub(super) fn ask_within(wait: Duration) -> Self {
+        Self {
+            wait: wait.min(ANSWER_WAIT),
+            instance: OnceCell::new(),
+        }
+    }
+
+    fn instance(&self) -> Option<&str> {
+        let ask = || remote::instance_of_local_daemon(self.wait);
+        self.instance.get_or_init(ask).as_deref()
+    }
+}
+
 /// Why nothing was asked about a pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NotItsDaemon {
+pub(super) enum NotItsDaemon {
     /// The daemon is another process than the pane's, whose sessions ended
     /// with it.
     Another,

@@ -994,6 +994,40 @@ fn panes_of_a_server_that_is_gone_have_ended() {
     assert!(end(&[ssh]).is_empty());
 }
 
+/// However many there are, and whatever the server does not answer.
+#[gpui::test]
+fn ending_many_sessions_takes_no_longer_than_ending_one(cx: &mut TestAppContext) {
+    const MANY: usize = 12;
+    launch(cx, false);
+    let numbers: [u64; MANY] = std::array::from_fn(|i| SSH + i as u64);
+    let daemon = FakeDaemon::running(&numbers);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows(cx, [true]);
+    let streams = numbers.map(|pane| ssh_tab_of(&mut win, pane, spec.clone()));
+    cx.run_until_parked();
+    let panes = win.app.read_with(&win.vcx, |app, cx| {
+        let shown = app.tabs.iter().flat_map(|tab| tab.pane.terminals());
+        let shown = shown.map(|view| view.read(cx));
+        let ssh = shown.filter(|view| view.ssh_spec().is_some());
+        ssh.map(|view| view.local_pane()).collect::<Vec<_>>()
+    });
+    assert_eq!(panes.len(), MANY);
+    lose_links(&win, streams);
+
+    let end = crate::terminal::RemoteTerminal::end_local_panes;
+    daemon.keep_its_name();
+    let asked = || (daemon.times_asked_its_name(), daemon.lists());
+    let (names, lists) = asked();
+    let started = Instant::now();
+    assert_eq!(end(&panes), panes, "none that it can be sure of");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    // Once before anything is sent, and once for each look at what is left.
+    let (names, lists) = (asked().0 - names, asked().1 - lists);
+    assert!(names <= lists + 1, "asked {names} times for {lists} lists");
+    assert!(numbers.iter().all(|pane| daemon.runs(*pane)));
+}
+
 /// Kills nothing until the test lets background work run: for a host that is
 /// not asked about, the sessions are being ended once this returns.
 fn starts_leaving(win: &mut Win) {

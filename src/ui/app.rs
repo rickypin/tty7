@@ -4503,7 +4503,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loopback_panel.requests.about(forward.id).is_some() {
+        let owner = self.forward_route(forward.pane_id, cx).owner_key();
+        let requests = &self.loopback_panel.requests;
+        if requests.about(owner, forward.id).is_some() {
             return;
         }
         self.loopback_panel.mf_request = None;
@@ -4570,20 +4572,23 @@ impl Tty7App {
         forward_id: u64,
         cx: &mut Context<Self>,
     ) {
-        let Some(forward) = self.loopback_panel.forward(forward_id) else {
+        let route = self.forward_route(pane_id, cx);
+        let owner = route.owner_key();
+        let Some(forward) = self.loopback_panel.forward(owner, forward_id) else {
             return;
         };
         // One that is being switched can still be removed, and nothing else.
-        let asked = self.loopback_panel.requests.about(forward_id);
+        let asked = self.loopback_panel.requests.about(owner, forward_id);
         if asked.is_some_and(|r| !matches!(r.wanted, Wanted::Enabled { .. })) {
             return;
         }
         // The port watch would otherwise put a deleted forward to a port that
         // is still listening straight back.
         if crate::ui::right_panel::targets_loopback_port(&forward, forward.target_port) {
+            let watched = self.right_panel.watched(&route);
             self.right_panel
                 .auto_dismissed
-                .entry(self.forward_route(pane_id, cx).watched_key())
+                .entry(watched)
                 .or_default()
                 .insert(forward.target_port);
         }
@@ -4600,10 +4605,12 @@ impl Tty7App {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.loopback_panel.requests.about(forward_id).is_some() {
+        let owner = self.forward_route(pane_id, cx).owner_key();
+        let requests = &self.loopback_panel.requests;
+        if requests.about(owner, forward_id).is_some() {
             return;
         }
-        let Some(forward) = self.loopback_panel.forward(forward_id) else {
+        let Some(forward) = self.loopback_panel.forward(owner, forward_id) else {
             return;
         };
         // Looked up now: the pane may be gone by the time there is an answer.
@@ -4668,9 +4675,37 @@ impl Tty7App {
         }
     }
 
-    pub(crate) fn open_forward_form(&mut self, pane_id: u64, cx: &gpui::App) {
+    pub(crate) fn open_forward_form(&mut self, pane_id: u64, cx: &mut Context<Self>) {
         self.loopback_panel.form_pane_id = Some(pane_id);
         self.loopback_panel.form_owner = Some(self.forward_route(pane_id, cx).owner_key());
+        self.loopback_panel.mf_subs = [
+            &self.loopback_panel.mf_bind_host,
+            &self.loopback_panel.mf_bind_port,
+            &self.loopback_panel.mf_target_host,
+            &self.loopback_panel.mf_target_port,
+            &self.loopback_panel.mf_description,
+        ]
+        .map(|input| {
+            own_window::subscribe(input, cx, |this, _input, ev: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.commit_forward_form(cx);
+                }
+            })
+        })
+        .into();
+    }
+
+    /// Return in the form, which is about the pane it was last opened for, as
+    /// its button is.
+    fn commit_forward_form(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane_id) = self.loopback_panel.form_pane_id
+            && self.forward_form_is_for(pane_id, cx)
+        {
+            // A no-op when the fields do not make a rule yet:
+            // `add_managed_forward` already guards on that and the form already
+            // says what is missing.
+            self.add_managed_forward(pane_id, cx);
+        }
     }
 
     pub(crate) fn toggle_managed_forward_form(
@@ -4688,10 +4723,10 @@ impl Tty7App {
         self.loopback_panel.mf_kind = crate::daemon::protocol::SshForwardKind::Local;
         self.cancel_managed_forward_edit(window, cx);
         self.refresh_managed_forwards(pane_id, cx);
-        self.arm_managed_forward_form(pane_id, window, cx);
+        self.focus_managed_forward_form(window, cx);
     }
 
-    /// Opens the form focused and listening for Return.
+    /// Opens the form focused. It listens for Return as soon as it is open.
     ///
     /// It had neither. Every other form in the app opens with the caret in the
     /// first field and answers Return — this one opened cold, so adding a rule
@@ -4700,37 +4735,9 @@ impl Tty7App {
     /// on the form itself in `forwards.rs`; a key event only reaches it while
     /// something inside it holds focus, so the focus below is what makes that
     /// work too.
-    fn arm_managed_forward_form(
-        &mut self,
-        pane_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let inputs = [
-            self.loopback_panel.mf_bind_host.clone(),
-            self.loopback_panel.mf_bind_port.clone(),
-            self.loopback_panel.mf_target_host.clone(),
-            self.loopback_panel.mf_target_port.clone(),
-            self.loopback_panel.mf_description.clone(),
-        ];
-        self.loopback_panel.mf_subs = inputs
-            .iter()
-            .map(|input| {
-                own_window::subscribe(
-                    input,
-                    cx,
-                    move |this, _input, ev: &InputEvent, _window, cx| {
-                        if let InputEvent::PressEnter { .. } = ev {
-                            // A no-op when the fields do not make a rule yet:
-                            // `add_managed_forward` already guards on that and
-                            // the form already says what is missing.
-                            this.add_managed_forward(pane_id, cx);
-                        }
-                    },
-                )
-            })
-            .collect();
-        inputs[0].update(cx, |s, cx| s.focus(window, cx));
+    fn focus_managed_forward_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first = self.loopback_panel.mf_bind_host.clone();
+        first.update(cx, |s, cx| s.focus(window, cx));
     }
 
     pub(crate) fn toggle_managed_forward_advanced(&mut self, cx: &mut Context<Self>) {
@@ -10567,7 +10574,11 @@ pub(crate) enum ForwardOwnerKey {
 /// showing the pane.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WatchedKey {
-    Pane(u64, Option<String>),
+    /// A pane by its number and the daemon that gave that out.
+    Pane(u64, String),
+    /// One whose daemon has yet to say which it is. See
+    /// [`RightPanelState::watched`](crate::ui::right_panel::RightPanelState::watched).
+    Unnamed(PaneKey),
     Workspace(crate::core::session::WorkspaceId),
 }
 
@@ -10588,10 +10599,10 @@ impl ForwardRoute {
     pub(crate) fn watched_key(&self) -> WatchedKey {
         match &self.workspace {
             Some(ws) => WatchedKey::Workspace(ws.workspace),
-            None => {
-                let (pane, daemon) = self.pane.on_its_daemon();
-                WatchedKey::Pane(pane, daemon)
-            }
+            None => match self.pane.daemon() {
+                Some(daemon) => WatchedKey::Pane(self.pane.id(), daemon),
+                None => WatchedKey::Unnamed(self.pane.key()),
+            },
         }
     }
 
@@ -15590,6 +15601,10 @@ pub(crate) mod unplaced_pane_gpui_tests {
         before: u32,
         /// It predates the field that tells one from another.
         nameless: bool,
+        /// Whoever asks which it is hears nothing.
+        keeps_its_name: bool,
+        /// How often it was asked.
+        name_asked: usize,
     }
 
     pub(crate) struct FakeDaemon {
@@ -15713,6 +15728,16 @@ pub(crate) mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().nameless = true;
         }
 
+        /// It answers everything but which it is.
+        pub(crate) fn keep_its_name(&self) {
+            self.machine.lock().unwrap().keeps_its_name = true;
+        }
+
+        /// How often it was asked which it is.
+        pub(crate) fn times_asked_its_name(&self) -> usize {
+            self.machine.lock().unwrap().name_asked
+        }
+
         pub(crate) fn leave_lists_unanswered(&self) {
             self.machine.lock().unwrap().silent = true;
         }
@@ -15738,7 +15763,7 @@ pub(crate) mod unplaced_pane_gpui_tests {
         }
 
         /// How often it was asked what it runs.
-        pub(super) fn lists(&self) -> usize {
+        pub(crate) fn lists(&self) -> usize {
             self.machine.lock().unwrap().lists
         }
 
@@ -15939,7 +15964,9 @@ pub(crate) mod unplaced_pane_gpui_tests {
                     machine.procs_asked.push(pane_id);
                     DaemonMsg::Procs(Default::default()).encode(&mut stream)?;
                 }
+                ClientMsg::Version if machine.keeps_its_name => machine.name_asked += 1,
                 ClientMsg::Version => {
+                    machine.name_asked += 1;
                     let instance = match machine.nameless {
                         true => String::new(),
                         false => format!("number {}", machine.before),
