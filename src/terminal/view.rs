@@ -38,6 +38,7 @@ use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::own_window;
 
+mod clipboard_write_tests;
 mod copy_unwrap;
 mod ctrl_c_tests;
 mod generated_tests;
@@ -1336,21 +1337,35 @@ fn remote_paste_spec<'a>(
     ssh_spec
 }
 
-/// Whether this pane may hand a remote program's image to the system clipboard.
+/// Whether this pane may hand what its program copies, text or an image, to the
+/// system clipboard. A pane on this computer always may: `remote_clipboard_write`
+/// is a host's.
 ///
-/// The daemon is the gate. It holds the `NativeSshSpec` that dialled the host
-/// and answers a write the profile forbids with `EPERM` before a byte of image
-/// reaches this process; a pane it never granted the permission to sends no
-/// `ClipboardWrite` at all. This is a second opinion, and it can only give one
-/// when the pane kept a copy of that spec. A pane restored by attaching to its
-/// id did not keep one — reading that absence as "forbidden" is what put the
-/// permission to sleep on the first restart after the user granted it. So:
-/// refuse what this side can see is forbidden, and defer otherwise.
+/// For the panes of a remote workspace this is the gate, on whatever `tty7-server`
+/// they run: the host's switch is in the spec their link is made with, and there
+/// is no link without one.
+///
+/// For an SSH pane it is a second opinion. The daemon holds the `NativeSshSpec`
+/// that dialled the host: it answers an image the profile forbids with `EPERM`,
+/// and takes forbidden text out of the output, before a byte of either reaches
+/// this process. This side can only judge when it was given a copy of that spec,
+/// and a pane attached by its id was not. Reading that absence as "forbidden" is
+/// what put the permission to sleep on the first restart after the user granted
+/// it. So: refuse what this side can see is forbidden, and defer otherwise.
 fn allows_remote_clipboard_write(
     workspace: Option<&crate::terminal::PaneWorkspace>,
     ssh_spec: Option<&crate::daemon::protocol::NativeSshSpec>,
 ) -> bool {
-    remote_paste_spec(workspace, ssh_spec).is_none_or(|spec| spec.remote_clipboard_write)
+    use crate::core::session::RemoteTarget;
+    let machine_allows = workspace.is_none_or(|ws| match ws.target {
+        RemoteTarget::Wsl { .. } | RemoteTarget::LocalStdio { .. } => true,
+        RemoteTarget::Profile { .. } | RemoteTarget::Alias { .. } | RemoteTarget::Direct { .. } => {
+            ws.spec
+                .as_ref()
+                .is_ok_and(|spec| spec.remote_clipboard_write)
+        }
+    });
+    machine_allows && ssh_spec.is_none_or(|spec| spec.remote_clipboard_write)
 }
 
 /// Whether a pane stages the clipboard image to a file instead of forwarding
@@ -2487,6 +2502,12 @@ impl TerminalView {
         self.remote_clipboard_write_in_flight = None;
         self.terminal
             .adopt_relink(stream, buffered, route, size, cell_w, cell_h)?;
+        // The host's switch may have been turned since the pane was opened. The
+        // server at the other end was told how it stands now, and
+        // `allows_remote_clipboard_write` has to go by the same.
+        if let Some(Ok(spec)) = self.workspace.as_mut().map(|ws| ws.spec.as_mut()) {
+            spec.remote_clipboard_write = route.allow_remote_clipboard_write();
+        }
         self.relink_abandoned = false;
         self.relink_inflight = false;
         self.title = self.default_title.clone();
@@ -3005,7 +3026,10 @@ impl TerminalView {
                 cx.notify();
             }
             AlacEvent::ClipboardStore(_, text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if allows_remote_clipboard_write(self.workspace.as_ref(), self.ssh_spec.as_deref())
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
             }
             AlacEvent::ClipboardLoad(_, fmt) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {

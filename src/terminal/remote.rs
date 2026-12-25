@@ -283,7 +283,7 @@ impl PaneRoute {
         matches!(self, PaneRoute::Local)
     }
 
-    fn allow_remote_clipboard_write(&self) -> bool {
+    pub(super) fn allow_remote_clipboard_write(&self) -> bool {
         match self {
             PaneRoute::Remote { header, .. } => match &header.target {
                 crate::daemon::router::RouteTarget::Ssh(spec) => spec.remote_clipboard_write,

@@ -547,9 +547,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsGroupConnection => "Соединение",
         L10nKey::SettingsGroupSession => "Сеанс",
         L10nKey::SettingsGroupSecurity => "Безопасность",
-        L10nKey::SettingsRemoteClipboardWrite => "Изображения в буфер обмена с хоста",
+        L10nKey::SettingsRemoteClipboardWrite => "Запись в буфер обмена с хоста",
         L10nKey::SettingsRemoteClipboardWriteDesc => {
-            "Разрешить хосту помещать изображения в буфер обмена (OSC 5522)."
+            "Позволяет программам на этом хосте заменять содержимое буфера обмена этого компьютера текстом или изображением (OSC 52 и OSC 5522). По умолчанию выключено. Для новых и переподключённых панелей."
         }
         L10nKey::SettingsIdentityFiles => "Файлы ключей",
         L10nKey::SettingsIdentityFilesDesc => {

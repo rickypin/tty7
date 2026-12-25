@@ -65,6 +65,7 @@ instead of a password echoing into your shell.
 | **Auth** | *Auto* (tries every applicable method), *GSSAPI*, *Password*, *Key*, *Agent*, or *2FA* |
 | **Jump host** | Another profile, or the `ProxyJump` the host was imported with — see [Jump hosts](#jump-hosts) |
 | **ForwardAgent** | Let programs on the host use your SSH agent, off by default — see [Agent forwarding](#agent-forwarding) |
+| **Remote clipboard writes** | Let programs on the host replace what is on this machine's clipboard, off by default — see [Copying from a host to this machine](#copying-from-a-host-to-this-machine) |
 | **Port forwarding** | Rules opened with the connection |
 
 **Defaults** at the top of the list is inherited by every host, so a setting you
@@ -222,7 +223,7 @@ Behind **Advanced** on a profile, grouped:
 | **Algorithms** | KEX algorithms, ciphers, MACs, host-key algorithms, compression |
 | **Connection** | Keepalive interval and count, connect timeout |
 | **Session** | Shell integration, login scripts, skip banner |
-| **Security** | Host-key verification, remote clipboard image writes |
+| **Security** | Host-key verification |
 
 Everything blank means "the library default", so you only fill in what you
 actually need to override. The one default tty7 picks itself is compression:
@@ -230,13 +231,30 @@ blank asks for `zlib@openssh.com` first and falls back to `none` when the
 server has no zlib, because reconnecting replays every pane's history and that
 history compresses very well. Write `none` (or `no`) to turn it off.
 
-## Copying a remote image to this machine
+## Copying from a host to this machine
 
-Programs on an SSH host can write PNG, JPEG, GIF, or WebP images to the system
-clipboard on the machine running tty7 with the OSC 5522 clipboard protocol.
-Enable **Advanced → Security → Remote clipboard images** for that saved host
-first. It is off by default because any program that writes terminal output
-would otherwise be able to replace the clipboard.
+A program on an SSH host can write to the clipboard of the machine running tty7:
+text with OSC 52, as tmux, Vim, and Neovim can, and PNG, JPEG, GIF, or WebP
+images with OSC 5522. Turn on **Remote clipboard writes** in the form of the
+saved host first, under **Settings → SSH → Hosts**. It is off by default because
+any program that writes terminal output would otherwise be able to replace the
+clipboard.
+
+The switch counts for SSH panes and for the panes of a [remote
+workspace](/remote/workspaces) on that host, once they are opened or reconnected
+after you save it. A pane that is open stays as it is. While it is off:
+
+- text is dropped without a word, to you or to the program. For an SSH pane, the
+  phone does not offer to copy it either.
+- a program that sends an image is told `EPERM`.
+
+An `ssh` that you type into a local pane is a program on this machine like any
+other. The switch is not asked, and what is copied at its far end with OSC 52
+reaches the clipboard; images do not.
+
+Either way, a program that asks what is on the clipboard gets no answer.
+
+### Images
 
 This Python script can be installed on the remote host as
 `tty7-copy-image`:

@@ -46,9 +46,9 @@ pub struct SshProfile {
     pub skip_banner: bool,
     #[serde(default = "default_true")]
     pub shell_integration: bool,
-    /// Permit programs on this host to write image data to the local system
-    /// clipboard with OSC 5522. Off by default because terminal output is
-    /// otherwise enough to replace data outside the terminal.
+    /// Permit programs on this host to write text (OSC 52) and images (OSC
+    /// 5522) to the local system clipboard. Off by default because terminal
+    /// output is otherwise enough to replace data outside the terminal.
     pub remote_clipboard_write: bool,
     pub login_scripts: Vec<String>,
     /// Read by nothing, as there is no X11 forwarding. Kept so that a value

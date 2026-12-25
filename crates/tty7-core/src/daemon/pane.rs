@@ -15,6 +15,7 @@ use crate::core::clipboard::{
 };
 use crate::core::kitty_graphics::{GraphicsSniffer, Segment, Sniffed};
 use crate::core::osc::OscTokenizer;
+use crate::core::osc52::Osc52Filter;
 use crate::core::term_modes::{Query, TerminalModes};
 use crate::daemon::protocol::{
     AuthResponse, DaemonMsg, LeaseRequest, MAX_FRAME, NativeSshSpec, PaneInfo, RemoteContext,
@@ -885,6 +886,9 @@ struct PaneState {
     /// the permission in one place. `None` means "no spec of our own", which
     /// is every pane on a remote `tty7-server` — there the controlling client
     /// is the only one holding the profile's answer, so its word is taken.
+    ///
+    /// Fixed for the pane's life: with `Some(false)` the reader takes the
+    /// program's OSC 52 writes out of the output as well.
     clipboard_write_from_spec: Option<bool>,
     observers: Vec<Observer>,
     observer_seq: u64,
@@ -1626,6 +1630,31 @@ fn lift_out_of_band<'a>(
             std::borrow::Cow::Owned(pass)
         }
     }
+}
+
+/// Takes the OSC 52 writes out of one read of a pane whose host may not write
+/// the clipboard, and out of the frames [`lift_out_of_band`] made of it.
+/// Returns what goes to the replay ring.
+///
+/// After [`lift_out_of_band`], never before: what that takes out leaves the
+/// bytes on either side of it next to each other, and together they may be a
+/// write.
+fn take_out_osc52(
+    filter: &mut Osc52Filter,
+    passthrough: &[u8],
+    frames: &mut [GraphicsFrame],
+) -> Vec<u8> {
+    if frames.is_empty() {
+        return filter.feed(passthrough);
+    }
+    let mut kept = Vec::new();
+    for frame in frames {
+        if let GraphicsFrame::Output(bytes) = frame {
+            *bytes = filter.feed(bytes);
+            kept.extend_from_slice(bytes);
+        }
+    }
+    kept
 }
 
 /// A live pane, reduced to what survives an `exec` plus what has to be written
@@ -2627,6 +2656,13 @@ impl DaemonPane {
             .spawn(move || {
                 crate::core::threads::promote_to_user_interactive();
                 let mut sniffer = OscSniffer::new();
+                // On a pane without a spec the program may be one of this
+                // machine's: whether it may write the clipboard is for the
+                // window to say, which knows what machine it reached.
+                let mut osc52 = state
+                    .lock()
+                    .is_ok_and(|st| st.clipboard_write_from_spec == Some(false))
+                    .then(Osc52Filter::default);
                 let mut buf = [0u8; 65536];
 
                 let trace = std::env::var("TTY7_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -2708,7 +2744,7 @@ impl DaemonPane {
                                 .unwrap_or((None, false));
                             clipboard.set_controller(controller, allowed);
                             let mut frames: Vec<GraphicsFrame> = Vec::new();
-                            let passthrough = lift_out_of_band(
+                            let mut passthrough = lift_out_of_band(
                                 raw,
                                 clipboard,
                                 graphics,
@@ -2716,6 +2752,10 @@ impl DaemonPane {
                                 &input,
                                 &mut frames,
                             );
+                            if let Some(osc52) = &mut osc52 {
+                                passthrough =
+                                    take_out_osc52(osc52, &passthrough, &mut frames).into();
+                            }
                             let bytes: &[u8] = &passthrough;
                             // Sniff first (cheap, over the same bytes); collect any
                             // cwd/prompt change to emit while we hold the lock.
@@ -11230,6 +11270,117 @@ mod tests {
             *sink.lock().unwrap(),
             crate::core::clipboard::response(Some("nope"), "EPERM")
         );
+    }
+
+    /// What a window and an observer are sent, and what a later window would be
+    /// replayed, once the pane's program has written `reads`. The window
+    /// attached by the pane's id: it has no spec, and claims `window_says`.
+    fn read_under_spec(from_spec: Option<bool>, window_says: bool, reads: &[&[u8]]) -> [String; 3] {
+        struct Reads(VecDeque<Vec<u8>>);
+        impl Read for Reads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let next = self.0.pop_front().unwrap_or_default();
+                buf[..next.len()].copy_from_slice(&next);
+                Ok(next.len())
+            }
+        }
+
+        let state = Arc::new(Mutex::new(test_state(true)));
+        let (window_tx, window_rx) = mpsc::channel();
+        let (observer_tx, observer_rx) = mpsc::channel();
+        {
+            let mut st = state.lock().unwrap();
+            st.clipboard_write_from_spec = from_spec;
+            attach_subscriber_with_permissions(&mut st, window_tx, false, window_says, false);
+            observe_subscriber(&mut st, observer_tx, Arc::new(OutputGate::new()), false);
+        }
+        drain(&window_rx);
+        drain(&observer_rx);
+        DaemonPane::spawn_reader(
+            state.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Box::new(Reads(reads.iter().map(|read| read.to_vec()).collect())),
+            null_writer(),
+            || false,
+            ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| None),
+                cwd: Box::new(|| None),
+            },
+            Arc::new(DeathReporter::new(|| {})),
+        )
+        .join()
+        .unwrap();
+        let sent = |rx: &mpsc::Receiver<DaemonMsg>| {
+            let mut output = Vec::new();
+            for msg in drain(rx) {
+                match msg {
+                    DaemonMsg::Output(bytes) => output.extend(bytes),
+                    DaemonMsg::ClipboardWrite(_) => panic!("OSC 52 is not sent as a frame"),
+                    _ => {}
+                }
+            }
+            output.escape_ascii().to_string()
+        };
+        let replayed = state.lock().unwrap().ring.flatten();
+        [
+            sent(&window_rx),
+            sent(&observer_rx),
+            replayed.escape_ascii().to_string(),
+        ]
+    }
+
+    #[test]
+    fn an_ssh_pane_whose_host_may_not_write_the_clipboard_passes_no_osc52_on() {
+        let kept = b"a\x1b\\b\x1b]0;title\x07c".escape_ascii().to_string();
+        for selection in ["c", "p", "s", ""] {
+            let stream = format!("a\x1b]52;{selection};Y29waWVk\x07b\x1b]0;title\x07c");
+            let stream = stream.as_bytes();
+            for cut in 0..stream.len() {
+                for window_says in [false, true] {
+                    // An empty read is the end of the output.
+                    let reads = [&stream[..cut], &stream[cut..]];
+                    let reads = &reads[usize::from(cut == 0)..];
+                    let got = read_under_spec(Some(false), window_says, reads);
+                    assert_eq!(got, [&*kept; 3], "{selection:?} cut at {cut}");
+                }
+            }
+        }
+    }
+
+    /// The images are taken out of the output too, and what was on either side
+    /// of one is then next to each other.
+    #[test]
+    fn a_clipboard_write_an_image_was_put_into_is_taken_out_too() {
+        let stream = b"a\x1b]5\x1b_Ga=d,d=A\x1b\\2;c;Y29waWVk\x07b";
+        let joined = b"a\x1b]52;c;Y29waWVk\x07b".escape_ascii().to_string();
+        assert_eq!(read_under_spec(None, false, &[stream])[2], joined);
+        let kept = b"a\x1b\\b".escape_ascii().to_string();
+        assert_eq!(read_under_spec(Some(false), false, &[stream]), [&*kept; 3]);
+        let (first, rest) = stream.split_at(20);
+        assert_eq!(
+            read_under_spec(Some(false), false, &[first, rest]),
+            [&*kept; 3]
+        );
+    }
+
+    /// With the switch on, and on a pane that has none, the window's emulator is
+    /// to see the write as the program made it.
+    #[test]
+    fn osc52_is_left_in_the_output_of_every_other_pane() {
+        for (from_spec, window_says) in [(Some(true), false), (None, false), (None, true)] {
+            for selection in ["c", ""] {
+                let stream = format!("a\x1b]52;{selection};Y29waWVk\x07b\x1b]52;c;?\x1b\\c");
+                let whole = stream.as_bytes().escape_ascii().to_string();
+                let (first, rest) = stream.as_bytes().split_at(4);
+                assert_eq!(
+                    read_under_spec(from_spec, window_says, &[first, rest]),
+                    [&*whole; 3],
+                    "{from_spec:?}"
+                );
+            }
+        }
     }
 
     /// A kitty delete (`a=d`) is lifted out and forwarded as a `DeleteImage`

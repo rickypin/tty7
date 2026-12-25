@@ -532,9 +532,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsGroupConnection => "接続",
         L10nKey::SettingsGroupSession => "セッション",
         L10nKey::SettingsGroupSecurity => "セキュリティ",
-        L10nKey::SettingsRemoteClipboardWrite => "リモートのクリップボード画像",
+        L10nKey::SettingsRemoteClipboardWrite => "リモートからのクリップボード書き込み",
         L10nKey::SettingsRemoteClipboardWriteDesc => {
-            "このホストが画像をクリップボードに書き込む（OSC 5522）"
+            "このホスト上のプログラムが、このコンピューターのクリップボードをテキストや画像で書き換えられるようにします（OSC 52 と OSC 5522）。既定ではオフです。新しく開いたペインと再接続したペインに適用されます"
         }
         L10nKey::SettingsIdentityFiles => "秘密鍵ファイル",
         L10nKey::SettingsIdentityFilesDesc => "秘密鍵のパス（1 行に 1 つ。%h/%r は展開されます）",

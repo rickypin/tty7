@@ -22,6 +22,7 @@ pub mod logfile;
 pub mod machine;
 pub mod newer;
 pub mod osc;
+pub mod osc52;
 pub mod paste;
 pub mod path_spelling;
 pub mod pending_prompt;
