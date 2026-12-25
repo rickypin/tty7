@@ -412,7 +412,7 @@ running and show up as orphans in `pane ls --all`. What else leaks is an
 interrupted `tty7 run`: that pane keeps running with nothing referencing it.
 `pane ls --all` finds those.
 
-No command takes a workspace over or lets go of one, and none is needed:
+There is no command to take a workspace over or let go of one, and no need:
 `send`, `capture` and `exec` reach the panes of any workspace. `ws attach` and
 `ws detach` exit 1 and change nothing. To have an existing workspace shown, ask
 the user to open it from the switcher.
