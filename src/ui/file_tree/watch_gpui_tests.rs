@@ -230,6 +230,9 @@ fn an_answer_of_the_machine_before_is_not_one_of_this(cx: &mut TestAppContext) {
         Arc::weak_count(&watch) == waiting
     });
     assert!(tree.failing(), "the one before did not refuse");
+    // Another refusal of this one can have come in since, but not undo this.
+    let watched = (tree.app).read_with(&tree.vcx, |app, _| app.file_tree.watched.clone());
+    assert_eq!(watched, HashSet::new(), "this one has watched nothing yet");
     *now.refused.lock().unwrap() = None;
     let root = HashSet::from([tree.root.clone()]);
     tree.until("this one watches", |app, cx| {
