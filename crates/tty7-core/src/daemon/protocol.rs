@@ -690,6 +690,7 @@ pub struct NativeSshSpec {
 
     #[serde(default)]
     pub algorithms: SshAlgorithms,
+    /// Read by nothing; see `SshProfile::x11`.
     #[serde(default)]
     pub x11: bool,
 

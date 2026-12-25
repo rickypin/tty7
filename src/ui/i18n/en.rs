@@ -510,9 +510,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsFwdNeedsListen => "Needs a listen port — won't be saved.",
         L10nKey::SettingsAdvanced => "Advanced",
-        L10nKey::SettingsAdvancedSummary => {
-            "algorithms / keepalive / proxies / X11 / login scripts"
-        }
+        L10nKey::SettingsAdvancedSummary => "algorithms / keepalive / proxies / login scripts",
         L10nKey::SettingsGroupAuthentication => "Authentication",
         L10nKey::SettingsGroupProxies => "Proxies",
         L10nKey::SettingsGroupAlgorithms => "Algorithms",
@@ -575,16 +573,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsKeepaliveCountMaxDesc => "Missed keepalives before dead.",
         L10nKey::SettingsConnectTimeout => "Connect timeout (s)",
         L10nKey::SettingsConnectTimeoutDesc => "Blank = library default.",
-        L10nKey::SettingsX11Forwarding => "X11 forwarding",
-        L10nKey::SettingsX11ForwardingDesc => {
-            if cfg!(target_os = "macos") {
-                "Request X11 forwarding (needs XQuartz)."
-            } else if cfg!(target_os = "windows") {
-                "Request X11 forwarding (needs an X server running, such as VcXsrv or X410)."
-            } else {
-                "Request X11 forwarding."
-            }
-        }
         L10nKey::SettingsShellIntegration => "Shell integration",
         L10nKey::SettingsShellIntegrationDesc => {
             "Remote shell reports prompts, exit codes and directory."

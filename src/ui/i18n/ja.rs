@@ -522,7 +522,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsFwdNeedsListen => "待受ポートが必要です — 保存されません",
         L10nKey::SettingsAdvanced => "詳細設定",
         L10nKey::SettingsAdvancedSummary => {
-            "アルゴリズム / キープアライブ / プロキシ / X11 / ログインスクリプト"
+            "アルゴリズム / キープアライブ / プロキシ / ログインスクリプト"
         }
         L10nKey::SettingsGroupAuthentication => "認証",
         L10nKey::SettingsGroupProxies => "プロキシ",
@@ -586,16 +586,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsKeepaliveCountMaxDesc => "キープアライブが何回失敗すると切断扱いにするか",
         L10nKey::SettingsConnectTimeout => "接続タイムアウト（秒）",
         L10nKey::SettingsConnectTimeoutDesc => "空欄 = ライブラリのデフォルト",
-        L10nKey::SettingsX11Forwarding => "X11 転送",
-        L10nKey::SettingsX11ForwardingDesc => {
-            if cfg!(target_os = "macos") {
-                "X11 転送を要求（XQuartz が必要）"
-            } else if cfg!(target_os = "windows") {
-                "X11 転送を要求（VcXsrv や X410 などの X サーバーの起動が必要）"
-            } else {
-                "X11 転送を要求"
-            }
-        }
         L10nKey::SettingsShellIntegration => "シェル統合",
         L10nKey::SettingsShellIntegrationDesc => "プロンプト・終了コード・ディレクトリを報告",
         L10nKey::SettingsLoginScripts => "ログインスクリプト",

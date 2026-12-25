@@ -538,7 +538,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "Укажите порт прослушивания, иначе правило не сохранится."
         }
         L10nKey::SettingsAdvanced => "Дополнительно",
-        L10nKey::SettingsAdvancedSummary => "алгоритмы / keepalive / прокси / X11 / сценарии входа",
+        L10nKey::SettingsAdvancedSummary => "алгоритмы / keepalive / прокси / сценарии входа",
         L10nKey::SettingsGroupAuthentication => "Аутентификация",
         L10nKey::SettingsGroupProxies => "Прокси",
         L10nKey::SettingsGroupAlgorithms => "Алгоритмы",
@@ -616,16 +616,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsConnectTimeout => "Тайм-аут подключения (с)",
         L10nKey::SettingsConnectTimeoutDesc => {
             "Если поле пустое, используется значение библиотеки."
-        }
-        L10nKey::SettingsX11Forwarding => "Проброс X11",
-        L10nKey::SettingsX11ForwardingDesc => {
-            if cfg!(target_os = "macos") {
-                "Запрашивать проброс X11 (нужен XQuartz)."
-            } else if cfg!(target_os = "windows") {
-                "Запрашивать проброс X11 (нужен работающий X-сервер, например VcXsrv или X410)."
-            } else {
-                "Запрашивать проброс X11."
-            }
         }
         L10nKey::SettingsShellIntegration => "Интеграция оболочки",
         L10nKey::SettingsShellIntegrationDesc => {

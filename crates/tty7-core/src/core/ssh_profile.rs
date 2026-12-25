@@ -51,6 +51,8 @@ pub struct SshProfile {
     /// otherwise enough to replace data outside the terminal.
     pub remote_clipboard_write: bool,
     pub login_scripts: Vec<String>,
+    /// Read by nothing, as there is no X11 forwarding. Kept so that a value
+    /// saved by a tty7 that had the option is not lost.
     pub x11: bool,
 
     pub algorithms: Algorithms,

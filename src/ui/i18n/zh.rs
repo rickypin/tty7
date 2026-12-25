@@ -455,7 +455,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsFwdNeedsBoth => "需要监听端口和目标 host:port——不会被保存。",
         L10nKey::SettingsFwdNeedsListen => "需要监听端口——不会被保存。",
         L10nKey::SettingsAdvanced => "高级",
-        L10nKey::SettingsAdvancedSummary => "算法 / 保活 / 代理 / X11 / 登录脚本",
+        L10nKey::SettingsAdvancedSummary => "算法 / 保活 / 代理 / 登录脚本",
         L10nKey::SettingsGroupAuthentication => "认证",
         L10nKey::SettingsGroupProxies => "代理",
         L10nKey::SettingsGroupAlgorithms => "算法",
@@ -508,16 +508,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsKeepaliveCountMaxDesc => "判定断连前允许丢失的保活次数。",
         L10nKey::SettingsConnectTimeout => "连接超时（秒）",
         L10nKey::SettingsConnectTimeoutDesc => "留空 = 库默认值。",
-        L10nKey::SettingsX11Forwarding => "X11 转发",
-        L10nKey::SettingsX11ForwardingDesc => {
-            if cfg!(target_os = "macos") {
-                "请求 X11 转发（需要 XQuartz）。"
-            } else if cfg!(target_os = "windows") {
-                "请求 X11 转发（需要运行 X 服务端，如 VcXsrv 或 X410）。"
-            } else {
-                "请求 X11 转发。"
-            }
-        }
         L10nKey::SettingsShellIntegration => "Shell 集成",
         L10nKey::SettingsShellIntegrationDesc => "让远程 shell 报告提示符、退出码和工作目录。",
         L10nKey::SettingsLoginScripts => "登录脚本",

@@ -188,7 +188,7 @@ Behind **Advanced** on a profile, grouped:
 | **Authentication** | Identity files (one path per line, `%h`/`%r` expand) |
 | **Proxies** | ProxyCommand (`%h`/`%p`/`%r` substituted), SOCKS5 proxy, HTTP proxy |
 | **Algorithms** | KEX algorithms, ciphers, MACs, host-key algorithms, compression |
-| **Connection** | Keepalive interval and count, connect timeout, X11 forwarding |
+| **Connection** | Keepalive interval and count, connect timeout |
 | **Session** | Shell integration, login scripts, skip banner |
 | **Security** | Host-key verification, remote clipboard image writes |
 
@@ -340,6 +340,10 @@ nothing remembers how that one was connected.
 
 - No fallback to the system `ssh` binary
 - No `Match` or `canonicalize*` directives from `~/.ssh/config`
+- No X11 forwarding. The import names `ForwardX11 yes` among the options it did
+  not keep
+- No other agent than tty7's own: a `ForwardAgent` line with the path of a socket
+  forwards nothing, and the import names it too
 - No GSSAPI *directives* from `~/.ssh/config`. Kerberos `gssapi-with-mic` itself
   is supported — pick **GSSAPI** in a profile's Auth field — it is just not
   something the config-file resolution path reads
