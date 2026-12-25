@@ -7,6 +7,7 @@ use tokio::net::TcpStream;
 
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse};
 
+use super::agent::AgentForwarding;
 use super::broker::PromptBroker;
 use super::forward::{self, RemoteForwardTable};
 use super::known_hosts::{self, HostKeyStatus};
@@ -18,6 +19,7 @@ pub struct ClientHandler {
     pub skip_banner: bool,
     pub broker: Arc<PromptBroker>,
     pub remote_forwards: RemoteForwardTable,
+    pub agent: AgentForwarding,
     /// Why `check_server_key` refused the key (the first reason, should there be
     /// more), for the caller to put at the top of the handshake error instead
     /// of russh's `Unknown server key`.
@@ -251,6 +253,17 @@ impl russh::client::Handler for ClientHandler {
                 ),
             }
         });
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let host = format!("{}:{}", self.host, self.port);
+        self.agent.serve(host, channel, reply);
         Ok(())
     }
 }

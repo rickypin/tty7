@@ -5,6 +5,7 @@ pub mod session;
 pub mod sftp;
 pub mod workspace;
 
+mod agent;
 mod auth;
 mod connect;
 mod handler;
@@ -44,8 +45,9 @@ use crate::daemon::remote_link::{self, RemoteEntry, RemoteLink};
 use crate::daemon::router::{RouteChannel, RouteSetup};
 use crate::daemon::shell_integration::remote;
 
+use agent::AgentForwarding;
 use auth::AuthLimits;
-use forward::{OpenPane, RemoteForwardTable};
+use forward::{AgentOnLoan, OpenPane, RemoteForwardTable};
 use handler::ClientHandler;
 use session::{CommandChannel, PaneCommands, drive_channel};
 
@@ -323,10 +325,20 @@ impl SshManager {
                 conn_slot,
             )
             .await;
-        let (channel, conn) = match started {
+        let (channel, conn, agent) = match started {
             Ok(Some(shell)) => shell,
             Ok(None) => return Ok(()),
             Err(reason) => return Err((reason, data_tx)),
+        };
+        let agent = match agent {
+            Ok(agent) => agent,
+            Err(reason) => {
+                let line = format!(
+                    "\r\n\x1b[33mtty7: no SSH agent to forward to this host: {reason}\x1b[0m\r\n"
+                );
+                let _ = data_tx.send(line.into_bytes()).await;
+                None
+            }
         };
         let mut login = Vec::new();
         for line in &spec.login_script {
@@ -334,12 +346,14 @@ impl SshManager {
             login.push(b'\n');
         }
         let channel = channel.into_inner();
-        drive_channel(channel, login, data_tx, cmd_rx, conn, pane.closed()).await;
+        let closed = pane.closed();
+        drive_channel(channel, login, data_tx, cmd_rx, conn, agent, closed).await;
         Ok(())
     }
 
-    /// A shell for `pane` and the connection it is on, or `None` when the pane
-    /// is closed first.
+    /// A shell for `pane`, the connection it is on, and the agent it lends to
+    /// the host, if it is to, or why there is none. `None` when the pane is
+    /// closed first.
     #[allow(clippy::too_many_arguments)]
     async fn start_shell(
         &'static self,
@@ -350,7 +364,7 @@ impl SshManager {
         size: WinSize,
         broker: &Arc<PromptBroker>,
         conn_slot: &SharedConnection,
-    ) -> Result<Option<(CommandChannel, Arc<SshConnection>)>, String> {
+    ) -> Result<Option<StartedShell>, String> {
         broker.status(SshPhase::Connecting);
 
         let Some(dialled) = self.dial_for(pane, spec, broker).await else {
@@ -435,9 +449,19 @@ impl SshManager {
             .await
             .map_err(|e| format!("pty-req failed: {e}"))?;
 
-        if spec.agent_forward {
+        // Not asked for when there is none, as `ssh` does it: programs over
+        // there would try the agent they were promised, not other keys.
+        let agent = if !spec.agent_forward {
+            Ok(None)
+        } else if let Err(reason) = conn.agent().is_there().await {
+            Err(reason)
+        } else {
+            let Some(lent) = self.forwards.lend_agent(pane_id, conn.agent()) else {
+                return Ok(None);
+            };
             let _ = channel.agent_forward(false).await;
-        }
+            Ok(Some(lent))
+        };
 
         // Only a bootstrap can carry the start directory. A bare shell request
         // has nowhere to put it short of typing a `cd` at the prompt, which
@@ -461,7 +485,7 @@ impl SshManager {
                 .map_err(|e| format!("shell request failed: {e}"))?,
         }
 
-        Ok(Some((channel, conn)))
+        Ok(Some((channel, conn, agent)))
     }
 
     /// A connection for `pane`, or `None` when it is closed first. The dial is
@@ -806,6 +830,7 @@ impl SshManager {
                 .map(|v| Duration::from_secs(u64::from(v)))
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
             let remote_forwards = RemoteForwardTable::default();
+            let agent = AgentForwarding::new(self.auth_limits.agent_connect);
             let host_key_rejection = Arc::new(Mutex::new(None));
             let handler = ClientHandler {
                 host: spec.host.clone(),
@@ -814,6 +839,7 @@ impl SshManager {
                 skip_banner: spec.skip_banner,
                 broker: broker.clone(),
                 remote_forwards: remote_forwards.clone(),
+                agent: agent.clone(),
                 host_key_rejection: Arc::clone(&host_key_rejection),
             };
             // Set once the transport is up, so a timeout can say whether the
@@ -856,7 +882,7 @@ impl SshManager {
                 .await
                 .map_err(anyhow::Error::msg)?;
 
-            let conn = SshConnection::new(handle, key, remote_forwards);
+            let conn = SshConnection::new(handle, key, remote_forwards, agent);
             if let Some(guard) = guard.as_mut() {
                 guard.add(&conn);
             }
@@ -864,6 +890,12 @@ impl SshManager {
         })
     }
 }
+
+type StartedShell = (
+    CommandChannel,
+    Arc<SshConnection>,
+    Result<Option<AgentOnLoan<'static>>, String>,
+);
 
 /// Takes back what a dial asked when the dial ends without an answer. The
 /// question about the host key is asked by the session task russh spawned,

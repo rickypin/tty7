@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use crate::daemon::protocol::{NativeSshSpec, SshAuthMode, SshProxy};
 
+use super::agent::AgentForwarding;
 use super::broker::PromptBroker;
 use super::forward::RemoteForwardTable;
 use super::handler::ClientHandler;
@@ -316,6 +317,7 @@ impl FakeSshd {
 
         let spec = spec_for(addr.port());
         let remote_forwards = RemoteForwardTable::default();
+        let agent = AgentForwarding::new(Duration::from_secs(5));
         let handler = ClientHandler {
             host: spec.host.clone(),
             port: spec.port,
@@ -323,6 +325,7 @@ impl FakeSshd {
             skip_banner: true,
             broker: PromptBroker::new(Box::new(|_| true)),
             remote_forwards: remote_forwards.clone(),
+            agent: agent.clone(),
             host_key_rejection: Arc::new(std::sync::Mutex::new(None)),
         };
         let mut handle =
@@ -334,7 +337,8 @@ impl FakeSshd {
             .await
             .expect("auth round trip");
         assert!(auth.success(), "the fake accepts everyone");
-        let conn = SshConnection::new(handle, ConnectionKey::from_spec(&spec), remote_forwards);
+        let key = ConnectionKey::from_spec(&spec);
+        let conn = SshConnection::new(handle, key, remote_forwards, agent);
         FakeSshd {
             conn,
             counts,
@@ -542,6 +546,7 @@ impl PasswordFake {
             skip_banner: true,
             broker: PromptBroker::new(Box::new(|_| true)),
             remote_forwards: RemoteForwardTable::default(),
+            agent: AgentForwarding::new(Duration::from_secs(5)),
             host_key_rejection: Arc::new(std::sync::Mutex::new(None)),
         };
         let handle =

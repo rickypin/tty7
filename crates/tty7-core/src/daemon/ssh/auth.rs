@@ -15,6 +15,7 @@ use russh::{GssapiAuthenticator, GssapiStep};
 
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, KiPrompt, NativeSshSpec, SshAuthMode};
 
+use super::agent;
 use super::broker::PromptBroker;
 use super::handler::ClientHandler;
 
@@ -975,15 +976,7 @@ async fn try_agent(
     round: &mut KeyRound,
     limits: &AuthLimits,
 ) -> Outcome {
-    #[cfg(unix)]
-    let connecting = AgentClient::connect_env();
-    #[cfg(windows)]
-    let connecting = async {
-        let pipe = std::env::var("SSH_AUTH_SOCK")
-            .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
-        AgentClient::connect_named_pipe(&pipe).await
-    };
-    match tokio::time::timeout(limits.agent_connect, connecting).await {
+    match tokio::time::timeout(limits.agent_connect, agent::connect()).await {
         Ok(Ok(agent)) => try_agent_identities(handle, spec, agent, round, limits).await,
         Ok(Err(_)) => Outcome::Skipped,
         Err(_) => {

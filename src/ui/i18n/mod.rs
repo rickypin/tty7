@@ -530,8 +530,6 @@ l10n_keys! {
     SettingsKeepaliveCountMaxDesc,
     SettingsConnectTimeout,
     SettingsConnectTimeoutDesc,
-    SettingsX11Forwarding,
-    SettingsX11ForwardingDesc,
     SettingsShellIntegration,
     SettingsShellIntegrationDesc,
     SettingsLoginScripts,
@@ -2361,13 +2359,12 @@ mod tests {
         }
     }
 
-    /// Three settings rows talked about macOS as if it were the only platform
+    /// Two settings rows talked about macOS as if it were the only platform
     /// they were ever shown on: "(macOS)" on a blur switch Linux honors too,
-    /// "⌘C" on a shortcut that is Ctrl+Shift+C everywhere else, and XQuartz as
-    /// the only X server anyone could need. All three were wrong in all three
-    /// languages at once — each translation had faithfully carried the English
-    /// text's assumption across — which is why this walks every locale rather
-    /// than trusting en to stand for them.
+    /// and "⌘C" on a shortcut that is Ctrl+Shift+C everywhere else. Both were
+    /// wrong in all three languages at once — each translation had faithfully
+    /// carried the English text's assumption across — which is why this walks
+    /// every locale rather than trusting en to stand for them.
     #[test]
     fn wording_that_names_a_platform_names_this_one() {
         for lang in SUPPORTED_LANGUAGES {
@@ -2375,7 +2372,6 @@ mod tests {
             let code = lang.code;
 
             let copy = t(L10nKey::SettingsCopyOnSelectDesc);
-            let x11 = t(L10nKey::SettingsX11ForwardingDesc);
 
             // This row is shown on macOS and Linux alike (Windows gets the
             // backdrop picker instead), and both honor the switch, so naming
@@ -2385,10 +2381,8 @@ mod tests {
 
             if cfg!(target_os = "macos") {
                 assert!(copy.contains('⌘'), "{code} copy-on-select: {copy:?}");
-                assert!(x11.contains("XQuartz"), "{code} x11: {x11:?}");
             } else {
                 assert!(!copy.contains('⌘'), "{code} copy-on-select: {copy:?}");
-                assert!(!x11.contains("XQuartz"), "{code} x11: {x11:?}");
             }
         }
         set_locale(default_language_code());

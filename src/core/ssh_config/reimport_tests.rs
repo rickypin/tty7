@@ -85,7 +85,7 @@ fn every_option_an_import_reads_is_brought_up_to_date() {
         IdentityFile ~/.ssh/id_web\n  ProxyJump a,b\n  ForwardAgent yes\n  ConnectTimeout 15\n  \
         ServerAliveInterval 30\n  ServerAliveCountMax 4\n  Ciphers aes256-ctr\n  \
         MACs hmac-sha2-256\n  KexAlgorithms curve25519-sha256\n  HostKeyAlgorithms ssh-ed25519\n  \
-        Compression yes\n  ForwardX11 yes\n  LocalForward 8080 localhost:80\n  \
+        Compression yes\n  LocalForward 8080 localhost:80\n  \
         RemoteForward 9000 localhost:3000\n  DynamicForward 1080\n";
     const BARE: &str = "Host web\n";
     let command = BARE.to_string() + "  ProxyCommand nc %h %p\n";

@@ -204,7 +204,8 @@ pub struct ImportedProfile {
 pub struct IgnoredOption {
     /// Spelled as the file spells it. A report that says `identityagent` when
     /// the file says `IdentityAgent` sends the reader hunting for a typo that
-    /// is tty7's, not theirs.
+    /// is tty7's, not theirs. With its value when tty7 does keep others: that
+    /// `ForwardAgent` has no setting would not be true.
     pub option: String,
     pub hosts: Vec<String>,
 }
@@ -421,7 +422,6 @@ fn apply_resolved(profile: &mut ManagedProfile, alias: &str, r: ResolvedHost) ->
     profile.connect_timeout_s = r.connect_timeout;
     profile.keepalive_interval_s = r.keepalive_interval;
     profile.keepalive_count_max = r.keepalive_count_max;
-    profile.x11 = r.forward_x11.unwrap_or(false);
     profile.verify_host_keys = r.verify_host_keys;
     profile.algorithms.cipher = r.ciphers.unwrap_or_default();
     profile.algorithms.mac = r.macs.unwrap_or_default();
@@ -579,7 +579,6 @@ fn follow_file(saved: &mut ManagedProfile, file: ManagedProfile, merged: &mut Me
     );
     merged.take(&mut saved.proxy_command, file.proxy_command, "ProxyCommand");
     merged.take(&mut saved.agent_forward, file.agent_forward, "ForwardAgent");
-    merged.take(&mut saved.x11, file.x11, "ForwardX11");
     merged.take(
         &mut saved.connect_timeout_s,
         file.connect_timeout_s,
@@ -768,7 +767,6 @@ struct ResolvedHost {
     kex: Option<Vec<String>>,
     hostkey_algorithms: Option<Vec<String>>,
     compression: Option<bool>,
-    forward_x11: Option<bool>,
     verify_host_keys: Option<bool>,
     strict_seen: bool,
     forwards: Vec<ForwardRule>,
@@ -895,7 +893,7 @@ fn named_hosts(block: &HostBlock) -> impl Iterator<Item = &String> {
         .filter(|pat| concrete_host_alias(pat) && block_matches(block, pat))
 }
 
-/// Group the keywords no `SshProfile` field can hold, by keyword, over the
+/// Group the options no `SshProfile` field can hold, by keyword, over the
 /// blocks that name at least one host tty7 is actually importing.
 ///
 /// Grouping happens here rather than in `resolve_alias` because `resolve_alias`
@@ -907,7 +905,7 @@ fn named_hosts(block: &HostBlock) -> impl Iterator<Item = &String> {
 /// config's `SendEnv LANG` at the top is not something the import dropped from
 /// anyone's host; it is a line about hosts tty7 was never asked to import.
 fn ignored_options(blocks: &[HostBlock]) -> Vec<IgnoredOption> {
-    let mut by_keyword: BTreeMap<&str, IgnoredOption> = BTreeMap::new();
+    let mut by_option: BTreeMap<(&str, String), IgnoredOption> = BTreeMap::new();
     for block in blocks {
         let mut hosts: Vec<&String> = named_hosts(block).collect();
         if hosts.is_empty() {
@@ -916,23 +914,28 @@ fn ignored_options(blocks: &[HostBlock]) -> Vec<IgnoredOption> {
         hosts.sort();
         hosts.dedup();
         for opt in &block.options {
-            if option_is_supported(&opt.key) {
+            if option_is_kept(opt) {
                 continue;
             }
+            let value = match opt.key.as_str() {
+                "forwardagent" | "forwardx11" => first_word(&opt.value).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let option = format!("{} {value}", opt.spelled);
             // Keyed on the lowercased form so `IdentityAgent` under one host
             // and `identityagent` under another are one entry; the spelling
             // shown is the first one the file uses.
-            by_keyword
-                .entry(&opt.key)
+            by_option
+                .entry((&opt.key, value))
                 .or_insert_with(|| IgnoredOption {
-                    option: opt.spelled.clone(),
+                    option: option.trim_end().to_string(),
                     hosts: Vec::new(),
                 })
                 .hosts
                 .extend(hosts.iter().map(|host| (*host).clone()));
         }
     }
-    by_keyword
+    by_option
         .into_values()
         .map(|mut entry| {
             entry.hosts.sort();
@@ -942,12 +945,27 @@ fn ignored_options(blocks: &[HostBlock]) -> Vec<IgnoredOption> {
         .collect()
 }
 
+/// Whether the import loses nothing of this line, which for two keywords is up
+/// to the value.
+fn option_is_kept(opt: &ConfigOption) -> bool {
+    let value = first_word(&opt.value).unwrap_or_default();
+    match opt.key.as_str() {
+        // tty7 has no X11 forwarding, so turning it off is no loss.
+        "forwardx11" => !yes_no(&value),
+        // The rest name the socket of another agent than the one tty7 uses.
+        "forwardagent" => {
+            ["yes", "true", "no", "false"].contains(&value.to_ascii_lowercase().as_str())
+        }
+        key => option_is_supported(key),
+    }
+}
+
 /// The keywords `resolve_alias` below knows how to carry into an `SshProfile`.
 ///
 /// A list of its own rather than a second one written out inside
 /// `ignored_options`, because the report and the resolver have to answer the
 /// same question and a hand-copied pair of lists is a thing that drifts.
-/// `every_supported_keyword_is_kept` sets all twenty of these in one config and
+/// `every_supported_keyword_is_kept` sets all nineteen of these in one config and
 /// fails if any of them comes back in the report as dropped.
 fn option_is_supported(key: &str) -> bool {
     matches!(
@@ -967,7 +985,6 @@ fn option_is_supported(key: &str) -> bool {
             | "kexalgorithms"
             | "hostkeyalgorithms"
             | "compression"
-            | "forwardx11"
             | "stricthostkeychecking"
             | "localforward"
             | "remoteforward"
@@ -1045,9 +1062,6 @@ fn resolve_alias(alias: &str, blocks: &[HostBlock]) -> ResolvedHost {
                 }
                 "compression" if r.compression.is_none() => {
                     r.compression = first_word(val).map(|v| yes_no(&v));
-                }
-                "forwardx11" if r.forward_x11.is_none() => {
-                    r.forward_x11 = first_word(val).map(|v| yes_no(&v));
                 }
                 "stricthostkeychecking" if !r.strict_seen => {
                     r.strict_seen = true;
@@ -1684,7 +1698,6 @@ mod tests {
                 "  KexAlgorithms curve25519-sha256\n",
                 "  HostKeyAlgorithms ssh-ed25519\n",
                 "  Compression yes\n",
-                "  ForwardX11 yes\n",
                 "  StrictHostKeyChecking no\n",
                 "  LocalForward 8080 localhost:80\n",
                 "  RemoteForward 9000 127.0.0.1:3000\n",
@@ -1708,7 +1721,6 @@ mod tests {
         assert_eq!(p.algorithms.kex, vec!["curve25519-sha256"]);
         assert_eq!(p.algorithms.hostkey, vec!["ssh-ed25519"]);
         assert!(!p.algorithms.compression.is_empty());
-        assert!(p.x11);
         assert_eq!(p.verify_host_keys, Some(false));
         assert!(p.group.is_none());
         assert!(p.credential_ref.is_none());
@@ -1844,7 +1856,6 @@ mod tests {
                 "  KexAlgorithms curve25519-sha256\n",
                 "  HostKeyAlgorithms ssh-ed25519\n",
                 "  Compression yes\n",
-                "  ForwardX11 no\n",
                 "  StrictHostKeyChecking no\n",
                 "  LocalForward 8080 localhost:80\n",
                 "  RemoteForward 9000 127.0.0.1:3000\n",
@@ -1855,6 +1866,86 @@ mod tests {
 
         let report = import_report_from(ssh.join("config"), &root);
         assert_eq!(report.ignored, Vec::new());
+    }
+
+    /// A host saved by a tty7 that had the option keeps it, unused as it is.
+    #[test]
+    fn x11_forwarding_is_reported_as_unsupported_and_not_imported() {
+        let root = temp_root("report-x11");
+        let ssh = root.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            concat!(
+                "Host plain\n",
+                "  ForwardX11 no\n",
+                "Host graphical\n",
+                "  ForwardX11 yes\n",
+            ),
+        )
+        .unwrap();
+
+        let report = import_report_from(ssh.join("config"), &root);
+        assert_eq!(
+            report.ignored,
+            [IgnoredOption {
+                option: "ForwardX11 yes".into(),
+                hosts: vec!["graphical".into()],
+            }]
+        );
+        assert!(report.profiles.iter().all(|host| !host.profile.x11));
+
+        let mut saved = ManagedProfile::new("graphical".to_string());
+        saved.x11 = true;
+        let mut saved = vec![saved];
+        merge_imported(&mut saved, report.profiles);
+        assert!(saved.iter().any(|p| p.name == "graphical" && p.x11));
+    }
+
+    /// `ForwardAgent` can name the socket of another agent than the one tty7
+    /// signs in with. That one must not be forwarded in its place.
+    #[test]
+    fn forwarding_another_agent_is_reported_as_unsupported() {
+        let root = temp_root("report-other-agent");
+        let ssh = root.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            concat!(
+                "Host off\n",
+                "  ForwardAgent no\n",
+                "Host on\n",
+                "  ForwardAgent Yes\n",
+                "Host other\n",
+                "  ForwardAgent /run/other-agent.sock\n",
+                "Host spaces\n",
+                "  ForwardAgent = \"/run/other agent.sock\"\n",
+                "Host same\n",
+                "  ForwardAgent=/run/other-agent.sock\n",
+                "  ForwardX11 = yes\n",
+            ),
+        )
+        .unwrap();
+
+        let report = import_report_from(ssh.join("config"), &root);
+        let ignored = report.ignored.iter();
+        let ignored: Vec<_> = ignored
+            .map(|opt| (opt.option.as_str(), opt.hosts.join(" ")))
+            .collect();
+        assert_eq!(
+            ignored,
+            [
+                ("ForwardAgent /run/other agent.sock", "spaces".to_string()),
+                (
+                    "ForwardAgent /run/other-agent.sock",
+                    "other same".to_string()
+                ),
+                ("ForwardX11 yes", "same".to_string()),
+            ]
+        );
+        let forwards = report.profiles.iter().filter(|h| h.profile.agent_forward);
+        let forwards: Vec<_> = forwards.map(|h| h.profile.name.as_str()).collect();
+        assert_eq!(forwards, ["on"]);
     }
 
     #[test]
