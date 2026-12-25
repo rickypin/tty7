@@ -677,9 +677,8 @@ impl Tty7App {
                 .background_executor()
                 .spawn(async move { remote_connect::connect_blocking(&target, header, &label) })
                 .await;
-            // Retired here rather than in `finish_connect`, which bows out
-            // early whenever `connect` has moved on — a disconnect from the
-            // switcher, or entering another workspace, both of which can land
+            // Retired here rather than in `finish_connect`, which a disconnect
+            // from the switcher keeps from running, and that can land
             // mid-install. The strip reads this entry with no link state to
             // temper it, so one left behind freezes a progress bar on every
             // window pointed at this machine *and* takes away the Update
@@ -692,7 +691,7 @@ impl Tty7App {
                 return;
             }
             let _ = own_window::update(&this, cx, |this, window, cx| {
-                this.connect_came_back(host_id, result, window, cx)
+                this.finish_connect(choice, result, window, cx)
             });
         })
         .detach();
@@ -739,49 +738,40 @@ impl Tty7App {
         cx.notify();
     }
 
-    /// The window may be connecting to another machine by the time an attempt
-    /// ends, and the result says nothing about that one.
-    fn connect_came_back(
-        &mut self,
-        host: HostId,
-        result: Result<remote_connect::Connected, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.connecting_to(host) {
-            self.finish_connect(result, window, cx);
-        }
-    }
-
+    /// The connect to `choice` ends. By now the window may be connecting to
+    /// another machine, or have gone on to a workspace: the result is that of
+    /// the machine it is from all the same, and says nothing about another.
     fn finish_connect(
         &mut self,
+        choice: HostChoice,
         result: Result<remote_connect::Connected, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(choice) = self.connect.as_ref().and_then(ConnectFlow::choice).cloned() else {
-            return;
-        };
+        let host = choice.target.host_id();
         match result {
             Ok(connected) => {
                 let home = connected.home.clone();
                 let rows = connected.rows.clone();
                 self.host_snapshots.insert(
-                    choice.target.host_id(),
+                    host,
                     crate::ui::switcher::HostSnapshot {
                         target: choice.target.clone(),
                         rows: rows.clone(),
                     },
                 );
-                remote_connect::HostLinks::insert(cx, connected.host, home.clone());
+                // A reconnect, or an earlier connect, can have got there first.
+                // Its link holds the workspaces that are open here, and the
+                // machine lets go of them when it closes.
+                if !link_is_live(cx, host) {
+                    remote_connect::HostLinks::insert(cx, connected.host, home.clone());
+                }
                 // A reconnect that was already out when this connect began
                 // can have come back since and parked the machine (no server
                 // to install, a sheet nobody answered). This link is up, and
                 // the pump passes over a parked machine before it looks for
                 // one, so the park goes with it.
-                cx.default_global::<RemoteLinks>()
-                    .suspended
-                    .remove(&choice.target.host_id());
+                cx.default_global::<RemoteLinks>().suspended.remove(&host);
                 // The listing outlives the link: mirrored into the store so
                 // the switcher still knows this machine's workspaces after a
                 // restart, without a connection.
@@ -791,7 +781,10 @@ impl Tty7App {
                     .collect();
                 WorkspaceStore::sync_remote(cx, &choice.target, &listing);
                 self.prompt_remote_daemon_mismatch_later(cx);
-                self.connect = None;
+                self.connect
+                    .take_if(|c| c.choice().is_some_and(|c| c.target == choice.target));
+                // Nor does a connect to it that failed meanwhile count any more.
+                self.remote_host_errors.remove(&choice.target.to_string());
                 // A create that was waiting on this link (the switcher's form,
                 // asked of a machine that was not connected yet) can now run:
                 // the link just told us the home directory to root it at.
@@ -818,7 +811,12 @@ impl Tty7App {
                         self.pending_create = None;
                     }
                 }
-                self.connect = Some(ConnectFlow::Failed { choice, error });
+                if self.connecting_to(host) {
+                    self.connect = Some(ConnectFlow::Failed { choice, error });
+                } else if !link_is_live(cx, host) {
+                    let key = choice.target.to_string();
+                    self.remote_host_errors.insert(key, error);
+                }
             }
         }
         cx.notify();
@@ -3831,14 +3829,15 @@ mod tests {
             app.connect = Some(ConnectFlow::Connecting {
                 choice: choice.clone(),
             });
-            app.finish_connect(Err(a_dialect_refusal()), window, cx);
+            app.finish_connect(choice.clone(), Err(a_dialect_refusal()), window, cx);
         });
 
         // The server over there was updated and the machine finally connected —
         // whether over `server_replaced`'s kick or the band's own retry, it
         // ends in the same place.
         app.update_in(&mut vcx, |app, window, cx| {
-            app.finish_connect(Ok(fake_connected("tty7-test-refused-box")), window, cx);
+            let connected = fake_connected("tty7-test-refused-box");
+            app.finish_connect(choice.clone(), Ok(connected), window, cx);
         });
 
         app.update(cx, |app, cx| {
@@ -3876,7 +3875,7 @@ mod tests {
             app.connect = Some(ConnectFlow::Connecting {
                 choice: choice.clone(),
             });
-            app.finish_connect(Err(a_dialect_refusal()), window, cx);
+            app.finish_connect(choice.clone(), Err(a_dialect_refusal()), window, cx);
         });
 
         app.update(cx, |app, cx| {
@@ -6188,11 +6187,15 @@ mod tests {
             let (window, app) = consent_window(cx, None);
             connect(&app, "second-box", cx);
             let came_back = |name: &str, cx: &mut TestAppContext| {
-                let host = resolvable_machine(name).0;
+                let choice = HostChoice {
+                    target: resolvable_machine(name).1,
+                    label: name.into(),
+                    detail: String::new(),
+                };
                 window
                     .update(cx, |_, window, cx| {
                         app.update(cx, |app, cx| {
-                            app.connect_came_back(host, Err("declined".into()), window, cx);
+                            app.finish_connect(choice, Err("declined".into()), window, cx);
                             matches!(app.connect, Some(ConnectFlow::Failed { .. }))
                         })
                     })
