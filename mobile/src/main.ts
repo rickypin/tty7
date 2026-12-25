@@ -918,7 +918,9 @@ function addKeySheet(add: (k: Key) => void) {
  * list with nothing to say which one works. */
 async function replaceOlderPairings(host: Host) {
   if (!host.machine) return;
-  const older = (await api.hosts()).filter((h) => h.id !== host.id && h.machine === host.machine);
+  // This one is paired, whether or not the others can be told.
+  const all = await api.hosts().catch(() => [] as Host[]);
+  const older = all.filter((h) => h.id !== host.id && h.machine === host.machine);
   if (older.length === 0) return;
   const names = [...new Set(older.map((h) => `“${h.name}”`))].join(" and ");
   const replace = await confirmSheet(
@@ -1326,7 +1328,13 @@ function hostScreen(host: Host, direction: "push" | "pop" = "pop") {
               "Forget",
             )
           ) {
-            await api.forget(host.id);
+            try {
+              await api.forget(host.id);
+            } catch (e) {
+              const body = [sentence(errorText(e))];
+              notice.replaceChildren(noticeCard({ title: "Couldn't forget this machine", body }));
+              return;
+            }
             trees.delete(host.id);
             hostsScreen();
           }
@@ -4656,22 +4664,17 @@ const takeLink = () =>
 const listening = listen("opened-link", () => started && void takeLink()).catch(() => {});
 
 // Back where it was left: the machine last open, unless it was left for the
-// list of machines; or pairing, when that is what opened the app.
+// list of machines; or pairing, when that is what opened the app. A list that
+// cannot be read must not lose the link; its screen says what is wrong.
 void listening.then(() =>
-  Promise.all([api.hosts(), api.openedLink().catch(() => null)]).then(
-    ([hosts, code]) => {
-      const last = hosts.find((host) => host.id === remembered("last.host"));
-      if (code) {
-        hostsScreen("push");
-        pairScreen(code);
-      } else if (last) hostScreen(last, "push");
-      else hostsScreen("push");
-      started = true;
-      void takeLink();
-    },
-    () => {
+  Promise.all([api.hosts().catch(() => [] as Host[]), api.openedLink().catch(() => null)]).then(([hosts, code]) => {
+    const last = hosts.find((host) => host.id === remembered("last.host"));
+    if (code) {
       hostsScreen("push");
-      started = true;
-    },
-  ),
+      pairScreen(code);
+    } else if (last) hostScreen(last, "push");
+    else hostsScreen("push");
+    started = true;
+    void takeLink();
+  }),
 );

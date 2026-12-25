@@ -67,29 +67,26 @@ impl Store {
     /// Adds `host`, or puts it in the place of the one with its id.
     pub fn add(&self, host: Host) -> anyhow::Result<()> {
         let _turn = self.changing.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hosts = match self.read_hosts()? {
-            Kept::Nothing => Vec::new(),
-            Kept::Good(hosts) => hosts,
-            Kept::Damaged => {
-                put_aside(&self.hosts_path())?;
-                Vec::new()
-            }
+        let (mut hosts, damaged) = match self.read_hosts()? {
+            Kept::Nothing => (Vec::new(), false),
+            Kept::Good(hosts) => (hosts, false),
+            Kept::Damaged => (Vec::new(), true),
         };
         hosts.retain(|h| h.id != host.id);
         hosts.push(host);
-        self.save(&hosts)
+        self.save(&hosts, damaged)
     }
 
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
         let _turn = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosts = self.hosts()?;
         hosts.retain(|h| h.id != id);
-        self.save(&hosts)
+        self.save(&hosts, false)
     }
 
-    fn save(&self, hosts: &[Host]) -> anyhow::Result<()> {
-        replace(&self.hosts_path(), &serde_json::to_vec_pretty(hosts)?)
-            .context("could not save the paired machines")
+    fn save(&self, hosts: &[Host], damaged: bool) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(hosts)?;
+        replace(&self.hosts_path(), &bytes, damaged).context("could not save the paired machines")
     }
 
     /// The phone's identity, made the first time it is asked for. Kept in the
@@ -101,14 +98,15 @@ impl Store {
     pub fn key(&self, to_pair: bool) -> anyhow::Result<SecretKey> {
         let path = self.key_path();
         let read = |bytes: &[u8]| Some(SecretKey::from_bytes(bytes.try_into().ok()?));
-        match kept(&path, read).context("could not read this phone's pairing key")? {
+        let damaged = match kept(&path, read).context("could not read this phone's pairing key")? {
             Kept::Good(key) => return Ok(key),
-            Kept::Nothing => {}
-            Kept::Damaged if to_pair => put_aside(&path)?,
+            Kept::Nothing => false,
+            Kept::Damaged if to_pair => true,
             Kept::Damaged => anyhow::bail!("this phone's pairing key is damaged — pair again"),
-        }
+        };
         let key = SecretKey::generate();
-        replace(&path, &key.to_bytes()).context("could not save this phone's pairing key")?;
+        replace(&path, &key.to_bytes(), damaged)
+            .context("could not save this phone's pairing key")?;
         Ok(key)
     }
 }
@@ -122,8 +120,9 @@ fn kept<T>(path: &Path, read: impl FnOnce(&[u8]) -> Option<T>) -> std::io::Resul
 }
 
 /// Written whole beside `path` and on the disk before it takes its place, so
-/// that an app killed halfway leaves the old one.
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// that an app killed halfway leaves the old one. A `damaged` one is put aside,
+/// once there is something to take its place.
+fn replace(path: &Path, bytes: &[u8], damaged: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -132,17 +131,23 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    if damaged {
+        put_aside(path)?;
+    }
     std::fs::rename(tmp, path)
 }
 
-/// Renames `path` to a name that is free, next to it.
-fn put_aside(path: &Path) -> anyhow::Result<()> {
+/// Renames `path` to a name next to it that is known to be free.
+fn put_aside(path: &Path) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let aside = (1..)
-        .map(|n| path.with_file_name(format!("{name}.damaged-{n}")))
-        .find(|aside| !aside.exists())
-        .expect("there is a number not taken");
-    std::fs::rename(path, aside).with_context(|| format!("could not put {name} aside"))
+    let mut n = 1;
+    loop {
+        let aside = path.with_file_name(format!("{name}.damaged-{n}"));
+        if !aside.try_exists()? {
+            return std::fs::rename(path, aside);
+        }
+        n += 1;
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +271,36 @@ mod tests {
         assert_eq!(dir.read("phone.key"), key.to_bytes());
         assert_eq!(dir.read("phone.key.damaged-1"), b"short");
         assert_eq!(store.key(false).unwrap().to_bytes(), key.to_bytes());
+    }
+
+    /// As with a full disk.
+    #[test]
+    fn what_is_damaged_stays_while_nothing_can_take_its_place() {
+        let dir = Dir::new("unwritable");
+        let store = dir.store();
+        dir.write("hosts.json", b"[{");
+        dir.write("phone.key", b"short");
+        std::fs::create_dir(dir.0.join("hosts.tmp")).unwrap();
+        std::fs::create_dir(dir.0.join("phone.tmp")).unwrap();
+        assert!(store.add(host("a", "studio")).is_err());
+        assert!(store.key(true).is_err());
+        assert_eq!(dir.read("hosts.json"), b"[{");
+        assert_eq!(dir.read("phone.key"), b"short");
+    }
+
+    /// A link that leads to itself is there, but asking what it leads to is
+    /// an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_looked_at_is_not_written_over() {
+        let dir = Dir::new("aside-unknown");
+        let store = dir.store();
+        dir.write("hosts.json", b"[{");
+        let aside = dir.0.join("hosts.json.damaged-1");
+        std::os::unix::fs::symlink(&aside, &aside).unwrap();
+        assert!(store.add(host("a", "studio")).is_err());
+        assert!(aside.is_symlink());
+        assert_eq!(dir.read("hosts.json"), b"[{");
     }
 
     /// As when the app is killed while it writes: what it wrote so far is
