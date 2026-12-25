@@ -2274,7 +2274,7 @@ fn finish_reclaim(cx: &mut gpui::App, host: HostId, workspace: WorkspaceId, outc
 /// anything the supervisor knows. A link the supervisor brought up on its own
 /// therefore leaves the last failure on screen forever, because the window that
 /// recorded it never hears that the machine came back.
-fn clear_window_failures_for(cx: &mut gpui::App, target: &RemoteTarget) {
+pub(crate) fn clear_window_failures_for(cx: &mut gpui::App, target: &RemoteTarget) {
     let host = target.host_id();
     for (_, app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
         let Some(app) = app.upgrade() else {

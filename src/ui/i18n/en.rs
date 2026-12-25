@@ -1740,6 +1740,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteActionConnect => "Connect",
         L10nKey::RemoteActionRetry => "Retry",
         L10nKey::RemoteActionRemoveEntry => "Remove entry",
+        L10nKey::RemoteEntryStillOpen => {
+            "An entry stays for as long as a window shows its workspace. Switch that window to another workspace or close it, then remove the entry."
+        }
         L10nKey::RemoteNoConnectionDetails => {
             "This window is a workspace on {machine}, but tty7 has no connection details for it — check its SSH profile or ~/.ssh/config entry still exists."
         }

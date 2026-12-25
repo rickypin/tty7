@@ -7,7 +7,7 @@ use gpui_component::{Root, TitleBar};
 use tty7_core::daemon::control::{ControlClient, ControlRequest, ReplyOk};
 
 use crate::core::config::{Config, StartupMode};
-use crate::core::session::{RemoteRef, WorkspaceId, WorkspaceStore};
+use crate::core::session::{HostId, RemoteRef, WorkspaceId, WorkspaceStore};
 use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
@@ -1154,15 +1154,27 @@ pub fn delete_workspace(cx: &mut App, workspace: WorkspaceId) {
 fn scrub_host_snapshots(cx: &mut App, remote: &crate::core::session::RemoteRef) {
     let host = remote.host_id();
     let machine_ws = remote.workspace;
+    in_every_window(cx, |app| {
+        if let Some(snapshot) = app.host_snapshots.get_mut(&host) {
+            snapshot.rows.retain(|row| row.id != machine_ws);
+        }
+    });
+}
+
+/// Drops what `host` said it has from every window, for a machine that there is
+/// no route to any more. The next connect to it brings a new listing.
+pub(crate) fn forget_listing(cx: &mut App, host: HostId) {
+    in_every_window(cx, |app| drop(app.host_snapshots.remove(&host)));
+}
+
+fn in_every_window(cx: &mut App, change: impl Fn(&mut Tty7App)) {
     for (_, app) in WindowRegistry::open_windows(cx) {
         let Some(app) = app.upgrade() else {
             continue;
         };
         app.update(cx, |app, cx| {
-            if let Some(snapshot) = app.host_snapshots.get_mut(&host) {
-                snapshot.rows.retain(|row| row.id != machine_ws);
-                cx.notify();
-            }
+            change(app);
+            cx.notify();
         });
     }
 }
@@ -1179,6 +1191,19 @@ pub fn forget_workspace(cx: &mut App, workspace: WorkspaceId) {
     refresh_menu(cx);
 }
 
+/// [`forget_workspace`] for each of `entries` but those whose window is still
+/// on screen, and whether that was all of them. [`cascade_for_profile`] says
+/// what would become of such a window.
+pub fn forget_unshown(cx: &mut App, entries: &[WorkspaceId]) -> bool {
+    let (shown, unshown): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .partition(|ws| WindowRegistry::app_for(cx, **ws).is_some());
+    for ws in unshown {
+        forget_workspace(cx, ws);
+    }
+    shown.is_empty()
+}
+
 /// The local entries routing through a profile, minus the ones a profile
 /// deletion must not touch (#485): an entry with a live or in-flight link
 /// keeps its bookmark — the link holds an authenticated connection rather
@@ -1189,7 +1214,7 @@ pub fn forget_workspace(cx: &mut App, workspace: WorkspaceId) {
 /// the store has forgotten reads as local — its next tab would open a
 /// local shell on what the user still sees as a remote box. Whatever
 /// survives the deletion falls into the parked state instead, which is
-/// where the entry can be dismissed deliberately.
+/// where the entry can be dismissed deliberately, once no window shows it.
 pub fn cascade_for_profile(cx: &mut App, profile: uuid::Uuid) -> Vec<WorkspaceId> {
     WorkspaceStore::all(cx)
         .workspaces_via_profile(profile)

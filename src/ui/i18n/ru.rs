@@ -1988,6 +1988,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteActionConnect => "Подключиться",
         L10nKey::RemoteActionRetry => "Повторить",
         L10nKey::RemoteActionRemoveEntry => "Удалить запись",
+        L10nKey::RemoteEntryStillOpen => {
+            "Запись нельзя удалить, пока её рабочая область открыта в окне. Переключите это окно на другую рабочую область или закройте его, а затем удалите запись."
+        }
         L10nKey::RemoteNoConnectionDetails => {
             "Окно показывает рабочую область на {machine}, но у tty7 нет данных для подключения. Проверьте, что её профиль SSH или запись в ~/.ssh/config ещё существует."
         }

@@ -1617,6 +1617,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteActionConnect => "连接",
         L10nKey::RemoteActionRetry => "重试",
         L10nKey::RemoteActionRemoveEntry => "移除条目",
+        L10nKey::RemoteEntryStillOpen => {
+            "工作区还在窗口里开着时，它的条目不会移除。先把那个窗口切到别的工作区或关掉，再移除条目。"
+        }
         L10nKey::RemoteNoConnectionDetails => {
             "此窗口是 {machine} 上的工作区，但 tty7 没有它的连接信息了——检查其 SSH 配置或 ~/.ssh/config 条目是否还在。"
         }

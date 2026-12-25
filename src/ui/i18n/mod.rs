@@ -1476,6 +1476,7 @@ l10n_keys! {
     RemoteActionConnect,
     RemoteActionRetry,
     RemoteActionRemoveEntry,
+    RemoteEntryStillOpen,
     RemoteNoConnectionDetails,
     RemoteThisComputer,
     RemoteProfileGone,
