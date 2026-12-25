@@ -10,7 +10,7 @@ use gpui::{
 use gpui_component::button::Button;
 use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::TextViewState;
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -28,6 +28,7 @@ use crate::ui::own_window;
 mod gutter;
 mod nav;
 pub(crate) mod outline;
+mod preview;
 mod problems;
 #[cfg(test)]
 mod saved_state_tests;
@@ -153,12 +154,14 @@ pub(crate) struct OpenFile {
     /// The rendered Markdown, made the first time the file is previewed and
     /// kept while it is open. Holding it here, rather than handing the text to
     /// a fresh `TextView` on every frame, is what keeps a long file usable:
-    /// the text is copied in only when it changes, and the view draws as a
-    /// list — just the blocks on screen — instead of laying out the whole
-    /// document every time anything in the window repaints. Its list is also
-    /// the pane's scroll, per file, so switching away and back lands where
-    /// you were reading.
+    /// the text is copied in only when it changes, and the view can draw as a
+    /// list — see [`preview`].
     preview_doc: Option<Entity<TextViewState>>,
+    /// The rendered-Markdown pane's own scroll while it is not drawn as a list.
+    /// Per file, so switching away and back lands where you were reading — and
+    /// so the pane can carry the scrollbar every other scrolling surface in
+    /// tty7 has. The editor itself gets one from `Input`.
+    preview_scroll: gpui::ScrollHandle,
     /// Git change markers — see `gutter`.
     gutter: gutter::BufferGutter,
     _sub: Subscription,
@@ -1489,6 +1492,7 @@ impl Tty7App {
             preview,
             wrap,
             preview_doc: None,
+            preview_scroll: gpui::ScrollHandle::new(),
             gutter: git_gutter,
             _sub: sub,
             _observe: observe,
@@ -3644,27 +3648,16 @@ impl Tty7App {
             Some(OpenFile {
                 preview: true,
                 preview_doc: Some(doc),
+                preview_scroll,
+                input,
                 ..
-            }) => {
-                // `scrollable` is what makes it a list: only the blocks in
-                // view are laid out, and it carries its own scrollbar — the
-                // same one as every other list. It needs a definite height to
-                // fill, which the column gives it.
-                v_flex()
-                    .id(("editor-md-preview", slot))
-                    .size_full()
-                    .child(
-                        TextView::new(doc)
-                            .scrollable(true)
-                            // Read-only, but still text: a reader has to be
-                            // able to pick out a line and copy it.
-                            .selectable(true)
-                            .style(crate::ui::theme::markdown_style(cx))
-                            .px_4()
-                            .py_3(),
-                    )
-                    .into_any_element()
+            }) => preview::MarkdownPreview {
+                doc: doc.clone(),
+                scroll: preview_scroll.clone(),
+                as_list: input.read(cx).text().len() > preview::LIST_FROM,
+                slot,
             }
+            .into_any_element(),
             Some(f) => {
                 let input = f.input.clone();
                 let id = f.id();
@@ -5518,7 +5511,11 @@ mod markdown_preview_gpui_tests {
         out
     }
 
-    fn open_md(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, text: String) -> BufferId {
+    pub(super) fn open_md(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        text: String,
+    ) -> BufferId {
         app.update_in(vcx, |app, window, cx| {
             let host = app.active_host(cx).expect("a host");
             let tab = app.tabs[app.active].tree_id.get();
