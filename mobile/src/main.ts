@@ -613,6 +613,18 @@ function hostsScreen(direction: "push" | "pop" = "pop") {
       // A few machines are found by eye; the search comes with more.
       dock.querySelector<HTMLElement>(".search")!.hidden = hosts.length < 6;
       render();
+    }, (e) => {
+      // Not an empty list: the machines may still be there, for another try.
+      body.replaceChildren(
+        h(
+          "div",
+          { class: "empty" },
+          h("h2", { class: "empty-title" }, "Your machines can't be shown"),
+          h("p", { class: "empty-body" }, sentence(errorText(e))),
+          h("button", { class: "button primary", onclick: () => hostsScreen() }, "Try again"),
+          h("button", { class: "button tinted", onclick: () => pairScreen() }, "Pair a machine"),
+        ),
+      );
     });
     return view;
   });

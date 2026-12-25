@@ -957,6 +957,9 @@ code {
   color: var(--ink-2);
   text-wrap: pretty;
 }
+.empty .button + .button {
+  margin-top: 12px;
+}
 
 /* ------------------------------------------------------------------------ */
 /* Buttons */

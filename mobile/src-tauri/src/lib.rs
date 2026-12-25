@@ -7,13 +7,14 @@
 //! on the far side, handed to xterm.js as-is — batched so a flood of output
 //! costs a few dozen bridge crossings a second rather than one per chunk.
 
+mod store;
+
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use iroh::{Endpoint, SecretKey};
+use iroh::Endpoint;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, State};
@@ -32,7 +33,7 @@ const OUTPUT_BATCH_MAX: usize = 256 * 1024;
 const LINK_REPORT: Duration = Duration::from_secs(2);
 
 struct AppState {
-    dir: PathBuf,
+    store: store::Store,
     endpoint: OnceCell<Endpoint>,
     sessions: Mutex<HashMap<String, Session>>,
     /// The refresh half of each open watch, by watch id, with its host id.
@@ -104,36 +105,19 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl AppState {
-    async fn endpoint(&self) -> anyhow::Result<&Endpoint> {
+    /// `to_pair`: a new key may take the place of a damaged one.
+    async fn endpoint(&self, to_pair: bool) -> anyhow::Result<&Endpoint> {
         self.endpoint
             .get_or_try_init(|| async {
-                let key = load_or_create_key(&self.dir.join("phone.key"))?;
+                let key = self.store.key(to_pair)?;
                 tty7_mobile_client::bind(key).await
             })
             .await
     }
 
-    fn hosts_path(&self) -> PathBuf {
-        self.dir.join("hosts.json")
-    }
-
-    fn load_hosts(&self) -> Vec<Host> {
-        std::fs::read(self.hosts_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_hosts(&self, hosts: &[Host]) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let tmp = self.hosts_path().with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(hosts)?)?;
-        std::fs::rename(tmp, self.hosts_path())?;
-        Ok(())
-    }
-
     fn host(&self, id: &str) -> CmdResult<Host> {
-        self.load_hosts()
+        let hosts = self.store.hosts().map_err(err)?;
+        hosts
             .into_iter()
             .find(|h| h.id == id)
             .ok_or_else(|| "that machine is not paired".to_string())
@@ -151,13 +135,13 @@ impl AppState {
             return Ok(s.clone());
         }
         let host = self.host(host_id)?;
-        let endpoint = self.endpoint().await.map_err(err)?;
+        let endpoint = self.endpoint(false).await.map_err(err)?;
         let session = Session::connect(endpoint, &host).await.map_err(err)?;
         let mut sessions = self.sessions.lock().await;
         // Forgotten while dialing: the session is not wanted.
-        if self.host(host_id).is_err() {
+        if let Err(e) = self.host(host_id) {
             session.close();
-            return Err("that machine is not paired".into());
+            return Err(e);
         }
         // Another call dialed it first: keep that one.
         if let Some(s) = sessions.get(host_id)
@@ -171,26 +155,9 @@ impl AppState {
     }
 }
 
-/// The phone's identity. Kept in the app's private data directory; moving it
-/// to the Keychain / Keystore is a follow-up.
-fn load_or_create_key(path: &std::path::Path) -> anyhow::Result<SecretKey> {
-    if let Ok(bytes) = std::fs::read(path) {
-        let bytes: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("this phone's pairing key is damaged — pair again"))?;
-        return Ok(SecretKey::from_bytes(&bytes));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())?;
-    Ok(key)
-}
-
 #[tauri::command]
-fn hosts(state: State<'_, Arc<AppState>>) -> Vec<Host> {
-    state.load_hosts()
+fn hosts(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<Host>> {
+    state.store.hosts().map_err(err)
 }
 
 #[tauri::command]
@@ -199,23 +166,20 @@ async fn pair(
     code: String,
     device_name: String,
 ) -> CmdResult<Host> {
-    let endpoint = state.endpoint().await.map_err(err)?;
+    // Before the code is spent: it works only once.
+    state.store.can_add().map_err(err)?;
+    let endpoint = state.endpoint(true).await.map_err(err)?;
     let host = tty7_mobile_client::pair(endpoint, &code, &device_name)
         .await
         .map_err(err)?;
-    let mut hosts = state.load_hosts();
-    hosts.retain(|h| h.id != host.id);
-    hosts.push(host.clone());
-    state.save_hosts(&hosts).map_err(err)?;
+    state.store.add(host.clone()).map_err(err)?;
     Ok(host)
 }
 
 #[tauri::command]
 async fn forget(state: State<'_, Arc<AppState>>, host_id: String) -> CmdResult<()> {
     // Off the list first, so a dial still under way finds it gone.
-    let mut hosts = state.load_hosts();
-    hosts.retain(|h| h.id != host_id);
-    state.save_hosts(&hosts).map_err(err)?;
+    state.store.remove(&host_id).map_err(err)?;
     if let Some(s) = state.sessions.lock().await.remove(&host_id) {
         s.close();
     }
@@ -657,7 +621,7 @@ pub fn run() {
             background_grace();
             let dir = app.path().app_data_dir()?;
             app.manage(Arc::new(AppState {
-                dir,
+                store: store::Store::new(dir),
                 endpoint: OnceCell::new(),
                 sessions: Mutex::new(HashMap::new()),
                 controls: Mutex::new(HashMap::new()),
