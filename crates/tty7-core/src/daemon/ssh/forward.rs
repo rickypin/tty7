@@ -990,13 +990,15 @@ impl SshForwardRegistry {
             return Ok(self.list_owned(owner, view_pane));
         }
 
+        // Before the rule is looked up: a workspace that is closed after that
+        // and used again is not the one the rule was of.
+        let open = self.until_closed(owner);
         let Some((rule, auto)) = self.enable_plan(owner, forward_id)? else {
             return Ok(self.list_owned(owner, view_pane));
         };
         let Some(conn) = conn else {
             return Err("the SSH connection is gone — reconnect and try again".to_string());
         };
-        let open = self.until_closed(owner);
         let (bound, status, cancel) = self.start(&conn, &rule, auto, &open).await;
         if let Some(e) = bind_error(&status) {
             Self::cancel(cancel).await;

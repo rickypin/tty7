@@ -223,13 +223,16 @@ fn a_socks_client_has_only_so_long_to_say_where_to() {
             let mut line = connect_to(up.bind_port).await;
             let mut both = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
             both.extend(echo.port.to_be_bytes());
-            line.write_all(&both).await.unwrap();
+            let _ = line.write_all(&both).await;
             // A busy machine can be too slow for even that.
-            if line.read_exact(&mut [0u8; 2]).await.is_ok() {
-                break line;
+            if line.read_exact(&mut [0u8; 2]).await.is_err() {
+                continue;
+            }
+            tokio::select! {
+                () = until("the server is asked", || host.seen.count("tunnel") == 1) => break line,
+                _ = line.read_u8() => {}
             }
         };
-        until("the server is asked", || host.seen.count("tunnel") == 1).await;
         tokio::time::sleep(SOON * 2).await;
         host.seen.release();
         let mut reply = [0u8; 10];
@@ -599,15 +602,25 @@ fn a_connection_that_is_over_leaves_nothing_behind() {
         for kind in [Local, Dynamic, Remote] {
             forwards.push(establish(mgr, 1, &conn, &echo.by(kind, 4022)).await);
         }
-        let held = || (mgr.forwards.waiting_for(1), Arc::strong_count(&conn));
-        let before = held();
-        for _ in 0..20 {
+        let waiting = mgr.forwards.waiting_for(1);
+        let only_forwards_wait = || mgr.forwards.waiting_for(1) == waiting;
+        let mut held = 0;
+        for round in 0..20 {
             for up in &forwards {
                 answers(&mut enter(&host, &echo, up).await).await;
             }
+            if round == 0 {
+                // A forward takes some of what it holds once its task runs,
+                // which it does by now.
+                until("the first are let go", only_forwards_wait).await;
+                held = Arc::strong_count(&conn);
+            }
         }
         assert_eq!(echo.came(), 60);
-        until("they are all let go", || held() == before).await;
+        until("they are all let go", || {
+            only_forwards_wait() && Arc::strong_count(&conn) <= held
+        })
+        .await;
         mgr.close_pane(1);
     });
 }
