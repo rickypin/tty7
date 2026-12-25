@@ -396,6 +396,25 @@ fn a_mostly_lf_file_is_clean_again_once_an_edit_is_undone(cx: &mut TestAppContex
     assert!(!file.dirty());
 }
 
+/// The component keeps what was undone, and used to put it back at its old
+/// offsets in a text that had been edited since.
+#[gpui::test]
+fn nothing_undone_before_an_edit_is_redone_after_it(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.paste("zero\n");
+    file.act(&Undo);
+    file.act(&SelectAll);
+    file.paste("other\n");
+    file.act(&Redo);
+    assert_eq!(file.text(), "other\n");
+
+    // The edit itself is undone and redone as ever.
+    file.act(&Undo);
+    assert_eq!(file.text(), "one\n");
+    file.act(&Redo);
+    assert_eq!(file.text(), "other\n");
+}
+
 /// The same lines with other line breaks are not an edit: a save would write
 /// what is on disk already.
 #[gpui::test]
