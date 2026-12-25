@@ -8138,7 +8138,7 @@ impl TerminalView {
             // Nothing answered. Hand back what the token *said* so a click can
             // say so out loud instead of looking broken.
             None => match files
-                .then(|| super::search::unresolved_candidate(&candidates, roots.style))
+                .then(|| super::search::unresolved_candidate(&text, &candidates, roots.style))
                 .flatten()
             {
                 Some(candidate) => {

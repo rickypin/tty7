@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use smol::channel::Receiver;
 use tty7_core::host::local::LocalHost;
-use tty7_core::host::{Host, SharedHost};
+use tty7_core::host::{Entry, Host, SharedHost};
 
 use super::local_fs;
 use super::search::{FileCandidate, LinkRoots, PathStyle};
@@ -82,7 +82,7 @@ pub(super) trait HuntFs {
     fn repo_root(&mut self, dir: &Path) -> Result<Option<PathBuf>, Stop>;
     /// `Some(is_dir)` when something exists at `path`, which is under `base`.
     fn kind(&mut self, base: &Path, path: &Path) -> Result<Option<bool>, Stop>;
-    /// Names of the visible directories directly inside `dir`.
+    /// Names of the visible directories directly inside `dir`, links left out.
     fn child_dirs(&mut self, dir: &Path) -> Result<Vec<String>, Stop>;
     /// Adds to `finds` whatever under `root` ends in the path `hunt` is for.
     /// What the `.gitignore` files from `rules` on down leave out is not
@@ -164,9 +164,10 @@ impl LinkHunt {
     /// A hunt for `candidate`, or `None` for a token not worth one.
     ///
     /// Only a relative path with at least one directory in it qualifies. A
-    /// rooted path was never measured from anywhere, a `..` climbs out of
-    /// whatever base it is matched against, and a bare file name found by
-    /// searching would be a guess among every file that shares it.
+    /// rooted path was never measured from anywhere, nor was one that starts at
+    /// the top of the pane's drive on Windows; a `..` climbs out of whatever
+    /// base it is matched against, and a bare file name found by searching
+    /// would be a guess among every file that shares it.
     pub fn new(
         candidate: &FileCandidate,
         roots: &LinkRoots,
@@ -174,7 +175,10 @@ impl LinkHunt {
     ) -> Option<Self> {
         let style = roots.style;
         let cwd = roots.cwd()?.to_path_buf();
-        if candidate.is_rooted(style) || !candidate.looks_like_a_path(style) {
+        if candidate.is_rooted(style)
+            || candidate.path.starts_with(|c| is_sep(style, c))
+            || !candidate.looks_like_a_path(style)
+        {
             return None;
         }
         let parts: Vec<String> = split(style, &candidate.path)
@@ -279,15 +283,16 @@ impl LinkHunt {
             finds.add(self.at(base, fs)?, fs)?;
         }
         if let Some(parent) = above.first() {
-            let beside = fs.child_dirs(parent)?;
+            let names = fs.child_dirs(parent)?;
+            let beside: Vec<PathBuf> = (names.iter())
+                .map(|name| self.style.join(parent, name))
+                .filter(|dir| dir != tree)
+                .collect();
             if beside.len() > MAX_SIBLINGS {
                 return Err(Stop::Unfinished);
             }
-            for name in beside {
-                let base = self.style.join(parent, &name);
-                if base != tree {
-                    finds.add(self.at(&base, fs)?, fs)?;
-                }
+            for base in &beside {
+                finds.add(self.at(base, fs)?, fs)?;
             }
         }
         Ok(finds.0)
@@ -383,12 +388,6 @@ pub(super) fn start(hunt: LinkHunt, host: SharedHost, until: Instant) -> Receive
     let (to, from) = smol::channel::bounded(1);
     let wanted = to.clone();
     let asked = local_fs::ask(&local_fs::HUNTS, to.clone(), move || {
-        // The one the app shares keeps the ignore rules of every directory it
-        // has listed, and would hold on to those of the whole repository.
-        let host = match host.id().is_local() {
-            true => LocalHost::new(),
-            false => host,
-        };
         let over = || Instant::now() >= until || wanted.is_closed();
         hunt.run(&mut HostHuntFs::new(&*host, &over))
     });
@@ -401,6 +400,10 @@ pub(super) fn start(hunt: LinkHunt, host: SharedHost, until: Instant) -> Receive
 /// [`HuntFs`] answered by the pane's host.
 struct HostHuntFs<'a> {
     host: &'a dyn Host,
+    /// This machine, if that is the host. Not the one the app shares: that
+    /// keeps the ignore rules of every directory it has listed, and would hold
+    /// on to those of the whole repository.
+    here: Option<LocalHost>,
     /// Whether to look no further.
     over: &'a dyn Fn() -> bool,
     /// The directories listed on this machine: the pane's own is in its
@@ -412,16 +415,17 @@ impl<'a> HostHuntFs<'a> {
     fn new(host: &'a dyn Host, over: &'a dyn Fn() -> bool) -> Self {
         Self {
             host,
+            here: host.id().is_local().then(LocalHost::default),
             over,
             seen: HashSet::new(),
         }
     }
 
-    /// Asks the host about `dir` or something in it. `None` is a no: there is
-    /// no such thing, or none that this user may see.
+    /// Asks the host about `path`. `None` is a no: there is no such thing, or
+    /// none that this user may see.
     fn ask<T>(
         &self,
-        dir: &Path,
+        path: &Path,
         question: impl FnOnce(&dyn Host) -> io::Result<T>,
     ) -> Result<Option<T>, Stop> {
         use io::ErrorKind::{InvalidFilename, NotADirectory, NotFound, PermissionDenied};
@@ -429,9 +433,9 @@ impl<'a> HostHuntFs<'a> {
         if (self.over)() {
             return Err(Stop::Unfinished);
         }
-        let _reading = match self.host.id().is_local() {
-            true => Some(local_fs::read(dir).ok_or(Stop::Unfinished)?),
-            false => None,
+        let _reading = match self.here {
+            Some(_) => Some(local_fs::read(path).ok_or(Stop::Unfinished)?),
+            None => None,
         };
         match question(self.host) {
             Ok(answer) => Ok(Some(answer)),
@@ -440,6 +444,16 @@ impl<'a> HostHuntFs<'a> {
                 _ => Err(Stop::Unfinished),
             },
         }
+    }
+
+    /// What is in `dir`. A link in it to a disk that does not answer must not
+    /// make `dir` look like one that does not: Tab would leave it out as well.
+    fn list(&self, dir: &Path, rules: Option<&Path>) -> Result<Vec<Entry>, Stop> {
+        let entries = self.ask(dir, |host| match &self.here {
+            Some(here) => here.read_dir_not_past_links(dir, rules),
+            None => host.read_dir(dir, rules),
+        })?;
+        Ok(entries.unwrap_or_default())
     }
 
     /// Breadth first, through directories that are not hidden, ignored or a
@@ -461,9 +475,8 @@ impl<'a> HostHuntFs<'a> {
                 return Err(Stop::Unfinished);
             }
             self.seen.insert(dir.clone());
-            let entries = self.ask(&dir, |host| host.read_dir(&dir, Some(rules)))?;
-            for entry in entries.unwrap_or_default() {
-                if !entry.is_dir {
+            for entry in self.list(&dir, Some(rules))? {
+                if !entry.is_dir && !entry.is_symlink {
                     continue;
                 }
                 if same_name(hunt.style, &entry.name, &hunt.parts[0]) {
@@ -516,16 +529,21 @@ impl HuntFs for HostHuntFs<'_> {
     }
 
     fn kind(&mut self, base: &Path, path: &Path) -> Result<Option<bool>, Stop> {
-        let meta = self.ask(base, |host| host.stat(path))?;
+        // The base first and by itself. If that does not answer, no path in it
+        // is asked about again; if the path does not, through a link in it, the
+        // base is not to blame.
+        if self.here.is_some() && self.ask(base, |host| host.stat(base))?.is_none() {
+            return Ok(None);
+        }
+        let meta = self.ask(path, |host| host.stat(path))?;
         Ok(meta.map(|meta| meta.is_dir))
     }
 
     fn child_dirs(&mut self, dir: &Path) -> Result<Vec<String>, Stop> {
-        let entries = self.ask(dir, |host| host.read_dir(dir, None))?;
-        Ok(entries
-            .unwrap_or_default()
+        Ok(self
+            .list(dir, None)?
             .into_iter()
-            .filter(|e| e.is_dir && !e.name.starts_with('.'))
+            .filter(|e| e.is_dir && !e.is_symlink && !e.name.starts_with('.'))
             .map(|e| e.name)
             .collect())
     }
@@ -537,12 +555,12 @@ impl HuntFs for HostHuntFs<'_> {
         rules: &Path,
         finds: &mut Finds,
     ) -> Result<(), Stop> {
-        match self.host.id().is_local() {
-            true => self.walk(hunt, root, rules, finds),
+        match self.here {
+            Some(_) => self.walk(hunt, root, rules, finds),
             // The rules it goes by are those from where it starts, so it would
             // enter what the repository leaves out.
-            false if root != rules => Ok(()),
-            false => self.search(hunt, root, finds),
+            None if root != rules => Ok(()),
+            None => self.search(hunt, root, finds),
         }
     }
 
@@ -856,6 +874,18 @@ mod tests {
             );
         }
         assert!(LinkHunt::new(&candidate("./docs/a.md"), &r, None).is_some());
+        let r = LinkRoots {
+            style: PathStyle::Windows,
+            ..roots(r"C:\r\app")
+        };
+        for (printed, worth) in [
+            (r"\src\a.rs", false),
+            ("/src/a.rs", false),
+            (r"src\a.rs", true),
+        ] {
+            let hunt = LinkHunt::new(&candidate(printed), &r, None);
+            assert_eq!(hunt.is_some(), worth, "{printed}");
+        }
         assert_eq!(
             LinkHunt::new(&candidate("docs/a.md"), &LinkRoots::default(), None),
             None,
@@ -1089,7 +1119,12 @@ mod disk_tests {
     fn links_to_directories_are_neither_followed_round_nor_counted_twice() {
         let tree = Tree::new(
             "links",
-            &["app/real/src/a.rs", "app/b/c.md", "other/deep/src/z.rs"],
+            &[
+                "app/real/src/a.rs",
+                "app/b/c.md",
+                "other/deep/src/z.rs",
+                "other/src/n.rs",
+            ],
         );
         let link = |to: &str, at: &str| {
             std::os::unix::fs::symlink(tree.at(to), tree.at(at)).unwrap();
@@ -1099,6 +1134,7 @@ mod disk_tests {
         link("app", "app/b/and-round");
         link("app/real/src", "app/b/src");
         link("other", "app/b/away");
+        link("other/deep", "next-door");
         assert!(
             matches!(
                 tree.hunt("app", "src/a.rs"),
@@ -1109,6 +1145,10 @@ mod disk_tests {
         );
         assert_eq!(tree.hunt("app", "x/gone.rs"), Hunted::Missing);
         assert_eq!(tree.hunt("app", "src/z.rs"), Hunted::Missing);
+        assert_eq!(
+            tree.hunt("app", "src/n.rs"),
+            tree.found("other/src/n.rs", "other")
+        );
     }
 
     #[test]
@@ -1184,7 +1224,7 @@ mod disk_tests {
     #[test]
     fn too_many_neighbours_are_not_a_search() {
         let tree = Tree::new("neighbours", &["app/x", "zz/src/a.rs"]);
-        for i in 0..MAX_SIBLINGS - 2 {
+        for i in 0..MAX_SIBLINGS - 1 {
             std::fs::create_dir(tree.at(&format!("n{i}"))).unwrap();
         }
         assert_eq!(
@@ -1209,5 +1249,29 @@ mod disk_tests {
             assert_eq!(hunt(printed), Some(Hunted::Unfinished), "{printed}");
         }
         assert_eq!((mount.asked(), mount.threads()), (1, 1));
+    }
+
+    /// What it is linked from goes on answering, for Tab as well.
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_behind_a_link_is_not_taken_for_the_directory_the_link_is_in() {
+        let tree = Tree::new("dead-link", &["app/deep/x", "gone/y"]);
+        std::os::unix::fs::symlink(tree.at("gone"), tree.at("app/deep/src")).unwrap();
+        let mount = local_fs::dead::Mount::at(tree.at("app/deep/src"), Duration::ZERO);
+        let until = Instant::now() + Duration::from_secs(20);
+        let _from = start(tree.prepared("app", "src/a.rs"), LocalHost::shared(), until);
+        while mount.threads() == 0 {
+            assert!(Instant::now() < until, "it gets to the link");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(local_fs::STUCK_AFTER);
+        for (path, answers) in [
+            ("app", true),
+            ("app/deep", true),
+            ("app/deep/src/a.rs", false),
+        ] {
+            let read = local_fs::read(&tree.at(path));
+            assert_eq!(read.is_some(), answers, "{path}");
+        }
     }
 }

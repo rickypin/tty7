@@ -206,6 +206,29 @@ mod tests {
         assert_eq!(shown(&mut it), "three c ssh://host/c\n", "edited as source");
     }
 
+    #[gpui::test]
+    fn what_is_selected_stays_while_the_other_group_has_the_focus(cx: &mut TestAppContext) {
+        let mut it = Previewed::new(cx, paragraphs(40));
+        let app = it.app.clone();
+        let focus = |it: &mut Previewed, left: bool| {
+            app.update_in(&mut it.vcx, |app, window, cx| {
+                assert!(app.editor_focus_group(left, window, cx))
+            });
+            it.draw();
+        };
+        app.update_in(&mut it.vcx, |app, window, cx| {
+            assert!(app.editor_split(window, cx))
+        });
+        open_md(&app, &mut it.vcx, "# Another\n".into());
+        focus(&mut it, true);
+        it.select_all();
+        assert!(it.selected().contains("line"));
+        for left in [false, true] {
+            focus(&mut it, left);
+            assert!(it.selected().contains("line"), "to the left: {left}");
+        }
+    }
+
     /// What has gone off the screen still selected would go into the next copy
     /// made anywhere in the window.
     #[gpui::test]

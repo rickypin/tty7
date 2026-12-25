@@ -1269,16 +1269,24 @@ fn file_candidate_at(text: &str, col: usize) -> Option<FileCandidate> {
 /// pointing at rather than the `--flag=` or `label:` wrapped around it. A
 /// token that is not written like a path at all still comes back, so the
 /// caller can decide to say nothing at all about it.
+///
+/// It has the line number that `text` gives beside the path, as the file may
+/// yet be found elsewhere.
 pub(super) fn unresolved_candidate(
+    text: &str,
     candidates: &[FileCandidate],
     style: PathStyle,
 ) -> Option<FileCandidate> {
-    candidates
+    let mut candidate = candidates
         .iter()
         .rev()
         .find(|c| c.looks_like_a_path(style))
         .or_else(|| candidates.first())
-        .cloned()
+        .cloned()?;
+    if candidate.line.is_none() {
+        candidate.line = location_after(text, candidate.end + 1);
+    }
+    Some(candidate)
 }
 
 /// Where inside a token a path could start, besides the token's own start.
@@ -1446,14 +1454,13 @@ pub(super) fn url_span_at(text: &str, col: usize) -> Option<(usize, usize, Strin
         return (start..=end).contains(&col).then_some((start, end, token));
     }
 
-    while token
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '(' | '[' | '<' | '\'' | '"' | '{'))
-    {
-        token.remove(0);
-        start += 1;
-    }
+    let kept = token
+        .trim_start_matches(['(', '[', '<', '\'', '"', '{'])
+        .len();
+    // One byte each.
+    let wrappers = token.len() - kept;
+    token.drain(..wrappers);
+    start += wrappers;
     trim_trailing_punct(&mut token);
     if token.starts_with("www.") && token.contains('.') {
         let end = start + token.chars().count() - 1;
@@ -2080,18 +2087,29 @@ mod tests {
 
     #[test]
     fn an_unresolved_click_reuses_the_ladder_the_resolution_ran() {
-        let (link, candidates) = link_at_with_candidates(
-            "wrote c:/out/gone.png",
-            8,
-            &windows_roots(),
-            true,
-            &mut local_probe,
-        );
+        let text = "wrote c:/out/gone.png";
+        let (link, candidates) =
+            link_at_with_candidates(text, 8, &windows_roots(), true, &mut local_probe);
         assert_eq!(link, None);
-        let candidate =
-            unresolved_candidate(&candidates, PathStyle::Windows).expect("path-shaped reading");
+        let candidate = unresolved_candidate(text, &candidates, PathStyle::Windows)
+            .expect("path-shaped reading");
         assert!(candidate.looks_like_a_path(PathStyle::Windows));
         assert!(candidate.is_rooted(PathStyle::Windows));
+    }
+
+    #[test]
+    fn a_path_that_is_not_there_keeps_the_line_number_beside_it() {
+        for (text, line) in [
+            (r#"  File "app/handlers.py", line 214, in run"#, Some(214)),
+            ("app/handlers.py:7: line 9", Some(7)),
+            ("app/handlers.py is one line 3", None),
+        ] {
+            let col = text.find("handlers").unwrap();
+            let candidates = file_candidates_at(text, col);
+            let candidate = unresolved_candidate(text, &candidates, PathStyle::Posix).unwrap();
+            assert_eq!(candidate.path, "app/handlers.py");
+            assert_eq!(candidate.line, line, "{text}");
+        }
     }
 
     #[test]
@@ -3174,11 +3192,9 @@ mod tests {
         let (link, asked) = link_with("wrote c:/out/gone.png", "out", &windows_roots(), "");
         assert_eq!(link, None);
         assert_eq!(asked, vec![r"C:\out\gone.png".to_string()]);
-        let candidate = unresolved_candidate(
-            &file_candidates_at("wrote c:/out/gone.png", 8),
-            PathStyle::Windows,
-        )
-        .unwrap();
+        let text = "wrote c:/out/gone.png";
+        let candidate =
+            unresolved_candidate(text, &file_candidates_at(text, 8), PathStyle::Windows).unwrap();
         assert!(candidate.looks_like_a_path(PathStyle::Windows));
         assert!(candidate.is_rooted(PathStyle::Windows));
     }
@@ -3452,6 +3468,26 @@ mod dense_output_tests {
         assert_eq!(
             link.map(|link| link.target),
             Some(LinkTarget::Url("https://a.com/".into()))
+        );
+        assert!(taken < Duration::from_secs(5), "it took {taken:?}");
+    }
+
+    /// Each bracket before the address used to be taken off by moving all that
+    /// comes after it.
+    #[test]
+    fn brackets_before_an_address_are_taken_off_in_one_pass() {
+        let before = 1_000_000;
+        let text = format!("{}www.example.com", "(".repeat(before));
+        let start = Instant::now();
+        let link = url_span_at(&text, before);
+        let taken = start.elapsed();
+        assert_eq!(
+            link,
+            Some((
+                before,
+                before + "www.example.co".len(),
+                "https://www.example.com".into()
+            ))
         );
         assert!(taken < Duration::from_secs(5), "it took {taken:?}");
     }

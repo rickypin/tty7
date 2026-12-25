@@ -92,6 +92,7 @@ fn no_prompt_env() -> Vec<(&'static str, Option<&'static str>)> {
     env
 }
 
+#[derive(Default)]
 pub struct LocalHost {
     gitignore: Arc<Mutex<GitignoreChain>>,
 }
@@ -99,9 +100,7 @@ pub struct LocalHost {
 impl LocalHost {
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> SharedHost {
-        Arc::new(LocalHost {
-            gitignore: Arc::new(Mutex::new(GitignoreChain::default())),
-        })
+        Arc::new(LocalHost::default())
     }
 
     pub fn shared() -> SharedHost {
@@ -109,7 +108,24 @@ impl LocalHost {
         LOCAL.get_or_init(LocalHost::new).clone()
     }
 
-    fn list(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<(Entry, PathBuf)>> {
+    /// [`Host::read_dir`] without a question about what a link leads to, which
+    /// may be a disk that does not answer. No link is a directory here.
+    pub fn read_dir_not_past_links(
+        &self,
+        dir: &Path,
+        root: Option<&Path>,
+    ) -> io::Result<Vec<Entry>> {
+        guard_off_ui();
+        let entries = self.list(dir, root, false)?;
+        Ok(entries.into_iter().map(|(e, _)| e).collect())
+    }
+
+    fn list(
+        &self,
+        dir: &Path,
+        root: Option<&Path>,
+        past_links: bool,
+    ) -> io::Result<Vec<(Entry, PathBuf)>> {
         let mut out: Vec<(Entry, PathBuf)> = Vec::new();
         for e in fs::read_dir(dir)?.flatten() {
             let path = e.path();
@@ -117,7 +133,7 @@ impl LocalHost {
             let ft = e.file_type().ok();
             let is_symlink = ft.is_some_and(|t| t.is_symlink());
             let is_dir = if is_symlink {
-                fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+                past_links && fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
             } else {
                 ft.is_some_and(|t| t.is_dir())
             };
@@ -171,7 +187,8 @@ impl Host for LocalHost {
 
     fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
         guard_off_ui();
-        Ok(self.list(dir, root)?.into_iter().map(|(e, _)| e).collect())
+        let entries = self.list(dir, root, true)?;
+        Ok(entries.into_iter().map(|(e, _)| e).collect())
     }
 
     fn stat(&self, p: &Path) -> io::Result<Meta> {
@@ -230,7 +247,7 @@ impl Host for LocalHost {
                     break;
                 }
                 visited += 1;
-                let Ok(entries) = self.list(&dir, Some(root)) else {
+                let Ok(entries) = self.list(&dir, Some(root), true) else {
                     continue;
                 };
                 for (e, path) in entries {
@@ -1198,6 +1215,42 @@ mod watch_tests;
 mod tests {
     use super::*;
     use crate::host::conformance::Sandbox;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_not_past_links_has_no_link_for_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("dir")).unwrap();
+        fs::write(at("file"), "").unwrap();
+        fs::write(at(".gitignore"), "link\n").unwrap();
+        std::os::unix::fs::symlink(at("dir"), at("link")).unwrap();
+        let host = LocalHost::default();
+        let listed = |entries: Vec<Entry>| -> Vec<(String, bool, bool, bool)> {
+            (entries.into_iter())
+                .filter(|e| e.name != ".gitignore")
+                .map(|e| (e.name, e.is_dir, e.is_symlink, e.ignored))
+                .collect()
+        };
+        let row = |name: &str, dir, link, ignored| (name.to_string(), dir, link, ignored);
+        let root = Some(dir.path());
+        assert_eq!(
+            listed(host.read_dir_not_past_links(dir.path(), root).unwrap()),
+            [
+                row("dir", true, false, false),
+                row("file", false, false, false),
+                row("link", false, true, true),
+            ]
+        );
+        assert_eq!(
+            listed(host.read_dir(dir.path(), root).unwrap()),
+            [
+                row("dir", true, false, false),
+                row("link", true, true, true),
+                row("file", false, false, false),
+            ]
+        );
+    }
 
     struct TempSandbox(tempfile::TempDir);
 

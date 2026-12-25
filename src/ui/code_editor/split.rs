@@ -410,9 +410,12 @@ impl Tty7App {
             None => (None, self.render_editor_empty(cx).into_any_element()),
         };
         let accent = cx.theme().primary;
+        // Each group has its id by its side, whichever has the focus: gpui
+        // forgets what it keeps for an element once an id above it changes.
         let focused = pane(focused_crumbs, focused_body)
             .border_t_2()
             .border_color(accent)
+            .id(("editor-group", 1 - other_slot))
             .into_any_element();
         let unfocused = pane(other_crumbs, other_body)
             .border_t_2()
