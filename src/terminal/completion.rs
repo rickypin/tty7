@@ -348,6 +348,12 @@ fn shell_commands_filename(shell: Option<&str>) -> Option<&'static str> {
 
 const MAX_SHELL_COMMANDS_BYTES: usize = 256 * 1024;
 
+/// Of [`MAX_CANDIDATES`], how many the shell's own names may take. A plugin
+/// can define hundreds that begin alike, and what is on `PATH` is read last.
+const MAX_SHELL_COMMANDS: usize = MAX_CANDIDATES / 2;
+
+/// Adds to `set` the names in the list at `path` that begin with `word`: the
+/// closest [`MAX_SHELL_COMMANDS`] of them.
 fn read_shell_commands_from(path: &Path, word: &str, set: &mut BTreeSet<String>) {
     let Some(_reading) = local_fs::read(path) else {
         return;
@@ -374,18 +380,20 @@ fn read_shell_commands_from(path: &Path, word: &str, set: &mut BTreeSet<String>)
     let Ok(contents) = std::str::from_utf8(&buf) else {
         return;
     };
-    for line in contents.lines() {
-        if set.len() >= MAX_CANDIDATES {
-            break;
-        }
-        let name = line.trim();
-        if name.is_empty() || name.starts_with('_') || name.chars().any(char::is_whitespace) {
-            continue;
-        }
-        if name.starts_with(word) {
-            set.insert(name.to_string());
-        }
-    }
+    let names: BTreeSet<&str> = contents
+        .lines()
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && !name.starts_with('_')
+                && !name.chars().any(char::is_whitespace)
+                && name.starts_with(word)
+        })
+        .collect();
+    let mut names: Vec<String> = names.into_iter().map(str::to_string).collect();
+    sort_by_closeness(&mut names);
+    names.truncate(MAX_SHELL_COMMANDS);
+    set.extend(names);
 }
 
 fn complete_command(word: &str, local: bool, shell: Option<&str>) -> Vec<WordCand> {
@@ -492,6 +500,10 @@ pub fn remote_path_request(
     // The far end of a remote pane is always POSIX — a backslash there is an
     // escape, never a separator.
     let word = unquote_word(&word, Quoting::Posix);
+    // Quoted, it is a directory called `~`: see `complete_path`.
+    if word.starts_with("~/") {
+        return None;
+    }
     let (dir_part, prefix) = match word.rfind('/') {
         Some(i) => (&word[..=i], &word[i + 1..]),
         None => ("", word.as_str()),
@@ -1120,6 +1132,7 @@ mod tests {
     }
 
     fn texts(line: &str) -> Vec<String> {
+        crate::core::config::pin_test_config_dir();
         complete(
             line,
             line.chars().count(),
@@ -1443,6 +1456,7 @@ mod tests {
 
     #[test]
     fn command_position_offers_builtins_with_word_range() {
+        crate::core::config::pin_test_config_dir();
         let c = complete("ech", 3, Some(Path::new("/")), Some("zsh")).unwrap();
         let echo = c.candidates.iter().find(|c| c.text == "echo").unwrap();
         assert_eq!(echo.kind, CandidateKind::Command);
@@ -1514,6 +1528,7 @@ mod tests {
 
     #[test]
     fn a_remote_pane_completes_commands_but_never_local_paths() {
+        crate::core::config::pin_test_config_dir();
         let dir = temp_tree("remote", &[("only-here.txt", false), ("subdir", true)]);
 
         let c = complete("cat only", 8, Some(dir.as_path()), Some("zsh"))
@@ -1529,6 +1544,7 @@ mod tests {
 
     #[test]
     fn a_remote_pane_offers_builtins_but_never_this_machines_binaries() {
+        crate::core::config::pin_test_config_dir();
         let remote: Vec<String> = complete("l", 1, None, Some("zsh"))
             .map(|c| c.candidates.into_iter().map(|c| c.text).collect())
             .unwrap_or_default();
@@ -1675,15 +1691,15 @@ mod tests {
     /// it gets on a pane over SSH.
     #[test]
     fn a_word_for_a_generator_gets_the_files_on_a_foreign_pane() {
-        let dir = temp_tree("foreign-generator", &[("apple.txt", false)]);
+        let dir = temp_dir_with(&[("apple.txt", false)]);
         let line = "yarn why ap";
         let offered = |c: Option<Completion>| -> Vec<String> {
             c.map(|c| c.candidates.into_iter().map(|c| c.text).collect())
                 .unwrap_or_default()
         };
-        let foreign = complete_foreign(line, line.chars().count(), dir.as_path());
+        let foreign = complete_foreign(line, line.chars().count(), dir.path());
         assert_eq!(offered(foreign), ["apple.txt"]);
-        let here = complete(line, line.chars().count(), Some(&dir), Some("zsh"));
+        let here = complete(line, line.chars().count(), Some(dir.path()), Some("zsh"));
         assert!(!offered(here).contains(&"apple.txt".to_string()));
     }
 
@@ -1691,12 +1707,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_quoted_tilde_is_not_the_home_directory() {
-        let home = temp_tree("quoted-tilde-home", &[("apple.txt", false)]);
-        let cwd = temp_tree("quoted-tilde-cwd", &[]);
-        let path: &Path = &home;
+        let home = temp_dir_with(&[("apple.txt", false)]);
+        let cwd = temp_dir_with(&[]);
         // SAFETY: each test has a process of its own, and in this one nothing
         // looks at the environment yet.
-        unsafe { std::env::set_var("HOME", path) };
+        unsafe { std::env::set_var("HOME", home.path()) };
         for (line, offered) in [
             ("cat ~/ap", true),
             ("cat ~/'ap", true),
@@ -1704,7 +1719,7 @@ mod tests {
             ("cat \"~/ap", false),
             ("cat \\~/ap", false),
         ] {
-            let got = complete(line, line.chars().count(), Some(&cwd), Some("zsh"));
+            let got = complete(line, line.chars().count(), Some(cwd.path()), Some("zsh"));
             assert_eq!(got.is_some(), offered, "{line}");
         }
     }
@@ -1747,6 +1762,13 @@ mod tests {
         assert!(remote_path_request("./scr", 5, "/home/me").is_some());
 
         assert!(remote_path_request("cat ~/pro", 9, "/home/me").is_none());
+        // Quoted it is a directory called `~`, and quoting what is chosen
+        // would lose that: the shell would look at home instead.
+        for line in ["cat '~/pro", "cat \"~/pro", r"cat \~/pro", "cat '~/sub/pro"] {
+            let request = remote_path_request(line, line.chars().count(), "/home/me");
+            assert_eq!(request, None, "{line}");
+        }
+        assert!(remote_path_request("cat './~/pro", 12, "/home/me").is_some());
 
         assert!(remote_path_request("cat fi", 6, "").is_none());
         assert!(remote_path_request("cat fi", 6, "relative/dir").is_none());
@@ -2076,9 +2098,11 @@ mod tests {
         let got: Vec<String> = set.into_iter().collect();
         assert_eq!(got, vec!["gco", "gst"]);
 
-        let mut underscore = BTreeSet::new();
-        read_shell_commands_from(&file, "_", &mut underscore);
-        assert!(underscore.is_empty());
+        for none in ["_", "b"] {
+            let mut set = BTreeSet::new();
+            read_shell_commands_from(&file, none, &mut set);
+            assert!(set.is_empty(), "{none}: {set:?}");
+        }
     }
 
     #[test]
@@ -2102,20 +2126,42 @@ mod tests {
         assert_eq!(got, vec!["good_early"]);
     }
 
-    #[test]
-    fn command_completion_reads_reported_shell_commands_for_local_panes_only() {
-        struct RemoveOnDrop(PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
+    }
 
+    /// Has zsh report `names`, until this is dropped.
+    fn zsh_reports(names: &str) -> RemoveOnDrop {
         crate::core::config::pin_test_config_dir();
         let path = crate::core::config::config_path("shell-commands-zsh")
             .expect("pinned config dir resolves shell-commands-zsh");
-        let _cleanup = RemoveOnDrop(path.clone());
-        std::fs::write(&path, "tty7testalias\n").unwrap();
+        std::fs::write(&path, names).unwrap();
+        RemoveOnDrop(path)
+    }
+
+    /// Some plugins define a function for all they do.
+    #[test]
+    fn a_shell_s_many_names_leave_room_for_the_commands_on_path() {
+        let mut names: String = (0..1000).map(|n| format!("tool-{n:04}\n")).collect();
+        names.push_str("tool-x\n");
+        let _names = zsh_reports(&names);
+        let commands = temp_dir_with(&[("tool", false), ("toolbox", false)]);
+        // SAFETY: each test has a process of its own, and in this one nothing
+        // looks at the environment yet.
+        unsafe { std::env::set_var("PATH", commands.path()) };
+
+        let offered = texts("tool");
+        assert_eq!(offered[..3], ["tool", "tool-x", "toolbox"]);
+        assert!(offered.contains(&"tool-0000".to_string()));
+        assert!(offered.len() <= MAX_CANDIDATES, "{}", offered.len());
+    }
+
+    #[test]
+    fn command_completion_reads_reported_shell_commands_for_local_panes_only() {
+        let _names = zsh_reports("tty7testalias\n");
 
         let local = complete("tty7testa", 9, Some(Path::new("/")), Some("/bin/zsh"))
             .expect("local pane should complete reported shell alias");
