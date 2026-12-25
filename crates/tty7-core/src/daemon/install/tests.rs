@@ -57,6 +57,8 @@ struct FakeRemote {
     installed_speaks: Option<RemoteProtocol>,
     /// Asking an upload which dialect it speaks hears no answer.
     upload_unheard: Option<Unheard>,
+    /// How each rename of an upload goes, in order; then as it should.
+    renames: Mutex<Vec<RenameGoes>>,
     /// The stop command comes back as a failure and the daemon keeps serving —
     /// a login shell that could not read the script, which is the shape the
     /// no-`/proc` bug took on every Mac.
@@ -97,6 +99,7 @@ impl FakeRemote {
             speaks: Mutex::new(HashMap::new()),
             installed_speaks: Some(ours()),
             upload_unheard: None,
+            renames: Mutex::new(Vec::new()),
             stop_fails: false,
             terminate_misses: false,
             sftp_reads: Mutex::new(0),
@@ -155,6 +158,11 @@ impl FakeRemote {
 
     fn not_heard_from_the_upload(mut self, how: Unheard) -> Self {
         self.upload_unheard = Some(how);
+        self
+    }
+
+    fn renaming(self, goes: &[RenameGoes]) -> Self {
+        *self.renames.lock().unwrap() = goes.to_vec();
         self
     }
 
@@ -428,12 +436,24 @@ impl RemoteOps for FakeRemote {
         Ok(())
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+    fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
         self.journal.lock().unwrap().push(Journal::Rename {
             from: from.into(),
             to: to.into(),
         });
+        let goes = {
+            let mut renames = self.renames.lock().unwrap();
+            match renames.is_empty() {
+                true => RenameGoes::Well,
+                false => renames.remove(0),
+            }
+        };
         let mut files = self.files.lock().unwrap();
+        match goes {
+            RenameGoes::Refused => return Err(NotRenamed::Refused("4: Failure".into())),
+            RenameGoes::NotDoneAndUnanswered => return Err(unanswered(from)),
+            RenameGoes::Well | RenameGoes::DoneAndUnanswered => {}
+        }
         match files.remove(from) {
             Some(f) => {
                 files.insert(to.to_string(), f);
@@ -442,9 +462,12 @@ impl RemoteOps for FakeRemote {
                     Some(spoken) => speaks.insert(to.to_string(), spoken),
                     None => speaks.remove(to),
                 };
-                Ok(())
+                match goes {
+                    RenameGoes::DoneAndUnanswered => Err(unanswered(from)),
+                    _ => Ok(()),
+                }
             }
-            None => Err("2: No such file".into()),
+            None => Err(NotRenamed::Refused("2: No such file".into())),
         }
     }
 
@@ -3111,6 +3134,89 @@ fn an_upload_that_cannot_answer_is_not_published() {
         Some(InstallStop::MismatchedServer),
         "{carried}"
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameGoes {
+    Well,
+    Refused,
+    DoneAndUnanswered,
+    NotDoneAndUnanswered,
+}
+
+fn unanswered(from: &str) -> NotRenamed {
+    NotRenamed::Unanswered(format!(
+        "the server did not say whether it renamed {from}: Timeout"
+    ))
+}
+
+/// The rename that puts the upload in place was done, and only its answer was
+/// lost. Taken for a refusal, it had the new binary deleted to make room for
+/// itself.
+#[test]
+fn an_upload_that_was_renamed_without_an_answer_is_installed() {
+    use RenameGoes::*;
+    for goes in [&[DoneAndUnanswered][..], &[Refused, DoneAndUnanswered]] {
+        let remote = FakeRemote::new().with_previous_install().renaming(goes);
+        remote.files.lock().unwrap().get_mut(BINARY).unwrap().bytes =
+            b"the server of before".to_vec();
+        let release = FakeRelease::new();
+        let user = FakeUser::declining();
+
+        installer(&remote, &release, &user, "me@flaky-box:22")
+            .replace_forced()
+            .unwrap_or_else(|e| panic!("{goes:?}: it is in place: {e}"));
+
+        let there = remote.file(BINARY).expect("the new binary was kept");
+        assert_eq!(there.bytes, SERVER_BYTES, "{goes:?}");
+        assert!(remote.file(&temp()).is_none(), "{goes:?}");
+    }
+}
+
+/// Without an answer the server can still do it later, so nothing that has
+/// the binary's name is deleted, and the upload is, which ends the matter.
+#[test]
+fn a_rename_that_was_not_done_and_not_answered_leaves_the_old_binary() {
+    let remote = FakeRemote::new()
+        .with_previous_install()
+        .renaming(&[RenameGoes::NotDoneAndUnanswered]);
+    let before = b"the server of before".to_vec();
+    remote.files.lock().unwrap().get_mut(BINARY).unwrap().bytes = before.clone();
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    let err = installer(&remote, &release, &user, "me@flaky-box:22")
+        .replace_forced()
+        .expect_err("the upload is not in place");
+
+    assert!(matches!(err, InstallError::Write { .. }), "got {err}");
+    let said = err.to_string();
+    assert!(said.contains("did not say whether"), "{said}");
+    assert!(said.contains("It had not"), "{said}");
+    assert_eq!(remote.file(BINARY).expect("still there").bytes, before);
+    assert!(remote.file(&temp()).is_none(), "the upload is cleared away");
+    assert!(
+        !remote.journal().contains(&Journal::Remove(BINARY.into())),
+        "{:?}",
+        remote.journal()
+    );
+}
+
+/// A server whose rename does not replace: the usual way of an update.
+#[test]
+fn a_refused_rename_makes_room_and_is_tried_again() {
+    let remote = FakeRemote::new()
+        .with_previous_install()
+        .renaming(&[RenameGoes::Refused]);
+    let release = FakeRelease::new();
+    let user = FakeUser::declining();
+
+    installer(&remote, &release, &user, "me@ready-box:22")
+        .replace_forced()
+        .expect("the update goes through");
+
+    assert!(remote.journal().contains(&Journal::Remove(BINARY.into())));
+    assert_eq!(remote.file(BINARY).unwrap().bytes, SERVER_BYTES);
 }
 
 /// How an upload's answer can go unheard.

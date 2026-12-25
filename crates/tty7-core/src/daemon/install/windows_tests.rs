@@ -65,6 +65,8 @@ struct FakeWindows {
     /// The image of the running daemon, in SFTP spelling.
     running: Mutex<Option<String>>,
     steps: Mutex<Vec<Step>>,
+    /// Moving the running image aside gets no answer, and is done or not.
+    aside_unanswered: Option<bool>,
 }
 
 impl FakeWindows {
@@ -80,6 +82,7 @@ impl FakeWindows {
             uploads_speak: ours(),
             running: Mutex::new(None),
             steps: Mutex::new(Vec::new()),
+            aside_unanswered: None,
         }
     }
 
@@ -290,7 +293,7 @@ impl RemoteOps for FakeWindows {
         Ok(())
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+    fn rename(&self, from: &str, to: &str) -> Result<(), NotRenamed> {
         self.step(Step::Rename {
             from: from.to_string(),
             to: to.to_string(),
@@ -298,9 +301,16 @@ impl RemoteOps for FakeWindows {
         let mut files = self.files.lock().unwrap();
         // Windows OpenSSH renames without replacing.
         if files.contains_key(to) {
-            return Err("4: Failure".into());
+            return Err(NotRenamed::Refused("4: Failure".into()));
         }
-        let file = files.remove(from).ok_or("2: No such file")?;
+        let unanswered = self.aside_unanswered.filter(|_| to.ends_with(".old"));
+        let no_answer = || Err(NotRenamed::Unanswered("the server did not say".into()));
+        if unanswered == Some(false) {
+            return no_answer();
+        }
+        let file = files
+            .remove(from)
+            .ok_or(NotRenamed::Refused("2: No such file".into()))?;
         files.insert(to.to_string(), file);
         let mut speaks = self.speaks.lock().unwrap();
         if let Some(spoken) = speaks.remove(from) {
@@ -311,7 +321,10 @@ impl RemoteOps for FakeWindows {
         if running.as_deref() == Some(from) {
             *running = Some(to.to_string());
         }
-        Ok(())
+        match unanswered {
+            Some(_) => no_answer(),
+            None => Ok(()),
+        }
     }
 
     fn remove_file(&self, path: &str) -> Result<(), String> {
@@ -626,6 +639,32 @@ fn an_update_moves_the_running_image_aside_and_the_next_one_sweeps_it() {
     // The old image has stopped; the next update clears it away.
     installer(&host, &release, &user).replace_forced().unwrap();
     assert!(!host.has(&aside), "the moved-aside image was swept");
+}
+
+/// Whether the image moved aside is looked up when the server does not say.
+/// Not moved, it may yet be, and by then it would be the new one.
+#[test]
+fn an_update_goes_on_only_if_the_old_image_is_out_of_the_way() {
+    for moved in [true, false] {
+        let mut host = FakeWindows::new("AMD64")
+            .installed(BINARY, ours())
+            .serving(BINARY);
+        host.aside_unanswered = Some(moved);
+        let release = Release::new();
+        let user = Approve(Mutex::new(Vec::new()));
+
+        let done = installer(&host, &release, &user).replace_forced();
+
+        assert_eq!(done.is_ok(), moved, "{:?}", done.err());
+        assert!(host.has(BINARY), "moved: {moved}");
+        let steps = host.steps();
+        assert!(
+            !steps.contains(&Step::Remove(BINARY.to_string())),
+            "{steps:?}"
+        );
+        let left: Vec<String> = host.files.lock().unwrap().keys().cloned().collect();
+        assert!(!left.iter().any(|f| f.ends_with(".tmp.exe")), "{left:?}");
+    }
 }
 
 #[test]
