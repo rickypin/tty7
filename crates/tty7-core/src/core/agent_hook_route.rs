@@ -457,6 +457,20 @@ pub fn parse_hook_payload(json: &[u8]) -> Option<HookPayload> {
     parse_hook_payload_checked(json).ok()
 }
 
+/// Whether `json` is the report of a subagent, whose directory and calls are
+/// its own and not those of the agent the user talks to.
+pub fn is_a_subagents(json: &[u8]) -> bool {
+    match parse_hook_payload_checked(json) {
+        Ok(payload) => {
+            matches!(payload.agent, Some(CLIAgent::Claude | CLIAgent::Codex))
+                && (payload.agent_id.is_some() || payload.is_sidechain)
+        }
+        // Only a subagent has an id.
+        Err(HookParseError::InvalidIdentity) => true,
+        Err(HookParseError::NotHook) => false,
+    }
+}
+
 /// Whether the platform has foreground process-group detection. Pure routing
 /// tests set this either way; the daemon derives it from the target OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

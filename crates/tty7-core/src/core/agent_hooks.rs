@@ -906,18 +906,7 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     // Cursor puts `cwd` only on its tool events; the rest carry the workspace
     // roots instead, and the first of those is where the session runs.
     // Antigravity's `workspacePaths` is the same list under its own name.
-    // A Claude Code subagent's hooks carry its `agent_id`, and a `cwd` that is
-    // the subagent's own (its worktree). The pane follows the main session, so
-    // those are left out: parallel subagents would otherwise take turns
-    // rewriting the pane's directory.
-    if agent == "claude"
-        && payload
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| !v.is_empty())
-    {
-        body.as_object_mut().map(|o| o.remove("cwd"));
-    } else if body.get("cwd").is_none()
+    if body.get("cwd").is_none()
         && let Some(root) = payload
             .get("workspace_roots")
             .or_else(|| payload.get("workspacePaths"))
@@ -4333,6 +4322,18 @@ mod tests {
         );
         assert_eq!(sub.cwd, None);
         assert_eq!(sub.session_id.as_deref(), Some("s-1"));
+    }
+
+    /// The row the subagent has shows where it works, so its report says.
+    #[test]
+    fn a_subagents_report_says_where_it_works() {
+        let body = build_hook_body(
+            "claude",
+            "tool-start",
+            r#"{"session_id":"s-1","agent_id":"a1","cwd":"/repo/.claude/worktrees/a"}"#,
+        );
+        let payload = crate::core::agent_hook_route::parse_hook_payload(body.as_bytes()).unwrap();
+        assert_eq!(payload.cwd.as_deref(), Some("/repo/.claude/worktrees/a"));
     }
 
     /// What the user typed never rides along: nothing downstream reads it,

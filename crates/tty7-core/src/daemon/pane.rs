@@ -6408,7 +6408,7 @@ mod tests {
         .expect("spawn pane");
         let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
         let main = format!(
-            r#"{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main","agent_pid":{shell}}}"#
+            r#"{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main","cwd":"/repo","agent_pid":{shell}}}"#
         );
         assert_eq!(pane.report_agent_event_routed(shell, &main, None), Ok(()));
         let before = {
@@ -6423,13 +6423,19 @@ mod tests {
         };
 
         let child = format!(
-            r#"{{"v":1,"agent":"claude","event":"permission-request","session_id":"main","agent_id":"side-1","is_sidechain":true,"tool_name":"Bash","tool_summary":"do not touch parent","agent_pid":{shell}}}"#
+            r#"{{"v":1,"agent":"claude","event":"permission-request","session_id":"main","agent_id":"side-1","is_sidechain":true,"cwd":"/repo/wt","tool_name":"Bash","tool_summary":"do not touch parent","agent_pid":{shell}}}"#
         );
         assert_eq!(
             pane.report_agent_event_routed(shell, &child, Some(&sessions)),
             Ok(())
         );
-        assert_eq!(store.machine().workspaces[0].agent_sessions.len(), 1);
+        let rows = &store.machine().workspaces[0].agent_sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].cwd.as_deref(),
+            Some("/repo/wt"),
+            "the row has the directory of the subagent"
+        );
         let after = {
             let st = pane.state.lock().unwrap();
             assert!(st.agent_clock.last_event.is_some(), "a sign of life");
