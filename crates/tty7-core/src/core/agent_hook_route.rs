@@ -337,11 +337,7 @@ pub fn parse_hook_payload_checked(json: &[u8]) -> Result<HookPayload, HookParseE
             crate::core::agent_session::sanitize_single_line(text, HOOK_AGENT_TYPE_MAX_BYTES)
         })
         .filter(|text| !text.is_empty());
-    let is_sidechain = value
-        .get("is_sidechain")
-        .or_else(|| value.get("isSidechain"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_sidechain = is_sidechain(&value);
     let tool_name = str_field(&value, &["tool_name", "toolName", "name"])
         .map(normalize_tool_name)
         .filter(|text| !text.is_empty());
@@ -459,16 +455,26 @@ pub fn parse_hook_payload(json: &[u8]) -> Option<HookPayload> {
 
 /// Whether `json` is the report of a subagent, whose directory and calls are
 /// its own and not those of the agent the user talks to.
+///
+/// An id too long to be kept is one all the same, so this does not go by
+/// [`parse_hook_payload_checked`]. Only of Claude and Codex is it known that an
+/// id is a subagent's; another agent may mean itself.
 pub fn is_a_subagents(json: &[u8]) -> bool {
-    match parse_hook_payload_checked(json) {
-        Ok(payload) => {
-            matches!(payload.agent, Some(CLIAgent::Claude | CLIAgent::Codex))
-                && (payload.agent_id.is_some() || payload.is_sidechain)
-        }
-        // Only a subagent has an id.
-        Err(HookParseError::InvalidIdentity) => true,
-        Err(HookParseError::NotHook) => false,
-    }
+    let Ok(value) = serde_json::from_slice::<Value>(json) else {
+        return false;
+    };
+    let agent = str_field(&value, &["agent"]).map(normalize_agent_key);
+    let agent = agent.as_deref().and_then(CLIAgent::from_slug);
+    matches!(agent, Some(CLIAgent::Claude | CLIAgent::Codex))
+        && (str_field(&value, &["agent_id", "agentId"]).is_some() || is_sidechain(&value))
+}
+
+fn is_sidechain(value: &Value) -> bool {
+    value
+        .get("is_sidechain")
+        .or_else(|| value.get("isSidechain"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Whether the platform has foreground process-group detection. Pure routing

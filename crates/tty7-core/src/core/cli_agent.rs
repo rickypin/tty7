@@ -2143,9 +2143,14 @@ mod tests {
         assert_eq!(cwd(r#","agent":"claude","agent_id":"a1""#), None);
         assert_eq!(cwd(r#","agent":"claude","is_sidechain":true"#), None);
         assert_eq!(cwd(r#","agent":"codex","agent_id":"a1""#), None);
-        let long = "x".repeat(300);
-        let long = format!(r#","agent":"claude","agent_id":"{long}""#);
-        assert_eq!(cwd(&long), None);
+        // Too long to be kept as an id.
+        let long = |agent: &str| {
+            let id = "x".repeat(300);
+            cwd(&format!(r#","agent":"{agent}","agent_id":"{id}""#))
+        };
+        assert_eq!(long("claude"), None);
+        assert_eq!(long("codex"), None);
+        assert_eq!(long("goose"), there);
     }
 
     #[test]
