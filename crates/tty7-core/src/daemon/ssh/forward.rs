@@ -6,16 +6,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use russh::ChannelStream;
+use russh::client::Msg;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::core::session::WorkspaceId;
 use crate::daemon::protocol::{
     ForwardStatus, LoopbackForward, ManagedForward, NativeSshSpec, SshForwardKind, SshForwardRule,
 };
 
-use super::agent::{AgentForwarding, Loan};
+use super::agent::{AgentForwarding, Loan, ended};
 use super::session::SshConnection;
 use super::{ConnectionKey, HostKeyChecks, SshManager};
 
@@ -33,7 +37,7 @@ async fn accept_retrying(listener: &TcpListener) -> Option<(TcpStream, std::net:
     }
 }
 
-pub(super) async fn bridge<A, B>(a: A, b: B) -> io::Result<()>
+async fn bridge<A, B>(a: A, b: B) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -53,6 +57,58 @@ where
     tokio::try_join!(a_to_b, b_to_a)?;
     Ok(())
 }
+
+/// How long a connection that came in by a forward may go on. Each has a copy,
+/// so nobody has to keep a list of them.
+#[derive(Clone)]
+pub(super) struct Until {
+    /// Ends when the pane or the workspace that the forward is for is closed.
+    pub(super) owner: watch::Receiver<()>,
+    /// Ends when the forward is taken down.
+    pub(super) forward: watch::Receiver<()>,
+}
+
+impl Until {
+    /// Carries a connection from where it came in to where `way` gets it.
+    ///
+    /// When its forward is taken down, it stays if it is through by then, as
+    /// with `ssh -O cancel`, and gets nowhere otherwise. It is cut either way
+    /// when the owner is closed.
+    pub(super) async fn carry<A, B>(self, way: impl Future<Output = Option<(A, B)>>)
+    where
+        A: AsyncRead + AsyncWrite + Unpin,
+        B: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Self {
+            mut owner,
+            mut forward,
+        } = self;
+        let carried = async {
+            let through = tokio::select! {
+                biased;
+                () = ended(&mut forward) => None,
+                through = way => through,
+            };
+            if let Some((a, b)) = through {
+                let _ = bridge(a, b).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = ended(&mut owner) => {}
+            () = carried => {}
+        }
+    }
+}
+
+/// How long a program that comes in by a dynamic forward has to say where it
+/// wants to go, all in all: what it sends meanwhile gains it no time.
+///
+/// A SOCKS client says so by itself as soon as it is connected, in two short
+/// messages, and mostly from this computer, so that takes well under a second.
+/// 30 seconds is what the SOCKS server Dante gives it (`timeout.negotiate`).
+/// The time the server needs to get there is not part of it.
+const SOCKS_LIMIT: Duration = Duration::from_secs(30);
 
 pub(super) async fn socks5_negotiate<S>(s: &mut S) -> io::Result<(String, u16)>
 where
@@ -134,6 +190,45 @@ where
         .await
 }
 
+/// The way of a program that came in by a dynamic forward: it has until
+/// `deadline` to say where it wants to go, and is told when it is there.
+pub(super) async fn by_socks<S>(
+    mut sock: S,
+    conn: &SshConnection,
+    deadline: Instant,
+) -> Option<(S, ChannelStream<Msg>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let asked = tokio::time::timeout_at(deadline, socks5_negotiate(&mut sock));
+    let (host, port) = match asked.await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            log::info!("dynamic forward: SOCKS5 negotiation failed: {e}");
+            return None;
+        }
+        Err(_) => {
+            log::info!("dynamic forward: no SOCKS5 request in time");
+            return None;
+        }
+    };
+    // `Until::carry` looks for the end of the pane and of the forward at the
+    // start of each turn. This one may have begun before that end and got the
+    // request after it, and then the server is not to hear of it.
+    tokio::task::yield_now().await;
+    match conn.open_tunnel(&host, port).await {
+        Ok(tunnel) => {
+            socks5_reply(&mut sock, 0x00).await.ok()?;
+            Some((sock, tunnel.stream))
+        }
+        Err(e) => {
+            let _ = socks5_reply(&mut sock, 0x05).await;
+            log::info!("dynamic forward to {host}:{port} rejected: {e}");
+            None
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RemoteForwardTable {
     inner: Arc<Mutex<HashMap<(String, u16), RemoteForward>>>,
@@ -141,6 +236,10 @@ pub struct RemoteForwardTable {
 
 struct RemoteForward {
     target: (String, u16),
+    until: Until,
+    /// What `until` has for the end of the forward: it is over once this is
+    /// taken out of the table.
+    _up: watch::Sender<()>,
     /// Off once whoever asked for the forward has gone without it. The port
     /// is still taken then, for as long as the server may have it open, but
     /// nobody gets in by it.
@@ -176,6 +275,7 @@ impl RemoteForwardTable {
         bind_port: u16,
         target_host: &str,
         target_port: u16,
+        owner: watch::Receiver<()>,
     ) -> Option<Asker> {
         match self
             .inner
@@ -186,8 +286,11 @@ impl RemoteForwardTable {
             std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(v) => {
                 let wanted = Arc::new(AtomicBool::new(true));
+                let (_up, forward) = watch::channel(());
                 v.insert(RemoteForward {
                     target: (target_host.to_string(), target_port),
+                    until: Until { owner, forward },
+                    _up,
                     wanted: Arc::clone(&wanted),
                 });
                 Some(Asker {
@@ -217,20 +320,27 @@ impl RemoteForwardTable {
         }
     }
 
-    pub(super) fn lookup(
+    #[cfg(test)]
+    pub(super) fn lookup(&self, address: &str, port: u16) -> Option<(String, u16)> {
+        self.way_in(address, port).map(|(target, _)| target)
+    }
+
+    /// Where a connection that came in over there goes, and for how long.
+    pub(super) fn way_in(
         &self,
         connected_address: &str,
         connected_port: u16,
-    ) -> Option<(String, u16)> {
+    ) -> Option<((String, u16), Until)> {
         let wanted = |f: &RemoteForward| f.wanted.load(Ordering::Acquire);
+        let way = |f: &RemoteForward| (f.target.clone(), f.until.clone());
         let map = self.inner.lock().unwrap();
         if let Some(f) = map.get(&(connected_address.to_string(), connected_port)) {
-            return wanted(f).then(|| f.target.clone());
+            return wanted(f).then(|| way(f));
         }
         // One that is not wanted counts here: it may be the one this came in by.
         let mut same_port = map.iter().filter(|((_, p), _)| *p == connected_port);
         match (same_port.next(), same_port.next()) {
-            (Some((_, f)), None) if wanted(f) => Some(f.target.clone()),
+            (Some((_, f)), None) if wanted(f) => Some(way(f)),
             _ => None,
         }
     }
@@ -330,26 +440,15 @@ impl Drop for BridgeGuard {
 /// when its own connect to the target is refused. Anything else — a server
 /// that forbids forwarding, a transport error — is not evidence about the
 /// port, and tearing a forward down on it would be guessing.
-///
-/// Run as a task of its own, not inside the forward's: a forward torn down
-/// while a probe is out aborts its task, and dropping a direct-tcpip open
-/// that is still waiting for its confirmation leaves the channel — and the
-/// far host's connection to the target — open until the SSH session ends.
-/// Detached, the probe always gets as far as `close()`.
 async fn probe_target(conn: Arc<SshConnection>, host: String, port: u16) -> Probe {
-    let probe = tokio::spawn(async move {
-        match conn.open_direct_tcpip(&host, port).await {
-            Ok(channel) => {
-                let _ = channel.close().await;
-                Probe::Answered
-            }
-            Err(russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed)) => {
-                Probe::Refused
-            }
-            Err(_) => Probe::Unknown,
+    match conn.open_tunnel(&host, port).await {
+        // Closed by being dropped.
+        Ok(_) => Probe::Answered,
+        Err(russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed)) => {
+            Probe::Refused
         }
-    });
-    probe.await.unwrap_or(Probe::Unknown)
+        Err(_) => Probe::Unknown,
+    }
 }
 
 /// Run beside an automatic forward's accept loop until the forward should
@@ -572,18 +671,49 @@ impl Drop for AgentOnLoan<'_> {
     }
 }
 
-#[derive(Default)]
 pub struct SshForwardRegistry {
     /// The panes that can have forwards. Whether a pane is closed is decided
     /// under this lock alone, and it is taken before `owners`.
     panes: Mutex<HashMap<u64, Pane>>,
+    /// The workspaces that had a forward since they were last closed. A sender
+    /// is dropped as its workspace is closed, and another one takes its place
+    /// when that is used again. This lock too is taken before `owners`.
+    workspaces: Mutex<HashMap<WorkspaceId, watch::Sender<()>>>,
     owners: Mutex<HashMap<ForwardOwner, Vec<ForwardEntry>>>,
     next_id: AtomicU64,
+    /// [`SOCKS_LIMIT`], which a test does not wait for.
+    socks_limit: Duration,
+}
+
+impl Default for SshForwardRegistry {
+    fn default() -> Self {
+        Self {
+            panes: Mutex::default(),
+            workspaces: Mutex::default(),
+            owners: Mutex::default(),
+            next_id: AtomicU64::default(),
+            socks_limit: SOCKS_LIMIT,
+        }
+    }
 }
 
 impl SshForwardRegistry {
+    #[cfg(test)]
+    pub(super) fn with_socks_limit(socks_limit: Duration) -> Self {
+        Self {
+            socks_limit,
+            ..Self::default()
+        }
+    }
+
+    /// How many wait for the end of a pane.
+    #[cfg(test)]
+    pub(super) fn waiting_for(&self, pane_id: u64) -> usize {
+        self.panes.lock().unwrap()[&pane_id].open.receiver_count()
+    }
+
     pub fn open_pane(&self, pane_id: u64) -> OpenPane {
-        let (open, watch) = tokio::sync::watch::channel(());
+        let (open, watch) = watch::channel(());
         let pane = Pane { open, agent: None };
         self.panes.lock().unwrap().insert(pane_id, pane);
         OpenPane(watch)
@@ -607,14 +737,40 @@ impl SshForwardRegistry {
         })
     }
 
-    /// Puts a forward that has been started in the list. A pane that was
-    /// closed meanwhile takes none: nobody would ever stop it, so what stops
-    /// it is handed back.
-    fn file(&self, owner: &ForwardOwner, entry: ForwardEntry) -> Option<ForwardCancel> {
+    /// Ends when `owner` is closed, which a pane may be by now. A workspace
+    /// can always be used again.
+    fn until_closed(&self, owner: &ForwardOwner) -> watch::Receiver<()> {
+        match owner {
+            ForwardOwner::Pane(id) => match self.panes.lock().unwrap().get(id) {
+                Some(pane) => pane.open.subscribe(),
+                None => watch::channel(()).1,
+            },
+            ForwardOwner::Workspace(id) => self
+                .workspaces
+                .lock()
+                .unwrap()
+                .entry(*id)
+                .or_insert_with(|| watch::channel(()).0)
+                .subscribe(),
+        }
+    }
+
+    /// Puts a forward that has been started in the list, with what it was
+    /// started to last for. An owner that was closed meanwhile takes none:
+    /// nobody would ever stop it, so what stops it is handed back.
+    fn file(
+        &self,
+        owner: &ForwardOwner,
+        open: &watch::Receiver<()>,
+        entry: ForwardEntry,
+    ) -> Option<ForwardCancel> {
         let panes = self.panes.lock().unwrap();
-        if let ForwardOwner::Pane(id) = owner
-            && !panes.contains_key(id)
-        {
+        let _workspaces = self.workspaces.lock().unwrap();
+        let closed = match owner {
+            ForwardOwner::Pane(id) => !panes.contains_key(id),
+            ForwardOwner::Workspace(_) => open.has_changed().is_err(),
+        };
+        if closed {
             return Some(entry.cancel);
         }
         self.owners
@@ -662,8 +818,9 @@ impl SshForwardRegistry {
         .await
     }
 
-    /// Closes the pane, before this returns: nothing more is started for it,
-    /// and it lends the agent to nobody. The future stops the forwards it had.
+    /// Closes the pane, before this returns: nothing more is started for it, it
+    /// lends the agent to nobody, and what came in by its forwards is cut. The
+    /// future stops the forwards.
     pub fn teardown_pane(&self, pane_id: u64) -> impl Future<Output = ()> + Send + use<> {
         let (open, entries) = {
             let mut panes = self.panes.lock().unwrap();
@@ -672,8 +829,9 @@ impl SshForwardRegistry {
             (panes.remove(&pane_id).map(|pane| pane.open), entries)
         };
         let stop = Self::cancel_all(entries);
-        // What still sets the pane up ends at this, and with it lets go of the
-        // connection, which `cancel_all` has to have taken hold of by then.
+        // What still sets the pane up ends at this, and what came in by its
+        // forwards. With it they let go of the connection, which `cancel_all`
+        // has to have taken hold of by then.
         drop(open);
         stop
     }
@@ -721,9 +879,18 @@ impl SshForwardRegistry {
         .await
     }
 
+    /// [`teardown_pane`](Self::teardown_pane) for a workspace, which can be
+    /// used again after that.
     pub async fn teardown_workspace(&self, workspace: WorkspaceId) {
-        self.teardown_owned(&ForwardOwner::Workspace(workspace))
-            .await;
+        let stop = {
+            let mut workspaces = self.workspaces.lock().unwrap();
+            let owner = ForwardOwner::Workspace(workspace);
+            let entries = self.owners.lock().unwrap().remove(&owner);
+            let stop = Self::cancel_all(entries);
+            workspaces.remove(&workspace);
+            stop
+        };
+        stop.await;
     }
 
     /// `None` when the owner was closed before the forward was up.
@@ -735,8 +902,9 @@ impl SshForwardRegistry {
         rule: &SshForwardRule,
     ) -> Option<ManagedForward> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let open = self.until_closed(owner);
         let (bind_port, status, cancel) = if rule.enabled {
-            self.start(&conn, rule, false).await
+            self.start(&conn, rule, false, &open).await
         } else {
             (rule.bind_port, disabled_status(), ForwardCancel::None)
         };
@@ -755,7 +923,7 @@ impl SshForwardRegistry {
             enabled: rule.enabled,
         };
         let managed = entry.to_managed(view_pane);
-        if let Some(cancel) = self.file(owner, entry) {
+        if let Some(cancel) = self.file(owner, &open, entry) {
             Self::cancel(cancel).await;
             return None;
         }
@@ -828,7 +996,8 @@ impl SshForwardRegistry {
         let Some(conn) = conn else {
             return Err("the SSH connection is gone — reconnect and try again".to_string());
         };
-        let (bound, status, cancel) = self.start(&conn, &rule, auto).await;
+        let open = self.until_closed(owner);
+        let (bound, status, cancel) = self.start(&conn, &rule, auto, &open).await;
         if let Some(e) = bind_error(&status) {
             Self::cancel(cancel).await;
             return Err(e);
@@ -910,23 +1079,20 @@ impl SshForwardRegistry {
     }
 
     /// `auto` marks an automatic loopback forward, which also watches that
-    /// its remote port is still served — see `watch_target`.
+    /// its remote port is still served — see `watch_target`. What comes in by
+    /// the forward goes on for as long as `open`.
     async fn start(
         &self,
         conn: &Arc<SshConnection>,
         rule: &SshForwardRule,
         auto: bool,
+        open: &watch::Receiver<()>,
     ) -> (u16, SharedStatus, ForwardCancel) {
         match rule.kind {
-            SshForwardKind::Local => self.start_local(conn, rule, auto).await,
-            SshForwardKind::Dynamic => self.start_dynamic(conn, rule).await,
-            SshForwardKind::Remote => self.start_remote(conn, rule).await,
+            SshForwardKind::Local => self.start_local(conn, rule, auto, open).await,
+            SshForwardKind::Dynamic => self.start_dynamic(conn, rule, open).await,
+            SshForwardKind::Remote => self.start_remote(conn, rule, open).await,
         }
-    }
-
-    async fn teardown_owned(&self, owner: &ForwardOwner) {
-        let entries = self.owners.lock().unwrap().remove(owner);
-        Self::cancel_all(entries).await;
     }
 
     /// The listeners of this machine first: a server may never answer what a
@@ -982,6 +1148,7 @@ impl SshForwardRegistry {
         conn: &Arc<SshConnection>,
         rule: &SshForwardRule,
         watch: bool,
+        open: &watch::Receiver<()>,
     ) -> (u16, SharedStatus, ForwardCancel) {
         let listener = match TcpListener::bind((rule.bind_host.as_str(), rule.bind_port)).await {
             Ok(l) => l,
@@ -999,7 +1166,11 @@ impl SshForwardRegistry {
         let status: SharedStatus = Arc::new(Mutex::new(ForwardStatus::Listening));
         let task_status = status.clone();
         let active: ActiveBridges = Arc::default();
+        let (up, forward) = watch::channel(());
+        let owner = open.clone();
+        let until = Until { owner, forward };
         let handle = tokio::spawn(async move {
+            let _up = up;
             let accept_loop = {
                 let conn = conn.clone();
                 let target_host = target_host.clone();
@@ -1016,18 +1187,21 @@ impl SshForwardRegistry {
                         let conn = conn.clone();
                         let target_host = target_host.clone();
                         let guard = BridgeGuard::new(&active);
+                        let until = until.clone();
                         tokio::spawn(async move {
                             let _guard = guard;
-                            match conn.open_direct_tcpip(&target_host, target_port).await {
-                                Ok(channel) => {
-                                    let _ = bridge(sock, channel.into_stream()).await;
+                            let way = async {
+                                match conn.open_tunnel(&target_host, target_port).await {
+                                    Ok(tunnel) => Some((sock, tunnel.stream)),
+                                    Err(e) => {
+                                        log::info!(
+                                            "local forward to {target_host}:{target_port} rejected: {e}"
+                                        );
+                                        None
+                                    }
                                 }
-                                Err(e) => {
-                                    log::info!(
-                                        "local forward to {target_host}:{target_port} rejected: {e}"
-                                    )
-                                }
-                            }
+                            };
+                            until.carry(way).await;
                         });
                     }
                 }
@@ -1067,6 +1241,7 @@ impl SshForwardRegistry {
         &self,
         conn: &Arc<SshConnection>,
         rule: &SshForwardRule,
+        open: &watch::Receiver<()>,
     ) -> (u16, SharedStatus, ForwardCancel) {
         let listener = match TcpListener::bind((rule.bind_host.as_str(), rule.bind_port)).await {
             Ok(l) => l,
@@ -1081,7 +1256,12 @@ impl SshForwardRegistry {
         let conn = conn.clone();
         let status: SharedStatus = Arc::new(Mutex::new(ForwardStatus::Listening));
         let task_status = status.clone();
+        let limit = self.socks_limit;
+        let (up, forward) = watch::channel(());
+        let owner = open.clone();
+        let until = Until { owner, forward };
         let handle = tokio::spawn(async move {
+            let _up = up;
             let exit = loop {
                 let sock = match accept_retrying(&listener).await {
                     Some((sock, _peer)) => sock,
@@ -1090,28 +1270,11 @@ impl SshForwardRegistry {
                 if !conn.is_alive() {
                     break LoopExit::ConnectionLost;
                 }
+                let deadline = Instant::now() + limit;
                 let conn = conn.clone();
+                let until = until.clone();
                 tokio::spawn(async move {
-                    let mut sock = sock;
-                    let (host, port) = match socks5_negotiate(&mut sock).await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            log::info!("dynamic forward: SOCKS5 negotiation failed: {e}");
-                            return;
-                        }
-                    };
-                    match conn.open_direct_tcpip(&host, port).await {
-                        Ok(channel) => {
-                            if socks5_reply(&mut sock, 0x00).await.is_err() {
-                                return;
-                            }
-                            let _ = bridge(sock, channel.into_stream()).await;
-                        }
-                        Err(e) => {
-                            let _ = socks5_reply(&mut sock, 0x05).await;
-                            log::info!("dynamic forward to {host}:{port} rejected: {e}");
-                        }
-                    }
+                    until.carry(by_socks(sock, &conn, deadline)).await;
                 });
             };
             *task_status.lock().unwrap() = loop_exit_status(exit);
@@ -1127,6 +1290,7 @@ impl SshForwardRegistry {
         &self,
         conn: &Arc<SshConnection>,
         rule: &SshForwardRule,
+        open: &watch::Receiver<()>,
     ) -> (u16, SharedStatus, ForwardCancel) {
         match conn
             .add_remote_forward(
@@ -1134,6 +1298,7 @@ impl SshForwardRegistry {
                 rule.bind_port,
                 &rule.target_host,
                 rule.target_port,
+                open.clone(),
             )
             .await
         {
@@ -1209,7 +1374,9 @@ impl SshForwardRegistry {
             enabled: true,
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (mut bind_port, mut status, mut cancel) = self.start_local(&conn, &rule, true).await;
+        let open = self.until_closed(owner);
+        let (mut bind_port, mut status, mut cancel) =
+            self.start_local(&conn, &rule, true, &open).await;
         // Taken here, or a privileged port this process may not bind. Neither
         // is a reason to fail: 0 asks the OS for one that works, which is what
         // this did before it tried for the matching number.
@@ -1221,7 +1388,7 @@ impl SshForwardRegistry {
                 "loopback forward could not keep :{remote_port} locally ({e}); asking the OS for a port"
             );
             rule.bind_port = 0;
-            (bind_port, status, cancel) = self.start_local(&conn, &rule, true).await;
+            (bind_port, status, cancel) = self.start_local(&conn, &rule, true, &open).await;
             if let Some(e) = bind_error(&status) {
                 return Err(io::Error::other(e));
             }
@@ -1240,9 +1407,12 @@ impl SshForwardRegistry {
             auto_local: true,
             enabled: true,
         };
-        if let Some(cancel) = self.file(owner, entry) {
+        if let Some(cancel) = self.file(owner, &open, entry) {
             Self::cancel(cancel).await;
-            return Err(io::Error::other("the pane was closed"));
+            return Err(io::Error::other(match owner {
+                ForwardOwner::Pane(_) => "the pane was closed",
+                ForwardOwner::Workspace(_) => "the workspace was closed",
+            }));
         }
         Ok(LoopbackForward {
             local_port: bind_port,
@@ -1356,6 +1526,7 @@ impl SshManager {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::FakeSshd;
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1465,7 +1636,7 @@ mod tests {
     #[test]
     fn remote_forward_table_lookup() {
         let table = RemoteForwardTable::default();
-        let asker = table.register("localhost", 9000, "127.0.0.1", 3000);
+        let asker = table.register("localhost", 9000, "127.0.0.1", 3000, watch::channel(()).1);
         asker.expect("the port is free").told();
         assert_eq!(
             table.lookup("localhost", 9000),
@@ -1739,7 +1910,7 @@ mod tests {
     #[test]
     fn remote_forward_table_rekey() {
         let table = RemoteForwardTable::default();
-        let asker = table.register("", 0, "127.0.0.1", 3000);
+        let asker = table.register("", 0, "127.0.0.1", 3000, watch::channel(()).1);
         asker.expect("the port is free").told();
         table.rekey("", 0, 40000);
         assert_eq!(
@@ -1753,7 +1924,7 @@ mod tests {
     #[test]
     fn a_remote_forward_nobody_waits_for_keeps_its_port_and_lets_nobody_in() {
         let table = RemoteForwardTable::default();
-        let asker = table.register("", 0, "127.0.0.1", 3000);
+        let asker = table.register("", 0, "127.0.0.1", 3000, watch::channel(()).1);
         let asker = asker.expect("the port is free");
         let target = Some(("127.0.0.1".to_string(), 3000));
         assert_eq!(table.lookup("", 0), target, "it is waited for");
@@ -1762,11 +1933,15 @@ mod tests {
         for address in ["", "127.0.0.1"] {
             assert_eq!(table.lookup(address, 4022), None, "{address:?}");
         }
-        assert!(table.register("", 4022, "127.0.0.1", 22).is_none());
+        assert!(
+            table
+                .register("", 4022, "127.0.0.1", 22, watch::channel(()).1)
+                .is_none()
+        );
 
         // Nor does anybody who comes in by it get to where another on that port
         // goes, which has only those that are surely its own.
-        let other = table.register("localhost", 4022, "127.0.0.1", 22);
+        let other = table.register("localhost", 4022, "127.0.0.1", 22, watch::channel(()).1);
         other.expect("another address").told();
         let target = Some(("127.0.0.1".to_string(), 22));
         assert_eq!(table.lookup("localhost", 4022), target);
@@ -1775,6 +1950,46 @@ mod tests {
         }
         table.unregister("", 4022);
         assert_eq!(table.lookup("127.0.0.1", 4022), target);
+    }
+
+    /// Somebody came in by it over there, and the target here has not taken the
+    /// connection yet.
+    #[tokio::test]
+    async fn who_is_not_through_goes_with_a_remote_forward_that_is_taken_down() {
+        let table = RemoteForwardTable::default();
+        let (_open, owner) = watch::channel(());
+        let asker = table.register("", 0, "127.0.0.1", 22, owner);
+        asker.expect("the port is free").told();
+        let (_, until) = table.way_in("", 0).expect("the forward is up");
+        let (mut client, stream) = tokio::io::duplex(64);
+        let carried = tokio::spawn(until.carry(async move {
+            let target = std::future::pending::<tokio::io::DuplexStream>().await;
+            Some((stream, target))
+        }));
+
+        table.rekey("", 0, 4022);
+        let is_cut = async |client: &mut tokio::io::DuplexStream, within| {
+            let read = tokio::time::timeout(within, client.read_u8()).await;
+            read.is_ok_and(|read| read.is_err())
+        };
+        assert!(!is_cut(&mut client, Duration::from_millis(50)).await);
+        table.unregister("", 4022);
+        assert!(is_cut(&mut client, Duration::from_secs(20)).await);
+        carried.await.unwrap();
+    }
+
+    /// The far host may take minutes to find out, and the pane may be closed
+    /// meanwhile.
+    #[tokio::test]
+    async fn a_probe_that_is_given_up_lets_go_of_the_connection() {
+        let sshd = FakeSshd::connect_unanswering().await;
+        let conn = Arc::downgrade(&sshd.conn);
+        let mut probe = Box::pin(probe_target(sshd.conn, "10.255.255.1".into(), 80));
+        let answer = tokio::time::timeout(Duration::from_millis(50), &mut probe).await;
+        assert!(answer.is_err(), "nobody answers: {answer:?}");
+        assert!(conn.upgrade().is_some());
+        drop(probe);
+        assert!(conn.upgrade().is_none());
     }
 
     fn push_disabled(

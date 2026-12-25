@@ -60,9 +60,10 @@ pub struct Loan {
     _open: watch::Sender<()>,
 }
 
-/// Returns once the loan that `lent` is of has ended.
-async fn ended(lent: &mut watch::Receiver<()>) {
-    while lent.changed().await.is_ok() {}
+/// Returns once the sender of `open` is gone, which is how a loan ends, and a
+/// forward or whom it is for.
+pub(super) async fn ended(open: &mut watch::Receiver<()>) {
+    while open.changed().await.is_ok() {}
 }
 
 fn has_ended(lent: &watch::Receiver<()>) -> bool {

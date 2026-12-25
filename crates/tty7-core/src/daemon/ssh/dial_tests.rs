@@ -696,6 +696,8 @@ fn a_jump_host_that_stops_answering_frees_itself_and_the_target() {
 #[cfg(unix)]
 mod agent_forwarding;
 
+mod forward_connections;
+
 mod host_key_checks;
 
 /// The agent, on a socket `SSH_AUTH_SOCK` names.
@@ -1675,7 +1677,8 @@ mod unanswered_forward {
         let host = Host::start(Plan::default()).await;
         let mgr = manager(FAR);
         let conn = dial(mgr, &host.spec()).await.expect("connect");
-        let mut adding = Box::pin(conn.add_remote_forward("127.0.0.1", 0, "127.0.0.1", 22));
+        let (_open, owner) = tokio::sync::watch::channel(());
+        let mut adding = Box::pin(conn.add_remote_forward("127.0.0.1", 0, "127.0.0.1", 22, owner));
         tokio::select! {
             biased;
             up = &mut adding => panic!("{up:?} before the server was asked"),

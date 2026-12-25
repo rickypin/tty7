@@ -103,6 +103,22 @@ a profile **→ Port forwarding**; a rule saved switched off is listed but not
 opened. Rules added mid-session are still gone when the session ends, on or
 off.
 
+## Connections that are open already
+
+Switching a forward off or removing it keeps new connections out. One that has
+reached its target by then goes on until either end closes it, as with
+`ssh -O cancel`. One that is still on its way there is closed.
+
+Closing the pane closes everything that came in by its forwards, in either
+direction, also by those you had switched off or removed before. Other panes
+that share the SSH connection keep theirs. In a remote workspace the forwards
+belong to the workspace and not to a pane: they and their connections go when
+you stop or delete the workspace while its window is open.
+
+A program that connects to a Dynamic forward has 30 seconds to say where it
+wants to go. SOCKS clients do that right away; one that does not is
+disconnected. The time the server then takes to get there does not count.
+
 <Frame caption="The Ports section with a local forward and a dynamic (SOCKS) rule">
   <img src="/images/ports.webp" alt="The ports section" />
 </Frame>

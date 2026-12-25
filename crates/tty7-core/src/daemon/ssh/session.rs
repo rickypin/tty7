@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, Sig};
+use tokio::sync::watch;
 
 use crate::daemon::install::ProvedServer;
 use crate::daemon::protocol::WinSize;
@@ -430,7 +431,7 @@ fn refuses_every_session(e: &russh::Error) -> bool {
     )
 }
 
-/// A connection of another host's, carried by an [`SshConnection`].
+/// A connection to somewhere else, carried by an [`SshConnection`].
 pub struct Tunnel {
     pub(super) stream: russh::ChannelStream<Msg>,
     _in_use: tokio::sync::watch::Sender<()>,
@@ -577,6 +578,9 @@ impl SshConnection {
         self.open_session_channel().await.map(CommandChannel::new)
     }
 
+    /// A channel to get to another host through, for a caller that may stop
+    /// waiting for it.
+    ///
     /// Not bounded by [`CHANNEL_OPEN_TIMEOUT`]: the server answers a
     /// direct-tcpip open only once its own connect to `host:port` succeeds or
     /// fails, and a target that drops SYNs keeps it waiting a TCP connect
@@ -585,23 +589,6 @@ impl SshConnection {
     /// reads dead) and send the next pane to dial and authenticate afresh. A
     /// peer that really has stopped answering is caught by the keepalive,
     /// which fails this open along with the session.
-    pub async fn open_direct_tcpip(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<Channel<Msg>, russh::Error> {
-        self.handle
-            .channel_open_direct_tcpip(
-                host.to_string(),
-                u32::from(port),
-                "127.0.0.1".to_string(),
-                0,
-            )
-            .await
-    }
-
-    /// A channel to dial another host through, for a caller that may stop
-    /// waiting for it.
     ///
     /// russh closes nothing when the answer to an open finds nobody waiting:
     /// the channel, and this host's connection to the target, would stay open
@@ -720,16 +707,19 @@ impl SshConnection {
     /// the server forwarding a port nobody here knows of. It is taken back.
     /// Until then the port cannot be asked for again, and whoever comes in by
     /// it is turned away.
+    ///
+    /// What came in by the forward is cut when `owner` ends.
     pub async fn add_remote_forward(
         &self,
         bind_host: &str,
         bind_port: u16,
         target_host: &str,
         target_port: u16,
+        owner: watch::Receiver<()>,
     ) -> Result<u16, String> {
         let Some(asker) =
             self.remote_forwards
-                .register(bind_host, bind_port, target_host, target_port)
+                .register(bind_host, bind_port, target_host, target_port, owner)
         else {
             return Err(format!(
                 "{bind_host}:{bind_port} is already forwarded on this connection, \
@@ -959,7 +949,7 @@ mod tests {
 
         let opened = tokio::time::timeout(
             CHANNEL_OPEN_TIMEOUT * 2,
-            sshd.conn.open_direct_tcpip("10.255.255.1", 80),
+            sshd.conn.open_tunnel("10.255.255.1", 80),
         )
         .await;
         assert!(opened.is_err(), "the open is still waiting on the target");

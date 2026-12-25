@@ -9,7 +9,7 @@ use crate::daemon::protocol::{AuthPromptKind, AuthResponse};
 
 use super::agent::AgentForwarding;
 use super::broker::PromptBroker;
-use super::forward::{self, RemoteForwardTable};
+use super::forward::RemoteForwardTable;
 use super::known_hosts::{self, HostKeyStatus};
 
 pub struct ClientHandler {
@@ -232,9 +232,9 @@ impl russh::client::Handler for ClientHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some((target_host, target_port)) = self
+        let Some(((target_host, target_port), until)) = self
             .remote_forwards
-            .lookup(connected_address, connected_port as u16)
+            .way_in(connected_address, connected_port as u16)
         else {
             log::info!(
                 "rejecting unmatched forwarded-tcpip channel on {connected_address}:{connected_port}"
@@ -243,16 +243,17 @@ impl russh::client::Handler for ClientHandler {
         };
         reply.accept().await;
         let stream = channel.into_stream();
-        tokio::spawn(async move {
+        tokio::spawn(until.carry(async move {
             match TcpStream::connect((target_host.as_str(), target_port)).await {
-                Ok(sock) => {
-                    let _ = forward::bridge(stream, sock).await;
+                Ok(sock) => Some((stream, sock)),
+                Err(e) => {
+                    log::info!(
+                        "remote forward: local connect to {target_host}:{target_port} failed: {e}"
+                    );
+                    None
                 }
-                Err(e) => log::info!(
-                    "remote forward: local connect to {target_host}:{target_port} failed: {e}"
-                ),
             }
-        });
+        }));
         Ok(())
     }
 
