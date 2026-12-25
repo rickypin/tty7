@@ -2953,7 +2953,7 @@ mod ssh_host_row_tests {
             let mut profile = SshProfile::new("build-box");
             profile.id = saved;
             profile.user = "me".to_string();
-            profile.host = "build-box".to_string();
+            profile.host = "other-box".to_string();
             cfg.ssh_profiles = vec![profile];
             cx.set_global(cfg);
 
@@ -2992,6 +2992,15 @@ mod ssh_host_row_tests {
                 ("me", "build-box", 22)
             );
             assert_eq!(label, t(L10nKey::SwitcherSaveAsHost));
+
+            // Once that login is a saved host, it is not one to save again.
+            cx.global_mut::<Config>().ssh_profiles[0].host = "build-box".to_string();
+            let edits = Some((
+                TabHostForm::Saved(RemoteTarget::Profile { id: saved }),
+                t(L10nKey::SwitcherEditHost),
+            ));
+            assert_eq!(app.tab_ssh_host_form(1, window, cx), edits);
+            cx.global_mut::<Config>().ssh_profiles[0].host = "other-box".to_string();
 
             // One opened from a saved host edits that host — by its id, so the
             // form lands on the record the connection actually came from.

@@ -5942,8 +5942,17 @@ mod host_clipboard_tests {
         let (app, mut vcx) = page_with(true, cx);
         for (host, saved) in [("build.example.com", true), ("other.example.com", false)] {
             let target = RemoteTarget::direct("ana", host, 22);
+            let row = app.read_with(&vcx, |_, cx| {
+                crate::ui::switcher::host_form_row(&target, cx)
+            });
+            let (label, opens) = row.expect("there is a form for it");
+            let key = match saved {
+                true => L10nKey::SwitcherEditHost,
+                false => L10nKey::SwitcherSaveAsHost,
+            };
+            assert_eq!(label, t(key), "{host}");
             app.update_in(&mut vcx, |app, window, cx| {
-                app.edit_ssh_host_of_target(&target, window, cx)
+                app.edit_ssh_host_of_target(&opens, window, cx)
             });
             vcx.run_until_parked();
             assert_eq!(shown(&app, &mut vcx), saved);

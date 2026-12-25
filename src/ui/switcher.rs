@@ -2790,8 +2790,8 @@ impl Tty7App {
                                 .xsmall(),
                         )
                         .tooltip(t(L10nKey::TabTooltipMore))
-                        .dropdown_menu(move |menu, _window, _cx| {
-                            row_menu(menu, &menu_ref, &menu_host, app.clone())
+                        .dropdown_menu(move |menu, _window, cx| {
+                            row_menu(menu, &menu_ref, &menu_host, app.clone(), cx)
                         }),
                     ),
             )
@@ -2823,8 +2823,8 @@ impl Tty7App {
                 )
                 .into_any_element(),
             false => line
-                .context_menu(move |menu, _window, _cx| {
-                    row_menu(menu, &ctx_ref, &ctx_host, app2.clone())
+                .context_menu(move |menu, _window, cx| {
+                    row_menu(menu, &ctx_ref, &ctx_host, app2.clone(), cx)
                 })
                 .into_any_element(),
         }
@@ -3481,11 +3481,22 @@ pub(crate) fn host_form_label(target: &RemoteTarget) -> Option<&'static str> {
     }
 }
 
+/// The row for `target`'s form: what it says, and the machine whose form it
+/// opens.
+pub(crate) fn host_form_row(
+    target: &RemoteTarget,
+    cx: &App,
+) -> Option<(&'static str, RemoteTarget)> {
+    let form = crate::ui::ssh_connect::host_form_target(target, cx);
+    Some((host_form_label(&form)?, form))
+}
+
 fn row_menu(
     menu: gpui_component::menu::PopupMenu,
     row: &RowRef,
     host: &GroupRef,
     app: gpui::WeakEntity<Tty7App>,
+    cx: &App,
 ) -> gpui_component::menu::PopupMenu {
     let (a1, a2, a3, a4) = (app.clone(), app.clone(), app.clone(), app.clone());
     let (id, adopt) = (row.id, row.adopt.is_some());
@@ -3534,7 +3545,7 @@ fn row_menu(
                 ),
             ),
     };
-    host_menu(menu, host, app)
+    host_menu(menu, host, app, cx)
 }
 
 /// The machine verbs that used to live on the group headers, now appended
@@ -3544,6 +3555,7 @@ fn host_menu(
     menu: gpui_component::menu::PopupMenu,
     host: &GroupRef,
     app: gpui::WeakEntity<Tty7App>,
+    cx: &App,
 ) -> gpui_component::menu::PopupMenu {
     let Some(target) = host.target.clone() else {
         return menu;
@@ -3566,11 +3578,10 @@ fn host_menu(
         }),
     );
     // The host as it is configured, reachable from the one place it is on
-    // screen. A machine dialled by address has no profile yet, so the same
-    // row offers to make one instead (#438).
-    let menu = match host_form_label(&target) {
-        Some(label) => {
-            let for_edit = target.clone();
+    // screen. A machine dialled by address may have no profile yet, and the
+    // same row then offers to make one instead (#438).
+    let menu = match host_form_row(&target, cx) {
+        Some((label, for_edit)) => {
             menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                 let for_edit = for_edit.clone();
                 let _ = a4.update(cx, |this, cx| {

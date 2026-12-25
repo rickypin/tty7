@@ -226,19 +226,8 @@ impl Tty7App {
         cx: &mut gpui::Context<Self>,
     ) {
         use crate::core::session::RemoteTarget;
-        // One that has been saved already is the one to change: it is also the
-        // one that says what the machine may do here.
-        let saved = match target {
-            RemoteTarget::Profile { id } => Some(*id),
-            _ => super::remote_connect::public_spec_for(target, cx)
-                .ok()
-                .and_then(|spec| saved_host_reached_as(&spec, &cx.global::<Config>().ssh_profiles))
-                .map(|p| p.id),
-        };
-        if let Some(id) = saved {
-            return self.open_ssh_profile_in_settings(id, window, cx);
-        }
-        match target {
+        match &host_form_target(target, cx) {
+            RemoteTarget::Profile { id } => self.open_ssh_profile_in_settings(*id, window, cx),
             // An alias is read out of `~/.ssh/config`, which this form does not
             // write back to. Saving one lands a profile of our own carrying
             // everything the alias resolved to, under the alias's name.
@@ -262,9 +251,7 @@ impl Tty7App {
                 let target = crate::core::ssh_profile::to_connect_string(&profile);
                 self.open_ssh_profile_new_from_target(target, window, cx);
             }
-            RemoteTarget::Profile { .. }
-            | RemoteTarget::Wsl { .. }
-            | RemoteTarget::LocalStdio { .. } => {}
+            RemoteTarget::Wsl { .. } | RemoteTarget::LocalStdio { .. } => {}
         }
     }
 
@@ -420,6 +407,23 @@ pub(crate) fn why_not_redialled(spec: &NativeSshSpec, cx: &gpui::App) -> Option<
     .err()
 }
 
+/// The machine whose form `target` opens: the saved host that is the same login,
+/// where there is one. It is also the one that says what the machine may do.
+pub(crate) fn host_form_target(
+    target: &crate::core::session::RemoteTarget,
+    cx: &gpui::App,
+) -> crate::core::session::RemoteTarget {
+    use crate::core::session::RemoteTarget;
+    if matches!(target, RemoteTarget::Profile { .. }) {
+        return target.clone();
+    }
+    match super::remote_connect::public_spec_for(target, cx) {
+        Ok(spec) => saved_host_reached_as(&spec, &cx.global::<Config>().ssh_profiles)
+            .map_or_else(|| target.clone(), |p| RemoteTarget::Profile { id: p.id }),
+        Err(_) => target.clone(),
+    }
+}
+
 fn saved_host_of<'a>(spec: &NativeSshSpec, cfg: &'a Config) -> Option<&'a SshProfile> {
     let id = Uuid::parse_str(spec.profile_id.as_deref()?).ok()?;
     cfg.ssh_profiles.iter().find(|p| p.id == id)
@@ -464,7 +468,7 @@ fn saved_host_reached_as<'a>(
     profiles: &'a [SshProfile],
 ) -> Option<&'a SshProfile> {
     fn same_login(a: &NativeSshSpec, b: &NativeSshSpec) -> bool {
-        a.host.eq_ignore_ascii_case(&b.host)
+        a.host == b.host
             && a.port == b.port
             && a.user == b.user
             && a.proxy == b.proxy
@@ -476,8 +480,8 @@ fn saved_host_reached_as<'a>(
     }
     profiles
         .iter()
-        // What the way there is can mean reading files, and few are left here.
-        .filter(|p| p.port == spec.port && p.host.eq_ignore_ascii_case(&spec.host))
+        // What the way there is can take a look at the ssh config.
+        .filter(|p| p.port == spec.port && p.host == spec.host)
         .find(|p| {
             build_spec(p, profiles, &NoCredentials, true, &config_alias_resolver)
                 .is_ok_and(|saved| same_login(&saved, spec))
@@ -556,7 +560,7 @@ fn build_spec_inner(
     };
 
     let mut key_passphrases: HashMap<String, String> = HashMap::new();
-    if matches!(profile.auth, AuthMode::Auto | AuthMode::PublicKey) {
+    if matches!(profile.auth, AuthMode::Auto | AuthMode::PublicKey) && !store.is_none() {
         // Whichever list the daemon will actually offer (#484, #513): the
         // profile's own files, or — only when it names none — the same
         // `~/.ssh` defaults, from the one shared candidate list. The daemon
@@ -631,7 +635,8 @@ pub(crate) enum TabHostForm {
 ///
 /// A transient profile is handed a fresh uuid on its way to the daemon, so an
 /// id alone does not mean a host was saved — only one that still resolves
-/// against the saved list does. Anything else is an address worth keeping.
+/// against the saved list does, or the login it leads to when that is saved.
+/// Anything else is an address worth keeping.
 ///
 /// The `Direct` this hands back is the gate and the label, not the draft:
 /// [`host_form_label`] reads it to decide the row exists and what it says,
@@ -648,7 +653,8 @@ pub(crate) fn ssh_host_target_of_spec(
         .profile_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
-        .filter(|id| profiles.iter().any(|p| p.id == *id));
+        .filter(|id| profiles.iter().any(|p| p.id == *id))
+        .or_else(|| saved_host_reached_as(spec, profiles).map(|p| p.id));
     match saved {
         Some(id) => RemoteTarget::Profile { id },
         None => RemoteTarget::direct(spec.user.clone(), spec.host.clone(), spec.port),
@@ -1230,6 +1236,12 @@ mod tests {
         ] {
             assert!(!dialled(&other, None, &[web(true)]), "{other:?}");
         }
+
+        // A proxy command is given the name as it is written, and may mind.
+        let mut named = web(true);
+        named.host = "Web".into();
+        assert!(dialled(&named, None, std::slice::from_ref(&named)));
+        assert!(!dialled(&but(|p| p.host = "web".into()), None, &[named]));
 
         // The address is another machine on the other side of the jump host.
         let both = [bastion.clone(), behind.clone()];
