@@ -137,6 +137,9 @@ pub(crate) struct OpenFile {
     indent: Indent,
     disk_mtime: Option<MTime>,
     saving: bool,
+    /// The file was seen to change while it was being saved: by the save, or by
+    /// something else.
+    look_again: bool,
     save_pending: bool,
     save_then_close: bool,
     /// Moves on when the file is saved to another machine, so what the last one
@@ -888,8 +891,8 @@ enum SaveOutcome {
 }
 
 /// Writes `bytes` to `target`, first making sure nothing else wrote it since
-/// the buffer last matched it. `expect` is `None` to write regardless — a
-/// Save As, an Overwrite the user chose, or a file being recreated.
+/// the buffer last matched it, or was last said to have no file. `expect` is
+/// `None` to write regardless — a Save As, or an Overwrite the user chose.
 ///
 /// This is also the only external-change detection a host without a watcher
 /// gets: an SFTP buffer never hears about someone else's edit until now.
@@ -897,11 +900,13 @@ fn write_checked(
     h: &dyn tty7_core::host::Host,
     target: &Path,
     bytes: &[u8],
-    expect: Option<Option<MTime>>,
+    expect: Option<Observed>,
 ) -> SaveOutcome {
     if let Some(expected) = expect {
         match h.stat(target) {
-            Ok(meta) if meta.mtime != expected => return SaveOutcome::Conflict(meta.mtime),
+            Ok(meta) if Observed::Present(meta.mtime) != expected => {
+                return SaveOutcome::Conflict(meta.mtime);
+            }
             Ok(_) => {}
             // Gone since it was opened: saving puts it back, which is what a
             // save of a deleted file means.
@@ -1461,6 +1466,7 @@ impl Tty7App {
             indent,
             disk_mtime: mtime,
             saving: false,
+            look_again: false,
             save_pending: false,
             save_then_close: false,
             save_seq: 0,
@@ -1877,8 +1883,13 @@ impl Tty7App {
         };
         f.saving = true;
         let expect = match (force, f.conflict) {
-            (true, _) | (_, Some(DiskConflict::Deleted)) => None,
-            _ => Some(f.disk_mtime),
+            (true, _) => None,
+            // On a host that gives no times, the version that the user is still
+            // being asked about cannot be told from what `disk_mtime` says.
+            (_, Some(DiskConflict::Deleted | DiskConflict::Changed(None))) => {
+                Some(Observed::Missing)
+            }
+            _ => Some(Observed::Present(f.disk_mtime)),
         };
         let written = Fingerprint::of_chunks(buffer.chunks());
         let format = f.format;
@@ -1909,6 +1920,15 @@ impl Tty7App {
                     app.editor_save_file(id, false, force, window, cx);
                     return;
                 }
+                // A conflict is known of already.
+                if std::mem::take(&mut f.look_again) && !matches!(outcome, SaveOutcome::Conflict(_))
+                {
+                    let path = f.path.clone();
+                    app.editor_handle_external_change(&path, window, cx);
+                }
+                let Some(f) = app.buffer_mut(id) else {
+                    return;
+                };
                 match outcome {
                     SaveOutcome::Saved(mtime) => {
                         f.disk_mtime = mtime;
@@ -1939,6 +1959,11 @@ impl Tty7App {
                     SaveOutcome::Conflict(observed) => {
                         f.save_then_close = false;
                         f.note_disk_changed(observed);
+                        // The disk has something else, so this text is unsaved
+                        // even if nobody edited it. Without that, the next
+                        // event would replace it behind the question.
+                        f.saved = None;
+                        app.editor_note_edit(id, cx);
                         app.editor_saves_failed(id);
                         app.editor_ask_overwrite(id, window, cx);
                     }
@@ -3078,7 +3103,7 @@ impl Tty7App {
             return;
         };
         match classify_external_change(f.saving, f.dirty, f.disk_mtime, observed) {
-            ExternalChange::Ignore => {}
+            ExternalChange::Ignore => f.look_again |= f.saving,
             ExternalChange::Conflict => {
                 let Observed::Present(mtime) = observed else {
                     return;
@@ -4151,23 +4176,26 @@ impl Tty7App {
                     )
                     .debug_selector(|| "editor-conflict-reload".into()),
                 )
-                .child(dialog::button(
-                    "editor-conflict-keep",
-                    t(L10nKey::KeepMine),
-                    Tone::Primary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, _w, cx| {
-                        if let Some(f) = this.buffer_mut(id) {
-                            // The version seen on disk is now the one a
-                            // save is allowed to replace.
-                            f.disk_mtime = observed;
-                            f.conflict = None;
-                            cx.notify();
-                        }
-                    }),
-                ))
+                .child(
+                    dialog::button(
+                        "editor-conflict-keep",
+                        t(L10nKey::KeepMine),
+                        Tone::Primary,
+                        true,
+                        rungs,
+                        cx,
+                        cx.listener(move |this, _, _w, cx| {
+                            if let Some(f) = this.buffer_mut(id) {
+                                // The version seen on disk is now the one a
+                                // save is allowed to replace.
+                                f.disk_mtime = observed;
+                                f.conflict = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .debug_selector(|| "editor-conflict-keep".into()),
+                )
                 .into_any_element(),
             DiskConflict::Deleted => row
                 .child(message(L10nKey::EditorFileDeletedOnDisk))
@@ -4185,17 +4213,20 @@ impl Tty7App {
                     )
                     .debug_selector(|| "editor-deleted-close".into()),
                 )
-                .child(dialog::button(
-                    "editor-deleted-save",
-                    t(L10nKey::Save),
-                    Tone::Primary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, window, cx| {
-                        this.editor_save_file(id, false, true, window, cx);
-                    }),
-                ))
+                .child(
+                    dialog::button(
+                        "editor-deleted-save",
+                        t(L10nKey::Save),
+                        Tone::Primary,
+                        true,
+                        rungs,
+                        cx,
+                        cx.listener(move |this, _, window, cx| {
+                            this.editor_save_file(id, false, false, window, cx);
+                        }),
+                    )
+                    .debug_selector(|| "editor-deleted-save".into()),
+                )
                 .into_any_element(),
         }
     }
