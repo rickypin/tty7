@@ -245,6 +245,11 @@ fn main() {
             "run_reports_on_a_line_of_its_own",
             run_reports_on_a_line_of_its_own,
         ),
+        #[cfg(unix)]
+        (
+            "run_answers_what_a_terminal_would_and_once",
+            run_answers_what_a_terminal_would_and_once,
+        ),
         (
             "ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace",
             ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace,
@@ -5215,6 +5220,28 @@ fn a_pane_that_finds_no_workspace_to_go_into_is_ended(daemon: &Daemon) {
 }
 
 /// A command need not end its last line. The report is still on one of its own.
+/// A program can ask the terminal what it is and wait for the answer, which
+/// with `run` is the pane's only client to give. By the time it asks, `run` has
+/// long been attached, so the server leaves the answer to it.
+#[cfg(unix)]
+fn run_answers_what_a_terminal_would_and_once(daemon: &Daemon) {
+    let asks = r#"
+        stty raw -echo min 0 time 100
+        hex() { dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'; }
+        sleep 1
+        printf '\033[c'
+        first=$(hex)
+        stty time 10
+        printf 'told:%s then:%s.' "$first" "$(hex)"
+    "#;
+    let out = output_in_time(daemon.cli(&["run", "--", "/bin/sh", "-c", asks]));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("told:1b5b3f3663 then:."),
+        "ESC [ ? 6 c, and nothing after it: {out:?}"
+    );
+}
+
 fn run_reports_on_a_line_of_its_own(daemon: &Daemon) {
     let unended = if cfg!(windows) {
         "echo|set /p=tty7_e2e_unended"
