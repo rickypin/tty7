@@ -46,7 +46,8 @@ pub(super) async fn connect() -> Result<AgentClient<Socket>, russh::keys::Error>
 /// Whether the server at the other end of a connection can have the agent.
 #[derive(Clone)]
 pub struct AgentForwarding {
-    lent: Arc<Mutex<Weak<Loan>>>,
+    /// The last loan there was, and what tells that it has ended.
+    lent: Arc<Mutex<Option<(Weak<Loan>, watch::Receiver<()>)>>>,
     room: Arc<Semaphore>,
     connect_within: Duration,
 }
@@ -54,11 +55,18 @@ pub struct AgentForwarding {
 /// The agent, lent to a host for as long as one of the panes that forward it
 /// there holds this. The end of a loan is final: a pane that comes right after
 /// begins another, and what was using the agent does not go on with that.
-pub struct Loan(watch::Sender<()>);
+pub struct Loan {
+    /// Closes as this is dropped, which is what [`ended`] waits for.
+    _open: watch::Sender<()>,
+}
 
 /// Returns once the loan that `lent` is of has ended.
 async fn ended(lent: &mut watch::Receiver<()>) {
     while lent.changed().await.is_ok() {}
+}
+
+fn has_ended(lent: &watch::Receiver<()>) -> bool {
+    lent.has_changed().is_err()
 }
 
 impl AgentForwarding {
@@ -77,49 +85,67 @@ impl AgentForwarding {
 
     /// For a pane that forwards the agent to hold.
     pub(super) fn lend(&self) -> Arc<Loan> {
-        let mut lent = self.lent.lock().unwrap();
-        lent.upgrade().unwrap_or_else(|| {
-            let loan = Arc::new(Loan(watch::channel(()).0));
-            *lent = Arc::downgrade(&loan);
+        let mut last = self.lent.lock().unwrap();
+        let goes_on = last.as_ref().and_then(|(loan, _)| loan.upgrade());
+        goes_on.unwrap_or_else(|| {
+            let (_open, lent) = watch::channel(());
+            let loan = Arc::new(Loan { _open });
+            *last = Some((Arc::downgrade(&loan), lent));
             loan
         })
     }
 
     /// The loan there is now, for [`ended`].
+    ///
+    /// It is not held here, not even for a moment: that would keep it going
+    /// after the last pane has let go of it.
     pub(super) fn lent(&self) -> Option<watch::Receiver<()>> {
-        let lent = self.lent.lock().unwrap();
-        // Let go of again before the lock is: it must not be this one that
-        // hands a loan on to the next pane.
-        let loan = lent.upgrade()?;
-        Some(loan.0.subscribe())
+        let last = self.lent.lock().unwrap();
+        let (_, lent) = last.as_ref()?;
+        (!has_ended(lent)).then(|| lent.clone())
     }
 
     /// Answers a server that opens a channel to the agent, and carries the
     /// channel to its end if it can have it.
-    ///
-    /// All of it on a task of its own. The connection stands still until this
-    /// returns, and it is what the answer goes through.
     pub(super) fn serve(&self, host: String, channel: Channel<Msg>, reply: ChannelOpenHandle) {
-        let forwarding = self.clone();
-        tokio::spawn(async move {
-            let agent = async {
-                let agent = connect_within(forwarding.connect_within).await?;
-                Ok(agent.into_inner())
-            };
-            forwarding.join(&host, channel, reply, agent).await;
+        let within = self.connect_within;
+        self.serve_with(host, channel, reply, async move {
+            Ok(connect_within(within).await?.into_inner())
         });
     }
 
-    /// Joins `channel` to the agent that `connecting` comes to, for as long as
-    /// the loan lasts that there is now.
+    /// [`serve`](Self::serve), with the agent that `connecting` comes to.
+    ///
+    /// All of it on a task of its own. The connection stands still until this
+    /// returns, and it is what the answer goes through. But the loan the
+    /// channel is under is the one there is now: by the time the task has its
+    /// first turn, another may have begun.
+    fn serve_with<A: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        host: String,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        connecting: impl Future<Output = Result<A, String>> + Send + 'static,
+    ) {
+        let lent = self.lent();
+        let forwarding = self.clone();
+        tokio::spawn(async move {
+            forwarding
+                .join(&host, channel, reply, lent, connecting)
+                .await;
+        });
+    }
+
+    /// Joins `channel` to the agent for as long as the loan lasts.
     async fn join<A: AsyncRead + AsyncWrite + Unpin>(
         &self,
         host: &str,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
+        lent: Option<watch::Receiver<()>>,
         connecting: impl Future<Output = Result<A, String>>,
     ) {
-        let (mut lent, agent, room) = match self.agent_for_the_host(connecting).await {
+        let (mut lent, agent, room) = match self.agent_for_the_host(lent, connecting).await {
             Ok(agent) => agent,
             Err(why) => {
                 log::warn!("{host} asked for the SSH agent and does not get it: {why}");
@@ -161,18 +187,23 @@ impl AgentForwarding {
     /// under.
     async fn agent_for_the_host<A>(
         &self,
+        lent: Option<watch::Receiver<()>>,
         connecting: impl Future<Output = Result<A, String>>,
     ) -> Result<(watch::Receiver<()>, A, OwnedSemaphorePermit), String> {
         const NOT_LENT: &str = "no pane on this connection forwards it";
-        let mut lent = self.lent().ok_or(NOT_LENT)?;
+        let mut lent = lent.ok_or(NOT_LENT)?;
         let room = Arc::clone(&self.room)
             .try_acquire_owned()
             .map_err(|_| format!("{MOST_AT_ONCE} programs there are connected to it"))?;
-        tokio::select! {
-            biased;
-            () = ended(&mut lent) => Err(NOT_LENT.to_string()),
-            agent = connecting => Ok((lent, agent?, room)),
+        let agent = tokio::select! {
+            () = ended(&mut lent) => return Err(NOT_LENT.to_string()),
+            agent = connecting => agent?,
+        };
+        // The loan may have ended while the last step of that was taken.
+        if has_ended(&lent) {
+            return Err(NOT_LENT.to_string());
         }
+        Ok((lent, agent, room))
     }
 }
 
@@ -413,10 +444,8 @@ mod tests {
             reply: ChannelOpenHandle,
             connecting: impl Future<Output = Result<DuplexStream, String>> + Send + 'static,
         ) {
-            let forwarding = self.forwarding.clone();
-            tokio::spawn(async move {
-                forwarding.join("host", channel, reply, connecting).await;
-            });
+            self.forwarding
+                .serve_with("host".to_string(), channel, reply, connecting);
         }
 
         /// A program that is let in, and the agent's end of it.
@@ -448,6 +477,19 @@ mod tests {
     async fn is_hung_up_on(agent: &mut DuplexStream) {
         let read = in_time("the agent is hung up on", agent.read(&mut [0; 5])).await;
         assert_eq!(read.expect("the end"), 0);
+    }
+
+    async fn is_refused(opened: JoinHandle<Opened>) {
+        let opened = in_time("it is answered", opened).await.unwrap();
+        assert!(
+            matches!(
+                opened,
+                Err(russh::Error::ChannelOpenFailure(
+                    ChannelOpenFailure::AdministrativelyProhibited
+                ))
+            ),
+            "{opened:?}"
+        );
     }
 
     async fn ends(program: &mut Channel<server::Msg>) {
@@ -495,21 +537,69 @@ mod tests {
             if connects {
                 let _ = late.take().unwrap().send(here);
             }
-            let opened = in_time("it is answered", opened).await.unwrap();
-            assert!(
-                matches!(
-                    opened,
-                    Err(russh::Error::ChannelOpenFailure(
-                        ChannelOpenFailure::AdministrativelyProhibited
-                    ))
-                ),
-                "{opened:?}"
-            );
+            is_refused(opened).await;
             if connects {
                 is_hung_up_on(&mut agent).await;
             }
             assert_eq!(link.room(), MOST_AT_ONCE);
         }
+    }
+
+    /// No task has a turn between these, on the one thread there is, so the one
+    /// that connects finds the last loan and has never seen the one before.
+    #[tokio::test]
+    async fn a_request_is_not_let_in_by_a_loan_that_began_after_it() {
+        for lent_before in [true, false] {
+            let mut link = Link::up().await;
+            let loan = lent_before.then(|| link.forwarding.lend());
+            let (opened, channel, reply) = link.program().await;
+            let (here, mut agent) = tokio::io::duplex(1024);
+            link.join(channel, reply, std::future::ready(Ok(here)));
+            drop(loan);
+            let _next = link.forwarding.lend();
+            is_refused(opened).await;
+            is_hung_up_on(&mut agent).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_taken_back_in_the_turn_that_connects_to_it_is_refused() {
+        let mut link = Link::up().await;
+        let loan = link.forwarding.lend();
+        let (opened, channel, reply) = link.program().await;
+        let (here, mut agent) = tokio::io::duplex(1024);
+        link.join(channel, reply, async {
+            drop(loan);
+            Ok(here)
+        });
+        is_refused(opened).await;
+        is_hung_up_on(&mut agent).await;
+        assert_eq!(link.room(), MOST_AT_ONCE);
+    }
+
+    /// Also while another thread looks whether there is one, which must not
+    /// keep it going.
+    #[test]
+    fn a_loan_has_ended_once_nobody_holds_it() {
+        let forwarding = AgentForwarding::new(TOO_LONG);
+        let done = AtomicBool::new(false);
+        let went_on = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    forwarding.lent();
+                }
+            });
+            let went_on = (0..20_000).filter(|_| {
+                let loan = forwarding.lend();
+                let lent = forwarding.lent();
+                drop(loan);
+                !lent.is_some_and(|lent| has_ended(&lent))
+            });
+            let went_on = went_on.count();
+            done.store(true, Ordering::SeqCst);
+            went_on
+        });
+        assert_eq!(went_on, 0);
     }
 
     /// The goodbye to a program that is let in waits then, and so does the answer

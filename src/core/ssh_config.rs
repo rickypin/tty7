@@ -1918,17 +1918,30 @@ mod tests {
                 "  ForwardAgent Yes\n",
                 "Host other\n",
                 "  ForwardAgent /run/other-agent.sock\n",
+                "Host spaces\n",
+                "  ForwardAgent = \"/run/other agent.sock\"\n",
+                "Host same\n",
+                "  ForwardAgent=/run/other-agent.sock\n",
+                "  ForwardX11 = yes\n",
             ),
         )
         .unwrap();
 
         let report = import_report_from(ssh.join("config"), &root);
+        let ignored = report.ignored.iter();
+        let ignored: Vec<_> = ignored
+            .map(|opt| (opt.option.as_str(), opt.hosts.join(" ")))
+            .collect();
         assert_eq!(
-            report.ignored,
-            [IgnoredOption {
-                option: "ForwardAgent /run/other-agent.sock".into(),
-                hosts: vec!["other".into()],
-            }]
+            ignored,
+            [
+                ("ForwardAgent /run/other agent.sock", "spaces".to_string()),
+                (
+                    "ForwardAgent /run/other-agent.sock",
+                    "other same".to_string()
+                ),
+                ("ForwardX11 yes", "same".to_string()),
+            ]
         );
         let forwards = report.profiles.iter().filter(|h| h.profile.agent_forward);
         let forwards: Vec<_> = forwards.map(|h| h.profile.name.as_str()).collect();

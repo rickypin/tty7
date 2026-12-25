@@ -374,32 +374,42 @@ fn a_jump_host_gets_no_agent() {
 
 #[test]
 fn a_connection_has_the_agent_while_one_of_its_panes_forwards_it() {
-    let mgr = manager(FAR);
-    mgr.runtime.block_on(async {
-        let agent = FakeAgent::start(Manner::Answers);
-        let host = Host::start(Plan::default()).await;
-        let without = Pane::open(mgr, 1, &host, false).await;
-        let server = &without.shell.server;
-        refused(Program::start(server).await);
+    for the_later_one_first in [false, true] {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let agent = FakeAgent::start(Manner::Answers);
+            let host = Host::start(Plan::default()).await;
+            let without = Pane::open(mgr, 1, &host, false).await;
+            let server = &without.shell.server;
+            refused(Program::start(server).await);
 
-        let one = Pane::open(mgr, 2, &host, true).await;
-        let other = Pane::open(mgr, 3, &host, true).await;
-        assert_eq!(host.seen.taken(), 1, "all on one connection");
-        let mut program = Program::start(server).await.expect("let in");
-        program.lists_the_keys().await;
+            let mut panes = vec![
+                Pane::open(mgr, 2, &host, true).await,
+                Pane::open(mgr, 3, &host, true).await,
+            ];
+            assert_eq!(host.seen.taken(), 1, "all on one connection");
+            let mut program = Program::start(server).await.expect("let in");
+            program.lists_the_keys().await;
 
-        one.close();
-        until("its channel is closed", || {
-            host.seen.count("channel closed") == 1
-        })
-        .await;
-        program.lists_the_keys().await;
+            if the_later_one_first {
+                panes.reverse();
+            }
+            panes[0].close();
+            until("its channel is closed", || {
+                host.seen.count("channel closed") == 1
+            })
+            .await;
+            program.lists_the_keys().await;
+            let mut another = Program::start(server).await.expect("let in");
+            another.lists_the_keys().await;
 
-        other.close();
-        program.is_hung_up_on().await;
-        until("so is the agent", || agent.left() == 3).await;
-        refused(Program::start(server).await);
-    });
+            panes[1].close();
+            program.is_hung_up_on().await;
+            another.is_hung_up_on().await;
+            until("so is the agent", || agent.left() == 4).await;
+            refused(Program::start(server).await);
+        });
+    }
 }
 
 /// While the host is slow to open the session, and to say which shell it has.

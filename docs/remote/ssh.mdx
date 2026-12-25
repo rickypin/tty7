@@ -374,8 +374,9 @@ nothing remembers how that one was connected.
 - In an `Include`, only `*` and `?` in the name of the file are wildcards
 - No X11 forwarding, and `ForwardAgent` with the path of a socket forwards
   nothing: tty7 uses the one agent. The import names these lines among the options
-  it did not keep, but only those under the name of a host, and not the ones under
-  a pattern such as `Host *` or above the first `Host`
+  it did not keep, but only those under the name of a host, also in a file that is
+  included there, and not the ones under a pattern such as `Host *` or above the
+  first `Host`
 - No GSSAPI *directives* from `~/.ssh/config`. Kerberos `gssapi-with-mic` itself
   is supported — pick **GSSAPI** in a profile's Auth field — it is just not
   something the config-file resolution path reads
