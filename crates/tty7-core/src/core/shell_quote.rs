@@ -120,6 +120,24 @@ pub fn quote_for_shell(path: &str, shell_program: Option<&str>) -> String {
     quote_as(path, quoting_for(shell_program))
 }
 
+/// Quote `name` as the word that says which command to run.
+///
+/// The name may be an alias, and a POSIX shell looks for one only where the
+/// word was typed without quotes. So a name stays as it is if the shell reads
+/// it as itself there, which goes for a few more than [`quote_for_shell`]
+/// leaves alone: `gca!` too, as a `!` at the end of a word is no reference to
+/// the history.
+pub fn quote_command_for_shell(name: &str, shell_program: Option<&str>) -> String {
+    let word = name.strip_suffix('!').unwrap_or(name);
+    if quoting_for(shell_program) == Quoting::Posix
+        && !word.is_empty()
+        && word.chars().all(|c| is_bare(c) || ":,@".contains(c))
+    {
+        return name.to_string();
+    }
+    quote_for_shell(name, shell_program)
+}
+
 /// [`quote_for_shell`] with the dialect already decided.
 fn quote_as(path: &str, quoting: Quoting) -> String {
     if path.is_empty() {
@@ -211,6 +229,35 @@ mod tests {
         }
         assert!(types_as_written("cd '/tmp/my dir' && claude 'one\ntwo'"));
         assert!(types_as_written("cd /tmp/дом/日本"));
+    }
+
+    #[test]
+    fn a_command_s_name_is_quoted_only_if_the_shell_would_misread_it() {
+        for shell in [Some("/bin/zsh"), Some("bash"), Some("fish")] {
+            for name in ["ls", "gca!", "...", "g++", "git:log", "a,b", "x@y"] {
+                assert_eq!(quote_command_for_shell(name, shell), name, "{shell:?}");
+            }
+            for name in [
+                "a!b", "a!!", "!", "a*", "a b", "a;b", "a$b", "a&", "%", "a'b",
+            ] {
+                assert_eq!(
+                    quote_command_for_shell(name, shell),
+                    quote_for_shell(name, shell),
+                    "{shell:?}"
+                );
+                assert_ne!(quote_command_for_shell(name, shell), name, "{shell:?}");
+            }
+        }
+        // `,` and `@` are PowerShell's own there, and cmd has none of this.
+        for shell in [Some("pwsh"), Some("cmd.exe")] {
+            for name in ["gca!", "a,b", "@y"] {
+                assert_eq!(
+                    quote_command_for_shell(name, shell),
+                    quote_for_shell(name, shell),
+                    "{shell:?}"
+                );
+            }
+        }
     }
 
     #[test]

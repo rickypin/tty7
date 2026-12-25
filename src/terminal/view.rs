@@ -33,7 +33,7 @@ use crate::core::actions::{
     SendBackTab, SendTab, SplitDown, SplitRight, ToggleMaximizePane,
 };
 use crate::core::config::{BellMode, Config, LinkFileOpen, MouseZoomModifier};
-use crate::core::shell_quote::{quote_for_shell, types_as_written};
+use crate::core::shell_quote::{quote_command_for_shell, quote_for_shell, types_as_written};
 use crate::daemon::protocol::{RemoteContext, ShellSpec};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::own_window;
@@ -6634,7 +6634,15 @@ impl TerminalView {
         let line = self.cmd.text();
         let len = line.chars().count();
         let cursor = self.cmd.cursor().min(len);
-        let mut text = quote_for_shell(&cand.text, self.shell_program().as_deref());
+        let shell = self.shell_program();
+        // With more of the word behind it, a `!` is no longer at its end.
+        let ends_word = line.chars().nth(cursor).is_none_or(char::is_whitespace);
+        let mut text = match cand.kind {
+            CandidateKind::Command if ends_word => {
+                quote_command_for_shell(&cand.text, shell.as_deref())
+            }
+            _ => quote_for_shell(&cand.text, shell.as_deref()),
+        };
         if cand.is_dir() {
             if !text.ends_with('/') {
                 text.push('/');
@@ -16085,6 +16093,40 @@ mod gpui_tests {
             None,
             "nothing should be handed to the shell PTY"
         );
+    }
+
+    /// oh-my-zsh names several of its aliases like this one. In quotes it is a
+    /// command that is not there.
+    #[gpui::test]
+    fn an_alias_is_completed_without_quotes(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, _daemon) = harness(cx);
+        window
+            .update(cx, |view, _, _| {
+                let mut c = completion::Candidate {
+                    text: "gca!".to_string(),
+                    kind: CandidateKind::Command,
+                    start: 0,
+                    end: 3,
+                    description: None,
+                    icon: None,
+                };
+                view.cmd.set("gca");
+                view.completion_insert(&c, 0);
+                assert_eq!(view.cmd.text(), "gca! ");
+
+                for (line, completed) in [("gca -m x", "gca! -m x"), ("gcaxy", "'gca!'xy")] {
+                    view.cmd.set_with_cursor(line, 3);
+                    view.completion_insert(&c, 0);
+                    assert_eq!(view.cmd.text(), completed);
+                }
+
+                c.kind = CandidateKind::File;
+                view.cmd.set("gca");
+                view.completion_insert(&c, 0);
+                assert_eq!(view.cmd.text(), "'gca!' ", "a file is no alias");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
