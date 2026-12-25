@@ -1398,11 +1398,21 @@ mod tests {
         };
         let (host, _seen) = host_with_peer('/', move |req| {
             let reply = match req {
+                ControlRequest::Git { cwd, args } if args[2..] == ["--git-common-dir"] => {
+                    match cwd.as_str() {
+                        "/repo/.git/rr-cache" => out(0, "/repo/.git\n"),
+                        "/repo/.git/own.git" => out(0, "/repo/.git/own.git\n"),
+                        "/repo/.git/shim" => out(1, ""),
+                        "/shim/.git" => out(0, "/shim/.git\n"),
+                        other => panic!("nobody has to ask whose git directory {other} is"),
+                    }
+                }
                 ControlRequest::Git { cwd, args } => match (cwd.as_str(), args[0].as_str()) {
                     ("/repo", "rev-parse") => out(0, "/repo\n/repo/.git\n/repo/.git\n"),
                     ("/repo", "symbolic-ref") => out(0, "main\n"),
                     ("/repo", _) => out(0, "3\t1\tsrc/main.rs\n"),
-                    ("/plain" | "/repo/.git/rr-cache" | "/shim/.git", _) => out(128, ""),
+                    ("/plain" | "/shim/.git", _) => out(128, ""),
+                    (cwd, _) if cwd.starts_with("/repo/.git/") => out(128, ""),
                     ("/shim", _) => out(1, ""),
                     ("/gone", _) => {
                         ControlReply::Err(WireError::new(WireErrorKind::NotFound, "no cwd"))
@@ -1438,10 +1448,16 @@ mod tests {
         assert_eq!(probe_repo(h, inside), RepoProbe::GitDir("/repo".into()));
         assert_eq!(probe_home(h, inside), Some("/repo".into()));
         assert_eq!(
-            probe_repo(h, Path::new("/shim/.git")),
-            RepoProbe::Failed,
-            "nor is it no repository when that is what could not be found out"
+            probe_repo(h, Path::new("/repo/.git/own.git")),
+            RepoProbe::NotARepo
         );
+        for unknown in ["/repo/.git/shim", "/shim/.git"] {
+            assert_eq!(
+                probe_repo(h, Path::new(unknown)),
+                RepoProbe::Failed,
+                "nor is it no repository when that is what could not be found out"
+            );
+        }
     }
 
     #[test]
