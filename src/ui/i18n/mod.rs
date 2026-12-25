@@ -411,6 +411,8 @@ l10n_keys! {
     SettingsImportUnreadable,
     SettingsImportNoHosts,
     SettingsImportSummary,
+    SettingsImportChanged,
+    SettingsImportKept,
     SettingsImportIgnored,
     SettingsImportMoreOptions,
     SettingsDefaultsIntro,

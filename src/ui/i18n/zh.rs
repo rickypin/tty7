@@ -372,8 +372,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsImportUnreadable => "无法读取 {path}——没有导入任何内容。",
         L10nKey::SettingsImportNoHosts => "{path} 中没有可导入的主机——只有通配符或 Match 规则。",
         L10nKey::SettingsImportSummary => {
-            "新增 {count} 个主机——更新 {updated} 个，{unchanged} 个已是最新"
+            "新增 {count} 个主机——更新 {updated} 个，{unchanged} 个未改动"
         }
+        L10nKey::SettingsImportChanged => "已按文件修改：{hosts}",
+        L10nKey::SettingsImportKept => "与文件不同，但没有改动：{hosts}",
         L10nKey::SettingsImportIgnored => {
             "有 {count} 个选项在 tty7 中没有对应设置，仍留在文件里：{options}"
         }
@@ -2522,13 +2524,13 @@ pub fn translate_variant_zh(key: L10nKey, branch: &'static str) -> Option<&'stat
         (L10nKey::SettingsAliasesLinked, "one") => "已关联 1 个别名。",
         (L10nKey::SettingsAliasesLinked, "other") => "已关联 {count} 个别名。",
         (L10nKey::SettingsImportSummary, "zero") => {
-            "没有新主机——更新 {updated} 个，{unchanged} 个已是最新"
+            "没有新主机——更新 {updated} 个，{unchanged} 个未改动"
         }
         (L10nKey::SettingsImportSummary, "one") => {
-            "新增 1 个主机——更新 {updated} 个，{unchanged} 个已是最新"
+            "新增 1 个主机——更新 {updated} 个，{unchanged} 个未改动"
         }
         (L10nKey::SettingsImportSummary, "other") => {
-            "新增 {count} 个主机——更新 {updated} 个，{unchanged} 个已是最新"
+            "新增 {count} 个主机——更新 {updated} 个，{unchanged} 个未改动"
         }
         (L10nKey::SettingsImportIgnored, "zero") => "文件里的每个选项在 tty7 中都有对应设置。",
         (L10nKey::SettingsImportIgnored, "one") => {

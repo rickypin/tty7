@@ -424,6 +424,8 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsImportSummary => {
             "ホスト {count} 件を追加 — {updated} 件を更新、{unchanged} 件は変更なし"
         }
+        L10nKey::SettingsImportChanged => "ファイルに合わせて変更: {hosts}",
+        L10nKey::SettingsImportKept => "ファイルと異なりますが、変更していません: {hosts}",
         L10nKey::SettingsImportIgnored => {
             "tty7 に設定のないオプションが {count} 件あり、ファイルに残されています: {options}"
         }
