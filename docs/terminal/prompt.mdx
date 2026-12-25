@@ -46,7 +46,9 @@ build up first, and it carries across sessions and reboots.
 Path completion tries the typed case first. If nothing matches, it also
 looks for names that differ in case, so `cat readme` can find `README.md`.
 For local zsh and Bash panes, tty7 reads alias and function names from the
-most recent shell of that type to start with shell integration enabled.
+most recent shell of that type to start with shell integration enabled. One you
+define at the prompt is not among them until a new pane's shell starts with it,
+and names that begin with `_` are left out.
 
 When tty7 has no matching candidates, the prompt stays in tty7's native editor
 so syntax highlighting and line editing are preserved. To hand <kbd>⇥</kbd> back
