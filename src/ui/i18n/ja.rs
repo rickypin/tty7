@@ -1530,6 +1530,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspEditMismatch => {
             "{path} の内容が言語サーバーの想定と異なります。ファイルを開いてからやり直してください。"
         }
+        L10nKey::LspEditUnsaved => {
+            "開いている {path} の内容が、言語サーバーが参照したディスク上の内容と異なります。保存してからやり直してください。"
+        }
         L10nKey::LspEditFileOperation => {
             "ファイルの作成、名前の変更、または削除も含まれていますが、tty7 は言語サーバーの代わりにそれを行いません。"
         }

@@ -177,12 +177,6 @@ pub(crate) struct Held {
     pub(crate) denied: bool,
 }
 
-/// An open file that is not in [`LspStore::docs`] because its server is held.
-struct HeldDoc {
-    owner: WeakEntity<InputState>,
-    why: Held,
-}
-
 /// Why no server was started.
 enum NotStarted {
     /// It is not installed, or would not run.
@@ -217,8 +211,11 @@ pub(crate) struct DocContext {
 pub(crate) struct LspStore {
     servers: HashMap<ServerKey, Server>,
     docs: HashMap<PathBuf, Doc>,
-    /// By window, and path: another one can have the same file open.
-    held: HashMap<(EntityId, PathBuf), HeldDoc>,
+    /// Every file the windows have offered, with a server or without. By window,
+    /// and path: another one can have the same file open.
+    open: HashMap<(EntityId, PathBuf), WeakEntity<InputState>>,
+    /// Those of them whose server is held.
+    held: HashMap<(EntityId, PathBuf), Held>,
     missing: HashMap<&'static str, Instant>,
     next_generation: u64,
     /// Each window editor's way to offer its buffers again, for when the
@@ -369,7 +366,10 @@ impl LspStore {
                 store.close_doc(&path, cx);
             }
             store.held.retain(|(window, _), _| *window != app_id);
+            store.open.retain(|(window, _), _| *window != app_id);
             for buffer in buffers {
+                let place = (app_id, buffer.path.clone());
+                store.open.insert(place, buffer.input.downgrade());
                 if !store.docs.contains_key(&buffer.path) {
                     store.open_doc(app_id, buffer, cx);
                 }
@@ -381,17 +381,16 @@ impl LspStore {
     /// server, or was refused it.
     pub(crate) fn held<'a>(app_id: EntityId, path: &Path, cx: &'a App) -> Option<&'a Held> {
         let store = cx.try_global::<LspStore>()?;
-        let doc = store.held.get(&(app_id, path.to_path_buf()))?;
-        Some(&doc.why)
+        store.held.get(&(app_id, path.to_path_buf()))
     }
 
     /// Puts the question again to someone who has said no. The answer that is
     /// kept stays until there is another.
     pub(crate) fn ask_again(app_id: EntityId, path: &Path, cx: &mut App) {
-        if let Some(doc) =
+        if let Some(held) =
             try_store_mut(cx).and_then(|store| store.held.get_mut(&(app_id, path.to_path_buf())))
         {
-            doc.why.denied = false;
+            held.denied = false;
         }
     }
 
@@ -623,9 +622,7 @@ impl LspStore {
             .is_none_or(|s| s.phase == Phase::Stopping);
         if needs_start && let Err(why) = self.start_server(key.clone(), spec, cx) {
             if let NotStarted::Held(why) = why {
-                let owner = buffer.input.downgrade();
-                self.held
-                    .insert((app_id, buffer.path), HeldDoc { owner, why });
+                self.held.insert((app_id, buffer.path), why);
             }
             return;
         }
@@ -1485,13 +1482,27 @@ async fn apply_files(
         .partition(|t| texts.contains_key(&t.path));
 
     let Baseline {
-        asked, old_name, ..
+        versions,
+        asked,
+        old_name,
+        ..
     } = baseline;
-    let planned = on_disk(move || {
-        closed
-            .into_iter()
-            .map(|target| apply::plan(target, encoding, asked, old_name.as_deref()))
-            .collect::<Result<Vec<_>, _>>()
+    let buffers = texts.clone();
+    let (open, planned) = on_disk(move || {
+        let old_name = old_name.as_deref();
+        let open = open.into_iter().map(|target| {
+            // The server has been told what its own documents hold. Of any
+            // other file it knows what is on disk, open or not.
+            if versions.contains_key(&target.path) {
+                return Ok(target);
+            }
+            let buffer = &buffers[&target.path];
+            apply::for_buffer(target, buffer, encoding, asked, old_name)
+        });
+        let open = open.collect::<Result<Vec<_>, _>>()?;
+        let closed = closed.into_iter();
+        let planned = closed.map(|target| apply::plan(target, encoding, asked, old_name));
+        Ok((open, planned.collect::<Result<Vec<_>, _>>()?))
     })
     .await??;
 
@@ -1638,7 +1649,7 @@ impl LspStore {
                 baseline.texts.insert(path.clone(), text);
             }
         }
-        for (_, path) in self.held.keys() {
+        for (_, path) in self.open.keys() {
             if !baseline.texts.contains_key(path)
                 && let Some(owner) = self.buffer_of(path)
             {
@@ -1649,17 +1660,17 @@ impl LspStore {
         baseline
     }
 
-    /// The buffer an edit to `path` goes to, if the file is open: with a server,
-    /// or without because that is held. Of several windows' that is always the
-    /// same one's.
+    /// The buffer an edit to `path` goes to, if the file is open: the one a
+    /// server knows, if there is one, and otherwise of several windows' always
+    /// the same one's.
     fn buffer_of(&self, path: &Path) -> Option<Entity<InputState>> {
         if let Some(owner) = self.docs.get(path).and_then(|doc| doc.owner.upgrade()) {
             return Some(owner);
         }
-        self.held
+        self.open
             .iter()
-            .filter(|((_, held), _)| held == path)
-            .filter_map(|((window, _), doc)| Some((*window, doc.owner.upgrade()?)))
+            .filter(|((_, open), _)| open == path)
+            .filter_map(|((window, _), owner)| Some((*window, owner.upgrade()?)))
             .min_by_key(|(window, _)| *window)
             .map(|(_, owner)| owner)
     }

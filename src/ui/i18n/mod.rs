@@ -1131,6 +1131,7 @@ l10n_keys! {
     LspEditUnchangedFiles,
     LspEditFileChanged,
     LspEditMismatch,
+    LspEditUnsaved,
     LspEditFileOperation,
     LspEditNotAFile,
     LspServerMissing,

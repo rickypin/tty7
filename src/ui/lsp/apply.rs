@@ -3,9 +3,11 @@
 //! some of it was not done.
 //!
 //! An open file is edited in its buffer, where the text can be compared with
-//! the one the server answered for, and undone. A closed one has neither, and
-//! an agent may be at work on it, so all of them are looked at before the first
-//! is written.
+//! the one the server answered for, and undone. A server that was not told that
+//! text answered for what is on disk, and the places it names have to be found
+//! in the buffer first ([`for_buffer`]). A closed file has neither, and an agent
+//! may be at work on it, so all of them are looked at before the first is
+//! written.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -15,7 +17,7 @@ use std::time::SystemTime;
 
 use gpui::{AnyWindowHandle, App};
 use gpui_component::notification::Notification;
-use gpui_component::{Root, Rope, WindowExt as _};
+use gpui_component::{Root, Rope, RopeExt as _, WindowExt as _};
 use lsp_types::{TextEdit, Uri};
 use tty7_core::core::regular_file;
 use tty7_core::host::local::LocalHost;
@@ -73,6 +75,9 @@ pub(crate) enum Refusal {
     /// The edit names places the file does not have, or that hold something
     /// else than the old name.
     Mismatch(PathBuf),
+    /// Open, with a text that is not the one on disk where it matters: the
+    /// server went by that one, and where in the buffer it means is not known.
+    Unsaved(PathBuf),
     NotUtf8(PathBuf),
     Io(PathBuf, std::io::Error),
     /// Creating, renaming and deleting files is not supported, and tty7 does
@@ -90,6 +95,7 @@ impl Refusal {
         match self {
             Self::Changed(path) => about(L10nKey::LspEditFileChanged, path),
             Self::Mismatch(path) => about(L10nKey::LspEditMismatch, path),
+            Self::Unsaved(path) => about(L10nKey::LspEditUnsaved, path),
             Self::NotUtf8(path) => about(L10nKey::EditorNotUtf8, path),
             Self::Io(path, e) => format!("{}: {}", shown(path, root), explain_io(e)),
             Self::FileOperation => t(L10nKey::LspEditFileOperation).into(),
@@ -234,19 +240,7 @@ pub(super) fn plan(
     old_name: Option<&str>,
 ) -> Result<Planned, Refusal> {
     let Target { path, edits, .. } = target;
-    let (bytes, md) = match regular_file::read_with_metadata(&path, u64::MAX) {
-        Ok(read) => read,
-        Err(e) => return Err(Refusal::Io(path, e)),
-    };
-    // An empty file has no text to put an edit in the wrong place of, and may
-    // be there only because the server made it for this very edit, as
-    // typescript-language-server does to move code to a new file.
-    if !bytes.is_empty() && regular_file::may_have_changed_since(&md, asked) {
-        return Err(Refusal::Changed(path));
-    }
-    let Ok(old) = String::from_utf8(bytes) else {
-        return Err(Refusal::NotUtf8(path));
-    };
+    let old = read_unchanged(&path, asked)?;
     let Some(new) = edited(&old, &edits, encoding, old_name) else {
         return Err(Refusal::Mismatch(path));
     };
@@ -256,6 +250,86 @@ pub(super) fn plan(
     Ok(Planned { path, old, new })
 }
 
+/// What is on disk at `path`, if that can be what the server went by.
+fn read_unchanged(path: &Path, asked: SystemTime) -> Result<String, Refusal> {
+    let (bytes, md) = regular_file::read_with_metadata(path, u64::MAX)
+        .map_err(|e| Refusal::Io(path.into(), e))?;
+    // An empty file has no text to put an edit in the wrong place of, and may
+    // be there only because the server made it for this very edit, as
+    // typescript-language-server does to move code to a new file.
+    if !bytes.is_empty() && regular_file::may_have_changed_since(&md, asked) {
+        return Err(Refusal::Changed(path.into()));
+    }
+    String::from_utf8(bytes).map_err(|_| Refusal::NotUtf8(path.into()))
+}
+
+/// The edits to an open file the server has not been told the text of, moved
+/// from where they go in what is on disk to where that is in `buffer`.
+///
+/// The two hold the same up to the first place where they differ, and from the
+/// last on. An edit that is neither clearly before nor clearly after all of the
+/// unsaved changes has no place that is known to be the right one.
+pub(super) fn for_buffer(
+    target: Target,
+    buffer: &Rope,
+    encoding: Encoding,
+    asked: SystemTime,
+    old_name: Option<&str>,
+) -> Result<Target, Refusal> {
+    let Target {
+        path,
+        version,
+        edits,
+    } = target;
+    let file = read_unchanged(&path, asked)?;
+    let Some((text, located)) = locate(&file, &edits, encoding, old_name) else {
+        return Err(Refusal::Mismatch(path));
+    };
+    // Compared as a save would write them. The kind of line break is then no
+    // difference, and it is not a column of its line either.
+    let disk = Rope::from(text);
+    let as_saved = |text: &Rope| editor_text::text_to_save(text.chunks()).collect::<String>();
+    let (theirs, ours) = (as_saved(&disk), as_saved(buffer));
+    let same = theirs == ours;
+    let alike = |(a, b): &(char, char)| a == b;
+    let length = |(c, _): (char, char)| c.len_utf8();
+    let pairs = theirs.chars().zip(ours.chars());
+    let before: usize = pairs.take_while(alike).map(length).sum();
+    let pairs = theirs.chars().rev().zip(ours.chars().rev());
+    let after = theirs.len() - pairs.take_while(alike).map(length).sum::<usize>();
+
+    let (theirs, ours) = (Rope::from(theirs), Rope::from(ours));
+    let place = |at: Range<usize>| {
+        let at = [at.start, at.end].map(|at| theirs.point_to_offset(disk.offset_to_point(at)));
+        let [start, end] = at;
+        // One that is both could be in either place: a line that was there
+        // twice and is there three times now.
+        let in_buffer = if same || (end < before && start < after) {
+            at
+        } else if start > after && end > before {
+            at.map(|at| ours.len() + at - theirs.len())
+        } else {
+            return None;
+        };
+        let [start, end] = in_buffer.map(|at| convert::offset_to_lsp(&ours, at, encoding));
+        Some(lsp_types::Range::new(start, end))
+    };
+    let edits = located.into_iter().map(|(at, new)| {
+        Some(TextEdit {
+            range: place(at)?,
+            new_text: with_line_ending(new, Some(LineEnding::Lf)).into(),
+        })
+    });
+    match edits.collect() {
+        Some(edits) => Ok(Target {
+            path,
+            version,
+            edits,
+        }),
+        None => Err(Refusal::Unsaved(path)),
+    }
+}
+
 /// The content of a file with `edits` made, or `None` if they do not fit it.
 pub(super) fn edited(
     file: &str,
@@ -263,6 +337,31 @@ pub(super) fn edited(
     encoding: Encoding,
     old_name: Option<&str>,
 ) -> Option<String> {
+    let (text, located) = locate(file, edits, encoding, old_name)?;
+    let ending = text
+        .contains('\n')
+        .then(|| editor_text::detect_line_ending(text));
+
+    let mut out = String::with_capacity(file.len());
+    out.push_str(&file[..file.len() - text.len()]);
+    let mut done = 0;
+    for (at, new) in located {
+        out.push_str(&text[done..at.start]);
+        out.push_str(&with_line_ending(new, ending));
+        done = at.end;
+    }
+    out.push_str(&text[done..]);
+    Some(out)
+}
+
+/// The text of a file, without its byte order mark, and where in that each of
+/// `edits` goes, or `None` if they do not fit it.
+fn locate<'a>(
+    file: &'a str,
+    edits: &'a [TextEdit],
+    encoding: Encoding,
+    old_name: Option<&str>,
+) -> Option<(&'a str, Vec<(Range<usize>, &'a str)>)> {
     let text = file.strip_prefix(BOM).unwrap_or(file);
     let marked = text.len() < file.len();
     let fitting = |bom_columns| {
@@ -270,7 +369,7 @@ pub(super) fn edited(
             old_name.is_none_or(|name| located.iter().all(|(at, _)| is_at_name(text, at, name)))
         })
     };
-    let located = if !marked {
+    let mut located = if !marked {
         fitting(0)?
     } else {
         // Servers differ on whether the byte order mark is a column of the
@@ -281,25 +380,13 @@ pub(super) fn edited(
             (a, b) => a.or(b)?,
         }
     };
-    let ending = text
-        .contains('\n')
-        .then(|| editor_text::detect_line_ending(text));
-
-    let mut out = String::with_capacity(file.len());
-    out.push_str(&file[..file.len() - text.len()]);
-    let mut done = 0;
-    for (at, new) in located {
-        out.push_str(&text[done..at.start]);
-        // One that replaces the whole file can bring the mark along.
-        let new = match new.strip_prefix(BOM) {
-            Some(rest) if at.start == 0 && marked => rest,
-            _ => new,
-        };
-        out.push_str(&with_line_ending(new, ending));
-        done = at.end;
+    // One that replaces the whole file can bring the mark along.
+    for (at, new) in &mut located {
+        if at.start == 0 && marked {
+            *new = new.strip_prefix(BOM).unwrap_or(new);
+        }
     }
-    out.push_str(&text[done..]);
-    Some(out)
+    Some((text, located))
 }
 
 const BOM: char = '\u{feff}';
@@ -450,6 +537,119 @@ mod tests {
             edited("\u{feff}a\nbc\n", &below, Encoding::Utf16, None).as_deref(),
             Some("\u{feff}a\nc\n")
         );
+    }
+
+    /// What `buffer`, of a file that is `disk`, holds after `edits` by a server
+    /// that was not told about it.
+    fn in_buffer(disk: &str, buffer: &str, edits: &[TextEdit]) -> Result<String, Refusal> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), disk).unwrap();
+        let place = |asked| {
+            let target = Target {
+                path: file.path().into(),
+                version: None,
+                edits: edits.to_vec(),
+            };
+            let buffer = Rope::from(buffer);
+            for_buffer(target, &buffer, Encoding::Utf16, asked, Some("foo"))
+        };
+        assert!(matches!(
+            place(SystemTime::UNIX_EPOCH),
+            Err(Refusal::Changed(_))
+        ));
+        let placed = place(SystemTime::now() + std::time::Duration::from_secs(60))?;
+        let mut text = buffer.to_string();
+        for edit in convert::in_application_order(&placed.edits) {
+            let rope = Rope::from(text.as_str());
+            let at = [edit.range.start, edit.range.end]
+                .map(|at| convert::lsp_to_offset(&rope, at, Encoding::Utf16));
+            text.replace_range(at[0]..at[1], &edit.new_text);
+        }
+        Ok(text)
+    }
+
+    #[test]
+    fn an_edit_is_made_where_the_unsaved_changes_have_moved_its_place() {
+        let foo = |line, column| edit((line, column), (line, column + 3), "bar");
+        for (disk, buffer, edits, now) in [
+            ("a foo b\n", "a foo b\n", vec![foo(0, 2)], "a bar b\n"),
+            // Typed after it, before it in its line, and in lines above.
+            ("a foo b\n", "a foo b c\n", vec![foo(0, 2)], "a bar b c\n"),
+            (
+                "a foo b\n",
+                "é🎉 a foo b\n",
+                vec![foo(0, 2)],
+                "é🎉 a bar b\n",
+            ),
+            (
+                "🎉 foo\n",
+                "x\ny\n🎉 foo\n",
+                vec![foo(0, 3)],
+                "x\ny\n🎉 bar\n",
+            ),
+            // Taken out above it, and typed between two.
+            ("x\ny\na foo\n", "a foo\n", vec![foo(2, 2)], "a bar\n"),
+            (
+                "a foo\n foo b\n",
+                "a foo\nx\n foo b\n",
+                vec![foo(1, 1), foo(0, 2)],
+                "a bar\nx\n bar b\n",
+            ),
+            // The buffer has neither the mark nor the line breaks of the file,
+            // but a pasted line can bring its own.
+            (
+                "\u{feff}x\r\n a foo\r\n",
+                "x\ny\r\n a foo\n",
+                vec![foo(1, 3)],
+                "x\ny\r\n a bar\n",
+            ),
+            (
+                "x\n a foo\ny\n",
+                "x\r\n a foo\ny\nz\n",
+                vec![foo(1, 3)],
+                "x\r\n a bar\ny\nz\n",
+            ),
+            (
+                "\u{feff}foo\r\n",
+                "foo\n",
+                vec![edit((0, 0), (1, 0), "\u{feff}bar\r\nx\r\n")],
+                "bar\nx\n",
+            ),
+        ] {
+            let edited = in_buffer(disk, buffer, &edits);
+            assert_eq!(edited.unwrap(), now, "{disk:?} as {buffer:?}");
+        }
+    }
+
+    #[test]
+    fn an_edit_whose_place_in_the_buffer_is_not_known_is_not_made() {
+        let foo = |line, column| edit((line, column), (line, column + 3), "bar");
+        for (disk, buffer, edit) in [
+            // Changes on both sides, and to the very thing.
+            ("a\nb foo c\nd\n", "A\nb foo c\nD\n", foo(1, 2)),
+            ("b foo c\n", "b fob c\n", foo(0, 2)),
+            ("b foo c\n", "", foo(0, 2)),
+            // It is part of another name now.
+            ("b foo c\n", "b food c\n", foo(0, 2)),
+            ("b foo c\n", "b xfoo c\n", foo(0, 2)),
+            // Either of the two could be the one that was there.
+            ("b foo c\n", "b foo c\nb foo c\n", foo(0, 2)),
+            // The whole file, with what was typed.
+            (
+                "b foo c\n",
+                "b foo c\nmine\n",
+                edit((0, 0), (1, 0), "b bar c\n"),
+            ),
+        ] {
+            let edited = in_buffer(disk, buffer, &[edit]);
+            assert!(
+                matches!(edited, Err(Refusal::Unsaved(_))),
+                "{disk:?} as {buffer:?}: {edited:?}"
+            );
+        }
+        // One that does not fit what is on disk was for another text yet.
+        let edited = in_buffer("b fob c\n", "b foo c\n", &[foo(0, 2)]);
+        assert!(matches!(edited, Err(Refusal::Mismatch(_))), "{edited:?}");
     }
 
     #[test]
