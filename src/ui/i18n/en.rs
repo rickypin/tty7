@@ -1460,7 +1460,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspEditUnchangedFiles => "Not changed: {files}",
         L10nKey::LspEditFileChanged => "{path} may have changed since this was asked for.",
         L10nKey::LspEditMismatch => {
-            "{path} is not what the language server took it for. Open it and try again."
+            "{path} is not what the language server took it for. Open or save it and try again."
+        }
+        L10nKey::LspEditUnsaved => {
+            "{path} is open and differs from the file on disk, which the language server went by. Save it and try again."
         }
         L10nKey::LspEditFileOperation => {
             "It would also create, rename or delete files, which tty7 does not do for a language server."

@@ -6,6 +6,8 @@ use lsp_types::{
     TextEdit, WorkspaceEdit,
 };
 
+use tty7_core::core::path_spelling::local_spelling_buf;
+
 use super::*;
 
 /// A `file://` URI spelled out, not built from a path: these tests are
@@ -848,16 +850,25 @@ mod closed_files {
     fn buffers_are_not_edited_if_one_changed_while_files_were_read(cx: &mut TestAppContext) {
         let p = Project::new(cx);
         let paths = [p.s.path.clone()];
+        let baseline = harness::snapshot(cx);
         cx.update(|cx| {
             let texts = LspStore::texts_of(&paths, cx);
             let files = workspace_edit_files(renaming(&[&p.s.path])).unwrap();
             let open = apply::targets(files, &paths.iter().cloned().collect()).unwrap();
-            let edit =
-                |texts: &_, cx: &mut App| edit_buffers(&open, &paths, texts, Encoding::Utf16, cx);
+            let edit = |texts: &_, baseline: &_, cx: &mut App| {
+                edit_buffers(&open, &paths, texts, baseline, Encoding::Utf16, cx)
+            };
             let typed = HashMap::from([(paths[0].clone(), Rope::from("fn foo() {"))]);
-            assert!(matches!(edit(&typed, cx), Err(Refusal::Changed(_))));
-            assert_eq!(p.s.owner.read(cx).text().to_string(), "fn foo() {}\n");
-            edit(&texts, cx).unwrap();
+            let not_told = Baseline {
+                server: baseline.server.clone(),
+                ..Baseline::nothing_known()
+            };
+            for (texts, baseline) in [(&typed, &baseline), (&texts, &not_told)] {
+                let edited = edit(texts, baseline, cx);
+                assert!(matches!(edited, Err(Refusal::Changed(_))), "{edited:?}");
+                assert_eq!(p.s.owner.read(cx).text().to_string(), "fn foo() {}\n");
+            }
+            edit(&texts, &baseline, cx).unwrap();
             assert_eq!(p.s.owner.read(cx).text().to_string(), "fn bar() {}\n");
         });
     }
@@ -1023,8 +1034,11 @@ mod closed_files {
     /// version it is for.
     #[gpui::test]
     async fn an_answer_for_an_older_text_of_an_open_file_is_not_applied(cx: &mut TestAppContext) {
-        let p = Project::new(cx);
-        let open = p.s.path.clone();
+        let mut p = Project::new(cx);
+        let open = p.file("open.rs", "fn foo() {}\n");
+        let open = local_spelling_buf(open.canonicalize().unwrap());
+        p.s.server = harness::serve(&p.s.owner, p.s.window.into(), &open, cx);
+        age();
         let renamed = async |version, baseline, cx: &mut TestAppContext| {
             let mut edit = renaming(&[&open]);
             let Some(DocumentChanges::Edits(edits)) = &mut edit.document_changes else {
@@ -1060,19 +1074,11 @@ mod closed_files {
         assert_eq!(p.open_text(cx), text.to_string());
 
         // gopls puts 0 for what it does not have open itself.
-        let own = cx.update(|cx| {
-            let doc = cx.global_mut::<LspStore>().docs.get_mut(&open).unwrap();
-            let other = ServerKey {
-                name: "gopls",
-                ..harness::key()
-            };
-            std::mem::replace(&mut doc.server, other)
-        });
-        let baseline = harness::snapshot(cx);
         cx.update(|cx| {
             let doc = cx.global_mut::<LspStore>().docs.get_mut(&open).unwrap();
-            doc.server = own;
+            doc.server.name = "gopls";
         });
+        let baseline = harness::snapshot(cx);
         let outcome = renamed(Some(0), baseline, cx).await;
         assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
         assert_eq!(p.open_text(cx), "fn bar() {}\n// typed\n");
@@ -1879,5 +1885,413 @@ exec cat 3>&1 > /dev/null
             let texts = LspStore::texts_of(std::slice::from_ref(&path), cx);
             assert_eq!(texts[&path].to_string(), "1");
         });
+    }
+}
+
+/// Which files count as open, with nothing but the editor to say so: the real
+/// one and real files, no server to be found for any of them, and the test on
+/// the far end of the one that changes them. The attribute repeats `test` for
+/// the host boundary check, as above.
+#[cfg(test)]
+mod open_files {
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use tty7_core::host::HostId;
+
+    use super::closed_files::{self, wait};
+    use super::*;
+    use crate::ui::app::Tty7App;
+    use crate::ui::mute_host::MuteHost;
+
+    const OLD: &str = "fn foo() {}\n";
+    const NEW: &str = "fn bar() {}\n";
+
+    struct Window {
+        app: Entity<Tty7App>,
+        vcx: VisualTestContext,
+        _streams: Vec<crate::daemon::transport::Stream>,
+    }
+
+    impl Window {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let (app, vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 2);
+            Self { app, vcx, _streams }
+        }
+
+        /// Opens the file at `path`, and gives the buffer.
+        fn open(&mut self, path: &Path) -> Entity<InputState> {
+            self.open_by(path, path)
+        }
+
+        /// The same by another path that leads there.
+        fn open_by(&mut self, given: &Path, path: &Path) -> Entity<InputState> {
+            self.app.update_in(&mut self.vcx, |app, window, cx| {
+                app.open_file_in_editor(given, window, cx)
+            });
+            let app = self.app.clone();
+            wait(&mut self.vcx, |cx| {
+                let front = app.read_with(cx, |app, _| app.editor_active_local_file());
+                front.filter(|f| f.path == path).map(|f| f.input)
+            })
+        }
+
+        fn unsaved(&mut self) -> usize {
+            self.app
+                .read_with(&self.vcx, |app, _| app.editor_unsaved().len())
+        }
+
+        fn type_at(&mut self, input: &Entity<InputState>, at: Position, text: &str) {
+            self.vcx.update(|window, cx| {
+                input.update(cx, |state, cx| {
+                    state.set_cursor_position(at, window, cx);
+                    state.insert(text.to_string(), window, cx);
+                })
+            });
+        }
+
+        fn undo(&mut self, input: &Entity<InputState>) {
+            self.vcx.update(|window, cx| {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            });
+            self.vcx.run_until_parked();
+            self.vcx.update(|window, cx| {
+                window.dispatch_action(Box::new(gpui_component::input::Undo), cx);
+            });
+            self.vcx.run_until_parked();
+        }
+    }
+
+    struct Server {
+        dir: tempfile::TempDir,
+        _doc: Entity<InputState>,
+        _far_end: harness::FakeServer,
+    }
+
+    impl Server {
+        /// A server with a document of its own, which is none of these files.
+        fn new(w: &mut Window) -> Self {
+            let (doc, window) = w.vcx.update(|window, cx| {
+                LspStore::update(cx, |store, _| store.search_path = Some("".into()));
+                let doc = cx.new(|cx| InputState::new(window, cx));
+                (doc, window.window_handle())
+            });
+            let path = test_path("/tmp/tty7-lsp-test/src/lib.rs");
+            let far_end = harness::serve(&doc, window, &path, &mut w.vcx);
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                _doc: doc,
+                _far_end: far_end,
+            }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            let dir = self.dir.path().canonicalize().unwrap();
+            let path = local_spelling_buf(dir).join(name);
+            std::fs::write(&path, OLD).unwrap();
+            path
+        }
+
+        /// Has it rename `foo` in each of `paths`, by what is on disk.
+        async fn rename(&self, paths: &[&Path], w: &mut Window) -> Outcome {
+            closed_files::age();
+            let baseline = harness::snapshot(&mut w.vcx);
+            closed_files::rename(paths, baseline, &mut w.vcx).await
+        }
+    }
+
+    fn on_disk(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn text(input: &Entity<InputState>, w: &Window) -> String {
+        input.read_with(&w.vcx, |state, _| state.text().to_string())
+    }
+
+    fn has_server(path: &Path, w: &mut Window) -> bool {
+        w.vcx
+            .update(|_, cx| cx.global::<LspStore>().docs.contains_key(path))
+    }
+
+    /// Has the file be a document of the server called `name` from now on.
+    fn hand_to(name: &'static str, path: &Path, w: &mut Window) {
+        w.vcx.update(|_, cx| {
+            let doc = cx.global_mut::<LspStore>().docs.get_mut(path).unwrap();
+            doc.server.name = name;
+        })
+    }
+
+    /// `Cargo.toml` is in a language no server is for, and the one for the
+    /// other is not installed.
+    #[gpui::test]
+    async fn an_open_file_without_a_server_is_edited_in_its_buffer(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let closed = server.file("closed.rs");
+        for name in ["Cargo.toml", "lib.rs"] {
+            std::fs::write(&closed, OLD).unwrap();
+            let path = server.file(name);
+            let input = w.open(&path);
+            assert!(!has_server(&path, &mut w), "{name}");
+
+            let outcome = server.rename(&[&path, &closed], &mut w).await;
+            assert!(matches!(outcome, Outcome::Applied), "{name}: {outcome:?}");
+            assert_eq!(on_disk(&closed), NEW, "{name}: that one is not open");
+            assert_eq!(on_disk(&path), OLD, "{name}");
+            assert_eq!(text(&input, &w), NEW, "{name}");
+            assert_eq!(w.unsaved(), 1, "{name}");
+
+            w.undo(&input);
+            assert_eq!(text(&input, &w), OLD, "{name}");
+            assert_eq!(w.unsaved(), 0, "{name}");
+        }
+    }
+
+    /// One that was found and allowed, and is gone before it has said a word.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn an_open_file_whose_server_will_not_run_is_edited_in_its_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let program = server.file("rust-analyzer");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let project = program.parent().unwrap().to_path_buf();
+        let path = server.file("lib.rs");
+        w.vcx.update(|_, cx| {
+            let bin = project.clone().into_os_string();
+            LspStore::update(cx, |store, _| store.search_path = Some(bin));
+            LspStore::answer(&project, Answer::Allow, cx).unwrap();
+        });
+        let input = w.open(&path);
+        wait(&mut w.vcx, |cx| {
+            cx.update(|cx| {
+                let store = cx.global::<LspStore>();
+                let gave_up = store.missing.contains_key("rust-analyzer");
+                (gave_up && !store.docs.contains_key(&path)).then_some(())
+            })
+        });
+
+        let outcome = server.rename(&[&path], &mut w).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(on_disk(&path), OLD);
+        assert_eq!(text(&input, &w), NEW);
+    }
+
+    /// The second window to open it finds that the server knows it already, by
+    /// the buffer of the first, which then closes it.
+    #[gpui::test]
+    async fn a_file_still_open_in_another_window_is_edited_there(cx: &mut TestAppContext) {
+        let mut here = Window::new(cx);
+        let server = Server::new(&mut here);
+        let path = server.file("lib.rs");
+        let first = here.open(&path);
+        let window = here.vcx.update(|window, _| window.window_handle());
+        let app_id = here.app.entity_id();
+        let _far_end = harness::serve(&first, window, &path, &mut here.vcx);
+        here.vcx.update(|_, cx| {
+            let doc = cx.global_mut::<LspStore>().docs.get_mut(&path).unwrap();
+            doc.app_id = app_id;
+        });
+        let mut there = Window::new(cx);
+        let second = there.open(&path);
+        assert!(has_server(&path, &mut here));
+        here.app.update_in(&mut here.vcx, |app, window, cx| {
+            app.editor_close_file(0, window, cx)
+        });
+        assert!(!has_server(&path, &mut here));
+
+        let outcome = server.rename(&[&path], &mut here).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(on_disk(&path), OLD);
+        assert_eq!(text(&second, &there), NEW);
+        assert_eq!((here.unsaved(), there.unsaved()), (0, 1));
+    }
+
+    /// An action that is worked out only once it is picked: the server can have
+    /// been told what the buffer holds since the menu was filled, or that the
+    /// file was closed.
+    #[gpui::test]
+    async fn an_edit_is_not_made_if_the_server_was_told_of_the_file_since(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let path = server.file("lib.rs");
+        let input = w.open(&path);
+        w.type_at(&input, Position::new(0, 6), "d");
+        let window = w.vcx.update(|window, _| window.window_handle());
+        let _far_end = harness::serve(&input, window, &path, &mut w.vcx);
+        closed_files::age();
+        let (it, other) = (harness::key().name, "gopls");
+        for (then, now) in [(other, it), (it, other)] {
+            hand_to(then, &path, &mut w);
+            let baseline = harness::snapshot(&mut w.vcx);
+            hand_to(now, &path, &mut w);
+            let outcome = closed_files::rename(&[&path], baseline, &mut w.vcx).await;
+            assert!(
+                matches!(&outcome, Outcome::Refused(Refusal::Changed(f)) if *f == path),
+                "{then} to {now}: {outcome:?}"
+            );
+            assert_eq!(text(&input, &w), "fn food() {}\n");
+        }
+        assert_eq!(on_disk(&path), OLD);
+    }
+
+    /// Turning the servers off does not call back what one was asked for.
+    #[gpui::test]
+    async fn a_file_is_open_with_the_setting_off_too(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let [before, since] = ["before.toml", "since.toml"].map(|name| server.file(name));
+        let input = w.open(&before);
+        closed_files::age();
+        let [for_one, for_other] = [(); 2].map(|_| harness::snapshot(&mut w.vcx));
+        w.vcx.update(|_, cx| {
+            cx.update_global::<crate::core::config::Config, _>(|c, _| c.editor_lsp = false)
+        });
+        w.open(&since);
+
+        let outcome = closed_files::rename(&[&since], for_one, &mut w.vcx).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(Refusal::Changed(f)) if *f == since),
+            "{outcome:?}"
+        );
+        assert_eq!(on_disk(&since), OLD);
+        let outcome = closed_files::rename(&[&before], for_other, &mut w.vcx).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(
+            (on_disk(&before), text(&input, &w)),
+            (OLD.into(), NEW.into())
+        );
+    }
+
+    /// The server goes by what is on disk, and says where in that. It does not
+    /// matter that another one has been told what the buffer holds.
+    #[gpui::test]
+    async fn an_edit_finds_its_place_among_unsaved_changes_or_is_not_made(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        for name in ["Cargo.toml", "main.go"] {
+            let path = server.file(name);
+            let input = w.open(&path);
+            let _far_end = (name == "main.go").then(|| {
+                let window = w.vcx.update(|window, _| window.window_handle());
+                let far_end = harness::serve(&input, window, &path, &mut w.vcx);
+                hand_to("gopls", &path, &mut w);
+                far_end
+            });
+
+            w.type_at(&input, Position::new(0, 0), "// mine\n");
+            let outcome = server.rename(&[&path], &mut w).await;
+            assert!(matches!(outcome, Outcome::Applied), "{name}: {outcome:?}");
+            assert_eq!(text(&input, &w), "// mine\nfn bar() {}\n", "{name}");
+            assert_eq!(on_disk(&path), OLD, "{name}");
+
+            // With changes on both sides of it, there is no telling.
+            w.type_at(&input, Position::new(1, 11), " // too");
+            let typed = text(&input, &w);
+            let closed = server.file("closed.rs");
+            let outcome = server.rename(&[&closed, &path], &mut w).await;
+            assert!(
+                matches!(&outcome, Outcome::Refused(Refusal::Unsaved(f)) if *f == path),
+                "{name}: {outcome:?}"
+            );
+            crate::ui::i18n::set_locale("en");
+            let why = outcome.failure(path.parent().unwrap()).unwrap();
+            assert!(why.starts_with(&format!("{name} is open")), "{why}");
+            assert_eq!(text(&input, &w), typed, "{name}");
+            assert_eq!(on_disk(&path), OLD, "{name}");
+            assert_eq!(on_disk(&closed), OLD, "{name}");
+        }
+    }
+
+    /// Both the editor and the server come to it through a symlink. The buffer
+    /// has the real path.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn an_open_file_is_the_same_by_another_path(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let path = server.file("Cargo.toml");
+        let link = path.with_file_name("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let input = w.open_by(&link, &path);
+
+        let outcome = server.rename(&[&link], &mut w).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(on_disk(&path), OLD);
+        assert_eq!(text(&input, &w), NEW);
+        assert_eq!(w.unsaved(), 1);
+    }
+
+    /// Whichever way it is closed: by itself, with its tab, with its window.
+    #[gpui::test]
+    async fn a_file_that_was_closed_is_written_to_disk(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let open = |w: &mut Window| {
+            w.vcx.update(|_, cx| {
+                let store = cx.global::<LspStore>();
+                let mut open: Vec<_> = store.open.keys().map(|(_, path)| path.clone()).collect();
+                open.sort();
+                open
+            })
+        };
+        let files = ["a.toml", "b.toml", "c.toml"].map(|name| server.file(name));
+        let [a, b, c] = &files;
+        for path in &files {
+            w.open(path);
+        }
+        assert_eq!(open(&mut w), files);
+
+        w.app.update_in(&mut w.vcx, |app, window, cx| {
+            app.editor_close_file(0, window, cx)
+        });
+        assert_eq!(open(&mut w), [b.clone(), c.clone()]);
+        let outcome = server.rename(&[a], &mut w).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(on_disk(a), NEW);
+
+        w.app
+            .update_in(&mut w.vcx, |app, window, cx| app.close_tab(0, window, cx));
+        wait(&mut w.vcx, |cx| {
+            let none = cx.update(|cx| cx.global::<LspStore>().open.is_empty());
+            none.then_some(())
+        });
+
+        let mut other = Window::new(cx);
+        other.open(c);
+        assert_eq!(open(&mut w), std::slice::from_ref(c));
+        other.vcx.update(|window, _| window.remove_window());
+        drop(other);
+        wait(&mut w.vcx, |cx| {
+            let none = cx.update(|cx| cx.global::<LspStore>().open.is_empty());
+            none.then_some(())
+        });
+        let outcome = server.rename(&[b, c], &mut w).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!((on_disk(b), on_disk(c)), (NEW.into(), NEW.into()));
+    }
+
+    /// The same path on another machine is another file.
+    #[gpui::test]
+    async fn a_file_open_from_another_machine_is_not_the_one_here(cx: &mut TestAppContext) {
+        let mut w = Window::new(cx);
+        let server = Server::new(&mut w);
+        let path = server.file("lib.rs");
+        let elsewhere = MuteHost::new(HostId::from_connection_key("elsewhere"));
+        w.app.update_in(&mut w.vcx, |app, window, cx| {
+            app.editor_open_on_host(elsewhere, &path, window, cx)
+        });
+        let app = w.app.clone();
+        wait(&mut w.vcx, |cx| {
+            app.read_with(cx, |app, _| app.editor_active_location().map(|_| ()))
+        });
+
+        let outcome = server.rename(&[&path], &mut w).await;
+        assert!(matches!(outcome, Outcome::Applied), "{outcome:?}");
+        assert_eq!(on_disk(&path), NEW);
+        assert_eq!(w.unsaved(), 0);
     }
 }
