@@ -1260,7 +1260,8 @@ pub struct Tty7App {
     >,
     /// Errors reported for a remote host that should be shown inside that host's
     /// switcher group instead of as a global modal or toast.
-    pub(crate) remote_host_errors: std::collections::HashMap<String, String>,
+    pub(crate) remote_host_errors:
+        std::collections::HashMap<String, (crate::core::session::RemoteTarget, String)>,
     /// Parked switcher groups (#485) whose notice the user dismissed by key —
     /// the entries stay, only the "will not reconnect" block is hidden.
     pub(crate) parked_dismissed: std::collections::HashSet<String>,

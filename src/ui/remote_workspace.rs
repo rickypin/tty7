@@ -783,8 +783,10 @@ impl Tty7App {
                 self.prompt_remote_daemon_mismatch_later(cx);
                 self.connect
                     .take_if(|c| c.choice().is_some_and(|c| c.target == choice.target));
-                // Nor does a connect to it that failed meanwhile count any more.
-                self.remote_host_errors.remove(&choice.target.to_string());
+                // Nor does a connect to it that failed before count any more,
+                // in whichever window. This one is in use right now.
+                let target = choice.target.clone();
+                cx.defer(move |cx| clear_window_failures_for(cx, &target));
                 // A create that was waiting on this link (the switcher's form,
                 // asked of a machine that was not connected yet) can now run:
                 // the link just told us the home directory to root it at.
@@ -814,8 +816,7 @@ impl Tty7App {
                 if self.connecting_to(host) {
                     self.connect = Some(ConnectFlow::Failed { choice, error });
                 } else if !link_is_live(cx, host) {
-                    let key = choice.target.to_string();
-                    self.remote_host_errors.insert(key, error);
+                    self.note_remote_host_error(choice.target, error);
                 }
             }
         }
@@ -1287,6 +1288,12 @@ impl Tty7App {
         }
     }
 
+    /// Has the switcher say so in the machine's group.
+    fn note_remote_host_error(&mut self, target: RemoteTarget, error: String) {
+        let key = target.to_string();
+        self.remote_host_errors.insert(key, (target, error));
+    }
+
     fn report_remote_host_error(
         &mut self,
         target: Option<&RemoteTarget>,
@@ -1299,8 +1306,7 @@ impl Tty7App {
         // else — the window menu's "restart server", or a mismatch raised mid-connect
         // — the modal is the only thing the user would see, so keep it.
         if let (Some(target), true) = (target, self.switcher.is_some()) {
-            let key = target.to_string();
-            self.remote_host_errors.insert(key, error.to_string());
+            self.note_remote_host_error(target.clone(), error.to_string());
             cx.notify();
             return;
         }

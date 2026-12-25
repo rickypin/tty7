@@ -119,7 +119,7 @@ fn a_failure_is_that_machines_alone(cx: &mut TestAppContext) {
         win.app.read_with(cx, |app, _| {
             assert!(app.pending_create.is_none() && app.parked_create.is_none());
             let errors: Vec<_> = app.remote_host_errors.iter().collect();
-            let [(machine, error)] = errors[..] else {
+            let [(machine, (_, error))] = errors[..] else {
                 panic!("{errors:?}");
             };
             assert_eq!(*machine, FakeMachine::target().to_string());
@@ -157,6 +157,33 @@ fn of_two_connects_the_one_that_gets_through_counts(cx: &mut TestAppContext) {
         assert!(errors.is_empty(), "{errors:?}");
         rig.assert_connected(cx);
     }
+}
+
+/// The link is there for all windows, also for the one whose own connect failed.
+/// Nobody looks after a machine with no workspace open.
+#[gpui::test]
+fn a_connect_from_another_window_ends_the_complaint(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let machine = FakeMachine::new();
+    let [first, second] = [open_window(cx), open_window(cx)];
+    let connect = |win: &Win, cx: &mut TestAppContext| {
+        win.app
+            .update(cx, |app, cx| app.connect_to_host(build_box(), cx))
+    };
+    machine.refuse_the_next("no route to host");
+    connect(&first, cx);
+    first.app.update(cx, |app, _| app.connect = GOES_ON_TO[0]());
+    cx.run_until_parked();
+    let complains = |cx: &mut TestAppContext| {
+        let errors = |app: &Tty7App, _: &gpui::App| app.remote_host_errors.len();
+        first.app.read_with(cx, errors) > 0
+    };
+    assert!(complains(cx));
+
+    connect(&second, cx);
+    cx.run_until_parked();
+    assert!(cx.update(|cx| link_is_live(cx, FakeMachine::target().host_id())));
+    assert!(!complains(cx));
 }
 
 /// The supervisor was faster. The machine lets go of what a link holds when the

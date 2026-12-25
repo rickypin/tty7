@@ -960,7 +960,7 @@ impl Tty7App {
                 group.error = Some(error.clone());
             }
             if group.error.is_none() {
-                if let Some(error) = self.remote_host_errors.get(&target.to_string()) {
+                if let Some((_, error)) = self.remote_host_errors.get(&target.to_string()) {
                     group.error = Some(error.clone());
                 }
             }
@@ -1111,12 +1111,12 @@ impl Tty7App {
         Layout { groups, nav }
     }
 
+    /// The machines to be listed though this client may know of no workspace
+    /// on them: one that could not be connected to says why in its group.
     fn pending_machines(&self) -> Vec<RemoteTarget> {
-        let mut out: Vec<RemoteTarget> = self
-            .host_snapshots
-            .values()
-            .map(|s| s.target.clone())
-            .collect();
+        let connected = self.host_snapshots.values().map(|s| &s.target);
+        let failed = self.remote_host_errors.values().map(|(target, _)| target);
+        let mut out: Vec<RemoteTarget> = connected.chain(failed).cloned().collect();
         if let Some(choice) = self.connect.as_ref().and_then(ConnectFlow::choice) {
             out.push(choice.target.clone());
         }
@@ -3651,6 +3651,24 @@ mod tests {
             "the name collapsed to {:?}",
             name.size.width
         );
+    }
+
+    /// tty7-kut.44. Nothing else is known of a machine that was connected to for
+    /// the first time, and it is no longer what the window is connecting to.
+    #[gpui::test]
+    fn a_machine_that_could_not_be_connected_to_is_listed(cx: &mut gpui::TestAppContext) {
+        let (app, _vcx) = crate::ui::app::test_window::harness(cx);
+        let target = crate::core::session::RemoteTarget::Wsl {
+            distro: "build-box".into(),
+        };
+        app.update(cx, |app, cx| {
+            let error = (target.clone(), "no route to host".to_string());
+            app.remote_host_errors.insert(target.to_string(), error);
+            let groups = app.switcher_groups(cx);
+            let group = groups.iter().find(|g| g.target.as_ref() == Some(&target));
+            let error = group.expect("it is listed").error.as_deref();
+            assert_eq!(error, Some("no route to host"));
+        });
     }
 
     /// #485 on the path #645 did not cover. A machine the switcher knows only
