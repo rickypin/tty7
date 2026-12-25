@@ -7,7 +7,9 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 
 use tty7_core::core::machine::TabId;
 use tty7_core::core::session::{RemoteTarget, RouteSnapshot, WorkspaceId};
@@ -2456,6 +2458,7 @@ impl Tty7App {
         let theme = cx.theme();
         let forget_key = group.key.clone();
         let dismiss_key = group.key.clone();
+        let forget_target = group.target.clone();
         let dismiss_target = group.target.clone();
         let entries: Vec<WorkspaceId> = group.rows.iter().map(|r| r.id).collect();
         v_flex()
@@ -2486,17 +2489,10 @@ impl Tty7App {
                         .ghost()
                         .xsmall()
                         .on_click(cx.listener(
-                            move |this, _, _window, cx| {
-                                // Forget, never delete: nothing is sent to the
-                                // machine, so the remote sessions keep running
-                                // (#485). Adopt rows name no local entry and are
-                                // skipped by the store.
-                                for id in &entries {
-                                    crate::ui::windows::forget_workspace(cx, *id);
+                            move |this, _, window, cx| {
+                                if let Some(target) = &forget_target {
+                                    this.forget_parked(&forget_key, target, &entries, window, cx);
                                 }
-                                this.remote_host_errors.remove(&forget_key);
-                                this.parked_dismissed.remove(&forget_key);
-                                cx.notify();
                             },
                         )),
                     )
@@ -2525,6 +2521,32 @@ impl Tty7App {
                         )),
                     ),
             )
+    }
+
+    /// Forget, never delete: nothing is sent to the machine, so the remote
+    /// sessions keep running (#485). Adopt rows name no local entry and are
+    /// skipped by the store.
+    fn forget_parked(
+        &mut self,
+        group: &str,
+        target: &RemoteTarget,
+        entries: &[WorkspaceId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::ui::windows::forget_unshown(cx, entries) {
+            window.push_notification(t(L10nKey::RemoteEntryStillOpen), cx);
+        }
+        // What else lists the machine and its workspaces, or the rows come back
+        // with the same button under them. Deferred: it is in every window's
+        // app, and this one's is being updated.
+        let target = target.clone();
+        cx.defer(move |cx| {
+            crate::ui::windows::forget_listing(cx, target.host_id());
+            crate::ui::remote_workspace::clear_window_failures_for(cx, &target);
+        });
+        self.parked_dismissed.remove(group);
+        cx.notify();
     }
 
     fn render_install_progress(
@@ -4378,6 +4400,102 @@ mod gpui_tests {
                 "its machine's other workspaces are still on offer"
             );
         });
+    }
+
+    /// A window whose workspace the store has forgotten reads as local: its next
+    /// tab is a shell of this computer where the user takes it for the other.
+    #[gpui::test]
+    fn removing_a_parked_entry_leaves_the_workspace_a_window_shows(cx: &mut TestAppContext) {
+        use gpui::VisualContext as _;
+        use gpui_component::WindowExt as _;
+
+        use crate::core::session::{
+            RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+        };
+        use crate::ui::remote_connect::{HostChoice, RemoteWorkspaceRow};
+        use crate::ui::windows::WindowRegistry;
+
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        let (other, other_vcx) = crate::ui::app::test_window::harness(cx);
+        let target = RemoteTarget::Profile {
+            id: uuid::Uuid::new_v4(),
+        };
+        let there = [(); 2].map(|()| WorkspaceId::new());
+        let [shown, closed] =
+            there.map(|ws| WindowView::on_remote(RemoteRef::new(target.clone(), ws)));
+        let (shown_id, closed_id) = (shown.id, closed.id);
+        cx.update(|cx| {
+            let views = WindowViews {
+                views: vec![shown, closed],
+                active: None,
+            };
+            WorkspaceStore::install_for_test(cx, views);
+            WindowRegistry::init(cx);
+            let weak = app.downgrade();
+            WindowRegistry::register(cx, WorkspaceId::new(), vcx.window_handle(), weak);
+            let weak = other.downgrade();
+            WindowRegistry::register(cx, shown_id, other_vcx.window_handle(), weak);
+        });
+
+        // It was connected to before its profile went, and then no more.
+        let row = |id, name: &str| RemoteWorkspaceRow {
+            id,
+            name: name.into(),
+            panes: 1,
+            last_active: 1,
+        };
+        for app in [&app, &other] {
+            app.update(cx, |app, _| {
+                let snapshot = super::HostSnapshot {
+                    target: target.clone(),
+                    rows: vec![
+                        row(there[0], "shown"),
+                        row(there[1], "closed"),
+                        row(WorkspaceId::new(), "never opened here"),
+                    ],
+                };
+                app.host_snapshots.insert(target.host_id(), snapshot);
+                app.connect = Some(super::ConnectFlow::Failed {
+                    choice: HostChoice {
+                        target: target.clone(),
+                        label: "build-box".into(),
+                        detail: "build-box".into(),
+                    },
+                    error: "no route to host".into(),
+                });
+            });
+        }
+
+        // The button's own list: every row of the group.
+        let mut remove = || {
+            app.update_in(&mut vcx, |app, window, cx| {
+                let groups = app.switcher_groups(cx);
+                let group = groups.iter().find(|g| g.target.as_ref() == Some(&target));
+                let group = group.expect("the machine is listed");
+                assert!(group.parked, "its profile is gone");
+                let entries: Vec<_> = group.rows.iter().map(|r| r.id).collect();
+                let before = window.notifications(cx).len();
+                app.forget_parked(&group.key, &target, &entries, window, cx);
+                (entries.len(), window.notifications(cx).len() - before)
+            })
+        };
+        assert_eq!(remove(), (3, 1), "one stays, and it says so");
+        cx.update(|cx| {
+            assert!(WorkspaceStore::all(cx).get(closed_id).is_none());
+            assert!(WorkspaceStore::remote_ref(cx, shown_id).is_some());
+            // The window goes to another workspace.
+            WindowRegistry::unregister(cx, shown_id);
+            let weak = other.downgrade();
+            WindowRegistry::register(cx, WorkspaceId::new(), other_vcx.window_handle(), weak);
+        });
+        assert_eq!(remove(), (1, 0), "what was removed is gone");
+        for app in [&app, &other] {
+            app.update(cx, |app, cx| {
+                let groups = app.switcher_groups(cx);
+                let listed = groups.iter().any(|g| g.target.as_ref() == Some(&target));
+                assert!(!listed, "nothing is left of the machine");
+            });
+        }
     }
 
     #[gpui::test]

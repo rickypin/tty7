@@ -1814,6 +1814,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteActionConnect => "接続",
         L10nKey::RemoteActionRetry => "再試行",
         L10nKey::RemoteActionRemoveEntry => "エントリを削除",
+        L10nKey::RemoteEntryStillOpen => {
+            "ワークスペースがウィンドウで開いている間は、そのエントリを削除できません。ウィンドウを別のワークスペースに切り替えるか閉じてから、エントリを削除してください。"
+        }
         L10nKey::RemoteNoConnectionDetails => {
             "このウィンドウは {machine} 上のワークスペースですが、tty7 に接続情報がありません。SSH プロファイルか ~/.ssh/config の項目が残っているか確認してください"
         }
