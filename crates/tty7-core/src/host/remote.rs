@@ -781,14 +781,14 @@ struct RemoteWatch {
 
 impl WatchHandle for RemoteWatch {
     fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()> {
+        // Whatever the answer: a peer that could not watch one of them says so
+        // and watches the others.
+        self.watches.set_dirs(self.id, dirs.to_vec());
         match self.client.call(ControlRequest::WatchSet {
             id: self.id,
             dirs: wire_paths(dirs),
         })? {
-            ReplyOk::Unit => {
-                self.watches.set_dirs(self.id, dirs.to_vec());
-                Ok(())
-            }
+            ReplyOk::Unit => Ok(()),
             other => Err(wrong_shape("an acknowledgement", &other)),
         }
     }
@@ -1747,6 +1747,27 @@ mod tests {
             vec![PathBuf::from("/p"), PathBuf::from("/q")],
             "overflow must name the updated set, not the one watch() opened with"
         );
+    }
+
+    /// A peer that refuses one directory watches the others all the same.
+    #[test]
+    fn an_overflow_names_the_directories_of_a_set_that_was_refused_in_part() {
+        let (host, _seen) = host_with_peer('/', |req| match req {
+            ControlRequest::WatchOpen { .. } => {
+                Some((ControlReply::Ok(ReplyOk::WatchId(7)), vec![]))
+            }
+            ControlRequest::WatchSet { .. } => {
+                let full = WireError::new(WireErrorKind::Other, "no more watches");
+                Some((ControlReply::Err(full), vec![]))
+            }
+            _ => Some((ControlReply::Ok(ReplyOk::Unit), vec![])),
+        });
+        let sub = host.watch(&[PathBuf::from("/p")]).unwrap();
+        let both = [PathBuf::from("/p"), PathBuf::from("/q")];
+        let refused = sub.set_dirs(&both).unwrap_err();
+        assert_eq!(refused.to_string(), "no more watches");
+        host.watches.dispatch(ControlEvent::WatchOverflow { id: 7 });
+        assert_eq!(sub.events().recv_blocking().unwrap(), both);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
@@ -22,6 +22,30 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(100);
 /// How often a directory on a WSL distro's share is re-read, since nothing
 /// there says when it changed (#942).
 const WSL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whether a watch is on a path rather than on the directory it was made for.
+/// FSEvents reports what happens under a path, whichever directory that is by
+/// then. inotify and `ReadDirectoryChangesW` hold on to the directory, so when
+/// it is deleted or moved away, what takes its place has no watch.
+const WATCHES_GO_BY_PATH: bool = cfg!(target_os = "macos");
+
+/// Whether the directory above each one asked for is watched along with it, for
+/// word of that one going and coming. inotify keeps quiet about a directory
+/// that is deleted while a process still sits in it, and nothing else would
+/// tell. FSEvents has no need of it, and would report the whole tree below; on
+/// Windows it would be one more open handle in the user's way.
+const WATCHES_ABOVE: bool = cfg!(target_os = "linux");
+
+/// How long a directory without a watch waits to be tried again, where nothing
+/// that is watched will tell when to. The wait doubles up to the longest one,
+/// at which a try costs one wakeup, and a `stat` and a refused watch for each
+/// such directory. With none of them there is no timer.
+const REWATCH_FIRST: Duration = Duration::from_secs(1);
+const REWATCH_LONGEST: Duration = Duration::from_secs(30);
+
+/// How often one attempt starts over because the directories above changed
+/// under it. After that it waits its turn like any other.
+const SETTLE_ROUNDS: usize = 8;
 
 /// What every git we spawn runs with, on top of what `git_output_with_env`
 /// already sets: nothing may stop and ask a human anything.
@@ -657,6 +681,19 @@ fn sync_parent_dir(p: &Path) {
 struct WatchedDirs {
     by_canonical: HashMap<PathBuf, PathBuf>,
     given: HashSet<PathBuf>,
+    /// `given`, and every directory above one of them.
+    chain: HashSet<PathBuf>,
+    /// What [`WATCHES_ABOVE`] adds, by the path of the watch, with the names
+    /// that `chain` has for it. By its canonical path, unless it is one of
+    /// `given`: a directory has one watch whatever it is called, and giving up
+    /// one name would end it for the others.
+    above: HashMap<PathBuf, HashSet<PathBuf>>,
+    /// What there is a watch for: of `given` and `above`, all that could be
+    /// watched.
+    held: HashSet<PathBuf>,
+    /// Those of `held` whose directory is not there any more, or is another
+    /// one. A watch that is left of them is on the wrong directory.
+    lost: HashSet<PathBuf>,
 }
 
 impl WatchedDirs {
@@ -671,10 +708,75 @@ impl WatchedDirs {
         }
         self.by_canonical.get(p).cloned()
     }
+
+    /// Takes over the directories asked for, and returns the ones before.
+    fn give(&mut self, dirs: &[PathBuf]) -> HashSet<PathBuf> {
+        self.chain = dirs
+            .iter()
+            .flat_map(|d| d.ancestors())
+            .map(Path::to_path_buf)
+            .collect();
+        std::mem::replace(&mut self.given, dirs.iter().cloned().collect())
+    }
+
+    /// Takes in an event at `p`, where something `moved` if it came to be there
+    /// or went from there. Says whether the watches have to be settled again.
+    fn note(&mut self, p: &Path, moved: bool) -> bool {
+        let named = |watch: &Path| self.above.get(watch).into_iter().flatten();
+        let mut names = vec![p.to_path_buf()];
+        names.extend(named(p).cloned());
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+            names.extend(named(dir).map(|dir| dir.join(name)));
+        }
+        names.retain(|name| self.chain.contains(name));
+        if names.is_empty() {
+            return false;
+        }
+        let under = |d: &PathBuf| names.iter().any(|name| d.starts_with(name));
+        if moved && !WATCHES_GO_BY_PATH {
+            let gone = |d: &&PathBuf| (under(d) || named(d).any(under)) && !is_wsl_share(d);
+            self.lost.extend(self.held.iter().filter(gone).cloned());
+        }
+        !self.lost.is_empty() || (self.given.iter()).any(|d| under(d) && !self.held.contains(d))
+    }
+
+    fn map_canonical(&mut self) {
+        self.by_canonical.clear();
+        for d in &self.given {
+            let canon = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+            self.by_canonical.insert(canon, d.clone());
+            self.by_canonical.insert(d.clone(), d.clone());
+        }
+    }
+
+    /// The nearest directory above `d` that is there, and the path to watch it
+    /// by.
+    fn nearest_above(&self, d: &Path) -> Option<(PathBuf, PathBuf)> {
+        let above = d.ancestors().skip(1).find(|a| a.is_dir())?;
+        let real = fs::canonicalize(above).ok()?;
+        let watch = self.by_canonical.get(&real).cloned().unwrap_or(real);
+        Some((above.to_path_buf(), watch))
+    }
+}
+
+/// What the watcher's threads hand to [`coalesce`].
+enum Raw {
+    Event {
+        paths: Vec<PathBuf>,
+        moved: bool,
+    },
+    /// What `set_dirs` came to, where that leaves something to be done.
+    Settled {
+        late: Vec<PathBuf>,
+        retry: bool,
+    },
 }
 
 struct LocalWatch {
-    inner: Mutex<LocalWatchInner>,
+    /// Only borrowed by [`coalesce`], whose thread ends once the watchers in
+    /// here are gone.
+    inner: Arc<Mutex<LocalWatchInner>>,
+    raw_tx: mpsc::Sender<Raw>,
     batch_tx: smol::channel::Sender<Vec<PathBuf>>,
 }
 
@@ -685,13 +787,26 @@ impl Drop for LocalWatch {
 }
 
 struct LocalWatchInner {
-    watcher: notify::RecommendedWatcher,
+    watcher: Box<dyn Watcher + Send>,
     /// The directories no change notification ever arrives for, re-read on a
     /// timer instead. Made the first time one is watched: most sessions never
     /// open a WSL tree, and an idle poller is still a thread.
     poller: Option<notify::PollWatcher>,
     handler: RawHandler,
     dirs: Arc<Mutex<WatchedDirs>>,
+}
+
+/// What [`LocalWatchInner::settle`] came to.
+#[derive(Default)]
+struct Settled {
+    /// The directories that were asked for and have a watch only now. What
+    /// happened in them until then was reported to nobody.
+    late: Vec<PathBuf>,
+    /// Why a directory that is there has no watch, unless it is closed to the
+    /// user. The others have theirs.
+    failed: Option<io::Error>,
+    /// Some directory has none, and nothing will tell when to try again.
+    retry: bool,
 }
 
 type RawHandler = Arc<dyn Fn(notify::Result<notify::Event>) + Send + Sync>;
@@ -715,7 +830,7 @@ pub fn is_wsl_share(dir: &Path) -> bool {
 impl LocalWatchInner {
     fn watcher_for(&mut self, dir: &Path) -> &mut dyn Watcher {
         if !is_wsl_share(dir) {
-            return &mut self.watcher;
+            return &mut *self.watcher;
         }
         if self.poller.is_none() {
             let handler = Arc::clone(&self.handler);
@@ -727,49 +842,184 @@ impl LocalWatchInner {
         }
         match &mut self.poller {
             Some(poller) => poller,
-            None => &mut self.watcher,
+            None => &mut *self.watcher,
         }
+    }
+
+    /// Watches `dir`, or says `false` where there is no directory to watch.
+    fn hold(&mut self, dir: &Path) -> io::Result<bool> {
+        let cannot = |kind, why: String| {
+            let what = format!("cannot watch {}: {why}", dir.display());
+            Err(io::Error::new(kind, what))
+        };
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) => {
+                return match e.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(false),
+                    kind => cannot(kind, e.to_string()),
+                };
+            }
+        }
+        let Err(mut e) = (self.watcher_for(dir)).watch(dir, RecursiveMode::NonRecursive) else {
+            return Ok(true);
+        };
+        e.paths.clear();
+        match &e.kind {
+            notify::ErrorKind::PathNotFound => Ok(false),
+            notify::ErrorKind::Io(io) => cannot(io.kind(), e.to_string()),
+            notify::ErrorKind::MaxFilesWatch => cannot(io::ErrorKind::QuotaExceeded, e.to_string()),
+            _ => cannot(io::ErrorKind::Other, e.to_string()),
+        }
+    }
+
+    fn let_go(&mut self, dir: &Path, held: &mut HashSet<PathBuf>) {
+        let _ = self.watcher_for(dir).unwatch(dir);
+        held.remove(dir);
+    }
+
+    /// Brings the watches in line with the directories asked for: ends those
+    /// that are not wanted or are on a directory that went, and makes those
+    /// that are missing.
+    fn settle(&mut self) -> Settled {
+        let dirs = Arc::clone(&self.dirs);
+        let set = &mut *lock(&dirs);
+        for d in std::mem::take(&mut set.lost) {
+            self.let_go(&d, &mut set.held);
+        }
+
+        let mut settled = Settled {
+            retry: true,
+            ..Settled::default()
+        };
+        for _ in 0..SETTLE_ROUNDS {
+            set.map_canonical();
+            let above: HashMap<PathBuf, (PathBuf, PathBuf)> =
+                (set.given.iter().filter(|_| WATCHES_ABOVE))
+                    .filter_map(|d| Some((d.clone(), set.nearest_above(d)?)))
+                    .collect();
+            set.above.clear();
+            for (name, watch) in above.values() {
+                let names = set.above.entry(watch.clone()).or_default();
+                names.insert(name.clone());
+            }
+            let wanted = |d: &PathBuf| set.given.contains(d) || set.above.contains_key(d);
+            let unwanted = set.held.iter().filter(|d| !wanted(d));
+            for d in &unwanted.cloned().collect::<Vec<_>>() {
+                self.let_go(d, &mut set.held);
+            }
+
+            let mut more = false;
+            let mut refused = false;
+            settled.failed = None;
+            let without: Vec<PathBuf> = set.given.difference(&set.held).cloned().collect();
+            for d in without {
+                let mut held = self.hold(&d);
+                if matches!(&held, Err(e) if e.kind() == io::ErrorKind::QuotaExceeded) {
+                    // Those above are only for word of these, and may have
+                    // taken the last watches there were.
+                    let spare: Vec<PathBuf> = set.held.difference(&set.given).cloned().collect();
+                    for d in &spare {
+                        self.let_go(d, &mut set.held);
+                    }
+                    if !spare.is_empty() {
+                        held = self.hold(&d);
+                    }
+                }
+                match held {
+                    Ok(true) => {
+                        set.held.insert(d.clone());
+                        settled.late.push(d);
+                        more = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        refused = true;
+                        if e.kind() == io::ErrorKind::PermissionDenied {
+                            log::debug!("watch: {e}");
+                        } else {
+                            settled.failed.get_or_insert(e);
+                        }
+                    }
+                }
+            }
+            // Last, with what is left.
+            for d in set.above.keys() {
+                if !set.given.contains(d)
+                    && !set.held.contains(d)
+                    && matches!(self.hold(d), Ok(true))
+                {
+                    set.held.insert(d.clone());
+                    more = true;
+                }
+            }
+
+            // What came to be below a directory before it was watched is not
+            // going to be reported, so a new one means another look.
+            let told = |d| (above.get(d)).is_some_and(|(_, watch)| set.held.contains(watch));
+            let mut without = set.given.difference(&set.held).peekable();
+            if without.peek().is_none() || !more {
+                settled.retry = refused || !without.all(told);
+                break;
+            }
+        }
+        set.map_canonical();
+        settled
     }
 }
 
 impl WatchHandle for LocalWatch {
     fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let want: HashSet<PathBuf> = dirs.iter().cloned().collect();
-        let dirs = Arc::clone(&inner.dirs);
-        let mut set = dirs.lock().unwrap_or_else(|e| e.into_inner());
-
-        for gone in set.given.difference(&want) {
-            let _ = inner.watcher_for(gone).unwatch(gone);
+        let mut inner = lock(&self.inner);
+        let before = lock(&inner.dirs).give(dirs);
+        let Settled {
+            mut late,
+            failed,
+            retry,
+        } = inner.settle();
+        // One that is new is the caller's to read once this returns.
+        late.retain(|d| before.contains(d));
+        if retry || !late.is_empty() {
+            let _ = self.raw_tx.send(Raw::Settled { late, retry });
         }
-        let added: Vec<PathBuf> = want.difference(&set.given).cloned().collect();
-        set.by_canonical.clear();
-        for d in &added {
-            let _ = inner.watcher_for(d).watch(d, RecursiveMode::NonRecursive);
-        }
-        for d in &want {
-            let canon = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
-            set.by_canonical.insert(canon, d.clone());
-            set.by_canonical.insert(d.clone(), d.clone());
-        }
-        set.given = want;
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
 fn local_watch(dirs: &[PathBuf], gitignore: Arc<Mutex<GitignoreChain>>) -> io::Result<WatchSub> {
-    let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+    start_watch(dirs, gitignore).map(|(sub, _)| sub)
+}
+
+fn start_watch(
+    dirs: &[PathBuf],
+    gitignore: Arc<Mutex<GitignoreChain>>,
+) -> io::Result<(WatchSub, std::thread::JoinHandle<()>)> {
+    let (raw_tx, raw_rx) = mpsc::channel::<Raw>();
     let (batch_tx, batch_rx) = smol::channel::unbounded::<Vec<PathBuf>>();
     let watched: Arc<Mutex<WatchedDirs>> = Arc::new(Mutex::new(WatchedDirs::default()));
 
     // Shared by the notifying watcher and the poller, so a batch coalesces
     // events from both the same way.
-    let handler: RawHandler = Arc::new(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res
-            && !ev.paths.is_empty()
-            && crate::host::is_content_change(&ev.kind)
-        {
-            let _ = raw_tx.send(ev.paths);
+    let handler: RawHandler = Arc::new({
+        let raw_tx = raw_tx.clone();
+        move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res
+                && !ev.paths.is_empty()
+                && crate::host::is_content_change(&ev.kind)
+            {
+                use notify::event::{EventKind, ModifyKind};
+                let moved = matches!(
+                    ev.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(_))
+                );
+                let _ = raw_tx.send(Raw::Event {
+                    paths: ev.paths,
+                    moved,
+                });
+            }
         }
     });
     let watcher = notify::recommended_watcher({
@@ -779,76 +1029,157 @@ fn local_watch(dirs: &[PathBuf], gitignore: Arc<Mutex<GitignoreChain>>) -> io::R
     .map_err(notify_to_io)?;
 
     let handle = LocalWatch {
-        inner: Mutex::new(LocalWatchInner {
-            watcher,
+        inner: Arc::new(Mutex::new(LocalWatchInner {
+            watcher: Box::new(watcher),
             poller: None,
             handler,
             dirs: Arc::clone(&watched),
-        }),
+        })),
+        raw_tx,
         batch_tx: batch_tx.clone(),
     };
-    handle.set_dirs(dirs)?;
+    // An error is not a reason to go without the others. The thread tries again
+    // and logs it, and whoever has to know asks `set_dirs`.
+    let _ = handle.set_dirs(dirs);
 
-    std::thread::Builder::new()
+    let inner = Arc::downgrade(&handle.inner);
+    let thread = std::thread::Builder::new()
         .name("tty7-host-watch".into())
-        .spawn(move || coalesce(raw_rx, batch_tx, watched, gitignore))
+        .spawn(move || coalesce(raw_rx, batch_tx, watched, inner, gitignore))
         .map_err(|e| io::Error::other(format!("watch thread: {e}")))?;
 
-    Ok(WatchSub::new(batch_rx, Box::new(handle)))
+    Ok((WatchSub::new(batch_rx, Box::new(handle)), thread))
 }
 
 fn coalesce(
-    raw_rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    raw_rx: mpsc::Receiver<Raw>,
     batch_tx: smol::channel::Sender<Vec<PathBuf>>,
     watched: Arc<Mutex<WatchedDirs>>,
+    inner: Weak<Mutex<LocalWatchInner>>,
     gitignore: Arc<Mutex<GitignoreChain>>,
 ) {
+    /// The paths of one batch, each once.
+    #[derive(Default)]
+    struct Batch {
+        seen: HashSet<PathBuf>,
+        paths: Vec<PathBuf>,
+        /// Directories in it whose events went missing until now.
+        late: bool,
+    }
+    impl Batch {
+        fn push(&mut self, p: PathBuf) {
+            if self.seen.insert(p.clone()) {
+                self.paths.push(p);
+            }
+        }
+        fn push_late(&mut self, dirs: Vec<PathBuf>) {
+            self.late |= !dirs.is_empty();
+            dirs.into_iter().for_each(|d| self.push(d));
+        }
+    }
+
+    // When to try for the watches that are missing, and the wait before that.
+    let mut again: Option<(Instant, Duration)> = None;
+    // The error of the try before, not to log it with each one.
+    let mut known: Option<String> = None;
     loop {
-        let Ok(first) = raw_rx.recv() else { return };
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        let mut batch: Vec<PathBuf> = Vec::new();
-        let take = |paths: Vec<PathBuf>, batch: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
-            let set = watched.lock().unwrap_or_else(|e| e.into_inner());
-            for p in paths {
-                if let Some(translated) = set.translate(&p)
-                    && seen.insert(translated.clone())
-                {
-                    batch.push(translated);
+        let first = match again {
+            None => match raw_rx.recv() {
+                Ok(raw) => Some(raw),
+                Err(_) => return,
+            },
+            Some((due, _)) => {
+                match raw_rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(raw) => Some(raw),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
         };
-        take(first, &mut batch, &mut seen);
-
-        let deadline = Instant::now() + COALESCE_WINDOW;
-        loop {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            match raw_rx.recv_timeout(left) {
-                Ok(paths) => take(paths, &mut batch, &mut seen),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    if !batch.is_empty() {
-                        let _ = batch_tx.send_blocking(batch);
+        let mut unsettled = false;
+        let mut batch = Batch::default();
+        let mut take = |raw: Raw, batch: &mut Batch| match raw {
+            Raw::Event { paths, moved } => {
+                let mut set = lock(&watched);
+                for p in paths {
+                    unsettled |= set.note(&p, moved);
+                    if let Some(translated) = set.translate(&p) {
+                        unsettled |= translated != p && set.note(&translated, moved);
+                        batch.push(translated);
                     }
-                    return;
+                }
+            }
+            Raw::Settled { late, retry } => {
+                batch.push_late(late);
+                if retry && again.is_none() {
+                    again = Some((Instant::now() + REWATCH_FIRST, REWATCH_FIRST));
+                }
+            }
+        };
+
+        let mut over = false;
+        if let Some(first) = first {
+            take(first, &mut batch);
+            let deadline = Instant::now() + COALESCE_WINDOW;
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match raw_rx.recv_timeout(left) {
+                    Ok(raw) => take(raw, &mut batch),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        over = true;
+                        break;
+                    }
                 }
             }
         }
 
-        if batch.is_empty() {
-            continue;
-        }
-        if batch
-            .iter()
-            .any(|p| p.file_name().is_some_and(|n| n == ".gitignore"))
+        // Before the batch goes out: whoever reads a directory because of it
+        // finds what was written there before the watch, and the watch reports
+        // what is written after.
+        let due = again.is_some_and(|(due, _)| Instant::now() >= due);
+        if (unsettled || due)
+            && let Some(inner) = inner.upgrade()
         {
-            gitignore.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let settled = lock(&inner).settle();
+            if WATCHES_GO_BY_PATH && !settled.late.is_empty() {
+                // FSEvents has one stream for all of them, and that starts over
+                // for each path added.
+                batch.push_late(lock(&watched).held.iter().cloned().collect());
+            }
+            batch.push_late(settled.late);
+            let failed = settled.failed.map(|e| e.to_string());
+            if let Some(e) = &failed
+                && failed != known
+            {
+                log::warn!("watch: {e}");
+            }
+            known = failed;
+            again = settled.retry.then(|| {
+                let wait = match again {
+                    Some((_, wait)) if due => (wait * 2).min(REWATCH_LONGEST),
+                    Some((_, wait)) => wait,
+                    None => REWATCH_FIRST,
+                };
+                (Instant::now() + wait, wait)
+            });
         }
-        if batch_tx.send_blocking(batch).is_err() {
+
+        if batch.late
+            || (batch.paths.iter()).any(|p| p.file_name().is_some_and(|n| n == ".gitignore"))
+        {
+            lock(&gitignore).clear();
+        }
+        if !batch.paths.is_empty() && batch_tx.send_blocking(batch.paths).is_err() {
+            return;
+        }
+        if over {
             return;
         }
     }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn notify_to_io(e: notify::Error) -> io::Error {
@@ -857,6 +1188,9 @@ fn notify_to_io(e: notify::Error) -> io::Error {
         other => io::Error::other(format!("watch: {other:?}")),
     }
 }
+
+#[cfg(test)]
+mod watch_tests;
 
 #[cfg(test)]
 mod tests {

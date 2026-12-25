@@ -84,6 +84,8 @@ macro_rules! for_each_host_case {
             watch_ignores_reads,
             watch_is_non_recursive,
             watch_set_dirs_adds_and_drops,
+            watch_outlives_its_directory,
+            watch_waits_for_a_missing_directory,
             watch_coalesces_within_window,
             watch_drop_unsubscribes,
             is_connected_is_true_when_healthy,
@@ -193,6 +195,32 @@ fn await_event(sub: &super::WatchSub, name: &str) -> Option<Vec<PathBuf>> {
         }
     }
     None
+}
+
+/// Reads `dir` again on every batch that names it or something in it, the way
+/// every consumer of a watch does, until that has shown exactly `want`. `None`
+/// is a directory that is not there.
+fn follow(h: &dyn Host, sub: &super::WatchSub, dir: &Path, want: Option<&[&str]>) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut known = None;
+    while Instant::now() < deadline {
+        match sub.events().try_recv() {
+            Ok(batch) if batch.iter().any(|p| p.starts_with(dir)) => {
+                let entries = h.read_dir(dir, None).ok();
+                let entries = entries.as_deref().map(names);
+                if entries.as_deref() == want {
+                    return;
+                }
+                known = Some(format!("{entries:?}"));
+            }
+            Ok(_) => {}
+            Err(smol::channel::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(smol::channel::TryRecvError::Closed) => panic!("the watch closed"),
+        }
+    }
+    panic!("{} is {want:?}; last heard of: {known:?}", dir.display());
 }
 
 fn collect_batches(sub: &super::WatchSub, window: Duration) -> Vec<Vec<PathBuf>> {
@@ -1368,6 +1396,46 @@ pub fn watch_set_dirs_adds_and_drops(h: &dyn Host, sb: &dyn Sandbox) {
     );
 }
 
+/// A checkout of another branch deletes a directory, and the way back makes it
+/// again. Nobody asks for the same directories a second time after that.
+///
+/// Not so on Windows yet: the watcher there drops a directory that is deleted
+/// and does not say so.
+pub fn watch_outlives_its_directory(h: &dyn Host, sb: &dyn Sandbox) {
+    if h.separator() == '\\' {
+        return;
+    }
+    let above = h.join(sb.path(), "src");
+    let dir = h.join(&above, "gen");
+    mkdir(h, &dir);
+    write(h, &h.join(&dir, "a.txt"), "x");
+    let sub = h.watch(&[dir.clone()]).unwrap();
+
+    for gone in [&dir, &above] {
+        h.remove(gone, true).unwrap();
+        follow(h, &sub, &dir, None);
+        mkdir(h, &dir);
+        write(h, &h.join(&dir, "b.txt"), "x");
+        follow(h, &sub, &dir, Some(&["b.txt"]));
+        write(h, &h.join(&dir, "c.txt"), "x");
+        follow(h, &sub, &dir, Some(&["b.txt", "c.txt"]));
+    }
+}
+
+/// What the file tree has open is remembered, and need not exist any more.
+pub fn watch_waits_for_a_missing_directory(h: &dyn Host, sb: &dyn Sandbox) {
+    let dir = h.join(&h.join(sb.path(), "src"), "gen");
+    let sub = h.watch(&[dir.clone()]).unwrap();
+    sub.set_dirs(&[dir.clone(), sb.path().to_path_buf()])
+        .expect("a directory that is not there is no failure");
+
+    mkdir(h, &dir);
+    write(h, &h.join(&dir, "a.txt"), "x");
+    follow(h, &sub, &dir, Some(&["a.txt"]));
+    write(h, &h.join(&dir, "b.txt"), "x");
+    follow(h, &sub, &dir, Some(&["a.txt", "b.txt"]));
+}
+
 pub fn watch_coalesces_within_window(h: &dyn Host, sb: &dyn Sandbox) {
     let sandbox = sb.path();
     let sub = h.watch(&[sandbox.to_path_buf()]).unwrap();
@@ -1486,7 +1554,7 @@ mod tests {
         }
         assert_eq!(defined.len(), registered.len(), "duplicate registration");
         assert!(
-            defined.len() >= 52,
+            defined.len() >= 54,
             "the suite lost cases: {}",
             defined.len()
         );
