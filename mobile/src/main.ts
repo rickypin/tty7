@@ -613,6 +613,18 @@ function hostsScreen(direction: "push" | "pop" = "pop") {
       // A few machines are found by eye; the search comes with more.
       dock.querySelector<HTMLElement>(".search")!.hidden = hosts.length < 6;
       render();
+    }, (e) => {
+      // Not an empty list: the machines may still be there, for another try.
+      body.replaceChildren(
+        h(
+          "div",
+          { class: "empty" },
+          h("h2", { class: "empty-title" }, "Your machines can't be shown"),
+          h("p", { class: "empty-body" }, sentence(errorText(e))),
+          h("button", { class: "button primary", onclick: () => hostsScreen() }, "Try again"),
+          h("button", { class: "button tinted", onclick: () => pairScreen() }, "Pair a machine"),
+        ),
+      );
     });
     return view;
   });
@@ -906,7 +918,9 @@ function addKeySheet(add: (k: Key) => void) {
  * list with nothing to say which one works. */
 async function replaceOlderPairings(host: Host) {
   if (!host.machine) return;
-  const older = (await api.hosts()).filter((h) => h.id !== host.id && h.machine === host.machine);
+  // This one is paired, whether or not the others can be told.
+  const all = await api.hosts().catch(() => [] as Host[]);
+  const older = all.filter((h) => h.id !== host.id && h.machine === host.machine);
   if (older.length === 0) return;
   const names = [...new Set(older.map((h) => `“${h.name}”`))].join(" and ");
   const replace = await confirmSheet(
@@ -1314,7 +1328,14 @@ function hostScreen(host: Host, direction: "push" | "pop" = "pop") {
               "Forget",
             )
           ) {
-            await api.forget(host.id);
+            try {
+              await api.forget(host.id);
+            } catch (e) {
+              // Not in the notice: that is the connection's, and scrolls.
+              const text = h("p", { class: "sheet-text" }, sentence(errorText(e)));
+              openSheet("Couldn't forget this machine", h("div", { class: "sheet-body" }, text));
+              return;
+            }
             trees.delete(host.id);
             hostsScreen();
           }
@@ -4644,22 +4665,17 @@ const takeLink = () =>
 const listening = listen("opened-link", () => started && void takeLink()).catch(() => {});
 
 // Back where it was left: the machine last open, unless it was left for the
-// list of machines; or pairing, when that is what opened the app.
+// list of machines; or pairing, when that is what opened the app. A list that
+// cannot be read must not lose the link; its screen says what is wrong.
 void listening.then(() =>
-  Promise.all([api.hosts(), api.openedLink().catch(() => null)]).then(
-    ([hosts, code]) => {
-      const last = hosts.find((host) => host.id === remembered("last.host"));
-      if (code) {
-        hostsScreen("push");
-        pairScreen(code);
-      } else if (last) hostScreen(last, "push");
-      else hostsScreen("push");
-      started = true;
-      void takeLink();
-    },
-    () => {
+  Promise.all([api.hosts().catch(() => [] as Host[]), api.openedLink().catch(() => null)]).then(([hosts, code]) => {
+    const last = hosts.find((host) => host.id === remembered("last.host"));
+    if (code) {
       hostsScreen("push");
-      started = true;
-    },
-  ),
+      pairScreen(code);
+    } else if (last) hostScreen(last, "push");
+    else hostsScreen("push");
+    started = true;
+    void takeLink();
+  }),
 );
