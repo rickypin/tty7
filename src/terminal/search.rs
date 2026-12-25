@@ -3432,3 +3432,27 @@ mod tests {
         }
     }
 }
+
+/// Output without blanks, which the pointer moves over.
+#[cfg(test)]
+mod dense_output_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Trimming the end of the word used to count its brackets again for each
+    /// one it took off: 3.6 billion characters here, and that twice.
+    #[test]
+    fn a_link_is_looked_for_in_one_pass_over_the_text() {
+        let text = format!("https://a.com/{}", ")".repeat(60_000));
+        let roots = LinkRoots::local(Vec::new());
+        let start = Instant::now();
+        let link = link_at(&text, 3, &roots, true, &mut |_, _| Probe::Miss);
+        let taken = start.elapsed();
+        assert_eq!(
+            link.map(|link| link.target),
+            Some(LinkTarget::Url("https://a.com/".into()))
+        );
+        assert!(taken < Duration::from_secs(5), "it took {taken:?}");
+    }
+}
