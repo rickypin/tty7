@@ -349,6 +349,9 @@ fn shell_commands_filename(shell: Option<&str>) -> Option<&'static str> {
 const MAX_SHELL_COMMANDS_BYTES: usize = 256 * 1024;
 
 fn read_shell_commands_from(path: &Path, word: &str, set: &mut BTreeSet<String>) {
+    let Some(_reading) = local_fs::read(path) else {
+        return;
+    };
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
