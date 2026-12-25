@@ -11,9 +11,9 @@ use crate::daemon::install::ProvedServer;
 use crate::daemon::protocol::WinSize;
 use crate::daemon::remote_link::RemoteEntry;
 
-use super::ConnectionKey;
 use super::agent::AgentForwarding;
 use super::forward::{AgentOnLoan, RemoteForwardTable};
+use super::{ConnectionKey, HostKeyChecks};
 
 const DATA_CHANNEL_DEPTH: usize = 16;
 
@@ -452,6 +452,7 @@ pub struct SshConnection {
     in_use: tokio::sync::watch::Sender<()>,
     #[allow(dead_code)]
     key: ConnectionKey,
+    host_keys: HostKeyChecks,
     remote_forwards: RemoteForwardTable,
     agent: AgentForwarding,
     alive: AtomicBool,
@@ -468,6 +469,7 @@ impl SshConnection {
     pub(super) fn new(
         handle: russh::client::Handle<super::handler::ClientHandler>,
         key: ConnectionKey,
+        host_keys: HostKeyChecks,
         remote_forwards: RemoteForwardTable,
         agent: AgentForwarding,
     ) -> Arc<Self> {
@@ -475,6 +477,7 @@ impl SshConnection {
             handle: Arc::new(handle),
             in_use: tokio::sync::watch::channel(()).0,
             key,
+            host_keys,
             remote_forwards,
             agent,
             alive: AtomicBool::new(true),
@@ -487,6 +490,11 @@ impl SshConnection {
     #[allow(dead_code)]
     pub fn key(&self) -> &ConnectionKey {
         &self.key
+    }
+
+    /// Which host keys were checked when this was made.
+    pub(super) fn host_keys(&self) -> &HostKeyChecks {
+        &self.host_keys
     }
 
     pub(super) fn agent(&self) -> &AgentForwarding {

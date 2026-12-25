@@ -17,7 +17,7 @@ use crate::daemon::protocol::{
 
 use super::agent::{AgentForwarding, Loan};
 use super::session::SshConnection;
-use super::{ConnectionKey, SshManager};
+use super::{ConnectionKey, HostKeyChecks, SshManager};
 
 async fn accept_retrying(listener: &TcpListener) -> Option<(TcpStream, std::net::SocketAddr)> {
     let mut failures = 0u32;
@@ -1274,13 +1274,13 @@ impl SshForwardRegistry {
 }
 
 impl SshManager {
+    /// One that is up, also while another is being dialled.
     pub fn existing_connection(&self, spec: &NativeSshSpec) -> Option<Arc<SshConnection>> {
         let key = ConnectionKey::from_spec(spec);
         let slot = self.conns.lock().unwrap().get(&key).cloned()?;
-        let guard = slot.try_lock().ok()?;
-        // Any live one: a forward rides a tcpip channel, which the server's
+        // A full one too: a forward rides a tcpip channel, which the server's
         // session limit does not count.
-        guard.live().next()
+        slot.pool().checked(&HostKeyChecks::asked_by(spec)).next()
     }
 
     pub fn add_workspace_forward(

@@ -556,7 +556,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "Пути закрытых ключей, по одному на строку (%h/%r подставляются)."
         }
         L10nKey::SettingsAgentForwarding => "Проброс агента",
-        L10nKey::SettingsAgentForwardingDesc => "Передавать локальный ssh-agent в соединение.",
+        L10nKey::SettingsAgentForwardingDesc => {
+            "Позволяет программам на этом хосте подписывать ключами из вашего SSH-агента, пока вы не отключитесь. Для новых и переподключённых панелей."
+        }
         L10nKey::SettingsProxyCommand => "ProxyCommand",
         L10nKey::SettingsProxyCommandDesc => "Команда транспорта (%h/%p/%r подставляются).",
         L10nKey::SettingsSocks5Proxy => "Прокси SOCKS5",

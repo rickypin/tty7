@@ -5615,6 +5615,223 @@ mod host_secrets_tests {
     }
 }
 
+/// Whether a host may use the SSH agent is what the host form shows, and is not
+/// kept, carried along or changed out of sight.
+#[cfg(test)]
+mod host_agent_forwarding_tests {
+    use super::*;
+    use crate::ui::app::test_window::harness;
+    use crate::ui::settings::kit::fs;
+    use gpui::{Pixels, TestAppContext, VisualTestContext};
+
+    const SWITCH: &str = "ssh-form-agent-forward";
+
+    fn build_host(agent_forward: bool) -> SshProfile {
+        let mut profile = SshProfile::new("build");
+        profile.host = "build.example.com".into();
+        profile.user = "ana".into();
+        profile.agent_forward = agent_forward;
+        profile
+    }
+
+    fn hosts_page(
+        profiles: &[SshProfile],
+        cx: &mut TestAppContext,
+    ) -> (Entity<Tty7App>, VisualTestContext) {
+        let (app, mut vcx) = harness(cx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = profiles.to_vec();
+            app.open_settings_section(SettingsSection::Ssh, window, cx);
+        });
+        vcx.simulate_resize(gpui::size(px(1100.), px(1600.)));
+        (app, vcx)
+    }
+
+    fn open_form(profile: &SshProfile, app: &Entity<Tty7App>, vcx: &mut VisualTestContext) {
+        app.update_in(vcx, |app, window, cx| {
+            app.ssh_form_load(profile, window, cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+    }
+
+    fn type_host(text: &str, app: &Entity<Tty7App>, vcx: &mut VisualTestContext) {
+        app.update_in(vcx, |app, window, cx| {
+            let input = app.ssh_form_mut().unwrap().host.clone();
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        });
+    }
+
+    fn flip(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        let switch = vcx.debug_bounds(SWITCH).expect("the switch");
+        vcx.simulate_click(switch.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+    }
+
+    fn shown(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> bool {
+        app.update_in(vcx, |app, _, _| app.ssh_form_mut().unwrap().agent_forward)
+    }
+
+    fn has_edits(app: &Entity<Tty7App>, vcx: &VisualTestContext) -> bool {
+        app.read_with(vcx, |app, cx| app.ssh_form_dirty(cx))
+    }
+
+    /// Save the form, and say what the next connection to the host asks for.
+    fn save(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> (String, bool) {
+        app.update_in(vcx, |app, window, cx| {
+            let id = app.save_editing_profile(window, cx).expect("it is saved");
+            let saved = &cx.global::<Config>().ssh_profiles;
+            let profile = saved.iter().find(|p| p.id == id).unwrap().clone();
+            let spec = app.native_ssh_spec_for_profile(&profile, cx).unwrap();
+            assert_eq!(spec.agent_forward, profile.agent_forward);
+            (spec.host, spec.agent_forward)
+        })
+    }
+
+    #[gpui::test]
+    fn the_switch_is_what_is_saved_and_dialled(cx: &mut TestAppContext) {
+        let host = build_host(false);
+        let (app, mut vcx) = hosts_page(&[host.clone()], cx);
+        for on in [true, false] {
+            let saved = app.read_with(&vcx, |_, cx| cx.global::<Config>().ssh_profiles[0].clone());
+            open_form(&saved, &app, &mut vcx);
+            assert_eq!(shown(&app, &mut vcx), !on);
+            assert!(!has_edits(&app, &vcx));
+
+            flip(&mut vcx);
+            assert_eq!(shown(&app, &mut vcx), on);
+            assert!(has_edits(&app, &vcx), "there is something to save");
+            assert_eq!(save(&app, &mut vcx), (host.host.clone(), on));
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_host_does_not_get_the_agent_unless_it_is_switched_on(cx: &mut TestAppContext) {
+        let (app, mut vcx) = hosts_page(&[], cx);
+        for on in [false, true] {
+            app.update_in(&mut vcx, |app, window, cx| app.add_new_profile(window, cx));
+            assert!(!shown(&app, &mut vcx));
+            type_host("new.example.com", &app, &mut vcx);
+            if on {
+                flip(&mut vcx);
+            }
+            assert_eq!(save(&app, &mut vcx), ("new.example.com".into(), on));
+        }
+    }
+
+    /// The host at the other address gets what is in view when it is saved.
+    #[gpui::test]
+    fn a_host_given_another_address_has_what_the_switch_shows(cx: &mut TestAppContext) {
+        let host = build_host(true);
+        let (app, mut vcx) = hosts_page(&[host.clone()], cx);
+        for on in [true, false] {
+            open_form(&host, &app, &mut vcx);
+            type_host("other.example.com", &app, &mut vcx);
+            assert!(shown(&app, &mut vcx));
+            if !on {
+                flip(&mut vcx);
+            }
+            assert_eq!(save(&app, &mut vcx), ("other.example.com".into(), on));
+        }
+    }
+
+    /// Import a file that says this about the host. Returns the saved host.
+    fn import(
+        forward_agent: &str,
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> SshProfile {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let text = format!(
+            "Host build\n  HostName build.example.com\n  User ana\n  ForwardAgent {forward_agent}\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        let read = crate::core::ssh_config::import_report_from(file, dir.path());
+        app.update_in(vcx, |_, _, cx| {
+            let saved = &mut cx.global_mut::<Config>().ssh_profiles;
+            crate::core::ssh_config::merge_imported(saved, read.profiles);
+            assert_eq!(saved.len(), 1, "it is the same host");
+            saved[0].clone()
+        })
+    }
+
+    /// An import goes by the file. What it made of the host is what the form
+    /// opens with.
+    #[gpui::test]
+    fn the_form_opens_with_what_an_import_has_set(cx: &mut TestAppContext) {
+        let (app, mut vcx) = hosts_page(&[build_host(false)], cx);
+        for (word, on) in [("yes", true), ("no", false)] {
+            let host = import(word, &app, &mut vcx);
+            open_form(&host, &app, &mut vcx);
+            assert_eq!(shown(&app, &mut vcx), on);
+            assert!(!has_edits(&app, &vcx));
+            app.update_in(&mut vcx, |app, _, _| {
+                app.active_settings_mut().unwrap().ssh_form = None
+            });
+        }
+    }
+
+    /// One that is open meanwhile goes on to show what it did, and that is what
+    /// saving it saves.
+    #[gpui::test]
+    fn an_import_does_not_change_an_open_form_out_of_sight(cx: &mut TestAppContext) {
+        let host = build_host(false);
+        let (app, mut vcx) = hosts_page(&[host.clone()], cx);
+        open_form(&host, &app, &mut vcx);
+        assert!(import("yes", &app, &mut vcx).agent_forward);
+        assert!(!shown(&app, &mut vcx));
+        assert!(has_edits(&app, &vcx));
+        assert_eq!(save(&app, &mut vcx), (host.host, false));
+    }
+
+    /// How high `text` is as a description on this page, in all of its rows.
+    fn wrapped(text: &str, width: Pixels, vcx: &mut VisualTestContext) -> (usize, Pixels) {
+        vcx.update(|window, _| {
+            let rem = window.rem_size();
+            let style = gpui::TextStyle {
+                font_size: fs(11.5).into(),
+                ..window.text_style()
+            };
+            let size = style.font_size.to_pixels(rem);
+            let run = style.to_run(text.len());
+            let lines = window
+                .text_system()
+                .shape_text(text.to_string().into(), size, &[run], Some(width), None)
+                .unwrap();
+            let rows = lines.iter().map(|line| line.wrap_boundaries().len() + 1);
+            let rows = rows.sum::<usize>();
+            let row = window.pixel_snap(style.line_height.to_pixels(style.font_size, rem));
+            (rows, row * rows as f32)
+        })
+    }
+
+    /// In every language all of it is below the switch, in the rows it takes
+    /// where the fields end.
+    #[gpui::test]
+    fn what_the_switch_lets_in_is_said_under_it(cx: &mut TestAppContext) {
+        let host = build_host(false);
+        let (app, mut vcx) = hosts_page(&[host.clone()], cx);
+        open_form(&host, &app, &mut vcx);
+        for language in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            crate::ui::i18n::set_locale(language.code);
+            app.update_in(&mut vcx, |_, _, cx| cx.notify());
+            vcx.run_until_parked();
+            let switch = vcx.debug_bounds(SWITCH).unwrap();
+            let desc = vcx.debug_bounds("ssh-form-agent-forward-desc").unwrap();
+            assert!(desc.top() >= switch.bottom(), "{}", language.code);
+            assert_eq!(desc.left(), switch.left(), "{}", language.code);
+            assert_eq!(desc.size.width, px(FORM_FIELD_W), "{}", language.code);
+            let text = t(L10nKey::SettingsAgentForwardingDesc);
+            let (rows, height) = wrapped(text, desc.size.width, &mut vcx);
+            assert!(rows > 1, "{}: {text}", language.code);
+            assert_eq!(desc.size.height, height, "{}: {rows} rows", language.code);
+        }
+        crate::ui::i18n::set_locale("en");
+    }
+}
+
 /// While `servers.json` is broken, every change to a saved host that the page
 /// offers is turned down, and says why.
 #[cfg(test)]

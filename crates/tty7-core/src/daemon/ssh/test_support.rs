@@ -25,7 +25,7 @@ use super::broker::PromptBroker;
 use super::forward::RemoteForwardTable;
 use super::handler::ClientHandler;
 use super::test_files::RemoteFiles;
-use super::{ConnectionKey, SshConnection};
+use super::{ConnectionKey, HostKeyChecks, SshConnection};
 
 /// How the server answers an `exec` request.
 #[derive(Clone, Copy)]
@@ -338,7 +338,8 @@ impl FakeSshd {
             .expect("auth round trip");
         assert!(auth.success(), "the fake accepts everyone");
         let key = ConnectionKey::from_spec(&spec);
-        let conn = SshConnection::new(handle, key, remote_forwards, agent);
+        let host_keys = HostKeyChecks::asked_by(&spec);
+        let conn = SshConnection::new(handle, key, host_keys, remote_forwards, agent);
         FakeSshd {
             conn,
             counts,
@@ -416,6 +417,7 @@ pub(crate) fn base_spec() -> NativeSshSpec {
         x11: false,
         term: "xterm-256color".into(),
         verify_host_keys: true,
+        accept_unchecked_link: false,
         skip_banner: false,
         shell_integration: true,
         remote_clipboard_write: false,

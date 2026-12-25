@@ -513,6 +513,8 @@ impl RouteInfo {
     /// Routing over a link the server already holds only needs the key's
     /// `user@host:port` — the link is found by it and its credentials are
     /// never used again — so an `auto` auth mode stands in for the profile's.
+    /// Nor does the key say how the link was made, so it will do either way. If
+    /// it is gone by then, the new one has its host key checked.
     /// A jump/proxy chain would need the whole chain rebuilt, which the key
     /// alone cannot do yet.
     pub fn target(&self) -> Result<crate::daemon::router::RouteTarget, String> {
@@ -538,6 +540,7 @@ impl RouteInfo {
             "host": host,
             "port": port,
             "auth_mode": "auto",
+            "accept_unchecked_link": true,
         }))
         .map_err(|e| e.to_string())?;
         Ok(crate::daemon::router::RouteTarget::Ssh(Box::new(spec)))
@@ -2031,6 +2034,29 @@ mod tests {
     use crate::daemon::protocol::MAX_FRAME;
     use std::io::Cursor;
     use std::path::PathBuf;
+
+    /// A link that is up will do as it is, and one that has to be made is
+    /// checked. A spec from a profile does not have the word for that, so it
+    /// reads like one from before there was one.
+    #[test]
+    fn the_target_of_a_link_takes_it_as_it_is_and_checks_a_new_one() {
+        let link = RouteInfo {
+            key: "me@build-box:22".into(),
+            kind: "ssh".into(),
+            connected: true,
+        };
+        let Ok(crate::daemon::router::RouteTarget::Ssh(mut spec)) = link.target() else {
+            panic!("an ssh link");
+        };
+        assert!(spec.accept_unchecked_link && spec.verify_host_keys);
+        spec.accept_unchecked_link = false;
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(!text.contains("accept_unchecked_link"));
+        assert_eq!(
+            serde_json::from_str::<crate::daemon::protocol::NativeSshSpec>(&text).unwrap(),
+            *spec
+        );
+    }
 
     fn meta() -> Meta {
         Meta {

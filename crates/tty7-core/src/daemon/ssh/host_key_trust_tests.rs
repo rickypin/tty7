@@ -507,21 +507,21 @@ static HOME_LOCK: Mutex<()> = Mutex::new(());
 const HOME_VARS: [&str; 2] = ["HOME", "USERPROFILE"];
 
 /// The home directory pointed at a fresh one with an empty `.ssh`, until drop.
-struct Home {
+pub(super) struct Home {
     dir: tempfile::TempDir,
     old: [Option<OsString>; 2],
     _turn: MutexGuard<'static, ()>,
 }
 
 impl Home {
-    fn new() -> Home {
+    pub(super) fn new() -> Home {
         let turn = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("scratch home");
         std::fs::create_dir(dir.path().join(".ssh")).expect("make .ssh");
         let old = HOME_VARS.map(std::env::var_os);
         // SAFETY: nextest, which scripts/test.sh and CI use, runs each test in
         // a process of its own. Under a plain `cargo test`, HOME_LOCK keeps
-        // only this file's tests apart: another test reading the environment
+        // only the tests with a `Home` apart: another one reading the environment
         // at the same moment is a data race, and may see the scratch home.
         for var in HOME_VARS {
             unsafe { std::env::set_var(var, dir.path()) };
@@ -782,4 +782,36 @@ fn e2e_a_declined_host_key_says_which_host_and_why() {
         !message.to_lowercase().contains("revoked"),
         "and does not blame a revocation: {message:?}"
     );
+}
+
+/// Somebody else at the address, let in by a profile that does not check. The
+/// one that does is told, on a connection of its own.
+#[test]
+fn e2e_an_unchecked_connection_does_not_spare_the_next_profile_the_check() {
+    let home = Home::new();
+    let (port, _) = sshd(49);
+    std::fs::write(home.known_hosts(), entry(port, &other_key())).unwrap();
+    let mgr = SshManager::global();
+    let checked = spec(port);
+    let mut unchecked = checked.clone();
+    unchecked.verify_host_keys = false;
+    let dial = |spec: &NativeSshSpec| {
+        let asked = Arc::new(Mutex::new(None));
+        let broker = declining_broker(Arc::clone(&asked));
+        let got = mgr.handle().block_on(mgr.open_connection(spec, &broker));
+        (got.map(|(conn, _)| conn), *asked.lock().unwrap())
+    };
+
+    let (up, asked) = dial(&unchecked);
+    let up = up.expect("it does not look at the key");
+    assert_eq!(asked, None);
+
+    let (got, asked) = dial(&checked);
+    let Err(refused) = got else {
+        panic!("a key that contradicts known_hosts was passed over");
+    };
+    assert_eq!(asked, Some(SshTestNeed::HostKeyChanged));
+    says_where(&refused.to_string(), port);
+    assert!(up.is_alive(), "the first one is none of its business");
+    assert!(mgr.existing_connection(&checked).is_none());
 }

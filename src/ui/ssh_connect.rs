@@ -540,6 +540,7 @@ fn build_spec_inner(
         x11: profile.x11,
         term: "xterm-256color".to_string(),
         verify_host_keys: profile.verify_host_keys.unwrap_or(global_verify_host_keys),
+        accept_unchecked_link: false,
         skip_banner: profile.skip_banner,
         shell_integration: profile.shell_integration,
         remote_clipboard_write: profile.remote_clipboard_write,

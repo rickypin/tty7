@@ -698,6 +698,11 @@ pub struct NativeSshSpec {
     pub term: String,
     #[serde(default = "default_true")]
     pub verify_host_keys: bool,
+    /// A connection that is open will do even if no host key was checked for
+    /// it. For whoever names a link the server holds and has no profile that
+    /// says; one that has to be dialled goes by `verify_host_keys`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_unchecked_link: bool,
     #[serde(default)]
     pub skip_banner: bool,
     #[serde(default = "default_true")]
@@ -779,6 +784,7 @@ impl std::fmt::Debug for NativeSshSpec {
             .field("x11", &self.x11)
             .field("term", &self.term)
             .field("verify_host_keys", &self.verify_host_keys)
+            .field("accept_unchecked_link", &self.accept_unchecked_link)
             .field("skip_banner", &self.skip_banner)
             .field("shell_integration", &self.shell_integration)
             .field("remote_clipboard_write", &self.remote_clipboard_write)
@@ -2895,6 +2901,7 @@ mod tests {
                 x11: false,
                 term: "xterm-256color".into(),
                 verify_host_keys: true,
+                accept_unchecked_link: false,
                 skip_banner: false,
                 shell_integration: true,
                 remote_clipboard_write: false,
@@ -2921,6 +2928,7 @@ mod tests {
             x11: true,
             term: "xterm-256color".into(),
             verify_host_keys: true,
+            accept_unchecked_link: false,
             skip_banner: false,
             shell_integration: true,
             remote_clipboard_write: true,
