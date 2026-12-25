@@ -2302,7 +2302,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SftpReplaceTitle => "Replace what is already there?",
         L10nKey::SftpReplaceBody => {
-            "{names} already exist in this folder. Uploading overwrites them."
+            "{names} already exist on the server. Uploading overwrites them."
         }
         L10nKey::Replace => "Replace",
         L10nKey::SftpNothingListed => {
@@ -2792,10 +2792,10 @@ pub fn translate_variant_en(key: L10nKey, branch: &'static str) -> Option<&'stat
              and connecting with a new profile brings them back to the workspace list."
         }
         (L10nKey::SftpReplaceBody, "one") => {
-            "{names} already exists in this folder. Uploading overwrites it."
+            "{names} already exists on the server. Uploading overwrites it."
         }
         (L10nKey::SftpReplaceBody, "other") => {
-            "{names} already exist in this folder. Uploading overwrites them."
+            "{names} already exist on the server. Uploading overwrites them."
         }
         (L10nKey::SshLeaveTitle, "one") => "End 1 SSH session?",
         (L10nKey::SshLeaveTitle, "other") => "End {count} SSH sessions?",

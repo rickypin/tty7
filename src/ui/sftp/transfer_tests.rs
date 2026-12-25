@@ -1,21 +1,27 @@
 //! What the panel knows of transfers while it goes from one SSH pane to
 //! another, and while the daemon that runs them is restarted or does not
 //! answer.
+#![cfg(test)]
 
 use crate::core::config::RightPanelTab;
+use crate::core::session::{RemoteTarget, WorkspaceId};
 use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, RemoteContext, RemoteKind, SftpEntry, SftpEntryKind, SftpJobProgress,
-    SftpJobState, SftpOp, SftpOpResult, SftpTransferSpec, SshPhase,
+    SftpJobState, SftpOp, SftpOpResult, SftpTransferKind, SftpTransferSpec, SshPhase, WorkspaceOp,
 };
 use crate::daemon::ssh::sftp::{remote_basename, upload_temp_name};
+use crate::daemon::ssh::workspace::job_key;
 use crate::daemon::transport;
+use crate::terminal::PaneWorkspace;
 use crate::terminal::view::quiet_test_ssh_pane;
 use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
 use crate::ui::app::{Tab, Tty7App, test_window};
 use crate::ui::i18n::{L10nKey, t};
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::sftp::remote_parent;
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, TestAppContext, VisualTestContext,
+};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,13 +47,20 @@ struct Far {
     /// The next listing is answered with the files as they were at this moment.
     taken_before: Option<Vec<FarFile>>,
     no_cancel: Option<NoCancel>,
+    /// No transfer can be started.
+    no_start: bool,
+    /// Nothing is said of the transfers there are.
+    no_list: bool,
     /// The transfers that were told to stop, and have not done so yet.
     told_to_stop: Vec<u64>,
+    /// What was asked for, in turn.
+    asked: Vec<SftpTransferSpec>,
 }
 
 impl Far {
     fn start(&mut self, spec: SftpTransferSpec) -> u64 {
         self.last_job += 1;
+        self.asked.push(spec.clone());
         let temp = remote_basename(&upload_temp_name(&spec.remote));
         self.put(spec.pane_id, &remote_parent(&spec.remote), &temp);
         self.jobs.push(SftpJobProgress {
@@ -61,6 +74,7 @@ impl Far {
             error: None,
             local: spec.local.to_string_lossy().into_owned(),
             remote: spec.remote,
+            taken: false,
         });
         self.last_job
     }
@@ -77,6 +91,17 @@ impl Far {
         let file = self.files.iter_mut().find(|file| **file == there).unwrap();
         file.2 = remote_basename(&job.remote);
         job.state = SftpJobState::Done;
+    }
+
+    /// The upload ends at a file that is there, and that it was not to replace.
+    fn find_taken(&mut self, job_id: u64) {
+        let job = self.jobs.iter_mut().find(|j| j.job_id == job_id).unwrap();
+        let folder = remote_parent(&job.remote);
+        let temp = (job.pane_id, folder, job.current.clone());
+        self.files.retain(|file| *file != temp);
+        job.state = SftpJobState::Error;
+        job.error = Some(format!("{} is already on the server", job.remote));
+        job.taken = true;
     }
 
     /// Those that were told to stop have done so.
@@ -122,9 +147,35 @@ impl Far {
                 self.files.retain(|file| *file != gone);
                 DaemonMsg::SftpOpResult(SftpOpResult::Done)
             }
+            // What a paste makes and looks at.
+            ClientMsg::SftpOp { op, .. } => DaemonMsg::SftpOpResult(match op {
+                SftpOp::Mkdir { .. } | SftpOp::Chmod { .. } => SftpOpResult::Done,
+                SftpOp::Stat { path } => SftpOpResult::Stat(SftpEntry {
+                    kind: SftpEntryKind::Dir,
+                    permissions: 0o700,
+                    ..entry(&path)
+                }),
+                op => SftpOpResult::Error(format!("not here: {op:?}")),
+            }),
+            ClientMsg::SftpTransferStart(_) if self.no_start => {
+                DaemonMsg::Error("the connection was lost".into())
+            }
             ClientMsg::SftpTransferStart(spec) => DaemonMsg::SftpTransferStarted {
                 job_id: self.start(spec),
             },
+            ClientMsg::SftpTransferList { .. } if self.no_list => {
+                DaemonMsg::Error("out of threads".into())
+            }
+            ClientMsg::OnWorkspace(req) => {
+                let pane_id = job_key(req.workspace);
+                return self.answer(match req.op {
+                    WorkspaceOp::SftpTransferStart { spec } => {
+                        ClientMsg::SftpTransferStart(SftpTransferSpec { pane_id, ..spec })
+                    }
+                    WorkspaceOp::SftpTransferList => ClientMsg::SftpTransferList { pane_id },
+                    _ => return None,
+                });
+            }
             ClientMsg::SftpTransferList { pane_id } => {
                 DaemonMsg::SftpTransferProgress(self.jobs_of(pane_id))
             }
@@ -267,7 +318,10 @@ impl Transfers {
     }
 
     fn upload(&mut self, name: &str) -> u64 {
-        let path = PathBuf::from(format!("/here/{name}"));
+        self.upload_from(PathBuf::from(format!("/here/{name}")))
+    }
+
+    fn upload_from(&mut self, path: PathBuf) -> u64 {
         self.app.update_in(&mut self.vcx, |app, window, cx| {
             app.sftp_upload_paths(vec![path], window, cx)
         });
@@ -297,11 +351,36 @@ impl Transfers {
         })
     }
 
+    fn tray_is_open(&mut self) -> bool {
+        self.app
+            .read_with(&self.vcx, |app, _| app.sftp_panel.tray_expanded)
+    }
+
     fn put_the_tray_away(&mut self) {
         self.app
             .update_in(&mut self.vcx, |app, _, cx| app.sftp_dismiss_tray(cx));
         self.settle();
         assert!(!self.tray_is_up());
+    }
+
+    /// Whether the line of transfer 1 in the tray offers to replace.
+    fn offers_to_replace(&mut self) -> bool {
+        self.vcx.debug_bounds("sftp-replace-1").is_some()
+    }
+
+    fn click_replace(&mut self) {
+        let button = self.vcx.debug_bounds("sftp-replace-1").expect("the button");
+        self.vcx.simulate_click(button.center(), Default::default());
+        self.settle();
+    }
+
+    /// What was asked for since the last time, and whether to replace.
+    fn asked(&mut self) -> Vec<(String, bool)> {
+        let asked = std::mem::take(&mut self.far().asked);
+        let asked = asked.into_iter();
+        asked
+            .map(|spec| (spec.remote, !spec.keep_existing))
+            .collect()
     }
 
     fn panes_with_dismissed(&mut self) -> usize {
@@ -584,4 +663,401 @@ fn a_file_is_deleted_though_settings_are_shut_meanwhile(cx: &mut TestAppContext)
     s.wait();
     assert_eq!(s.names(), BTreeSet::new());
     assert_eq!(s.far().files, []);
+}
+
+/// The listing on screen is from before `late.txt` came to the server.
+#[gpui::test]
+fn only_what_was_asked_about_is_to_be_replaced(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    s.far().put(1, "/srv/app", "old.txt");
+    s.app
+        .update_in(&mut s.vcx, |app, _, cx| app.sftp_refresh(cx));
+    s.settle();
+    s.far().put(1, "/srv/app", "late.txt");
+    assert_eq!(s.names(), ["old.txt".to_string()].into());
+
+    let names = ["old.txt", "late.txt", "new.txt"];
+    let paths = names.map(|name| PathBuf::from(format!("/here/{name}")));
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        app.sftp_upload_paths(paths.into(), window, cx)
+    });
+    assert_eq!(s.far().asked, [], "not before the answer");
+    s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+    s.settle();
+    s.upload("late.txt");
+    s.app.update_in(&mut s.vcx, |app, _, cx| {
+        app.sftp_download_entry(entry("old.txt"), cx)
+    });
+    assert_eq!(
+        s.asked(),
+        [
+            ("/srv/app/old.txt".into(), true),
+            ("/srv/app/late.txt".into(), false),
+            ("/srv/app/new.txt".into(), false),
+            ("/srv/app/late.txt".into(), false),
+            ("/srv/app/old.txt".into(), false),
+        ]
+    );
+}
+
+/// There is not room for every name, and the answer is for all of them.
+#[gpui::test]
+fn the_question_says_how_many_are_to_be_replaced(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let names = ["a", "b", "c", "d", "e"];
+    for name in names {
+        s.far().put(1, "/srv/app", name);
+    }
+    s.app
+        .update_in(&mut s.vcx, |app, _, cx| app.sftp_refresh(cx));
+    s.settle();
+    for (count, said) in [(3, "a, b, c"), (5, "a, b, c, … (5)")] {
+        let paths = names[..count].iter().map(PathBuf::from).collect();
+        s.app.update_in(&mut s.vcx, |app, window, cx| {
+            app.sftp_upload_paths(paths, window, cx)
+        });
+        let (_, body) = s.vcx.pending_prompt().expect("the question");
+        assert_eq!(
+            body,
+            format!("{said} already exist on the server. Uploading overwrites them.")
+        );
+        s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+        s.settle();
+        assert_eq!(s.asked().len(), count);
+    }
+}
+
+/// The file came to the server after the folder was listed.
+#[gpui::test]
+fn an_upload_that_found_its_name_taken_offers_to_replace(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    s.far().put(1, "/srv/app", "late.txt");
+    let refused = s.upload("late.txt");
+    s.app
+        .update_in(&mut s.vcx, |app, _, _| app.sftp_panel.tray_expanded = false);
+    s.wait();
+    assert!(!s.tray_is_open(), "nothing to say yet");
+    s.far().find_taken(refused);
+    s.wait();
+    assert!(s.tray_is_open(), "it says why");
+    assert_eq!(s.names(), ["late.txt".to_string()].into());
+
+    s.click_replace();
+    assert!(
+        !s.vcx.has_pending_prompt(),
+        "a file, and the button says it all"
+    );
+    let asked = std::mem::take(&mut s.far().asked);
+    assert_eq!(asked.len(), 2);
+    let agreed = SftpTransferSpec {
+        keep_existing: false,
+        ..asked[0].clone()
+    };
+    assert_eq!(asked[1], agreed);
+    assert!(!s.offers_to_replace(), "answered");
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        app.sftp_replace_taken(refused, window, cx);
+        app.sftp_toggle_history(cx);
+    });
+    s.settle();
+    assert_eq!(s.jobs().len(), 2, "both are in the history");
+    assert!(!s.offers_to_replace());
+    s.app.update_in(&mut s.vcx, |app, _, cx| {
+        app.sftp_toggle_history(cx);
+        app.sftp_toggle_tray(cx);
+    });
+    s.wait();
+    assert_eq!(s.far().asked, [], "once is enough");
+    assert!(!s.tray_is_open(), "nor does it open again by itself");
+
+    // Dropped once more, it is a name the panel knows of.
+    s.upload("late.txt");
+    assert_eq!(s.far().asked, []);
+    s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+    s.settle();
+    assert_eq!(s.far().asked, [agreed]);
+}
+
+/// To put a line away is no answer to what it asks, least of all before it does.
+#[gpui::test]
+fn an_upload_that_was_put_away_still_offers_to_replace(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let refused = s.upload("late.txt");
+    s.put_the_tray_away();
+    s.wait();
+    assert!(!s.tray_is_up());
+    s.far().find_taken(refused);
+    s.wait();
+    assert!(s.offers_to_replace(), "it is back");
+
+    s.put_the_tray_away();
+    s.wait();
+    assert!(!s.tray_is_up(), "and does not come back again");
+    s.app
+        .update_in(&mut s.vcx, |app, _, cx| app.sftp_toggle_history(cx));
+    s.settle();
+    s.asked();
+    s.click_replace();
+    assert_eq!(s.asked(), [("/srv/app/late.txt".into(), true)]);
+}
+
+/// The button is there with the line, and the panel may still be busy with a
+/// listing then. That it has been told of the end after that brings nothing back.
+#[gpui::test]
+fn an_answer_that_comes_before_the_listing_counts(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let refused = s.upload("late.txt");
+    s.app
+        .update_in(&mut s.vcx, |app, _, _| app.sftp_panel.loading = true);
+    s.far().find_taken(refused);
+    s.wait();
+    s.click_replace();
+    s.app.update_in(&mut s.vcx, |app, _, _| {
+        app.sftp_panel.loading = false;
+        app.sftp_panel.tray_expanded = false;
+    });
+    s.wait();
+    assert_eq!(s.names(), BTreeSet::from([s.far().jobs[1].current.clone()]));
+    assert!(!s.tray_is_open());
+    s.far().jobs.truncate(1);
+    s.wait();
+    assert_eq!(s.jobs(), [(refused, SftpJobState::Error)]);
+    assert!(!s.tray_is_up(), "the line stays away");
+}
+
+#[gpui::test]
+fn an_upload_that_cannot_start_again_leaves_the_offer(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let refused = s.upload("late.txt");
+    s.far().find_taken(refused);
+    s.wait();
+    s.asked();
+    s.far().no_start = true;
+    s.click_replace();
+    let error = s
+        .app
+        .read_with(&s.vcx, |app, _| app.sftp_panel.action_error.clone());
+    assert_eq!(error.as_deref(), Some("the connection was lost"));
+    s.wait();
+    assert!(s.offers_to_replace());
+
+    s.far().no_start = false;
+    s.click_replace();
+    assert_eq!(s.asked(), [("/srv/app/late.txt".into(), true)]);
+    assert!(!s.offers_to_replace());
+}
+
+/// Its line may be about one file in it, and the answer is about them all.
+#[gpui::test]
+fn a_folder_is_asked_about_before_it_is_replaced(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let here = tempfile::tempdir().unwrap();
+    let folder = here.path().join("up");
+    std::fs::create_dir(&folder).unwrap();
+    let refused = s.upload_from(folder);
+    s.far().find_taken(refused);
+    s.wait();
+    assert_eq!(s.asked(), [("/srv/app/up".into(), false)]);
+
+    s.click_replace();
+    let (title, body) = s.vcx.pending_prompt().expect("the question");
+    assert_eq!(title, t(L10nKey::SftpReplaceTitle));
+    let and_so = "already exists on the server. Uploading overwrites it.";
+    assert_eq!(body, format!("up {and_so}"));
+    s.vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+    s.settle();
+    assert_eq!(s.asked(), []);
+
+    // From another folder, the name alone would be that of one in there.
+    s.app.update_in(&mut s.vcx, |app, _, cx| {
+        app.sftp_navigate("/srv/other".into(), cx)
+    });
+    s.settle();
+    s.click_replace();
+    let (_, body) = s.vcx.pending_prompt().expect("the question");
+    assert_eq!(body, format!("/srv/app/up {and_so}"));
+    s.vcx.simulate_prompt_answer(t(L10nKey::Replace));
+    s.settle();
+    assert!(!s.offers_to_replace());
+    let asked = std::mem::take(&mut s.far().asked);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].remote, "/srv/app/up");
+    assert!(asked[0].recursive && !asked[0].keep_existing);
+}
+
+/// As those pasted together are. The name it has here is another one's there.
+#[gpui::test]
+fn an_upload_under_a_numbered_name_replaces_what_has_that_name(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let refused = s.far().start(SftpTransferSpec {
+        pane_id: 1,
+        kind: SftpTransferKind::Upload,
+        local: "/here/notes.txt".into(),
+        remote: "/srv/paste/notes (2).txt".into(),
+        recursive: false,
+        keep_existing: true,
+    });
+    s.far().find_taken(refused);
+    s.wait();
+    s.asked();
+    s.click_replace();
+    assert_eq!(s.asked(), [("/srv/paste/notes (2).txt".into(), true)]);
+}
+
+/// The first list of the pane does not come in, and the lines of the one before
+/// would send their files to the wrong server.
+#[gpui::test]
+fn the_line_of_another_pane_replaces_nothing_in_this_one(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let refused = s.upload("late.txt");
+    s.far().find_taken(refused);
+    s.wait();
+    assert!(s.offers_to_replace());
+    s.asked();
+    s.far().no_list = true;
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        let line = app.sftp_panel.jobs[0].clone();
+        let no_cancel = &mut app.sftp_panel.cancel_failed;
+        no_cancel.insert(refused, "no answer".into());
+        app.active = 1;
+        app.sftp_sync_pane(Some(2), window, cx);
+        assert!(app.sftp_panel.jobs_error.is_some());
+        assert_eq!(app.sftp_panel.jobs, [], "it is not about this pane");
+        assert!(app.sftp_panel.cancel_failed.is_empty(), "nor is this");
+
+        // Nor would it do anything if it were there.
+        assert!(!app.sftp_offers_to_replace(&line));
+        app.sftp_panel.jobs = vec![line];
+        app.sftp_replace_taken(refused, window, cx);
+    });
+    assert_eq!(s.asked(), []);
+}
+
+/// The transfers of a remote workspace are the same in all of its panes.
+#[gpui::test]
+fn an_answer_in_a_workspace_counts_in_its_other_panes(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let spec = r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#;
+    let workspace = PaneWorkspace {
+        workspace: WorkspaceId::new(),
+        target: RemoteTarget::direct("me", "build-box", 22),
+        spec: Ok(serde_json::from_str(spec).unwrap()),
+        label: None,
+        resize_echo: false,
+        size_lease: false,
+    };
+    let refused = s.far().start(SftpTransferSpec {
+        pane_id: job_key(workspace.workspace),
+        kind: SftpTransferKind::Upload,
+        local: "/here/late.txt".into(),
+        remote: "/srv/app/late.txt".into(),
+        recursive: false,
+        keep_existing: true,
+    });
+    s.far().find_taken(refused);
+    s.asked();
+    let far = s.far.clone();
+    // In one go: drawn, the panel would show the workspace's own files instead.
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        for tab in [0, 1] {
+            let pane = app.tabs[tab].pane.focused_or_first(window, cx).unwrap();
+            pane.update(cx, |pane, _| pane.set_workspace(Some(workspace.clone())));
+        }
+        app.sftp_close_browser(cx);
+        app.sftp_sync_pane(Some(1), window, cx);
+        assert!(app.sftp_transfers_footer(cx).is_some());
+        app.sftp_replace_taken(refused, window, cx);
+        let mut daemon = far.lock().unwrap();
+        assert_eq!(daemon.asked.len(), 1);
+        assert!(!daemon.asked[0].keep_existing);
+        daemon.jobs.truncate(1);
+        drop(daemon);
+
+        app.active = 1;
+        app.sftp_sync_pane(Some(2), window, cx);
+        let line = app.sftp_panel.jobs[0].clone();
+        assert!(line.taken && line.job_id == refused);
+        assert!(!app.sftp_offers_to_replace(&line), "answered");
+        assert!(app.sftp_transfers_footer(cx).is_none(), "and put away");
+        app.sftp_replace_taken(refused, window, cx);
+        let mut daemon = far.lock().unwrap();
+        assert_eq!(daemon.asked.len(), 1);
+        daemon.jobs.clear();
+        drop(daemon);
+        app.sftp_poll_jobs(cx);
+        let kept = &app.sftp_panel.replaced_jobs;
+        assert!(kept.is_empty(), "its number can come back");
+    });
+}
+
+/// The daemon was restarted, and has given the number to a transfer of the
+/// other pane. Its line here would offer to replace on the wrong server.
+#[gpui::test]
+fn the_answer_to_a_cancel_brings_no_transfer_of_another_pane(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let upload = s.upload("new.txt");
+    let mut others = s.far().asked[0].clone();
+    others.pane_id = 2;
+    s.far().restart();
+    assert_eq!(s.far().start(others.clone()), upload, "the same number");
+    let refused = s.far().start(others);
+    s.far().find_taken(refused);
+    s.cancel(upload);
+    assert_eq!(s.jobs(), [(upload, SftpJobState::Running)], "as it was");
+    s.wait();
+    assert_eq!(s.jobs(), [], "this pane has none");
+}
+
+/// They go into one folder made for the paste.
+#[gpui::test]
+fn files_of_one_name_all_arrive_when_pasted(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let here = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for from in ["a", "b"] {
+        let from = here.path().join(from);
+        std::fs::create_dir_all(from.join("logs")).unwrap();
+        std::fs::write(from.join("notes.txt"), "").unwrap();
+        paths.extend([from.join("logs"), from.join("notes.txt")]);
+    }
+    s.vcx.write_to_clipboard(ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths.into()))],
+    });
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        let pane = app.tabs[0].pane.focused_or_first(window, cx).unwrap();
+        pane.update(cx, |pane, cx| pane.paste_from_clipboard(cx));
+    });
+    s.settle();
+    let asked = s.asked();
+    let folder = remote_parent(&asked[0].0);
+    let names = ["logs", "notes.txt", "logs (2)", "notes (2).txt"];
+    let paths = names.map(|name| format!("{folder}/{name}"));
+    assert_eq!(asked, paths.clone().map(|path| (path, false)));
+
+    s.links[0]
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let pasted = loop {
+        match ClientMsg::read(&mut s.links[0]).expect("the paste") {
+            ClientMsg::Input(bytes) => break String::from_utf8(bytes).unwrap(),
+            _ => continue,
+        }
+    };
+    let unquoted = pasted.replace(['\'', '"'], "");
+    assert_eq!(unquoted, format!("{} ", paths.join(" ")));
+}
+
+#[gpui::test]
+fn any_other_failure_offers_nothing_to_replace(cx: &mut TestAppContext) {
+    let mut s = Transfers::new(cx);
+    let failed = s.upload("new.txt");
+    s.far().find_taken(failed);
+    s.far().jobs[0].taken = false;
+    s.wait();
+    assert_eq!(s.jobs(), [(failed, SftpJobState::Error)]);
+    assert!(!s.offers_to_replace());
+    s.app.update_in(&mut s.vcx, |app, window, cx| {
+        app.sftp_replace_taken(failed, window, cx)
+    });
+    assert_eq!(s.far().asked.len(), 1, "nor does it");
 }

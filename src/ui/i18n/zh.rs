@@ -2128,7 +2128,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "下载目录里 {name} 已无可用名称——请先移走或删除旧的副本"
         }
         L10nKey::SftpReplaceTitle => "覆盖已有的文件？",
-        L10nKey::SftpReplaceBody => "{names} 在这个文件夹里已经存在，上传会覆盖它们。",
+        L10nKey::SftpReplaceBody => "{names} 在服务器上已经存在，上传会覆盖它们。",
         L10nKey::Replace => "覆盖",
         L10nKey::SftpNothingListed => "当时没有显示任何文件夹的内容，因此没有上传或新建任何内容。",
         L10nKey::SftpTargetGone => "面板已不再显示 {place}，因此没有在那里做任何改动。",
@@ -2552,8 +2552,8 @@ pub fn translate_variant_zh(key: L10nKey, branch: &'static str) -> Option<&'stat
         (L10nKey::SettingsForgetPasswordSharedBody, "other") => {
             "还有 {count} 个主机配置同样使用 {endpoint}，那些连接也需要重新输入密码。"
         }
-        (L10nKey::SftpReplaceBody, "one") => "{names} 在这个文件夹里已经存在，上传会覆盖它。",
-        (L10nKey::SftpReplaceBody, "other") => "{names} 在这个文件夹里已经存在，上传会覆盖它们。",
+        (L10nKey::SftpReplaceBody, "one") => "{names} 在服务器上已经存在，上传会覆盖它。",
+        (L10nKey::SftpReplaceBody, "other") => "{names} 在服务器上已经存在，上传会覆盖它们。",
         (L10nKey::SshLeaveTitle, "one") => "结束 1 个 SSH 会话？",
         (L10nKey::SshLeaveTitle, "other") => "结束 {count} 个 SSH 会话？",
         (L10nKey::SshLeaveNote, "one") => {

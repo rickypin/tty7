@@ -418,6 +418,12 @@ pub struct SftpTransferSpec {
     pub remote: String,
     #[serde(default)]
     pub recursive: bool,
+    /// Nobody agreed to replace what is at the destination, whenever it got
+    /// there: an upload then ends with an error, and a download takes the next
+    /// numbered name. Without it, as from a client that does not know it, both
+    /// replace a file.
+    #[serde(default)]
+    pub keep_existing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,10 +451,16 @@ pub struct SftpJobProgress {
     /// server.
     #[serde(default)]
     pub error: Option<String>,
+    /// For a download that is done, where that ended up: with `keep_existing`
+    /// it may have got another name than was asked for.
     #[serde(default)]
     pub local: String,
     #[serde(default)]
     pub remote: String,
+    /// It failed because of something at `remote`, or in it, that it was not to
+    /// replace. The same upload without `keep_existing` does.
+    #[serde(default)]
+    pub taken: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2073,6 +2085,7 @@ mod tests {
                 local: PathBuf::from("/local/f"),
                 remote: "/remote/f".into(),
                 recursive: true,
+                keep_existing: true,
             }),
             ClientMsg::SftpTransferCancel { job_id: 9 },
             ClientMsg::SftpTransferList { pane_id: 4 },
@@ -2276,6 +2289,7 @@ mod tests {
                 error: None,
                 local: "/local".into(),
                 remote: "/remote".into(),
+                taken: true,
             }]),
             DaemonMsg::ForwardList(vec![
                 ManagedForward {
@@ -3027,6 +3041,7 @@ mod tests {
                     local: PathBuf::from("/local/f"),
                     remote: "/remote/f".into(),
                     recursive: false,
+                    keep_existing: false,
                 },
             },
             WorkspaceOp::SftpTransferList,

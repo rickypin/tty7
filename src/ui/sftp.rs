@@ -18,7 +18,9 @@ use crate::daemon::protocol::{
     SftpEntry, SftpEntryKind, SftpJobProgress, SftpJobState, SftpOp, SftpOpResult,
     SftpTransferKind, SftpTransferSpec,
 };
-use crate::daemon::ssh::sftp::{remote_basename, remote_join, remote_parent, safe_local_name};
+use crate::daemon::ssh::sftp::{
+    numbered_names, remote_basename, remote_join, remote_parent, safe_local_name,
+};
 use crate::terminal::RemoteTerminal;
 use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, Tty7App};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
@@ -83,6 +85,15 @@ impl SftpRoute {
         match &self.workspace {
             Some(ws) => format!("sftp:{}:{}", ws.workspace, self.pane_id),
             None => format!("sftp:{}", self.pane_id),
+        }
+    }
+
+    /// The `pane_id` its transfers go by in the daemon. In a remote workspace
+    /// all panes share one, and the list of transfers with it.
+    fn job_key(&self) -> u64 {
+        match &self.workspace {
+            Some(ws) => crate::daemon::ssh::workspace::job_key(ws.workspace),
+            None => self.pane_id,
         }
     }
 
@@ -233,6 +244,10 @@ pub(crate) struct SftpPanelState {
     /// comes in without them: a daemon that has been restarted counts from 1
     /// again.
     dismissed_jobs: HashMap<u64, HashSet<u64>>,
+    /// The uploads that found their name taken and have gone out again to
+    /// replace what is there, by [`SftpRoute::job_key`] and number: that is
+    /// offered once, and not again in another pane of the same workspace.
+    replaced_jobs: HashSet<(u64, u64)>,
     /// The transfers whose cancel failed, and why. If only the answer got lost,
     /// the transfer may be stopping all the same, which the next list shows.
     cancel_failed: HashMap<u64, String>,
@@ -283,6 +298,7 @@ impl SftpPanelState {
             uploads_awaiting_listing: HashMap::new(),
             claimed_downloads: HashSet::new(),
             dismissed_jobs: HashMap::new(),
+            replaced_jobs: HashSet::new(),
             cancel_failed: HashMap::new(),
             show_history: false,
             tray_expanded: false,
@@ -443,8 +459,12 @@ pub(crate) fn local_download_dir() -> PathBuf {
     local_home().join("Downloads")
 }
 
-/// `dir/name`, or the first `dir/name (n)` that is not taken. A dotfile keeps
-/// its leading dot and gets the number on the end, the way the OS numbers one.
+/// Whether what goes up from `path`, which is on this machine, is a folder.
+fn uploads_a_folder(path: &Path) -> bool {
+    path.is_dir()
+}
+
+/// `dir/name`, or the first of its [`numbered_names`] that is not taken.
 ///
 /// `claimed` names the downloads already in flight: their files do not exist
 /// yet, so the filesystem alone would hand the same name out twice. `None`
@@ -456,22 +476,7 @@ pub(crate) fn free_local_path(
     claimed: &HashSet<PathBuf>,
 ) -> Option<PathBuf> {
     let taken = |p: &PathBuf| p.exists() || claimed.contains(p);
-    let first = dir.join(name);
-    if !taken(&first) {
-        return Some(first);
-    }
-    let path = Path::new(name);
-    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
-    let stem = path
-        .file_stem()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_else(|| name.to_string());
-    (2..1000u32)
-        .map(|n| match &ext {
-            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
-            None => dir.join(format!("{stem} ({n})")),
-        })
-        .find(|candidate| !taken(candidate))
+    numbered_names(&dir.join(name)).find(|candidate| !taken(candidate))
 }
 
 impl Tty7App {
@@ -608,6 +613,10 @@ impl Tty7App {
         self.sftp_panel.editing_path = None;
         self.sftp_panel.editing_path_sub.clear();
         self.sftp_panel.show_history = false;
+        // A poll that fails leaves the lines there are, and these would be about
+        // another server.
+        self.sftp_panel.jobs.clear();
+        self.sftp_panel.cancel_failed.clear();
         self.sftp_poll_jobs(cx);
         self.sftp_start_polling(cx);
 
@@ -898,6 +907,7 @@ impl Tty7App {
             local,
             remote,
             recursive,
+            keep_existing: true,
         };
         match self.sftp_route().transfer_start(spec) {
             Ok(_) => self.sftp_panel.action_error = None,
@@ -1242,19 +1252,39 @@ impl Tty7App {
         }
         // Uploading into the directory on screen used to overwrite whatever was
         // already there without a word. The listing being shown is the answer —
-        // no extra round trip to the far side to find out.
+        // no extra round trip to the far side to find out. What has come there
+        // since is the daemon's to find, which replaces only what is asked
+        // about here.
         let clashes: Vec<String> = paths
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .filter(|name| self.sftp_panel.entries.iter().any(|e| &e.name == name))
             .collect();
         if clashes.is_empty() {
-            self.sftp_upload_confirmed(target, paths, cx);
+            self.sftp_upload_confirmed(target, paths, &clashes, cx);
             return;
         }
+        let (shown, names) = (target.clone(), clashes.clone());
+        let upload = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.sftp_upload_confirmed(target, paths, &clashes, cx);
+        };
+        self.sftp_ask_to_replace(shown, &names, upload, window, cx);
+    }
+
+    /// Asks whether to replace what has these names, and does `then` if so,
+    /// unless the panel no longer shows what it did.
+    fn sftp_ask_to_replace(
+        &mut self,
+        target: SftpTarget,
+        clashes: &[String],
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let names = match clashes.len() {
             1..=3 => clashes.join(", "),
-            _ => format!("{}, …", clashes[..3].join(", ")),
+            // The answer is for all of them, so it says how many there are.
+            count => format!("{}, … ({count})", clashes[..3].join(", ")),
         };
         let body = crate::ui::i18n::t_plural(
             L10nKey::SftpReplaceBody,
@@ -1272,17 +1302,20 @@ impl Tty7App {
             let Ok(0) = answer.await else { return };
             let _ = own_window::update(&this, cx, |this, window, cx| {
                 if this.sftp_still_shows(&target, window, cx) {
-                    this.sftp_upload_confirmed(target, paths, cx);
+                    then(this, cx);
                 }
             });
         })
         .detach();
     }
 
+    /// Uploads `paths`, over what is there only for the names in `replace`:
+    /// the ones the user was asked about and said yes to.
     fn sftp_upload_confirmed(
         &mut self,
         target: SftpTarget,
         paths: Vec<PathBuf>,
+        replace: &[String],
         cx: &mut Context<Self>,
     ) {
         for path in paths {
@@ -1293,22 +1326,8 @@ impl Tty7App {
             if name.is_empty() {
                 continue;
             }
-            let recursive = path.is_dir();
-            let spec = SftpTransferSpec {
-                pane_id: target.route.pane_id,
-                kind: SftpTransferKind::Upload,
-                local: path,
-                remote: remote_join(&target.cwd, &name),
-                recursive,
-            };
-            match target.route.transfer_start(spec) {
-                Ok(job_id) => {
-                    let owed = &mut self.sftp_panel.uploads_awaiting_listing;
-                    let owed = owed.entry(target.route.pane_id).or_default();
-                    owed.insert(job_id);
-                }
-                Err(e) => self.sftp_panel.action_error = Some(e),
-            }
+            let remote = remote_join(&target.cwd, &name);
+            self.sftp_start_upload(&target.route, path, remote, !replace.contains(&name));
         }
         self.sftp_poll_jobs(cx);
         self.sftp_start_polling(cx);
@@ -1317,13 +1336,104 @@ impl Tty7App {
         // writes under; the one owed for it is taken when it settles.
     }
 
+    /// Says whether the upload got under way.
+    fn sftp_start_upload(
+        &mut self,
+        route: &SftpRoute,
+        local: PathBuf,
+        remote: String,
+        keep_existing: bool,
+    ) -> bool {
+        let spec = SftpTransferSpec {
+            pane_id: route.pane_id,
+            kind: SftpTransferKind::Upload,
+            recursive: uploads_a_folder(&local),
+            local,
+            remote,
+            keep_existing,
+        };
+        match route.transfer_start(spec) {
+            Ok(job_id) => {
+                let owed = &mut self.sftp_panel.uploads_awaiting_listing;
+                owed.entry(route.pane_id).or_default().insert(job_id);
+                true
+            }
+            Err(e) => {
+                self.sftp_panel.action_error = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Whether the line of `job` offers to replace what the upload found in its
+    /// way. Only on the server the panel is over, where that is.
+    fn sftp_offers_to_replace(&self, job: &SftpJobProgress) -> bool {
+        let answered = &self.sftp_panel.replaced_jobs;
+        job.taken
+            && job.pane_id == self.sftp_route().job_key()
+            && !answered.contains(&(job.pane_id, job.job_id))
+    }
+
+    /// The user's word to replace what the upload `job_id` found in its way.
+    /// That of a folder may have found one file in it, and goes on to replace
+    /// others, so the question is asked for the folder first.
+    pub(crate) fn sftp_replace_taken(
+        &mut self,
+        job_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut jobs = self.sftp_panel.jobs.iter();
+        let Some(job) = jobs.find(|job| job.job_id == job_id).cloned() else {
+            return;
+        };
+        if !self.sftp_offers_to_replace(&job) {
+            return;
+        }
+        if !uploads_a_folder(Path::new(&job.local)) {
+            self.sftp_upload_again(&job, cx);
+            return;
+        }
+        let Some(shown) = self.sftp_start_target(window, cx) else {
+            return;
+        };
+        let name = match remote_parent(&job.remote) == shown.cwd {
+            true => remote_basename(&job.remote),
+            false => job.remote.clone(),
+        };
+        let upload = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.sftp_upload_again(&job, cx);
+        };
+        self.sftp_ask_to_replace(shown, &[name], upload, window, cx);
+    }
+
+    /// Uploads once more what `job` did not, to replace what is there. Its line
+    /// gives way to the new one, if there is to be one.
+    fn sftp_upload_again(&mut self, job: &SftpJobProgress, cx: &mut Context<Self>) {
+        if !self.sftp_offers_to_replace(job) {
+            return;
+        }
+        let (route, local) = (self.sftp_route(), PathBuf::from(&job.local));
+        // To where it was going, which is not always by the name it has here.
+        if self.sftp_start_upload(&route, local, job.remote.clone(), false) {
+            let answered = &mut self.sftp_panel.replaced_jobs;
+            answered.insert((job.pane_id, job.job_id));
+        }
+        self.sftp_poll_jobs(cx);
+        self.sftp_start_polling(cx);
+    }
+
     pub(crate) fn sftp_cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
         match RemoteTerminal::sftp_transfer_cancel(job_id) {
             Ok(jobs) => {
                 self.sftp_panel.cancel_failed.remove(&job_id);
                 // A daemon that does not know the transfer names none at all,
-                // also if the pane has others. The next poll tells.
-                if jobs.iter().any(|job| job.job_id == job_id) {
+                // also if the pane has others. One that has been restarted may
+                // know another by its number, and names those of that pane. The
+                // next poll tells.
+                let ours = self.sftp_route().job_key();
+                let mut jobs_of_ours = jobs.iter().filter(|job| job.pane_id == ours);
+                if jobs_of_ours.any(|job| job.job_id == job_id) {
                     self.sftp_panel.jobs = jobs;
                     self.sftp_panel.forget_moot_cancels();
                 }
@@ -1401,6 +1511,7 @@ impl Tty7App {
             cx.notify();
             return;
         }
+        let ours = self.sftp_route().job_key();
         let panel = &mut self.sftp_panel;
         // One that is over and forgotten does not come back, but its number
         // can: a restarted daemon counts transfers from 1, and may give a pane
@@ -1412,6 +1523,9 @@ impl Tty7App {
             }
             !ids.is_empty()
         });
+        panel
+            .replaced_jobs
+            .retain(|(key, id)| *key != ours || panel.jobs.iter().any(|job| job.job_id == *id));
         panel.forget_moot_cancels();
         cx.notify();
         let Some(owed) = panel.uploads_awaiting_listing.get(&pane_id) else {
@@ -1423,6 +1537,16 @@ impl Tty7App {
         // got its name, and is not to be called off either. The next poll finds
         // the same again.
         if settled && !panel.loading {
+            // One of them has a question left for the user, also if it was put
+            // away while it ran.
+            for job in panel.jobs.iter().filter(|job| job.taken) {
+                let id = job.job_id;
+                if owed.contains(&id) && !panel.replaced_jobs.contains(&(ours, id)) {
+                    panel.tray_expanded = true;
+                    let dismissed = panel.dismissed_jobs.get_mut(&pane_id);
+                    dismissed.map(|ids| ids.remove(&id));
+                }
+            }
             if still_running.is_empty() {
                 panel.uploads_awaiting_listing.remove(&pane_id);
             } else {
@@ -2137,11 +2261,13 @@ impl Tty7App {
         let pane_id = self.sftp_panel.open_pane_id?;
         let history = self.sftp_panel.show_history;
         let dismissed = self.sftp_panel.dismissed_jobs.get(&pane_id);
+        let answered = &self.sftp_panel.replaced_jobs;
         let jobs: Vec<&SftpJobProgress> = self
             .sftp_panel
             .jobs
             .iter()
             .filter(|j| history || !dismissed.is_some_and(|ids| ids.contains(&j.job_id)))
+            .filter(|j| history || !answered.contains(&(j.pane_id, j.job_id)))
             .collect();
         // A poll that failed is worth a tray of its own. Without one the whole
         // footer vanishes at the moment the panel stops being able to say
@@ -2349,6 +2475,7 @@ impl Tty7App {
         };
         let job_id = job.job_id;
         let running = matches!(job.state, SftpJobState::Running);
+        let taken = self.sftp_offers_to_replace(job);
         let done_download = matches!(job.state, SftpJobState::Done)
             && matches!(job.kind, SftpTransferKind::Download)
             && !job.local.is_empty();
@@ -2382,6 +2509,23 @@ impl Tty7App {
                             .on_click(cx.listener(
                                 move |this, _, _w, cx| this.sftp_reveal_download(local.clone(), cx),
                             )),
+                        )
+                    })
+                    .when(taken, |this| {
+                        this.child(
+                            div()
+                                .when(cfg!(test), |b| {
+                                    b.debug_selector(|| format!("sftp-replace-{job_id}"))
+                                })
+                                .child(
+                                    Button::new(("sftp-replace-job", job_id as usize))
+                                        .label(t(L10nKey::Replace))
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.sftp_replace_taken(job_id, window, cx)
+                                        })),
+                                ),
                         )
                     })
                     .when(running, |this| {
@@ -2600,6 +2744,7 @@ mod tests {
 
     fn upload(job_id: u64, state: SftpJobState) -> SftpJobProgress {
         SftpJobProgress {
+            taken: false,
             job_id,
             pane_id: 1,
             kind: SftpTransferKind::Upload,

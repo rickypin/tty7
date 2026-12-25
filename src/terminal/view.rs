@@ -1583,6 +1583,7 @@ fn start_paste_uploads(
     }) {
         return Err(e);
     }
+    let mut names = std::collections::HashSet::new();
     Ok(sources
         .iter()
         .map(|local| {
@@ -1595,6 +1596,11 @@ fn start_paste_uploads(
                 let meta =
                     std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
                 let is_dir = meta.is_dir();
+                // Two of one name, from different folders, are to arrive both.
+                let name = crate::daemon::ssh::sftp::numbered_names(std::path::Path::new(&name))
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .find(|name| names.insert(name.clone()))
+                    .ok_or_else(|| format!("{name} was pasted too many times"))?;
                 let remote = crate::daemon::ssh::sftp::remote_join(&paste_dir, &name);
                 let job = route.transfer_start(SftpTransferSpec {
                     pane_id,
@@ -1602,6 +1608,7 @@ fn start_paste_uploads(
                     local: local.clone(),
                     remote: remote.clone(),
                     recursive: is_dir,
+                    keep_existing: true,
                 })?;
                 Ok(StartedUpload {
                     remote,

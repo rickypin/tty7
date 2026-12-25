@@ -65,6 +65,12 @@ pub(crate) struct Tree {
     pub(crate) uid: u32,
     pub(crate) gids: Vec<u32>,
     pub(crate) posix_rename: bool,
+    /// On for a server whose plain rename goes over a file that is there, as
+    /// that of Go's `pkg/sftp` did for long.
+    pub(crate) rename_replaces: bool,
+    /// Off for a server that makes a folder and whose word that it did goes
+    /// astray. What it is asked after that it answers.
+    pub(crate) answers_mkdir: bool,
     /// Off for a server that creates files as it pleases, whatever mode an
     /// open asks for.
     pub(crate) honors_open_mode: bool,
@@ -211,6 +217,18 @@ impl Tree {
         );
     }
 
+    pub(crate) fn add_dir(&mut self, path: &str, (uid, gid): (u32, u32)) {
+        self.put(
+            path,
+            Node {
+                mode: DIR | 0o755,
+                uid,
+                gid,
+                data: Vec::new(),
+            },
+        );
+    }
+
     fn setstat(&mut self, id: u64, attrs: FileAttributes) -> Result<(), StatusCode> {
         let (uid, gids, can_chmod) = (self.uid, self.gids.clone(), self.can_chmod);
         let node = self.nodes.get_mut(&id).unwrap();
@@ -284,6 +302,8 @@ impl RemoteFiles {
             uid: ME.0,
             gids: vec![ME.1],
             posix_rename: true,
+            rename_replaces: false,
+            answers_mkdir: true,
             honors_open_mode: true,
             can_chmod: true,
             tells_modes: true,
@@ -333,15 +353,7 @@ impl RemoteFiles {
     }
 
     pub(crate) fn dir(&self, path: &str) {
-        self.tree().put(
-            path,
-            Node {
-                mode: DIR | 0o755,
-                uid: ME.0,
-                gid: ME.1,
-                data: Vec::new(),
-            },
-        );
+        self.tree().add_dir(path, ME);
     }
 
     pub(crate) fn link(&self, path: &str, text: &str) {
@@ -715,7 +727,8 @@ impl russh_sftp::server::Handler for RemoteFiles {
                     data: Vec::new(),
                 },
             );
-            Ok(ok(id))
+            // The number of a request nobody made.
+            Ok(ok(if tree.answers_mkdir { id } else { !id }))
         })
         .await
     }
@@ -727,7 +740,8 @@ impl russh_sftp::server::Handler for RemoteFiles {
         newpath: String,
     ) -> Result<Status, StatusCode> {
         self.serve(format!("rename {oldpath} {newpath}"), |tree| {
-            tree.rename(&oldpath, &newpath, false).map(|()| ok(id))
+            let over = tree.rename_replaces;
+            tree.rename(&oldpath, &newpath, over).map(|()| ok(id))
         })
         .await
     }

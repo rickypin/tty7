@@ -2373,7 +2373,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SftpReplaceTitle => "既にあるファイルを置き換えますか？",
         L10nKey::SftpReplaceBody => {
-            "{names} はこのフォルダに既に存在します。アップロードすると上書きされます。"
+            "{names} はサーバー上に既に存在します。アップロードすると上書きされます。"
         }
         L10nKey::Replace => "置き換える",
         L10nKey::SftpNothingListed => {
@@ -2871,10 +2871,10 @@ pub fn translate_variant_ja(key: L10nKey, branch: &'static str) -> Option<&'stat
             "他にも {count} 件のホストプロファイルが {endpoint} を使っているため、それらの接続でもパスワードの再入力が必要になります"
         }
         (L10nKey::SftpReplaceBody, "one") => {
-            "{names} はこのフォルダに既に存在します。アップロードすると上書きされます。"
+            "{names} はサーバー上に既に存在します。アップロードすると上書きされます。"
         }
         (L10nKey::SftpReplaceBody, "other") => {
-            "{names} はこのフォルダに既に存在します。アップロードすると上書きされます。"
+            "{names} はサーバー上に既に存在します。アップロードすると上書きされます。"
         }
         (L10nKey::SshLeaveTitle, "one") => "1 個の SSH セッションを終了しますか？",
         (L10nKey::SshLeaveTitle, "other") => "{count} 個の SSH セッションを終了しますか？",

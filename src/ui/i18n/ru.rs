@@ -2527,7 +2527,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "В «Загрузках» нет свободного имени для {name}. Переместите или удалите старые копии"
         }
         L10nKey::SftpReplaceTitle => "Заменить существующие файлы?",
-        L10nKey::SftpReplaceBody => "{names} уже есть в этой папке. Загрузка перезапишет их.",
+        L10nKey::SftpReplaceBody => "{names} уже есть на сервере. Загрузка перезапишет их.",
         L10nKey::Replace => "Заменить",
         L10nKey::SftpNothingListed => {
             "Список файлов папки не был показан, поэтому ничего не загружено и не создано."
@@ -2944,16 +2944,16 @@ pub fn translate_variant_ru(key: L10nKey, branch: &'static str) -> Option<&'stat
         }
         (L10nKey::SftpReplaceBody, "zero") => "{names}: нет файлов для замены.",
         (L10nKey::SftpReplaceBody, "one") => {
-            "{names} уже есть в этой папке. Загрузка перезапишет файл."
+            "{names} уже есть на сервере. Загрузка перезапишет файл."
         }
         (L10nKey::SftpReplaceBody, "few") => {
-            "{names} уже есть в этой папке. Загрузка перезапишет файлы."
+            "{names} уже есть на сервере. Загрузка перезапишет файлы."
         }
         (L10nKey::SftpReplaceBody, "many") => {
-            "{names} уже есть в этой папке. Загрузка перезапишет файлы."
+            "{names} уже есть на сервере. Загрузка перезапишет файлы."
         }
         (L10nKey::SftpReplaceBody, "other") => {
-            "{names} уже есть в этой папке. Загрузка перезапишет файлы."
+            "{names} уже есть на сервере. Загрузка перезапишет файлы."
         }
         (L10nKey::SshLeaveTitle, "zero") => "Нет SSH-сеансов для завершения",
         (L10nKey::SshLeaveTitle, "one") => "Завершить {count} SSH-сеанс?",
