@@ -323,6 +323,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::daemon::ssh::forward::SshForwardRegistry;
 
     const TOO_LONG: Duration = Duration::from_secs(20);
 
@@ -600,6 +601,16 @@ mod tests {
             went_on
         });
         assert_eq!(went_on, 0);
+    }
+
+    /// Not even for as long as it takes to find that out: a request that comes in
+    /// just then would be let in.
+    #[test]
+    fn a_pane_that_is_closed_begins_no_loan() {
+        let forwarding = AgentForwarding::new(TOO_LONG);
+        let forwards = SshForwardRegistry::default();
+        assert!(forwards.lend_agent(1, &forwarding).is_none());
+        assert!(forwarding.lent.lock().unwrap().is_none());
     }
 
     /// The goodbye to a program that is let in waits then, and so does the answer

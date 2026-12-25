@@ -597,7 +597,10 @@ impl SshForwardRegistry {
         agent: &AgentForwarding,
     ) -> Option<AgentOnLoan<'_>> {
         let mut panes = self.panes.lock().unwrap();
-        panes.get_mut(&pane_id)?.agent = Some(agent.lend());
+        // Found first: a loan has begun, and lets in whoever asks, as soon as it
+        // is made.
+        let pane = panes.get_mut(&pane_id)?;
+        pane.agent = Some(agent.lend());
         Some(AgentOnLoan {
             forwards: self,
             pane_id,
