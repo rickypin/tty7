@@ -4765,6 +4765,7 @@ impl Tty7App {
                 let spec = crate::ui::ssh_connect::native_spec_from_transient_profile(
                     &profile,
                     proxy_jump,
+                    &cx.global::<Config>().ssh_profiles,
                     &crate::core::keychain::OsCredentialStore,
                     verify,
                     &crate::ui::ssh_connect::config_alias_resolver,
@@ -9458,12 +9459,16 @@ impl Tty7App {
             }
         }
         let report_mouse = cx.global::<Config>().mouse_reporting;
+        let report_mouse_motion = cx.global::<Config>().mouse_motion_reporting;
         let prompt_editor = cx.global::<Config>().prompt_editor;
         for tab in &self.tabs {
             for leaf in tab.pane.terminals() {
                 leaf.update(cx, |v, cx| {
-                    if v.report_mouse != report_mouse {
+                    if v.report_mouse != report_mouse
+                        || v.report_mouse_motion != report_mouse_motion
+                    {
                         v.report_mouse = report_mouse;
+                        v.report_mouse_motion = report_mouse_motion;
                         cx.notify();
                     }
                     // A hand edit of `config.json` — or another window's

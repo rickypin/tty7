@@ -131,6 +131,7 @@ their id from the file name. [More about themes →](/customization/themes)
 | `mouse_scroll_multiplier` | number | `1.0` | 0.1–10. |
 | `smooth_scroll` | bool | `true` | Ease each wheel notch. Trackpads unaffected. |
 | `mouse_reporting` | bool | `true` | Let full-screen apps handle clicks and scrolling. |
+| `mouse_motion_reporting` | bool | — | Whether programs that ask for it are told of pointer movement with no button held. Not set, or `null`: all are, except in a pane where tty7 has detected Claude Code, which can put the reports into its prompt as text. `true`: Claude Code is told too. `false`: no program is. Needs `mouse_reporting`. Clicks, drags and scrolling are not affected. |
 | `mouse_zoom_modifier` | enum | `"none"` | Modifier that makes the wheel resize the font: `platform` (⌘ on macOS, Ctrl elsewhere), `ctrl`, `alt`, `none` (the wheel never zooms). |
 | `mouse_hide_while_typing` | bool | `true` | |
 | `focus_follows_mouse` | bool | `false` | |
@@ -228,7 +229,7 @@ Each object in `ssh_profiles` can also set:
 |---|---|---|---|
 | `warn_on_close` | bool | — | `ssh_warn_on_close` for this host. `false` also ends its sessions without asking when a remote workspace's window leaves them behind. |
 | `agent_forward` | bool | `false` | [Agent forwarding](/remote/ssh#agent-forwarding): programs on that host can use this machine's SSH agent. **ForwardAgent** in the host's form. |
-| `remote_clipboard_write` | bool | `false` | Allow programs on that SSH host to write PNG, JPEG, GIF, or WebP images to this machine's clipboard with OSC 5522. |
+| `remote_clipboard_write` | bool | `false` | [Copying from a host](/remote/ssh#copying-from-a-host-to-this-machine): programs on that host can replace what is on this machine's clipboard, with text (OSC 52) or a PNG, JPEG, GIF, or WebP image (OSC 5522). **Remote clipboard writes** in the host's form. |
 
 ## Updates and network
 

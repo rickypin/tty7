@@ -89,6 +89,7 @@ impl Tty7App {
             let spec = native_spec_from_transient_profile(
                 &profile,
                 resolved.proxy_jump,
+                &cx.global::<Config>().ssh_profiles,
                 &OsCredentialStore,
                 cx.global::<Config>().verify_host_keys,
                 &config_alias_resolver,
@@ -225,7 +226,7 @@ impl Tty7App {
         cx: &mut gpui::Context<Self>,
     ) {
         use crate::core::session::RemoteTarget;
-        match target {
+        match &host_form_target(target, cx) {
             RemoteTarget::Profile { id } => self.open_ssh_profile_in_settings(*id, window, cx),
             // An alias is read out of `~/.ssh/config`, which this form does not
             // write back to. Saving one lands a profile of our own carrying
@@ -384,7 +385,11 @@ pub(crate) fn resolve_persisted_ssh_spec(
             cfg.verify_host_keys,
         )
         .map(Box::new),
-        None => Ok(spec),
+        None => {
+            let mut spec = spec;
+            ask_saved_host(&mut spec, &cfg.ssh_profiles);
+            Ok(spec)
+        }
     }
 }
 
@@ -402,6 +407,23 @@ pub(crate) fn why_not_redialled(spec: &NativeSshSpec, cx: &gpui::App) -> Option<
     .err()
 }
 
+/// The machine whose form `target` opens: the saved host that is the same login,
+/// where there is one. It is also the one that says what the machine may do.
+pub(crate) fn host_form_target(
+    target: &crate::core::session::RemoteTarget,
+    cx: &gpui::App,
+) -> crate::core::session::RemoteTarget {
+    use crate::core::session::RemoteTarget;
+    if matches!(target, RemoteTarget::Profile { .. }) {
+        return target.clone();
+    }
+    match super::remote_connect::public_spec_for(target, cx) {
+        Ok(spec) => saved_host_reached_as(&spec, &cx.global::<Config>().ssh_profiles)
+            .map_or_else(|| target.clone(), |p| RemoteTarget::Profile { id: p.id }),
+        Err(_) => target.clone(),
+    }
+}
+
 fn saved_host_of<'a>(spec: &NativeSshSpec, cfg: &'a Config) -> Option<&'a SshProfile> {
     let id = Uuid::parse_str(spec.profile_id.as_deref()?).ok()?;
     cfg.ssh_profiles.iter().find(|p| p.id == id)
@@ -417,13 +439,53 @@ pub(crate) fn build_native_ssh_spec(
     store: &dyn CredentialStore,
     global_verify_host_keys: bool,
 ) -> Result<NativeSshSpec, JumpError> {
-    build_spec(
+    let mut spec = build_spec(
         profile,
         profiles,
         store,
         global_verify_host_keys,
         &config_alias_resolver,
-    )
+    )?;
+    if !profiles.iter().any(|p| p.id == profile.id) {
+        ask_saved_host(&mut spec, profiles);
+    }
+    Ok(spec)
+}
+
+/// A connection made by an alias or an address, or kept from a host that has
+/// been removed, may write the clipboard where a saved host says so: the switch
+/// is in the host form and nowhere else.
+fn ask_saved_host(spec: &mut NativeSshSpec, profiles: &[SshProfile]) {
+    spec.remote_clipboard_write =
+        saved_host_reached_as(spec, profiles).is_some_and(|p| p.remote_clipboard_write);
+}
+
+/// The saved host that is the login `spec` leads to, by the way it goes there.
+/// An address alone does not say what machine it is: behind another jump host
+/// or proxy it can be another one.
+fn saved_host_reached_as<'a>(
+    spec: &NativeSshSpec,
+    profiles: &'a [SshProfile],
+) -> Option<&'a SshProfile> {
+    fn same_login(a: &NativeSshSpec, b: &NativeSshSpec) -> bool {
+        a.host == b.host
+            && a.port == b.port
+            && a.user == b.user
+            && a.proxy == b.proxy
+            && match (&a.jump, &b.jump) {
+                (Some(a), Some(b)) => same_login(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+    profiles
+        .iter()
+        // What the way there is can take a look at the ssh config.
+        .filter(|p| p.port == spec.port && p.host == spec.host)
+        .find(|p| {
+            build_spec(p, profiles, &NoCredentials, true, &config_alias_resolver)
+                .is_ok_and(|saved| same_login(&saved, spec))
+        })
 }
 
 fn build_spec(
@@ -498,7 +560,7 @@ fn build_spec_inner(
     };
 
     let mut key_passphrases: HashMap<String, String> = HashMap::new();
-    if matches!(profile.auth, AuthMode::Auto | AuthMode::PublicKey) {
+    if matches!(profile.auth, AuthMode::Auto | AuthMode::PublicKey) && !store.is_none() {
         // Whichever list the daemon will actually offer (#484, #513): the
         // profile's own files, or — only when it names none — the same
         // `~/.ssh` defaults, from the one shared candidate list. The daemon
@@ -573,7 +635,8 @@ pub(crate) enum TabHostForm {
 ///
 /// A transient profile is handed a fresh uuid on its way to the daemon, so an
 /// id alone does not mean a host was saved — only one that still resolves
-/// against the saved list does. Anything else is an address worth keeping.
+/// against the saved list does, or the login it leads to when that is saved.
+/// Anything else is an address worth keeping.
 ///
 /// The `Direct` this hands back is the gate and the label, not the draft:
 /// [`host_form_label`] reads it to decide the row exists and what it says,
@@ -590,7 +653,8 @@ pub(crate) fn ssh_host_target_of_spec(
         .profile_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
-        .filter(|id| profiles.iter().any(|p| p.id == *id));
+        .filter(|id| profiles.iter().any(|p| p.id == *id))
+        .or_else(|| saved_host_reached_as(spec, profiles).map(|p| p.id));
     match saved {
         Some(id) => RemoteTarget::Profile { id },
         None => RemoteTarget::direct(spec.user.clone(), spec.host.clone(), spec.port),
@@ -762,9 +826,12 @@ pub(crate) fn config_alias_resolver(alias: &str) -> Option<(SshProfile, Option<S
     crate::core::ssh_config::resolve_alias_to_profile(alias).map(|r| (r.profile, r.proxy_jump))
 }
 
+/// `profiles` are only asked for what they say of the machine this leads to: an
+/// alias goes the way the ssh config says.
 pub(crate) fn native_spec_from_transient_profile(
     profile: &SshProfile,
     proxy_jump: Option<String>,
+    profiles: &[SshProfile],
     store: &dyn CredentialStore,
     global_verify_host_keys: bool,
     resolve_alias: &AliasResolver<'_>,
@@ -773,7 +840,9 @@ pub(crate) fn native_spec_from_transient_profile(
         proxy_jump,
         ..profile.clone()
     };
-    build_spec(&profile, &[], store, global_verify_host_keys, resolve_alias)
+    let mut spec = build_spec(&profile, &[], store, global_verify_host_keys, resolve_alias)?;
+    ask_saved_host(&mut spec, profiles);
+    Ok(spec)
 }
 
 /// A login a chain of jumps leads through, or to. The same name with another
@@ -891,8 +960,15 @@ mod tests {
         verify: bool,
         resolve_alias: &AliasResolver<'_>,
     ) -> NativeSshSpec {
-        super::native_spec_from_transient_profile(profile, proxy_jump, store, verify, resolve_alias)
-            .expect("the host can be reached")
+        super::native_spec_from_transient_profile(
+            profile,
+            proxy_jump,
+            &[],
+            store,
+            verify,
+            resolve_alias,
+        )
+        .expect("the host can be reached")
     }
 
     fn profile(name: &str, host: &str, user: &str) -> SshProfile {
@@ -1105,6 +1181,136 @@ mod tests {
         assert_eq!(jump.host, "bastion.example.com");
         assert_eq!(jump.user, "jump");
         assert!(jump.jump.is_none());
+    }
+
+    /// The switch for the clipboard is in the host form only. An alias or an
+    /// address goes by it where the same login has been saved, by whatever name.
+    #[test]
+    fn what_is_dialled_unsaved_writes_the_clipboard_where_the_saved_host_may() {
+        let web = |allowed: bool| {
+            let mut web = profile("web", "10.0.0.5", "deploy");
+            web.remote_clipboard_write = allowed;
+            web
+        };
+        let but = |change: fn(&mut SshProfile)| {
+            let mut other = web(false);
+            change(&mut other);
+            other
+        };
+        let bastion = profile("bastion", "bastion.example.com", "jump");
+        let behind = SshProfile {
+            jump_host: Some(bastion.id),
+            ..web(true)
+        };
+        let dialled = |to: &SshProfile, jump: Option<&str>, saved: &[SshProfile]| {
+            let resolve = |alias: &str| {
+                let found = saved.iter().find(|p| p.name == alias)?;
+                Some((found.clone(), None))
+            };
+            let jump = jump.map(str::to_string);
+            super::native_spec_from_transient_profile(
+                to,
+                jump,
+                saved,
+                &NoCredentials,
+                true,
+                &resolve,
+            )
+            .expect("the host can be reached")
+            .remote_clipboard_write
+        };
+
+        assert!(!dialled(&web(false), None, &[]));
+        assert!(!dialled(&web(false), None, &[web(false)]));
+        assert!(dialled(&web(false), None, &[bastion.clone(), web(true)]));
+        assert!(dialled(
+            &but(|p| p.name = "me@web".into()),
+            None,
+            &[web(true)]
+        ));
+        for other in [
+            but(|p| p.host = "10.0.0.6".into()),
+            but(|p| p.port = 2222),
+            but(|p| p.user = "root".into()),
+            but(|p| p.proxy_command = Some("nc %h %p".into())),
+        ] {
+            assert!(!dialled(&other, None, &[web(true)]), "{other:?}");
+        }
+
+        // A proxy command is given the name as it is written, and may mind.
+        let mut named = web(true);
+        named.host = "Web".into();
+        assert!(dialled(&named, None, std::slice::from_ref(&named)));
+        assert!(!dialled(&but(|p| p.host = "web".into()), None, &[named]));
+
+        // The address is another machine on the other side of the jump host.
+        let both = [bastion.clone(), behind.clone()];
+        assert!(dialled(&web(false), Some("bastion"), &both));
+        assert!(!dialled(&web(false), None, &both));
+        let direct = [bastion.clone(), web(true)];
+        assert!(!dialled(&web(false), Some("bastion"), &direct));
+
+        // By its address, and as a saved host, which has a switch of its own.
+        let may = |to: &SshProfile, saved: &[SshProfile]| {
+            super::build_native_ssh_spec(to, saved, &NoCredentials, true)
+                .expect("the host can be reached")
+                .remote_clipboard_write
+        };
+        assert!(may(&web(false), &[web(true)]));
+        let off = web(false);
+        assert!(!may(&off, &[web(true), off.clone()]));
+    }
+
+    /// The same for the two that are not dialled from the host form or the
+    /// connect box: a remote workspace, and a pane that is connected again.
+    #[gpui::test]
+    fn a_workspace_and_a_kept_pane_go_by_the_saved_host_too(cx: &mut gpui::TestAppContext) {
+        use crate::core::session::RemoteTarget;
+        crate::core::config::pin_test_config_dir();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        let file = "Host box\n  HostName 10.0.0.5\n  User deploy\n";
+        std::fs::write(home.path().join(".ssh/config"), file).unwrap();
+        for var in ["HOME", "USERPROFILE"] {
+            // SAFETY: nextest runs each test in a process of its own, and
+            // nothing else here reads the environment meanwhile.
+            unsafe { std::env::set_var(var, home.path()) };
+        }
+
+        let alias = "box".to_string();
+        let targets = [
+            RemoteTarget::Alias { alias },
+            RemoteTarget::direct("deploy", "10.0.0.5", 22),
+        ];
+        let mut web = profile("web", "10.0.0.5", "deploy");
+        for allowed in [false, true] {
+            web.remote_clipboard_write = allowed;
+            // As a host that has been removed since left it, and as it was
+            // before the host was saved.
+            let kept = |was: bool| {
+                let mut gone = profile("web", "10.0.0.5", "deploy");
+                gone.remote_clipboard_write = was;
+                let saved = std::slice::from_ref(&gone);
+                Box::new(build_native_ssh_spec(&gone, saved, &NoCredentials, true))
+            };
+            assert!(kept(true).remote_clipboard_write);
+            for (saved, may) in [(vec![web.clone()], allowed), (Vec::new(), false)] {
+                cx.update(|cx| {
+                    let mut config = Config::default();
+                    config.ssh_profiles = saved;
+                    cx.set_global(config);
+                    for target in &targets {
+                        let spec = crate::ui::remote_connect::public_spec_for(target, cx).unwrap();
+                        assert_eq!(spec.host, "10.0.0.5");
+                        assert_eq!(spec.remote_clipboard_write, may, "{target:?}");
+                    }
+                    for was in [false, true] {
+                        let spec = resolve_persisted_ssh_spec(kept(was), cx).unwrap();
+                        assert_eq!(spec.remote_clipboard_write, may);
+                    }
+                });
+            }
+        }
     }
 
     #[test]

@@ -8,6 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 pub const MAX_CLIPBOARD_BYTES: usize = 16 << 20;
+/// Text in a [`ClipboardWrite`]: what a server built from upstream makes of an
+/// OSC 52 write. This one never sends it, and leaves OSC 52 in the output, or
+/// takes it out: see [`super::osc52`].
+pub const TEXT_PLAIN_MIME: &str = "text/plain";
 const MAX_CHUNK_BYTES: usize = 4096;
 const MAX_OSC_PAYLOAD: usize = 8 << 10;
 

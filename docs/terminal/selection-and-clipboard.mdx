@@ -41,6 +41,17 @@ With it off, double-click falls back to plain word selection using the
 | Copy | <kbd>⌘ C</kbd> | <kbd>Ctrl ⇧ C</kbd> |
 | Paste | <kbd>⌘ V</kbd> | <kbd>Ctrl ⇧ V</kbd> · <kbd>⇧ Insert</kbd> |
 
+With nothing selected in tty7, <kbd>⌘ C</kbd> on macOS and
+<kbd>Ctrl ⇧ C</kbd> on Windows and Linux go to the program in the pane, if
+that program has turned on the kitty keyboard protocol. Full-screen apps that
+keep their own selection, like Claude Code, use it to copy.
+
+A program in the pane can put text on the clipboard itself, with OSC 52: that is
+how tmux and Vim copy without a selection of tty7's. For one on another machine,
+in an SSH pane or a remote workspace, you [allow it host by
+host](/remote/ssh#copying-from-a-host-to-this-machine) first. No program is told
+what is on the clipboard.
+
 Two settings shape what lands where, both under **Settings → Keyboard & Mouse → Selection
 & clipboard**:
 

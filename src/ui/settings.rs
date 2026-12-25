@@ -5832,6 +5832,175 @@ mod host_agent_forwarding_tests {
     }
 }
 
+/// Whether a host may write this computer's clipboard is what its form shows,
+/// is saved as shown, and is what the next connection is made with.
+#[cfg(test)]
+mod host_clipboard_tests {
+    use super::*;
+    use crate::ui::app::test_window::harness;
+    use crate::ui::settings::kit::fs;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    const SWITCH: &str = "ssh-form-clipboard-write";
+
+    /// The page, 1600 high so that a whole form is on it, with this one host.
+    fn page_with(may_write: bool, cx: &mut TestAppContext) -> (Entity<Tty7App>, VisualTestContext) {
+        let mut host = SshProfile::new("build");
+        host.host = "build.example.com".into();
+        host.user = "ana".into();
+        host.remote_clipboard_write = may_write;
+        let (app, mut vcx) = harness(cx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            cx.global_mut::<Config>().ssh_profiles = vec![host];
+            app.open_settings_section(SettingsSection::Ssh, window, cx);
+        });
+        vcx.simulate_resize(gpui::size(px(1100.), px(1600.)));
+        (app, vcx)
+    }
+
+    fn open_form(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) {
+        app.update_in(vcx, |app, window, cx| {
+            let host = cx.global::<Config>().ssh_profiles[0].clone();
+            app.ssh_form_load(&host, window, cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+    }
+
+    fn flip(vcx: &mut VisualTestContext) {
+        let switch = vcx.debug_bounds(SWITCH).expect("the switch is in view");
+        vcx.simulate_click(switch.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+    }
+
+    fn shown(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> bool {
+        app.update_in(vcx, |app, _, _| {
+            app.ssh_form_mut().unwrap().remote_clipboard_write
+        })
+    }
+
+    /// Save the form, and say what the next connection to the host is made with.
+    fn save(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> (String, bool) {
+        app.update_in(vcx, |app, window, cx| {
+            let id = app.save_editing_profile(window, cx).expect("it is saved");
+            let saved = &cx.global::<Config>().ssh_profiles;
+            let profile = saved.iter().find(|p| p.id == id).unwrap().clone();
+            let spec = app.native_ssh_spec_for_profile(&profile, cx).unwrap();
+            assert_eq!(spec.remote_clipboard_write, profile.remote_clipboard_write);
+            (spec.host, spec.remote_clipboard_write)
+        })
+    }
+
+    #[gpui::test]
+    fn the_switch_is_what_is_saved_and_dialled(cx: &mut TestAppContext) {
+        let (app, mut vcx) = page_with(false, cx);
+        for on in [true, false] {
+            open_form(&app, &mut vcx);
+            assert_eq!(shown(&app, &mut vcx), !on);
+            flip(&mut vcx);
+            assert_eq!(shown(&app, &mut vcx), on);
+            assert!(app.read_with(&vcx, |app, cx| app.ssh_form_dirty(cx)));
+            assert_eq!(save(&app, &mut vcx), ("build.example.com".into(), on));
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_host_may_not_write_the_clipboard(cx: &mut TestAppContext) {
+        let (app, mut vcx) = page_with(true, cx);
+        app.update_in(&mut vcx, |app, window, cx| app.add_new_profile(window, cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds(SWITCH).is_some());
+        assert!(!shown(&app, &mut vcx));
+    }
+
+    /// The host at the other address gets what is in view when it is saved.
+    #[gpui::test]
+    fn a_host_given_another_address_has_what_the_switch_shows(cx: &mut TestAppContext) {
+        for on in [true, false] {
+            let (app, mut vcx) = page_with(true, cx);
+            open_form(&app, &mut vcx);
+            app.update_in(&mut vcx, |app, window, cx| {
+                let input = app.ssh_form_mut().unwrap().host.clone();
+                input.update(cx, |input, cx| {
+                    input.set_value("other.example.com", window, cx)
+                });
+            });
+            vcx.run_until_parked();
+            assert!(shown(&app, &mut vcx));
+            if !on {
+                flip(&mut vcx);
+            }
+            assert_eq!(save(&app, &mut vcx), ("other.example.com".into(), on));
+        }
+    }
+
+    /// The menu of a machine that is reached by its address offers its form.
+    /// Once saved, it is that host's, and not another one to be saved.
+    #[gpui::test]
+    fn the_form_of_a_machine_reached_by_address_is_its_saved_hosts(cx: &mut TestAppContext) {
+        use crate::core::session::RemoteTarget;
+        let (app, mut vcx) = page_with(true, cx);
+        for (host, saved) in [("build.example.com", true), ("other.example.com", false)] {
+            let target = RemoteTarget::direct("ana", host, 22);
+            let row = app.read_with(&vcx, |_, cx| {
+                crate::ui::switcher::host_form_row(&target, cx)
+            });
+            let (label, opens) = row.expect("there is a form for it");
+            let key = match saved {
+                true => L10nKey::SwitcherEditHost,
+                false => L10nKey::SwitcherSaveAsHost,
+            };
+            assert_eq!(label, t(key), "{host}");
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.edit_ssh_host_of_target(&opens, window, cx)
+            });
+            vcx.run_until_parked();
+            assert_eq!(shown(&app, &mut vcx), saved);
+            save(&app, &mut vcx);
+            let hosts = app.read_with(&vcx, |_, cx| cx.global::<Config>().ssh_profiles.len());
+            assert_eq!(hosts, if saved { 1 } else { 2 }, "{host}");
+        }
+    }
+
+    /// In every language all of it is under the switch, in the rows it takes.
+    #[gpui::test]
+    fn what_the_switch_lets_in_is_said_in_full(cx: &mut TestAppContext) {
+        let (app, mut vcx) = page_with(false, cx);
+        open_form(&app, &mut vcx);
+        for language in crate::ui::i18n::SUPPORTED_LANGUAGES {
+            let code = language.code;
+            crate::ui::i18n::set_locale(code);
+            app.update_in(&mut vcx, |_, _, cx| cx.notify());
+            vcx.run_until_parked();
+            let switch = vcx.debug_bounds(SWITCH).unwrap();
+            let desc = vcx.debug_bounds("ssh-form-clipboard-write-desc").unwrap();
+            assert!(desc.top() >= switch.bottom(), "{code}");
+            assert_eq!(desc.left(), switch.left(), "{code}");
+            assert_eq!(desc.size.width, px(FORM_FIELD_W), "{code}");
+            let text = t(L10nKey::SettingsRemoteClipboardWriteDesc);
+            assert!(text.contains("OSC 52 ") && text.contains("OSC 5522"));
+            let height = vcx.update(|window, _| {
+                let rem = window.rem_size();
+                let style = gpui::TextStyle {
+                    font_size: fs(11.5).into(),
+                    ..window.text_style()
+                };
+                let size = style.font_size.to_pixels(rem);
+                let run = style.to_run(text.len());
+                let lines = window
+                    .text_system()
+                    .shape_text(text.into(), size, &[run], Some(desc.size.width), None)
+                    .unwrap();
+                let rows: usize = lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum();
+                assert!(rows > 1, "{code}");
+                window.pixel_snap(style.line_height.to_pixels(style.font_size, rem)) * rows as f32
+            });
+            assert_eq!(desc.size.height, height, "{code}");
+        }
+        crate::ui::i18n::set_locale("en");
+    }
+}
+
 /// While `servers.json` is broken, every change to a saved host that the page
 /// offers is turned down, and says why.
 #[cfg(test)]

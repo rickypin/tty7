@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use alacritty_terminal::event::{Event as AlacEvent, EventListener};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, CursorShape, CursorStyle};
 
 use crate::terminal::command_cursor::{CommandCursorStyle, CommandMark};
@@ -283,7 +283,7 @@ impl PaneRoute {
         matches!(self, PaneRoute::Local)
     }
 
-    fn allow_remote_clipboard_write(&self) -> bool {
+    pub(super) fn allow_remote_clipboard_write(&self) -> bool {
         match self {
             PaneRoute::Remote { header, .. } => match &header.target {
                 crate::daemon::router::RouteTarget::Ssh(spec) => spec.remote_clipboard_write,
@@ -1843,10 +1843,25 @@ impl RemoteTerminal {
                             }
                             DaemonMsg::ClipboardWrite(frame) => {
                                 flush_batch!();
-                                if let Some(write) =
-                                    tty7_core::core::clipboard::ClipboardWrite::decode_frame(frame)
-                                {
-                                    if clipboard_write_busy
+                                let write =
+                                    tty7_core::core::clipboard::ClipboardWrite::decode_frame(frame);
+                                if let Some(write) = write {
+                                    // Text needs no looking into: it is copied
+                                    // in its turn, like what the emulator finds
+                                    // in the output, and gets no answer either.
+                                    if write.mime == tty7_core::core::clipboard::TEXT_PLAIN_MIME {
+                                        match String::from_utf8(write.data) {
+                                            Ok(text) => proxy.send_event(
+                                                AlacEvent::ClipboardStore(
+                                                    ClipboardType::Clipboard,
+                                                    text,
+                                                ),
+                                            ),
+                                            Err(_) => log::warn!(
+                                                "refusing remote clipboard text: not valid UTF-8"
+                                            ),
+                                        }
+                                    } else if clipboard_write_busy
                                         .compare_exchange(
                                             false,
                                             true,
@@ -1871,8 +1886,6 @@ impl RemoteTerminal {
                                                 .expect("OSC 5522 replies are ASCII"),
                                         ));
                                     }
-                                } else {
-                                    clipboard_write_busy.store(false, Ordering::Release);
                                 }
                             }
                             DaemonMsg::Cwd(path) => {

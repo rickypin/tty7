@@ -80,6 +80,12 @@ pub trait CredentialStore: Send + Sync {
         }
     }
 
+    /// Whether there is nothing in it, and there is no use in looking for what
+    /// to ask it for: the account of a key's passphrase takes reading the key.
+    fn is_none(&self) -> bool {
+        false
+    }
+
     fn passphrase_for_key(&self, key_sha512_hex: &str) -> CredentialResult<Option<String>> {
         self.get(SERVICE_KEY_PASSPHRASE, key_sha512_hex)
     }
@@ -170,6 +176,10 @@ impl CredentialStore for OsCredentialStore {
 pub struct NoCredentials;
 
 impl CredentialStore for NoCredentials {
+    fn is_none(&self) -> bool {
+        true
+    }
+
     fn get(&self, _service: &str, _account: &str) -> CredentialResult<Option<String>> {
         Ok(None)
     }

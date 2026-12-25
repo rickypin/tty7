@@ -761,9 +761,9 @@ impl Tty7App {
                         .max_w(px(FORM_FIELD_W)),
                 )
         };
-        // The one row here that is not typed into. It says what it lets the host
-        // do, which the keyword does not, and is in view whenever the address
-        // is: a host that is given another one keeps what it is set to.
+        // A switch, not typed into like the rows above. It says what it lets the
+        // host do, which the keyword does not, and is in view whenever the
+        // address is: a host that is given another one keeps what it is set to.
         let agent_forward = h_flex()
             .items_start()
             .child(
@@ -821,6 +821,7 @@ impl Tty7App {
             })
             .child(field("ProxyJump", &form.jump, errors.jump.is_some()))
             .child(agent_forward)
+            .child(self.render_clipboard_write_row(form.remote_clipboard_write, cx))
             // The algorithm overrides, folded away behind their group's name.
             // The labels are the ssh_config keywords like the rows above;
             // each box's placeholder says what blank means.
@@ -921,6 +922,39 @@ impl Tty7App {
                     }),
             )
             .into_any_element()
+    }
+
+    /// No ssh_config keyword says this, so the switch stands without one. It is
+    /// in view with the address: what a host may do here is not to be out of
+    /// sight when the host becomes another.
+    fn render_clipboard_write_row(&self, on: bool, cx: &Context<Self>) -> Div {
+        const ID: &str = "ssh-form-clipboard-write";
+        let switch = kit::switch(ID)
+            .checked(on)
+            .label(t(L10nKey::SettingsRemoteClipboardWrite))
+            .on_click(cx.listener(|this, on: &bool, _w, cx| {
+                if let Some(form) = this.ssh_form_mut() {
+                    form.remote_clipboard_write = *on;
+                }
+                cx.notify();
+            }));
+        // The column has the width, not the text in it: a text that is held to a
+        // width of its own is measured without it, and loses its last rows.
+        let column = v_flex()
+            .flex_1()
+            .min_w_0()
+            .max_w(px(FORM_FIELD_W))
+            .gap(px(4.))
+            .child(h_flex().child(div().debug_selector(|| ID.into()).child(switch)))
+            .child(
+                div()
+                    .debug_selector(|| format!("{ID}-desc"))
+                    .w_full()
+                    .text_size(fs(11.5))
+                    .text_color(Tk::of(cx).muted)
+                    .child(t(L10nKey::SettingsRemoteClipboardWriteDesc)),
+            );
+        h_flex().pl(px(SSH_LABEL_W)).child(column)
     }
 
     fn save_host_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {

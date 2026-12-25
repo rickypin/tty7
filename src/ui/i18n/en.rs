@@ -519,9 +519,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsGroupConnection => "Connection",
         L10nKey::SettingsGroupSession => "Session",
         L10nKey::SettingsGroupSecurity => "Security",
-        L10nKey::SettingsRemoteClipboardWrite => "Remote clipboard images",
+        L10nKey::SettingsRemoteClipboardWrite => "Remote clipboard writes",
         L10nKey::SettingsRemoteClipboardWriteDesc => {
-            "Let this host put images on your clipboard (OSC 5522)."
+            "Lets programs on this host replace what is on this computer's clipboard, with text or an image (OSC 52 and OSC 5522). Off by default. Applies to newly opened or reconnected panes."
         }
         L10nKey::SettingsIdentityFiles => "Identity files",
         L10nKey::SettingsIdentityFilesDesc => "Private-key paths, one per line (%h/%r expand).",
