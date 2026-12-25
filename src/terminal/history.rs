@@ -1148,6 +1148,17 @@ mod tests {
         }
     }
 
+    /// zsh has written it down, not being told to skip it, and the space is what
+    /// keeps the command out of tty7's file when it is recalled and run again.
+    #[test]
+    fn a_space_before_a_zsh_command_is_still_there_when_it_is_recalled() {
+        for content in [": 1700000000:0; export TOKEN=x\n", " export TOKEN=x\n"] {
+            let mut raw = Vec::new();
+            parse_history_file(".zsh_history", content.as_bytes(), &mut raw);
+            assert_eq!(normalize(raw).entries, [" export TOKEN=x"]);
+        }
+    }
+
     #[test]
     fn append_then_load_recovers_the_command_and_metadata() {
         crate::core::config::pin_test_config_dir();
