@@ -22377,6 +22377,56 @@ mod prompt_handover_tests {
             .unwrap();
     }
 
+    /// Counts how often `view` asks to be drawn from here on, with nothing of
+    /// its start still to come.
+    fn count_repaints(
+        cx: &mut TestAppContext,
+        view: &gpui::Entity<TerminalView>,
+    ) -> std::rc::Rc<std::cell::Cell<usize>> {
+        for _ in 0..1000 {
+            if crate::ui::host_ops::all_done() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(crate::ui::host_ops::all_done());
+        cx.run_until_parked();
+        let repaints = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = repaints.clone();
+        cx.update(|cx| cx.observe(view, move |_, _| counted.set(counted.get() + 1)))
+            .detach();
+        repaints
+    }
+
+    /// A burst is drawn as it starts, and what it ends with a frame later.
+    #[gpui::test]
+    fn a_burst_of_output_is_drawn_once_a_frame_and_to_its_end(cx: &mut TestAppContext) {
+        let (window, _daemon) = harness(cx);
+        let view = window.root(cx).unwrap();
+        let repaints = count_repaints(cx, &view);
+        let burst = |cx: &mut TestAppContext| {
+            for _ in 0..10 {
+                view.update(cx, |v, cx| v.handle_event(AlacEvent::Wakeup, cx));
+            }
+            cx.run_until_parked();
+        };
+        let a_frame_on = |cx: &mut TestAppContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(17));
+            cx.run_until_parked();
+        };
+        burst(cx);
+        assert_eq!(repaints.get(), 1, "the first of it, at once");
+        a_frame_on(cx);
+        assert_eq!(repaints.get(), 2, "and the rest, although no more came");
+        burst(cx);
+        assert_eq!(repaints.get(), 2, "within a frame of the last one");
+        a_frame_on(cx);
+        assert_eq!(repaints.get(), 3);
+        a_frame_on(cx);
+        assert_eq!(repaints.get(), 3, "nothing is left to draw");
+    }
+
     /// Only the repaint waits for the next frame. What a program says in the
     /// middle of a burst is dealt with as it comes, and a pane closed in the
     /// middle of one leaves nothing behind.
@@ -22384,10 +22434,7 @@ mod prompt_handover_tests {
     fn a_held_repaint_holds_nothing_else_back(cx: &mut TestAppContext) {
         let (window, mut daemon) = harness(cx);
         let view = window.root(cx).unwrap();
-        let repaints = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = repaints.clone();
-        cx.update(|cx| cx.observe(&view, move |_, _| counted.set(counted.get() + 1)))
-            .detach();
+        let repaints = count_repaints(cx, &view);
         // The first of these is drawn at once, and the clock stands still.
         view.update(cx, |v, cx| {
             v.handle_event(AlacEvent::Wakeup, cx);
