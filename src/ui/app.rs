@@ -9463,7 +9463,9 @@ impl Tty7App {
         for tab in &self.tabs {
             for leaf in tab.pane.terminals() {
                 leaf.update(cx, |v, cx| {
-                    if v.report_mouse != report_mouse || v.report_mouse_motion != report_mouse_motion {
+                    if v.report_mouse != report_mouse
+                        || v.report_mouse_motion != report_mouse_motion
+                    {
                         v.report_mouse = report_mouse;
                         v.report_mouse_motion = report_mouse_motion;
                         cx.notify();

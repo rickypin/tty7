@@ -389,6 +389,8 @@ pub struct TerminalView {
     /// See [`displayed_registry`]. Shared with the registry so the app can
     /// flip it during a draw without an entity access.
     displayed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last_output_paint: Option<std::time::Instant>,
+    output_paint_pending: bool,
     pub font: Font,
     pub font_bold: Option<Font>,
     pub font_italic: Option<Font>,
@@ -524,7 +526,7 @@ pub struct TerminalView {
     /// the flash: a burst of bells holds one steady flash instead of strobing.
     bell_epoch: u64,
     pub report_mouse: bool,
-    pub report_mouse_motion: bool,
+    pub report_mouse_motion: Option<bool>,
     last_at_prompt: bool,
     last_typeahead_blocked: bool,
     running_since: Option<std::time::Instant>,
@@ -2015,33 +2017,29 @@ impl TerminalView {
 
         let events = terminal.events.clone();
         cx.spawn(async move |this, cx| {
-            loop {
-                let ev = match events.recv().await {
-                    Ok(ev) => ev,
-                    Err(_) => break,
-                };
-                let mut batch = vec![ev];
+            let mut batch = Vec::new();
+            while let Ok(ev) = events.recv().await {
+                batch.push(ev);
                 while let Ok(ev) = events.try_recv() {
                     batch.push(ev);
                 }
-                let has_wakeup = batch.iter().any(|e| matches!(e, AlacEvent::Wakeup));
-                let has_immediate = batch
-                    .iter()
-                    .any(|e| !matches!(e, AlacEvent::Wakeup));
-                if has_immediate {
-                    let _ = this.update(cx, |view, cx| {
-                        for ev in batch.drain(..) {
-                            view.handle_event(ev, cx);
+                // Output reaches the screen through `handle_event`'s
+                // `notify()`, which gpui scopes to windows currently
+                // rendering this view. A pane in a background tab must stay
+                // out of the frame loop entirely: refreshing the window
+                // directly from here pinned the visible tab at full frame
+                // rate whenever any hidden pane was producing output.
+                let res = this.update(cx, |view, cx| {
+                    let mut woke = false;
+                    for ev in batch.drain(..) {
+                        if matches!(ev, AlacEvent::Wakeup) && std::mem::replace(&mut woke, true) {
+                            continue;
                         }
-                    });
-                }
-                if has_wakeup {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(16))
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.handle_event(AlacEvent::Wakeup, cx);
-                    });
+                        view.handle_event(ev, cx);
+                    }
+                });
+                if res.is_err() {
+                    break;
                 }
             }
         })
@@ -2153,6 +2151,8 @@ impl TerminalView {
             remote_clipboard_write_generation: 0,
             focus_handle,
             displayed,
+            last_output_paint: None,
+            output_paint_pending: false,
             font,
             font_bold,
             font_italic,
@@ -2938,6 +2938,39 @@ impl TerminalView {
         .detach();
     }
 
+    /// Limit only output-driven invalidations. The event reader must stay
+    /// responsive to PTY queries, clipboard requests and child exits.
+    fn repaint_on_output(&mut self, cx: &mut Context<Self>) {
+        const FRAME: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 60);
+        if !self.is_displayed() || self.output_paint_pending {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let elapsed = self
+            .last_output_paint
+            .map_or(FRAME, |last| now.duration_since(last));
+        if elapsed >= FRAME {
+            self.last_output_paint = Some(now);
+            cx.notify();
+            return;
+        }
+
+        // Flush the last partial frame even if the burst stops here.
+        self.output_paint_pending = true;
+        let timer = cx.background_executor().timer(FRAME - elapsed);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                view.output_paint_pending = false;
+                if view.is_displayed() {
+                    view.last_output_paint = Some(cx.background_executor().now());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn handle_event(&mut self, ev: AlacEvent, cx: &mut Context<Self>) {
         self.terminal.poll_exited();
         self.sync_typeahead_owner();
@@ -2953,9 +2986,7 @@ impl TerminalView {
                 // chrome's per-frame entity reads keep every pane in the
                 // window's tracked set, so an ungated notify from a
                 // background tab would dirty the window at output rate.
-                if self.displayed.load(std::sync::atomic::Ordering::Relaxed) {
-                    cx.notify();
-                }
+                self.repaint_on_output(cx);
             }
             AlacEvent::Title(title) => self.set_title_when_settled(title, cx),
             AlacEvent::ResetTitle => self.set_title_when_settled(self.default_title.clone(), cx),
@@ -4073,13 +4104,15 @@ impl TerminalView {
             return;
         }
         if !self.report_mouse
-            || !self.report_mouse_motion
             || !self
                 .terminal
                 .term
                 .lock()
                 .mode()
                 .contains(TermMode::MOUSE_MOTION)
+            || !self
+                .report_mouse_motion
+                .unwrap_or_else(|| self.agent() != Some(crate::core::cli_agent::CLIAgent::Claude))
         {
             return;
         }
@@ -22228,6 +22261,88 @@ mod prompt_handover_tests {
             b"\x15\r".to_vec(),
             "an emptied line submits empty: the wipe is still owed, the seed is not"
         );
+    }
+
+    #[gpui::test]
+    fn hover_reports_follow_the_foreground_agent_and_keep_drags_and_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::core::cli_agent::CLIAgent;
+        let (window, mut daemon) = harness(cx);
+        output(&mut daemon, b"\x1b[?1003h\x1b[?1006h");
+        settle(cx, &window, "mouse tracking enabled", |view| {
+            view.mouse_mode()
+        });
+        let mods = Modifiers::default();
+        window
+            .update(cx, |v, _, _| v.mouse_motion(0, 0, &mods))
+            .unwrap();
+        DaemonMsg::Agent(Some(CLIAgent::Claude))
+            .encode(&mut daemon)
+            .unwrap();
+        settle(cx, &window, "Claude in foreground", |v| {
+            v.agent() == Some(CLIAgent::Claude)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                v.mouse_motion(1, 0, &mods);
+                v.mouse_press(MouseButton::Left, 2, 0, &mods);
+                v.mouse_drag(MouseButton::Left, 3, 0, &mods);
+                v.mouse_release(MouseButton::Left, 3, 0, &mods);
+                v.scroll(1, Some((4, 0)), &mods, cx);
+                v.report_mouse_motion = Some(true);
+                v.mouse_motion(5, 0, &mods);
+                v.report_mouse = false;
+                v.mouse_motion(6, 0, &mods);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            drain(&mut daemon),
+            b"\x1b[<35;1;1M\x1b[<0;3;1M\x1b[<32;4;1M\x1b[<0;4;1m\x1b[<64;5;1M\x1b[<35;6;1M"
+        );
+    }
+
+    #[gpui::test]
+    fn output_bursts_flush_the_last_frame_and_skip_hidden_panes(cx: &mut TestAppContext) {
+        let (window, _daemon) = harness(cx);
+        let first = window
+            .update(cx, |v, _, cx| {
+                v.handle_event(AlacEvent::Wakeup, cx);
+                let first = v.last_output_paint.unwrap();
+                assert!(!v.output_paint_pending);
+                for _ in 0..10 {
+                    v.handle_event(AlacEvent::Wakeup, cx);
+                }
+                assert!(v.output_paint_pending);
+                first
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(17));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, cx| {
+                assert!(!v.output_paint_pending);
+                assert!(v.last_output_paint.unwrap() > first);
+                v.handle_event(AlacEvent::Wakeup, cx);
+                assert!(v.output_paint_pending);
+                v.displayed
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(17));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, cx| {
+                assert!(!v.output_paint_pending);
+                let last = v.last_output_paint;
+                v.handle_event(AlacEvent::Wakeup, cx);
+                assert_eq!(v.last_output_paint, last);
+                assert!(!v.output_paint_pending);
+            })
+            .unwrap();
     }
 
     /// #1131: a wheel turned over one part of a TUI scrolled whichever part
