@@ -5821,9 +5821,7 @@ impl Tty7App {
                 }
             }
             CloseOutcome::Collapsed => {
-                if let Some((pane, route, _)) = ending {
-                    self.end_pane(route, pane, cx);
-                }
+                self.end_closed(ending, cx);
                 if let Some(pane) = focused.and_then(|l| still_coming(&l, cx)) {
                     pane.end(cx);
                 }
@@ -5924,8 +5922,7 @@ impl Tty7App {
             CloseOutcome::RemoveSelf => self.close_tab_inner(index, true, window, cx),
             CloseOutcome::NotFound => {}
             CloseOutcome::Collapsed => {
-                let (route, pane) = (view.read(cx).pane_route(), view.read(cx).pane_id);
-                self.end_pane(route, pane, cx);
+                self.end_closed(pane_to_end(&PaneSlot::Ready(view), cx), cx);
                 if index == self.active {
                     self.maximized = None;
                     self.focus_active(window, cx);
@@ -6867,7 +6864,7 @@ impl Tty7App {
         self.editor_forget_tab(closing, cx);
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);
-        let leaves: Vec<(u64, crate::terminal::PaneRoute, bool)> = self.tabs[index]
+        let leaves: Vec<PaneToEnd> = self.tabs[index]
             .pane
             .leaves()
             .iter()
@@ -6904,12 +6901,10 @@ impl Tty7App {
             self.remember_closed_here(snapshot.clone());
             coming.iter().for_each(|pane| pane.end(cx));
         }
-        for (pane, route) in match remembered {
-            true => here,
-            false => held.into_iter().chain(here).collect(),
-        } {
+        for (pane, route) in held.into_iter().filter(|_| !remembered) {
             self.end_pane(route, pane, cx);
         }
+        end_panes_of_no_layout(here, cx);
         self.tabs.remove(index);
         // Only losing the renaming tab itself ends the rename — closing an
         // unrelated tab must not throw the half-typed name away (#598).
@@ -6947,8 +6942,18 @@ impl Tty7App {
         self.offer_worktree_cleanup(worktree_cwd, cx);
     }
 
-    /// Ends `pane`, which `route` leads to: one of the window's machine, or an
-    /// SSH pane this computer connected.
+    /// Ends a pane that was closed while its tab goes on.
+    fn end_closed(&self, closed: Option<PaneToEnd>, cx: &mut App) {
+        let remote = WorkspaceStore::remote_ref(cx, self.workspace).is_some();
+        let (held, here) = split_machine_held(remote, closed.as_slice());
+        for (pane, route) in held {
+            self.end_pane(route, pane, cx);
+        }
+        end_panes_of_no_layout(here, cx);
+    }
+
+    /// Ends `pane`, which `route` leads to: one of the window's machine, which
+    /// has it in its layout.
     fn end_pane(&self, route: crate::terminal::PaneRoute, pane: u64, cx: &mut App) {
         let on = (WorkspaceStore::host_of(cx, self.workspace), self.workspace);
         crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
@@ -12567,25 +12572,60 @@ fn release_unplaced_pane(parts: crate::terminal::view::ShellParts, wanted: bool,
     crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
 }
 
-/// The pane that closing `slot` has to end: its id, the route to it, and
-/// whether it lives in this computer's daemon.
+/// Ends SSH panes this computer connected for the window of another machine,
+/// which have been closed.
+///
+/// No layout has them, so a daemon started after the one they were on can have
+/// given their numbers to other sessions. Those go on: the ones that were
+/// closed ended with their daemon.
+fn end_panes_of_no_layout(closed: Vec<Entity<TerminalView>>, cx: &mut App) {
+    if closed.is_empty() {
+        return;
+    }
+    let panes: Vec<LocalPane> = closed.iter().map(|v| v.read(cx).local_pane()).collect();
+    let told = cx.background_executor().spawn(async move {
+        for pane in panes {
+            if let Err(e) = crate::terminal::RemoteTerminal::end_local_pane(&pane) {
+                log::info!("the daemon was not told to end closed pane {pane:?}: {e:#}");
+            }
+        }
+    });
+    // Its link is what says that a pane is on the daemon there is, and is gone
+    // with the view.
+    cx.spawn(async move |_| {
+        told.await;
+        drop(closed);
+    })
+    .detach();
+}
+
+/// A pane to end: its id, the route to it, and the pane itself if it lives in
+/// this computer's daemon.
+type PaneToEnd = (
+    u64,
+    crate::terminal::PaneRoute,
+    Option<Entity<TerminalView>>,
+);
+
+/// The pane that closing `slot` has to end.
 ///
 /// A slot still reattaching stands for a pane that is running, and closing the
 /// slot is the only thing that will end it. One whose pane is still being
 /// started has no id to name yet; that pane is ended when it arrives. One of this
 /// computer's that is not up has an id the window may not own, and is left to
 /// [`Coming::end`](crate::ui::tree_sync::Coming::end).
-fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneRoute, bool)> {
+fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<PaneToEnd> {
     match slot {
-        PaneSlot::Ready(view) => {
-            let view = view.read(cx);
-            Some((view.pane_id, view.pane_route(), view.host_id().is_local()))
+        PaneSlot::Ready(leaf) => {
+            let view = leaf.read(cx);
+            let here = view.host_id().is_local().then(|| leaf.clone());
+            Some((view.pane_id, view.pane_route(), here))
         }
         PaneSlot::Connecting(pending) => {
             let spawn = &pending.read(cx).spawn;
             let on = spawn.workspace.as_ref()?;
             let route = crate::terminal::PaneRoute::for_workspace(Some(on));
-            Some((spawn.restore_pane?, route, false))
+            Some((spawn.restore_pane?, route, None))
         }
     }
 }
@@ -12714,28 +12754,24 @@ fn build_terminal_view(
 }
 
 /// Split a closing tab's panes into the ones its machine stops for it and the
-/// ones this window ends itself: `(pane id, route, is in this computer's daemon)`
-/// in, and the same pairs out, machine-held first.
+/// ones this window ends itself, machine-held first.
 ///
 /// An SSH pane this computer connected in a remote window lives in its own
 /// daemon, not on the window's machine — the tree never holds it (see
 /// `leaf_shares_the_window_daemon`) — so the machine cannot stop it and it is
 /// ended from here. Without `remote_window` every pane is the machine's.
-fn split_machine_held(
+fn split_machine_held<Here: Clone>(
     remote_window: bool,
-    leaves: &[(u64, crate::terminal::PaneRoute, bool)],
-) -> (
-    Vec<(u64, crate::terminal::PaneRoute)>,
-    Vec<(u64, crate::terminal::PaneRoute)>,
-) {
-    let (held, here): (Vec<_>, Vec<_>) = leaves
-        .iter()
-        .cloned()
-        .partition(|(_, _, here)| leaf_shares_the_window_daemon(remote_window, *here));
-    let strip = |v: Vec<(u64, crate::terminal::PaneRoute, bool)>| {
-        v.into_iter().map(|(id, route, _)| (id, route)).collect()
-    };
-    (strip(held), strip(here))
+    leaves: &[(u64, crate::terminal::PaneRoute, Option<Here>)],
+) -> (Vec<(u64, crate::terminal::PaneRoute)>, Vec<Here>) {
+    let (mut held, mut ours) = (Vec::new(), Vec::new());
+    for (id, route, here) in leaves.iter().cloned() {
+        match here {
+            Some(pane) if !leaf_shares_the_window_daemon(remote_window, true) => ours.push(pane),
+            _ => held.push((id, route)),
+        }
+    }
+    (held, ours)
 }
 
 /// Routes the file links clicked in a pane to whatever the app opens files
@@ -13759,14 +13795,14 @@ mod tests {
     #[test]
     fn a_remote_windows_native_ssh_pane_is_ended_here_and_the_rest_by_its_machine() {
         let local = crate::terminal::PaneRoute::Local;
-        let leaves = vec![(4, local.clone(), false), (5, local.clone(), true)];
+        let leaves = vec![(4, local.clone(), None), (5, local, Some("ours"))];
 
         let (held, here) = split_machine_held(true, &leaves);
         let ids = |v: &[(u64, crate::terminal::PaneRoute)]| {
             v.iter().map(|(id, _)| *id).collect::<Vec<_>>()
         };
         assert_eq!(ids(&held), vec![4]);
-        assert_eq!(ids(&here), vec![5]);
+        assert_eq!(here, ["ours"]);
 
         let (held, here) = split_machine_held(false, &leaves);
         assert_eq!(
@@ -15492,7 +15528,7 @@ pub(crate) mod unplaced_pane_gpui_tests {
         RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
     };
     use crate::daemon::protocol::{
-        ClientMsg, DaemonMsg, PaneInfo, WinSize, read_frame, write_frame,
+        ClientMsg, DaemonMsg, DaemonVersion, PaneInfo, WinSize, read_frame, write_frame,
     };
     use crate::daemon::router::{ROUTE_KIND, RouteAck};
     use crate::daemon::transport;
@@ -15550,6 +15586,10 @@ pub(crate) mod unplaced_pane_gpui_tests {
         open: u32,
         /// Those of them it has not taken a request off yet.
         unheard: u32,
+        /// How many there were before this one.
+        before: u32,
+        /// It predates the field that tells one from another.
+        nameless: bool,
     }
 
     pub(crate) struct FakeDaemon {
@@ -15660,6 +15700,19 @@ pub(crate) mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().lingering = lists;
         }
 
+        /// Another one is in its place, which has given these numbers out. The
+        /// panes that a window is on have to have their links dropped too.
+        pub(crate) fn start_afresh(&self, panes: &[u64]) {
+            let mut machine = self.machine.lock().unwrap();
+            machine.before += 1;
+            machine.running = panes.iter().copied().collect();
+        }
+
+        /// It does not say which it is, as one from before it could.
+        pub(crate) fn has_no_name(&self) {
+            self.machine.lock().unwrap().nameless = true;
+        }
+
         pub(crate) fn leave_lists_unanswered(&self) {
             self.machine.lock().unwrap().silent = true;
         }
@@ -15696,7 +15749,7 @@ pub(crate) mod unplaced_pane_gpui_tests {
         /// Everything sent to the machine so far has reached it, and nobody is
         /// attached any more. Each kill has a connection of its own, which the
         /// machine can come to last.
-        fn wait_until_quiet(&self, cx: &VisualTestContext) {
+        pub(crate) fn wait_until_quiet(&self, cx: &VisualTestContext) {
             const NOBODY: u64 = 1;
             cx.background_executor.run_until_parked();
             // Connections are taken in turn, so this one is behind the rest.
@@ -15885,6 +15938,17 @@ pub(crate) mod unplaced_pane_gpui_tests {
                 ClientMsg::QueryProcs { pane_id } => {
                     machine.procs_asked.push(pane_id);
                     DaemonMsg::Procs(Default::default()).encode(&mut stream)?;
+                }
+                ClientMsg::Version => {
+                    let instance = match machine.nameless {
+                        true => String::new(),
+                        false => format!("number {}", machine.before),
+                    };
+                    DaemonMsg::Version(DaemonVersion {
+                        instance,
+                        ..DaemonVersion::current()
+                    })
+                    .encode(&mut stream)?;
                 }
                 ClientMsg::List if machine.silent => {
                     machine.lists += 1;

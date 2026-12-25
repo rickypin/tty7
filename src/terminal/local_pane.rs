@@ -147,6 +147,12 @@ impl LocalPane {
         Self::new(id, Arc::new(link))
     }
 
+    /// Whether its link is up.
+    #[cfg(test)]
+    pub(crate) fn has_link(&self) -> bool {
+        self.link.is_up(&self.link.current())
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -207,6 +213,12 @@ impl LocalPane {
         let stream = remote::connected(dial())?;
         self.is_on_the_daemon_there_is()?;
         Ok(stream)
+    }
+
+    /// Whether the pane is gone for good, with the daemon it was on: there is
+    /// another one now.
+    pub(super) fn ended_with_its_daemon(&self) -> bool {
+        self.is_on_the_daemon_there_is() == Err(NotItsDaemon::Another)
     }
 
     fn is_on_the_daemon_there_is(&self) -> Result<(), NotItsDaemon> {

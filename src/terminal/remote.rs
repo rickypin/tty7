@@ -2487,45 +2487,55 @@ impl RemoteTerminal {
     /// [`Self::kill_pane_on`] for a caller who has to know that the pane's
     /// daemon was there to be told.
     pub fn try_kill_pane_on(route: &PaneRoute, pane_id: u64) -> anyhow::Result<()> {
-        let mut stream = connect_routed(route)?;
+        Self::kill_over(connect_routed(route)?, pane_id)
+    }
+
+    fn kill_over(mut stream: Stream, pane_id: u64) -> anyhow::Result<()> {
         ClientMsg::Kill { pane_id }.encode(&mut stream)?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         Ok(())
+    }
+
+    /// Ends `pane` if the daemon there is now is the one it is on.
+    pub(crate) fn end_local_pane(pane: &LocalPane) -> anyhow::Result<()> {
+        Self::kill_over(pane.connect(transport::connect)?, pane.id())
     }
 
     /// End panes of this computer's daemon, and say which of them it still
     /// had, or could not be asked about, once a few seconds were up.
     ///
     /// A kill has no answer, so the list that no longer has the pane is one.
-    /// With nobody listening there is no daemon, and so no pane either.
-    pub fn end_local_panes(panes: &[u64]) -> Vec<u64> {
+    /// With nobody listening there is no daemon, and so no pane either. A
+    /// daemon that took the place of the pane's does not have it, whatever it
+    /// has under that number.
+    pub(crate) fn end_local_panes(panes: &[LocalPane]) -> Vec<LocalPane> {
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
-        for pane_id in panes.iter().copied() {
+        LocalPane::learn(panes);
+        for pane in panes {
             // Not waiting to connect either: the caller goes nowhere until
             // this returns.
-            let told = connected(transport::connect_now()).and_then(|mut stream| {
-                ClientMsg::Kill { pane_id }.encode(&mut stream)?;
-                Ok(stream.shutdown(std::net::Shutdown::Write)?)
-            });
+            let told = pane
+                .connect_as_known(transport::connect_now)
+                .and_then(|stream| Self::kill_over(stream, pane.id()));
             if let Err(e) = told {
-                log::warn!("could not tell the daemon to end pane {pane_id}: {e:#}");
+                log::warn!("could not tell the daemon to end pane {pane:?}: {e:#}");
             }
         }
         let given_up = std::time::Instant::now() + PATIENCE;
+        let mut left = panes.to_vec();
         loop {
-            let left: Vec<u64> = match Self::list_local_panes_in_time() {
-                Ok(listed) => panes
-                    .iter()
-                    .copied()
-                    .filter(|pane| listed.iter().any(|p| p.alive && p.pane_id == *pane))
-                    .collect(),
-                Err(e) if daemon_not_listening(&e) => Vec::new(),
+            match Self::list_local_panes_in_time() {
+                Ok(listed) => left.retain(|pane| {
+                    listed.iter().any(|p| p.alive && p.pane_id == pane.id())
+                        && !pane.ended_with_its_daemon()
+                }),
+                Err(e) if daemon_not_listening(&e) => left.clear(),
                 Err(e) => {
-                    log::warn!("could not confirm that panes {panes:?} ended: {e:#}");
-                    return panes.to_vec();
+                    log::warn!("could not confirm that panes {left:?} ended: {e:#}");
+                    return left;
                 }
-            };
+            }
             if left.is_empty() || std::time::Instant::now() >= given_up {
                 return left;
             }

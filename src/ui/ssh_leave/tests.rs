@@ -4,6 +4,7 @@ use crate::core::session::{
     WindowViews, WorkspaceId, WorkspaceStore,
 };
 use crate::daemon::protocol::{DaemonMsg, NativeSshSpec, RemoteContext, RemoteKind};
+use crate::terminal::LocalPane;
 use crate::terminal::view::{quiet_test_pane, quiet_test_ssh_pane, quiet_test_ssh_pane_with};
 use crate::ui::app::Tab;
 use crate::ui::app::quit_gpui_tests::{Win, launch, left, open_window};
@@ -123,8 +124,13 @@ fn ssh_tab_of(win: &mut Win, pane: u64, spec: NativeSshSpec) -> Stream {
 
 /// Split an SSH pane into the first tab, beside the pane that is there.
 fn ssh_split(win: &mut Win, pane: u64) -> Stream {
+    let spec = r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#;
+    ssh_split_of(win, pane, serde_json::from_str(spec).unwrap())
+}
+
+fn ssh_split_of(win: &mut Win, pane: u64, spec: NativeSshSpec) -> Stream {
     win.app.update_in(&mut win.vcx, |app, window, cx| {
-        let (view, stream) = quiet_test_ssh_pane(pane, window, cx);
+        let (view, stream) = quiet_test_ssh_pane_with(pane, spec, window, cx);
         let there = std::mem::replace(&mut app.tabs[0].pane, Pane::Empty);
         let ssh = Pane::leaf(PaneSlot::Ready(view));
         app.tabs[0].pane = Pane::split_node(gpui::Axis::Horizontal, 0.5, there, ssh);
@@ -980,13 +986,12 @@ fn a_tab_closed_elsewhere_leaves_its_ssh_pane(cx: &mut TestAppContext) {
 fn panes_of_a_server_that_is_gone_have_ended() {
     let daemon = FakeDaemon::running(&[SSH]);
     daemon.never_ends(SSH);
-    assert_eq!(
-        crate::terminal::RemoteTerminal::end_local_panes(&[SSH, MORE]),
-        [SSH]
-    );
+    let [ssh, more] = [SSH, MORE].map(LocalPane::for_test);
+    let end = crate::terminal::RemoteTerminal::end_local_panes;
+    assert_eq!(end(&[ssh.clone(), more]), [ssh.clone()]);
     drop(daemon);
     crate::daemon::transport::remove_stale_endpoint();
-    assert!(crate::terminal::RemoteTerminal::end_local_panes(&[SSH]).is_empty());
+    assert!(end(&[ssh]).is_empty());
 }
 
 /// Kills nothing until the test lets background work run: for a host that is
@@ -1583,5 +1588,140 @@ mod connected {
         let shown: Vec<_> = ssh_shown(&rig.win).into_iter().flatten().collect();
         assert_eq!(shown, [SSH]);
         assert!(rig.machine.running().contains(&SSH));
+    }
+}
+
+/// Drops the links of the SSH panes `win` has in its tabs. That is all that is
+/// done: what is out in the background is not let on by it.
+fn lose_links<const N: usize>(win: &Win, streams: [Stream; N]) {
+    let lost: Vec<LocalPane> = win.app.read_with(&win.vcx, |app, cx| {
+        let shown = app.tabs.iter().flat_map(|tab| tab.pane.terminals());
+        let shown = shown.map(|view| view.read(cx));
+        shown
+            .filter(|view| view.ssh_spec().is_some())
+            .map(|view| view.local_pane())
+            .collect()
+    });
+    assert_eq!(lost.len(), N);
+    drop(streams);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lost.iter().any(LocalPane::has_link) {
+        assert!(Instant::now() < deadline, "the links are still up");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The ones agreed to ended with their server. The next one counts from the
+/// start again, and by the time it is asked has given a number of theirs to a
+/// session somebody else is in.
+#[gpui::test]
+fn a_session_of_a_server_that_came_since_is_not_ended(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH, MORE]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows(cx, [true]);
+    let streams = [SSH, MORE].map(|pane| ssh_tab_of(&mut win, pane, spec.clone()));
+    let from = workspace_of(&win);
+    cx.run_until_parked();
+
+    starts_leaving(&mut win);
+    daemon.start_afresh(&[SSH]);
+    lose_links(&win, streams);
+    until(cx, "the switch goes on", |cx| {
+        assert!(!cx.has_pending_prompt(), "they are over");
+        workspace_of(&win) != from
+    });
+    daemon.wait_until_quiet(&win.vcx);
+    assert_eq!((daemon.runs(SSH), daemon.times_ended(MORE)), (true, 0));
+}
+
+/// The same with one that cannot be told from the server before it.
+#[gpui::test]
+fn a_session_that_may_be_another_ones_is_told_about(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    daemon.has_no_name();
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows(cx, [true]);
+    let stream = ssh_tab_of(&mut win, SSH, spec);
+    let from = workspace_of(&win);
+    cx.run_until_parked();
+
+    starts_leaving(&mut win);
+    lose_links(&win, [stream]);
+    until(cx, "it is told", |cx| cx.has_pending_prompt());
+    assert_eq!(asked(cx).0, "1 SSH session may still be running");
+    answer(cx, "Continue Anyway");
+    assert_ne!(workspace_of(&win), from);
+    daemon.wait_until_quiet(&win.vcx);
+    assert!(daemon.runs(SSH));
+}
+
+/// The window is all that lost its connection.
+#[gpui::test]
+fn a_session_whose_link_drops_as_it_is_left_is_ended(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows(cx, [true]);
+    let stream = ssh_tab_of(&mut win, SSH, spec);
+    let from = workspace_of(&win);
+    cx.run_until_parked();
+
+    starts_leaving(&mut win);
+    lose_links(&win, [stream]);
+    until(cx, "the switch goes on", |_| workspace_of(&win) != from);
+    assert_eq!(daemon.times_ended(SSH), 1);
+}
+
+/// Closes the SSH tab and the SSH split that `win` has, whose hosts are not
+/// asked about.
+fn close_both(win: &mut Win, daemon: &FakeDaemon) {
+    win.app.update_in(&mut win.vcx, |app, window, cx| {
+        app.close_tab(1, window, cx);
+        let split = app.tabs[0].pane.terminals().remove(1);
+        app.close_pane_after_unsaved(split.entity_id(), window, cx);
+    });
+    assert_eq!(ssh_shown(win), [[0; 0]]);
+    daemon.wait_until_quiet(&win.vcx);
+}
+
+/// An SSH pane that is over stays until it is closed. In the window of another
+/// machine no layout has its number, which the next server here gives out again.
+#[gpui::test]
+fn closing_a_pane_leaves_the_one_that_got_its_number_alone(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let daemon = FakeDaemon::running(&[SSH, MORE]);
+    let spec = a_host_that_is_not_asked_about(cx);
+    let [mut win] = windows(cx, [true]);
+    let streams = [
+        ssh_split(&mut win, SSH),
+        ssh_tab_of(&mut win, MORE, spec.clone()),
+    ];
+    cx.run_until_parked();
+    daemon.start_afresh(&[SSH, MORE]);
+    lose_links(&win, streams);
+    cx.run_until_parked();
+    close_both(&mut win, &daemon);
+    assert!(daemon.runs(SSH) && daemon.runs(MORE));
+}
+
+/// Whether or not it was found out before that which server they are on.
+#[gpui::test]
+fn closing_a_pane_ends_its_session(cx: &mut TestAppContext) {
+    launch(cx, false);
+    let spec = a_host_that_is_not_asked_about(cx);
+    for has_a_name in [true, false] {
+        let daemon = FakeDaemon::running(&[SSH, MORE]);
+        if !has_a_name {
+            daemon.has_no_name();
+        }
+        let [mut win] = windows(cx, [true]);
+        let _streams = [
+            ssh_split_of(&mut win, SSH, spec.clone()),
+            ssh_tab_of(&mut win, MORE, spec.clone()),
+        ];
+        close_both(&mut win, &daemon);
+        assert_eq!([SSH, MORE].map(|pane| daemon.times_ended(pane)), [1, 1]);
     }
 }

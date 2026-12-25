@@ -26,8 +26,8 @@ use gpui::{
 
 use crate::core::config::Config;
 use crate::core::session::{WorkspaceId, WorkspaceStore};
-use crate::terminal::RemoteTerminal;
 use crate::terminal::view::TerminalView;
+use crate::terminal::{LocalPane, RemoteTerminal};
 use crate::ui::app::{Tab, Tty7App, leaf_shares_the_window_daemon};
 use crate::ui::code_editor::AfterUnsaved;
 use crate::ui::i18n::{L10nKey, t, t_fmt, t_plural};
@@ -44,7 +44,7 @@ const LISTED_ALONG: usize = 3;
 #[derive(Clone, Debug)]
 pub(crate) struct SshSession {
     view: WeakEntity<TerminalView>,
-    pane: u64,
+    pane: LocalPane,
     /// Its machine, as a question names it.
     machine: String,
     /// Off for a saved host that says not to be asked about.
@@ -318,7 +318,7 @@ impl Tty7App {
                 }
                 Some(SshSession {
                     view: view.downgrade(),
-                    pane: leaf.pane_id,
+                    pane: leaf.local_pane(),
                     machine: machine_of(&spec),
                     asks: !is_not_asked_about(&spec, cx),
                 })
@@ -489,7 +489,7 @@ impl Tty7App {
         }
         let under_way = &mut cx.default_global::<Endings>().under_way;
         under_way.extend(held.iter().copied());
-        let panes: Vec<u64> = sessions.iter().map(|s| s.pane).collect();
+        let panes: Vec<_> = sessions.iter().map(|s| s.pane.clone()).collect();
         let ending = cx.background_spawn(async move { RemoteTerminal::end_local_panes(&panes) });
         let window = window.window_handle();
         // The app's task and not the window's, which can be gone by then: the
