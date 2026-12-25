@@ -53,6 +53,9 @@ use session::{CommandChannel, PaneCommands, drive_channel};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Which machine a spec leads to, and by what way. Not how its host key is
+/// checked, which is what [`HostKeyChecks`] is for: links are listed, compared
+/// and routed to by this, and two profiles for one machine are one link there.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ConnectionKey(String);
 
@@ -78,13 +81,58 @@ impl ConnectionKey {
     }
 }
 
+/// For the machine a connection leads to, and then for each jump host on the
+/// way there, whether its host key is checked: as a spec asks for it, or as it
+/// was done for a connection that is up.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct HostKeyChecks(Vec<bool>);
+
+impl HostKeyChecks {
+    /// What a connection has to have been checked for to do for `spec`.
+    fn asked_by(spec: &NativeSshSpec) -> Self {
+        let mut asked = Self::with_way(spec, jump_of(spec).map(Self::asked_by));
+        if spec.accept_unchecked_link {
+            asked.0.fill(false);
+        }
+        asked
+    }
+
+    /// `way` is that of the connection `spec` is dialled through.
+    fn with_way(spec: &NativeSshSpec, way: Option<Self>) -> Self {
+        let mut checks = vec![spec.verify_host_keys];
+        checks.extend(way.into_iter().flat_map(|way| way.0));
+        Self(checks)
+    }
+
+    /// Whether a connection made with these will do for a spec that asks for
+    /// `asked`: a host checked without being asked to is fine, one left
+    /// unchecked against its profile is not.
+    fn cover(&self, asked: &Self) -> bool {
+        self.0.len() == asked.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&asked.0)
+                .all(|(done, asked)| *done || !*asked)
+    }
+}
+
+/// The jump host `spec` is dialled through. A ProxyCommand takes its place.
+fn jump_of(spec: &NativeSshSpec) -> Option<&NativeSshSpec> {
+    match &spec.proxy {
+        crate::daemon::protocol::SshProxy::Command(_) => None,
+        _ => spec.jump.as_deref(),
+    }
+}
+
 /// Every connection held open to one destination, oldest first.
 ///
 /// Usually one. A second appears when the first is at the server's session
 /// limit: sshd allows ten sessions per connection by default and each remote
 /// pane is one of them, so a workspace with more panes than that spans several
-/// connections. Weak, like the single connection this used to be — a link
-/// lives as long as something is using it, not as long as the cache.
+/// connections. Or when the first was made without checking a host key, and a
+/// profile asks for that. Weak, like the single connection this used to be — a
+/// link lives as long as something is using it, not as long as the cache.
 #[derive(Default)]
 struct ConnPool {
     conns: Vec<Weak<SshConnection>>,
@@ -98,13 +146,26 @@ impl ConnPool {
             .filter(|conn| conn.is_alive())
     }
 
+    /// The live ones that will do for a spec that asks for `asked`.
+    fn checked(&self, asked: &HostKeyChecks) -> impl Iterator<Item = Arc<SshConnection>> {
+        self.live().filter(|conn| conn.host_keys().cover(asked))
+    }
+
     /// A connection that can take another session, as far as anyone knows.
-    fn usable(&self) -> Option<Arc<SshConnection>> {
-        self.live().find(|conn| !conn.is_saturated())
+    fn usable(&self, asked: &HostKeyChecks) -> Option<Arc<SshConnection>> {
+        self.checked(asked).find(|conn| !conn.is_saturated())
     }
 
     fn any_live(&self) -> bool {
         self.live().next().is_some()
+    }
+
+    /// Why none is `usable`: how many of those that are up are full, and how
+    /// many were not checked as `asked`.
+    fn unusable(&self, asked: &HostKeyChecks) -> (usize, usize) {
+        let (full, unchecked): (Vec<_>, Vec<_>) =
+            self.live().partition(|conn| conn.host_keys().cover(asked));
+        (full.len(), unchecked.len())
     }
 
     fn add(&mut self, conn: &Arc<SshConnection>) {
@@ -118,7 +179,30 @@ impl ConnPool {
     }
 }
 
-type ConnSlot = Arc<tokio::sync::Mutex<ConnPool>>;
+/// What the cache has for one [`ConnectionKey`]. The two locks are apart so
+/// that a dial, which can wait for a person, keeps nobody from the connections
+/// that are up.
+#[derive(Default)]
+struct HostSlot {
+    /// Held for the whole of a dial: one at a time per key, and the next in
+    /// line looks for what the last one made before it dials.
+    dial: tokio::sync::Mutex<()>,
+    /// Held to look or to file, and not while waiting for anything.
+    pool: Mutex<ConnPool>,
+}
+
+impl HostSlot {
+    fn pool(&self) -> std::sync::MutexGuard<'_, ConnPool> {
+        self.pool.lock().unwrap()
+    }
+}
+
+type ConnSlot = Arc<HostSlot>;
+
+/// What a host answers is the program its later sessions are started with. So
+/// an answer over a connection without a host key check is kept apart: it may
+/// not have been the host's.
+type ProbedOver = (ConnectionKey, HostKeyChecks);
 
 /// How many times one open goes back to the cache after a connection turned
 /// out to be full. Each refusal takes that connection out of rotation for a
@@ -129,7 +213,7 @@ pub struct SshManager {
     runtime: tokio::runtime::Runtime,
     conns: Mutex<HashMap<ConnectionKey, ConnSlot>>,
     forwards: SshForwardRegistry,
-    probes: Mutex<HashMap<ConnectionKey, Option<(remote::RemoteShell, String)>>>,
+    probes: Mutex<HashMap<ProbedOver, Option<(remote::RemoteShell, String)>>>,
     auth_limits: AuthLimits,
 }
 
@@ -404,10 +488,10 @@ impl SshManager {
                 );
                 conn.mark_dead();
                 self.evict_connection(conn.key());
-                // Back through `open_connection`, which takes this key's slot
-                // again. Every other pane that was riding the same dead link
-                // is arriving here at the same moment — one dropped TCP
-                // connection kills all of them together — and the slot is the
+                // Back through `open_connection`, which gets in line for this
+                // key again. Every other pane that was riding the same dead
+                // link is arriving here at the same moment — one dropped TCP
+                // connection kills all of them together — and that line is the
                 // only thing that stops each of them dialling, and prompting,
                 // on its own.
                 let Some(dialled) = self.dial_for(pane, spec, broker).await else {
@@ -677,8 +761,8 @@ impl SshManager {
     /// Forget the connection this key was serving, keeping the slot that
     /// serves it.
     ///
-    /// The slot is not bookkeeping: it is the mutual exclusion every dial to
-    /// this host queues on, and it is what makes one reconnect ask for a
+    /// The slot is not bookkeeping: it has the lock every dial to this host
+    /// queues on, and that is what makes one reconnect ask for a
     /// password once instead of once per pane. Removing the entry threw that
     /// away. A dropped link takes every pane on it down together, so all of
     /// them reach the dead-reuse branch in `run_session` at the same moment;
@@ -694,15 +778,12 @@ impl SshManager {
     /// case — nothing else has ever removed an entry, and `routes()` reports a
     /// slot whose connection is gone as disconnected rather than omitting it.
     ///
-    /// A slot somebody is dialling on is left completely alone: that dial is
-    /// about to overwrite the connection anyway, and the point of this function
-    /// is to not disturb it.
+    /// A dial that is under way is not disturbed: it has the slot's other lock,
+    /// and files the connection it makes once it has one.
     fn evict_connection(&self, key: &ConnectionKey) {
         let slot = self.conns.lock().unwrap().get(key).cloned();
-        if let Some(slot) = slot
-            && let Ok(mut held) = slot.try_lock()
-        {
-            held.prune();
+        if let Some(slot) = slot {
+            slot.pool().prune();
         }
     }
 
@@ -711,14 +792,14 @@ impl SshManager {
         let mut routes: Vec<_> = conns
             .iter()
             .map(|(key, slot)| {
-                let connected = match slot.try_lock() {
-                    Ok(pool) => pool.any_live(),
-                    // The slot is held by whoever is opening or using this link
-                    // right now. Busy is not down — and callers act on this:
-                    // the CLI's `-m <machine>` refuses to route over a link it
-                    // is told is down, so guessing false here fails a perfectly
-                    // live connection the moment it gets used. SshConnection::
-                    // is_alive resolves its own lock contention the same way.
+                // A dial holds the lock right now. Busy is not down — and
+                // callers act on this: the CLI's `-m <machine>` refuses to
+                // route over a link it is told is down, while one that is
+                // being made is there for whoever queues behind the dial. The
+                // lock is kept for the look at the pool, so that a dial cannot
+                // end in between and its connection be missed.
+                let connected = match slot.dial.try_lock() {
+                    Ok(_nobody_dials) => slot.pool().any_live(),
                     Err(_) => true,
                 };
                 crate::daemon::control::RouteInfo {
@@ -740,8 +821,9 @@ impl SshManager {
         conn: &Arc<SshConnection>,
         start_dir: Option<&str>,
     ) -> Option<String> {
-        let key = conn.key().clone();
-        let cached = { self.probes.lock().unwrap().get(&key).cloned() };
+        let key = conn.key();
+        let over = (key.clone(), conn.host_keys().clone());
+        let cached = { self.probes.lock().unwrap().get(&over).cloned() };
         let probed = match cached {
             Some(hit) => hit,
             None => {
@@ -756,7 +838,7 @@ impl SshManager {
                 // shell. Remembered, its nothing would keep integration off
                 // this host for the rest of the run, fresh links included.
                 if probed.is_some() || (conn.is_alive() && !conn.is_saturated()) {
-                    self.probes.lock().unwrap().insert(key, probed.clone());
+                    self.probes.lock().unwrap().insert(over, probed.clone());
                 }
                 probed
             }
@@ -778,7 +860,7 @@ impl SshManager {
     /// — a password typed wrong would come back green. So a test dials its own
     /// and leaves the cache to the sessions.
     ///
-    /// It leaves the cache's *lock* alone too. The slot is held for the whole
+    /// It leaves the lock on dialling alone too. That is held for the whole
     /// handshake, so a test that took it would stall every Connect to the same
     /// host behind a connection it is not going to leave them — and, waiting
     /// its turn behind a session already dialling, would spend its own budget
@@ -792,36 +874,47 @@ impl SshManager {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<(Arc<SshConnection>, bool)>> + Send + 'a>> {
         Box::pin(async move {
             let key = ConnectionKey::from_spec(spec);
-            let mut guard = match reuse {
-                true => {
-                    let slot: ConnSlot = {
-                        let mut map = self.conns.lock().unwrap();
-                        map.entry(key.clone()).or_default().clone()
-                    };
-                    let guard = slot.lock_owned().await;
-                    if let Some(conn) = guard.usable() {
+            let slot: Option<ConnSlot> = reuse.then(|| {
+                let mut map = self.conns.lock().unwrap();
+                map.entry(key.clone()).or_default().clone()
+            });
+            // Until this returns, however it does: what it dials is filed by
+            // then, for whoever is next.
+            let _dialling = match &slot {
+                Some(slot) => {
+                    let asked = HostKeyChecks::asked_by(spec);
+                    // Before it gets in line: the dial that is under way may be
+                    // for a profile that has no use for one that is there.
+                    let usable = || slot.pool().usable(&asked);
+                    if let Some(conn) = usable() {
                         return Ok((conn, true));
                     }
-                    if guard.any_live() {
+                    let dialling = slot.dial.lock().await;
+                    if let Some(conn) = usable() {
+                        return Ok((conn, true));
+                    }
+                    let (full, unchecked) = slot.pool().unusable(&asked);
+                    if full + unchecked > 0 {
                         log::info!(
-                            "ssh {key:?}: every connection is at the server's session limit; \
-                             dialling another beside them"
+                            "ssh {key:?}: dialling another connection beside {full} at the \
+                             server's session limit and {unchecked} without a host key check \
+                             that is asked for"
                         );
                     }
-                    Some(guard)
+                    Some(dialling)
                 }
-                false => None,
+                None => None,
             };
 
-            let has_proxy_command =
-                matches!(&spec.proxy, crate::daemon::protocol::SshProxy::Command(_));
-            let jump = match &spec.jump {
-                Some(jump_spec) if !has_proxy_command => {
+            let jump = match jump_of(spec) {
+                Some(jump_spec) => {
                     let hop = connect::jump_hop(jump_spec);
                     Some(self.open_connection(&hop, broker).await?.0)
                 }
-                _ => None,
+                None => None,
             };
+            let host_keys =
+                HostKeyChecks::with_way(spec, jump.as_ref().map(|conn| conn.host_keys().clone()));
 
             let _questions = EndsWithDial(broker);
             let budget = spec
@@ -882,9 +975,9 @@ impl SshManager {
                 .await
                 .map_err(anyhow::Error::msg)?;
 
-            let conn = SshConnection::new(handle, key, remote_forwards, agent);
-            if let Some(guard) = guard.as_mut() {
-                guard.add(&conn);
+            let conn = SshConnection::new(handle, key, host_keys, remote_forwards, agent);
+            if let Some(slot) = &slot {
+                slot.pool().add(&conn);
             }
             Ok((conn, false))
         })
@@ -1049,6 +1142,11 @@ mod tests {
         }
     }
 
+    fn remembers(mgr: &SshManager, conn: &SshConnection) -> bool {
+        let over = (conn.key().clone(), conn.host_keys().clone());
+        mgr.probes.lock().unwrap().contains_key(&over)
+    }
+
     #[test]
     fn a_probe_the_link_would_not_carry_is_not_remembered() {
         let mgr = manager();
@@ -1060,7 +1158,7 @@ mod tests {
                 "a refused session marks the link full"
             );
             assert!(
-                !mgr.probes.lock().unwrap().contains_key(sshd.conn.key()),
+                !remembers(&mgr, &sshd.conn),
                 "the next session, on a fresh link, must ask again"
             );
         });
@@ -1073,7 +1171,7 @@ mod tests {
             let sshd = FakeSshd::connect(Exec::Exits, None).await;
             assert!(mgr.remote_bootstrap(&sshd.conn, None).await.is_none());
             assert!(sshd.conn.is_alive());
-            assert!(mgr.probes.lock().unwrap().contains_key(sshd.conn.key()));
+            assert!(remembers(&mgr, &sshd.conn));
             sshd.wait_for_closed(1).await;
             assert_eq!(sshd.opened(), 1);
         });
@@ -1110,6 +1208,69 @@ mod tests {
         );
     }
 
+    /// What a profile that has the check turned off asks for.
+    fn no_check() -> HostKeyChecks {
+        HostKeyChecks(vec![false])
+    }
+
+    /// Nothing in here but the machine and the way to it: links are listed and
+    /// told apart by this text, also by an app or a CLI of another version.
+    #[test]
+    fn the_key_does_not_say_whether_the_host_key_is_checked() {
+        let mut unchecked = base_spec();
+        unchecked.verify_host_keys = false;
+        assert_eq!(
+            ConnectionKey::from_spec(&unchecked),
+            ConnectionKey::from_spec(&base_spec())
+        );
+    }
+
+    #[test]
+    fn a_connection_will_do_when_each_host_was_checked_that_has_to_be() {
+        let checks = |of: &[bool]| HostKeyChecks(of.to_vec());
+        for (done, asked, will_do) in [
+            (&[true][..], &[true][..], true),
+            (&[true], &[false], true),
+            (&[false], &[false], true),
+            (&[false], &[true], false),
+            (&[true, false], &[true, false], true),
+            (&[true, false], &[true, true], false),
+            (&[false, true], &[true, true], false),
+            (&[false, true], &[true, false], false),
+            (&[true, true], &[false, true], true),
+        ] {
+            assert_eq!(
+                checks(done).cover(&checks(asked)),
+                will_do,
+                "{done:?} for {asked:?}"
+            );
+        }
+    }
+
+    /// The dial leaves the jump host out behind a ProxyCommand, and behind
+    /// nothing else.
+    #[test]
+    fn only_the_hosts_that_are_dialled_count() {
+        let mut spec = base_spec();
+        let mut bastion = base_spec();
+        bastion.verify_host_keys = false;
+        spec.jump = Some(Box::new(bastion));
+        let asked = |proxy: SshProxy| {
+            let mut spec = spec.clone();
+            spec.proxy = proxy;
+            HostKeyChecks::asked_by(&spec).0
+        };
+        let (host, port) = ("p".to_string(), 1080);
+        assert_eq!(asked(SshProxy::None), [true, false]);
+        assert_eq!(asked(SshProxy::Command("nc %h %p".into())), [true]);
+        let http = SshProxy::Http {
+            host: host.clone(),
+            port,
+        };
+        assert_eq!(asked(http), [true, false]);
+        assert_eq!(asked(SshProxy::Socks { host, port }), [true, false]);
+    }
+
     fn bare_manager() -> SshManager {
         SshManager {
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -1144,32 +1305,32 @@ mod tests {
              own password prompt"
         );
         assert!(
-            held.try_lock()
-                .expect("nobody holds it here")
-                .usable()
-                .is_none(),
+            held.pool().usable(&no_check()).is_none(),
             "what the slot pointed at is gone, so the next dial does not reuse it"
         );
     }
 
-    /// A slot somebody is dialling on is not eviction's business: that dial is
-    /// about to store its own connection there, and reaching into it is
-    /// exactly the interference this function exists to avoid.
+    /// The dead connection goes, and somebody who is dialling goes on doing so
+    /// in the same slot, with the rest of the line behind them.
     #[test]
-    fn evict_connection_leaves_a_slot_that_is_being_dialled_on_alone() {
-        let mgr = bare_manager();
-        let key = ConnectionKey::from_spec(&base_spec());
-        let slot: ConnSlot = ConnSlot::default();
-        mgr.conns.lock().unwrap().insert(key.clone(), slot.clone());
+    fn evict_connection_does_not_disturb_a_dial() {
+        let mgr = manager();
+        mgr.runtime.block_on(async {
+            let dead = FakeSshd::connect(Exec::Hangs, None).await;
+            let key = dead.conn.key().clone();
+            let slot = ConnSlot::default();
+            slot.pool().add(&dead.conn);
+            mgr.conns.lock().unwrap().insert(key.clone(), slot.clone());
 
-        let _dialling = slot.try_lock().expect("nobody else holds it in this test");
-        mgr.evict_connection(&key);
+            let _dialling = slot.dial.try_lock().expect("nobody else does");
+            dead.conn.mark_dead();
+            mgr.evict_connection(&key);
 
-        let held = mgr.conns.lock().unwrap().get(&key).cloned();
-        assert!(
-            held.is_some_and(|h| Arc::ptr_eq(&h, &slot)),
-            "a dial in flight keeps its slot"
-        );
+            let held = mgr.conns.lock().unwrap().get(&key).cloned();
+            assert!(held.is_some_and(|held| Arc::ptr_eq(&held, &slot)));
+            assert!(slot.dial.try_lock().is_err(), "the next one waits");
+            assert!(slot.pool().conns.is_empty());
+        });
     }
 
     #[test]
@@ -1229,15 +1390,17 @@ mod tests {
             .unwrap()
             .insert(ConnectionKey::from_spec(&base_spec()), slot.clone());
 
-        // Someone is mid-operation on this link: opening a channel, running the
-        // remote bootstrap probe, anything that holds the slot for a moment.
-        let _busy = slot.try_lock().expect("nobody else holds it in this test");
+        // Someone is dialling, and has nothing to show for it yet.
+        let _busy = slot
+            .dial
+            .try_lock()
+            .expect("nobody else dials in this test");
 
         let routes = mgr.routes();
         assert_eq!(routes.len(), 1, "a busy link must still be listed");
         assert!(
             routes[0].connected,
-            "a link whose slot is momentarily held is busy, not down — calling it \
+            "a link that is being dialled is busy, not down — calling it \
              down makes `tty7 -m <machine>` refuse to route over a live connection"
         );
     }
@@ -1261,10 +1424,23 @@ mod tests {
         pool.add(&full.conn);
         pool.add(&roomy.conn);
 
-        let picked = pool.usable().expect("the second connection has room");
+        let picked = pool
+            .usable(&no_check())
+            .expect("the second connection has room");
         assert!(Arc::ptr_eq(&picked, &roomy.conn));
         assert_eq!(pool.live().count(), 2, "the full one stays in the pool");
         assert!(pool.any_live(), "and the machine still reads as connected");
+    }
+
+    /// Room is no reason to hand out a connection that was made without the
+    /// check a profile asks for.
+    #[tokio::test]
+    async fn an_unchecked_connection_with_room_is_passed_over_too() {
+        let unchecked = FakeSshd::connect(Exec::Hangs, None).await;
+        let mut pool = ConnPool::default();
+        pool.add(&unchecked.conn);
+        assert!(pool.usable(&no_check()).is_some());
+        assert!(pool.usable(&HostKeyChecks(vec![true])).is_none());
     }
 
     /// Only full connections: nothing to hand out, so the caller dials one
@@ -1276,7 +1452,7 @@ mod tests {
 
         let mut pool = ConnPool::default();
         pool.add(&full.conn);
-        assert!(pool.usable().is_none());
+        assert!(pool.usable(&no_check()).is_none());
         assert!(pool.any_live());
     }
 
@@ -1291,7 +1467,7 @@ mod tests {
         gone.conn.mark_dead();
         pool.prune();
         assert_eq!(pool.conns.len(), 1);
-        assert!(Arc::ptr_eq(&pool.usable().unwrap(), &kept.conn));
+        assert!(Arc::ptr_eq(&pool.usable(&no_check()).unwrap(), &kept.conn));
     }
 
     #[test]

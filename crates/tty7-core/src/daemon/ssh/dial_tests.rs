@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::auth::AuthLimits;
 use super::broker::PromptBroker;
+use super::test_files::RemoteFiles;
 use super::test_support::base_spec;
 use super::*;
 
@@ -58,6 +59,8 @@ struct Plan {
     /// What it takes to get in. Nothing at all when both are `None`.
     password: Option<&'static str>,
     key: Option<PublicKey>,
+    /// What there is to see over SFTP. Without it, no answer to that.
+    files: Option<RemoteFiles>,
     /// Room for this much input on each channel. With none, never for any.
     window: Option<u32>,
     /// Speaks without a cipher, so that what the server sends can be told
@@ -175,6 +178,7 @@ impl Host {
             while let Ok((socket, _)) = listener.accept().await {
                 let nth = taking.taken.fetch_add(1, Ordering::SeqCst);
                 let handler = Sshd {
+                    channels: HashMap::new(),
                     mute: nth < plan.mute,
                     plan: plan.clone(),
                     seen: Arc::clone(&taking),
@@ -290,6 +294,8 @@ async fn packet_by_packet(
 }
 
 struct Sshd {
+    /// Those that may be for SFTP, where there is any.
+    channels: HashMap<russh::ChannelId, Channel<Msg>>,
     mute: bool,
     plan: Plan,
     seen: Arc<Seen>,
@@ -347,12 +353,30 @@ impl russh::server::Handler for Sshd {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.seen.asked_for("open").await;
+        if self.plan.files.is_some() {
+            self.channels.insert(channel.id(), channel);
+        }
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(files) = self.plan.files.clone()
+            && let Some(channel) = self.channels.remove(&channel)
+        {
+            session.channel_success(channel.id())?;
+            russh_sftp::server::run(channel.into_stream(), files).await;
+        }
         Ok(())
     }
 
@@ -551,7 +575,7 @@ fn unhurried(mut spec: NativeSshSpec) -> NativeSshSpec {
 /// Whether nobody dials, or waits to dial, anything any more.
 fn every_host_is_free(mgr: &SshManager) -> bool {
     let conns = mgr.conns.lock().unwrap();
-    conns.values().all(|slot| slot.try_lock().is_ok())
+    conns.values().all(|slot| slot.dial.try_lock().is_ok())
 }
 
 #[test]
@@ -671,6 +695,8 @@ fn a_jump_host_that_stops_answering_frees_itself_and_the_target() {
 
 #[cfg(unix)]
 mod agent_forwarding;
+
+mod host_key_checks;
 
 /// The agent, on a socket `SSH_AUTH_SOCK` names.
 #[cfg(unix)]
@@ -1085,7 +1111,7 @@ mod closed_pane {
     }
 
     /// Waits until `n` dials hold or wait for the lock of `spec`'s host.
-    async fn in_line(mgr: &SshManager, spec: &NativeSshSpec, n: usize) {
+    pub(super) async fn in_line(mgr: &SshManager, spec: &NativeSshSpec, n: usize) {
         let key = ConnectionKey::from_spec(spec);
         until("the dials are in line", || {
             // One count is the map's own, and each dial has another.

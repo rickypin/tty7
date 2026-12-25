@@ -10,16 +10,34 @@ pub fn job_key(workspace: WorkspaceId) -> u64 {
 
 pub fn handle(req: &WorkspaceRequest) -> DaemonMsg {
     let mgr = SshManager::global();
+    let ws = req.workspace;
+    let view = req.view_pane;
+
+    // What takes a forward away goes by the workspace alone. The forward goes
+    // on listening otherwise, so this does not depend on a connection that
+    // will do for `spec`.
+    match &req.op {
+        WorkspaceOp::RemoveForward { forward_id } => {
+            return DaemonMsg::ForwardList(mgr.remove_workspace_forward(ws, view, *forward_id));
+        }
+        WorkspaceOp::TeardownForwards => {
+            mgr.teardown_workspace_forwards(ws);
+            return DaemonMsg::ForwardList(mgr.list_workspace_forwards(ws, view));
+        }
+        _ => {}
+    }
+
     let Some(conn) = mgr.existing_connection(&req.spec) else {
         return DaemonMsg::Error(format!(
             "workspace is not connected to {}@{}:{} — reconnect the window and try again",
             req.spec.user, req.spec.host, req.spec.port
         ));
     };
-    let ws = req.workspace;
-    let view = req.view_pane;
 
     match &req.op {
+        WorkspaceOp::RemoveForward { .. } | WorkspaceOp::TeardownForwards => {
+            unreachable!("answered above")
+        }
         WorkspaceOp::EnsureLoopback {
             remote_host,
             remote_port,
@@ -30,9 +48,6 @@ pub fn handle(req: &WorkspaceRequest) -> DaemonMsg {
         WorkspaceOp::AddForward { rule } => {
             DaemonMsg::ForwardList(mgr.add_workspace_forward(ws, view, conn, rule))
         }
-        WorkspaceOp::RemoveForward { forward_id } => {
-            DaemonMsg::ForwardList(mgr.remove_workspace_forward(ws, view, *forward_id))
-        }
         WorkspaceOp::SetForwardEnabled {
             forward_id,
             enabled,
@@ -41,10 +56,6 @@ pub fn handle(req: &WorkspaceRequest) -> DaemonMsg {
             Err(e) => DaemonMsg::Error(e),
         },
         WorkspaceOp::ListForwards => DaemonMsg::ForwardList(mgr.list_workspace_forwards(ws, view)),
-        WorkspaceOp::TeardownForwards => {
-            mgr.teardown_workspace_forwards(ws);
-            DaemonMsg::ForwardList(mgr.list_workspace_forwards(ws, view))
-        }
         WorkspaceOp::SftpList { path } => match SftpManager::global().list(&conn, path) {
             Ok(entries) => DaemonMsg::SftpEntries(entries),
             Err(e) => DaemonMsg::Error(e),
