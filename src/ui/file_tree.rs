@@ -5267,10 +5267,22 @@ mod asked_of_a_machine_gpui_tests {
             }
         }
 
+        /// In the window that these tests are about. `update_in` takes the one
+        /// that drew the app last, which can be the settings window, and that
+        /// one gone.
+        fn update<R>(
+            &mut self,
+            change: impl FnOnce(&mut Tty7App, &mut Window, &mut Context<Tty7App>) -> R,
+        ) -> R {
+            let app = self.app.clone();
+            self.vcx
+                .update(|window, cx| app.update(cx, |app, cx| change(app, window, cx)))
+        }
+
         /// What a workspace asked for on a machine that was not connected does
         /// once it is, whatever has come up in the window meanwhile.
         fn go_away(&mut self) {
-            self.app.update_in(&mut self.vcx, |app, window, cx| {
+            self.update(|app, window, cx| {
                 let home = PathBuf::from("/tmp");
                 app.enter_new_remote_workspace(away(), home, None, window, cx);
                 assert_eq!(app.spawn_host(cx), away().host_id());
@@ -5280,16 +5292,12 @@ mod asked_of_a_machine_gpui_tests {
 
         fn delete_note(&mut self) {
             let note = self.root.join("note.txt");
-            self.app.update_in(&mut self.vcx, |app, window, cx| {
-                app.file_tree_delete(note, false, window, cx);
-            });
+            self.update(|app, window, cx| app.file_tree_delete(note, false, window, cx));
         }
 
         fn drop_note(&mut self, from: &Path) {
             let (sources, root) = (vec![from.join("note.txt")], self.root.clone());
-            self.app.update_in(&mut self.vcx, |app, window, cx| {
-                app.file_tree_drop_paths(sources, root, window, cx);
-            });
+            self.update(|app, window, cx| app.file_tree_drop_paths(sources, root, window, cx));
             self.until("it asks", |two| two.vcx.has_pending_prompt());
         }
 
@@ -5401,7 +5409,7 @@ mod asked_of_a_machine_gpui_tests {
                 L10nKey::Delete => two.delete_note(),
                 _ => two.drop_note(from.path()),
             }
-            two.app.update_in(&mut two.vcx, |app, window, cx| {
+            two.update(|app, window, cx| {
                 app.settings_window = None;
                 app.open_settings_window_then(window, cx, None)
             });
@@ -5421,7 +5429,7 @@ mod asked_of_a_machine_gpui_tests {
         let _serial = serial();
         let mut two = Two::new(cx, "asked-name");
         let note = two.root.join("note.txt");
-        two.app.update_in(&mut two.vcx, |app, window, cx| {
+        two.update(|app, window, cx| {
             app.file_tree_begin_edit(TreeEditKind::Rename, &note, false, window, cx);
         });
         two.vcx.run_until_parked();
