@@ -48,7 +48,9 @@ Mirrors the serde model in `src/terminal/signature.rs` one-to-one:
 - option: `{ names[], description, args[], required, repeatable, hidden }`
 - arg: `{ name, description, optional, variadic, template[], suggestions[], generators[] }`
 - suggestion: `{ names[], description }`
-- generator: `{ script[] }`  (static shell command only; `postProcess` dropped)
+- generator: `{ script[] }`  (static command only; `postProcess` dropped). One
+  element is a line for the shell; several are a program and its arguments,
+  which no shell reads
 
 ## Scope & rollout
 

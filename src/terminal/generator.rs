@@ -21,13 +21,35 @@ pub struct Parsed {
     pub description: Option<String>,
 }
 
-pub fn run(script: &str, cwd: &Path) -> Vec<Parsed> {
+/// What `script` has to offer in `cwd`. It is an argument list, as the spec
+/// has it, or a line for the shell if there is only the one element.
+pub fn run(script: &[String], cwd: &Path) -> Vec<Parsed> {
     if let Some(hit) = cache_get(script, cwd) {
         return hit;
     }
     let out = run_uncached(script, cwd);
     cache_put(script, cwd, &out);
     out
+}
+
+/// Whether [`run`] is worth calling: not for a script in [`NOT_RUN`].
+pub fn is_run(script: &[String]) -> bool {
+    !script.is_empty() && !NOT_RUN.contains(&script.join(" ").as_str())
+}
+
+/// What the shell is given to run `script`. A program and its arguments go
+/// through it as they are: put together to one line, `{{ json . }}` would come
+/// out as four arguments, and of a `bash -c` only the first word would be the
+/// script. With `command` it is the program that runs, and not a function of
+/// that name out of the environment.
+fn shell_args(script: &[String]) -> Vec<&str> {
+    match script {
+        [line] => vec!["-c", line],
+        _ => ["-c", "command \"$@\"", "sh"]
+            .into_iter()
+            .chain(script.iter().map(String::as_str))
+            .collect(),
+    }
 }
 
 #[cfg(unix)]
@@ -50,9 +72,10 @@ impl Drop for Reaped {
 
 /// The POSIX shell that runs generator scripts on Windows, if there is one.
 ///
-/// Generators are POSIX shell one-liners lifted from the Fig specs, so running
-/// one takes a POSIX shell. Windows ships none; Git for Windows puts `bash.exe`
-/// on PATH and covers most developers who would have a spec installed at all.
+/// Many generators are POSIX shell one-liners lifted from the Fig specs, and
+/// the others start through the shell too, so running one takes a POSIX shell.
+/// Windows ships none; Git for Windows puts `bash.exe` on PATH and covers most
+/// developers who would have a spec installed at all.
 ///
 /// Finding nothing has always meant no candidates, but it used to mean that in
 /// silence — and a completion menu whose generator produced nothing looks
@@ -83,12 +106,12 @@ fn posix_shell() -> Option<&'static Path> {
 }
 
 #[cfg(not(unix))]
-fn run_uncached(script: &str, cwd: &Path) -> Vec<Parsed> {
+fn run_uncached(script: &[String], cwd: &Path) -> Vec<Parsed> {
     let Some(shell) = posix_shell() else {
         return Vec::new();
     };
     let mut cmd = Command::new(shell);
-    cmd.arg("-c").arg(script).current_dir(cwd);
+    cmd.args(shell_args(script)).current_dir(cwd);
     // `output_within` kills the child at the deadline the way the unix path's
     // `killpg` does, minus the process group — Windows has no equivalent, so a
     // generator that forks leaves its children to the OS.
@@ -114,11 +137,10 @@ fn run_uncached(script: &str, cwd: &Path) -> Vec<Parsed> {
 }
 
 #[cfg(unix)]
-fn run_uncached(script: &str, cwd: &Path) -> Vec<Parsed> {
+fn run_uncached(script: &[String], cwd: &Path) -> Vec<Parsed> {
     use std::os::unix::process::CommandExt;
     let child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
+        .args(shell_args(script))
         .current_dir(cwd)
         .process_group(0)
         .stdin(Stdio::null())
@@ -160,7 +182,6 @@ fn run_uncached(script: &str, cwd: &Path) -> Vec<Parsed> {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if start.elapsed() >= TIMEOUT {
-                    child.kill_group();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -168,6 +189,9 @@ fn run_uncached(script: &str, cwd: &Path) -> Vec<Parsed> {
             Err(_) => break None,
         }
     };
+    // What is still running has the pipe, if it was left behind by a program
+    // that is done: the reader would wait for that.
+    child.kill_group();
     let buf = reader.join().unwrap_or_default();
 
     match status {
@@ -183,8 +207,8 @@ fn run_uncached(script: &str, cwd: &Path) -> Vec<Parsed> {
     }
 }
 
-pub fn parse(script: &str, stdout: &str) -> Vec<Parsed> {
-    match registry(script) {
+fn parse(script: &[String], stdout: &str) -> Vec<Parsed> {
+    match registry(&script.join(" ")) {
         Some(parser) => parser(stdout),
         None => default_parse(stdout),
     }
@@ -204,6 +228,7 @@ fn default_parse(stdout: &str) -> Vec<Parsed> {
 
 type Parser = fn(&str) -> Vec<Parsed>;
 
+/// By the script's elements with a space between them.
 #[rustfmt::skip]
 const REGISTRY: &[(&str, Parser)] = &[
     ("awk '/^[|#@]/{next}{n=split($1,a,\",\");for(i=1;i<=n;i++){h=a[i];sub(/^\\[/,\"\",h);sub(/\\]:[0-9]+$/,\"\",h);sub(/\\]$/,\"\",h);print h}}' ~/.ssh/known_hosts 2>/dev/null | sort -u", parse_ssh_host),
@@ -223,9 +248,6 @@ const REGISTRY: &[(&str, Parser)] = &[
 
     ("bash -c until [[ -f package.json ]] || [[ $PWD = '/' ]]; do cd ..; done; cat package.json", parse_package_scripts),
     ("bash -c until [[ ( -f turbo.json || $PWD = '/' ) ]]; do cd ..; done; cat turbo.json", parse_turbo_tasks),
-    ("yarn list --depth=0 --json", parse_suppress),
-    ("yarn config list", parse_suppress),
-    ("pnpm ls", parse_suppress),
 
     ("cargo metadata --format-version 1 --no-deps", parse_cargo_packages),
     ("cargo metadata --format-version 1", parse_cargo_packages),
@@ -233,7 +255,6 @@ const REGISTRY: &[(&str, Parser)] = &[
 
     ("rustup toolchain list", parse_rustup_toolchain),
     ("rustup target list", parse_rustup_target),
-    ("bash -c if command -v gh > /dev/null; then       gh api -H \"Accept: application/vnd.github+json\" /repos/rust-lang/rust/releases;     else       curl -sfL -H \"Accept: application/vnd.github+json\" https://api.github.com/repos/rust-lang/rust/releases;     fi", parse_suppress),
 
     ("gh alias list", parse_colon_kv),
     ("gh pr list --json=number,title,headRefName,state", parse_gh_pr),
@@ -277,8 +298,28 @@ const REGISTRY: &[(&str, Parser)] = &[
     ("pip list", parse_pip),
     ("conda list", parse_conda_pkg),
     ("conda env list", parse_conda_env),
-    ("conda config --show", parse_suppress),
     ("terraform workspace list", parse_terraform_workspace),
+
+    ("bash -c bat --color unknow  2>&1 >/dev/null | grep possible", parse_possible_values),
+    ("bash -c bat --decorations unknow 2>&1 >/dev/null | grep possible", parse_possible_values),
+    ("bash -c bat --italic-text unknow 2>&1 >/dev/null | grep possible", parse_possible_values),
+    ("bash -c bat --paging unknow  2>&1 >/dev/null | grep possible", parse_possible_values),
+    ("bash -c bat --wrap unknow 2>&1 >/dev/null | grep possible", parse_possible_values),
+    ("bash -c command find ~/.deno/bin -maxdepth 1 -perm -111 -type f", parse_last_name),
+    ("bash -c ls -d tools/generators/*/", parse_last_name),
+];
+
+/// Scripts that are not run, by the same key. The output of most is nothing
+/// tty7 can make candidates of. The last one asks `yarn` for a directory, and
+/// in a repository that brings its own yarn, that is the one that runs.
+#[rustfmt::skip]
+const NOT_RUN: &[&str] = &[
+    "yarn list --depth=0 --json",
+    "yarn config list",
+    "pnpm ls",
+    "conda config --show",
+    "bash -c if command -v gh > /dev/null; then       gh api -H \"Accept: application/vnd.github+json\" /repos/rust-lang/rust/releases;     else       curl -sfL -H \"Accept: application/vnd.github+json\" https://api.github.com/repos/rust-lang/rust/releases;     fi",
+    "bash -c { ls node_modules ; ls $(npm root -g) ; ls $(yarn global dir)/node_modules/ ; } | cat",
 ];
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -789,20 +830,48 @@ fn parse_terraform_workspace(stdout: &str) -> Vec<Parsed> {
         .collect()
 }
 
-fn parse_suppress(_stdout: &str) -> Vec<Parsed> {
-    Vec::new()
+/// The complaint of a Rust program about a value it does not take:
+/// `[possible values: auto, never, always]`.
+fn parse_possible_values(stdout: &str) -> Vec<Parsed> {
+    let Some((_, rest)) = stdout.split_once("[possible values:") else {
+        return Vec::new();
+    };
+    let values = rest.split(']').next().unwrap_or_default();
+    values
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Parsed {
+            text: value.to_string(),
+            description: None,
+        })
+        .collect()
 }
 
-type Cache = Mutex<HashMap<(String, PathBuf), (Instant, Vec<Parsed>)>>;
+/// Paths to things that the command knows by their last name.
+fn parse_last_name(stdout: &str) -> Vec<Parsed> {
+    default_parse(stdout)
+        .into_iter()
+        .filter_map(|p| {
+            let name = p.text.trim_end_matches('/').rsplit('/').next()?;
+            Some(Parsed {
+                text: name.to_string(),
+                description: None,
+            })
+        })
+        .collect()
+}
+
+type Cache = Mutex<HashMap<(Vec<String>, PathBuf), (Instant, Vec<Parsed>)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_get(script: &str, cwd: &Path) -> Option<Vec<Parsed>> {
+fn cache_get(script: &[String], cwd: &Path) -> Option<Vec<Parsed>> {
     let mut map = cache().lock().unwrap();
-    let key = (script.to_string(), cwd.to_path_buf());
+    let key = (script.to_vec(), cwd.to_path_buf());
     match map.get(&key) {
         Some((at, results)) if at.elapsed() < CACHE_TTL => Some(results.clone()),
         Some(_) => {
@@ -813,9 +882,9 @@ fn cache_get(script: &str, cwd: &Path) -> Option<Vec<Parsed>> {
     }
 }
 
-fn cache_put(script: &str, cwd: &Path, results: &[Parsed]) {
+fn cache_put(script: &[String], cwd: &Path, results: &[Parsed]) {
     cache().lock().unwrap().insert(
-        (script.to_string(), cwd.to_path_buf()),
+        (script.to_vec(), cwd.to_path_buf()),
         (Instant::now(), results.to_vec()),
     );
 }
@@ -824,9 +893,13 @@ fn cache_put(script: &str, cwd: &Path, results: &[Parsed]) {
 mod tests {
     use super::*;
 
+    fn line(script: &str) -> [String; 1] {
+        [script.to_string()]
+    }
+
     #[test]
     fn default_parser_splits_lines_trims_and_skips_blanks() {
-        let out = parse("echo whatever", "alpha\nbeta  \n\n  gamma\n");
+        let out = parse(&line("echo whatever"), "alpha\nbeta  \n\n  gamma\n");
         let texts: Vec<&str> = out.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts, vec!["alpha", "beta", "  gamma"]);
         assert!(out.iter().all(|p| p.description.is_none()));
@@ -836,7 +909,7 @@ mod tests {
     fn git_branch_registry_strips_markers_and_drops_detached() {
         let stdout = "* main\n  feature/x\n+ wt-branch\n  (HEAD detached at abc123)\n";
         let out = parse(
-            "git --no-optional-locks branch --no-color --sort=-committerdate",
+            &line("git --no-optional-locks branch --no-color --sort=-committerdate"),
             stdout,
         );
         let texts: Vec<&str> = out.iter().map(|p| p.text.as_str()).collect();
@@ -851,7 +924,7 @@ mod tests {
     #[test]
     fn run_captures_stdout_lines() {
         let cwd = std::env::temp_dir();
-        let out = run("printf 'a\\nb\\n'", &cwd);
+        let out = run(&line("printf 'a\\nb\\n'"), &cwd);
         let texts: Vec<&str> = out.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts, vec!["a", "b"]);
     }
@@ -861,7 +934,7 @@ mod tests {
     fn run_times_out_and_kills_the_child() {
         let cwd = std::env::temp_dir();
         let start = Instant::now();
-        let out = run("sleep 5; true", &cwd);
+        let out = run(&line("sleep 5; true"), &cwd);
         assert!(out.is_empty());
         assert!(
             start.elapsed() < Duration::from_secs(3),
@@ -873,7 +946,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nonzero_exit_yields_no_results() {
-        let out = run("printf 'x\\n'; exit 1", &std::env::temp_dir());
+        let out = run(&line("printf 'x\\n'; exit 1"), &std::env::temp_dir());
         assert!(out.is_empty());
     }
 
@@ -931,12 +1004,12 @@ mod tests {
         );
 
         let synthetic: HashSet<&str> = SYNTHETIC_KEYS.iter().copied().collect();
-        for (key, _) in REGISTRY {
+        for key in keys() {
             if synthetic.contains(key) {
                 continue;
             }
             assert!(
-                corpus.contains(*key),
+                corpus.contains(key),
                 "registry key not found in corpus (orphaned parser?): {key:?}"
             );
         }
@@ -946,9 +1019,14 @@ mod tests {
     fn registry_has_no_duplicate_keys() {
         use std::collections::HashSet;
         let mut seen = HashSet::new();
-        for (k, _) in REGISTRY {
-            assert!(seen.insert(*k), "duplicate registry key: {k:?}");
+        for k in keys() {
+            assert!(seen.insert(k), "duplicate registry key: {k:?}");
         }
+    }
+
+    fn keys() -> impl Iterator<Item = &'static str> {
+        let parsed = REGISTRY.iter().map(|(key, _)| *key);
+        parsed.chain(NOT_RUN.iter().copied())
     }
 
     fn pairs(v: &[Parsed]) -> Vec<(&str, Option<&str>)> {
@@ -1234,9 +1312,292 @@ mod tests {
             vec![("default", None), ("prod", None), ("staging", None)]
         );
     }
+}
+
+/// Scripts as the specs have them, run for real.
+#[cfg(all(test, unix))]
+mod spec_tests {
+    use super::*;
+    use crate::terminal::completion::complete;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn offered(line: &str, cwd: &Path) -> Vec<Parsed> {
+        let cursor = line.chars().count();
+        complete(line, cursor, Some(cwd), Some("bash"))
+            .map(|c| c.pending)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|pending| run(&pending.script, cwd))
+            .collect()
+    }
+
+    /// Programs that write down the arguments they get, found before all
+    /// others by what this process runs.
+    struct Fakes(tempfile::TempDir);
+
+    impl Fakes {
+        fn new(programs: &[&str], says: &str) -> Self {
+            let fakes = Self(tempfile::tempdir().unwrap());
+            for program in programs {
+                let path = fakes.0.path().join(program);
+                let script = format!("#!/bin/sh\nprintf '%s\\0' \"$@\" >\"$0.got\"\n{says}\n");
+                std::fs::write(&path, script).unwrap();
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+                // The first run of a new program can take macOS longer than a
+                // generator has.
+                Command::new(&path).output().unwrap();
+                assert!(fakes.got(program).is_some());
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::split_paths(&path).collect::<Vec<_>>();
+            let path = std::iter::once(fakes.0.path().to_path_buf()).chain(path);
+            // SAFETY: each test has a process of its own, and no other thread
+            // of this one looks at the environment yet.
+            unsafe { std::env::set_var("PATH", std::env::join_paths(path).unwrap()) };
+            fakes
+        }
+
+        /// What `program` was given, if it was run since this was last asked.
+        fn got(&self, program: &str) -> Option<Vec<String>> {
+            let path = self.0.path().join(format!("{program}.got"));
+            let got = std::fs::read_to_string(&path).ok()?;
+            std::fs::remove_file(&path).unwrap();
+            let got = got.strip_suffix('\0').unwrap_or_default();
+            Some(got.split('\0').map(str::to_string).collect())
+        }
+    }
 
     #[test]
-    fn suppress_returns_nothing() {
-        assert!(parse_suppress("anything\nat all\n").is_empty());
+    fn npm_run_offers_the_scripts_of_the_package() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("package.json"),
+            r#"{"name": "x", "scripts": {"build": "tsc -p .", "test:unit": "jest"}}"#,
+        )
+        .unwrap();
+        let below = package.path().join("src/ui");
+        std::fs::create_dir_all(&below).unwrap();
+        for manager in ["npm", "yarn", "pnpm", "bun"] {
+            for cwd in [package.path(), &below] {
+                let mut offered = offered(&format!("{manager} run "), cwd);
+                offered.sort_by(|a, b| a.text.cmp(&b.text));
+                offered.dedup();
+                let offered = offered
+                    .iter()
+                    .map(|p| (p.text.as_str(), p.description.as_deref()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    offered,
+                    [("build", Some("tsc -p .")), ("test:unit", Some("jest"))],
+                    "{manager} in {}",
+                    cwd.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn docker_gets_the_format_in_one_piece() {
+        let fakes = Fakes::new(&["docker"], r#"echo '{"Names":"web","Image":"nginx"}'"#);
+        let cwd = tempfile::tempdir().unwrap();
+        let offered = offered("docker rm ", cwd.path());
+        assert_eq!(
+            fakes.got("docker").as_deref(),
+            Some(
+                ["ps", "-a", "--format", "{{ json . }}"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
+        let web = Parsed {
+            text: "web".into(),
+            description: Some("nginx".into()),
+        };
+        assert_eq!(offered, [web]);
+    }
+
+    /// This one is a line for the shell: its spec has quotes around the query.
+    #[test]
+    fn gh_gets_its_query_without_the_quotes() {
+        let fakes = Fakes::new(&["gh"], r#"echo '{"nameWithOwner":"o/r"}'"#);
+        let cwd = tempfile::tempdir().unwrap();
+        assert_eq!(texts(offered("gh repo clone ", cwd.path())), ["o/r"]);
+        let got = fakes.got("gh").unwrap();
+        assert_eq!(got[..4], ["api", "graphql", "--paginate", "-f"]);
+        assert!(got[4].starts_with("query=query($endCursor: String) { viewer {"));
+        assert!(got[4].ends_with("}}}}"), "{}", got[4]);
+        assert_eq!(got[5..], ["--jq", ".data.viewer.repositories.nodes[]"]);
+    }
+
+    #[test]
+    fn what_is_not_a_list_of_names_is_read_for_them() {
+        let _fakes = Fakes::new(
+            &["bat"],
+            "echo \"error: '$2' isn't a valid value for '$1 <when>'\n\\
+             \t[possible values: auto, never, always]\" >&2; exit 1",
+        );
+        let cwd = tempfile::tempdir().unwrap();
+        for option in ["color", "decorations", "italic-text", "paging", "wrap"] {
+            let line = format!("bat --{option} ");
+            let values = texts(offered(&line, cwd.path()));
+            assert_eq!(values, ["auto", "never", "always"], "{line}");
+        }
+        for name in ["app", "my-lib"] {
+            std::fs::create_dir_all(cwd.path().join("tools/generators").join(name)).unwrap();
+        }
+        let names = texts(offered("nx workspace-generator ", cwd.path()));
+        assert_eq!(names, ["app", "my-lib"]);
+    }
+
+    /// Every script of the specs that ship, once each.
+    fn corpus() -> Vec<Vec<String>> {
+        fn collect(v: &Value, out: &mut std::collections::BTreeSet<Vec<String>>) {
+            if let Some(script) = v.get("script") {
+                out.insert(serde_json::from_value(script.clone()).expect("a list of strings"));
+            }
+            match v {
+                Value::Object(map) => map.values().for_each(|v| collect(v, out)),
+                Value::Array(list) => list.iter().for_each(|v| collect(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = Default::default();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/completions");
+        for spec in std::fs::read_dir(dir).unwrap() {
+            let spec = std::fs::read(spec.unwrap().path()).unwrap();
+            collect(&serde_json::from_slice(&spec).unwrap(), &mut out);
+        }
+        assert!(out.len() > 100, "only {} scripts", out.len());
+        out.into_iter().collect()
+    }
+
+    /// The program of a script, and what it is to get.
+    fn program(script: &[String]) -> Option<(&str, &[String])> {
+        match script {
+            [_line] => None,
+            [command, program, args @ ..] if command == "command" => Some((program, args)),
+            [program, args @ ..] => Some((program, args)),
+            [] => None,
+        }
+    }
+
+    #[test]
+    fn every_program_gets_the_arguments_its_spec_has() {
+        let corpus = corpus();
+        let programs = corpus.iter().filter_map(|s| program(s)).map(|(p, _)| p);
+        let programs = programs.collect::<std::collections::BTreeSet<_>>();
+        let fakes = Fakes::new(&programs.into_iter().collect::<Vec<_>>(), "");
+        let cwd = tempfile::tempdir().unwrap();
+        // For the arguments that a shell would take for a pattern.
+        std::fs::write(cwd.path().join(".hidden"), b"").unwrap();
+        for script in corpus.iter().filter(|script| is_run(script)) {
+            let Some((program, args)) = program(script) else {
+                continue;
+            };
+            // Not a test of how fast this machine is just now.
+            let got = (0..5).find_map(|_| {
+                run_uncached(script, cwd.path());
+                fakes.got(program)
+            });
+            assert_eq!(got.as_deref(), Some(args), "{script:?}");
+        }
+    }
+
+    /// The other half of that: in a spec, too, only what goes to a shell is
+    /// written for one.
+    #[test]
+    fn a_script_is_written_for_what_reads_it() {
+        for script in corpus() {
+            let shell_line = match program(&script) {
+                None => script.last(),
+                Some(("bash" | "sh", args)) => {
+                    assert_eq!((args.len(), args[0].as_str()), (2, "-c"), "{script:?}");
+                    args.last()
+                }
+                Some((_, args)) => {
+                    let for_a_shell = ['\'', '"', '`', '$', '~', '|', '&', ';', '<', '>'];
+                    assert!(
+                        !args.iter().any(|arg| arg.contains(for_a_shell)),
+                        "no shell reads this: {script:?}"
+                    );
+                    continue;
+                }
+            };
+            let read = Command::new("bash")
+                .args(["-n", "-c", shell_line.unwrap()])
+                .status()
+                .unwrap();
+            assert!(read.success(), "no shell can read this: {script:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_is_not_run_is_not_pending() {
+        let cwd = tempfile::tempdir().unwrap();
+        // Nor is it a reason to offer the files.
+        std::fs::write(cwd.path().join("notes.md"), b"").unwrap();
+        for line in [
+            "yarn why ",
+            "yarn config get ",
+            "pnpm patch ",
+            "conda config --describe ",
+            "rustup toolchain install ",
+            "eslint --plugin ",
+        ] {
+            let cursor = line.chars().count();
+            let found = complete(line, cursor, Some(cwd.path()), Some("bash"));
+            assert!(found.is_none(), "{line}: {found:?}");
+        }
+    }
+
+    fn script<const N: usize>(elements: [&str; N]) -> [String; N] {
+        elements.map(String::from)
+    }
+
+    fn texts(found: Vec<Parsed>) -> Vec<String> {
+        found.into_iter().map(|p| p.text).collect()
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_its_own_arguments_and_directory() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let one = script(["printf", "%s\n", "a b"]);
+        let two = script(["printf", "%s\n", "a", "b"]);
+        assert_eq!(one.join(" "), two.join(" "));
+        assert_eq!(texts(run(&one, here.path())), ["a b"]);
+        assert_eq!(texts(run(&two, here.path())), ["a", "b"]);
+
+        let list = script(["ls", "-1"]);
+        std::fs::write(here.path().join("here"), b"").unwrap();
+        std::fs::write(there.path().join("there"), b"").unwrap();
+        assert_eq!(texts(run(&list, here.path())), ["here"]);
+        assert_eq!(texts(run(&list, there.path())), ["there"]);
+    }
+
+    /// All that a script starts is over when it is, on time or not: the pipe
+    /// would keep the thread that reads it for as long as one is left.
+    #[test]
+    fn nothing_a_script_started_outlives_it() {
+        let cwd = std::env::temp_dir();
+        for (body, says) in [
+            ("sleep 30; true", vec![]),
+            ("sleep 30 | cat; true", vec![]),
+            ("sleep 30 & echo done", vec!["done"]),
+        ] {
+            let start = Instant::now();
+            let found = run(&script(["bash", "-c", body]), &cwd);
+            assert_eq!(texts(found), says, "{body}");
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(15), "{body} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_program_reads_nothing_from_the_terminal() {
+        let found = run(
+            &script(["bash", "-c", "cat; echo end"]),
+            &std::env::temp_dir(),
+        );
+        assert_eq!(texts(found), ["end"]);
     }
 }
