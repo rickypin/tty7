@@ -2266,6 +2266,9 @@ impl Tty7App {
     /// `capture_key_down` in `render`, which calls the close off for a repeat,
     /// and closes on the next tick if nothing did. A dispatch with no key
     /// behind it — the menu item — has nothing to call it off and closes.
+    ///
+    /// On X11 gpui does not say that a key is held, so there a held one goes on
+    /// to close the window.
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_close_active_if_focused(window, cx) {
             return;
