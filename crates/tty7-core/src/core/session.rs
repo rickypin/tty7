@@ -484,22 +484,7 @@ pub struct WindowViews {
 
 impl WindowViews {
     pub fn load() -> Option<Self> {
-        let path = Self::path()?;
-        let text = std::fs::read_to_string(&path).ok()?;
-        match serde_json::from_str(crate::core::config::strip_bom(&text)) {
-            Ok(loaded) => Some(loaded),
-            Err(e) => {
-                // The next `save` overwrites this file wholesale, so ignoring a
-                // corrupt one quietly discards whatever it held. Keep a copy
-                // aside first, the way `load_machine` does.
-                log::warn!(
-                    "failed to parse views at {}: {e}; quarantining it",
-                    path.display()
-                );
-                crate::core::config::quarantine(&path);
-                None
-            }
-        }
+        crate::core::config::load_state(&Self::path()?).ok()?
     }
 
     pub fn get(&self, id: WorkspaceId) -> Option<&WindowView> {
@@ -873,6 +858,48 @@ mod tests {
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&aside).ok();
+    }
+
+    /// What cannot be read is no more to be overwritten unseen than what cannot
+    /// be parsed, and one bad read does not stop the saving.
+    #[test]
+    fn a_views_file_that_cannot_be_read_is_kept_aside_too() {
+        let _file = lock_session_file();
+        let dir = pin_config_dir();
+        let path = dir.join("views.json");
+        let aside = dir.join("views.json.corrupt");
+        std::fs::remove_file(&aside).ok();
+        let not_text = b"{\"views\":[]} \xff";
+        std::fs::write(&path, not_text).unwrap();
+
+        assert!(WindowViews::load().is_none());
+        WindowViews::default().save();
+        assert!(WindowViews::load().is_some(), "saved again");
+        assert_eq!(std::fs::read(&aside).unwrap(), not_text);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            std::fs::remove_file(&aside).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            mode(&path, 0o000);
+            // Root reads it all the same.
+            if std::fs::read(&path).is_err() {
+                assert!(WindowViews::load().is_none());
+                WindowViews::default().save();
+                assert!(WindowViews::load().is_some(), "saved again");
+                mode(&aside, 0o600);
+                assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{}");
+            }
+        }
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&aside).ok();
+        assert!(WindowViews::load().is_none(), "no file");
+        assert!(!aside.exists(), "is nothing to keep");
     }
 
     #[test]

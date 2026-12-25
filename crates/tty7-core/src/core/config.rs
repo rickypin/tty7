@@ -1056,7 +1056,7 @@ impl Config {
                     "failed to parse config at {}: {e}; keeping it aside and using defaults",
                     path.display()
                 );
-                quarantine(path);
+                keep_copy(path);
                 let mut cfg = Config::default();
                 cfg.quarantined = true;
                 (cfg, LoadOutcome::Quarantined, None)
@@ -1090,7 +1090,7 @@ impl Config {
                     "failed to parse {}: {e}; keeping a copy, leaving it as it is",
                     path.display()
                 );
-                quarantine(path);
+                keep_copy(path);
                 self.servers_error = Some(e.to_string());
             }
         }
@@ -1459,9 +1459,76 @@ pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
+/// Reads one of tty7's own files, for a caller that changes what it says and
+/// writes it back whole. `None` if there is no file, or it makes no sense: a
+/// copy of that one is kept.
+///
+/// If the file is there and cannot be read, it is left as it is, since the
+/// next try may get it. A write before that sets it aside.
+pub fn load_state<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    state_from(path, std::fs::read(path))
+}
+
+/// [`load_state`], given what reading the file at `path` came to.
+pub fn state_from<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    read: std::io::Result<Vec<u8>>,
+) -> std::io::Result<Option<T>> {
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            unseen().remove(path);
+            return Ok(None);
+        }
+        Err(e) => {
+            log::warn!("failed to read {}: {e}; doing without it", path.display());
+            unseen().insert(path.to_path_buf());
+            return Err(e);
+        }
+    };
+    // The whole of it, since what serde has no use for it does not look at.
+    let text = std::str::from_utf8(&bytes).map_err(serde::de::Error::custom);
+    match text.and_then(|text| serde_json::from_str(strip_bom(text))) {
+        Ok(state) => {
+            unseen().remove(path);
+            Ok(Some(state))
+        }
+        Err(e) => {
+            log::warn!("failed to parse {}: {e}; quarantining it", path.display());
+            quarantine(path);
+            Ok(None)
+        }
+    }
+}
+
+/// The next write may replace what is at `path` even if nobody could read it:
+/// it is to be gone.
+pub fn keep_nothing_of(path: &Path) {
+    unseen().remove(path);
+}
+
+/// Files that hold something nobody has read and there is no copy of. A write
+/// sets such a file aside before it takes its place ([`put_in_place`]).
+///
+/// The lock also keeps two threads from setting files aside under one name.
+fn unseen() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    static UNSEEN: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+    UNSEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Sets a corrupt state file aside (copied, the original left in place) so the
 /// caller can fall back to defaults without silently destroying what was there.
 pub(crate) fn quarantine(path: &std::path::Path) {
+    if keep_copy(path) {
+        unseen().remove(path);
+    } else {
+        unseen().insert(path.to_path_buf());
+    }
+}
+
+/// Whether there is a copy now. For [`Config`], which does not write over a
+/// file it could not load, that is all there is to do.
+fn keep_copy(path: &std::path::Path) -> bool {
     // A broken file is read again and again — `Config::load` alone runs on
     // every pane spawn and every palette command — so this is reached over
     // and over for the same contents. A sibling already holding those bytes
@@ -1471,13 +1538,16 @@ pub(crate) fn quarantine(path: &std::path::Path) {
     if let Ok(bytes) = std::fs::read(path)
         && already_kept(path, &bytes)
     {
-        return;
+        return true;
     }
+    let _one_at_a_time = unseen();
     let aside = quarantine_path(path);
-    match std::fs::copy(path, &aside) {
+    let copied = std::fs::copy(path, &aside);
+    match &copied {
         Ok(_) => log::warn!("the previous contents were kept at {}", aside.display()),
         Err(e) => log::warn!("could not keep a copy at {}: {e}", aside.display()),
     }
+    copied.is_ok()
 }
 
 /// Whether an earlier quarantine of `path` already holds exactly `bytes`.
@@ -1488,10 +1558,14 @@ fn already_kept(path: &std::path::Path, bytes: &[u8]) -> bool {
 /// Like [`quarantine`], but moves the file out of the way — for files that
 /// cannot even be read, where copying would fail too.
 pub(crate) fn quarantine_by_rename(path: &std::path::Path) {
+    let mut unseen = unseen();
     let aside = quarantine_path(path);
     match std::fs::rename(path, &aside) {
         Ok(()) => log::warn!("the previous contents were moved to {}", aside.display()),
-        Err(e) => log::warn!("could not move the file to {}: {e}", aside.display()),
+        Err(e) => {
+            log::warn!("could not move the file to {}: {e}", aside.display());
+            unseen.insert(path.to_path_buf());
+        }
     }
 }
 
@@ -1555,7 +1629,7 @@ fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std
     // symlinked into a dotfiles repo would silently turn into a plain file and
     // stop syncing. Write next to (and rename over) the file it points at.
     let resolved = resolve_symlinks(path);
-    let path = resolved.as_path();
+    let (asked, path) = (path, resolved.as_path());
     let n = TEMP_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = temp_file_for(path, n);
     // One that is there already was left by a process that had this pid and
@@ -1586,12 +1660,47 @@ fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std
         }
         let _ = f.sync_all();
         drop(f);
-        std::fs::rename(&tmp, path)
+        put_in_place(&tmp, path, asked)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// Renames `tmp` to `target`, the file that `path` leads to. If that is one of
+/// the [`unseen`], it is set aside first: this late, so that a write that fails
+/// earlier leaves it where it is, and so that it has given the new file its
+/// mode. If it cannot be set aside, it stays and nothing is written.
+fn put_in_place(tmp: &Path, target: &Path, path: &Path) -> std::io::Result<()> {
+    let mut unseen = unseen();
+    if !unseen.contains(path) {
+        drop(unseen);
+        return std::fs::rename(tmp, target);
+    }
+    let aside = match std::fs::symlink_metadata(target) {
+        Ok(md) if md.is_file() => {
+            let aside = quarantine_path(target);
+            std::fs::rename(target, &aside).map_err(|e| {
+                let to = aside.display();
+                let said = format!("it could not be read before, nor be moved to {to} now: {e}");
+                std::io::Error::new(e.kind(), said)
+            })?;
+            log::warn!("the previous contents were moved to {}", aside.display());
+            Some(aside)
+        }
+        Ok(_) => return Err(std::io::Error::other("what is there is not a file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = std::fs::rename(tmp, target) {
+        if let Some(aside) = aside {
+            let _ = std::fs::rename(aside, target);
+        }
+        return Err(e);
+    }
+    unseen.remove(path);
+    Ok(())
 }
 
 /// Gives `f`, created 0600, the mode of the file it is about to replace.
@@ -1608,8 +1717,9 @@ fn take_access(f: &std::fs::File, replaced: &std::fs::Metadata) {
     if replaced.uid() != euid {
         let _ = std::os::unix::fs::fchown(f, Some(replaced.uid()), Some(replaced.gid()));
     }
-    // Without the set-id bits, which writing to a file takes away as well.
-    let mode = replaced.mode() & 0o777;
+    // Without the set-id bits, which writing to a file takes away as well, and
+    // so that whoever writes it can read it again.
+    let mode = (replaced.mode() & 0o777) | 0o400;
     let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
 }
 
@@ -3325,6 +3435,283 @@ mod tests {
     fn clear_quarantines(path: &std::path::Path) {
         for candidate in quarantine_candidates(path) {
             std::fs::remove_file(candidate).ok();
+        }
+    }
+
+    /// Runs `then` while the file at `path` is there and cannot be read.
+    /// Returns whether it was so: root reads everything.
+    fn while_unreadable(path: &Path, then: impl FnOnce()) -> bool {
+        #[cfg(unix)]
+        let before = mode(path);
+        #[cfg(unix)]
+        set_mode(path, 0);
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let mut alone = std::fs::OpenOptions::new();
+            alone.read(true).share_mode(0).open(path).unwrap()
+        };
+        let unreadable = std::fs::read(path).is_err();
+        if unreadable {
+            then();
+        }
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        set_mode(path, before);
+        unreadable
+    }
+
+    fn is_unseen(path: &Path) -> bool {
+        unseen().contains(path)
+    }
+
+    /// Takes every name that a copy could go under: the one that would be used
+    /// again with a directory, and the others with files.
+    fn leave_no_room_for_a_copy(path: &Path) {
+        for (n, name) in quarantine_candidates(path).enumerate() {
+            match n {
+                0 => std::fs::create_dir(name).unwrap(),
+                _ => std::fs::write(name, n.to_string()).unwrap(),
+            }
+        }
+    }
+
+    fn held(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// A read that fails once says nothing about the next one, which gets what
+    /// was there. After that there is nothing left to set aside.
+    #[test]
+    fn a_state_file_that_can_be_read_after_all_stays_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "[1]").unwrap();
+        let failed = while_unreadable(&path, || {
+            for _ in 0..2 {
+                assert!(load_state::<Vec<u8>>(&path).is_err());
+            }
+            assert!(is_unseen(&path));
+        });
+        if !failed {
+            return;
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(load_state(&path).unwrap(), Some(vec![1u8]));
+        write_atomic(&path, b"[2]").unwrap();
+        assert_eq!(held(&path), "[2]");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Nor if it is gone by then, and another one there later.
+        unseen().insert(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_state::<Vec<u8>>(&path).unwrap(), None);
+        assert!(!is_unseen(&path));
+    }
+
+    #[test]
+    fn a_state_file_that_cannot_be_read_is_set_aside_by_the_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let aside = dir.path().join("state.json.corrupt");
+        std::fs::write(&path, "[1]").unwrap();
+        let failed = while_unreadable(&path, || {
+            assert!(load_state::<Vec<u8>>(&path).is_err());
+            // Whoever has the file for itself alone does not let it be moved.
+            #[cfg(windows)]
+            assert!(write_atomic(&path, b"[2]").is_err());
+        });
+        if !failed {
+            return;
+        }
+        assert_eq!(held(&path), "[1]");
+        assert!(!aside.exists());
+        for new in ["[2]", "[3]"] {
+            write_atomic(&path, new.as_bytes()).unwrap();
+            assert_eq!(held(&path), new);
+        }
+        assert_eq!(held(&aside), "[1]");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// What is written is to be read at the next start, also in place of a file
+    /// that its owner may not read.
+    #[cfg(unix)]
+    #[test]
+    fn what_takes_the_place_of_an_unreadable_file_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "[1]").unwrap();
+        while_unreadable(&path, || {
+            assert!(load_state::<Vec<u8>>(&path).is_err());
+            write_atomic(&path, b"[2]").unwrap();
+            assert_eq!(load_state(&path).unwrap(), Some(vec![2u8]));
+        });
+    }
+
+    #[test]
+    fn a_state_file_there_is_no_room_for_a_copy_of_is_not_written_over() {
+        for by_rename in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.json");
+            std::fs::write(&path, "damaged").unwrap();
+            leave_no_room_for_a_copy(&path);
+            let there = || std::fs::read_dir(dir.path()).unwrap().count();
+            let before = there();
+
+            if by_rename {
+                quarantine_by_rename(&path);
+            } else {
+                assert_eq!(load_state::<Vec<u8>>(&path).unwrap(), None);
+            }
+            for write in [write_atomic, write_atomic_private] {
+                assert!(write(&path, b"[2]").is_err());
+                assert_eq!(held(&path), "damaged");
+                assert_eq!(there(), before, "no temporary file is left");
+            }
+
+            let room = quarantine_candidates(&path).last().unwrap();
+            std::fs::remove_file(&room).unwrap();
+            write_atomic(&path, b"[2]").unwrap();
+            assert_eq!((held(&path), held(&room)), ("[2]".into(), "damaged".into()));
+        }
+    }
+
+    #[test]
+    fn a_state_file_with_a_copy_is_replaced_without_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, b"[1] \xff").unwrap();
+        // As after a read that failed.
+        unseen().insert(path.clone());
+        for _ in 0..2 {
+            assert_eq!(load_state::<Vec<u8>>(&path).unwrap(), None);
+        }
+        assert!(!is_unseen(&path));
+        write_atomic(&path, "\u{FEFF}[2]".as_bytes()).unwrap();
+        assert_eq!(load_state(&path).unwrap(), Some(vec![2u8]));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_state_file_is_text_also_in_what_this_version_does_not_know() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct State {
+            known: u8,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, r#"{"known":1,"later":"x"}"#).unwrap();
+        assert_eq!(load_state(&path).unwrap(), Some(State { known: 1 }));
+        let broken = b"{\"known\":1,\"later\":\"\xff\"}";
+        std::fs::write(&path, broken).unwrap();
+        assert_eq!(load_state::<State>(&path).unwrap(), None);
+        let aside = std::fs::read(dir.path().join("state.json.corrupt"));
+        assert_eq!(aside.unwrap(), broken);
+    }
+
+    /// Until there is something to put in its place, an unseen file is where
+    /// the next start looks for it.
+    #[test]
+    fn a_write_that_fails_leaves_an_unseen_file_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "unseen").unwrap();
+        unseen().insert(path.clone());
+
+        // Nothing can be written: every name for the temporary file is taken.
+        // Other tests of this process may write meanwhile.
+        let next = TEMP_FILES.load(std::sync::atomic::Ordering::Relaxed);
+        let taken: Vec<_> = (next..next + 100)
+            .map(|n| temp_file_for(&path, n))
+            .collect();
+        for tmp in &taken {
+            std::fs::create_dir(tmp).unwrap();
+        }
+        assert!(write_atomic(&path, b"new").is_err());
+        for tmp in &taken {
+            std::fs::remove_dir(tmp).unwrap();
+        }
+        // It is written, but cannot be put there.
+        let never_written = temp_file_for(&path, next);
+        assert!(put_in_place(&never_written, &path, &path).is_err());
+
+        assert_eq!(held(&path), "unseen");
+        assert!(is_unseen(&path));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_takes_the_place_of_an_unseen_file_is_as_private_and_as_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        let target = dir.path().join("dotfiles/state.json");
+        let link = dir.path().join("state.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for (kept, path) in [(0o600, &target), (0o640, &link)] {
+            std::fs::write(&target, format!("{kept:o}")).unwrap();
+            set_mode(&target, kept);
+            unseen().insert(path.clone());
+            write_atomic(path, b"new").unwrap();
+            assert_eq!(held(&target), "new");
+            assert_eq!(mode(&target), kept, "{kept:o} became {:o}", mode(&target));
+        }
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        let kept: Vec<_> = quarantine_candidates(&target).take(2).collect();
+        assert_eq!([held(&kept[0]), held(&kept[1])], ["600", "640"]);
+    }
+
+    #[test]
+    fn a_directory_in_the_place_of_a_state_file_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_state::<Vec<u8>>(&path).is_err());
+        assert!(write_atomic(&path, b"[2]").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Of writes at the same time only one sets the old file aside, and none
+    /// takes the new one for it.
+    #[test]
+    fn writes_at_the_same_time_keep_an_unseen_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let path = dir.path().join(format!("{round}.json"));
+            std::fs::write(&path, "unseen").unwrap();
+            unseen().insert(path.clone());
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        write_atomic(&path, b"new").unwrap();
+                    });
+                }
+            });
+            let kept: Vec<_> = quarantine_candidates(&path)
+                .filter(|name| name.exists())
+                .map(|name| held(&name))
+                .collect();
+            assert_eq!(kept, ["unseen"], "round {round}");
+            assert_eq!(held(&path), "new");
+        }
+    }
+
+    /// `config.json` is not written over while it is broken, so once it is put
+    /// right there is nothing to set aside.
+    #[test]
+    fn a_config_that_was_put_right_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        for broken in ["config.json", SERVERS_FILE] {
+            let path = dir.path().join(broken);
+            std::fs::write(&path, "{ not json").unwrap();
+            leave_no_room_for_a_copy(&path);
+            let _ = Config::load_from(&dir.path().join("config.json"));
+            assert!(!is_unseen(&path), "{broken}");
         }
     }
 

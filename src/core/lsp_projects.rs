@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::config::{config_path, write_atomic_private};
+use super::config::{config_path, keep_nothing_of, load_state, strip_bom, write_atomic_private};
 use super::path_spelling::local_spelling_buf;
 
 const FILE: &str = "lsp-projects.json";
@@ -63,7 +63,12 @@ pub fn record(project: &Path, answer: Answer) -> io::Result<()> {
 }
 
 pub fn forget_all() -> io::Result<()> {
-    write(&file()?, &Answers::default())
+    forget_in(&file()?)
+}
+
+fn forget_in(file: &Path) -> io::Result<()> {
+    keep_nothing_of(file);
+    write(file, &Answers::default())
 }
 
 fn file() -> io::Result<PathBuf> {
@@ -73,14 +78,19 @@ fn file() -> io::Result<PathBuf> {
 fn record_in(file: &Path, project: &Path, answer: Answer) -> io::Result<()> {
     let key = address(project)
         .ok_or_else(|| io::Error::other(format!("{} has no address", project.display())))?;
-    let mut answers = read(file);
+    // A file that cannot be read stays as it is. The user is told that the
+    // answer was not kept, and can give it again.
+    let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.display()));
+    let mut answers: Answers = load_state(file).map_err(failed)?.unwrap_or_default();
     answers.local.insert(key, answer);
     write(file, &answers)
 }
 
 fn read(file: &Path) -> Answers {
     let answers = match std::fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .map_err(io::Error::other)
+            .and_then(|text| Ok(serde_json::from_str(strip_bom(text))?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Answers::default(),
         Err(e) => Err(e),
     };
@@ -234,10 +244,58 @@ mod tests {
             assert_eq!(d.answer("a"), None, "{bad:?}");
             assert_eq!(d.answer("b"), None, "{bad:?}");
         }
-        // The next answer is kept all the same.
+        // The next answer is kept all the same, and so is what was there.
         record_in(&d.file, &d.root.join("b"), Allow).unwrap();
         assert_eq!(d.answer("b"), Some(Allow));
         assert_eq!(d.answer("a"), None);
+        let kept = std::fs::read_to_string(d.file.with_extension("json.corrupt"));
+        assert_eq!(kept.unwrap(), word);
+    }
+
+    /// What an answer is added to is what the questions went by.
+    #[test]
+    fn answers_after_a_byte_order_mark_count() {
+        let d = Disk::new(&["a", "b", "c"], &[("a", Allow), ("b", Deny)]);
+        let marked = format!("\u{FEFF}{}", std::fs::read_to_string(&d.file).unwrap());
+        std::fs::write(&d.file, marked).unwrap();
+        for _ in 0..2 {
+            assert_eq!([d.answer("a"), d.answer("b")], [Some(Allow), Some(Deny)]);
+            record_in(&d.file, &d.root.join("c"), Allow).unwrap();
+        }
+    }
+
+    /// It may be readable again in a moment, with a refusal in it.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_not_written_over_ones_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = Disk::new(&["a", "b", "c"], &[("a", Allow), ("b", Deny)]);
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&d.file, mode).unwrap()
+        };
+        mode(0o000);
+        if std::fs::read(&d.file).is_ok() {
+            return; // Root.
+        }
+        assert_eq!([d.answer("a"), d.answer("b")], [None, None]);
+        let refused = record_in(&d.file, &d.root.join("c"), Allow).unwrap_err();
+        assert!(refused.to_string().contains(FILE), "{refused}");
+
+        mode(0o600);
+        assert_eq!(d.answer("a"), Some(Allow));
+        assert_eq!(d.answer("b"), Some(Deny));
+        assert_eq!(d.answer("c"), None);
+        record_in(&d.file, &d.root.join("c"), Allow).unwrap();
+        assert_eq!(d.answer("b"), Some(Deny));
+        assert_eq!(d.answer("c"), Some(Allow));
+
+        // Forgetting them leaves no copy, read or not.
+        mode(0o000);
+        assert!(record_in(&d.file, &d.root.join("a"), Allow).is_err());
+        forget_in(&d.file).unwrap();
+        assert_eq!([d.answer("b"), d.answer("c")], [None, None]);
+        assert!(!d.file.with_extension("json.corrupt").exists());
     }
 
     #[cfg(unix)]

@@ -10,7 +10,7 @@
 //! own tabs never race each other over the file.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
@@ -88,19 +88,12 @@ fn load() -> Doc {
     if cfg!(test) {
         return Doc::default();
     }
-    let Some(path) = crate::core::config::config_path(FILE) else {
-        return Doc::default();
-    };
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::warn!(
-                "editor sessions: ignoring unreadable {}: {e}",
-                path.display()
-            );
-            Doc::default()
-        }),
-        Err(_) => Doc::default(),
-    }
+    crate::core::config::config_path(FILE).map_or_else(Doc::default, |path| load_from(&path))
+}
+
+fn load_from(path: &Path) -> Doc {
+    let doc = crate::core::config::state_from(path, std::fs::read(path));
+    doc.ok().flatten().unwrap_or_default()
 }
 
 /// What the tab had open, if anything was recorded for it.
@@ -225,6 +218,38 @@ mod tests {
             serde_json::from_str(r#"{"files": ["/a.rs"], "active": 0, "visible": true}"#).unwrap();
         assert_eq!(state.split, None);
         assert!(!serde_json::to_string(&state).unwrap().contains("split"));
+    }
+
+    #[test]
+    fn a_file_that_gives_nothing_is_kept_aside_for_the_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let aside = path.with_extension("json.corrupt");
+        assert!(load_from(&path).tabs.is_empty());
+        assert!(!aside.exists(), "no file is nothing to keep");
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(load_from(&path).tabs.is_empty());
+        crate::core::config::write_atomic(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ not json");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            std::fs::remove_file(&aside).unwrap();
+            std::fs::write(&path, "unseen").unwrap();
+            mode(&path, 0o000);
+            if std::fs::read(&path).is_ok() {
+                return; // Root.
+            }
+            assert!(load_from(&path).tabs.is_empty());
+            crate::core::config::write_atomic(&path, b"{}").unwrap();
+            mode(&aside, 0o600);
+            assert_eq!(std::fs::read_to_string(&aside).unwrap(), "unseen");
+        }
     }
 
     #[test]

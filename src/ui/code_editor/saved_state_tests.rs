@@ -25,14 +25,20 @@ const PATH: &str = "/disk/notes.txt";
 #[derive(Default)]
 struct OneFileHost {
     file: Mutex<(Vec<u8>, i64)>,
-    /// Something else writes this right after the next read.
+    /// Something else writes this right after the next read, or write.
     after_read: Mutex<Option<&'static [u8]>>,
-    /// A read has the bytes, and a write is about to change them, when they
-    /// stop here for a test that holds one of these.
+    after_write: Mutex<Option<&'static [u8]>>,
+    /// A read has the bytes, a write is about to change them, and one that has
+    /// is about to say so, when they stop here for a test that holds one of
+    /// these.
     reading: Mutex<()>,
     writing: Mutex<()>,
+    written: Mutex<()>,
     reads: AtomicUsize,
+    looks: AtomicUsize,
     gone: AtomicBool,
+    /// It says of no file when it was written.
+    timeless: AtomicBool,
 }
 
 impl OneFileHost {
@@ -57,6 +63,7 @@ impl OneFileHost {
     fn write(&self, bytes: &[u8]) {
         let mut file = self.file.lock().unwrap();
         *file = (bytes.to_vec(), file.1 + 1);
+        self.gone.store(false, Ordering::SeqCst);
     }
 
     fn meta(&self) -> Meta {
@@ -65,7 +72,7 @@ impl OneFileHost {
             is_dir: false,
             is_symlink: false,
             len: file.0.len() as u64,
-            mtime: Some(MTime {
+            mtime: (!self.timeless.load(Ordering::SeqCst)).then_some(MTime {
                 secs: file.1,
                 nanos: 0,
             }),
@@ -96,6 +103,7 @@ impl Host for OneFileHost {
     }
 
     fn stat(&self, p: &Path) -> io::Result<Meta> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
         self.has(p).map(|()| self.meta())
     }
 
@@ -137,7 +145,12 @@ impl Host for OneFileHost {
     fn write_file(&self, _: &Path, bytes: &[u8]) -> io::Result<Meta> {
         let _held = self.writing.lock().unwrap();
         self.write(bytes);
-        Ok(self.meta())
+        let meta = self.meta();
+        if let Some(after) = self.after_write.lock().unwrap().take() {
+            self.write(after);
+        }
+        let _held = self.written.lock().unwrap();
+        Ok(meta)
     }
 
     fn create_file_new(&self, _: &Path) -> io::Result<()> {
@@ -276,8 +289,12 @@ impl OpenOnDisk {
 
     /// A click on Reload in the banner.
     fn click_reload(&mut self) {
+        self.click("editor-conflict-reload");
+    }
+
+    fn click(&mut self, button: &'static str) {
         let _ = self.vcx.update(|window, cx| window.draw(cx));
-        let button = self.vcx.debug_bounds("editor-conflict-reload").unwrap();
+        let button = self.vcx.debug_bounds(button).unwrap();
         self.vcx
             .simulate_click(button.center(), gpui::Modifiers::none());
     }
@@ -515,8 +532,7 @@ fn an_edit_made_during_a_reload_stays(cx: &mut TestAppContext) {
     }
 }
 
-/// The file was gone, is back with other text, and Save on the banner that
-/// said it was gone is writing this buffer over that.
+/// The file has other text, and Overwrite is writing this buffer over that.
 #[gpui::test]
 fn a_reload_leaves_text_that_is_being_saved(cx: &mut TestAppContext) {
     let mut file = OpenOnDisk::holding(b"one\n", cx);
@@ -751,6 +767,174 @@ fn a_second_event_about_the_same_change_leaves_a_reload_alone(cx: &mut TestAppCo
     });
     file.wait(|app, _| app.buffer(id).unwrap().conflict.is_none());
     assert_eq!(file.text(), "two\n");
+}
+
+/// The banner says that the file is gone, and it is there again by the time of
+/// the save. Nobody has seen that one.
+#[gpui::test]
+fn a_save_of_a_deleted_file_asks_if_there_is_another_by_then(cx: &mut TestAppContext) {
+    for (button, timeless) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("button: {button}, timeless: {timeless}");
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        file.paste("mine ");
+        file.disk.timeless.store(timeless, Ordering::SeqCst);
+        let host = file.disk.id();
+        let mut save_once_gone = |meanwhile: &dyn Fn(&OneFileHost)| {
+            file.disk.gone.store(true, Ordering::SeqCst);
+            file.app.update_in(&mut file.vcx, |app, window, cx| {
+                let path = Path::new(PATH);
+                app.editor_apply_external_change(host, path, Observed::Missing, window, cx);
+            });
+            assert_eq!(file.conflict(), Some(DiskConflict::Deleted), "{case}");
+            meanwhile(&file.disk);
+            if button {
+                file.click("editor-deleted-save");
+                file.wait_for_save();
+            } else {
+                file.save();
+            }
+            (
+                file.disk.bytes(),
+                file.conflict(),
+                file.vcx.has_pending_prompt(),
+            )
+        };
+
+        let mine = b"mine one\n".to_vec();
+        assert_eq!(
+            save_once_gone(&|_| ()),
+            (mine.clone(), None, false),
+            "{case}"
+        );
+
+        let theirs = b"theirs\n".to_vec();
+        let (held, conflict, asks) = save_once_gone(&|disk| disk.write(b"theirs\n"));
+        assert_eq!((held, asks), (theirs.clone(), true), "{case}");
+        let seen = file.disk.meta().mtime;
+        assert_eq!(conflict, Some(DiskConflict::Changed(seen)), "{case}");
+        assert_eq!(file.text(), "mine one\n");
+
+        // Cancel settles nothing, so the next save asks as well.
+        file.vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+        file.vcx.run_until_parked();
+        file.save();
+        assert_eq!(file.disk.bytes(), theirs, "{case}");
+        assert!(file.vcx.has_pending_prompt(), "{case}");
+
+        file.vcx.simulate_prompt_answer(t(L10nKey::EditorOverwrite));
+        file.wait(|app, _| app.active_buffer().unwrap().conflict.is_none());
+        assert_eq!(file.disk.bytes(), mine, "{case}");
+        assert!(!file.dirty(), "{case}");
+    }
+}
+
+/// Keep mine is the answer to the question, so it is not asked again. That
+/// goes for a host that gives no times, too.
+#[gpui::test]
+fn a_save_after_keep_mine_does_not_ask(cx: &mut TestAppContext) {
+    for timeless in [false, true] {
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        file.paste("mine ");
+        file.disk.timeless.store(timeless, Ordering::SeqCst);
+        file.disk.gone.store(true, Ordering::SeqCst);
+        file.told_of_a_change();
+        file.wait(|app, _| app.active_buffer().unwrap().conflict.is_some());
+        file.disk.write(b"theirs\n");
+        file.save();
+        file.vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+        file.vcx.run_until_parked();
+
+        file.click("editor-conflict-keep");
+        assert_eq!(file.conflict(), None);
+        file.save();
+        assert!(!file.vcx.has_pending_prompt(), "timeless: {timeless}");
+        assert_eq!(file.disk.bytes(), b"mine one\n");
+    }
+}
+
+/// Text that nobody edited, whose file was deleted and is back with something
+/// else. The question is whether to put this text there, so it has to be there
+/// for the answer, whenever the watcher tells of the new file.
+#[gpui::test]
+fn the_text_stays_while_a_save_asks_about_the_file(cx: &mut TestAppContext) {
+    for during_the_save in [true, false] {
+        let mut file = OpenOnDisk::holding(b"one\n", cx);
+        file.disk.gone.store(true, Ordering::SeqCst);
+        file.told_of_a_change();
+        file.wait(|app, _| app.active_buffer().unwrap().conflict.is_some());
+        file.disk.write(b"theirs\n");
+
+        file.disk.looks.store(0, Ordering::SeqCst);
+        let (id, disk) = (file.id, file.disk.clone());
+        file.app.update_in(&mut file.vcx, |app, window, cx| {
+            app.editor_save_file(id, false, false, window, cx);
+            if during_the_save {
+                let seen = Observed::Present(disk.meta().mtime);
+                app.editor_apply_external_change(disk.id(), Path::new(PATH), seen, window, cx);
+            }
+        });
+        drop(disk);
+        file.wait_for_save();
+        if !during_the_save {
+            file.told_of_a_change();
+        }
+        file.settle();
+        // By the save, and for the event if that came after it.
+        let looks = 1 + usize::from(!during_the_save);
+        assert_eq!(file.disk.looks.load(Ordering::SeqCst), looks);
+        assert_eq!(file.text(), "one\n");
+        assert!(file.dirty(), "it is nowhere on disk");
+
+        file.vcx.simulate_prompt_answer(t(L10nKey::EditorOverwrite));
+        file.wait(|app, _| app.active_buffer().unwrap().conflict.is_none());
+        assert_eq!(file.disk.bytes(), b"one\n");
+        assert!(!file.dirty());
+    }
+}
+
+/// The same check on a real disk.
+#[test]
+fn a_file_said_to_be_gone_is_written_only_where_there_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    let host = tty7_core::host::local::LocalHost::new();
+    let save = |expect| write_checked(&*host, &path, b"mine", expect);
+    let held = || host.read_file(&path, MAX_FILE_BYTES).unwrap();
+    let gone = Some(Observed::Missing);
+
+    assert!(matches!(save(gone), SaveOutcome::Saved(_)));
+    assert_eq!(held(), b"mine");
+    let seen = host.write_file(&path, b"theirs").unwrap().mtime;
+    assert!(matches!(save(gone), SaveOutcome::Conflict(m) if m == seen));
+    assert_eq!(held(), b"theirs");
+    assert!(matches!(save(None), SaveOutcome::Saved(_)), "Overwrite");
+    assert_eq!(held(), b"mine");
+}
+
+/// Something else writes the file right after a save has, and that is heard of
+/// before the save is known to be over.
+#[gpui::test]
+fn a_change_heard_of_during_a_save_is_looked_at_after_it(cx: &mut TestAppContext) {
+    let mut file = OpenOnDisk::holding(b"one\n", cx);
+    file.paste("mine ");
+    let (id, disk) = (file.id, file.disk.clone());
+    *disk.after_write.lock().unwrap() = Some(b"theirs\n");
+    let written = disk.written.lock().unwrap();
+    file.app.update_in(&mut file.vcx, |app, window, cx| {
+        app.editor.watch_host = Some(disk.clone());
+        app.editor_save_file(id, false, false, window, cx);
+    });
+    file.wait(|_, _| disk.bytes() == b"theirs\n");
+    file.app.update_in(&mut file.vcx, |app, window, cx| {
+        let seen = Observed::Present(disk.meta().mtime);
+        app.editor_apply_external_change(disk.id(), Path::new(PATH), seen, window, cx);
+    });
+    assert_eq!(file.text(), "mine one\n");
+
+    drop(written);
+    file.wait(|app, cx| app.buffer(id).unwrap().input.read(cx).text() == "theirs\n");
+    assert!(!file.dirty());
+    assert_eq!(file.conflict(), None);
 }
 
 /// The Markdown preview hands the desktop the web links of the file and
