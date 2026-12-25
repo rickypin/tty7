@@ -82,6 +82,23 @@ pub fn safe_local_name(name: &str) -> bool {
     )
 }
 
+/// `path`, and then the numbered names to try when that one is taken. A dotfile
+/// keeps its leading dot and gets the number on the end, the way the OS numbers
+/// one.
+pub fn numbered_names(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let path = path.to_path_buf();
+    let part = |part: Option<&std::ffi::OsStr>| part.map(|p| p.to_string_lossy().to_string());
+    let stem = part(path.file_stem()).unwrap_or_default();
+    let ext = part(path.extension());
+    let numbered = path.clone();
+    std::iter::once(path).chain((2..1000u32).map(move |n| {
+        numbered.with_file_name(match &ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        })
+    }))
+}
+
 fn download_temp_path(lpath: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -195,8 +212,10 @@ struct Job {
     id: u64,
     pane_id: u64,
     kind: SftpTransferKind,
-    local: String,
+    local: Mutex<String>,
     remote: String,
+    /// Whether it stopped at something nobody agreed to replace.
+    taken: AtomicBool,
     cancel: tokio::sync::watch::Sender<bool>,
     progress: Mutex<JobProgress>,
     /// When the job was over and done with. One that was cancelled shows as
@@ -235,8 +254,9 @@ impl Job {
             id,
             pane_id: spec.pane_id,
             kind: spec.kind,
-            local: spec.local.to_string_lossy().to_string(),
+            local: Mutex::new(spec.local.to_string_lossy().to_string()),
             remote: spec.remote.clone(),
+            taken: AtomicBool::new(false),
             cancel: tokio::sync::watch::Sender::new(false),
             progress: Mutex::new(JobProgress::new()),
             done_at: Mutex::new(None),
@@ -300,6 +320,16 @@ impl Job {
         self.progress.lock().unwrap().add_bytes(n);
     }
 
+    fn set_local(&self, path: &Path) {
+        *self.local.lock().unwrap() = path.to_string_lossy().to_string();
+    }
+
+    /// Why the job ends, when that is something in the way that stays.
+    fn left_alone(&self, path: &str, what: &str) -> String {
+        self.taken.store(true, Ordering::SeqCst);
+        format!("{path} {what}, and was left as it is")
+    }
+
     fn show_stopped(&self, why: Stopped) {
         let mut progress = self.progress.lock().unwrap();
         let text = match why {
@@ -334,8 +364,9 @@ impl Job {
             bytes_done: p.bytes_done,
             bytes_total: p.bytes_total,
             error: p.error.clone(),
-            local: self.local.clone(),
+            local: self.local.lock().unwrap().clone(),
             remote: self.remote.clone(),
+            taken: p.state == SftpJobState::Error && self.taken.load(Ordering::SeqCst),
         }
     }
 
@@ -1220,7 +1251,19 @@ async fn download(sftp: Remote<'_>, spec: &SftpTransferSpec, job: &Job) -> Resul
         .unless_cancelled(sftp.metadata(spec.remote.clone()))
         .await?
         .map_err(|e| format!("{e}"))?;
-    let mut stack = vec![(spec.remote.clone(), spec.local.clone(), root_attrs)];
+    let mut local = spec.local.clone();
+    if spec.keep_existing && spec.recursive && root_attrs.is_dir() {
+        let not_made = |e: std::io::Error| format!("create local dir: {e}");
+        if let Some(parent) = local.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(not_made)?;
+        }
+        job.still_wanted()?;
+        local = at_a_free_name(&local, |path| std::fs::create_dir(path))
+            .await
+            .map_err(not_made)?;
+        job.set_local(&local);
+    }
+    let mut stack = vec![(spec.remote.clone(), local, root_attrs)];
     while let Some((rpath, lpath, attrs)) = stack.pop() {
         job.still_wanted()?;
         if attrs.is_dir() {
@@ -1254,19 +1297,59 @@ async fn download(sftp: Remote<'_>, spec: &SftpTransferSpec, job: &Job) -> Resul
                 stack.push((remote_join(&rpath, &name), lpath.join(&name), cattrs));
             }
         } else {
-            download_file(sftp, &rpath, &lpath, attrs.permissions, job).await?;
+            let keep = spec.keep_existing;
+            let at = download_file(sftp, &rpath, &lpath, attrs.permissions, keep, job).await?;
+            if rpath == spec.remote {
+                job.set_local(&at);
+            }
         }
     }
     Ok(())
 }
 
+/// Runs `make` on `path`, or on the first of its [`numbered_names`] that it does
+/// not find taken, and says which that was.
+async fn at_a_free_name(
+    path: &Path,
+    make: impl Fn(&Path) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<PathBuf> {
+    let mut names = numbered_names(path);
+    let taken = std::io::ErrorKind::AlreadyExists;
+    let made = tokio::task::spawn_blocking(move || {
+        names.find_map(|name| match make(&name) {
+            Err(e) if e.kind() == taken => None,
+            made => Some(made.map(|()| name)),
+        })
+    });
+    made.await?.unwrap_or_else(|| Err(taken.into()))
+}
+
+/// Moves a finished download to a name that nothing has. An empty file takes
+/// the name first, since a rename alone goes over what is there.
+fn move_to_new(temp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::File::create_new(path)?;
+    std::fs::rename(temp, path).inspect_err(|_| give_up_name(path))
+}
+
+/// Removes the empty file that took a name, unless something else is there by
+/// now.
+fn give_up_name(path: &Path) {
+    let there = std::fs::symlink_metadata(path);
+    if there.is_ok_and(|there| there.is_file() && there.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Downloads one file and says where it is: at `lpath`, or if `keep_existing`
+/// finds something there at the end, at a numbered name.
 async fn download_file(
     sftp: Remote<'_>,
     rpath: &str,
     lpath: &Path,
     mode: Option<u32>,
+    keep_existing: bool,
     job: &Job,
-) -> Result<(), Stopped> {
+) -> Result<PathBuf, Stopped> {
     job.set_current(rpath.to_string());
     if let Some(parent) = lpath.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
@@ -1307,12 +1390,25 @@ async fn download_file(
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(e);
     }
-    if let Err(e) = tokio::fs::rename(&temp, lpath).await {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(format!("rename into {}: {e}", lpath.display()).into());
+    let placed = match keep_existing {
+        true => {
+            let temp = temp.clone();
+            at_a_free_name(lpath, move |path| move_to_new(&temp, path)).await
+        }
+        false => tokio::fs::rename(&temp, lpath)
+            .await
+            .map(|()| lpath.to_path_buf()),
+    };
+    match placed {
+        Ok(at) => {
+            preserve_mode(&at, mode);
+            Ok(at)
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            Err(format!("rename into {}: {e}", lpath.display()).into())
+        }
     }
-    preserve_mode(lpath, mode);
-    Ok(())
 }
 
 async fn upload(transfer: &Transfer, spec: &SftpTransferSpec) -> Result<(), Stopped> {
@@ -1333,7 +1429,10 @@ async fn upload(transfer: &Transfer, spec: &SftpTransferSpec) -> Result<(), Stop
                     .to_string()
                     .into());
             }
-            job.unless_cancelled(make_dir(transfer.remote(), &rpath))
+            // What turns up inside a folder this made is merged with, and the
+            // files in there are looked at one by one.
+            let new = spec.keep_existing && rpath == spec.remote;
+            job.unless_cancelled(make_dir(transfer, &rpath, new))
                 .await??;
             let mut read_dir = tokio::fs::read_dir(&lpath)
                 .await
@@ -1355,20 +1454,30 @@ async fn upload(transfer: &Transfer, spec: &SftpTransferSpec) -> Result<(), Stop
                 stack.push((child.path(), remote_join(&rpath, &name), ftype.is_dir()));
             }
         } else {
-            upload_file(transfer, &lpath, &rpath).await?;
+            upload_file(transfer, &lpath, &rpath, spec.keep_existing).await?;
         }
     }
     Ok(())
 }
 
-async fn make_dir(sftp: Remote<'_>, rpath: &str) -> Result<(), String> {
+/// Makes a folder at `rpath`, or takes the one that is there unless it has to
+/// be `new`.
+async fn make_dir(transfer: &Transfer, rpath: &str, new: bool) -> Result<(), String> {
+    let sftp = transfer.remote();
     let Err(e) = sftp.create_dir(rpath.to_string()).await else {
         return Ok(());
     };
+    // Without an answer, a folder that is there may well be the one just made.
+    if new && !matches!(e, SftpError::Status(_)) {
+        return Err(format!("create {rpath}: {e}"));
+    }
     // Usually because there is one already, and then what is in the two is
     // merged. Not every server says what is there.
     match sftp.metadata(rpath.to_string()).await {
-        Ok(there) if matches!(type_bits(&there), 0 | 0o040000) => Ok(()),
+        Ok(there) if matches!(type_bits(&there), 0 | 0o040000) => match new {
+            true => Err(transfer.job.left_alone(rpath, ALREADY_THERE)),
+            false => Ok(()),
+        },
         Ok(_) => Err(format!(
             "{rpath} is not a folder on the server, and a folder cannot replace it"
         )),
@@ -1376,17 +1485,28 @@ async fn make_dir(sftp: Remote<'_>, rpath: &str) -> Result<(), String> {
     }
 }
 
+const ALREADY_THERE: &str = "is already on the server";
+const APPEARED: &str = "appeared during the upload";
+
 /// Uploads one file: under a temporary name beside the target, then renamed
-/// into place. A file already there is not touched before that rename. It
-/// keeps its permissions, the link it was reached through, and its owner as
-/// far as the server lets this login set one.
-async fn upload_file(transfer: &Transfer, lpath: &Path, rpath: &str) -> Result<(), Stopped> {
+/// into place. A file already there is not touched before that rename, and with
+/// `keep_existing` not at all. It keeps its permissions, the link it was reached
+/// through, and its owner as far as the server lets this login set one.
+async fn upload_file(
+    transfer: &Transfer,
+    lpath: &Path,
+    rpath: &str,
+    keep_existing: bool,
+) -> Result<(), Stopped> {
     let (sftp, job) = (transfer.remote(), &*transfer.job);
     job.set_current(rpath.to_string());
     let mut local = tokio::fs::File::open(lpath)
         .await
         .map_err(|e| format!("open {}: {e}", lpath.display()))?;
     let (target, replaced) = job.unless_cancelled(upload_target(sftp, rpath)).await??;
+    if keep_existing && replaced.is_some() {
+        return Err(job.left_alone(rpath, ALREADY_THERE).into());
+    }
     let temp = upload_temp_name(&target);
 
     let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
@@ -1410,7 +1530,13 @@ async fn upload_file(transfer: &Transfer, lpath: &Path, rpath: &str) -> Result<(
         }
     };
     let replaces = replaced.as_ref().map(|before| (target.as_str(), before));
-    let write = write_upload(sftp, &mut local, &mut remote, &temp, replaces, job);
+    let write = async {
+        write_upload(sftp, &mut local, &mut remote, &temp, replaces, job).await?;
+        match replaces {
+            Some(_) => Ok(()),
+            None => still_free(sftp, &target, job).await,
+        }
+    };
     let why = match job.unless_cancelled(write).await {
         Ok(Ok(())) if job.is_cancelled() => CANCELLED,
         Ok(Ok(())) => {
@@ -1850,6 +1976,15 @@ async fn discard(sftp: Remote<'_>, temp: &str) -> Result<bool, SftpError> {
     Err(refused)
 }
 
+/// Asked last thing before the rename in [`place_new_file`], since with some
+/// servers that goes over a file that is there.
+async fn still_free(sftp: Remote<'_>, target: &str, job: &Job) -> Result<(), String> {
+    match upload_target(sftp, target).await? {
+        (_, Some(_)) => Err(job.left_alone(target, APPEARED)),
+        (_, None) => Ok(()),
+    }
+}
+
 /// Puts an upload where there was no file when it began. One that has turned
 /// up since is somebody else's, and stays.
 async fn place_new_file(transfer: &Transfer, temp: &str, target: &str) -> Result<(), String> {
@@ -1859,9 +1994,10 @@ async fn place_new_file(transfer: &Transfer, temp: &str, target: &str) -> Result
         Err(e @ SftpError::Status(_)) => e,
         Err(e) => return Err(transfer.unanswered_rename(temp, target, e).await),
     };
-    let why = match sftp.symlink_metadata(target.to_string()).await {
-        Ok(_) => format!("{target} appeared during the upload, and was left as it is"),
-        Err(_) => format!("rename failed: {e}"),
+    let why = match upload_target(sftp, target).await {
+        Ok((_, Some(_))) => transfer.job.left_alone(target, APPEARED),
+        Ok((_, None)) => format!("rename failed: {e}"),
+        Err(there) => format!("rename failed: {e} ({there})"),
     };
     Err(transfer.failed(why, &[temp]).await)
 }
@@ -2033,6 +2169,8 @@ fn preserve_mode(_path: &Path, _mode: Option<u32>) {}
 
 #[cfg(test)]
 mod stall_tests;
+#[cfg(test)]
+mod taken_tests;
 #[cfg(test)]
 mod upload_tests;
 
@@ -2248,6 +2386,7 @@ mod tests {
             local: "/l".into(),
             remote: "/r".into(),
             recursive: false,
+            keep_existing: false,
         };
         let job = Job::new(7, &spec);
         job.set_total(500);

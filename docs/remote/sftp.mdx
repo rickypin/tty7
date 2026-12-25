@@ -70,8 +70,22 @@ saved again.
 | Upload | **Upload…**, or drag files into the panel |
 
 Uploads are written under a temporary name and renamed into place at the end, so
-a half-finished file never looks like a finished one. A name that is already
-taken asks before replacing.
+a half-finished file never looks like a finished one.
+
+A name that is already in the listing asks before replacing. The question lists
+up to three names, and says how many there are if there are more. Your answer
+counts for those names only: the rest of what you dropped replaces nothing.
+
+If something by the name of an upload has come to the server since the folder
+was listed, even while the upload was running, it stays as it is, and the line of
+the transfer says so. Where the upload can replace it, a file for a file or a
+folder for a folder, the line has a **Replace** button, which uploads again. For
+a folder it asks once more, as to replace a folder is to merge the two: files that
+are in both are replaced, and the others stay.
+
+Downloads go to your Downloads folder. If the name is taken there, even by a file
+that came while the download was running, the new one gets a number, as in
+`notes (2).txt`.
 
 An upload goes to the folder it was started in. If the panel has moved to
 another folder or another pane by the time you have picked the files, or

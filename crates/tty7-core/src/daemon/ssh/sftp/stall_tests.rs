@@ -178,6 +178,7 @@ fn spec(kind: SftpTransferKind, local: &Path, remote: &str) -> SftpTransferSpec 
         local: local.to_path_buf(),
         remote: remote.to_string(),
         recursive: true,
+        keep_existing: false,
     }
 }
 
@@ -266,7 +267,8 @@ async fn whichever_answer_an_upload_misses_it_ends_and_says_what_it_left() {
                         true => others_on(&files),
                         false => no_other(),
                     };
-                    let upload = spec(SftpTransferKind::Upload, &local, "/srv/f");
+                    let mut upload = spec(SftpTransferKind::Upload, &local, "/srv/f");
+                    upload.keep_existing = before.is_none();
                     let started = Instant::now();
                     let (job, task) = begin(sftp, another, upload);
                     let mut shown = None;
@@ -803,6 +805,69 @@ async fn a_cancelled_upload_is_not_in_the_listing_that_follows() {
     let listed = list_dir(sftp.within(USUAL.answer), "/srv").await.unwrap();
     assert!(listed.is_empty(), "{listed:?}");
     task.await.unwrap();
+}
+
+/// One answer goes astray, while what else is asked of the session keeps it
+/// alive, so that it can still say that there is a folder: this upload's own.
+#[tokio::test(start_paused = true)]
+async fn a_folder_is_not_called_taken_for_want_of_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    for keep_existing in [true, false] {
+        let files = RemoteFiles::new();
+        files.tree().answers_mkdir = false;
+        let sftp = session_over(&Link::default(), &files).await;
+        let mut upload = spec(SftpTransferKind::Upload, dir.path(), "/srv/up");
+        upload.keep_existing = keep_existing;
+        let (job, task) = begin(Arc::clone(&sftp), no_other(), upload);
+        while !task.is_finished() {
+            sleep(USUAL.answer).await;
+            let other = sftp.within(USUAL.answer).metadata("/srv".into());
+            other.await.unwrap();
+        }
+        let end = job.snapshot();
+        assert_eq!(files.names(), ["/srv/up"]);
+        // With nothing against a folder that is there, it does for that one.
+        let state = match keep_existing {
+            true => SftpJobState::Error,
+            false => SftpJobState::Done,
+        };
+        assert_eq!((end.state, end.taken), (state, false), "{end:?}");
+    }
+}
+
+/// The disk is busy, and by the time Downloads is there nobody wants the folder
+/// any more.
+#[test]
+fn a_cancelled_download_makes_no_folder() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let here = tempfile::tempdir().unwrap();
+        let downloads = here.path().join("Downloads");
+        let files = RemoteFiles::new();
+        files.dir("/srv/logs");
+        let sftp = session_over(&Link::default(), &files).await;
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let local = downloads.join("logs");
+        let mut download = spec(SftpTransferKind::Download, &local, "/srv/logs");
+        download.keep_existing = true;
+        let (job, task) = begin(sftp, no_other(), download);
+        // As far as it gets.
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!downloads.exists());
+        job.cancel();
+        free.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(job.snapshot().state, SftpJobState::Cancelled);
+        let made = std::fs::read_dir(&downloads).expect("it got that far");
+        assert_eq!(made.count(), 0);
+    });
 }
 
 /// The number the server knew a file by goes out again with the next one it

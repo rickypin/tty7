@@ -44,6 +44,7 @@ async fn upload_path(files: &RemoteFiles, local: &Path, remote: &str) -> Result<
         local: local.to_path_buf(),
         remote: remote.to_string(),
         recursive: local.is_dir(),
+        keep_existing: false,
     };
     let transfer = transfer(sftp, &spec);
     let job = Arc::clone(&transfer.job);
@@ -545,6 +546,7 @@ async fn a_cancel_does_not_hide_where_the_only_copy_is() {
         local,
         remote: "/srv/f".to_string(),
         recursive: false,
+        keep_existing: false,
     };
     let transfer = transfer(sftp, &spec);
     let job = Arc::clone(&transfer.job);
@@ -735,6 +737,7 @@ async fn a_cancelled_upload_leaves_the_file_and_nothing_beside_it() {
             local,
             remote: "/srv/f".to_string(),
             recursive: false,
+            keep_existing: false,
         };
         let transfer = transfer(sftp, &spec);
         let job = Arc::clone(&transfer.job);
