@@ -94,12 +94,14 @@ fn the_create_that_waited_for_it_runs(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    cx.update(|cx| {
+    let on = cx.update(|cx| {
         let workspace = win.app.read(cx).workspace;
-        let on = WorkspaceStore::remote_ref(cx, workspace).expect("it is on a machine");
-        assert_eq!(on.target, FakeMachine::target());
-        let name = crate::ui::tree_sync::chosen_name_for(cx, workspace);
-        assert_eq!(name.as_deref(), Some("deploy"));
+        WorkspaceStore::remote_ref(cx, workspace).expect("it is on a machine")
+    });
+    assert_eq!(on.target, FakeMachine::target());
+    let m = &rig.machine;
+    m.wait_for(cx, "it is there by its name", |_| {
+        m.name(on.workspace).as_deref() == Some("deploy")
     });
 }
 
