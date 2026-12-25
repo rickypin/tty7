@@ -1331,8 +1331,9 @@ function hostScreen(host: Host, direction: "push" | "pop" = "pop") {
             try {
               await api.forget(host.id);
             } catch (e) {
-              const body = [sentence(errorText(e))];
-              notice.replaceChildren(noticeCard({ title: "Couldn't forget this machine", body }));
+              // Not in the notice: that is the connection's, and scrolls.
+              const text = h("p", { class: "sheet-text" }, sentence(errorText(e)));
+              openSheet("Couldn't forget this machine", h("div", { class: "sheet-body" }, text));
               return;
             }
             trees.delete(host.id);
