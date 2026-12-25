@@ -40,6 +40,7 @@ use crate::ui::own_window;
 
 mod copy_unwrap;
 mod ctrl_c_tests;
+mod generated_tests;
 mod history_reload_tests;
 mod line_to_shell_tests;
 
@@ -6253,7 +6254,7 @@ impl TerminalView {
             forward,
             dirs: TabDirs { cwd, share_cwd },
             ..
-        } = tab;
+        } = tab.clone();
         let comp = match looked {
             Ok(comp) => comp,
             // Not a line for the shell either: it would list the same
@@ -6305,21 +6306,26 @@ impl TerminalView {
         let Some(cwd) = cwd else { return };
         for pending in comp.pending {
             let script = pending.script;
-            let cwd = cwd.clone();
+            let (cwd, tab) = (cwd.clone(), tab.clone());
             cx.spawn(async move |this, cx| {
                 // A shell cannot be started in a directory that does not
                 // answer, and trying to holds the thread it is tried on.
                 let (to, from) = smol::channel::bounded(1);
                 local_fs::ask(&local_fs::GENERATORS, to, move || {
-                    match local_fs::read(&cwd) {
-                        Some(_reading) => super::generator::run(&script, &cwd),
-                        None => Vec::new(),
-                    }
+                    let _reading = local_fs::read(&cwd)?;
+                    Some(super::generator::run(&script, &cwd))
                 });
                 let overdue = std::time::Instant::now() + completion::GENERATOR_OVERDUE;
-                let results = local_fs::next(&from, overdue).await.unwrap_or_default();
+                let results = local_fs::next(&from, overdue).await.flatten();
                 let _ = this.update(cx, |view, cx| {
-                    view.completion_merge(generation, results, cx);
+                    let answered = results.is_some();
+                    let spent = view.completion_merge(generation, results.unwrap_or_default(), cx);
+                    // The same as no candidates to begin with. Without an
+                    // answer it is not: the shell would hang in the same
+                    // directory.
+                    if spent && answered {
+                        view.finish_late_tab(tab, Ok(None), cx);
+                    }
                 });
             })
             .detach();
@@ -6523,14 +6529,16 @@ impl TerminalView {
         s
     }
 
+    /// `true` if that was the last answer and the menu closed for want of a
+    /// candidate.
     fn completion_merge(
         &mut self,
         generation: u64,
         results: Vec<super::generator::Parsed>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.completion_generation != generation || self.completion.is_none() {
-            return;
+            return false;
         }
         let word_start = self.completion.as_ref().map(|s| s.word_start).unwrap_or(0);
         let chars: Vec<char> = self.cmd.text().chars().collect();
@@ -6564,6 +6572,7 @@ impl TerminalView {
             self.close_completion();
         }
         cx.notify();
+        spent
     }
 
     fn completion_tab_step(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -22385,7 +22394,7 @@ mod dead_mount_tests {
     #[gpui::test]
     fn a_menu_does_not_wait_for_ever_for_a_generator(cx: &mut TestAppContext) {
         let dir = Dir::new("dead-generator");
-        let (window, _daemon) = pane(cx, &dir.0);
+        let (window, mut daemon) = pane(cx, &dir.0);
         let mount = Mount::at(&dir.0, Duration::ZERO);
         let before = mount.held_the_window();
         tab(cx, &window, "git tag ");
@@ -22396,6 +22405,8 @@ mod dead_mount_tests {
         });
         assert_eq!(mount.threads(), 1, "it is still where it was");
         assert_eq!(mount.held_the_window(), before);
+        assert_eq!(line(cx, &window), "git tag ", "the shell would hang there");
+        assert!(sent(&mut daemon).is_empty());
     }
 }
 

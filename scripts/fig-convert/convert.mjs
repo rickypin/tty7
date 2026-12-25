@@ -61,8 +61,10 @@ function normSuggestion(s) {
 
 // Keep only generators whose command is a static string/array. Fig `script`
 // may be `["git","branch"]`, `"git branch"`, or a function(tokens) — drop the
-// last. `postProcess` (how to parse output) is a fn we always drop; tty7
-// defaults to splitting stdout on newlines.
+// last. A string is a line for the shell and stays in one piece: tty7 passes
+// the elements of a longer array to the program as they are. `postProcess`
+// (how to parse output) is a fn we always drop; tty7 defaults to splitting
+// stdout on newlines.
 function normGenerators(g) {
   const out = [];
   for (const gen of arr(g)) {
@@ -70,7 +72,7 @@ function normGenerators(g) {
     const sc = gen.script;
     let script = null;
     if (Array.isArray(sc) && sc.every((t) => typeof t === 'string')) script = sc;
-    else if (typeof sc === 'string') script = sc.split(/\s+/).filter(Boolean);
+    else if (typeof sc === 'string' && sc.trim()) script = [sc.trim()];
     if (script && script.length) out.push({ script });
   }
   return out;

@@ -6,6 +6,7 @@ use smol::channel::Receiver;
 
 use crate::core::shell_quote::{Quoting, unquote_word};
 
+use super::generator;
 use super::local_fs::{self, LOOK_AGAIN_AFTER};
 use super::signature::{self, Arg, CmdNode, Signature};
 
@@ -128,7 +129,7 @@ pub(super) const GENERATOR_OVERDUE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingGenerator {
-    pub script: String,
+    pub script: Vec<String>,
 }
 
 const BUILTINS: &[&str] = &[
@@ -601,7 +602,7 @@ fn complete_signature(
             Some(_) => collect_generators(arg),
             None => Vec::new(),
         };
-        if out.is_empty() && pending.is_empty() && arg.suggestions.is_empty() {
+        if out.is_empty() && !(cwd.is_some() && generates(arg)) && arg.suggestions.is_empty() {
             return None;
         }
         return Some(SigResult {
@@ -638,7 +639,7 @@ fn complete_signature(
         if cwd.is_some() {
             pending = collect_generators(arg);
         }
-        claims_slot = !arg.suggestions.is_empty() || !pending.is_empty();
+        claims_slot = !arg.suggestions.is_empty() || (cwd.is_some() && generates(arg));
     }
     if out.is_empty() && !claims_slot {
         None
@@ -650,12 +651,18 @@ fn complete_signature(
     }
 }
 
+/// Whether the word is one that a generator is for. If that is not run, it is
+/// still not a word for a file's name.
+fn generates(arg: &Arg) -> bool {
+    arg.generators.iter().any(|g| !g.script.is_empty())
+}
+
 fn collect_generators(arg: &Arg) -> Vec<PendingGenerator> {
     arg.generators
         .iter()
-        .filter(|g| !g.script.is_empty())
+        .filter(|g| generator::is_run(&g.script))
         .map(|g| PendingGenerator {
-            script: g.script.join(" "),
+            script: g.script.clone(),
         })
         .collect()
 }
@@ -1046,8 +1053,8 @@ mod tests {
         assert!(
             c.pending
                 .iter()
-                .any(|p| p.script.contains("branch") && p.script.starts_with("git ")),
-            "one pending script is the joined git-branch listing: {:?}",
+                .any(|p| p.script[0] == "git" && p.script.iter().any(|a| a == "branch")),
+            "one pending script is the git-branch listing: {:?}",
             c.pending
         );
         assert!(
@@ -1060,16 +1067,23 @@ mod tests {
     }
 
     #[test]
-    fn generator_script_tokens_join_with_single_spaces() {
+    fn a_generator_keeps_its_arguments_apart() {
         let c = complete("git checkout ", 13, Some(Path::new("/")), Some("zsh")).unwrap();
         let branch = c
             .pending
             .iter()
-            .find(|p| p.script.contains("branch"))
+            .find(|p| p.script.iter().any(|a| a == "branch"))
             .unwrap();
         assert_eq!(
             branch.script,
-            "git --no-optional-locks branch -a --no-color --sort=-committerdate"
+            [
+                "git",
+                "--no-optional-locks",
+                "branch",
+                "-a",
+                "--no-color",
+                "--sort=-committerdate"
+            ]
         );
     }
 
