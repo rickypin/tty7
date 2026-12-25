@@ -445,7 +445,8 @@ impl RemoteOps for WslRemoteOps {
     }
 
     fn remove_file(&self, path: &str) -> Result<(), String> {
-        self.sh_ok(&format!("rm -f {}\n", shell_quote(path)))
+        // Without -f, which calls a file that is not there deleted.
+        self.sh_ok(&format!("rm {}\n", shell_quote(path)))
     }
 
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>, String> {

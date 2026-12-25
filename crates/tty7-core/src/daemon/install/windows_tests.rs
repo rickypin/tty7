@@ -67,6 +67,8 @@ struct FakeWindows {
     steps: Mutex<Vec<Step>>,
     /// Moving the running image aside gets no answer, and is done or not.
     aside_unanswered: Option<bool>,
+    /// The first rename of an upload is refused, whatever is in its way.
+    refuse_first_upload: Mutex<bool>,
 }
 
 impl FakeWindows {
@@ -83,6 +85,7 @@ impl FakeWindows {
             running: Mutex::new(None),
             steps: Mutex::new(Vec::new()),
             aside_unanswered: None,
+            refuse_first_upload: Mutex::new(false),
         }
     }
 
@@ -300,7 +303,8 @@ impl RemoteOps for FakeWindows {
         });
         let mut files = self.files.lock().unwrap();
         // Windows OpenSSH renames without replacing.
-        if files.contains_key(to) {
+        let refuse = to == BINARY && std::mem::take(&mut *self.refuse_first_upload.lock().unwrap());
+        if refuse || files.contains_key(to) {
             return Err(NotRenamed::Refused("4: Failure".into()));
         }
         let unanswered = self.aside_unanswered.filter(|_| to.ends_with(".old"));
@@ -641,10 +645,11 @@ fn an_update_moves_the_running_image_aside_and_the_next_one_sweeps_it() {
     assert!(!host.has(&aside), "the moved-aside image was swept");
 }
 
-/// Whether the image moved aside is looked up when the server does not say.
-/// Not moved, it may yet be, and by then it would be the new one.
+/// When the server does not say whether it moved the running image aside,
+/// that is looked up. Not moved, it may yet be, and by then it would be the
+/// new one.
 #[test]
-fn an_update_goes_on_only_if_the_old_image_is_out_of_the_way() {
+fn an_update_goes_on_only_if_the_old_image_was_moved_aside() {
     for moved in [true, false] {
         let mut host = FakeWindows::new("AMD64")
             .installed(BINARY, ours())
@@ -665,6 +670,22 @@ fn an_update_goes_on_only_if_the_old_image_is_out_of_the_way() {
         let left: Vec<String> = host.files.lock().unwrap().keys().cloned().collect();
         assert!(!left.iter().any(|f| f.ends_with(".tmp.exe")), "{left:?}");
     }
+}
+
+/// With no old image there, its name being free says nothing of a move that
+/// got no answer.
+#[test]
+fn a_first_install_does_not_take_a_free_name_for_a_finished_move() {
+    let mut host = FakeWindows::new("AMD64");
+    host.aside_unanswered = Some(false);
+    host.refuse_first_upload = Mutex::new(true);
+    let release = Release::new();
+    let user = Approve(Mutex::new(Vec::new()));
+
+    installer(&host, &release, &user)
+        .run()
+        .expect_err("a move may still be on its way");
+    assert!(!host.has(BINARY));
 }
 
 #[test]

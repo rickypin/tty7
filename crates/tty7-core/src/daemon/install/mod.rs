@@ -1180,13 +1180,16 @@ impl<'a> Installer<'a> {
             // old daemon keeps executing from the moved file until the
             // restart that follows.
             RemotePlatform::Windows => {
-                match self.ops.rename(&paths.binary, &moved_aside(&paths.binary)) {
+                let aside = moved_aside(&paths.binary);
+                match self.ops.rename(&paths.binary, &aside) {
                     Ok(()) => {}
                     Err(NotRenamed::Refused(_)) => {
                         let _ = self.ops.remove_file(&paths.binary);
                     }
                     // Still to be done, it would take away what is put there now.
-                    Err(NotRenamed::Unanswered(why)) if !self.is_gone(&paths.binary) => {
+                    Err(NotRenamed::Unanswered(why))
+                        if !matches!(self.ops.stat(&aside), Ok(Some(_))) =>
+                    {
                         let _ = self.ops.remove_file(temp);
                         return Err(why);
                     }
@@ -1225,10 +1228,6 @@ impl<'a> Installer<'a> {
             )),
             _ => Err(why),
         }
-    }
-
-    fn is_gone(&self, path: &str) -> bool {
-        matches!(self.ops.stat(path), Ok(None))
     }
 
     /// Best-effort removal of images [`Installer::install`] moved aside on

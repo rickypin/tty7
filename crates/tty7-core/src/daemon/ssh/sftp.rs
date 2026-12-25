@@ -453,12 +453,16 @@ impl SftpManager {
         from: &str,
         to: &str,
     ) -> Result<(), NotRenamed> {
-        self.with_session(conn, Again::No, |sftp| async move {
-            Ok(rename(sftp.within(self.patience.answer), from, to).await)
-        })
-        .await
-        // There was no session to ask on.
-        .unwrap_or_else(|e| Err(NotRenamed::Unanswered(e)))
+        let sftp = match self.session_for(conn).await {
+            Ok(sftp) => sftp,
+            // Nothing was asked yet, so unlike the rename this can be tried
+            // again.
+            Err(_) => self
+                .session_for(conn)
+                .await
+                .map_err(NotRenamed::Unanswered)?,
+        };
+        rename(sftp.within(self.patience.answer), from, to).await
     }
 
     pub fn op(&self, conn: &Arc<SshConnection>, op: &SftpOp) -> SftpOpResult {

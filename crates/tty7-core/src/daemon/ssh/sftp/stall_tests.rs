@@ -1082,6 +1082,17 @@ async fn a_rename_without_an_answer_is_not_a_refused_one() {
     );
 }
 
+/// No session, no rename asked for: that can be tried again, and is.
+#[tokio::test]
+async fn a_rename_that_was_never_sent_is_tried_again() {
+    let files = a_bit_of_everything();
+    let sshd = FakeSshd::with_subsystem(Subsystem::RefusedOnce(files.clone())).await;
+    let manager = SftpManager::new(BRIEF);
+    let renamed = manager.ask_to_rename(&sshd.conn, "/srv/f", "/srv/g").await;
+    assert_eq!(renamed, Ok(()));
+    assert_eq!(files.requests("rename"), 1);
+}
+
 #[tokio::test]
 async fn a_silent_session_is_replaced_and_only_a_question_asked_again() {
     let files = a_bit_of_everything();
