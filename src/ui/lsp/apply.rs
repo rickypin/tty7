@@ -23,7 +23,7 @@ use tty7_core::core::regular_file;
 use tty7_core::host::local::LocalHost;
 
 use super::convert::{self, Encoding};
-use super::uri_to_path;
+use super::{ServerKey, uri_to_path};
 use crate::ui::editor_text::{self, LineEnding};
 use crate::ui::host_ops::explain_io;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
@@ -33,6 +33,8 @@ pub(crate) struct Baseline {
     /// What the server took every open document to hold: the text it was last
     /// sent, or what the buffer held if it is not a document of this server.
     pub(crate) texts: HashMap<PathBuf, Rope>,
+    /// The server that was asked.
+    pub(super) server: Option<ServerKey>,
     /// The versions this server had been told, of its own documents. What it
     /// gives for others says nothing: gopls puts 0 there.
     pub(crate) versions: HashMap<PathBuf, i32>,
@@ -47,6 +49,7 @@ impl Baseline {
     pub(crate) fn nothing_known() -> Self {
         Self {
             texts: HashMap::new(),
+            server: None,
             versions: HashMap::new(),
             asked: SystemTime::UNIX_EPOCH,
             old_name: None,
@@ -268,7 +271,9 @@ fn read_unchanged(path: &Path, asked: SystemTime) -> Result<String, Refusal> {
 ///
 /// The two hold the same up to the first place where they differ, and from the
 /// last on. An edit that is neither clearly before nor clearly after all of the
-/// unsaved changes has no place that is known to be the right one.
+/// unsaved changes has no place that is known to be the right one. Nor has one
+/// in a line that was there twice and is there once now, or three times: which
+/// of them it is that went or came does not show.
 pub(super) fn for_buffer(
     target: Target,
     buffer: &Rope,
@@ -294,20 +299,29 @@ pub(super) fn for_buffer(
     let alike = |(a, b): &(char, char)| a == b;
     let length = |(c, _): (char, char)| c.len_utf8();
     let pairs = theirs.chars().zip(ours.chars());
-    let before: usize = pairs.take_while(alike).map(length).sum();
+    let head: usize = pairs.take_while(alike).map(length).sum();
     let pairs = theirs.chars().rev().zip(ours.chars().rev());
-    let after = theirs.len() - pairs.take_while(alike).map(length).sum::<usize>();
+    let tail: usize = pairs.take_while(alike).map(length).sum();
+    // With both as long as they can be, they can overlap in the shorter text.
+    // So the changes can begin anywhere from `first` to `head`, and what is
+    // after them anywhere from `rest` to `last`.
+    let shorter = theirs.len().min(ours.len());
+    let first = head.min(shorter - tail);
+    let rest = theirs.len() - tail;
+    let last = rest.max(theirs.len() - (shorter - head));
 
     let (theirs, ours) = (Rope::from(theirs), Rope::from(ours));
     let place = |at: Range<usize>| {
-        let at = [at.start, at.end].map(|at| theirs.point_to_offset(disk.offset_to_point(at)));
-        let [start, end] = at;
-        // One that is both could be in either place: a line that was there
-        // twice and is there three times now.
-        let in_buffer = if same || (end < before && start < after) {
-            at
-        } else if start > after && end > before {
-            at.map(|at| ours.len() + at - theirs.len())
+        // What is inserted at the name has its place where the name has.
+        let about = old_name.and_then(|name| name_at(text, &at, name));
+        let about = about.unwrap_or(at.clone());
+        let [start, end, from, to] = [at.start, at.end, about.start, about.end]
+            .map(|at| theirs.point_to_offset(disk.offset_to_point(at)));
+        // Right next to a change it could have become part of another word.
+        let in_buffer = if same || (from < first && to <= first && to < head) {
+            [start, end]
+        } else if from > rest && from >= last && to > last {
+            [start, end].map(|at| ours.len() + at - theirs.len())
         } else {
             return None;
         };
@@ -366,7 +380,11 @@ fn locate<'a>(
     let marked = text.len() < file.len();
     let fitting = |bom_columns| {
         convert::locate_edits(text, edits, encoding, bom_columns).filter(|located| {
-            old_name.is_none_or(|name| located.iter().all(|(at, _)| is_at_name(text, at, name)))
+            old_name.is_none_or(|name| {
+                located
+                    .iter()
+                    .all(|(at, _)| name_at(text, at, name).is_some())
+            })
         })
     };
     let mut located = if !marked {
@@ -405,20 +423,25 @@ fn with_line_ending(new: &str, ending: Option<LineEnding>) -> Cow<'_, str> {
     }
 }
 
-/// Whether what an edit of a rename replaces is the old name.
+/// What an edit of a rename is about, if that is the old name: what it replaces,
+/// or what it is inserted at.
 ///
 /// It can be more than the name: `field: ` where a field and its value become
 /// the same, a comment, or, from pylsp, the whole file. An edit that replaces
 /// nothing has to be right at the name, as when `S { x }` becomes
 /// `S { new: x }`; a pattern can say `ref mut x` there.
-fn is_at_name(text: &str, at: &Range<usize>, name: &str) -> bool {
+fn name_at(text: &str, at: &Range<usize>, name: &str) -> Option<Range<usize>> {
     if !at.is_empty() {
-        return text[at.clone()].contains(name);
+        return text[at.clone()].contains(name).then(|| at.clone());
     }
     let after = &text[at.start..];
     let after = after.strip_prefix("ref ").unwrap_or(after);
     let after = after.strip_prefix("mut ").unwrap_or(after);
-    after.starts_with(name) || text[..at.start].ends_with(name)
+    if after.starts_with(name) {
+        return Some(at.start..text.len() - after.len() + name.len());
+    }
+    let before = text[..at.start].strip_suffix(name)?;
+    Some(before.len()..at.start)
 }
 
 #[cfg(test)]
@@ -595,6 +618,19 @@ mod tests {
                 vec![foo(1, 1), foo(0, 2)],
                 "a bar\nx\n bar b\n",
             ),
+            // What is inserted at a name moves with it.
+            (
+                "S { foo }",
+                "x S { foo }",
+                vec![edit((0, 4), (0, 4), "bar: ")],
+                "x S { bar: foo }",
+            ),
+            (
+                "S { foo }",
+                "S { foo } x",
+                vec![edit((0, 7), (0, 7), ": bar")],
+                "S { foo: bar } x",
+            ),
             // The buffer has neither the mark nor the line breaks of the file,
             // but a pasted line can bring its own.
             (
@@ -624,6 +660,7 @@ mod tests {
     #[test]
     fn an_edit_whose_place_in_the_buffer_is_not_known_is_not_made() {
         let foo = |line, column| edit((line, column), (line, column + 3), "bar");
+        let insert = |column, text| edit((0, column), (0, column), text);
         for (disk, buffer, edit) in [
             // Changes on both sides, and to the very thing.
             ("a\nb foo c\nd\n", "A\nb foo c\nD\n", foo(1, 2)),
@@ -632,8 +669,19 @@ mod tests {
             // It is part of another name now.
             ("b foo c\n", "b food c\n", foo(0, 2)),
             ("b foo c\n", "b xfoo c\n", foo(0, 2)),
-            // Either of the two could be the one that was there.
+            // Either of the two could be the one that was there, or is left.
             ("b foo c\n", "b foo c\nb foo c\n", foo(0, 2)),
+            ("b foo c\nb foo c\n", "b foo c\n", foo(0, 2)),
+            ("b foo c\nb foo c\n", "b foo c\n", foo(1, 2)),
+            ("b foo c\nb foo c\nb foo c\n", "b foo c\n", foo(0, 2)),
+            ("b foo c\nb foo c\nb foo c\n", "b foo c\n", foo(1, 2)),
+            ("b foo c\nb foo c\nb foo c\n", "b foo c\n", foo(2, 2)),
+            // What is inserted goes with the name, which is another now.
+            ("S { foo }", "S { fob }", insert(4, "bar: ")),
+            ("S { foo }", "S { food }", insert(4, "bar: ")),
+            ("S { foo }", "S { fob }", insert(7, ": bar")),
+            ("S { foo }", "S { xfoo }", insert(7, ": bar")),
+            ("S { ref mut foo }", "S { ref mut fob }", insert(4, "bar: ")),
             // The whole file, with what was typed.
             (
                 "b foo c\n",
@@ -647,9 +695,89 @@ mod tests {
                 "{disk:?} as {buffer:?}: {edited:?}"
             );
         }
+        let both = [foo(0, 2), foo(1, 2)];
+        let edited = in_buffer("b foo c\nb foo c\n", "b foo c\n", &both);
+        assert!(matches!(edited, Err(Refusal::Unsaved(_))), "{edited:?}");
         // One that does not fit what is on disk was for another text yet.
         let edited = in_buffer("b fob c\n", "b foo c\n", &[foo(0, 2)]);
         assert!(matches!(edited, Err(Refusal::Mismatch(_))), "{edited:?}");
+    }
+
+    /// Between every two short texts, whichever one stretch of the file was
+    /// replaced to get from the one to the other: an edit that is given a place
+    /// has the same one after each, and one that is clear of them all gets it.
+    #[test]
+    fn an_edit_has_one_place_whichever_way_the_buffer_came_to_differ() {
+        let texts: Vec<String> = (0..=4)
+            .flat_map(|len| (0u32..1 << len).map(move |bits| (len, bits)))
+            .map(|(len, bits)| {
+                let char = |n: u32| if bits >> n & 1 == 0 { 'a' } else { '\n' };
+                (0..len).map(char).collect()
+            })
+            .collect();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let asked = SystemTime::now() + std::time::Duration::from_secs(60);
+        for (disk, buffer) in texts.iter().flat_map(|a| texts.iter().map(move |b| (a, b))) {
+            if std::fs::read_to_string(file.path()).unwrap() != *disk {
+                std::fs::write(file.path(), disk).unwrap();
+            }
+            let (theirs, ours) = (Rope::from(disk.as_str()), Rope::from(buffer.as_str()));
+            // How much was kept before the stretch, and from where on after it.
+            let ways: Vec<(usize, usize)> = (0..=disk.len())
+                .flat_map(|head| (head..=disk.len()).map(move |tail| (head, tail)))
+                .filter(|&(head, tail)| {
+                    head + disk.len() - tail <= buffer.len()
+                        && buffer.starts_with(&disk[..head])
+                        && buffer.ends_with(&disk[tail..])
+                })
+                .collect();
+            let least = ways.iter().map(|(head, tail)| tail - head).min().unwrap();
+            for (start, end) in (0..=disk.len()).flat_map(|a| (a..=disk.len()).map(move |b| (a, b)))
+            {
+                let at =
+                    [start, end].map(|at| convert::offset_to_lsp(&theirs, at, Encoding::Utf16));
+                let target = Target {
+                    path: file.path().into(),
+                    version: None,
+                    edits: vec![TextEdit::new(LspRange::new(at[0], at[1]), String::new())],
+                };
+                let placed = match for_buffer(target, &ours, Encoding::Utf16, asked, None) {
+                    Ok(target) => {
+                        let LspRange { start, end } = target.edits[0].range;
+                        Some(
+                            [start, end]
+                                .map(|at| convert::lsp_to_offset(&ours, at, Encoding::Utf16)),
+                        )
+                    }
+                    Err(why) => {
+                        assert!(matches!(why, Refusal::Unsaved(_)), "{why:?}");
+                        None
+                    }
+                };
+
+                let mut places = Vec::new();
+                let (mut in_it, mut clear) = (false, true);
+                for &(head, tail) in &ways {
+                    if end <= head {
+                        places.push([start, end]);
+                    }
+                    if start >= tail {
+                        places.push([start, end].map(|at| buffer.len() + at - disk.len()));
+                    }
+                    if tail - head == least {
+                        in_it |= end > head && start < tail;
+                        clear &= end < head || start > tail;
+                    }
+                }
+                places.dedup();
+                let case = format!("{start}..{end} of {disk:?} as {buffer:?}: {placed:?}");
+                match placed {
+                    _ if disk == buffer => assert_eq!(placed, Some([start, end]), "{case}"),
+                    Some(at) => assert!(places == [at] && !in_it, "{case}, not {places:?}"),
+                    None => assert!(places.len() != 1 || !clear, "{case}, not {places:?}"),
+                }
+            }
+        }
     }
 
     #[test]

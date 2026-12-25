@@ -53,19 +53,16 @@ impl Tty7App {
     /// under a new name. Servers start and documents open or close to match.
     pub(crate) fn lsp_sync_buffers(&self, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
-        let buffers = if Self::lsp_enabled(cx) {
-            self.editor_local_files()
-                .into_iter()
-                .map(|f| LspBuffer {
-                    input: f.input,
-                    path: f.path,
-                    language: f.language,
-                    app: app.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let buffers = self
+            .editor_local_files()
+            .into_iter()
+            .map(|f| LspBuffer {
+                input: f.input,
+                path: f.path,
+                language: f.language,
+                app: app.clone(),
+            })
+            .collect();
         let app = cx.entity().downgrade();
         LspStore::register_window(
             cx.entity_id(),

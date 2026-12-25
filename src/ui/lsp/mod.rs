@@ -344,7 +344,9 @@ impl LspStore {
 
     /// Brings the documents one window's editor owns in line with the
     /// buffers it has: opens the new ones, closes the ones that went away or
-    /// moved, and leaves the rest alone. Cheap when nothing changed.
+    /// moved, and leaves the rest alone. Cheap when nothing changed. With the
+    /// setting off no documents are opened, but the buffers are remembered: an
+    /// edit asked for before can still come.
     pub(crate) fn sync_window(app_id: EntityId, buffers: Vec<LspBuffer>, cx: &mut App) {
         if buffers.is_empty() && cx.try_global::<LspStore>().is_none() {
             return;
@@ -370,7 +372,7 @@ impl LspStore {
             for buffer in buffers {
                 let place = (app_id, buffer.path.clone());
                 store.open.insert(place, buffer.input.downgrade());
-                if !store.docs.contains_key(&buffer.path) {
+                if store.enabled && !store.docs.contains_key(&buffer.path) {
                     store.open_doc(app_id, buffer, cx);
                 }
             }
@@ -1472,7 +1474,9 @@ async fn apply_files(
 
     let texts = cx.update(|cx| {
         let texts = LspStore::texts_of(&paths, cx);
-        match stale_target(&targets, &texts, &baseline) {
+        match stale_target(&targets, &texts, &baseline)
+            .or_else(|| LspStore::handed_over(&paths, &baseline, cx))
+        {
             Some(path) => Err(Refusal::Changed(path)),
             None => Ok(texts),
         }
@@ -1481,19 +1485,14 @@ async fn apply_files(
         .into_iter()
         .partition(|t| texts.contains_key(&t.path));
 
-    let Baseline {
-        versions,
-        asked,
-        old_name,
-        ..
-    } = baseline;
-    let buffers = texts.clone();
+    let baseline = Arc::new(baseline);
+    let (then, buffers) = (baseline.clone(), texts.clone());
     let (open, planned) = on_disk(move || {
-        let old_name = old_name.as_deref();
+        let (asked, old_name) = (then.asked, then.old_name.as_deref());
         let open = open.into_iter().map(|target| {
             // The server has been told what its own documents hold. Of any
             // other file it knows what is on disk, open or not.
-            if versions.contains_key(&target.path) {
+            if then.versions.contains_key(&target.path) {
                 return Ok(target);
             }
             let buffer = &buffers[&target.path];
@@ -1508,7 +1507,7 @@ async fn apply_files(
 
     // The buffers first: they are only edited if all of them can be, and that
     // can be undone.
-    cx.update(|cx| edit_buffers(&open, &paths, &texts, encoding, cx))?;
+    cx.update(|cx| edit_buffers(&open, &paths, &texts, &baseline, encoding, cx))?;
     let changed = open.into_iter().map(|t| t.path).collect();
     on_disk(move || write_planned(planned, changed)).await
 }
@@ -1528,10 +1527,13 @@ fn edit_buffers(
     open: &[Target],
     paths: &[PathBuf],
     texts: &HashMap<PathBuf, Rope>,
+    baseline: &Baseline,
     encoding: Encoding,
     cx: &mut App,
 ) -> Result<(), Refusal> {
-    if let Some(path) = first_stale(paths, &LspStore::texts_of(paths, cx), texts) {
+    if let Some(path) = first_stale(paths, &LspStore::texts_of(paths, cx), texts)
+        .or_else(|| LspStore::handed_over(paths, baseline, cx))
+    {
         return Err(Refusal::Changed(path));
     }
     let mut ready = Vec::with_capacity(open.len());
@@ -1627,7 +1629,10 @@ impl LspStore {
     /// not been sent yet. It is the text it has that counts: the buffer is then
     /// one that changed since.
     fn baseline(&self, client: &Arc<LspClient>, cx: &App) -> Baseline {
+        let mut servers = self.servers.iter();
+        let server = servers.find(|(_, server)| server.is_behind(client));
         let mut baseline = Baseline {
+            server: server.map(|(key, _)| key.clone()),
             asked: SystemTime::now(),
             ..Baseline::nothing_known()
         };
@@ -1635,11 +1640,7 @@ impl LspStore {
             let Some(owner) = doc.owner.upgrade() else {
                 continue;
             };
-            let its_own = self
-                .servers
-                .get(&doc.server)
-                .is_some_and(|server| server.is_behind(client));
-            let text = if its_own {
+            let text = if baseline.server.as_ref() == Some(&doc.server) {
                 baseline.versions.insert(path.clone(), doc.version);
                 doc.sent.clone()
             } else {
@@ -1673,6 +1674,21 @@ impl LspStore {
             .filter_map(|((window, _), owner)| Some((*window, owner.upgrade()?)))
             .min_by_key(|(window, _)| *window)
             .map(|(_, owner)| owner)
+    }
+
+    /// The first of `paths` that has become a document of the server asked since
+    /// `baseline`, or is none any more. An action can be worked out as late as
+    /// when it is picked, and whether that went by the buffer or by what is on
+    /// disk is then not what `baseline` says.
+    fn handed_over(paths: &[PathBuf], baseline: &Baseline, cx: &App) -> Option<PathBuf> {
+        let store = cx.try_global::<LspStore>()?;
+        let is_told = |path| {
+            let doc = store.docs.get(path);
+            doc.is_some_and(|doc| Some(&doc.server) == baseline.server.as_ref())
+        };
+        let was_told = |path| baseline.versions.contains_key(path);
+        let mut paths = paths.iter();
+        paths.find(|p| is_told(*p) != was_told(*p)).cloned()
     }
 
     /// What those of `paths` that are open hold in their buffers.
