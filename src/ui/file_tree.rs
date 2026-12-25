@@ -26,6 +26,8 @@ use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 
+mod watch_gpui_tests;
+
 // The tree is laid out the way every other list in this panel is: the column
 // sits `CONTENT_INSET` in and each row pads itself a further `ROW_INSET`, so a
 // depth-0 chevron lands on the panel's 20px text column — the search glyph's —
@@ -403,10 +405,13 @@ impl FileTreeState {
         if *dirs == self.watched {
             return false;
         }
-        if (self.watch_opening || self.watch_busy) && *dirs == self.watch_want {
+        let asked = *dirs == self.watch_want;
+        if (self.watch_opening || self.watch_busy) && asked {
             return false;
         }
-        !self.watch_retry.blocks(host, now)
+        // The wait is for asking the same again. A host that watches what it
+        // can has other folders to hear of without delay.
+        (self.watch.is_some() && !asked) || !self.watch_retry.blocks(host, now)
     }
 
     fn sync_watch(&mut self, host: SharedHost, dirs: HashSet<PathBuf>, cx: &mut Context<Tty7App>) {
@@ -439,10 +444,7 @@ impl FileTreeState {
                     app.file_tree.watch_busy = false;
                     match result {
                         Ok(()) => app.file_tree_watch_ok(asked, cx),
-                        Err(e) => {
-                            log::warn!("file tree: could not update the watched set: {e}");
-                            app.file_tree_watch_failed(host_id, cx);
-                        }
+                        Err(e) => app.file_tree_watch_refused(host_id, asked, &e, cx),
                     }
                     if std::mem::take(&mut app.file_tree.watch_dirty)
                         && let Some(host) = app.active_host(cx)
@@ -464,11 +466,16 @@ impl FileTreeState {
             cx,
             {
                 let want = want.clone();
-                move |h| h.watch(&want).map(Arc::new)
+                // Only the second one tells of a folder that got no watch.
+                move |h| {
+                    let sub = h.watch(&want)?;
+                    let covered = sub.set_dirs(&want);
+                    Ok((Arc::new(sub), covered))
+                }
             },
-            move |app, result: std::io::Result<Arc<WatchSub>>, cx| {
+            move |app, result: std::io::Result<(Arc<WatchSub>, std::io::Result<()>)>, cx| {
                 app.file_tree.watch_opening = false;
-                let sub = match result {
+                let (sub, covered) = match result {
                     Ok(sub) => sub,
                     Err(e) => {
                         log::warn!("file tree: watcher unavailable: {e}");
@@ -509,7 +516,10 @@ impl FileTreeState {
                     });
                 })
                 .detach();
-                app.file_tree_watch_ok(opened_with, cx);
+                match covered {
+                    Ok(()) => app.file_tree_watch_ok(opened_with, cx),
+                    Err(e) => app.file_tree_watch_refused(host_id, opened_with, &e, cx),
+                }
                 if let Some(host) = app.active_host(cx) {
                     app.file_tree_sync_watch(host, cx);
                 }
@@ -1098,6 +1108,29 @@ impl Tty7App {
         cx.notify();
     }
 
+    /// Some folder got no watch. The others have theirs, and keep it.
+    fn file_tree_watch_refused(
+        &mut self,
+        host: HostId,
+        asked: HashSet<PathBuf>,
+        e: &std::io::Error,
+        cx: &mut Context<Self>,
+    ) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            // A folder closed to the user says so in its own row, and there is
+            // no listing of it to go stale. That the tree does not refresh
+            // would be wrong about all the others.
+            log::debug!("file tree: {e}");
+            self.file_tree_watch_ok(asked, cx);
+            return;
+        }
+        log::warn!("file tree: could not update the watched set: {e}");
+        // Which of them is covered is not known, so going back to the set
+        // before has to be asked for as well.
+        self.file_tree.watched.clear();
+        self.file_tree_watch_failed(host, cx);
+    }
+
     /// The watcher would not open, would not take the new folder set, or went
     /// away. Nothing else will ask again — the folder set has not changed — so
     /// this is where the next attempt gets scheduled.
@@ -1221,6 +1254,12 @@ impl Tty7App {
         }) {
             roots_moved = self.file_tree.invalidate_repo_roots();
         }
+        // A folder the tree lists is named itself where its watch only starts
+        // now, for all that went on in it before.
+        let listed: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|path| self.file_tree.invalidate_dir(host, path))
+            .collect();
         // Working-tree edits the source control cache has no other way to hear
         // about. Anything under `.git` is skipped: the repository has its own
         // watch, and routing it through here would only double the events that
@@ -1230,9 +1269,11 @@ impl Tty7App {
             if path.components().any(|c| c.as_os_str() == ".git") {
                 continue;
             }
-            let Some(dir) = path.parent() else { continue };
-            if announced.insert(dir) {
-                self.scm_invalidate_cwd(host, dir, cx);
+            let itself = listed.contains(&path).then_some(path.as_path());
+            for dir in path.parent().into_iter().chain(itself) {
+                if announced.insert(dir) {
+                    self.scm_invalidate_cwd(host, dir, cx);
+                }
             }
         }
 
@@ -1245,7 +1286,7 @@ impl Tty7App {
                 cx.notify();
             }
         } else {
-            let mut touched = false;
+            let mut touched = !listed.is_empty();
             for dir in dirs_to_relist(paths, self.file_tree.show_hidden) {
                 touched |= self.file_tree.invalidate_dir(host, dir);
             }

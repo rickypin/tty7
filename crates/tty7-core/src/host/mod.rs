@@ -260,6 +260,18 @@ impl WatchSub {
 }
 
 pub trait WatchHandle: Send + Sync {
+    /// Watches `dirs`, and none but those, from now on.
+    ///
+    /// An error is about the directories that are there and could not be
+    /// watched, or about the link to the host: every other one is watched all
+    /// the same. Asking again tries those once more. The host does so by
+    /// itself too, now and then, and reports the directory itself as changed
+    /// when that works out.
+    ///
+    /// A directory that is not there is no error. It is watched once it is, and
+    /// again after it was deleted and made anew; either is reported as a change
+    /// of the directory itself, for what was in it by then. (Not on Windows,
+    /// where one that is deleted has to be below another of `dirs` for that.)
     fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()>;
 }
 
@@ -413,6 +425,9 @@ pub trait Host: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// An error means that there is no subscription. A directory that could not
+    /// be watched does not cost the others theirs, and only
+    /// [`WatchSub::set_dirs`] tells of it.
     fn watch(&self, dirs: &[PathBuf]) -> io::Result<WatchSub>;
 
     fn is_connected(&self) -> bool {

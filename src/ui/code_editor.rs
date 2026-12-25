@@ -408,10 +408,18 @@ impl EditorPanelState {
                     changed.extend(more);
                 }
                 let ok = own_window::update(&app, cx, |app, window, cx| {
-                    for path in changed {
-                        if app.editor.watched_files.contains(&path) {
-                            app.editor_handle_external_change(&path, window, cx);
-                        }
+                    // A directory is named itself where its watch only starts
+                    // now, for all that went on in it before.
+                    let files = app.editor.watched_files.iter();
+                    let touched: Vec<PathBuf> = files
+                        .filter(|f| {
+                            changed.contains(*f)
+                                || f.parent().is_some_and(|dir| changed.contains(dir))
+                        })
+                        .cloned()
+                        .collect();
+                    for path in touched {
+                        app.editor_handle_external_change(&path, window, cx);
                     }
                 });
                 if ok.is_err() {
@@ -4726,6 +4734,61 @@ mod written_outside_gpui_tests {
         let _ = events.try_send(vec![path.clone()]);
         until(cx, "it is read again", &|app, cx| {
             app.editor.buffers[0].input.read(cx).value() == "two\n"
+        });
+    }
+
+    /// Checking out a branch without the directory and coming back. Which files
+    /// are open does not change by that, so nothing asks to watch it again.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_file_is_still_watched_once_its_directory_was_made_again(cx: &mut TestAppContext) {
+        launch(cx, false);
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(tmp.path()).unwrap();
+        let (dir, aside) = (tmp.join("gen"), tmp.join("aside"));
+        let path = dir.join("notes.txt");
+        for (dir, text) in [(&dir, "one\n"), (&aside, "two\n")] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("notes.txt"), text).unwrap();
+        }
+        let mut win = open_window(cx);
+        let app = win.app.clone();
+        let until =
+            |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&Tty7App, &gpui::App) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !app.read_with(cx, |app, cx| done(app, cx)) {
+                    assert!(Instant::now() < deadline, "never: {what}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    cx.executor().advance_clock(RELOAD_DEBOUNCE);
+                    cx.run_until_parked();
+                }
+            };
+        win.vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_linked_file(&path, None, None, false, window, cx)
+            })
+        });
+        until(cx, "it is watched", &|app, _| {
+            app.editor.watch_host.is_some() && app.editor.watched_files.contains(&path)
+        });
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        until(cx, "it is known to be gone", &|app, _| {
+            app.editor.buffers[0].conflict == Some(DiskConflict::Deleted)
+        });
+        // Nothing is written in it any more once it is there.
+        std::fs::rename(&aside, &dir).unwrap();
+        until(cx, "it is read again", &|app, cx| {
+            app.editor.buffers[0].input.read(cx).value() == "two\n"
+        });
+
+        std::fs::write(&path, "three\n").unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(10);
+        let file = std::fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        until(cx, "it is read once more", &|app, cx| {
+            app.editor.buffers[0].input.read(cx).value() == "three\n"
         });
     }
 }

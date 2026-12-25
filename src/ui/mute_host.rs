@@ -16,7 +16,7 @@ use tty7_core::daemon::control::Unanswered;
 use tty7_core::host::local::LocalHost;
 use tty7_core::host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output, SearchHit,
-    SharedHost, ShellInventory, WatchSub,
+    SharedHost, ShellInventory, WatchHandle, WatchSub,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +40,28 @@ pub(crate) struct MuteHost {
     asked: Mutex<Vec<&'static str>>,
     /// How many looks it was asked for. They go by `"stat"` in the two maps.
     looks: AtomicUsize,
+    /// `None` for a machine that watches nothing.
+    watches: Mutex<Option<Arc<Watches>>>,
+}
+
+/// Watches like this machine does, but may say that one of the directories
+/// could not be.
+#[derive(Default)]
+pub(crate) struct Watches {
+    pub(crate) refused: Mutex<Option<io::ErrorKind>>,
+    /// How often it was asked to watch a set of directories.
+    pub(crate) asked: AtomicUsize,
+}
+
+struct Watching(WatchSub, Arc<Watches>);
+
+impl WatchHandle for Watching {
+    fn set_dirs(&self, dirs: &[PathBuf]) -> io::Result<()> {
+        self.0.set_dirs(dirs)?;
+        self.1.asked.fetch_add(1, Ordering::SeqCst);
+        let refused = *self.1.refused.lock().unwrap();
+        refused.map_or(Ok(()), |why| Err(why.into()))
+    }
 }
 
 impl MuteHost {
@@ -51,7 +73,15 @@ impl MuteHost {
             meanwhile: Mutex::default(),
             asked: Mutex::default(),
             looks: AtomicUsize::new(0),
+            watches: Mutex::default(),
         })
+    }
+
+    pub(crate) fn watches(&self, refused: Option<io::ErrorKind>) -> Arc<Watches> {
+        let watches = Arc::new(Watches::default());
+        *watches.refused.lock().unwrap() = refused;
+        *self.watches.lock().unwrap() = Some(watches.clone());
+        watches
     }
 
     pub(crate) fn stay_silent(&self, change: &'static str, nth: usize, silent: Silent) {
@@ -185,8 +215,13 @@ impl Host for MuteHost {
         self.machine.shells()
     }
 
-    /// Nor does it tell of a change by itself.
-    fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
-        self.machine.watch(&[])
+    /// Nor does it tell of a change by itself, unless it [`Self::watches`].
+    fn watch(&self, dirs: &[PathBuf]) -> io::Result<WatchSub> {
+        let Some(watches) = self.watches.lock().unwrap().clone() else {
+            return self.machine.watch(&[]);
+        };
+        let sub = self.machine.watch(dirs)?;
+        let events = sub.events().clone();
+        Ok(WatchSub::new(events, Box::new(Watching(sub, watches))))
     }
 }
