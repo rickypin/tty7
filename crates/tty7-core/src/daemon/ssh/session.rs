@@ -13,7 +13,7 @@ use crate::daemon::remote_link::RemoteEntry;
 
 use super::ConnectionKey;
 use super::agent::AgentForwarding;
-use super::forward::RemoteForwardTable;
+use super::forward::{AgentOnLoan, RemoteForwardTable};
 
 const DATA_CHANNEL_DEPTH: usize = 16;
 
@@ -264,6 +264,7 @@ pub async fn drive_channel(
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut cmd_rx: PaneCommands,
     _conn: Arc<SshConnection>,
+    agent: Option<AgentOnLoan<'_>>,
     pane_closed: impl Future<Output = ()>,
 ) {
     let (mut from_shell, to_shell) = channel.split();
@@ -338,8 +339,10 @@ pub async fn drive_channel(
 
     // The pane first: what follows waits in line on a connection that may be
     // stuck, and neither whoever types nor whoever reads is to wait with it.
+    // Nor is the host to have the agent until then.
     drop(cmd_rx);
     drop(data_tx);
+    drop(agent);
     // Then the connection, which may be stuck handing over output that nobody
     // takes, and would not get to what follows.
     drop(from_shell);
@@ -910,7 +913,8 @@ mod tests {
         drop(reader);
 
         let (login, open) = (Vec::new(), std::future::pending());
-        drive_channel(channel, login, data_tx, cmd_rx, sshd.conn.clone(), open).await;
+        let conn = sshd.conn.clone();
+        drive_channel(channel, login, data_tx, cmd_rx, conn, None, open).await;
         sshd.wait_for_closed(1).await;
         assert_eq!(sshd.opened(), 1);
     }

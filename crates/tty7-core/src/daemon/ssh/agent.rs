@@ -6,7 +6,8 @@
 //! connection that has the agent or does not, and it does for as long as one
 //! of its panes forwards it.
 
-use std::sync::Arc;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use russh::client::{ChannelOpenHandle, Msg};
@@ -45,46 +46,52 @@ pub(super) async fn connect() -> Result<AgentClient<Socket>, russh::keys::Error>
 /// Whether the server at the other end of a connection can have the agent.
 #[derive(Clone)]
 pub struct AgentForwarding {
-    /// How many panes on the connection forward it.
-    panes: watch::Sender<usize>,
+    lent: Arc<Mutex<Weak<Loan>>>,
     room: Arc<Semaphore>,
     connect_within: Duration,
 }
 
-/// A pane that forwards the agent, until it is dropped.
-pub struct Forwards(watch::Sender<usize>);
+/// The agent, lent to a host for as long as one of the panes that forward it
+/// there holds this. The end of a loan is final: a pane that comes right after
+/// begins another, and what was using the agent does not go on with that.
+pub struct Loan(watch::Sender<()>);
 
-impl Drop for Forwards {
-    fn drop(&mut self) {
-        self.0.send_modify(|panes| *panes -= 1);
-    }
+/// Returns once the loan that `lent` is of has ended.
+async fn ended(lent: &mut watch::Receiver<()>) {
+    while lent.changed().await.is_ok() {}
 }
 
 impl AgentForwarding {
     pub(super) fn new(connect_within: Duration) -> Self {
         Self {
-            panes: watch::channel(0).0,
+            lent: Arc::default(),
             room: Arc::new(Semaphore::new(MOST_AT_ONCE)),
             connect_within,
         }
     }
 
-    /// For a pane that is about to ask its server to forward the agent, or why
-    /// it should not: there is none.
-    pub(super) async fn start(&self) -> Result<Forwards, String> {
-        self.connect().await?;
-        self.panes.send_modify(|panes| *panes += 1);
-        Ok(Forwards(self.panes.clone()))
+    /// Why no host should be told of an agent, if there is none here.
+    pub(super) async fn is_there(&self) -> Result<(), String> {
+        connect_within(self.connect_within).await.map(drop)
     }
 
-    async fn connect(&self) -> Result<AgentClient<Socket>, String> {
-        match tokio::time::timeout(self.connect_within, connect()).await {
-            Ok(connected) => connected.map_err(|e| e.to_string()),
-            Err(_) => Err(format!(
-                "the SSH agent did not take a connection within {:?}",
-                self.connect_within
-            )),
-        }
+    /// For a pane that forwards the agent to hold.
+    pub(super) fn lend(&self) -> Arc<Loan> {
+        let mut lent = self.lent.lock().unwrap();
+        lent.upgrade().unwrap_or_else(|| {
+            let loan = Arc::new(Loan(watch::channel(()).0));
+            *lent = Arc::downgrade(&loan);
+            loan
+        })
+    }
+
+    /// The loan there is now, for [`ended`].
+    pub(super) fn lent(&self) -> Option<watch::Receiver<()>> {
+        let lent = self.lent.lock().unwrap();
+        // Let go of again before the lock is: it must not be this one that
+        // hands a loan on to the next pane.
+        let loan = lent.upgrade()?;
+        Some(loan.0.subscribe())
     }
 
     /// Answers a server that opens a channel to the agent, and carries the
@@ -95,43 +102,86 @@ impl AgentForwarding {
     pub(super) fn serve(&self, host: String, channel: Channel<Msg>, reply: ChannelOpenHandle) {
         let forwarding = self.clone();
         tokio::spawn(async move {
-            let (agent, _room) = match forwarding.agent_for_the_host().await {
-                Ok(agent) => agent,
-                Err(why) => {
-                    log::warn!("{host} asked for the SSH agent and does not get it: {why}");
-                    let no = ChannelOpenFailure::AdministrativelyProhibited;
-                    return reply.reject(no).await;
-                }
+            let agent = async {
+                let agent = connect_within(forwarding.connect_within).await?;
+                Ok(agent.into_inner())
             };
-            reply.accept().await;
-            let (mut from_host, to_host) = channel.split();
-            let mut panes = forwarding.panes.subscribe();
-            let carried = carry(&mut from_host, to_host.make_writer(), agent.into_inner());
-            tokio::select! {
-                biased;
-                _ = panes.wait_for(|panes| *panes == 0) => {}
-                ended = carried => if let Err(why) = ended {
-                    log::warn!("{host} is cut off from the SSH agent: {why}");
-                }
-            }
-            // What follows waits in line on a connection that may itself be
-            // waiting for somebody to take this.
-            drop(from_host);
-            let _ = to_host.eof().await;
-            let _ = to_host.close().await;
+            forwarding.join(&host, channel, reply, agent).await;
         });
     }
 
-    async fn agent_for_the_host(
+    /// Joins `channel` to the agent that `connecting` comes to, for as long as
+    /// the loan lasts that there is now.
+    async fn join<A: AsyncRead + AsyncWrite + Unpin>(
         &self,
-    ) -> Result<(AgentClient<Socket>, OwnedSemaphorePermit), String> {
-        if *self.panes.borrow() == 0 {
-            return Err("no pane on this connection forwards it".to_string());
+        host: &str,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        connecting: impl Future<Output = Result<A, String>>,
+    ) {
+        let (mut lent, agent, room) = match self.agent_for_the_host(connecting).await {
+            Ok(agent) => agent,
+            Err(why) => {
+                log::warn!("{host} asked for the SSH agent and does not get it: {why}");
+                let no = ChannelOpenFailure::AdministrativelyProhibited;
+                return reply.reject(no).await;
+            }
+        };
+        let (mut from_host, to_host) = channel.split();
+        let mut accept = pin!(reply.accept());
+        let mut accepted = false;
+        // What is sent to the host waits in line on a connection that may be
+        // stuck. Neither the agent nor the room waits with it: both are gone
+        // when this is over, whatever it was doing.
+        let carried = tokio::select! {
+            biased;
+            () = ended(&mut lent) => Ok(()),
+            carried = async {
+                let _room = room;
+                accept.as_mut().await;
+                accepted = true;
+                carry(&mut from_host, to_host.make_writer(), agent).await
+            } => carried,
+        };
+        if let Err(why) = carried {
+            log::warn!("{host} is cut off from the SSH agent: {why}");
         }
+        // The connection may be stuck handing over what nobody takes here.
+        drop(from_host);
+        // An answer that is in line cannot be taken back, and without one the
+        // program over there would wait for good.
+        if !accepted {
+            accept.await;
+        }
+        let _ = to_host.eof().await;
+        let _ = to_host.close().await;
+    }
+
+    /// The agent and the room for one more to use it, with the loan it is
+    /// under.
+    async fn agent_for_the_host<A>(
+        &self,
+        connecting: impl Future<Output = Result<A, String>>,
+    ) -> Result<(watch::Receiver<()>, A, OwnedSemaphorePermit), String> {
+        const NOT_LENT: &str = "no pane on this connection forwards it";
+        let mut lent = self.lent().ok_or(NOT_LENT)?;
         let room = Arc::clone(&self.room)
             .try_acquire_owned()
             .map_err(|_| format!("{MOST_AT_ONCE} programs there are connected to it"))?;
-        Ok((self.connect().await?, room))
+        tokio::select! {
+            biased;
+            () = ended(&mut lent) => Err(NOT_LENT.to_string()),
+            agent = connecting => Ok((lent, agent?, room)),
+        }
+    }
+}
+
+async fn connect_within(limit: Duration) -> Result<AgentClient<Socket>, String> {
+    match tokio::time::timeout(limit, connect()).await {
+        Ok(connected) => connected.map_err(|e| e.to_string()),
+        Err(_) => Err(format!(
+            "the SSH agent did not take a connection within {limit:?}"
+        )),
     }
 }
 
@@ -232,7 +282,280 @@ impl Messages {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::{PrivateKey, PublicKey};
+    use russh::{client, server};
+    use tokio::io::DuplexStream;
+    use tokio::sync::{Notify, mpsc, oneshot};
+    use tokio::task::JoinHandle;
+
     use super::*;
+
+    const TOO_LONG: Duration = Duration::from_secs(20);
+
+    async fn in_time<T>(what: &str, it: impl Future<Output = T>) -> T {
+        match tokio::time::timeout(TOO_LONG, it).await {
+            Ok(it) => it,
+            Err(_) => panic!("never: {what}"),
+        }
+    }
+
+    async fn until(what: &str, mut so: impl FnMut() -> bool) {
+        in_time(what, async {
+            while !so() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    /// The client's end of a connection, which leaves what its server asks to
+    /// the test.
+    struct Client {
+        asked: mpsc::UnboundedSender<(Channel<Msg>, ChannelOpenHandle)>,
+        gets_stuck: Arc<AtomicBool>,
+        goes_on: Arc<Notify>,
+    }
+
+    impl client::Handler for Client {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, _key: &PublicKey) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn server_channel_open_agent_forward(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut client::Session,
+        ) -> Result<(), Self::Error> {
+            let _ = self.asked.send((channel, reply));
+            if self.gets_stuck.load(Ordering::SeqCst) {
+                self.goes_on.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    struct Server;
+
+    impl server::Handler for Server {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    type Opened = Result<Channel<server::Msg>, russh::Error>;
+
+    /// A connection, and the agent there is for its host.
+    struct Link {
+        forwarding: AgentForwarding,
+        server: server::Handle,
+        asked: mpsc::UnboundedReceiver<(Channel<Msg>, ChannelOpenHandle)>,
+        gets_stuck: Arc<AtomicBool>,
+        goes_on: Arc<Notify>,
+        _client: client::Handle<Client>,
+    }
+
+    impl Link {
+        async fn up() -> Link {
+            let (near, far) = tokio::io::duplex(64 << 10);
+            let config = server::Config {
+                auth_rejection_time_initial: Some(Duration::ZERO),
+                keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))],
+                ..Default::default()
+            };
+            let running = tokio::spawn(server::run_stream(Arc::new(config), far, Server));
+            let (tell, asked) = mpsc::unbounded_channel();
+            let gets_stuck = Arc::<AtomicBool>::default();
+            let goes_on = Arc::<Notify>::default();
+            let client = Client {
+                asked: tell,
+                gets_stuck: Arc::clone(&gets_stuck),
+                goes_on: Arc::clone(&goes_on),
+            };
+            let mut client = client::connect_stream(Default::default(), near, client)
+                .await
+                .expect("client handshake");
+            let running = running.await.unwrap().expect("server handshake");
+            let server = running.handle();
+            tokio::spawn(running);
+            let auth = client.authenticate_none("tester").await;
+            assert!(auth.expect("auth round trip").success());
+            Link {
+                forwarding: AgentForwarding::new(TOO_LONG),
+                server,
+                asked,
+                gets_stuck,
+                goes_on,
+                _client: client,
+            }
+        }
+
+        /// A program on the host connects to the agent: what comes of it over
+        /// there, and what the client is asked.
+        async fn program(&mut self) -> (JoinHandle<Opened>, Channel<Msg>, ChannelOpenHandle) {
+            let server = self.server.clone();
+            let opened = tokio::spawn(async move { server.channel_open_agent().await });
+            let asked = in_time("the client is asked", self.asked.recv()).await;
+            let (channel, reply) = asked.expect("the connection is up");
+            (opened, channel, reply)
+        }
+
+        fn join(
+            &self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            connecting: impl Future<Output = Result<DuplexStream, String>> + Send + 'static,
+        ) {
+            let forwarding = self.forwarding.clone();
+            tokio::spawn(async move {
+                forwarding.join("host", channel, reply, connecting).await;
+            });
+        }
+
+        /// A program that is let in, and the agent's end of it.
+        async fn joined(&mut self) -> (Channel<server::Msg>, DuplexStream) {
+            let (opened, channel, reply) = self.program().await;
+            let (here, agent) = tokio::io::duplex(1024);
+            self.join(channel, reply, std::future::ready(Ok(here)));
+            let opened = in_time("it is answered", opened).await.unwrap();
+            (opened.expect("let in"), agent)
+        }
+
+        /// Nothing that is to go out does from here on, until `goes_on` says so.
+        async fn is_stuck(&mut self) {
+            self.gets_stuck.store(true, Ordering::SeqCst);
+            let _ = self.program().await;
+        }
+
+        fn room(&self) -> usize {
+            self.forwarding.room.available_permits()
+        }
+    }
+
+    async fn is_asked(agent: &mut DuplexStream) {
+        let mut request = [0; 5];
+        let read = in_time("the agent is asked", agent.read_exact(&mut request)).await;
+        read.expect("it is not hung up on");
+    }
+
+    async fn is_hung_up_on(agent: &mut DuplexStream) {
+        let read = in_time("the agent is hung up on", agent.read(&mut [0; 5])).await;
+        assert_eq!(read.expect("the end"), 0);
+    }
+
+    async fn ends(program: &mut Channel<server::Msg>) {
+        in_time("the program is hung up on", async {
+            while program.wait().await.is_some() {}
+        })
+        .await;
+    }
+
+    const REQUEST: &[u8] = &[0, 0, 0, 1, 11];
+
+    #[tokio::test]
+    async fn the_next_loan_does_not_carry_on_the_one_before() {
+        let mut link = Link::up().await;
+        let loan = link.forwarding.lend();
+        let (mut program, mut agent) = link.joined().await;
+        program.data(REQUEST).await.expect("ask");
+        is_asked(&mut agent).await;
+
+        // Nothing else has a turn between these two, on the one thread there is.
+        drop(loan);
+        let _next = link.forwarding.lend();
+        is_hung_up_on(&mut agent).await;
+        ends(&mut program).await;
+
+        let (program, mut agent) = link.joined().await;
+        program.data(REQUEST).await.expect("ask");
+        is_asked(&mut agent).await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_taken_back_while_it_is_being_connected_to_is_refused() {
+        for (connects, lent_again) in [(false, false), (true, false), (true, true)] {
+            let mut link = Link::up().await;
+            let loan = link.forwarding.lend();
+            let (opened, channel, reply) = link.program().await;
+            let (connected, connecting) = oneshot::channel();
+            link.join(channel, reply, async { Ok(connecting.await.unwrap()) });
+            until("it is under way", || link.room() < MOST_AT_ONCE).await;
+
+            drop(loan);
+            let _next = lent_again.then(|| link.forwarding.lend());
+            let (here, mut agent) = tokio::io::duplex(1024);
+            let mut late = Some(connected);
+            if connects {
+                let _ = late.take().unwrap().send(here);
+            }
+            let opened = in_time("it is answered", opened).await.unwrap();
+            assert!(
+                matches!(
+                    opened,
+                    Err(russh::Error::ChannelOpenFailure(
+                        ChannelOpenFailure::AdministrativelyProhibited
+                    ))
+                ),
+                "{opened:?}"
+            );
+            if connects {
+                is_hung_up_on(&mut agent).await;
+            }
+            assert_eq!(link.room(), MOST_AT_ONCE);
+        }
+    }
+
+    /// The goodbye to a program that is let in waits then, and so does the answer
+    /// to some of the others, of which there are more than fit in the queue.
+    #[tokio::test]
+    async fn a_stuck_connection_keeps_neither_the_agent_nor_room() {
+        const WAIT: usize = 12;
+        let mut link = Link::up().await;
+        let loan = link.forwarding.lend();
+        let (mut program, agent) = link.joined().await;
+        let mut agents = vec![agent];
+        let (mut waiting, mut asked) = (Vec::new(), Vec::new());
+        for _ in 0..WAIT {
+            let (opened, channel, reply) = link.program().await;
+            waiting.push(opened);
+            asked.push((channel, reply));
+        }
+        link.is_stuck().await;
+        let connected = Arc::<AtomicUsize>::default();
+        for (channel, reply) in asked {
+            let (here, agent) = tokio::io::duplex(1024);
+            agents.push(agent);
+            let connected = Arc::clone(&connected);
+            link.join(channel, reply, async move {
+                connected.fetch_add(1, Ordering::SeqCst);
+                Ok(here)
+            });
+        }
+        until("all are connected", || {
+            connected.load(Ordering::SeqCst) == WAIT
+        })
+        .await;
+
+        drop(loan);
+        for agent in &mut agents {
+            is_hung_up_on(agent).await;
+        }
+        until("there is room again", || link.room() == MOST_AT_ONCE).await;
+
+        link.goes_on.notify_one();
+        ends(&mut program).await;
+        for opened in waiting {
+            let opened = in_time("it is answered", opened).await.unwrap();
+            ends(&mut opened.expect("the answer was in line")).await;
+        }
+    }
 
     #[test]
     fn messages_are_counted_however_they_are_cut_up() {

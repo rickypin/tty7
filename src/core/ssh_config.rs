@@ -179,7 +179,8 @@ pub struct ImportedProfile {
 pub struct IgnoredOption {
     /// Spelled as the file spells it. A report that says `identityagent` when
     /// the file says `IdentityAgent` sends the reader hunting for a typo that
-    /// is tty7's, not theirs.
+    /// is tty7's, not theirs. With its value when tty7 does keep others: that
+    /// `ForwardAgent` has no setting would not be true.
     pub option: String,
     pub hosts: Vec<String>,
 }
@@ -715,7 +716,7 @@ fn parse_config_file(
     true
 }
 
-/// Group the keywords no `SshProfile` field can hold, by keyword, over the
+/// Group the options no `SshProfile` field can hold, by keyword, over the
 /// blocks that name at least one host tty7 is actually importing.
 ///
 /// Grouping happens here rather than in `resolve_alias` because `resolve_alias`
@@ -727,7 +728,7 @@ fn parse_config_file(
 /// config's `SendEnv LANG` at the top is not something the import dropped from
 /// anyone's host; it is a line about hosts tty7 was never asked to import.
 fn ignored_options(blocks: &[HostBlock]) -> Vec<IgnoredOption> {
-    let mut by_keyword: BTreeMap<&str, IgnoredOption> = BTreeMap::new();
+    let mut by_option: BTreeMap<(&str, String), IgnoredOption> = BTreeMap::new();
     for block in blocks {
         let mut hosts: Vec<&String> = block
             .patterns
@@ -743,20 +744,25 @@ fn ignored_options(blocks: &[HostBlock]) -> Vec<IgnoredOption> {
             if option_is_kept(opt) {
                 continue;
             }
+            let value = match opt.key.as_str() {
+                "forwardagent" | "forwardx11" => first_word(&opt.value).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let option = format!("{} {value}", opt.spelled);
             // Keyed on the lowercased form so `IdentityAgent` under one host
             // and `identityagent` under another are one entry; the spelling
             // shown is the first one the file uses.
-            by_keyword
-                .entry(&opt.key)
+            by_option
+                .entry((&opt.key, value))
                 .or_insert_with(|| IgnoredOption {
-                    option: opt.spelled.clone(),
+                    option: option.trim_end().to_string(),
                     hosts: Vec::new(),
                 })
                 .hosts
                 .extend(hosts.iter().map(|host| (*host).clone()));
         }
     }
-    by_keyword
+    by_option
         .into_values()
         .map(|mut entry| {
             entry.hosts.sort();
@@ -1668,7 +1674,7 @@ mod tests {
         assert_eq!(
             report.ignored,
             [IgnoredOption {
-                option: "ForwardX11".into(),
+                option: "ForwardX11 yes".into(),
                 hosts: vec!["graphical".into()],
             }]
         );
@@ -1705,7 +1711,7 @@ mod tests {
         assert_eq!(
             report.ignored,
             [IgnoredOption {
-                option: "ForwardAgent".into(),
+                option: "ForwardAgent /run/other-agent.sock".into(),
                 hosts: vec!["other".into()],
             }]
         );

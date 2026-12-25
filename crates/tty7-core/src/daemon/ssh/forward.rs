@@ -15,6 +15,7 @@ use crate::daemon::protocol::{
     ForwardStatus, LoopbackForward, ManagedForward, NativeSshSpec, SshForwardKind, SshForwardRule,
 };
 
+use super::agent::{AgentForwarding, Loan};
 use super::session::SshConnection;
 use super::{ConnectionKey, SshManager};
 
@@ -549,12 +550,33 @@ impl OpenPane {
     }
 }
 
+/// A pane that can have forwards.
+struct Pane {
+    /// What its [`OpenPane`] watches.
+    open: tokio::sync::watch::Sender<()>,
+    agent: Option<Arc<Loan>>,
+}
+
+/// The agent, lent by a pane whose session goes on. It is taken back when this
+/// is dropped, or when the pane is closed if that comes first.
+pub struct AgentOnLoan<'a> {
+    forwards: &'a SshForwardRegistry,
+    pane_id: u64,
+}
+
+impl Drop for AgentOnLoan<'_> {
+    fn drop(&mut self) {
+        if let Some(pane) = self.forwards.panes.lock().unwrap().get_mut(&self.pane_id) {
+            pane.agent = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SshForwardRegistry {
-    /// The panes that can have forwards, each with the sender its
-    /// [`OpenPane`] watches. Whether a pane is closed is decided under this
-    /// lock alone, and it is taken before `owners`.
-    panes: Mutex<HashMap<u64, tokio::sync::watch::Sender<()>>>,
+    /// The panes that can have forwards. Whether a pane is closed is decided
+    /// under this lock alone, and it is taken before `owners`.
+    panes: Mutex<HashMap<u64, Pane>>,
     owners: Mutex<HashMap<ForwardOwner, Vec<ForwardEntry>>>,
     next_id: AtomicU64,
 }
@@ -562,8 +584,24 @@ pub struct SshForwardRegistry {
 impl SshForwardRegistry {
     pub fn open_pane(&self, pane_id: u64) -> OpenPane {
         let (open, watch) = tokio::sync::watch::channel(());
-        self.panes.lock().unwrap().insert(pane_id, open);
+        let pane = Pane { open, agent: None };
+        self.panes.lock().unwrap().insert(pane_id, pane);
         OpenPane(watch)
+    }
+
+    /// Lends the agent to the host a pane is on, unless the pane was closed
+    /// meanwhile.
+    pub(super) fn lend_agent(
+        &self,
+        pane_id: u64,
+        agent: &AgentForwarding,
+    ) -> Option<AgentOnLoan<'_>> {
+        let mut panes = self.panes.lock().unwrap();
+        panes.get_mut(&pane_id)?.agent = Some(agent.lend());
+        Some(AgentOnLoan {
+            forwards: self,
+            pane_id,
+        })
     }
 
     /// Puts a forward that has been started in the list. A pane that was
@@ -621,14 +659,14 @@ impl SshForwardRegistry {
         .await
     }
 
-    /// Closes the pane, before this returns: nothing more is started for it.
-    /// The future stops the forwards it had.
+    /// Closes the pane, before this returns: nothing more is started for it,
+    /// and it lends the agent to nobody. The future stops the forwards it had.
     pub fn teardown_pane(&self, pane_id: u64) -> impl Future<Output = ()> + Send + use<> {
         let (open, entries) = {
             let mut panes = self.panes.lock().unwrap();
             let mut owners = self.owners.lock().unwrap();
             let entries = owners.remove(&ForwardOwner::Pane(pane_id));
-            (panes.remove(&pane_id), entries)
+            (panes.remove(&pane_id).map(|pane| pane.open), entries)
         };
         let stop = Self::cancel_all(entries);
         // What still sets the pane up ends at this, and with it lets go of the

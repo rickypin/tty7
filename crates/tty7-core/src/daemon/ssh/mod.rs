@@ -47,7 +47,7 @@ use crate::daemon::shell_integration::remote;
 
 use agent::AgentForwarding;
 use auth::AuthLimits;
-use forward::{OpenPane, RemoteForwardTable};
+use forward::{AgentOnLoan, OpenPane, RemoteForwardTable};
 use handler::ClientHandler;
 use session::{CommandChannel, PaneCommands, drive_channel};
 
@@ -330,9 +330,8 @@ impl SshManager {
             Ok(None) => return Ok(()),
             Err(reason) => return Err((reason, data_tx)),
         };
-        // The host has the agent for as long as this is held.
-        let _forwards = match agent {
-            Ok(forwards) => forwards,
+        let agent = match agent {
+            Ok(agent) => agent,
             Err(reason) => {
                 let line = format!(
                     "\r\n\x1b[33mtty7: no SSH agent to forward to this host: {reason}\x1b[0m\r\n"
@@ -347,12 +346,14 @@ impl SshManager {
             login.push(b'\n');
         }
         let channel = channel.into_inner();
-        drive_channel(channel, login, data_tx, cmd_rx, conn, pane.closed()).await;
+        let closed = pane.closed();
+        drive_channel(channel, login, data_tx, cmd_rx, conn, agent, closed).await;
         Ok(())
     }
 
-    /// A shell for `pane`, the connection it is on, and the agent it forwards,
-    /// if it is to, or why there is none. `None` when the pane is closed first.
+    /// A shell for `pane`, the connection it is on, and the agent it lends to
+    /// the host, if it is to, or why there is none. `None` when the pane is
+    /// closed first.
     #[allow(clippy::too_many_arguments)]
     async fn start_shell(
         &'static self,
@@ -450,13 +451,17 @@ impl SshManager {
 
         // Not asked for when there is none, as `ssh` does it: programs over
         // there would try the agent they were promised, not other keys.
-        let agent = match spec.agent_forward {
-            true => conn.agent().start().await.map(Some),
-            false => Ok(None),
-        };
-        if let Ok(Some(_)) = agent {
+        let agent = if !spec.agent_forward {
+            Ok(None)
+        } else if let Err(reason) = conn.agent().is_there().await {
+            Err(reason)
+        } else {
+            let Some(lent) = self.forwards.lend_agent(pane_id, conn.agent()) else {
+                return Ok(None);
+            };
             let _ = channel.agent_forward(false).await;
-        }
+            Ok(Some(lent))
+        };
 
         // Only a bootstrap can carry the start directory. A bare shell request
         // has nowhere to put it short of typing a `cd` at the prompt, which
@@ -889,7 +894,7 @@ impl SshManager {
 type StartedShell = (
     CommandChannel,
     Arc<SshConnection>,
-    Result<Option<agent::Forwards>, String>,
+    Result<Option<AgentOnLoan<'static>>, String>,
 );
 
 /// Takes back what a dial asked when the dial ends without an answer. The

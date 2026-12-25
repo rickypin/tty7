@@ -1012,7 +1012,7 @@ mod closed_pane {
     }
 
     /// A pane's session on a manager of the test's own, without the pane.
-    struct Session {
+    pub(super) struct Session {
         id: u64,
         mgr: &'static SshManager,
         run: tokio::task::JoinHandle<Result<(), String>>,
@@ -1025,7 +1025,7 @@ mod closed_pane {
     }
 
     impl Session {
-        fn start(mgr: &'static SshManager, id: u64, spec: NativeSshSpec) -> Session {
+        pub(super) fn start(mgr: &'static SshManager, id: u64, spec: NativeSshSpec) -> Session {
             Self::asking(mgr, id, spec, nobody())
         }
 
@@ -1067,11 +1067,11 @@ mod closed_pane {
 
         /// Closes the pane and nothing else: the bridge, as a pane that is
         /// still held somewhere would keep it, stays up.
-        fn close(&self) {
+        pub(super) fn close(&self) {
             self.mgr.close_pane(self.id);
         }
 
-        async fn ended(self) {
+        pub(super) async fn ended(self) {
             tokio::time::timeout(TOO_LONG, self.run)
                 .await
                 .expect("the session went on after its pane was closed")
@@ -1740,7 +1740,7 @@ mod input_that_waits {
     impl Shell {
         /// Prints [`LINES`] lines, for as long as anybody takes them. The task
         /// ends once all of them are on their way.
-        fn prints(&self) -> tokio::task::JoinHandle<()> {
+        pub(super) fn prints(&self) -> tokio::task::JoinHandle<()> {
             let Shell {
                 server, channel, ..
             } = self.clone();
@@ -1809,7 +1809,10 @@ mod input_that_waits {
     /// nobody takes. `sent` counts what is asked of the connection meanwhile,
     /// without a pause: it stands still then. It would for want of a turn, too,
     /// on a busy machine, so this one has to get many in the meantime.
-    async fn stuck(prints: tokio::task::JoinHandle<()>, sent: impl Fn() -> usize) -> usize {
+    pub(super) async fn stuck(
+        prints: tokio::task::JoinHandle<()>,
+        sent: impl Fn() -> usize,
+    ) -> usize {
         tokio::time::timeout(TOO_LONG, async {
             prints.await.expect("the shell prints");
             let (mut before, mut turns) = (sent(), 0);
@@ -2013,6 +2016,7 @@ mod input_that_waits {
                 bridge.data_tx,
                 bridge.cmd_rx,
                 Arc::clone(&conn),
+                None,
                 std::future::pending(),
             ));
             let prints = host.seen.shell(0).prints();
@@ -2062,6 +2066,7 @@ mod input_that_waits {
                     bridge.data_tx,
                     bridge.cmd_rx,
                     Arc::clone(&conn),
+                    None,
                     std::future::ready(()),
                 );
                 tokio::time::timeout(TOO_LONG, running)

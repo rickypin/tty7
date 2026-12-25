@@ -172,12 +172,13 @@ that asks for it is refused.
 Only the host the pane is on gets the agent, and not the jump hosts on the way.
 A [remote workspace](/remote/workspaces) does not forward it.
 
-Panes with the same user, host, port and way there share one connection, also
-with a remote workspace on that host, and an SSH server gives the agent to a
-connection as a whole. So the programs in all of these may be able to use it,
-until you close the last pane that forwards it. What still uses the agent at
-that moment is cut off. Up to 32 programs can use it at once over one
-connection.
+Panes with the same user, host, port and way there may share one connection,
+also with a remote workspace on that host. When the server lets no more sessions
+into it, tty7 opens another one. An SSH server gives the agent to a connection as
+a whole, so the programs in everything that is on the same one may be able to
+use it. That is over when the last pane on it that forwards the agent is closed,
+or its session ends, and what still uses the agent then is cut off. Up to 32
+programs can use it at once over one connection.
 
 ### Advanced
 
@@ -340,10 +341,10 @@ nothing remembers how that one was connected.
 
 - No fallback to the system `ssh` binary
 - No `Match` or `canonicalize*` directives from `~/.ssh/config`
-- No X11 forwarding. The import names `ForwardX11 yes` among the options it did
-  not keep
-- No other agent than tty7's own: a `ForwardAgent` line with the path of a socket
-  forwards nothing, and the import names it too
+- No X11 forwarding, and `ForwardAgent` with the path of a socket forwards
+  nothing: tty7 uses the one agent. The import names these lines among the options
+  it did not keep, but only those under the name of a host, and not the ones under
+  a pattern such as `Host *` or above the first `Host`
 - No GSSAPI *directives* from `~/.ssh/config`. Kerberos `gssapi-with-mic` itself
   is supported — pick **GSSAPI** in a profile's Auth field — it is just not
   something the config-file resolution path reads

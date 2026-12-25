@@ -9,6 +9,8 @@ use russh::ChannelOpenFailure::{self, AdministrativelyProhibited};
 
 use super::super::agent::{MOST_AT_ONCE, MOST_WAITING};
 use super::agent::AuthSock;
+use super::closed_pane::Session;
+use super::input_that_waits::stuck;
 use super::*;
 
 const SIZE: WinSize = WinSize {
@@ -149,7 +151,9 @@ struct Pane {
     id: u64,
     shell: Shell,
     shows: Arc<Mutex<Vec<u8>>>,
-    _keeps: (session::SshWriter, Arc<SshSessionHandle>),
+    conn: Arc<SshConnection>,
+    handle: Arc<SshSessionHandle>,
+    _writer: session::SshWriter,
 }
 
 impl Pane {
@@ -183,7 +187,7 @@ impl Pane {
             nobody(),
             data_tx,
             cmd_rx,
-            slot,
+            Arc::clone(&slot),
         );
         let shows = Arc::<Mutex<Vec<u8>>>::default();
         tokio::task::spawn_blocking({
@@ -201,7 +205,9 @@ impl Pane {
             id,
             shell: host.seen.shell(before),
             shows,
-            _keeps: (writer, handle),
+            conn: slot.lock().unwrap().upgrade().expect("a connection"),
+            handle,
+            _writer: writer,
         }
     }
 
@@ -396,6 +402,78 @@ fn a_connection_has_the_agent_while_one_of_its_panes_forwards_it() {
     });
 }
 
+/// While the host is slow to open the session, and to say which shell it has.
+/// The answer comes in the end, for a pane that is gone.
+#[test]
+fn a_pane_closed_while_it_is_set_up_does_not_forward_it() {
+    for (step, lent) in [("open", false), ("exec", true)] {
+        let mgr = manager(FAR);
+        mgr.runtime.block_on(async {
+            let _agent = FakeAgent::start(Manner::Answers);
+            let host = Host::start(Plan::default()).await;
+            let other = Pane::open(mgr, 1, &host, false).await;
+            let is_lent = || other.conn.agent().lent().is_some();
+            let mut spec = host.spec();
+            spec.agent_forward = true;
+            let before = host.seen.count(step);
+            host.seen.hold(step);
+            let pane = Session::start(mgr, 2, spec);
+            until(step, || host.seen.count(step) > before).await;
+            assert_eq!(is_lent(), lent, "at {step}");
+
+            pane.close();
+            assert!(!is_lent(), "at {step}, closed");
+            host.seen.release();
+            pane.ended().await;
+            assert!(!is_lent(), "at {step}, over");
+            assert_eq!(host.seen.taken(), 1, "all on one connection");
+            refused(Program::start(&other.shell.server).await);
+            assert_eq!(host.seen.count("agent"), usize::from(lent), "at {step}");
+        });
+    }
+}
+
+/// The word that the session is over waits in line then, here behind output
+/// that nobody takes. The pane is closed, or its session ends some other way.
+#[test]
+fn a_stuck_connection_does_not_keep_the_agent() {
+    let mgr = manager(FAR);
+    mgr.runtime.block_on(async {
+        for (id, close) in [(1, true), (2, false)] {
+            let agent = FakeAgent::start(Manner::Answers);
+            let host = Host::start(Plan::default()).await;
+            let pane = Pane::open(mgr, id, &host, true).await;
+            let mut program = Program::start(&pane.shell.server).await.expect("let in");
+            program.lists_the_keys().await;
+
+            let other = pane.conn.open_session_channel().await.expect("a channel");
+            other.request_shell(true).await.expect("a shell");
+            until("the other shell is up", || host.seen.count("shell") == 2).await;
+            let prints = host.seen.shell(1).prints();
+            let told = Arc::new(AtomicUsize::new(0));
+            let telling = tokio::spawn({
+                let told = Arc::clone(&told);
+                async move {
+                    while other.window_change(80, 24, 0, 0).await.is_ok() {
+                        told.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            stuck(prints, || told.load(Ordering::SeqCst)).await;
+
+            match close {
+                true => pane.close(),
+                false => pane.handle.close(),
+            }
+            until("it is taken back", || pane.conn.agent().lent().is_none()).await;
+            until("the agent is hung up on", || agent.left() == 2).await;
+            assert_eq!(host.seen.count("signal HUP"), 0, "the host has been told");
+            telling.abort();
+            until("the host is told", || host.seen.count("signal HUP") == 1).await;
+        }
+    });
+}
+
 #[test]
 fn whichever_side_hangs_up_the_other_is_told() {
     let mgr = manager(FAR);
@@ -440,7 +518,7 @@ fn a_connection_that_ends_lets_go_of_the_agent() {
 /// The agent never hangs up by itself here, as one behind a named pipe does not
 /// when only the asking is over.
 #[test]
-fn the_last_answer_gets_there_after_the_last_request_and_ends_it() {
+fn every_answer_gets_there_after_the_last_request_and_ends_it() {
     let mgr = manager(FAR);
     mgr.runtime.block_on(async {
         let agent = FakeAgent::start(Manner::Waits);
@@ -448,12 +526,15 @@ fn the_last_answer_gets_there_after_the_last_request_and_ends_it() {
         let pane = Pane::open(mgr, 1, &host, true).await;
         let mut program = Program::start(&pane.shell.server).await.expect("let in");
         program.0.data(LIST).await.expect("ask");
+        program.0.data(LIST).await.expect("ask");
         program.0.eof().await.expect("nothing more to ask");
         // What a server sends comes in the order it is sent.
         let _next = Program::start(&pane.shell.server).await.expect("let in");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        agent.visits.let_go.notify_one();
-        assert_eq!(program.reads(NO_KEYS.len()).await, NO_KEYS);
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            agent.visits.let_go.notify_one();
+            assert_eq!(program.reads(NO_KEYS.len()).await, NO_KEYS);
+        }
         program.is_hung_up_on().await;
     });
 }
