@@ -12,6 +12,7 @@ use crate::daemon::protocol::WinSize;
 use crate::daemon::remote_link::RemoteEntry;
 
 use super::ConnectionKey;
+use super::agent::AgentForwarding;
 use super::forward::RemoteForwardTable;
 
 const DATA_CHANNEL_DEPTH: usize = 16;
@@ -449,6 +450,7 @@ pub struct SshConnection {
     #[allow(dead_code)]
     key: ConnectionKey,
     remote_forwards: RemoteForwardTable,
+    agent: AgentForwarding,
     alive: AtomicBool,
     remote_entry: tokio::sync::Mutex<Option<RemoteEntry>>,
     /// What this connection's server probe proved, once it has. See
@@ -464,12 +466,14 @@ impl SshConnection {
         handle: russh::client::Handle<super::handler::ClientHandler>,
         key: ConnectionKey,
         remote_forwards: RemoteForwardTable,
+        agent: AgentForwarding,
     ) -> Arc<Self> {
         Arc::new(Self {
             handle: Arc::new(handle),
             in_use: tokio::sync::watch::channel(()).0,
             key,
             remote_forwards,
+            agent,
             alive: AtomicBool::new(true),
             remote_entry: tokio::sync::Mutex::new(None),
             proved_server: Mutex::new(None),
@@ -480,6 +484,10 @@ impl SshConnection {
     #[allow(dead_code)]
     pub fn key(&self) -> &ConnectionKey {
         &self.key
+    }
+
+    pub(super) fn agent(&self) -> &AgentForwarding {
+        &self.agent
     }
 
     pub fn is_alive(&self) -> bool {

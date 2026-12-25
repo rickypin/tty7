@@ -141,13 +141,51 @@ that reach it through another host included. Afterwards the hosts that named it
 as their jump host show **(no longer saved)**. Give those another one, or clear
 the field to connect directly, and the hosts behind them connect again too.
 
+### Agent forwarding
+
+With agent forwarding on, a program on the host, such as `git` or `ssh`, can
+sign in elsewhere with the keys in the SSH agent of this machine. The keys stay
+here: the host sends what is to be signed and gets the signature back.
+
+It is off by default, and on for
+
+- a host with `ForwardAgent yes` in `~/.ssh/config`, whether you import it or
+  connect to its alias
+- a saved host with `"agent_forward": true` in
+  [servers.json](/reference/configuration#ssh). The host form has no field for
+  it, and importing a host again sets it to what `~/.ssh/config` says.
+
+<Warning>
+  While a pane that forwards the agent is open, whoever administers the host, or
+  has broken into it, can sign in with your keys wherever those are accepted.
+  Turn it on only for hosts you trust with that. To get through a host to
+  another one, a [jump host](#jump-hosts) does not need it.
+</Warning>
+
+The agent is the one tty7 signs in with: the one `SSH_AUTH_SOCK` named when
+tty7's server was started, and on Windows the OpenSSH agent unless that variable
+names another pipe. If it cannot be reached, the host is not told of an agent,
+so programs there go on to key files or a password, and a line in the pane says
+why. Open a new pane once the agent runs. If the agent goes away later, a program
+that asks for it is refused.
+
+Only the host the pane is on gets the agent, and not the jump hosts on the way.
+A [remote workspace](/remote/workspaces) does not forward it.
+
+Panes with the same user, host, port and way there share one connection, also
+with a remote workspace on that host, and an SSH server gives the agent to a
+connection as a whole. So the programs in all of these may be able to use it,
+until you close the last pane that forwards it. What still uses the agent at
+that moment is cut off. Up to 32 programs can use it at once over one
+connection.
+
 ### Advanced
 
 Behind **Advanced** on a profile, grouped:
 
 | Group | Fields |
 |---|---|
-| **Authentication** | Identity files (one path per line, `%h`/`%r` expand), agent forwarding |
+| **Authentication** | Identity files (one path per line, `%h`/`%r` expand) |
 | **Proxies** | ProxyCommand (`%h`/`%p`/`%r` substituted), SOCKS5 proxy, HTTP proxy |
 | **Algorithms** | KEX algorithms, ciphers, MACs, host-key algorithms, compression |
 | **Connection** | Keepalive interval and count, connect timeout, X11 forwarding |

@@ -80,6 +80,8 @@ struct Seen {
     /// The connection a remote forward was last asked for on.
     forwarding: Mutex<Option<russh::server::Handle>>,
     shells: Mutex<Vec<Shell>>,
+    /// The server's side of each connection that got through its handshake.
+    links: Mutex<Vec<russh::server::Handle>>,
 }
 
 /// A shell the server started, which does what a test tells it to.
@@ -179,8 +181,10 @@ impl Host {
                 };
                 let stream = relayed(socket, Arc::clone(&taking), in_the_clear);
                 let config = Arc::clone(&config);
+                let seen = Arc::clone(&taking);
                 tokio::spawn(async move {
                     if let Ok(running) = russh::server::run_stream(config, stream, handler).await {
+                        seen.links.lock().unwrap().push(running.handle());
                         let _ = running.await;
                     }
                 });
@@ -378,6 +382,15 @@ impl russh::server::Handler for Sshd {
         });
         self.seen.note("shell");
         session.channel_success(channel)
+    }
+
+    async fn agent_request(
+        &mut self,
+        _channel: russh::ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.seen.note("agent");
+        Ok(true)
     }
 
     async fn window_change_request(
@@ -656,6 +669,9 @@ fn a_jump_host_that_stops_answering_frees_itself_and_the_target() {
     });
 }
 
+#[cfg(unix)]
+mod agent_forwarding;
+
 /// The agent, on a socket `SSH_AUTH_SOCK` names.
 #[cfg(unix)]
 mod agent {
@@ -682,16 +698,36 @@ mod agent {
         PrivateKey::from(Ed25519Keypair::from_seed(&[21; 32]))
     }
 
-    /// The variable pointed at a running [`Agent`], until drop.
-    struct Running {
-        _dir: tempfile::TempDir,
+    /// The variable set for one test, until drop.
+    pub(super) struct AuthSock {
         old: Option<std::ffi::OsString>,
         _turn: MutexGuard<'static, ()>,
     }
 
+    impl AuthSock {
+        pub(super) fn set(path: Option<&std::path::Path>) -> AuthSock {
+            let turn = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::env::var_os("SSH_AUTH_SOCK");
+            // SAFETY: nextest runs each test in a process of its own; under a
+            // plain `cargo test` the lock keeps this file's tests apart.
+            unsafe {
+                match path {
+                    Some(path) => std::env::set_var("SSH_AUTH_SOCK", path),
+                    None => std::env::remove_var("SSH_AUTH_SOCK"),
+                }
+            }
+            AuthSock { old, _turn: turn }
+        }
+    }
+
+    /// The variable pointed at a running [`Agent`], until drop.
+    struct Running {
+        _dir: tempfile::TempDir,
+        _var: AuthSock,
+    }
+
     impl Running {
         fn start(agent: Agent) -> Running {
-            let turn = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().expect("scratch directory");
             let path = dir.path().join("agent");
             let listener = tokio::net::UnixListener::bind(&path).expect("bind the agent");
@@ -700,21 +736,16 @@ mod agent {
                     tokio::spawn(serve(agent, stream));
                 }
             });
-            let old = std::env::var_os("SSH_AUTH_SOCK");
-            // SAFETY: nextest runs each test in a process of its own; under a
-            // plain `cargo test` the lock keeps this file's tests apart.
-            unsafe { std::env::set_var("SSH_AUTH_SOCK", &path) };
             Running {
                 _dir: dir,
-                old,
-                _turn: turn,
+                _var: AuthSock::set(Some(&path)),
             }
         }
     }
 
-    impl Drop for Running {
+    impl Drop for AuthSock {
         fn drop(&mut self) {
-            // SAFETY: as in `start`; the lock is still held here.
+            // SAFETY: as in `set`; the lock is still held here.
             unsafe {
                 match &self.old {
                     Some(old) => std::env::set_var("SSH_AUTH_SOCK", old),
