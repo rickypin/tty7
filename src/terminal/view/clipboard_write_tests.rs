@@ -44,7 +44,7 @@ fn over_ssh() -> RemoteTarget {
 /// A pane that is `set_up`, with something on the clipboard already.
 fn pane(
     cx: &mut TestAppContext,
-    set_up: impl FnOnce(&mut TerminalView),
+    set_up: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
 ) -> (gpui::WindowHandle<TerminalView>, Stream) {
     crate::core::config::pin_test_config_dir();
     cx.executor().allow_parking();
@@ -59,14 +59,14 @@ fn pane(
             .expect("link-backed terminal");
         TerminalView::with_terminal(terminal, 1, window, cx)
     });
-    window.update(cx, |view, _, _| set_up(view)).unwrap();
+    window.update(cx, |view, _, cx| set_up(view, cx)).unwrap();
     (window, daemon)
 }
 
 /// The clipboard once a pane that is `set_up` has been sent `msgs`.
 fn clipboard_after(
     cx: &mut TestAppContext,
-    set_up: impl FnOnce(&mut TerminalView),
+    set_up: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
     msgs: Vec<DaemonMsg>,
 ) -> String {
     let (_window, mut daemon) = pane(cx, set_up);
@@ -117,7 +117,7 @@ fn assert_copies(
     cx: &mut TestAppContext,
     what: &str,
     copies: bool,
-    set_up: impl Fn(&mut TerminalView),
+    set_up: impl Fn(&mut TerminalView, &mut Context<TerminalView>),
 ) {
     // A write that names no selection is one to the clipboard.
     for selection in ["c", ""] {
@@ -131,13 +131,13 @@ fn assert_copies(
 
 #[gpui::test]
 fn a_program_on_this_computer_copies_text(cx: &mut TestAppContext) {
-    assert_copies(cx, "a local pane", true, |_| {});
+    assert_copies(cx, "a local pane", true, |_, _| {});
     let no_ssh = || Err("no SSH connection".to_string());
-    assert_copies(cx, "WSL", true, |view| {
+    assert_copies(cx, "WSL", true, |view, _| {
         let distro = "Ubuntu".into();
         view.set_workspace(on_machine(RemoteTarget::Wsl { distro }, no_ssh()));
     });
-    assert_copies(cx, "another server on this computer", true, |view| {
+    assert_copies(cx, "another server on this computer", true, |view, _| {
         let target = RemoteTarget::LocalStdio {
             program: "tty7-server".into(),
             args: Vec::new(),
@@ -149,8 +149,8 @@ fn a_program_on_this_computer_copies_text(cx: &mut TestAppContext) {
 #[gpui::test]
 fn text_from_an_ssh_pane_is_copied_only_where_its_host_may(cx: &mut TestAppContext) {
     for allowed in [true, false] {
-        assert_copies(cx, "an SSH pane", allowed, |view| {
-            view.set_ssh_spec(spec(allowed));
+        assert_copies(cx, "an SSH pane", allowed, |view, cx| {
+            view.set_ssh_spec(spec(allowed), cx);
         });
     }
 }
@@ -169,22 +169,22 @@ fn text_from_an_ssh_pane_attached_by_its_id_is_the_daemons_to_judge(cx: &mut Tes
             target: "me@build-box".into(),
         })),
     );
-    assert_eq!(clipboard_after(cx, |_| {}, msgs), "copied");
+    assert_eq!(clipboard_after(cx, |_, _| {}, msgs), "copied");
 }
 
 #[gpui::test]
 fn text_from_a_remote_workspace_is_copied_only_where_its_host_may(cx: &mut TestAppContext) {
     for allowed in [true, false] {
-        assert_copies(cx, "a remote workspace", allowed, |view| {
+        assert_copies(cx, "a remote workspace", allowed, |view, _| {
             view.set_workspace(on_machine(over_ssh(), Ok(spec(allowed))));
         });
     }
-    assert_copies(cx, "a machine there is no way to", false, |view| {
+    assert_copies(cx, "a machine there is no way to", false, |view, _| {
         view.set_workspace(on_machine(over_ssh(), Err("deleted".into())));
     });
-    assert_copies(cx, "an SSH pane inside one", false, |view| {
+    assert_copies(cx, "an SSH pane inside one", false, |view, cx| {
         view.set_workspace(on_machine(over_ssh(), Ok(spec(true))));
-        view.set_ssh_spec(spec(false));
+        view.set_ssh_spec(spec(false), cx);
     });
 }
 
@@ -193,7 +193,7 @@ fn text_from_a_remote_workspace_is_copied_only_where_its_host_may(cx: &mut TestA
 #[gpui::test]
 fn a_remote_workspace_pane_goes_by_the_switch_its_last_link_was_made_with(cx: &mut TestAppContext) {
     for allowed in [true, false] {
-        let (window, _lost) = pane(cx, |view| {
+        let (window, _lost) = pane(cx, |view, _| {
             view.set_workspace(on_machine(over_ssh(), Ok(spec(!allowed))));
         });
         let (client_side, mut daemon) = test_stream_pair();
@@ -223,7 +223,7 @@ fn a_program_that_asks_for_the_clipboard_is_told_nothing(cx: &mut TestAppContext
         for query in ["\x1b]52;c;?\x07", "\x1b]52;;?\x1b\\", "\x1b]52;p;?\x07"] {
             let kept = clipboard_after(
                 cx,
-                |view| view.ssh_spec = host.map(spec),
+                |view, _| view.ssh_spec = host.map(spec),
                 vec![DaemonMsg::Output(query.into())],
             );
             assert_eq!(kept, KEPT);
@@ -238,7 +238,7 @@ fn text_copied_before_a_window_came_is_not_copied_again(cx: &mut TestAppContext)
         DaemonMsg::Snapshot(b"\x1b]52;c;Y29waWVk\x07".to_vec()),
         DaemonMsg::Output(b"$ ".to_vec()),
     ];
-    assert_eq!(clipboard_after(cx, |_| {}, replay), KEPT);
+    assert_eq!(clipboard_after(cx, |_, _| {}, replay), KEPT);
 }
 
 fn frame(mime: &str, data: &[u8]) -> DaemonMsg {
@@ -264,7 +264,7 @@ fn text_sent_as_a_frame_is_copied_only_where_its_host_may(cx: &mut TestAppContex
         ] {
             let got = clipboard_after(
                 cx,
-                |view| view.set_workspace(on_machine(over_ssh(), Ok(spec(allowed)))),
+                |view, _| view.set_workspace(on_machine(over_ssh(), Ok(spec(allowed)))),
                 copies.iter().map(|c| frame(TEXT_PLAIN_MIME, c)).collect(),
             );
             assert_eq!(got, if allowed { kept } else { KEPT });

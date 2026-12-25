@@ -452,8 +452,10 @@ fn settle_rule(
         refusal: Some(refusal),
         restored: None,
     };
-    let Some(mut list) = route.try_list() else {
-        return failed(None, Refusal::Unreachable);
+    let mut list = match route.list() {
+        Ok(list) => list,
+        Err(e) if crate::terminal::pane_session_over(&e) => return failed(None, Refusal::of(&e)),
+        Err(_) => return failed(None, Refusal::Unreachable),
     };
     // A saved edit is a replace, and the rule being replaced has to come
     // out first: the ordinary edit keeps the bind port, and the far side
@@ -1622,9 +1624,10 @@ mod tests {
 mod forward_request_tests {
     use super::*;
     use crate::daemon::protocol::{
-        ClientMsg, DaemonMsg, PaneProcs, PortEntry, WorkspaceOp, WorkspaceRequest,
+        ClientMsg, DaemonMsg, DaemonVersion, PaneProcs, PortEntry, WorkspaceOp, WorkspaceRequest,
     };
     use crate::daemon::transport;
+    use crate::terminal::LocalPane;
     use crate::ui::app::test_window::harness_with_tabs;
     use gpui::{TestAppContext, VisualTestContext};
     use std::sync::{Arc, Condvar, Mutex};
@@ -1662,6 +1665,8 @@ mod forward_request_tests {
         hanging_up: bool,
         /// What the pane's processes listen on.
         ports: Vec<u16>,
+        /// How many daemons there were before this one.
+        before: u32,
     }
 
     #[derive(Clone)]
@@ -1709,6 +1714,12 @@ mod forward_request_tests {
             };
             let (lock, wake) = &*self.0;
             let mut s = lock.lock().unwrap();
+            if let ClientMsg::Version = msg {
+                return Some(DaemonMsg::Version(DaemonVersion {
+                    instance: format!("number {}", s.before),
+                    ..DaemonVersion::current()
+                }));
+            }
             let asked = match &msg {
                 ClientMsg::ListForwards { .. } => "list".to_string(),
                 ClientMsg::AddForward { rule, .. } => format!("add {}", rule.bind_port),
@@ -1962,10 +1973,18 @@ mod forward_request_tests {
         }
     }
 
+    /// Whose forwards the only pane there is has asked for.
+    fn the_pane(app: &Tty7App) -> ForwardOwnerKey {
+        let asked = app.loopback_panel.requests.list.first();
+        asked.map_or(owner_of(1), |request| request.owner)
+    }
+
+    fn owner_of(pane: u64) -> ForwardOwnerKey {
+        ForwardOwnerKey::Pane(LocalPane::for_test(pane).key())
+    }
+
     fn nothing_is_out(app: &Tty7App) -> bool {
-        !app.loopback_panel
-            .requests
-            .any_out(ForwardOwnerKey::Pane(1))
+        !app.loopback_panel.requests.any_out(the_pane(app))
     }
 
     /// Each forward the panel draws: its port, whether it is on, and what it
@@ -1974,7 +1993,7 @@ mod forward_request_tests {
         let panel = &app.loopback_panel;
         panel
             .requests
-            .rows(ForwardOwnerKey::Pane(1), 1, &panel.managed)
+            .rows(the_pane(app), 1, &panel.managed)
             .into_iter()
             .map(|row| (row.forward.bind_port, row.forward.enabled, row.note))
             .collect()
@@ -2002,20 +2021,8 @@ mod forward_request_tests {
         VisualTestContext,
         Vec<crate::daemon::transport::Stream>,
     ) {
-        use crate::daemon::protocol::{RemoteContext, RemoteKind, SshPhase};
         let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
-        for msg in [
-            DaemonMsg::RemoteContext(Some(RemoteContext {
-                kind: RemoteKind::NativeSsh,
-                argv: Vec::new(),
-                target: "build-box".into(),
-            })),
-            DaemonMsg::SshStatus {
-                phase: SshPhase::Connected,
-            },
-        ] {
-            msg.encode(&mut streams[0]).unwrap();
-        }
+        connect(&mut streams[0]);
         app.update(&mut vcx, |app, cx| {
             app.right_panel_visible = true;
             app.right_panel_tab = crate::core::config::RightPanelTab::Info;
@@ -2026,6 +2033,37 @@ mod forward_request_tests {
             app.right_panel.managed_fresh && app.loopback_panel.managed == forwards
         });
         (app, vcx, streams)
+    }
+
+    /// The window shows pane 1 anew.
+    fn attach_again(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+    ) -> crate::daemon::transport::Stream {
+        app.update_in(vcx, |app, window, cx| {
+            let (view, mut stream) = crate::terminal::view::quiet_test_ssh_pane(1, window, cx);
+            connect(&mut stream);
+            app.tabs[0].pane = crate::ui::pane::Pane::leaf(crate::ui::pane::PaneSlot::Ready(view));
+            cx.notify();
+            stream
+        })
+    }
+
+    /// What the daemon says of a pane with an SSH session that is up.
+    fn connect(pane: &mut crate::daemon::transport::Stream) {
+        use crate::daemon::protocol::{RemoteContext, RemoteKind, SshPhase};
+        for msg in [
+            DaemonMsg::RemoteContext(Some(RemoteContext {
+                kind: RemoteKind::NativeSsh,
+                argv: Vec::new(),
+                target: "build-box".into(),
+            })),
+            DaemonMsg::SshStatus {
+                phase: SshPhase::Connected,
+            },
+        ] {
+            msg.encode(pane).unwrap();
+        }
     }
 
     fn a_while_later(vcx: &mut VisualTestContext) {
@@ -2534,7 +2572,7 @@ mod forward_request_tests {
     /// Only the same rule for the same forwards, and in the same one's place.
     #[test]
     fn another_rule_is_another_request() {
-        let owner = ForwardOwnerKey::Pane(1);
+        let owner = owner_of(1);
         let rule = rule_of(&forward(0, 9000));
         let mut requests = ForwardRequests::default();
         let wanted = |rule: &SshForwardRule, replaces, any_port| Wanted::Rule {
@@ -2557,7 +2595,7 @@ mod forward_request_tests {
         let old = forward(1, 8080);
         let edit = wanted(&rule, Some(old), false);
         assert_eq!(requests.asks_for(owner, &edit), None);
-        let elsewhere = ForwardOwnerKey::Pane(2);
+        let elsewhere = owner_of(2);
         assert_eq!(requests.asks_for(elsewhere, &just_that), None);
         requests.list[0].progress = Progress::Failed("no".into());
         assert_eq!(requests.asks_for(owner, &just_that), None);
@@ -2605,7 +2643,7 @@ mod forward_request_tests {
             resize_echo: false,
             size_lease: false,
         };
-        ForwardRoute::new(1, Some(workspace))
+        ForwardRoute::new(LocalPane::for_test(1), Some(workspace))
     }
 
     /// Pane 1 of the daemon here is another one, with forwards of its own.
@@ -2623,6 +2661,33 @@ mod forward_request_tests {
             assert_eq!(change.unwrap_err().to_string(), "no SSH connection");
         }
         assert!(route.ensure_loopback("localhost", 3000).is_err());
+        assert_eq!(session.asked(), [""; 0]);
+    }
+
+    /// The daemon here can have another pane by its number.
+    #[test]
+    fn a_pane_whose_session_is_over_says_so() {
+        let session = FarSession::with(&[forward(1, 8080)]);
+        let route = ForwardRoute::new(LocalPane::gone(1), None);
+        let old = forward(1, 8080);
+        for wanted in [
+            Wanted::Rule {
+                rule: rule_of(&forward(0, 9000)),
+                replaces: None,
+                any_port: false,
+            },
+            Wanted::Rule {
+                rule: rule_of(&forward(0, 9000)),
+                replaces: Some(old.clone()),
+                any_port: false,
+            },
+            Wanted::Gone(old),
+        ] {
+            let settled = settle(&route, &wanted);
+            assert_eq!(settled.list, None);
+            let why = settled.refusal.unwrap().text();
+            assert_eq!(why, t(L10nKey::PaneSessionOver));
+        }
         assert_eq!(session.asked(), [""; 0]);
     }
 
@@ -2731,6 +2796,36 @@ mod forward_request_tests {
         assert!(!session.asked().contains(&"watched 3000".to_string()));
     }
 
+    /// A window can let go of a pane and attach to it again, by going to another
+    /// workspace and back. It is another pane that has the number after a
+    /// restart of the daemon.
+    #[gpui::test]
+    fn the_port_watch_remembers_a_pane_by_its_daemon(cx: &mut TestAppContext) {
+        let to_3000 = ManagedForward {
+            target_host: "localhost".into(),
+            target_port: 3000,
+            ..forward(1, 53000)
+        };
+        let session = FarSession::with(&[to_3000]);
+        let (app, mut vcx, _streams) = panel_of(&session, cx);
+        app.update(&mut vcx, |app, cx| app.remove_managed_forward(1, 1, cx));
+        until("it is gone", &app, &mut vcx, nothing_is_out);
+        session.set(|s| s.ports = vec![3000]);
+
+        let lists = |s: &FarSession| s.asked().iter().filter(|a| *a == "list").count();
+        let _attached = attach_again(&app, &mut vcx);
+        let before = lists(&session);
+        until("the watch has looked twice", &app, &mut vcx, |app| {
+            app.right_panel.managed_fresh && lists(&session) >= before + 2
+        });
+        let watched = || session.asked().contains(&"watched 3000".to_string());
+        assert!(!watched());
+
+        session.set(|s| s.before += 1);
+        let _started = attach_again(&app, &mut vcx);
+        until("the port is forwarded", &app, &mut vcx, |_| watched());
+    }
+
     /// The saved host opens the rule as it was last switched, so it is written
     /// there when it has been, and not when the session refused.
     #[gpui::test]
@@ -2797,11 +2892,11 @@ mod forward_request_tests {
         });
         until("it is gone", &app, &mut vcx, nothing_is_out);
         app.update(&mut vcx, |app, cx| {
-            let owner = ForwardOwnerKey::Pane(1);
+            let owner = app.forward_route(1, cx).owner_key();
             assert!(!app.show_forward_list(owner, asked_at, vec![forward(1, 8080)], cx));
             assert!(drawn(app).is_empty());
             let now = app.loopback_panel.requests.landed();
-            assert!(!app.show_forward_list(ForwardOwnerKey::Pane(2), now, vec![], cx));
+            assert!(!app.show_forward_list(owner_of(2), now, vec![], cx));
             assert!(app.show_forward_list(owner, now, vec![forward(3, 1)], cx));
         });
     }
@@ -2821,6 +2916,6 @@ mod forward_request_tests {
             assert_eq!(rows[0].forward.pane_id, 2);
             assert_eq!(rows[0].note, waiting(L10nKey::ForwardRemoving));
         }
-        assert!(requests.rows(ForwardOwnerKey::Pane(2), 2, &[]).is_empty());
+        assert!(requests.rows(owner_of(2), 2, &[]).is_empty());
     }
 }

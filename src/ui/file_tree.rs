@@ -1201,7 +1201,7 @@ impl Tty7App {
     pub(crate) fn file_tree_on_screen(&self, cx: &App) -> bool {
         self.right_panel_open(cx)
             && self.right_panel_tab == RightPanelTab::Files
-            && self.sftp_panel.open_pane_id.is_none()
+            && self.sftp_panel.open_pane.is_none()
     }
 
     fn file_tree_query(&self, cx: &App) -> String {
@@ -4728,7 +4728,7 @@ mod render_idle_gpui_tests {
         std::fs::write(&path, "changed").unwrap();
 
         let (on_screen, in_flight, marked) = app.update_in(&mut vcx, |app, _, cx| {
-            app.sftp_panel.open_pane_id = Some(7);
+            app.sftp_panel.open_pane = Some(crate::terminal::LocalPane::for_test(7));
             let on_screen = app.file_tree_on_screen(cx);
             app.file_tree_apply_fs_events(HostId::LOCAL, &HashSet::from([path.clone()]), cx);
             (
@@ -4746,7 +4746,7 @@ mod render_idle_gpui_tests {
         assert!(marked > 0, "but the change was recorded");
 
         app.update_in(&mut vcx, |app, _, cx| {
-            app.sftp_panel.open_pane_id = None;
+            app.sftp_panel.open_pane = None;
             cx.notify();
         });
         settle(&app, &mut vcx, &root);

@@ -2143,6 +2143,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::Replace => "覆盖",
         L10nKey::SftpNothingListed => "当时没有显示任何文件夹的内容，因此没有上传或新建任何内容。",
         L10nKey::SftpTargetGone => "面板已不再显示 {place}，因此没有在那里做任何改动。",
+        L10nKey::PaneSessionOver => {
+            "此窗格的会话已经结束，或者已经无法确认，因此没有发出请求。重新连接此窗格后可继续。"
+        }
         L10nKey::SftpErrorInvalidOctalMode => "无效的八进制模式",
         L10nKey::SettingsDaemonStaleDescInPlace => {
             "tty7 已更新。server 可原地替换，shell 不受影响；只有内置 SSH 的窗格会断开。"

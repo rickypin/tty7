@@ -2391,6 +2391,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpTargetGone => {
             "パネルは {place} を表示していないため、そこには何も変更を加えませんでした。"
         }
+        L10nKey::PaneSessionOver => {
+            "このペインのセッションは終了したか、確認できなくなったため、リクエストは送信していません。続けるにはペインを再接続してください。"
+        }
         L10nKey::SftpErrorInvalidOctalMode => "無効な 8 進数モードです",
         L10nKey::SettingsDaemonStaleDescInPlace => {
             "tty7 が更新されました。server はその場で入れ替わり、シェルは続きます。内蔵 SSH のペインだけ閉じます"

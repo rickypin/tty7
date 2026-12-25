@@ -2318,6 +2318,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SftpTargetGone => {
             "The panel no longer shows {place}, so nothing was changed there."
         }
+        L10nKey::PaneSessionOver => {
+            "This pane's session is over, or can no longer be confirmed, so no request was sent. Reconnect the pane to go on."
+        }
         L10nKey::SftpErrorInvalidOctalMode => "invalid octal mode",
         L10nKey::SettingsDaemonStaleDescInPlace => {
             "tty7 was updated. The server can swap itself in place and keep your shells; only built-in SSH panes close."

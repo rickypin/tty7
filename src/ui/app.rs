@@ -24,6 +24,7 @@ use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::daemon::protocol::{RemoteKind, ShellSpec, ssh_option_takes_value};
 use crate::daemon::spawn::DaemonMismatch;
 use crate::terminal::view::{ChildExited, TerminalView};
+use crate::terminal::{LocalPane, PaneKey};
 use crate::ui::agent_session_attention::WaitingNotificationBackend as _;
 use crate::ui::agent_session_data::{
     AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
@@ -2316,11 +2317,8 @@ impl Tty7App {
             .flat_map(|tab| tab.pane.terminals())
             .find_map(|leaf| {
                 let view = leaf.read(cx);
-                let workspace = view.workspace().cloned()?;
-                Some(ForwardRoute {
-                    pane_id: view.pane_id,
-                    workspace: Some(workspace),
-                })
+                view.workspace()?;
+                Some(view.forward_route())
             })
         else {
             return;
@@ -4411,7 +4409,7 @@ impl Tty7App {
     pub(crate) fn forward_route(&self, pane_id: u64, cx: &gpui::App) -> ForwardRoute {
         match self.pane_of_panel(pane_id, cx) {
             Some(leaf) => leaf.read(cx).forward_route(),
-            None => ForwardRoute::new(pane_id, None),
+            None => ForwardRoute::new(LocalPane::gone(pane_id), None),
         }
     }
 
@@ -4585,7 +4583,7 @@ impl Tty7App {
         if crate::ui::right_panel::targets_loopback_port(&forward, forward.target_port) {
             self.right_panel
                 .auto_dismissed
-                .entry(self.forward_route(pane_id, cx).owner_key())
+                .entry(self.forward_route(pane_id, cx).watched_key())
                 .or_default()
                 .insert(forward.target_port);
         }
@@ -10541,9 +10539,9 @@ impl Tty7App {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ForwardRoute {
-    pane_id: u64,
+    pane: LocalPane,
     workspace: Option<crate::terminal::PaneWorkspace>,
 }
 
@@ -10555,13 +10553,22 @@ pub(crate) struct ForwardRoute {
 /// every port the workspace had already forwarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ForwardOwnerKey {
-    Pane(u64),
+    Pane(PaneKey),
+    Workspace(crate::core::session::WorkspaceId),
+}
+
+/// The same for what the port watch has done and is not to do again. That holds
+/// for as long as the forwards can, which is longer than a window goes on
+/// showing the pane.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WatchedKey {
+    Pane(u64, Option<String>),
     Workspace(crate::core::session::WorkspaceId),
 }
 
 impl ForwardRoute {
-    pub(crate) fn new(pane_id: u64, workspace: Option<crate::terminal::PaneWorkspace>) -> Self {
-        Self { pane_id, workspace }
+    pub(crate) fn new(pane: LocalPane, workspace: Option<crate::terminal::PaneWorkspace>) -> Self {
+        Self { pane, workspace }
     }
 
     /// Which side of the daemon's own forward registry this route addresses —
@@ -10569,7 +10576,17 @@ impl ForwardRoute {
     pub(crate) fn owner_key(&self) -> ForwardOwnerKey {
         match &self.workspace {
             Some(ws) => ForwardOwnerKey::Workspace(ws.workspace),
-            None => ForwardOwnerKey::Pane(self.pane_id),
+            None => ForwardOwnerKey::Pane(self.pane.key()),
+        }
+    }
+
+    pub(crate) fn watched_key(&self) -> WatchedKey {
+        match &self.workspace {
+            Some(ws) => WatchedKey::Workspace(ws.workspace),
+            None => {
+                let (pane, daemon) = self.pane.on_its_daemon();
+                WatchedKey::Pane(pane, daemon)
+            }
         }
     }
 
@@ -10588,7 +10605,7 @@ impl ForwardRoute {
         }
         Ok(crate::terminal::RemoteTerminal::workspace_request(
             ws,
-            self.pane_id,
+            self.pane.id(),
             op,
         ))
     }
@@ -10596,15 +10613,17 @@ impl ForwardRoute {
     /// The forwards, or `None` when the far side did not answer — which says
     /// nothing about what it still has.
     pub(crate) fn try_list(&self) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
-        let Some(req) = self
-            .workspace_op(crate::daemon::protocol::WorkspaceOp::ListForwards)
-            .ok()?
+        self.list().ok()
+    }
+
+    /// [`Self::try_list`], for somebody who says why there are none to be had.
+    pub(crate) fn list(&self) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
+        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::ListForwards)?
         else {
-            return crate::terminal::RemoteTerminal::try_list_forwards(self.pane_id);
+            return crate::terminal::RemoteTerminal::list_forwards(&self.pane);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
             .inspect_err(|e| log::warn!("a workspace forward request failed: {e}"))
-            .ok()
     }
 
     pub(crate) fn add(
@@ -10615,7 +10634,7 @@ impl ForwardRoute {
             rule: rule.clone(),
         })?
         else {
-            return crate::terminal::RemoteTerminal::add_forward(self.pane_id, rule);
+            return crate::terminal::RemoteTerminal::add_forward(&self.pane, rule);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
@@ -10649,7 +10668,7 @@ impl ForwardRoute {
             })?
         else {
             return crate::terminal::RemoteTerminal::ensure_loopback_forward(
-                self.pane_id,
+                &self.pane,
                 remote_host,
                 remote_port,
             );
@@ -10674,9 +10693,7 @@ impl ForwardRoute {
             })?
         else {
             return crate::terminal::RemoteTerminal::set_forward_enabled(
-                self.pane_id,
-                forward_id,
-                enabled,
+                &self.pane, forward_id, enabled,
             );
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
@@ -10689,7 +10706,7 @@ impl ForwardRoute {
         let Some(req) =
             self.workspace_op(crate::daemon::protocol::WorkspaceOp::RemoveForward { forward_id })?
         else {
-            return crate::terminal::RemoteTerminal::remove_forward(self.pane_id, forward_id);
+            return crate::terminal::RemoteTerminal::remove_forward(&self.pane, forward_id);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
@@ -12244,7 +12261,7 @@ fn own_ssh_terminal(
                 let view = build_terminal_view(parts, spawn.font_size, window, cx);
                 // Without it there would be a shell in the pane's place once its
                 // tab had slept.
-                view.update(cx, |view, _| view.set_ssh_spec(spec));
+                view.update(cx, |view, cx| view.set_ssh_spec(spec, cx));
                 return Ok(view);
             }
             Err(e) => log::info!(

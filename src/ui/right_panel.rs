@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use crate::core::config::{Config, RightPanelTab};
 use crate::daemon::protocol::{ManagedForward, PaneProcs, PortProbe};
+use crate::terminal::LocalPane;
 use crate::ui::app::{
     CONTENT_INSET, TILE_GLYPH_XS, TILE_SIZE_SM, TILE_SIZE_XS, TITLE_BAR_BORDER, TitleStripRow as _,
     Tty7App, tile_trailing_inset,
@@ -360,15 +361,15 @@ pub(crate) struct RightPanelState {
     /// would otherwise re-announce every port the workspace had already
     /// forwarded.
     pub(crate) auto_forwarded:
-        std::collections::HashMap<crate::ui::app::ForwardOwnerKey, std::collections::HashSet<u16>>,
+        std::collections::HashMap<crate::ui::app::WatchedKey, std::collections::HashSet<u16>>,
     /// Ports whose forward the user deleted, per set of forwards. The watch
     /// does not rebuild these; asking for the port by hand (the Ports list)
     /// takes it off again.
     pub(crate) auto_dismissed:
-        std::collections::HashMap<crate::ui::app::ForwardOwnerKey, std::collections::HashSet<u16>>,
+        std::collections::HashMap<crate::ui::app::WatchedKey, std::collections::HashSet<u16>>,
     /// Automatic forwards asked for and not answered yet, so a poll that lands
     /// first does not ask a second time.
-    pub(crate) auto_pending: std::collections::HashSet<(crate::ui::app::ForwardOwnerKey, u16)>,
+    pub(crate) auto_pending: std::collections::HashSet<(crate::ui::app::WatchedKey, u16)>,
     /// Whether the last poll's forward list was an answer, not a failure.
     pub(crate) managed_fresh: bool,
     pub(crate) scroll: gpui::ScrollHandle,
@@ -655,8 +656,10 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let panel_open = self.right_panel_open(cx);
-        if let Some(open) = self.sftp_panel.open_pane_id
-            && (!panel_open || self.remote_files_pane(window, cx).map(|(id, _)| id) != Some(open))
+        if self.sftp_panel.open_pane.is_some()
+            && (!panel_open
+                || self.remote_files_pane(window, cx).map(|(pane, _)| pane)
+                    != self.sftp_panel.open_pane)
         {
             self.sftp_close_browser(cx);
         }
@@ -1789,7 +1792,7 @@ impl Tty7App {
                 let Some(route) = self.right_panel.procs_forwards.clone() else {
                     return;
                 };
-                let owner = route.owner_key();
+                let owner = route.watched_key();
                 cx.spawn(async move |this, cx| {
                     let built = cx
                         .background_executor()
@@ -1801,7 +1804,7 @@ impl Tty7App {
                             // an earlier deletion no longer stands.
                             app.right_panel
                                 .auto_forwarded
-                                .entry(owner)
+                                .entry(owner.clone())
                                 .or_default()
                                 .insert(port);
                             if let Some(d) = app.right_panel.auto_dismissed.get_mut(&owner) {
@@ -1954,7 +1957,7 @@ impl Tty7App {
                 .collect(),
             None => return,
         };
-        let owner = route.owner_key();
+        let owner = route.watched_key();
         let managed = &self.loopback_panel.managed;
         let dismissed = self.right_panel.auto_dismissed.get(&owner);
         let pending = &self.right_panel.auto_pending;
@@ -1966,7 +1969,7 @@ impl Tty7App {
             // Two rows may name one port — a pre-forking server puts one per
             // worker on screen — and they want one forward between them.
             if fresh.iter().any(|&(p, _)| p == port)
-                || pending.contains(&(owner, port))
+                || pending.contains(&(owner.clone(), port))
                 || dismissed.is_some_and(|d| d.contains(&port))
                 || managed.iter().any(|m| targets_loopback_port(m, port))
             {
@@ -1981,7 +1984,7 @@ impl Tty7App {
         // away, and this round trip crosses a network — does not ask again.
         self.right_panel
             .auto_pending
-            .extend(fresh.iter().map(|&(port, _)| (owner, port)));
+            .extend(fresh.iter().map(|&(port, _)| (owner.clone(), port)));
         cx.spawn(async move |this, cx| {
             let built = cx
                 .background_executor()
@@ -1997,7 +2000,7 @@ impl Tty7App {
                 .await;
             let _ = own_window::update(&this, cx, |app, window, cx| {
                 for (port, local) in built {
-                    app.right_panel.auto_pending.remove(&(owner, port));
+                    app.right_panel.auto_pending.remove(&(owner.clone(), port));
                     match local {
                         Ok(local) => {
                             // Said once per port. A forward rebuilt after the
@@ -2006,7 +2009,7 @@ impl Tty7App {
                             if app
                                 .right_panel
                                 .auto_forwarded
-                                .entry(owner)
+                                .entry(owner.clone())
                                 .or_default()
                                 .insert(port)
                             {
@@ -2197,9 +2200,8 @@ impl Tty7App {
     }
 
     fn render_panel_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let remote = self.remote_files_pane(window, cx);
-        let host = remote.as_ref().map(|(_, host)| host.clone());
-        if self.sftp_sync_pane(remote.map(|(id, _)| id), window, cx) {
+        let (pane, host) = self.remote_files_pane(window, cx).unzip();
+        if self.sftp_sync_pane(pane, window, cx) {
             return self.render_panel_sftp(host.unwrap_or_default(), window, cx);
         }
 
@@ -2286,7 +2288,7 @@ impl Tty7App {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<(LocalPane, String)> {
         use crate::daemon::protocol::{RemoteKind, SshPhase};
         let leaf = self.tabs.get(self.active)?.detail_pane(window, cx)?;
         let view = leaf.read(cx);
@@ -2297,7 +2299,7 @@ impl Tty7App {
         {
             return None;
         }
-        Some((view.pane_id, remote.target))
+        Some((view.local_pane(), remote.target))
     }
 }
 

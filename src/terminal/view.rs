@@ -1998,7 +1998,7 @@ impl TerminalView {
             view.default_title = name.to_string();
             view.title = name.to_string();
         }
-        view.ssh_spec = Some(parts.persist);
+        view.set_ssh_spec(parts.persist, cx);
         view
     }
 
@@ -2768,8 +2768,19 @@ impl TerminalView {
 
     /// For an SSH pane that was attached to: its daemon does not say how it was
     /// connected.
-    pub(crate) fn set_ssh_spec(&mut self, spec: Box<crate::daemon::protocol::NativeSshSpec>) {
+    ///
+    /// Finds out which daemon that is, while the pane's link is there to tell:
+    /// what is asked about the pane once the link is down needs it.
+    pub(crate) fn set_ssh_spec(
+        &mut self,
+        spec: Box<crate::daemon::protocol::NativeSshSpec>,
+        cx: &mut Context<Self>,
+    ) {
         self.ssh_spec = Some(spec);
+        let pane = self.local_pane();
+        cx.background_executor()
+            .spawn(async move { crate::terminal::LocalPane::learn(&[pane]) })
+            .detach();
     }
 
     pub fn ssh_phase(&self) -> Option<crate::daemon::protocol::SshPhase> {
@@ -4441,7 +4452,7 @@ impl TerminalView {
             return false;
         };
         let host = format!("{}@{}", spec.user, spec.host);
-        let route = crate::ui::sftp::SftpRoute::new(self.pane_id, self.workspace.clone());
+        let route = self.sftp_route();
         let cached = self.remote_clipboard_dir.clone();
         let pane_id = self.pane_id;
         cx.spawn(async move |this, cx| {
@@ -5118,10 +5129,7 @@ impl TerminalView {
             HistorySeedSource::WorkspaceHost => {
                 HistorySeedFetch::Host(self.workspace_host_history_files(cx))
             }
-            HistorySeedSource::PaneSftp => HistorySeedFetch::Sftp(crate::ui::sftp::SftpRoute::new(
-                self.pane_id,
-                self.workspace.clone(),
-            )),
+            HistorySeedSource::PaneSftp => HistorySeedFetch::Sftp(self.sftp_route()),
         }
     }
 
@@ -6604,7 +6612,7 @@ impl TerminalView {
         // — paint the "listing…" pill now, or a slow link reads as a broken
         // Tab key (#585).
         cx.notify();
-        let route = crate::ui::sftp::SftpRoute::new(self.pane_id, self.workspace.clone());
+        let route = self.sftp_route();
         let dir = req.dir.clone();
         let line = line.to_string();
         log::debug!(target: "tty7::completion", "listing {dir} over the remote's own connection");
@@ -7861,7 +7869,18 @@ impl TerminalView {
     /// through the workspace when there is one, and by pane id when there is
     /// not. The Ports list and the port watcher build the same thing.
     pub(crate) fn forward_route(&self) -> crate::ui::app::ForwardRoute {
-        crate::ui::app::ForwardRoute::new(self.pane_id, self.workspace.clone())
+        crate::ui::app::ForwardRoute::new(self.local_pane(), self.workspace.clone())
+    }
+
+    /// The same for the files on the host the pane is on.
+    pub(crate) fn sftp_route(&self) -> crate::ui::sftp::SftpRoute {
+        crate::ui::sftp::SftpRoute::new(self.local_pane(), self.workspace.clone())
+    }
+
+    /// The pane as this computer's daemon has it, for a request to that about
+    /// it. Means nothing for a pane of another machine but its number.
+    pub(crate) fn local_pane(&self) -> crate::terminal::LocalPane {
+        self.terminal.pane(self.pane_id)
     }
 
     fn loopback_plan(&self, cx: &gpui::App) -> LoopbackPlan {
@@ -12579,9 +12598,7 @@ pub(crate) fn quiet_test_ssh_pane_with(
     cx: &mut gpui::App,
 ) -> (gpui::Entity<TerminalView>, crate::daemon::transport::Stream) {
     let (view, stream) = quiet_test_pane(pane_id, window, cx);
-    view.update(cx, |view, _| {
-        view.ssh_spec = Some(Box::new(spec));
-    });
+    view.update(cx, |view, cx| view.set_ssh_spec(Box::new(spec), cx));
     (view, stream)
 }
 

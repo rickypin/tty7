@@ -20,6 +20,7 @@ mod link_hunt;
 mod link_probe;
 pub(crate) mod link_url;
 mod local_fs;
+mod local_pane;
 mod loopback;
 pub mod palette;
 pub(crate) mod pane_liveness;
@@ -35,6 +36,7 @@ mod smart_select;
 mod typeahead;
 pub mod view;
 
+pub(crate) use local_pane::{LocalPane, PaneKey, pane_session_over};
 #[cfg(test)]
 pub(crate) use remote::attach_refusal_for_test;
 pub(crate) use remote::notify_desktop;

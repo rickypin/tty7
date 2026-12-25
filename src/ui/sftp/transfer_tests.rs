@@ -12,8 +12,8 @@ use crate::daemon::protocol::{
 use crate::daemon::ssh::sftp::{remote_basename, upload_temp_name};
 use crate::daemon::ssh::workspace::job_key;
 use crate::daemon::transport;
-use crate::terminal::PaneWorkspace;
 use crate::terminal::view::quiet_test_ssh_pane;
+use crate::terminal::{LocalPane, PaneWorkspace};
 use crate::ui::app::last_drawn_gpui_tests::draw_and_close;
 use crate::ui::app::{Tab, Tty7App, test_window};
 use crate::ui::i18n::{L10nKey, t};
@@ -312,7 +312,8 @@ impl Transfers {
 
     fn over(&mut self) -> (Option<u64>, String) {
         let panel = |app: &Tty7App, _: &gpui::App| {
-            (app.sftp_panel.open_pane_id, app.sftp_panel.cwd.clone())
+            let open = app.sftp_panel.open_pane.as_ref();
+            (open.map(LocalPane::id), app.sftp_panel.cwd.clone())
         };
         self.app.read_with(&self.vcx, panel)
     }
@@ -504,7 +505,7 @@ fn a_listing_from_before_the_end_of_an_upload_is_not_the_last(cx: &mut TestAppCo
     s.app.update_in(&mut s.vcx, |app, window, cx| {
         app.active = 0;
         app.sftp_close_browser(cx);
-        app.sftp_sync_pane(Some(1), window, cx);
+        app.sftp_to_the_pane_in_front(window, cx);
         let mut far = far.lock().unwrap();
         far.taken_before = Some(far.files.clone());
         far.finish(upload);
@@ -920,7 +921,7 @@ fn the_line_of_another_pane_replaces_nothing_in_this_one(cx: &mut TestAppContext
         let no_cancel = &mut app.sftp_panel.cancel_failed;
         no_cancel.insert(refused, "no answer".into());
         app.active = 1;
-        app.sftp_sync_pane(Some(2), window, cx);
+        app.sftp_to_the_pane_in_front(window, cx);
         assert!(app.sftp_panel.jobs_error.is_some());
         assert_eq!(app.sftp_panel.jobs, [], "it is not about this pane");
         assert!(app.sftp_panel.cancel_failed.is_empty(), "nor is this");
@@ -964,7 +965,7 @@ fn an_answer_in_a_workspace_counts_in_its_other_panes(cx: &mut TestAppContext) {
             pane.update(cx, |pane, _| pane.set_workspace(Some(workspace.clone())));
         }
         app.sftp_close_browser(cx);
-        app.sftp_sync_pane(Some(1), window, cx);
+        app.sftp_to_the_pane_in_front(window, cx);
         assert!(app.sftp_transfers_footer(cx).is_some());
         app.sftp_replace_taken(refused, window, cx);
         let mut daemon = far.lock().unwrap();
@@ -974,7 +975,7 @@ fn an_answer_in_a_workspace_counts_in_its_other_panes(cx: &mut TestAppContext) {
         drop(daemon);
 
         app.active = 1;
-        app.sftp_sync_pane(Some(2), window, cx);
+        app.sftp_to_the_pane_in_front(window, cx);
         let line = app.sftp_panel.jobs[0].clone();
         assert!(line.taken && line.job_id == refused);
         assert!(!app.sftp_offers_to_replace(&line), "answered");
