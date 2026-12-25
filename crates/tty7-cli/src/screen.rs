@@ -92,21 +92,23 @@ pub fn render(segments: &[CaptureSegment]) -> String {
 const TAKE_AT: usize = 500;
 const CHUNK: usize = 256;
 
+/// Rows take memory only once they are there, and a few bytes can ask for
+/// thousands of them (`CSI b` repeats a character), so there is no number that
+/// a chunk is sure to stay below. Lines are counted in an `i32`.
+const NO_LIMIT: usize = i32::MAX as usize;
+
 /// The scrollback is output this segment pushed off its own screen, and all of
 /// it is wanted: dropping what scrolled away would answer a different question
 /// than the raw form does. Kept as rows it would be out of proportion to the
 /// output, since the shortest line takes a whole row of cells, so it becomes
-/// text as it comes. A row is final once it is up there; only all of them can
-/// go at once, when the program clears the scrollback.
+/// text as it comes. What is up there stays as it is, but for the end of the
+/// newest row (see [`take_scrollback`]), until the program clears all of it.
 fn render_segment(size: WinSize, bytes: &[u8]) -> String {
     let size = GridSize::of(size);
     let config = Config {
-        // No byte moves more than a screenful up, so this is never full. Rows
-        // take memory only once they are there.
-        scrolling_history: bytes.len().saturating_mul(size.rows).max(1),
+        scrolling_history: NO_LIMIT,
         ..Config::default()
     };
-    let limit = config.scrolling_history;
     let mut term = Term::new(config, &size, VoidListener);
     let mut parser: Processor<AtOnce> = Processor::new();
     let mut taken = String::new();
@@ -123,7 +125,7 @@ fn render_segment(size: WinSize, bytes: &[u8]) -> String {
             taken.clear();
         }
         if term.history_size() >= TAKE_AT {
-            take_scrollback(&mut term, &mut taken, limit);
+            take_scrollback(&mut term, &mut taken);
         }
     }
 
@@ -162,13 +164,15 @@ fn first_row(term: &Term<VoidListener>) -> Point {
     Point::new(term.topmost_line() + marked, Column(0))
 }
 
-/// Moves what is above the screen to the end of `text`, but for one row that
-/// says so.
-fn take_scrollback(term: &mut Term<VoidListener>, text: &mut String, limit: usize) {
-    let newest = Line(-1);
-    let end = Point::new(newest, term.last_column());
+/// Moves what is above the screen to the end of `text`, but for the newest row
+/// and one before it that says so. Of a row that ends a cell early, for a wide
+/// character that did not fit, that cell becomes a blank when the character is
+/// written over, and it is on the screen while its row is the newest one here.
+fn take_scrollback(term: &mut Term<VoidListener>, text: &mut String) {
+    let last = Line(-2);
+    let end = Point::new(last, term.last_column());
     text.push_str(&term.bounds_to_string(first_row(term), end));
-    let flags = term.grid()[newest][end.column].flags;
+    let flags = term.grid()[last][end.column].flags;
     // A wide character that did not fit in the last row it is asked for is
     // added to it, though here it comes with the next.
     if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && term.columns() >= 2 {
@@ -178,9 +182,9 @@ fn take_scrollback(term: &mut Term<VoidListener>, text: &mut String, limit: usiz
         text.push('\n');
     }
     let grid = term.grid_mut();
-    grid.update_history(1);
-    grid.update_history(limit);
-    grid[newest][Column(0)].c = MARK;
+    grid.update_history(2);
+    grid.update_history(NO_LIMIT);
+    grid[last][Column(0)].c = MARK;
 }
 
 /// A synchronized update keeps a half-drawn screen from being shown. Nobody
@@ -373,6 +377,21 @@ mod tests {
     }
 
     #[test]
+    fn a_character_repeated_by_the_terminal_is_there_every_time() {
+        let text = plain(80, 24, "A\x1b[65535b\r\nB\x1b[65535b");
+        let all = |c: &str| c.repeat(65_536);
+        assert!(text == format!("{}\n{}", all("A"), all("B")));
+    }
+
+    #[test]
+    fn a_wide_character_written_over_after_its_row_was_wrapped_leaves_a_blank() {
+        let bytes = "ab宽\rX\r\n".repeat(20_000);
+        let text = plain(3, 1, &bytes);
+        assert!(text == with_every_row(size(3, 1), bytes.as_bytes()));
+        assert!(text.lines().all(|line| line == "ab X"));
+    }
+
+    #[test]
     fn a_program_that_clears_the_scrollback_leaves_only_what_came_after() {
         for clear in ["\x1b[H\x1b[2J\x1b[3J", "\x1bc"] {
             let text = plain(80, 24, &format!("{}{clear}after\r\n", lines(5_000)));
@@ -434,7 +453,8 @@ mod tests {
                     340..350 => bytes.push_str("\x1b[2A"),
                     350..360 => bytes.push_str("\x1b[3;2H"),
                     360..370 => bytes.push_str("\x1b[2S"),
-                    370..380 => bytes.push_str("\x1b[2J"),
+                    370..375 => bytes.push_str("\x1b[2J"),
+                    375..380 => bytes.push_str("\x1b[90b"),
                     380..385 => bytes.push_str("\x1b[2;4r"),
                     385..391 => bytes.push_str("\x1b[r"),
                     391 => bytes.push_str("\x1b[?1049h"),
