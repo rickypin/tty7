@@ -486,6 +486,15 @@ impl FileTreeState {
             },
             move |app, result: std::io::Result<(Arc<WatchSub>, std::io::Result<()>)>, cx| {
                 app.file_tree.watch_opening = false;
+                // The window can be on another machine by now, or on another
+                // connection to this one. That is neither watched nor refused.
+                let now = app.active_host(cx);
+                if !(now.as_ref()).is_some_and(|now| Arc::ptr_eq(now, &opened_host)) {
+                    if let Some(now) = now {
+                        app.file_tree_sync_watch(now, cx);
+                    }
+                    return;
+                }
                 let (sub, covered) = match result {
                     Ok(sub) => sub,
                     Err(e) => {
