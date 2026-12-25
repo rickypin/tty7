@@ -949,8 +949,9 @@ fn a_link_in_the_preview_opens_only_the_web(cx: &mut TestAppContext) {
                 <p><a href=\"ssh://host/b\">ten eleven twelve</a></p>\n";
     let mut file = OpenOnDisk::holding(text.as_bytes(), cx);
     let (app, id) = (file.app.clone(), file.id);
-    app.update_in(&mut file.vcx, |app, _, _| {
+    app.update_in(&mut file.vcx, |app, _, cx| {
         app.buffer_mut(id).unwrap().preview = true;
+        app.editor_sync_preview(id, cx);
     });
     let (opened, asked) = crate::ui::links::clicks::everywhere(cx, move |_, cx| {
         app.update(cx, |app, cx| app.render_editor_body(Some(id), 0, cx))

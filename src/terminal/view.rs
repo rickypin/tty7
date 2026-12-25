@@ -482,6 +482,13 @@ pub struct TerminalView {
     /// root while the shell sits in a member crate.
     link_repo_root: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>,
     link_repo_root_pending: bool,
+    /// The hunt a click has started, called off by the next such click.
+    link_hunt: Option<Task<()>>,
+    /// Directories such hunts found a relative path measured from, newest
+    /// first, and where the pane was then. The next path the same program
+    /// prints underlines by them; what a click on it opens is hunted for again,
+    /// as there may be more than one by now.
+    link_learned_bases: Option<(LinkPlace, Vec<std::path::PathBuf>)>,
     /// The verdict of `should_show_context_menu` for the most recent right
     /// mouse-down, latched so the menu builder — which gpui-component runs on a
     /// deferred callback, one turn after the click — can still see the
@@ -713,15 +720,19 @@ enum GridLink {
 enum LinkAt {
     /// A link, and the cells it covers as one run per row.
     Found(LinkTarget, Vec<(Point, Point)>),
-    /// A token that parses as a path, that nothing has answered for.
-    /// `pending` separates the two reasons: the path is not there, or the host
-    /// that would know has not replied yet.
+    /// A token that parses as a path, that nothing has answered for, and the
+    /// cells it covers. `pending` separates the two reasons: the path is not
+    /// there, or the host that would know has not replied yet.
     Unresolved {
         candidate: super::search::FileCandidate,
         pending: bool,
+        runs: Vec<(Point, Point)>,
     },
     None,
 }
+
+/// The host a pane's relative paths are on, and the directory it is in there.
+type LinkPlace = (crate::ui::host_ops::HostId, std::path::PathBuf);
 
 /// What it takes to open one of a pane's loopback ports from this machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2206,6 +2217,8 @@ impl TerminalView {
             link_answers: None,
             link_repo_root: None,
             link_repo_root_pending: false,
+            link_hunt: None,
+            link_learned_bases: None,
             context_menu_allowed: true,
             menu_link: None,
             scroll_debt: 0.,
@@ -7378,6 +7391,7 @@ impl TerminalView {
         if !cx.global::<Config>().link_url {
             return false;
         }
+        self.link_hunt = None;
         let include_loopback = self.can_forward_loopback(cx);
         match self.resolve_link_now(col, row, include_loopback, cx) {
             LinkAt::Found(LinkTarget::Url(url), ..) => self.open_url(&url, window, cx),
@@ -7390,7 +7404,12 @@ impl TerminalView {
                 },
                 ..,
             ) => self.open_file_link(path, line, column, is_dir, window, cx),
-            LinkAt::Unresolved { candidate, pending } => {
+            LinkAt::Unresolved {
+                candidate, pending, ..
+            } => {
+                if !pending && self.hunt_link(&candidate, window, cx) {
+                    return true;
+                }
                 return self.report_unresolved_link(&candidate, pending, window, cx);
             }
             LinkAt::None => return false,
@@ -7537,6 +7556,136 @@ impl TerminalView {
         if let Err(e) = outcome {
             self.warn_file_open_failed(&path, &e, window, cx);
         }
+    }
+
+    /// Goes looking for a relative path none of the pane's roots hold, and
+    /// opens it once found - see [`super::link_hunt`]. Returns whether a hunt
+    /// was started; when it comes back empty it reports the miss itself.
+    fn hunt_link(
+        &mut self,
+        candidate: &super::search::FileCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use super::link_hunt;
+
+        let Some(hunt) = self.link_hunt_for(candidate, cx) else {
+            return false;
+        };
+        let Some(host) = self.host(cx) else {
+            return false;
+        };
+        let asked_at = (self.host_id, hunt.cwd().to_path_buf());
+        let candidate = candidate.clone();
+        let until = std::time::Instant::now() + link_hunt::time();
+        let answer = link_hunt::start(hunt, host, until);
+        self.link_hunt = Some(cx.spawn_in(window, async move |this, cx| {
+            let hunted = local_fs::next(&answer, until)
+                .await
+                .unwrap_or(link_hunt::Hunted::Unfinished);
+            // The window asked for, see `own_window`.
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |view, cx| {
+                    // Who has gone somewhere else since does not expect a file
+                    // to open there, nor to hear of it.
+                    if view.link_place() == Some(asked_at)
+                        && view.focus_handle.contains_focused(window, cx)
+                    {
+                        view.finish_link_hunt(hunted, &candidate, window, cx);
+                    }
+                })
+            });
+        }));
+        true
+    }
+
+    fn link_hunt_for(
+        &mut self,
+        candidate: &super::search::FileCandidate,
+        cx: &mut Context<Self>,
+    ) -> Option<super::link_hunt::LinkHunt> {
+        let home = crate::ui::path_display::home_for_host(cx, self.host_id);
+        super::link_hunt::LinkHunt::new(candidate, &self.link_roots(cx), home)
+    }
+
+    fn link_place(&self) -> Option<LinkPlace> {
+        (self.cwd_is_on_host())
+            .then(|| self.effective_host_cwd())
+            .flatten()
+            .map(|cwd| (self.host_id, cwd))
+    }
+
+    fn finish_link_hunt(
+        &mut self,
+        hunted: super::link_hunt::Hunted,
+        candidate: &super::search::FileCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::link_hunt::Hunted;
+
+        let path = &candidate.path;
+        let message = match hunted {
+            Hunted::Found(found) => {
+                self.learn_link_base(found.base);
+                self.recompute_link_hover(cx);
+                let (line, column) = (candidate.line, candidate.column);
+                return self.open_file_link(found.path, line, column, found.is_dir, window, cx);
+            }
+            Hunted::Missing => {
+                self.report_unresolved_link(candidate, false, window, cx);
+                return;
+            }
+            Hunted::Several(one, other) => t_fmt(
+                L10nKey::LinkFileSeveral,
+                &[
+                    ("path", path),
+                    ("one", &one.display().to_string()),
+                    ("other", &other.display().to_string()),
+                ],
+            ),
+            Hunted::Unfinished => t_fmt(L10nKey::LinkFileUnfinished, &[("path", path)]),
+        };
+        window.push_notification(message, cx);
+    }
+
+    fn learn_link_base(&mut self, base: std::path::PathBuf) {
+        const MAX_LEARNED_BASES: usize = 4;
+        let Some(place) = self.link_place() else {
+            return;
+        };
+        let mut bases = match self.link_learned_bases.take() {
+            Some((learned_at, bases)) if learned_at == place => bases,
+            _ => Vec::new(),
+        };
+        bases.retain(|known| *known != base);
+        bases.insert(0, base);
+        bases.truncate(MAX_LEARNED_BASES);
+        self.link_learned_bases = Some((place, bases));
+    }
+
+    /// Whether the path is there when it is measured from where a hunt found
+    /// an earlier one.
+    fn is_in_a_learned_base(
+        &mut self,
+        candidate: &super::search::FileCandidate,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let place = self.link_place();
+        let bases = match &self.link_learned_bases {
+            Some((learned_at, bases)) if place.as_ref() == Some(learned_at) => bases.clone(),
+            _ => return false,
+        };
+        let Some(hunt) = self.link_hunt_for(candidate, cx) else {
+            return false;
+        };
+        let (found, _) = self.with_link_probe(cx, |probe| {
+            bases.iter().any(|base| {
+                let answer = probe(&hunt.path_from(base), candidate.require_file());
+                matches!(answer, super::search::Probe::Hit { .. })
+            })
+        });
+        found
     }
 
     /// Says why a path-shaped token did not open anything.
@@ -7871,7 +8020,17 @@ impl TerminalView {
                 armed,
                 declared: None,
             }),
-            (None, LinkAt::Unresolved { .. } | LinkAt::None) => None,
+            (
+                None,
+                LinkAt::Unresolved {
+                    candidate, runs, ..
+                },
+            ) => (self.is_in_a_learned_base(&candidate, cx)).then_some(HoveredLink {
+                runs,
+                armed,
+                declared: None,
+            }),
+            (None, LinkAt::None) => None,
         }
     }
 
@@ -7950,8 +8109,8 @@ impl TerminalView {
             true => self.link_roots(cx),
             false => super::search::LinkRoots::default(),
         };
-        let (link, pending) = self.with_link_probe(cx, |probe| {
-            super::search::link_at(&text, click_idx, &roots, files, probe)
+        let ((link, candidates), pending) = self.with_link_probe(cx, |probe| {
+            super::search::link_at_with_candidates(&text, click_idx, &roots, files, probe)
         });
         let link = link.or_else(|| {
             include_loopback.then(|| {
@@ -7979,10 +8138,19 @@ impl TerminalView {
             // Nothing answered. Hand back what the token *said* so a click can
             // say so out loud instead of looking broken.
             None => match files
-                .then(|| super::search::unresolved_candidate(&text, click_idx, roots.style))
+                .then(|| super::search::unresolved_candidate(&text, &candidates, roots.style))
                 .flatten()
             {
-                Some(candidate) => LinkAt::Unresolved { candidate, pending },
+                Some(candidate) => {
+                    let term = self.terminal.term.lock();
+                    let cells = &points[candidate.start..=candidate.end];
+                    let runs = super::smart_select::row_runs(&term, cells);
+                    LinkAt::Unresolved {
+                        candidate,
+                        pending,
+                        runs,
+                    }
+                }
                 None => LinkAt::None,
             },
         }
@@ -8072,7 +8240,11 @@ impl TerminalView {
                 },
                 runs,
             ),
-            None => LinkAt::Unresolved { candidate, pending },
+            None => LinkAt::Unresolved {
+                candidate,
+                pending,
+                runs,
+            },
         }
     }
 
@@ -13591,7 +13763,9 @@ mod gpui_tests {
                     "nothing underlines for a name that is not on disk"
                 );
                 match view.resolve_link_now(gone, 0, false, cx) {
-                    LinkAt::Unresolved { candidate, pending } => {
+                    LinkAt::Unresolved {
+                        candidate, pending, ..
+                    } => {
                         assert_eq!(candidate.path, "scratchpad/gone.md");
                         assert!(
                             candidate.looks_like_a_path(view.link_path_style()),
@@ -21813,6 +21987,234 @@ mod gpui_tests {
                 assert_eq!(view.cmd.text(), "make", "↑ never lands on a command twice");
             })
             .unwrap();
+    }
+
+    /// A click on a relative path that is not under the pane's directory.
+    mod link_hunts {
+        use super::*;
+        use crate::terminal::local_fs::dead::Mount;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        /// A pane in the repository `app`, with other folders beside that.
+        struct Pane {
+            root: PathBuf,
+            window: gpui::WindowHandle<gpui_component::Root>,
+            view: Entity<TerminalView>,
+            daemon: Stream,
+            opened: std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, bool)>>>,
+        }
+
+        impl Pane {
+            fn new(cx: &mut TestAppContext, what: &str, files: &[&str]) -> Self {
+                let root =
+                    std::env::temp_dir().join(format!("tty7-hunts-{what}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(root.join("app/.git")).unwrap();
+                let (window, view, daemon) = rooted_harness(cx);
+                let opened = asked_files(cx, &view);
+                let mut pane = Self {
+                    root,
+                    window,
+                    view,
+                    daemon,
+                    opened,
+                };
+                for file in files {
+                    pane.write(file);
+                }
+                pane.go_to(cx, "app");
+                pane.focus(cx, true);
+                pane
+            }
+
+            fn write(&self, file: &str) {
+                let path = self.root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "").unwrap();
+            }
+
+            fn go_to(&mut self, cx: &mut TestAppContext, dir: &str) {
+                let dir = self.root.join(dir);
+                DaemonMsg::Cwd(dir.clone())
+                    .encode(&mut self.daemon)
+                    .unwrap();
+                wait_for_view(cx, &self.view, "the directory", |view, _| {
+                    view.cwd().as_deref() == Some(dir.as_path())
+                });
+            }
+
+            fn print(&mut self, cx: &mut TestAppContext, text: &str) {
+                print_plain(cx, &self.view, &mut self.daemon, text);
+            }
+
+            /// Puts the focus on the pane, or on nothing.
+            fn focus(&self, cx: &mut TestAppContext, on: bool) {
+                let mut vcx = gpui::VisualTestContext::from_window(self.window.into(), cx);
+                let handle = self
+                    .view
+                    .read_with(&vcx, |view, _| view.focus_handle.clone());
+                vcx.update(|window, cx| match on {
+                    true => window.focus(&handle, cx),
+                    false => window.blur(),
+                });
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    window.draw(cx).clear();
+                    assert_eq!(handle.contains_focused(window, cx), on);
+                });
+            }
+
+            fn click(&self, cx: &mut TestAppContext, col: usize) -> bool {
+                click_link(cx, &self.window, &self.view, col)
+            }
+
+            /// Waits for the hunt a click began, and says what it opened.
+            fn hunted(&self, cx: &mut TestAppContext) -> Vec<PathBuf> {
+                wait_for_view(cx, &self.view, "the hunt", |view, _| {
+                    view.link_hunt.as_ref().is_none_or(Task::is_ready)
+                });
+                let opened = self.opened.take();
+                opened.into_iter().map(|(path, _)| path).collect()
+            }
+
+            fn underlines(&self, cx: &mut TestAppContext, col: usize) -> bool {
+                self.view
+                    .update(cx, |view, cx| hover_answered(view, col, 0, true, cx))
+            }
+
+            fn notices(&self, cx: &mut TestAppContext) -> usize {
+                notices_shown(cx, &self.window)
+            }
+        }
+
+        impl Drop for Pane {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        const FIRST: usize = 0;
+        const SECOND: usize = "src/a.rs ".len();
+        const THIRD: usize = "src/a.rs src/b.rs ".len();
+
+        /// The underline says where the last one was found and no more: what
+        /// opens is looked for by the click.
+        #[gpui::test]
+        fn a_find_underlines_the_paths_after_it_but_does_not_open_them(cx: &mut TestAppContext) {
+            let mut pane = Pane::new(
+                cx,
+                "learned",
+                &["app/docs/x.md", "other/src/a.rs", "other/src/b.rs"],
+            );
+            pane.print(cx, "src/a.rs src/b.rs src/c.rs");
+            for col in [FIRST, SECOND, THIRD] {
+                assert!(!pane.underlines(cx, col), "nobody has looked yet");
+            }
+            assert!(pane.click(cx, FIRST));
+            assert_eq!(pane.hunted(cx), [pane.root.join("other/src/a.rs")]);
+            assert_eq!(pane.notices(cx), 0);
+
+            assert!(pane.underlines(cx, SECOND));
+            assert!(!pane.underlines(cx, THIRD), "that one is not there either");
+            pane.view.update(cx, |view, cx| {
+                view.record_menu_link(SECOND, 0, cx);
+                assert_eq!(view.menu_link_path(), None, "the menu opens at once");
+            });
+
+            pane.write("third/src/b.rs");
+            assert!(pane.click(cx, SECOND));
+            assert_eq!(pane.hunted(cx), [] as [PathBuf; 0], "there are two by now");
+            assert_eq!(pane.notices(cx), 1, "and it says so");
+
+            pane.go_to(cx, "app/docs");
+            assert!(!pane.underlines(cx, SECOND), "it was learned elsewhere");
+        }
+
+        #[gpui::test]
+        fn a_late_find_does_not_open_on_who_has_gone_elsewhere(cx: &mut TestAppContext) {
+            type Meanwhile = fn(&mut Pane, &mut TestAppContext);
+            let cases: [(&str, usize, Meanwhile); 5] = [
+                ("nothing", 1, |_, _| {}),
+                ("a look at it", 1, |pane, cx| {
+                    pane.underlines(cx, FIRST);
+                }),
+                ("another directory", 0, |pane, cx| {
+                    pane.go_to(cx, "app/docs")
+                }),
+                ("the focus elsewhere", 0, |pane, cx| pane.focus(cx, false)),
+                ("another click", 0, |pane, cx| {
+                    assert!(pane.click(cx, SECOND));
+                    assert!(cx.opened_url().is_some());
+                }),
+            ];
+            for (what, opens, meanwhile) in cases {
+                let files = ["app/docs/x.md", "gone/y", "other/src/a.rs"];
+                let mut pane = Pane::new(cx, "late", &files);
+                pane.print(cx, "src/a.rs https://example.com/");
+                let mount = Mount::at(pane.root.join("gone"), Duration::from_secs(10));
+                assert!(pane.click(cx, FIRST));
+                wait_for_view(cx, &pane.view, "the hunt to be held up", |_, _| {
+                    mount.threads() == 1
+                });
+                meanwhile(&mut pane, cx);
+                drop(mount);
+                assert_eq!(pane.hunted(cx).len(), opens, "{what}");
+                assert_eq!(pane.notices(cx), 0, "{what}");
+            }
+        }
+
+        #[gpui::test]
+        fn a_folder_next_door_that_does_not_answer_ends_in_a_notice(cx: &mut TestAppContext) {
+            let mut pane = Pane::new(cx, "dead", &["app/x", "gone/y", "other/src/a.rs"]);
+            pane.print(cx, "src/a.rs");
+            assert!(!pane.underlines(cx, FIRST));
+            let mount = Mount::at(pane.root.join("gone"), Duration::from_millis(100));
+            assert!(pane.click(cx, FIRST));
+            assert_eq!(pane.hunted(cx), [] as [PathBuf; 0]);
+            assert_eq!(pane.notices(cx), 1);
+            assert_eq!((mount.asked(), mount.held_the_window()), (1, 0));
+        }
+
+        /// The same paths are on this machine, and nobody looks there.
+        #[gpui::test]
+        fn a_pane_on_another_machine_is_answered_by_that_one(cx: &mut TestAppContext) {
+            let mut pane = Pane::new(cx, "far", &["app/lib/src/a.rs", "other/src/b.rs"]);
+            pane.view.update(cx, |view, cx| {
+                bind_to_a_disconnected_remote_workspace(view, cx);
+                let host = crate::ui::mute_host::MuteHost::new(view.host_id);
+                crate::ui::host_registry::HostRegistry::insert(cx, host);
+            });
+            let mount = Mount::at(&pane.root, Duration::from_secs(10));
+            pane.print(cx, "src/a.rs src/b.rs");
+            for (col, found) in [(FIRST, "app/lib/src/a.rs"), (SECOND, "other/src/b.rs")] {
+                wait_for_view(cx, &pane.view, "the machine to say no", |view, cx| {
+                    let link = view.resolve_link_at(col, 0, true, false, cx);
+                    matches!(link, LinkAt::Unresolved { pending: false, .. })
+                });
+                assert!(pane.click(cx, col));
+                assert_eq!(pane.hunted(cx), [pane.root.join(found)]);
+            }
+            assert_eq!(mount.asked(), 0);
+        }
+
+        #[gpui::test]
+        fn a_pane_in_the_home_directory_does_not_hunt(cx: &mut TestAppContext) {
+            let pane = Pane::new(cx, "home", &[]);
+            let home = crate::ui::path_display::local_home().expect("a home");
+            let candidate = crate::terminal::search::FileCandidate {
+                start: 0,
+                end: 0,
+                path: "src/a.rs".into(),
+                line: None,
+                column: None,
+            };
+            pane.view.update(cx, |view, cx| {
+                assert!(view.link_hunt_for(&candidate, cx).is_some());
+                view.git_status_cwd = Some(home);
+                assert_eq!(view.link_hunt_for(&candidate, cx), None);
+            });
+        }
     }
 }
 

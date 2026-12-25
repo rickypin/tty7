@@ -592,6 +592,8 @@ l10n_keys! {
     LinkFileNotUnder,
     LinkFileNoDirectory,
     LinkFileMissing,
+    LinkFileSeveral,
+    LinkFileUnfinished,
     LinkFileFarEnd,
     LinkOpenAsk,
     LinkTooLongToShow,

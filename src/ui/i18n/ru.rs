@@ -711,6 +711,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "{path}: панель ещё не сообщила свою папку, поэтому относительный путь не к чему привязать"
         }
         L10nKey::LinkFileMissing => "{path}: по этому пути ничего нет",
+        L10nKey::LinkFileSeveral => "{path}: не открыто, это может быть {one} или {other}",
+        L10nKey::LinkFileUnfinished => {
+            "{path}: не открыто, в папке панели такого файла нет, а поиск в других местах не завершён"
+        }
         L10nKey::LinkFileFarEnd => {
             "{target}: файл находится на другом компьютере, и открыть его из этой панели нельзя"
         }

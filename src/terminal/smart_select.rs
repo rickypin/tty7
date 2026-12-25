@@ -453,6 +453,10 @@ fn read_rows<T: EventListener>(
 /// The cells `points` covers, as one run per row — what an underline has to
 /// paint when those points are not one stretch of the grid. A wide glyph at
 /// the end of a run takes its spacer column along.
+///
+/// The grid may have changed since the points were taken from it, and have
+/// fewer rows: a program that goes to the alternate screen leaves the history
+/// behind.
 pub(super) fn row_runs<T: EventListener>(term: &Term<T>, points: &[Point]) -> Vec<(Point, Point)> {
     let mut runs: Vec<(Point, Point)> = Vec::new();
     for &p in points {
@@ -462,9 +466,13 @@ pub(super) fn row_runs<T: EventListener>(term: &Term<T>, points: &[Point]) -> Ve
         }
     }
     let grid = term.grid();
+    let rows = grid.topmost_line()..=grid.bottommost_line();
     for (_, end) in &mut runs {
         let next = end.column + 1;
-        if next.0 < term.columns() && grid[end.line][next].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        if rows.contains(&end.line)
+            && next.0 < term.columns()
+            && grid[end.line][next].flags.contains(Flags::WIDE_CHAR_SPACER)
+        {
             *end = Point::new(end.line, next);
         }
     }
@@ -893,6 +901,24 @@ mod tests {
         let (_s, _e, url) =
             crate::terminal::search::url_span_at(&text, idx).expect("url span under click");
         assert_eq!(url, "https://user1234@ex.com/z");
+    }
+
+    /// The program went to the alternate screen between the two looks at the
+    /// grid, and that has no history.
+    #[test]
+    fn cells_that_the_grid_has_no_more_are_a_run_all_the_same() {
+        let term = term_with(10, 2, "a b\r\n");
+        let cells: Vec<Point> = [-100, 1, 50]
+            .into_iter()
+            .flat_map(|line| [0, 1].map(|col| Point::new(Line(line), Column(col))))
+            .collect();
+        let run = |line| {
+            (
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(1)),
+            )
+        };
+        assert_eq!(row_runs(&term, &cells), [-100, 1, 50].map(run));
     }
 
     /// A table renderer wraps a long cell by hand: every row is a hard
