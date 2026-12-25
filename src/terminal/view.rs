@@ -16142,6 +16142,11 @@ mod gpui_tests {
         let (window, _daemon) = harness(cx);
         window
             .update(cx, |view, _, _| {
+                view.shell_spec = Some(ShellSpec {
+                    program: "/bin/zsh".to_string(),
+                    args: Vec::new(),
+                    args_are_tty7_defaults: true,
+                });
                 let mut c = completion::Candidate {
                     text: "gca!".to_string(),
                     kind: CandidateKind::Command,
@@ -22648,12 +22653,12 @@ mod dead_mount_tests {
     #[gpui::test]
     fn a_dead_config_directory_costs_only_the_names_the_shell_reported(cx: &mut TestAppContext) {
         let dir = Dir::new("dead-config");
-        let (window, _daemon) = pane(cx, &dir.0);
         let commands = Dir::new("dead-config-commands");
         std::fs::write(commands.0.join("tty7-only-here"), b"").unwrap();
-        // SAFETY: each test has a process of its own, and in this one nothing
-        // looks at the environment yet.
+        // SAFETY: each test has a process of its own, and this one has yet to
+        // start the threads a pane has.
         unsafe { std::env::set_var("PATH", &commands.0) };
+        let (window, _daemon) = pane(cx, &dir.0);
         window
             .update(cx, |view, _, _| {
                 view.shell_spec = Some(ShellSpec {
