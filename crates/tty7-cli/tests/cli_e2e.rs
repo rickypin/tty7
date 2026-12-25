@@ -245,6 +245,11 @@ fn main() {
             "run_reports_on_a_line_of_its_own",
             run_reports_on_a_line_of_its_own,
         ),
+        #[cfg(unix)]
+        (
+            "run_answers_what_a_terminal_would_and_once",
+            run_answers_what_a_terminal_would_and_once,
+        ),
         (
             "ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace",
             ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace,
@@ -5212,6 +5217,57 @@ fn a_pane_that_finds_no_workspace_to_go_into_is_ended(daemon: &Daemon) {
         assert!(Instant::now() < until, "the kept command {pid} still runs");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A program can ask the terminal what it is and wait for the answer, which
+/// with `run` is the pane's only client to give.
+///
+/// It asks once `run` has printed something of the pane's. `run` is attached
+/// then, and the server leaves the answer to it. So nobody answers if `run` does
+/// not, and the program waits for good.
+#[cfg(unix)]
+fn run_answers_what_a_terminal_would_and_once(daemon: &Daemon) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = ReleaseGate::new(dir.path().join("ask"));
+    let asks = r#"
+        stty raw -echo min 1 time 0
+        hex() { od -An -tx1 | tr -d ' \n'; }
+        printf 'attached.'
+        while [ ! -e "$1" ]; do sleep 0.1; done
+        printf '\033[c'
+        first=$(dd bs=1 count=5 2>/dev/null | hex)
+        stty min 0 time 10
+        printf 'told:%s then:%s.' "$first" "$(dd bs=64 count=1 2>/dev/null | hex)"
+    "#;
+    let path = gate.path.display().to_string();
+    let mut run = start(daemon, &["run", "--", "/bin/sh", "-c", asks, "sh", &path]);
+    let mut stdout = run.stdout.take().unwrap();
+    let (printed, prints) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 256];
+        while let Ok(n @ 1..) = stdout.read(&mut chunk) {
+            let _ = printed.send(chunk[..n].to_vec());
+        }
+    });
+
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    let mut seen = String::new();
+    let mut until = |what: &str| {
+        while !seen.contains(what) {
+            match prints.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(more) => seen.push_str(&String::from_utf8_lossy(&more)),
+                Err(e) => {
+                    let _ = run.kill();
+                    panic!("run never printed {what:?} ({e}): {seen:?}");
+                }
+            }
+        }
+    };
+    until("attached.");
+    gate.release();
+    // ESC [ ? 6 c, and nothing after it.
+    until("told:1b5b3f3663 then:.");
+    assert!(run.wait().expect("run ends").success());
 }
 
 /// A command need not end its last line. The report is still on one of its own.

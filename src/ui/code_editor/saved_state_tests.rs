@@ -441,7 +441,9 @@ fn a_close_that_waited_for_a_pasted_crlf_to_be_saved_goes_ahead(cx: &mut TestApp
                 "pane" => {
                     AfterUnsaved::ClosePane(app.tabs[0].pane.first_leaf().unwrap().entity_id())
                 }
-                "window" => AfterUnsaved::CloseWindow,
+                "window" => AfterUnsaved::CloseWindow {
+                    keep_workspace: false,
+                },
                 _ => AfterUnsaved::Quit(ServerAtQuit::Leave),
             };
             assert!(app.editor_guard_unsaved(vec![id], then, window, cx));

@@ -348,9 +348,19 @@ pub(crate) struct Switcher {
     /// Order the tab column most-recently-used first. Set when Ctrl+Tab opened
     /// the panel; the plain Cmd+Shift+O panel keeps strip order.
     mru: bool,
-    /// The modifiers held down when Ctrl+Tab opened the panel. Releasing them
-    /// commits the highlighted tab, IDEA-style.
+    /// Order the workspace column by number instead of most-recently-used
+    /// first. Set when Next/Previous Workspace opened the panel: "next" has to
+    /// be the same neighbour every time, and a list that re-sorts itself on
+    /// every switch has none.
+    numbered: bool,
+    /// The modifiers held down when Ctrl+Tab, or Next/Previous Workspace,
+    /// opened the panel. Releasing them commits the highlighted row,
+    /// IDEA-style.
     hold: Option<gpui::Modifiers>,
+    /// The workspace the held gesture was moved to. The release opens this one,
+    /// and not whichever is at `left_sel` by then: a machine or another window
+    /// can take a workspace off the list meanwhile.
+    held_on: Option<HeldOn>,
     /// Where the pointer is: inside the card at all, and inside the tab column
     /// specifically. Both are set by hover listeners, so they only mean
     /// anything once the mouse has moved since the panel came up.
@@ -368,17 +378,44 @@ pub(crate) struct Switcher {
     _subs: Vec<Subscription>,
 }
 
+/// How a held gesture got to a workspace, which says where it has to be still.
+#[derive(Clone, Copy)]
+enum HeldOn {
+    /// By walking the numbered ones, so it has to be one of them.
+    Numbered(WorkspaceId),
+    /// By a click, or in a list with no numbers.
+    Listed(WorkspaceId),
+}
+
 impl Switcher {
     fn text(&self, cx: &App) -> String {
         self.query.read(cx).value().trim().to_lowercase()
+    }
+
+    /// The row of `layout` the left cursor is on. None while a gesture is held
+    /// whose workspace is gone.
+    fn left_at(&self, layout: &Layout) -> Option<usize> {
+        let (id, rows) = match self.held_on.filter(|_| self.hold.is_some()) {
+            Some(HeldOn::Numbered(id)) => (id, &layout.nav[..layout.ring]),
+            Some(HeldOn::Listed(id)) => (id, &layout.nav[..]),
+            None => return Some(self.left_sel),
+        };
+        rows.iter()
+            .position(|&(g, r)| layout.groups[g].rows[r].id == id)
     }
 
     /// The pointer is parked in the card but off the tab column — on a
     /// workspace row, the search box, a banner. Letting go of Ctrl there is
     /// not a commit: the user is reaching for the mouse, and closing the panel
     /// out from under them makes the workspace list unreachable by hand.
+    ///
+    /// Walking workspaces, the columns trade places: the list is what the
+    /// release commits, and the tab column is where a hand would be headed.
     fn hover_keeps_open(&self) -> bool {
-        self.hover_card && !self.hover_tabs
+        match self.numbered {
+            true => self.hover_tabs,
+            false => self.hover_card && !self.hover_tabs,
+        }
     }
 }
 
@@ -388,6 +425,9 @@ impl Switcher {
 struct Layout {
     groups: Vec<Group>,
     nav: Vec<Nav>,
+    /// How many rows at the head of `nav` Next/Previous Workspace walks. Zero
+    /// unless one of them opened the panel.
+    ring: usize,
 }
 
 impl Layout {
@@ -430,6 +470,15 @@ fn flatten(groups: &[Group], query: &str) -> Vec<Nav> {
     nav
 }
 
+/// Re-sorts the left column into `order` — the workspaces' numbers — and says
+/// how many of its rows have one. The rest, another machine's workspaces this
+/// client never opened, keep their place after them.
+fn sort_by_number(groups: &[Group], nav: &mut [Nav], order: &[WorkspaceId]) -> usize {
+    let number = |&(g, r): &Nav| order.iter().position(|id| *id == groups[g].rows[r].id);
+    nav.sort_by_key(|at| number(at).unwrap_or(usize::MAX));
+    nav.iter().filter(|at| number(at).is_some()).count()
+}
+
 /// One line of the create form's host dropdown.
 enum HostItem {
     /// This computer — first, while it matches the filter.
@@ -465,13 +514,14 @@ impl Tty7App {
     }
 
     pub(crate) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_switcher_in(Column::Left, false, None, window, cx);
+        self.open_switcher_in(Column::Left, false, false, None, window, cx);
     }
 
     fn open_switcher_in(
         &mut self,
         column: Column,
         mru: bool,
+        numbered: bool,
         hold: Option<gpui::Modifiers>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -503,6 +553,7 @@ impl Tty7App {
                     if let Some(sw) = this.switcher.as_mut() {
                         sw.left_sel = 0;
                         sw.right_sel = 0;
+                        sw.held_on = None;
                     }
                     cx.notify();
                 }
@@ -519,7 +570,9 @@ impl Tty7App {
             left_sel: 0,
             right_sel: 0,
             mru,
+            numbered,
             hold,
+            held_on: None,
             hover_card: false,
             hover_tabs: false,
             left_scroll: left_scroll.clone(),
@@ -637,6 +690,7 @@ impl Tty7App {
                 false => Column::Left,
             },
             cycling,
+            false,
             (cycling && held.modified()).then_some(held),
             window,
             cx,
@@ -648,6 +702,41 @@ impl Tty7App {
             };
         }
         cx.notify();
+    }
+
+    /// Next/Previous Workspace: Ctrl+Tab's gesture on the other column. The
+    /// first press raises the panel with the neighbouring workspace
+    /// highlighted, further presses walk on, and letting go opens the one it
+    /// stopped on.
+    ///
+    /// Nothing is opened on the way past. Switching swaps out this window's
+    /// tabs, dials a remote machine and takes the workspace over from whichever
+    /// client holds it, none of which a workspace merely walked over asked for.
+    pub(crate) fn workspace_switch(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.switcher.is_none() {
+            let cycling = WorkspaceStore::all(cx).numbered().nth(1).is_some();
+            let held = window.modifiers();
+            self.open_switcher_in(
+                Column::Left,
+                false,
+                cycling,
+                (cycling && held.modified()).then_some(held),
+                window,
+                cx,
+            );
+            // Alone, there is no neighbour: the panel stays up as the plain
+            // switcher, the way Ctrl+Tab does with a single tab.
+            if !cycling {
+                return;
+            }
+        }
+        let layout = self.switcher_layout(cx);
+        self.switcher_step_left(&layout, forward, window, cx);
     }
 
     /// Watches the modifiers while a Ctrl+Tab panel is up. Letting go of any
@@ -696,9 +785,13 @@ impl Tty7App {
     /// arrive at a window that is no longer focused, so the panel would
     /// otherwise sit there waiting forever.
     pub(crate) fn switcher_release_hold(&mut self, cx: &mut Context<Self>) {
-        if let Some(sw) = self.switcher.as_mut()
-            && sw.hold.take().is_some()
-        {
+        if self.switcher.as_ref().is_none_or(|sw| sw.hold.is_none()) {
+            return;
+        }
+        let layout = self.switcher_layout(cx);
+        if let Some(sw) = self.switcher.as_mut() {
+            sw.left_sel = sw.left_at(&layout).unwrap_or(sw.left_sel);
+            sw.hold = None;
             cx.notify();
         }
     }
@@ -1107,8 +1200,18 @@ impl Tty7App {
             .as_ref()
             .map(|sw| sw.text(cx))
             .unwrap_or_default();
-        let nav = flatten(&groups, &query);
-        Layout { groups, nav }
+        let mut nav = flatten(&groups, &query);
+        // A query ranks its own hits, and the best one belongs on top.
+        let numbered = query.is_empty() && self.switcher.as_ref().is_some_and(|sw| sw.numbered);
+        let ring = match numbered {
+            true => {
+                let order: Vec<WorkspaceId> =
+                    WorkspaceStore::all(cx).numbered().map(|w| w.id).collect();
+                sort_by_number(&groups, &mut nav, &order)
+            }
+            false => 0,
+        };
+        Layout { groups, nav, ring }
     }
 
     /// The machines to be listed though this client may know of no workspace
@@ -1477,8 +1580,9 @@ impl Tty7App {
                 self.switcher_focus(Column::Left, cx);
             }
             Key::ToColumn(Column::Right) if column == Column::Left && sw.text(cx).is_empty() => {
-                let has_tabs = layout
-                    .subject_row(sw.left_sel)
+                let has_tabs = sw
+                    .left_at(&layout)
+                    .and_then(|at| layout.subject_row(at))
                     .is_some_and(|r| !r.tabs.is_empty());
                 if has_tabs {
                     cx.stop_propagation();
@@ -1573,10 +1677,11 @@ impl Tty7App {
     /// Moves the left cursor to a clicked row so the tab column follows it.
     /// Deliberately not wired to hover — the tab column swapping out from under
     /// the pointer on the way to somewhere else is noise, not a preview.
-    fn switcher_point_at(&mut self, at: usize, cx: &mut Context<Self>) {
+    fn switcher_point_at(&mut self, at: usize, id: WorkspaceId, cx: &mut Context<Self>) {
         let Some(sw) = self.switcher.as_mut() else {
             return;
         };
+        sw.held_on = Some(HeldOn::Listed(id));
         if sw.left_sel == at && sw.column == Column::Left {
             return;
         }
@@ -1609,15 +1714,27 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let n = layout.nav.len();
         let Some(sw) = self.switcher.as_mut() else {
             return;
+        };
+        // While the gesture is held it goes round the numbered workspaces
+        // only: letting go on another machine's row would dial that machine.
+        let n = match sw.hold {
+            Some(_) if layout.ring > 0 => layout.ring,
+            _ => layout.nav.len(),
         };
         if n == 0 {
             return;
         }
         sw.column = Column::Left;
-        sw.left_sel = step(sw.left_sel.min(n - 1), n, forward);
+        let from = sw.left_at(layout).unwrap_or(sw.left_sel);
+        sw.left_sel = step(from.min(n - 1), n, forward);
+        sw.held_on = layout
+            .subject_row(sw.left_sel)
+            .map(|row| match sw.left_sel < layout.ring {
+                true => HeldOn::Numbered(row.id),
+                false => HeldOn::Listed(row.id),
+            });
         // A different workspace means a different tab column.
         sw.right_sel = 0;
         let anchor = sw.left_anchor.clone();
@@ -1632,14 +1749,14 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sel = self.switcher.as_ref().map(|sw| sw.left_sel).unwrap_or(0);
+        let sel = self.switcher.as_ref().and_then(|sw| sw.left_at(layout));
         let query = self
             .switcher
             .as_ref()
             .map(|sw| sw.text(cx))
             .unwrap_or_default();
-        let n = layout
-            .subject_row(sel)
+        let n = sel
+            .and_then(|at| layout.subject_row(at))
             .map(|row| visible_tabs(row, &query).len())
             .unwrap_or(0);
         let Some(sw) = self.switcher.as_mut() else {
@@ -1665,7 +1782,10 @@ impl Tty7App {
         let Some(sw) = self.switcher.as_ref() else {
             return;
         };
-        let (sel, column, right_sel) = (sw.left_sel, sw.column, sw.right_sel);
+        let Some(sel) = sw.left_at(layout) else {
+            return;
+        };
+        let (column, right_sel) = (sw.column, sw.right_sel);
         if column == Column::Right {
             let query = sw.text(cx);
             let Some(row) = layout.subject_row(sel) else {
@@ -1797,16 +1917,16 @@ impl Tty7App {
 
     fn render_list_card(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let sw = self.switcher.as_ref().expect("only rendered while up");
-        let (sel, column) = (sw.left_sel, sw.column);
         let (left_scroll, right_scroll) = (sw.left_scroll.clone(), sw.right_scroll.clone());
         let layout = self.switcher_layout(cx);
+        let (sel, column) = (sw.left_at(&layout), sw.column);
 
         let theme = cx.theme();
         let border = theme.border;
 
         let mut list = v_flex().gap(px(1.));
         for (at, &(g, r)) in layout.nav.iter().enumerate() {
-            let picked = sel == at && column == Column::Left;
+            let picked = sel == Some(at) && column == Column::Left;
             let group = &layout.groups[g];
             list = list.child(self.render_row(group, &group.rows[r], picked, Some(at), cx));
         }
@@ -1949,7 +2069,10 @@ impl Tty7App {
         if holding {
             hints.push(
                 div()
-                    .child(t(L10nKey::SwitcherHoldToSwitch))
+                    .child(t(match self.switcher.as_ref() {
+                        Some(sw) if sw.numbered => L10nKey::SwitcherHoldToSwitchWorkspace,
+                        _ => L10nKey::SwitcherHoldToSwitch,
+                    }))
                     .into_any_element(),
             );
         } else {
@@ -2676,7 +2799,7 @@ impl Tty7App {
                 // One click aims the tab column at this workspace; opening it
                 // takes a second click, Enter, or the platform modifier.
                 if let Some(at) = nav_at {
-                    this.switcher_point_at(at, cx);
+                    this.switcher_point_at(at, click_ref.id, cx);
                 }
                 let modified = ev.modifiers().secondary();
                 if ev.click_count() >= 2 || modified {
@@ -2694,7 +2817,7 @@ impl Tty7App {
                     cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
                         if let Some(at) = nav_at {
-                            this.switcher_point_at(at, cx);
+                            this.switcher_point_at(at, rref.id, cx);
                         }
                     }),
                 )
@@ -3013,7 +3136,7 @@ impl Tty7App {
     fn render_tabs(
         &self,
         layout: &Layout,
-        sel: usize,
+        sel: Option<usize>,
         column: Column,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3029,7 +3152,7 @@ impl Tty7App {
                 .into_any_element()
         };
 
-        let Some(row) = layout.subject_row(sel) else {
+        let Some(row) = sel.and_then(|at| layout.subject_row(at)) else {
             return note(t(L10nKey::SwitcherPickAWorkspace).to_string());
         };
         if row.tabs.is_empty() {
@@ -4010,10 +4133,36 @@ mod tests {
     }
 
     #[test]
+    fn by_number_the_list_ignores_recency_and_leaves_unnumbered_rows_last() {
+        let mut here = aged(row("two", vec![]), 50);
+        here.current = true;
+        let groups = vec![
+            group(vec![aged(row("three", vec![]), 99), here]),
+            named_group(
+                "devbox",
+                vec![aged(row("listed", vec![]), 70), aged(row("one", vec![]), 1)],
+            ),
+        ];
+        let id = |g: usize, r: usize| groups[g].rows[r].id;
+        let order = [id(1, 1), id(0, 1), id(0, 0)];
+        let mut nav = flatten(&groups, "");
+
+        let ring = sort_by_number(&groups, &mut nav, &order);
+
+        let names: Vec<&str> = nav
+            .iter()
+            .map(|&(g, r)| groups[g].rows[r].name.as_str())
+            .collect();
+        assert_eq!(names, ["one", "two", "three", "listed"]);
+        assert_eq!(ring, 3, "a workspace with no number is not walked");
+    }
+
+    #[test]
     fn the_tab_column_follows_the_flat_cursor() {
         let layout = Layout {
             groups: vec![group(vec![row("a", vec![]), row("b", vec![])])],
             nav: vec![(0, 1), (0, 0)],
+            ring: 0,
         };
         assert_eq!(layout.subject(0), Some((0, 1)));
         assert_eq!(layout.subject(1), Some((0, 0)));
@@ -4594,6 +4743,272 @@ mod gpui_tests {
                 "the first row of a most-recently-used column is this very tab"
             );
         });
+    }
+
+    /// A window on the second of `n` numbered workspaces, followed by one a
+    /// machine only listed. The first was used longest ago and the last most
+    /// recently, so number order and recency disagree everywhere.
+    fn harness_with_workspaces(
+        cx: &mut TestAppContext,
+        n: usize,
+    ) -> (
+        gpui::Entity<crate::ui::app::Tty7App>,
+        gpui::VisualTestContext,
+        Vec<crate::core::session::WorkspaceId>,
+        Vec<crate::daemon::transport::Stream>,
+    ) {
+        use gpui::VisualContext as _;
+
+        use crate::core::session::{RemoteRef, RemoteTarget, WindowView, WorkspaceId};
+
+        let (app, vcx, streams) = harness_with_tabs(cx, 1);
+        let handle = vcx.window_handle();
+        let weak = app.downgrade();
+        let ids = app.update(cx, |app, cx| {
+            let here = n.min(2) - 1;
+            let mut views: Vec<WindowView> = (0..n)
+                .map(|i| WindowView {
+                    id: match i == here {
+                        true => app.workspace,
+                        false => WorkspaceId::new(),
+                    },
+                    open: i == here,
+                    last_active: 100 + i as u64,
+                    ..WindowView::default()
+                })
+                .collect();
+            let ids = views.iter().map(|w| w.id).collect();
+            let target = RemoteTarget::Alias {
+                alias: "build-box".into(),
+            };
+            views.push(WindowView {
+                synced: true,
+                open: false,
+                last_active: 1000,
+                ..WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()))
+            });
+            crate::core::session::WorkspaceStore::install_for_test(
+                cx,
+                crate::core::session::WindowViews {
+                    views,
+                    active: None,
+                },
+            );
+            crate::ui::windows::WindowRegistry::init(cx);
+            crate::ui::windows::WindowRegistry::register(cx, app.workspace, handle, weak);
+            ids
+        });
+        (app, vcx, ids, streams)
+    }
+
+    fn ctrl_cmd() -> Modifiers {
+        Modifiers {
+            control: true,
+            platform: true,
+            ..Modifiers::none()
+        }
+    }
+
+    /// The workspace the panel's cursor is on.
+    fn highlighted(
+        app: &gpui::Entity<crate::ui::app::Tty7App>,
+        cx: &mut TestAppContext,
+    ) -> Option<crate::core::session::WorkspaceId> {
+        app.update(cx, |app, cx| {
+            let layout = app.switcher_layout(cx);
+            let sel = app.switcher.as_ref()?.left_at(&layout)?;
+            layout.subject_row(sel).map(|row| row.id)
+        })
+    }
+
+    #[gpui::test]
+    fn next_workspace_highlights_the_neighbour_and_opens_it_on_release(cx: &mut TestAppContext) {
+        let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 3);
+        vcx.simulate_modifiers_change(ctrl_cmd());
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.workspace_switch(true, window, cx)
+        });
+
+        assert_eq!(highlighted(&app, cx), Some(ids[2]));
+        app.update(cx, |app, _| {
+            let sw = app.switcher.as_ref().expect("the panel is up");
+            assert_eq!(sw.column, Column::Left);
+            assert_eq!(app.workspace, ids[1], "nothing is opened while held");
+        });
+
+        vcx.simulate_modifiers_change(Modifiers::none());
+
+        app.update(cx, |app, _| {
+            assert!(app.switcher.is_none(), "the panel comes down on release");
+            assert_eq!(app.workspace, ids[2]);
+        });
+    }
+
+    #[gpui::test]
+    fn walking_workspaces_opens_only_the_one_it_stops_on(cx: &mut TestAppContext) {
+        let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 4);
+        vcx.simulate_modifiers_change(ctrl_cmd());
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.workspace_switch(true, window, cx)
+            });
+            seen.push(highlighted(&app, cx).expect("a row is picked"));
+            app.update(cx, |app, _| assert_eq!(app.workspace, ids[1]));
+        }
+
+        // Past the last numbered one and round to the first: the machine's own
+        // listing is in the panel, but letting go there would dial it.
+        assert_eq!(seen, [ids[2], ids[3], ids[0]]);
+
+        vcx.simulate_modifiers_change(Modifiers::none());
+        app.update(cx, |app, _| assert_eq!(app.workspace, ids[0]));
+    }
+
+    /// The list loses a workspace while the chord is held, as when a machine
+    /// says that another client deleted it. The rows after it move up, the last
+    /// one being a workspace a machine only listed.
+    #[gpui::test]
+    fn a_held_walk_stays_on_its_workspace_when_the_list_gets_shorter(cx: &mut TestAppContext) {
+        use crate::core::session::{WindowViews, WorkspaceId, WorkspaceStore};
+
+        let views = |cx: &mut gpui::App| WorkspaceStore::all(cx).views.clone();
+        let install = |cx: &mut gpui::App, views| {
+            let active = None;
+            WorkspaceStore::install_for_test(cx, WindowViews { views, active });
+        };
+        // What becomes of the four numbered ones, of which the window is on the
+        // second and the walk on the third, and what the release opens.
+        type Change = (&'static str, usize, Option<usize>);
+        let changes: [Change; 3] = [
+            ("one before it goes", 0, Some(2)),
+            ("it goes itself", 2, None),
+            ("it is only listed by its machine now", 2, None),
+        ];
+        for (what, which, opens) in changes {
+            let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 4);
+            vcx.simulate_modifiers_change(ctrl_cmd());
+            let walk = |vcx: &mut gpui::VisualTestContext, forward| {
+                app.update_in(vcx, |app, window, cx| {
+                    app.workspace_switch(forward, window, cx)
+                });
+            };
+            walk(&mut vcx, true);
+            assert_eq!(highlighted(&app, cx), Some(ids[2]));
+
+            cx.update(|cx| {
+                let mut views = views(cx);
+                match what.contains("listed") {
+                    true => {
+                        views
+                            .iter_mut()
+                            .find(|w| w.id == ids[which])
+                            .unwrap()
+                            .synced = true
+                    }
+                    false => views.retain(|w| w.id != ids[which]),
+                }
+                install(cx, views);
+            });
+            let stays: Option<WorkspaceId> = opens.map(|at| ids[at]);
+            assert_eq!(highlighted(&app, cx), stays, "{what}");
+            if stays.is_some() {
+                // On from there, and back.
+                walk(&mut vcx, true);
+                assert_eq!(highlighted(&app, cx), Some(ids[3]), "{what}");
+                walk(&mut vcx, false);
+            }
+
+            vcx.simulate_modifiers_change(Modifiers::none());
+            vcx.run_until_parked();
+            app.update(cx, |app, _| {
+                assert!(app.switcher.is_none(), "{what}: the panel comes down");
+                assert_eq!(app.workspace, ids[opens.unwrap_or(1)], "{what}");
+                assert!(app.connect.is_none(), "{what}: no machine is connected to");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn previous_workspace_undoes_next_whatever_was_used_last(cx: &mut TestAppContext) {
+        let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 4);
+
+        for (forward, lands) in [(true, 2), (true, 3), (false, 2), (false, 1), (false, 0)] {
+            vcx.simulate_modifiers_change(ctrl_cmd());
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.workspace_switch(forward, window, cx)
+            });
+            vcx.simulate_modifiers_change(Modifiers::none());
+            vcx.run_until_parked();
+            app.update(cx, |app, _| assert_eq!(app.workspace, ids[lands]));
+        }
+    }
+
+    #[gpui::test]
+    fn a_lone_workspace_opens_the_plain_switcher(cx: &mut TestAppContext) {
+        let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 1);
+        vcx.simulate_modifiers_change(ctrl_cmd());
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.workspace_switch(true, window, cx)
+        });
+        vcx.simulate_modifiers_change(Modifiers::none());
+
+        assert_eq!(highlighted(&app, cx), Some(ids[0]));
+        app.update(cx, |app, _| {
+            let sw = app.switcher.as_ref().expect("still up after the release");
+            assert!(sw.hold.is_none() && !sw.numbered);
+        });
+    }
+
+    /// The mirror of the Ctrl+Tab rule: here the workspace list is the column
+    /// being walked, so a pointer resting on it is no reason to stay up, and
+    /// one over the tabs is.
+    #[gpui::test]
+    fn releasing_over_the_tabs_keeps_a_workspace_walk_open(cx: &mut TestAppContext) {
+        for (spot, stays) in [(Spot::Workspaces, false), (Spot::Tabs, true)] {
+            let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 3);
+            vcx.simulate_modifiers_change(ctrl_cmd());
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.workspace_switch(true, window, cx)
+            });
+            vcx.run_until_parked();
+
+            let at = card_point(&mut vcx, spot);
+            vcx.simulate_mouse_move(at, None, ctrl_cmd());
+            vcx.simulate_modifiers_change(Modifiers::none());
+
+            app.update(cx, |app, _| {
+                assert_eq!(app.switcher.is_some(), stays);
+                assert_eq!(app.workspace, ids[if stays { 1 } else { 2 }]);
+            });
+        }
+    }
+
+    /// The real chord through the real keymap, with a pane focused: neither
+    /// the terminal nor the panel's search box may eat it.
+    #[gpui::test]
+    fn the_shipped_chord_walks_workspaces(cx: &mut TestAppContext) {
+        let (next, prev, held) = match cfg!(target_os = "macos") {
+            true => ("ctrl-cmd-right", "ctrl-cmd-left", ctrl_cmd()),
+            false => (
+                "ctrl-shift-pagedown",
+                "ctrl-shift-pageup",
+                Modifiers::control_shift(),
+            ),
+        };
+        let (app, mut vcx, ids, _streams) = harness_with_workspaces(cx, 3);
+        vcx.update(|_, cx| crate::ui::keymap::init(cx));
+        app.update_in(&mut vcx, |app, window, cx| app.focus_active(window, cx));
+        vcx.run_until_parked();
+
+        vcx.simulate_modifiers_change(held);
+        vcx.simulate_keystrokes(next);
+        assert_eq!(highlighted(&app, cx), Some(ids[2]));
+        vcx.simulate_keystrokes(prev);
+        vcx.simulate_keystrokes(prev);
+        assert_eq!(highlighted(&app, cx), Some(ids[0]));
     }
 
     #[gpui::test]

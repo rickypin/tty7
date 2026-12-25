@@ -896,6 +896,8 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
         && body.get("session_id").is_none()
         && let Some(id) = payload
             .get("conversationId")
+            .or_else(|| payload.get("conversation_id"))
+            .or_else(|| payload.get("session_id"))
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty())
     {
@@ -2994,9 +2996,9 @@ const ANTIGRAVITY_HOOK_SET: &str = "tty7";
 
 /// Antigravity CLI's lifecycle events, mapped onto tty7's.
 ///
-/// It has no session-start or session-end event. `PreInvocation` fires before
-/// every model call of a turn, so `effective_event` keeps only the first one
-/// as the turn start; `Stop` fires when the execution loop ends. The
+/// `SessionStart` captures the conversation id on startup. `PreInvocation` fires
+/// before every model call of a turn, so `effective_event` keeps only the first
+/// one as the turn start; `Stop` fires when the execution loop ends. The
 /// `PreToolUse` gate is left alone: it must answer with a `decision`, and an
 /// empty reply from a status hook has no business deciding anything.
 fn antigravity_hook_set(target: &HookTarget) -> serde_json::Value {
@@ -3008,6 +3010,7 @@ fn antigravity_hook_set(target: &HookTarget) -> serde_json::Value {
         })
     };
     serde_json::json!({
+        "SessionStart": [handler("session-start")],
         "PreInvocation": [handler("prompt-submit")],
         "PostToolUse": [{ "matcher": "*", "hooks": [handler("tool-complete")] }],
         "Stop": [handler("stop")],
@@ -4300,6 +4303,37 @@ mod tests {
     ) -> crate::core::cli_agent::AgentEvent {
         let seq = build_hook_sequence(agent, event, stdin_json);
         crate::core::cli_agent::parse_agent_event(&seq[2..seq.len() - 1]).expect("parses")
+    }
+
+    /// A subagent works in its own worktree; its events must not move the
+    /// pane off the main session's directory.
+    #[test]
+    fn a_subagents_cwd_does_not_ride_along() {
+        let main = round_trip(
+            "claude",
+            "tool-complete",
+            r#"{"session_id":"s-1","cwd":"/repo"}"#,
+        );
+        assert_eq!(main.cwd.as_deref(), Some(std::path::Path::new("/repo")));
+        let sub = round_trip(
+            "claude",
+            "tool-complete",
+            r#"{"session_id":"s-1","agent_id":"a1","agent_type":"general-purpose","cwd":"/repo/.claude/worktrees/a"}"#,
+        );
+        assert_eq!(sub.cwd, None);
+        assert_eq!(sub.session_id.as_deref(), Some("s-1"));
+    }
+
+    /// The row the subagent has shows where it works, so its report says.
+    #[test]
+    fn a_subagents_report_says_where_it_works() {
+        let body = build_hook_body(
+            "claude",
+            "tool-start",
+            r#"{"session_id":"s-1","agent_id":"a1","cwd":"/repo/.claude/worktrees/a"}"#,
+        );
+        let payload = crate::core::agent_hook_route::parse_hook_payload(body.as_bytes()).unwrap();
+        assert_eq!(payload.cwd.as_deref(), Some("/repo/.claude/worktrees/a"));
     }
 
     /// What the user typed never rides along: nothing downstream reads it,
@@ -6837,6 +6871,12 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         );
         let set = &root[ANTIGRAVITY_HOOK_SET];
         assert!(
+            set["SessionStart"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("agent-hook antigravity session-start")
+        );
+        assert!(
             set["PreInvocation"][0]["command"]
                 .as_str()
                 .unwrap()
@@ -6886,6 +6926,16 @@ for (const line of readFileSync(process.argv[3], "utf8").trim().split("\n")) {
         let mut root = root.clone();
         root[ANTIGRAVITY_HOOK_SET] = set;
         std::fs::write(path, root.to_string()).unwrap();
+    }
+
+    #[test]
+    fn antigravity_session_start_captures_the_id_before_the_first_prompt() {
+        for field in ["conversationId", "conversation_id", "session_id"] {
+            let payload = serde_json::json!({ (field): "c-1", "cwd": "/repo" }).to_string();
+            let event = round_trip("antigravity", "session-start", &payload);
+            assert_eq!(event.session_id.as_deref(), Some("c-1"));
+            assert_eq!(event.cwd.as_deref(), Some(Path::new("/repo")));
+        }
     }
 
     #[test]

@@ -439,7 +439,9 @@ fn unsaved_files_and_sessions_are_one_question(cx: &mut TestAppContext) {
     win.app.update_in(&mut win.vcx, |app, window, cx| {
         let two = app.editor_unsaved().repeat(2);
         let agreed = Default::default();
-        let then = AfterUnsaved::CloseWindow;
+        let then = AfterUnsaved::CloseWindow {
+            keep_workspace: false,
+        };
         let then = app.and_ending_ssh(super::Leaves::ThisWindow, agreed, then, cx);
         app.editor_guard_unsaved(two, then, window, cx)
     });
@@ -1403,7 +1405,9 @@ fn the_questions_have_room_in_the_smallest_window(cx: &mut TestAppContext) {
         crate::ui::i18n::set_locale(locale);
         win.app.update_in(&mut win.vcx, |app, window, cx| {
             let many = app.editor_unsaved().repeat(12);
-            let then = AfterUnsaved::CloseWindow;
+            let then = AfterUnsaved::CloseWindow {
+                keep_workspace: false,
+            };
             let leaves = super::Leaves::ThisWindow;
             let then = app.and_ending_ssh(leaves, Default::default(), then, cx);
             assert!(app.editor_guard_unsaved(many, then, window, cx));

@@ -547,8 +547,11 @@ impl Tty7App {
             AfterUnsaved::Quit(server) => {
                 crate::ui::windows::quit_through_agreed(cx, self.workspace, server, agreed)
             }
-            // The one other thing a question that names them stands before.
-            _ => self.close_window_agreed(agreed, window, cx),
+            AfterUnsaved::CloseWindow { keep_workspace } => {
+                self.close_window_agreed(keep_workspace, agreed, window, cx)
+            }
+            // A question that names them stands before nothing else.
+            _ => self.close_window_agreed(false, agreed, window, cx),
         }
     }
 

@@ -1438,10 +1438,19 @@ pub struct AgentEvent {
     pub interrupted: bool,
 }
 
+/// An agent event that came out of a terminal, as the payload of its OSC. It
+/// is taken for one of the pane's own agent, so what a subagent says of where
+/// it works is left out: that can be a worktree of its own, and several at once
+/// would take turns moving the pane.
 pub fn parse_agent_event(payload: &[u8]) -> Option<AgentEvent> {
     let rest = payload.strip_prefix(b"777;notify;")?;
     let rest = rest.strip_prefix(AGENT_EVENT_SENTINEL.as_bytes())?;
-    parse_agent_event_body(rest.strip_prefix(b";")?)
+    let body = rest.strip_prefix(b";")?;
+    let mut event = parse_agent_event_body(body)?;
+    if event.cwd.is_some() && crate::core::agent_hook_route::is_a_subagents(body) {
+        event.cwd = None;
+    }
+    Some(event)
 }
 
 fn parse_event_kind(event: &str, json: &[u8]) -> Option<AgentEventKind> {
@@ -2115,6 +2124,33 @@ mod tests {
             parse_agent_event(b"777;notify;tty7://cli-agent;{oops"),
             None
         );
+    }
+
+    #[test]
+    fn a_subagent_does_not_say_where_the_pane_is() {
+        let cwd = |fields: &str| {
+            let event = format!(
+                r#"777;notify;tty7://cli-agent;{{"event":"tool-complete","session_id":"s","cwd":"/repo/wt"{fields}}}"#
+            );
+            parse_agent_event(event.as_bytes()).unwrap().cwd
+        };
+        let there = Some(std::path::PathBuf::from("/repo/wt"));
+        assert_eq!(cwd(r#","agent":"claude""#), there);
+        assert_eq!(cwd(r#","agent":"claude","agent_id":"""#), there);
+        // Others may mean the agent itself by it.
+        assert_eq!(cwd(r#","agent":"goose","agent_id":"a1""#), there);
+
+        assert_eq!(cwd(r#","agent":"claude","agent_id":"a1""#), None);
+        assert_eq!(cwd(r#","agent":"claude","is_sidechain":true"#), None);
+        assert_eq!(cwd(r#","agent":"codex","agent_id":"a1""#), None);
+        // Too long to be kept as an id.
+        let long = |agent: &str| {
+            let id = "x".repeat(300);
+            cwd(&format!(r#","agent":"{agent}","agent_id":"{id}""#))
+        };
+        assert_eq!(long("claude"), None);
+        assert_eq!(long("codex"), None);
+        assert_eq!(long("goose"), there);
     }
 
     #[test]

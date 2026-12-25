@@ -7,6 +7,7 @@ use tty7_core::client::{ControlClient, InputSent, PaneClient, PaneSession, conne
 use tty7_core::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
 use tty7_core::core::cli_agent::program_on_path;
 use tty7_core::core::session::WorkspaceId;
+use tty7_core::core::term_modes::{Query, TerminalModes};
 use tty7_core::daemon::control::{
     ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo,
 };
@@ -394,13 +395,20 @@ impl Backend for RealBackend {
             .running
             .take()
             .ok_or_else(|| anyhow!("run_wait without a spawned command"))?;
+        let mut modes = TerminalModes::new();
         let code = loop {
             match session.recv() {
-                Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
+                Ok(msg @ (DaemonMsg::Output(_) | DaemonMsg::Snapshot(_))) => {
+                    let bytes = handle_run_frame(
+                        &mut modes,
+                        &msg,
+                        || tty7_core::core::machine::appearance().dark,
+                        |replies| session.input(replies),
+                    );
                     // Not `stdout.write_all`: a caller who stopped reading
                     // (`tty7 run -- … | head`) must end the pipeline, not turn
                     // into an error about the command we were streaming.
-                    crate::stdio::out(&bytes);
+                    crate::stdio::out(bytes);
                 }
                 Ok(DaemonMsg::Exited { code }) => break code,
                 Ok(_) => {}
@@ -685,6 +693,41 @@ fn target_for(route: &RouteInfo) -> Result<RouteTarget> {
     route.target().map_err(|e| anyhow!(e))
 }
 
+/// Streams a `tty7 run` output/snapshot frame and answers terminal queries on
+/// live `Output` frames.
+///
+/// `run_spawn` attaches as the pane's subscriber, so the daemon leaves queries
+/// to this client; on Windows, the bundled ConPTY stalls ~3s waiting on DA1
+/// (`CSI c`). `Snapshot` bytes predate attach and were already answered by the
+/// daemon while detached, so they must not be answered again.
+///
+/// All of a frame's queries are answered in one input: the daemon queues each
+/// one it is sent, and a program can ask without ever reading an answer.
+fn handle_run_frame<'a>(
+    modes: &mut TerminalModes,
+    msg: &'a DaemonMsg,
+    is_dark: impl FnOnce() -> bool,
+    send: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) -> &'a [u8] {
+    match msg {
+        DaemonMsg::Output(bytes) => {
+            modes.feed(bytes);
+            let owed = modes.take_queries();
+            if !owed.is_empty() {
+                let dark = owed.contains(&Query::ColorScheme) && is_dark();
+                let replies: Vec<u8> = owed
+                    .iter()
+                    .flat_map(|query| query.reply(dark).iter().copied())
+                    .collect();
+                let _ = send(&replies);
+            }
+            bytes
+        }
+        DaemonMsg::Snapshot(bytes) => bytes,
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +891,46 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("closed"), "{said}");
+    }
+
+    /// What `run` sends for each of `frames`, on a desktop that is `dark`.
+    fn answers(frames: &[DaemonMsg], dark: bool) -> Vec<Vec<u8>> {
+        let mut modes = TerminalModes::new();
+        let mut sent = Vec::new();
+        for frame in frames {
+            let (DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes)) = frame else {
+                panic!("not a frame with bytes");
+            };
+            let mut now = Vec::new();
+            let shown = handle_run_frame(
+                &mut modes,
+                frame,
+                || dark,
+                |replies| {
+                    now.push(replies.to_vec());
+                    Ok(())
+                },
+            );
+            assert_eq!(shown, bytes);
+            sent.append(&mut now);
+        }
+        sent
+    }
+
+    #[test]
+    fn run_answers_terminal_queries_on_live_output_including_split_chunks() {
+        let first = DaemonMsg::Output(b"\x1b[1t\x1b[".to_vec());
+        assert!(answers(std::slice::from_ref(&first), true).is_empty());
+
+        // One input for all that a frame asks.
+        let both = [first, DaemonMsg::Output(b"c\x1b[?996n".to_vec())];
+        assert_eq!(answers(&both, true), [b"\x1b[?6c\x1b[?997;1n"]);
+        assert_eq!(answers(&both, false), [b"\x1b[?6c\x1b[?997;2n"]);
+    }
+
+    #[test]
+    fn run_does_not_answer_queries_inside_snapshots() {
+        let snapshot = DaemonMsg::Snapshot(b"\x1b[c\x1b[?996n".to_vec());
+        assert!(answers(&[snapshot], true).is_empty());
     }
 }

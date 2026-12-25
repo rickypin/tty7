@@ -4438,17 +4438,6 @@ fn detached_queries(st: &mut PaneState) -> Vec<Query> {
     }
 }
 
-/// What a client's emulator would have answered `query` with, `dark` being
-/// the theme the window last drew.
-fn detached_reply(query: Query, dark: bool) -> &'static [u8] {
-    match query {
-        // alacritty_terminal's `identify_terminal`: a VT102.
-        Query::DeviceAttributes => b"\x1b[?6c",
-        Query::ColorScheme if dark => b"\x1b[?997;1n",
-        Query::ColorScheme => b"\x1b[?997;2n",
-    }
-}
-
 fn answer_queries(input: &PaneInput, owed: &[Query]) {
     if owed.is_empty() {
         return;
@@ -4456,7 +4445,7 @@ fn answer_queries(input: &PaneInput, owed: &[Query]) {
     let dark = owed.contains(&Query::ColorScheme) && crate::core::machine::appearance().dark;
     let replies: Vec<u8> = owed
         .iter()
-        .flat_map(|&query| detached_reply(query, dark).iter().copied())
+        .flat_map(|query| query.reply(dark).iter().copied())
         .collect();
     input.reply(&replies);
 }
@@ -6413,7 +6402,7 @@ mod tests {
         .expect("spawn pane");
         let shell = pane.pty().and_then(|p| p.shell_pid).expect("shell pid");
         let main = format!(
-            r#"{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main","agent_pid":{shell}}}"#
+            r#"{{"v":1,"agent":"claude","event":"prompt-submit","session_id":"main","cwd":"/repo","agent_pid":{shell}}}"#
         );
         assert_eq!(pane.report_agent_event_routed(shell, &main, None), Ok(()));
         let before = {
@@ -6428,13 +6417,19 @@ mod tests {
         };
 
         let child = format!(
-            r#"{{"v":1,"agent":"claude","event":"permission-request","session_id":"main","agent_id":"side-1","is_sidechain":true,"tool_name":"Bash","tool_summary":"do not touch parent","agent_pid":{shell}}}"#
+            r#"{{"v":1,"agent":"claude","event":"permission-request","session_id":"main","agent_id":"side-1","is_sidechain":true,"cwd":"/repo/wt","tool_name":"Bash","tool_summary":"do not touch parent","agent_pid":{shell}}}"#
         );
         assert_eq!(
             pane.report_agent_event_routed(shell, &child, Some(&sessions)),
             Ok(())
         );
-        assert_eq!(store.machine().workspaces[0].agent_sessions.len(), 1);
+        let rows = &store.machine().workspaces[0].agent_sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].cwd.as_deref(),
+            Some("/repo/wt"),
+            "the row has the directory of the subagent"
+        );
         let after = {
             let st = pane.state.lock().unwrap();
             assert!(st.agent_clock.last_event.is_some(), "a sign of life");
@@ -8993,7 +8988,7 @@ mod tests {
         let sink = Sink::default();
         let writer = PaneInput::start(Box::new(sink.clone()), || {});
         let mut st = test_state(true);
-        let da1 = detached_reply(Query::DeviceAttributes, false);
+        let da1 = Query::DeviceAttributes.reply(false);
         let read = |st: &mut PaneState, bytes: &[u8]| {
             record_output(st, bytes);
             answer_queries(&writer, &detached_queries(st));
@@ -9040,8 +9035,8 @@ mod tests {
 
     #[test]
     fn a_detached_colour_scheme_query_reports_the_theme_the_window_last_drew() {
-        assert_eq!(detached_reply(Query::ColorScheme, true), b"\x1b[?997;1n");
-        assert_eq!(detached_reply(Query::ColorScheme, false), b"\x1b[?997;2n");
+        assert_eq!(Query::ColorScheme.reply(true), b"\x1b[?997;1n");
+        assert_eq!(Query::ColorScheme.reply(false), b"\x1b[?997;2n");
     }
 
     #[test]
