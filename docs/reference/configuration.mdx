@@ -254,4 +254,11 @@ them. They are written by the app; there is no reason to edit them.
   If the file cannot be parsed, tty7 starts on defaults, keeps your original at
   `config.json.corrupt`, and logs the reason. It never silently overwrites what
   you wrote.
+
+  Beside that one are files that tty7 keeps for itself: `views.json` (windows and
+  workspaces), `editor-sessions.json` (the files open in each tab) and
+  `update.json`. If one of them cannot be read or parsed, tty7 starts over
+  without it and goes on saving, but first puts what was there at
+  `<name>.corrupt`. If that fails as well, the file is left as it is and nothing
+  is saved to it.
 </Note>

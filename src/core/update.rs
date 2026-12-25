@@ -1793,16 +1793,9 @@ impl UpdateState {
     }
 
     fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
-            log::warn!("failed to parse {}: {e}; ignoring", path.display());
-            Self::default()
-        })
+        Self::path()
+            .and_then(|path| crate::core::config::load_state(&path).ok()?)
+            .unwrap_or_default()
     }
 
     fn save(&self) {
@@ -3686,6 +3679,46 @@ mod tests {
         assert!(pending.apply_on_launch);
         assert_eq!(pending.command, "install");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Each change to the state reads it, changes one thing and writes it all
+    /// back.
+    #[test]
+    fn an_update_state_that_gives_nothing_is_kept_aside() {
+        let _lock = UPDATE_STATE_LOCK.lock().unwrap();
+        crate::core::config::pin_test_config_dir();
+        let path = UpdateState::path().expect("config dir pinned");
+        let aside = path.with_extension("json.corrupt");
+        for held in [&b"{ not json"[..], b"not text \xff"] {
+            let _ = std::fs::remove_file(&aside);
+            std::fs::write(&path, held).unwrap();
+            remind_later();
+            assert!(UpdateState::load().remind_after.is_some());
+            assert_eq!(std::fs::read(&aside).unwrap(), held);
+        }
+        let _ = std::fs::remove_file(&aside);
+        let _ = std::fs::remove_file(&path);
+        remind_later();
+        assert!(!aside.exists(), "no file is nothing to keep");
+
+        // One failed read at the start is not to cost the staged package that
+        // the next one finds in there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let set_mode = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&path, mode).unwrap();
+            };
+            set_mode(0o000);
+            let missed = UpdateState::load().remind_after.is_none();
+            // Root reads it all the same.
+            assert_eq!(missed, std::fs::read(&path).is_err());
+            set_mode(0o600);
+            assert!(UpdateState::load().remind_after.is_some());
+            assert!(!aside.exists());
+        }
         let _ = std::fs::remove_file(&path);
     }
 
