@@ -1772,6 +1772,11 @@ fn exec_returns_the_commands_output_and_exit_code(daemon: &Daemon) {
         "the typed line is not the command's output: {stdout:?}"
     );
 
+    // From the first line on, however many came after it.
+    let out = daemon.run_ok(&["exec", &address, "--timeout", "60", "--", "seq", "12000"]);
+    let said: Vec<&str> = out.lines().map(str::trim_end).collect();
+    assert_eq!((said.len(), said[0]), (12_000, "1"), "{:?}", said.last());
+
     // The pane is back at its prompt, so it takes the next one straight away.
     // `--json` ahead of `--`: after it, it would be an argument to `true`.
     let out = daemon.run_ok(&["exec", &address, "--json", "--timeout", "60", "--", "true"]);
