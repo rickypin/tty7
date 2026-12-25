@@ -33,6 +33,7 @@ use gpui::EntityId;
 use tty7_core::core::split_char::split_char_rest;
 use tty7_core::core::term_modes::{COLOR_SCHEME_UPDATES, Query, TerminalModes};
 
+use super::local_pane::{DaemonNow, LocalPane, NotItsDaemon, PaneLink};
 use super::size::TermSize;
 
 #[derive(Clone)]
@@ -729,6 +730,8 @@ pub struct RemoteTerminal {
     /// flag under the term lock before every grid mutation, so once it is set
     /// the abandoned thread can only exit, never write.
     reader_quit: Arc<AtomicBool>,
+    /// See [`Self::pane`].
+    pane_link: Arc<PaneLink>,
     /// Whether this pane's pty is a ConPTY, for input encoding and repairing
     /// the cursor a repaint parks. Held here so a relink hands the same answer
     /// to the reader it starts: a pane's pty does not change kind when the link
@@ -1119,6 +1122,7 @@ impl RemoteTerminal {
             },
         );
         self.reader_thread = Some(reader);
+        self.pane_link.replaced(quit.clone());
         self.reader_quit = quit;
         // Assigning retires the old `LinkWriter` through its `Drop`, which is
         // what closes the old socket.
@@ -1266,6 +1270,7 @@ impl RemoteTerminal {
             ),
         )?;
 
+        let pane_link = PaneLink::new(exited_flag.clone(), reader_quit.clone());
         Ok(Self {
             term,
             events: rx,
@@ -1304,11 +1309,18 @@ impl RemoteTerminal {
             proxy,
             reader_thread: Some(reader_thread),
             reader_quit,
+            pane_link,
             local_conpty,
             color_scheme_updates,
             replay_settled,
             remote_settled,
         })
+    }
+
+    /// This terminal's pane, whose number is `pane_id`, for requests about it
+    /// to this computer's daemon.
+    pub(super) fn pane(&self, pane_id: u64) -> LocalPane {
+        LocalPane::new(pane_id, self.pane_link.clone())
     }
 
     pub fn detach_link(&mut self) {
@@ -2443,9 +2455,15 @@ impl RemoteTerminal {
     /// [`Self::list_panes`] for a caller who must not take silence for an
     /// empty list, nor wait on it for good, to connect included.
     pub fn list_local_panes_in_time() -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
+        Self::list_local_panes_within(attach_reply_wait(&PaneRoute::Local))
+    }
+
+    fn list_local_panes_within(
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Vec<crate::daemon::protocol::PaneInfo>> {
         let mut stream = connected(transport::connect_now())?;
         ClientMsg::List.encode(&mut stream)?;
-        match spawn_reply(&mut stream, attach_reply_wait(&PaneRoute::Local), "List")? {
+        match spawn_reply(&mut stream, wait, "List")? {
             DaemonMsg::PaneList(list) => Ok(list),
             other => Err(anyhow::anyhow!("unexpected reply to List: {other:?}")),
         }
@@ -2475,45 +2493,70 @@ impl RemoteTerminal {
     /// [`Self::kill_pane_on`] for a caller who has to know that the pane's
     /// daemon was there to be told.
     pub fn try_kill_pane_on(route: &PaneRoute, pane_id: u64) -> anyhow::Result<()> {
-        let mut stream = connect_routed(route)?;
+        Self::kill_over(connect_routed(route)?, pane_id)
+    }
+
+    fn kill_over(mut stream: Stream, pane_id: u64) -> anyhow::Result<()> {
         ClientMsg::Kill { pane_id }.encode(&mut stream)?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         Ok(())
+    }
+
+    /// Ends `pane` if the daemon there is now is the one it is on.
+    pub(crate) fn end_local_pane(pane: &LocalPane) -> anyhow::Result<()> {
+        Self::kill_over(pane.connect(transport::connect)?, pane.id())
     }
 
     /// End panes of this computer's daemon, and say which of them it still
     /// had, or could not be asked about, once a few seconds were up.
     ///
     /// A kill has no answer, so the list that no longer has the pane is one.
-    /// With nobody listening there is no daemon, and so no pane either.
-    pub fn end_local_panes(panes: &[u64]) -> Vec<u64> {
+    /// With nobody listening there is no daemon, and so no pane either. A
+    /// daemon that took the place of the pane's does not have it, whatever it
+    /// has under that number.
+    ///
+    /// The time is for all of them together, however many there are: the caller
+    /// goes nowhere until this returns.
+    pub(crate) fn end_local_panes(panes: &[LocalPane]) -> Vec<LocalPane> {
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+        let given_up = std::time::Instant::now() + PATIENCE;
+        // A socket takes no wait of nothing.
+        let time_left = || {
+            let left = given_up.saturating_duration_since(std::time::Instant::now());
+            left.max(std::time::Duration::from_millis(1))
+        };
 
-        for pane_id in panes.iter().copied() {
-            // Not waiting to connect either: the caller goes nowhere until
-            // this returns.
-            let told = connected(transport::connect_now()).and_then(|mut stream| {
-                ClientMsg::Kill { pane_id }.encode(&mut stream)?;
-                Ok(stream.shutdown(std::net::Shutdown::Write)?)
+        LocalPane::learn(panes);
+        // Every connection there is to be before the daemon is asked once which
+        // it is. See `LocalPane::connect`.
+        let dialled: Vec<_> = panes.iter().map(|_| transport::connect_now()).collect();
+        let now = DaemonNow::ask_within(time_left());
+        for (pane, stream) in panes.iter().zip(dialled) {
+            let told = connected(stream).and_then(|stream| {
+                pane.is_on(&now)?;
+                Self::kill_over(stream, pane.id())
             });
             if let Err(e) = told {
-                log::warn!("could not tell the daemon to end pane {pane_id}: {e:#}");
+                log::warn!("could not tell the daemon to end pane {pane:?}: {e:#}");
             }
         }
-        let given_up = std::time::Instant::now() + PATIENCE;
+        let mut left = panes.to_vec();
         loop {
-            let left: Vec<u64> = match Self::list_local_panes_in_time() {
-                Ok(listed) => panes
-                    .iter()
-                    .copied()
-                    .filter(|pane| listed.iter().any(|p| p.alive && p.pane_id == *pane))
-                    .collect(),
-                Err(e) if daemon_not_listening(&e) => Vec::new(),
-                Err(e) => {
-                    log::warn!("could not confirm that panes {panes:?} ended: {e:#}");
-                    return panes.to_vec();
+            let wait = time_left().min(attach_reply_wait(&PaneRoute::Local));
+            match Self::list_local_panes_within(wait) {
+                Ok(listed) => {
+                    let now = DaemonNow::ask_within(time_left());
+                    left.retain(|pane| {
+                        listed.iter().any(|p| p.alive && p.pane_id == pane.id())
+                            && pane.is_on(&now) != Err(NotItsDaemon::Another)
+                    });
                 }
-            };
+                Err(e) if daemon_not_listening(&e) => left.clear(),
+                Err(e) => {
+                    log::warn!("could not confirm that panes {left:?} ended: {e:#}");
+                    return left;
+                }
+            }
             if left.is_empty() || std::time::Instant::now() >= given_up {
                 return left;
             }
@@ -2521,14 +2564,14 @@ impl RemoteTerminal {
         }
     }
 
-    pub fn ensure_loopback_forward(
-        pane_id: u64,
+    pub(crate) fn ensure_loopback_forward(
+        pane: &LocalPane,
         remote_host: &str,
         remote_port: u16,
     ) -> anyhow::Result<LoopbackForward> {
-        let mut stream = connect()?;
+        let mut stream = pane.connect(transport::connect)?;
         ClientMsg::EnsureLoopbackForward(LoopbackForwardRequest {
-            pane_id,
+            pane_id: pane.id(),
             remote_host: remote_host.to_string(),
             remote_port,
         })
@@ -2732,9 +2775,10 @@ impl RemoteTerminal {
         query(id).unwrap_or_default()
     }
 
-    pub fn sftp_list(pane_id: u64, path: &str) -> Result<Vec<SftpEntry>, String> {
-        fn query(pane_id: u64, path: String) -> anyhow::Result<Result<Vec<SftpEntry>, String>> {
-            let mut stream = connect()?;
+    pub(crate) fn sftp_list(pane: &LocalPane, path: &str) -> Result<Vec<SftpEntry>, String> {
+        fn query(pane: &LocalPane, path: String) -> anyhow::Result<Result<Vec<SftpEntry>, String>> {
+            let mut stream = pane.connect(transport::connect)?;
+            let pane_id = pane.id();
             ClientMsg::SftpList { pane_id, path }.encode(&mut stream)?;
             Ok(match DaemonMsg::read(&mut stream)? {
                 DaemonMsg::SftpEntries(entries) => Ok(entries),
@@ -2742,12 +2786,13 @@ impl RemoteTerminal {
                 other => Err(format!("unexpected reply to SftpList: {other:?}")),
             })
         }
-        query(pane_id, path.to_string()).unwrap_or_else(|e| Err(e.to_string()))
+        query(pane, path.to_string()).unwrap_or_else(|e| Err(e.to_string()))
     }
 
-    pub fn sftp_op(pane_id: u64, op: SftpOp) -> SftpOpResult {
-        fn query(pane_id: u64, op: SftpOp) -> anyhow::Result<SftpOpResult> {
-            let mut stream = connect()?;
+    pub(crate) fn sftp_op(pane: &LocalPane, op: SftpOp) -> SftpOpResult {
+        fn query(pane: &LocalPane, op: SftpOp) -> anyhow::Result<SftpOpResult> {
+            let mut stream = pane.connect(transport::connect)?;
+            let pane_id = pane.id();
             ClientMsg::SftpOp { pane_id, op }.encode(&mut stream)?;
             Ok(match DaemonMsg::read(&mut stream)? {
                 DaemonMsg::SftpOpResult(result) => result,
@@ -2755,12 +2800,18 @@ impl RemoteTerminal {
                 other => SftpOpResult::Error(format!("unexpected reply to SftpOp: {other:?}")),
             })
         }
-        query(pane_id, op).unwrap_or_else(|e| SftpOpResult::Error(e.to_string()))
+        query(pane, op).unwrap_or_else(|e| SftpOpResult::Error(e.to_string()))
     }
 
-    pub fn sftp_transfer_start(spec: SftpTransferSpec) -> Result<u64, String> {
-        fn query(spec: SftpTransferSpec) -> anyhow::Result<Result<u64, String>> {
-            let mut stream = connect()?;
+    /// `spec` is about `pane`, whatever pane it names.
+    pub(crate) fn sftp_transfer_start(
+        pane: &LocalPane,
+        spec: SftpTransferSpec,
+    ) -> Result<u64, String> {
+        fn query(pane: &LocalPane, spec: SftpTransferSpec) -> anyhow::Result<Result<u64, String>> {
+            let mut stream = pane.connect(transport::connect)?;
+            let pane_id = pane.id();
+            let spec = SftpTransferSpec { pane_id, ..spec };
             ClientMsg::SftpTransferStart(spec).encode(&mut stream)?;
             Ok(match DaemonMsg::read(&mut stream)? {
                 DaemonMsg::SftpTransferStarted { job_id } => Ok(job_id),
@@ -2768,16 +2819,28 @@ impl RemoteTerminal {
                 other => Err(format!("unexpected reply to SftpTransferStart: {other:?}")),
             })
         }
-        query(spec).unwrap_or_else(|e| Err(e.to_string()))
+        query(pane, spec).unwrap_or_else(|e| Err(e.to_string()))
     }
 
     /// The transfers of the pane after one of them was told to stop, which it
     /// may not have done yet. An empty list if the daemon does not know that
     /// one. An error does not mean that it was not told: the answer may have
     /// got lost.
-    pub fn sftp_transfer_cancel(job_id: u64) -> Result<Vec<SftpJobProgress>, String> {
-        fn query(job_id: u64) -> anyhow::Result<Result<Vec<SftpJobProgress>, String>> {
-            let mut stream = connect()?;
+    ///
+    /// `pane` is the one the transfer is for, whose daemon gave it its number.
+    /// `None` in a remote workspace, where the transfers are not a pane's.
+    pub(crate) fn sftp_transfer_cancel(
+        pane: Option<&LocalPane>,
+        job_id: u64,
+    ) -> Result<Vec<SftpJobProgress>, String> {
+        fn query(
+            pane: Option<&LocalPane>,
+            job_id: u64,
+        ) -> anyhow::Result<Result<Vec<SftpJobProgress>, String>> {
+            let mut stream = match pane {
+                Some(pane) => pane.connect(transport::connect)?,
+                None => connect()?,
+            };
             ClientMsg::SftpTransferCancel { job_id }.encode(&mut stream)?;
             Ok(match DaemonMsg::read(&mut stream)? {
                 DaemonMsg::SftpTransferProgress(jobs) => Ok(jobs),
@@ -2785,15 +2848,16 @@ impl RemoteTerminal {
                 other => Err(format!("unexpected reply to SftpTransferCancel: {other:?}")),
             })
         }
-        query(job_id).unwrap_or_else(|e| Err(e.to_string()))
+        query(pane, job_id).unwrap_or_else(|e| Err(e.to_string()))
     }
 
     /// A failed poll is not an empty transfer list: the caller has to be able
     /// to keep the jobs it already knows about, so this reports the failure
     /// the way `sftp_list` does rather than answering with an empty `Vec`.
-    pub fn sftp_transfer_list(pane_id: u64) -> Result<Vec<SftpJobProgress>, String> {
-        fn query(pane_id: u64) -> anyhow::Result<Result<Vec<SftpJobProgress>, String>> {
-            let mut stream = connect()?;
+    pub(crate) fn sftp_transfer_list(pane: &LocalPane) -> Result<Vec<SftpJobProgress>, String> {
+        fn query(pane: &LocalPane) -> anyhow::Result<Result<Vec<SftpJobProgress>, String>> {
+            let mut stream = pane.connect(transport::connect)?;
+            let pane_id = pane.id();
             ClientMsg::SftpTransferList { pane_id }.encode(&mut stream)?;
             Ok(match DaemonMsg::read(&mut stream)? {
                 DaemonMsg::SftpTransferProgress(jobs) => Ok(jobs),
@@ -2801,7 +2865,7 @@ impl RemoteTerminal {
                 other => Err(format!("unexpected reply to SftpTransferList: {other:?}")),
             })
         }
-        query(pane_id).unwrap_or_else(|e| Err(e.to_string()))
+        query(pane).unwrap_or_else(|e| Err(e.to_string()))
     }
 
     /// How long the daemon has for a change to a pane's forwards. It gives the
@@ -2818,11 +2882,11 @@ impl RemoteTerminal {
     const FORWARD_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
     fn ask_for_forwards(
+        mut stream: Stream,
         msg: ClientMsg,
         wait: std::time::Duration,
         what: &str,
     ) -> anyhow::Result<Vec<ManagedForward>> {
-        let mut stream = connected(transport::connect_now())?;
         let _ = stream.set_read_timeout(Some(wait));
         msg.encode(&mut stream)?;
         match DaemonMsg::read(&mut stream)? {
@@ -2834,18 +2898,27 @@ impl RemoteTerminal {
 
     /// The pane's forwards with `rule` among them, whether it could be put up
     /// or not. Blocks for as long as the SSH server takes, as the two below do.
-    pub fn add_forward(pane_id: u64, rule: SshForwardRule) -> anyhow::Result<Vec<ManagedForward>> {
+    pub(crate) fn add_forward(
+        pane: &LocalPane,
+        rule: SshForwardRule,
+    ) -> anyhow::Result<Vec<ManagedForward>> {
+        let pane_id = pane.id();
         Self::ask_for_forwards(
+            pane.connect(transport::connect_now)?,
             ClientMsg::AddForward { pane_id, rule },
             Self::FORWARD_CHANGE_TIMEOUT,
             "AddForward",
         )
     }
 
-    pub fn remove_forward(pane_id: u64, forward_id: u64) -> anyhow::Result<Vec<ManagedForward>> {
+    pub(crate) fn remove_forward(
+        pane: &LocalPane,
+        forward_id: u64,
+    ) -> anyhow::Result<Vec<ManagedForward>> {
         Self::ask_for_forwards(
+            pane.connect(transport::connect_now)?,
             ClientMsg::RemoveForward {
-                pane_id,
+                pane_id: pane.id(),
                 forward_id,
             },
             Self::FORWARD_CHANGE_TIMEOUT,
@@ -2855,14 +2928,15 @@ impl RemoteTerminal {
 
     /// The list after switching one forward on or off, or why it was not
     /// switched — the daemon's own refusal, which names what is in the way.
-    pub fn set_forward_enabled(
-        pane_id: u64,
+    pub(crate) fn set_forward_enabled(
+        pane: &LocalPane,
         forward_id: u64,
         enabled: bool,
     ) -> anyhow::Result<Vec<ManagedForward>> {
         Self::ask_for_forwards(
+            pane.connect(transport::connect_now)?,
             ClientMsg::SetForwardEnabled {
-                pane_id,
+                pane_id: pane.id(),
                 forward_id,
                 enabled,
             },
@@ -2871,30 +2945,32 @@ impl RemoteTerminal {
         )
     }
 
-    pub fn list_forwards(pane_id: u64) -> Vec<ManagedForward> {
-        Self::try_list_forwards(pane_id).unwrap_or_default()
-    }
-
-    /// The pane's forwards, or `None` when the daemon did not answer.
-    pub fn try_list_forwards(pane_id: u64) -> Option<Vec<ManagedForward>> {
+    /// The pane's forwards. An error says nothing about what it still has.
+    pub(crate) fn list_forwards(pane: &LocalPane) -> anyhow::Result<Vec<ManagedForward>> {
+        let pane_id = pane.id();
         Self::ask_for_forwards(
+            pane.connect(transport::connect_now)?,
             ClientMsg::ListForwards { pane_id },
             Self::FORWARD_LIST_TIMEOUT,
             "ListForwards",
         )
         .inspect_err(|e| log::debug!("listing forwards of pane {pane_id} failed: {e}"))
-        .ok()
     }
 
     /// The forwards of a workspace after `req`, which is about them. For the
     /// same time as a pane's: see [`Self::add_forward`] and
-    /// [`Self::try_list_forwards`].
+    /// [`Self::list_forwards`].
     pub fn workspace_forwards(req: WorkspaceRequest) -> anyhow::Result<Vec<ManagedForward>> {
         let wait = match req.op {
             WorkspaceOp::ListForwards => Self::FORWARD_LIST_TIMEOUT,
             _ => Self::FORWARD_CHANGE_TIMEOUT,
         };
-        Self::ask_for_forwards(ClientMsg::OnWorkspace(Box::new(req)), wait, "OnWorkspace")
+        Self::ask_for_forwards(
+            connected(transport::connect_now())?,
+            ClientMsg::OnWorkspace(Box::new(req)),
+            wait,
+            "OnWorkspace",
+        )
     }
 
     const WORKSPACE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3992,7 +4068,7 @@ fn connect() -> anyhow::Result<Stream> {
     connected(transport::connect())
 }
 
-fn connected(stream: std::io::Result<Stream>) -> anyhow::Result<Stream> {
+pub(super) fn connected(stream: std::io::Result<Stream>) -> anyhow::Result<Stream> {
     stream.map_err(|e| {
         anyhow::Error::new(e).context(format!(
             "connect to daemon at {}",
@@ -4026,14 +4102,25 @@ fn local_daemon_answers() -> bool {
 }
 
 fn local_pane_daemon_instance() -> Option<String> {
+    let wait = std::time::Duration::from_secs(1);
+    instance_over(transport::connect(), wait).filter(|instance| !instance.is_empty())
+}
+
+/// The same without waiting for a daemon that takes no connections, and empty
+/// for one that answers and predates the field.
+pub(super) fn instance_of_local_daemon(wait: std::time::Duration) -> Option<String> {
+    instance_over(transport::connect_now(), wait)
+}
+
+fn instance_over(stream: std::io::Result<Stream>, wait: std::time::Duration) -> Option<String> {
     use std::io::Write as _;
 
-    let mut stream = transport::connect().ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    let mut stream = stream.ok()?;
+    let _ = stream.set_read_timeout(Some(wait));
     ClientMsg::Version.encode(&mut stream).ok()?;
     stream.flush().ok()?;
     match DaemonMsg::read(&mut stream) {
-        Ok(DaemonMsg::Version(version)) if !version.instance.is_empty() => Some(version.instance),
+        Ok(DaemonMsg::Version(version)) => Some(version.instance),
         _ => None,
     }
 }

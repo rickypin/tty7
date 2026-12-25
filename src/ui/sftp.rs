@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Div, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
-    Stateful, Subscription, Window, div, prelude::*, px, rems,
+    AnyElement, App, Context, Div, Entity, ExternalPaths, FontWeight, PathPromptOptions,
+    SharedString, Stateful, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -18,10 +18,12 @@ use crate::daemon::protocol::{
     SftpEntry, SftpEntryKind, SftpJobProgress, SftpJobState, SftpOp, SftpOpResult,
     SftpTransferKind, SftpTransferSpec,
 };
+use crate::daemon::ssh::ConnectionKey;
 use crate::daemon::ssh::sftp::{
     numbered_names, remote_basename, remote_join, remote_parent, safe_local_name,
 };
-use crate::terminal::RemoteTerminal;
+use crate::terminal::view::TerminalView;
+use crate::terminal::{LocalPane, RemoteTerminal};
 use crate::ui::app::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, Tty7App};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::own_window;
@@ -65,26 +67,27 @@ pub(crate) enum SftpEdit {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SftpRoute {
-    pane_id: u64,
+    pane: LocalPane,
     workspace: Option<crate::terminal::PaneWorkspace>,
 }
 
 impl SftpRoute {
-    pub(crate) fn new(pane_id: u64, workspace: Option<crate::terminal::PaneWorkspace>) -> Self {
-        Self { pane_id, workspace }
+    pub(crate) fn new(pane: LocalPane, workspace: Option<crate::terminal::PaneWorkspace>) -> Self {
+        Self { pane, workspace }
     }
 
     /// What makes this route *this* route, for a [`HostId`]. Keyed by pane —
     /// two panes into the same server are two routes, because every op is
     /// addressed to a pane's SSH connection — and by workspace, because a
     /// workspace pane's id was minted by the far daemon and can collide with
-    /// a local one.
+    /// a local one. One local pane can have the id of another, which a daemon
+    /// before this one gave out: see [`LocalPane::key`].
     ///
     /// [`HostId`]: crate::ui::host_registry::HostId
     pub(crate) fn connection_key(&self) -> String {
         match &self.workspace {
-            Some(ws) => format!("sftp:{}:{}", ws.workspace, self.pane_id),
-            None => format!("sftp:{}", self.pane_id),
+            Some(ws) => format!("sftp:{}:{}", ws.workspace, self.pane.id()),
+            None => format!("sftp:{}", self.pane.key()),
         }
     }
 
@@ -93,7 +96,7 @@ impl SftpRoute {
     fn job_key(&self) -> u64 {
         match &self.workspace {
             Some(ws) => crate::daemon::ssh::workspace::job_key(ws.workspace),
-            None => self.pane_id,
+            None => self.pane.id(),
         }
     }
 
@@ -101,18 +104,28 @@ impl SftpRoute {
         crate::ui::host_ops::HostId::from_connection_key(&self.connection_key())
     }
 
+    /// `None` when it is the pane's own connection that is asked. That of a
+    /// workspace's pane never is, with a connection to its machine or without:
+    /// the daemon here would take its number for a pane of its own.
     fn workspace_op(
         &self,
         op: crate::daemon::protocol::WorkspaceOp,
-    ) -> Option<crate::daemon::protocol::WorkspaceRequest> {
-        RemoteTerminal::workspace_request(self.workspace.as_ref()?, self.pane_id, op)
+    ) -> Result<Option<crate::daemon::protocol::WorkspaceRequest>, String> {
+        let Some(ws) = &self.workspace else {
+            return Ok(None);
+        };
+        if let Err(why) = &ws.spec {
+            return Err(why.to_string());
+        }
+        Ok(RemoteTerminal::workspace_request(ws, self.pane.id(), op))
     }
 
     pub(crate) fn list(&self, path: &str) -> Result<Vec<SftpEntry>, String> {
         let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::SftpList {
             path: path.to_string(),
-        }) else {
-            return RemoteTerminal::sftp_list(self.pane_id, path);
+        })?
+        else {
+            return RemoteTerminal::sftp_list(&self.pane, path);
         };
         match RemoteTerminal::on_workspace(req) {
             Ok(crate::daemon::protocol::DaemonMsg::SftpEntries(e)) => Ok(e),
@@ -125,10 +138,12 @@ impl SftpRoute {
     }
 
     pub(crate) fn op(&self, op: SftpOp) -> SftpOpResult {
-        let Some(req) =
-            self.workspace_op(crate::daemon::protocol::WorkspaceOp::SftpOp { op: op.clone() })
-        else {
-            return RemoteTerminal::sftp_op(self.pane_id, op);
+        let req =
+            self.workspace_op(crate::daemon::protocol::WorkspaceOp::SftpOp { op: op.clone() });
+        let req = match req {
+            Ok(Some(req)) => req,
+            Ok(None) => return RemoteTerminal::sftp_op(&self.pane, op),
+            Err(why) => return SftpOpResult::Error(why),
         };
         match RemoteTerminal::on_workspace(req) {
             Ok(crate::daemon::protocol::DaemonMsg::SftpOpResult(r)) => r,
@@ -144,9 +159,9 @@ impl SftpRoute {
         let Some(req) =
             self.workspace_op(crate::daemon::protocol::WorkspaceOp::SftpTransferStart {
                 spec: spec.clone(),
-            })
+            })?
         else {
-            return RemoteTerminal::sftp_transfer_start(spec);
+            return RemoteTerminal::sftp_transfer_start(&self.pane, spec);
         };
         match RemoteTerminal::on_workspace(req) {
             Ok(crate::daemon::protocol::DaemonMsg::SftpTransferStarted { job_id }) => Ok(job_id),
@@ -159,9 +174,10 @@ impl SftpRoute {
     }
 
     pub(crate) fn transfer_list(&self) -> Result<Vec<SftpJobProgress>, String> {
-        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::SftpTransferList)
+        let Some(req) =
+            self.workspace_op(crate::daemon::protocol::WorkspaceOp::SftpTransferList)?
         else {
-            return RemoteTerminal::sftp_transfer_list(self.pane_id);
+            return RemoteTerminal::sftp_transfer_list(&self.pane);
         };
         match RemoteTerminal::on_workspace(req) {
             Ok(crate::daemon::protocol::DaemonMsg::SftpTransferProgress(jobs)) => Ok(jobs),
@@ -171,6 +187,12 @@ impl SftpRoute {
             )),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// See [`RemoteTerminal::sftp_transfer_cancel`].
+    fn transfer_cancel(&self, job_id: u64) -> Result<Vec<SftpJobProgress>, String> {
+        let pane = self.workspace.is_none().then_some(&self.pane);
+        RemoteTerminal::sftp_transfer_cancel(pane, job_id)
     }
 }
 
@@ -199,7 +221,7 @@ pub(crate) struct SftpListError {
 }
 
 pub(crate) struct SftpPanelState {
-    pub(crate) open_pane_id: Option<u64>,
+    pub(crate) open_pane: Option<LocalPane>,
     pub(crate) open_workspace: Option<crate::terminal::PaneWorkspace>,
     /// The `user@host` the open pane's SSH session logged in as, for the row
     /// menu's `host:path`. Taken from the session rather than the pane's
@@ -208,7 +230,13 @@ pub(crate) struct SftpPanelState {
     /// The last directory listed over the open pane. Empty until the first
     /// one is: a path from the pane before means nothing on this one's server.
     pub(crate) cwd: String,
-    pub(crate) cwds: std::collections::HashMap<u64, String>,
+    /// What the open pane's directory is remembered by: its number, and the
+    /// server it is on, as the number alone can have been that of a pane on
+    /// another one. `None` when it cannot be told which server that is, and
+    /// then nothing is remembered.
+    known_by: Option<(u64, ConnectionKey)>,
+    /// The last directory of every pane, by its `known_by`.
+    cwds: HashMap<(u64, ConnectionKey), String>,
     /// The side panel has been closed since the browser last opened, so the
     /// next open is the user asking to look at files again rather than the
     /// browser following a pane switch. See [`sftp_start_dir`].
@@ -283,11 +311,12 @@ impl SftpPanelState {
             },
         );
         Self {
-            open_pane_id: None,
+            open_pane: None,
             open_workspace: None,
             login: None,
             cwd: String::new(),
-            cwds: std::collections::HashMap::new(),
+            known_by: None,
+            cwds: HashMap::new(),
             panel_was_closed: true,
             entries: Vec::new(),
             filter_input,
@@ -491,24 +520,30 @@ impl Tty7App {
 
     pub(crate) fn sftp_sync_pane(
         &mut self,
-        pane_id: Option<u64>,
-        window: &mut Window,
+        leaf: Option<&Entity<TerminalView>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(pane_id) = pane_id else {
-            if self.sftp_panel.open_pane_id.is_some() {
+        let Some(leaf) = leaf else {
+            if self.sftp_panel.open_pane.is_some() {
                 self.sftp_close_browser(cx);
             }
             return false;
         };
-        if self.sftp_panel.open_pane_id != Some(pane_id) {
-            self.sftp_open_at(pane_id, window, cx);
+        if !self.sftp_is_over(&leaf.read(cx).local_pane()) {
+            self.sftp_open_at(leaf, cx);
         }
         true
     }
 
+    /// What drawing the panel does.
+    #[cfg(test)]
+    fn sftp_to_the_pane_in_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let front = self.tabs[self.active].detail_pane(window, cx);
+        self.sftp_sync_pane(front.as_ref(), cx);
+    }
+
     pub(crate) fn sftp_close_browser(&mut self, cx: &mut Context<Self>) {
-        self.sftp_panel.open_pane_id = None;
+        self.sftp_panel.open_pane = None;
         self.sftp_panel.entries.clear();
         self.sftp_panel.list_error = None;
         self.sftp_panel.action_error = None;
@@ -523,13 +558,21 @@ impl Tty7App {
         self.sftp_panel.cancel_failed.clear();
         self.sftp_panel.open_workspace = None;
         self.sftp_panel.login = None;
+        self.sftp_panel.known_by = None;
         self.sftp_panel.poll_gen = self.sftp_panel.poll_gen.wrapping_add(1);
         cx.notify();
     }
 
+    /// Whether the panel is open over `pane`, and not over an earlier one of
+    /// the same number.
+    fn sftp_is_over(&self, pane: &LocalPane) -> bool {
+        self.sftp_panel.open_pane.as_ref() == Some(pane)
+    }
+
     fn sftp_route(&self) -> SftpRoute {
+        let nobody = || LocalPane::gone(0);
         SftpRoute {
-            pane_id: self.sftp_panel.open_pane_id.unwrap_or_default(),
+            pane: self.sftp_panel.open_pane.clone().unwrap_or_else(nobody),
             workspace: self.sftp_panel.open_workspace.clone(),
         }
     }
@@ -539,7 +582,7 @@ impl Tty7App {
     /// which names it would replace.
     fn sftp_target(&self) -> Option<SftpTarget> {
         let panel = &self.sftp_panel;
-        panel.open_pane_id?;
+        panel.open_pane.as_ref()?;
         if panel.cwd.is_empty() || panel.list_error.is_some() {
             return None;
         }
@@ -583,25 +626,18 @@ impl Tty7App {
         shows
     }
 
-    fn pane_workspace(
-        &self,
-        pane_id: u64,
-        window: &Window,
-        cx: &App,
-    ) -> Option<crate::terminal::PaneWorkspace> {
-        let leaf = self
-            .tabs
-            .get(self.active)?
-            .pane
-            .focused_or_first(window, cx)?;
-        let leaf = leaf.read(cx);
-        (leaf.pane_id == pane_id).then(|| leaf.workspace().cloned())?
-    }
-
-    fn sftp_open_at(&mut self, pane_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.sftp_panel.open_pane_id = Some(pane_id);
-        self.sftp_panel.open_workspace = self.pane_workspace(pane_id, window, cx);
-        self.sftp_panel.login = self.pane_scp_login(pane_id, window, cx);
+    /// All that there is to know about the pane is taken from `leaf` itself.
+    /// Beside it in the tab can be one of the same number, on the machine that
+    /// the window is on.
+    fn sftp_open_at(&mut self, leaf: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let view = leaf.read(cx);
+        let pane = view.local_pane();
+        let shell = sftp_shell_cwd(view);
+        let server = crate::ui::code_editor::server_of(view, cx);
+        self.sftp_panel.open_pane = Some(pane.clone());
+        self.sftp_panel.open_workspace = view.workspace().cloned();
+        self.sftp_panel.login = sftp_scp_login(view);
+        self.sftp_panel.known_by = server.map(|server| (pane.id(), server));
         self.sftp_panel.cwd.clear();
         self.sftp_panel.entries.clear();
         self.sftp_panel.list_error = None;
@@ -621,16 +657,16 @@ impl Tty7App {
         self.sftp_start_polling(cx);
 
         let fresh_open = std::mem::take(&mut self.sftp_panel.panel_was_closed);
-        let remembered = self.sftp_panel.cwds.get(&pane_id).cloned();
-        let shell = self.pane_shell_cwd(pane_id, window, cx);
+        let known_by = self.sftp_panel.known_by.as_ref();
+        let remembered = known_by.and_then(|by| self.sftp_panel.cwds.get(by).cloned());
         if let Some(start) = sftp_start_dir(fresh_open, shell, remembered) {
             self.sftp_navigate(start, cx);
             return;
         }
-        self.sftp_navigate_login_dir(pane_id, cx);
+        self.sftp_navigate_login_dir(pane, cx);
     }
 
-    fn sftp_navigate_login_dir(&mut self, pane_id: u64, cx: &mut Context<Self>) {
+    fn sftp_navigate_login_dir(&mut self, pane: LocalPane, cx: &mut Context<Self>) {
         self.sftp_panel.loading = true;
         let route = self.sftp_route();
         cx.spawn(async move |this, cx| {
@@ -638,7 +674,7 @@ impl Tty7App {
                 .background_spawn(async move { route.op(SftpOp::Realpath { path: ".".into() }) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.sftp_panel.open_pane_id != Some(pane_id) {
+                if !this.sftp_is_over(&pane) {
                     return;
                 }
                 let home = match result {
@@ -651,34 +687,11 @@ impl Tty7App {
         .detach();
     }
 
-    /// The browsed pane's SSH login as `scp` spells it: the spec it was dialled
-    /// with, else what the session reported once it connected.
-    fn pane_scp_login(&self, pane_id: u64, window: &Window, cx: &App) -> Option<String> {
-        let leaf = self.tabs.get(self.active)?.detail_pane(window, cx)?;
-        let view = leaf.read(cx);
-        if view.pane_id != pane_id {
-            return None;
-        }
-        if let Some(spec) = view.ssh_spec() {
-            return scp_login(&spec.user, &spec.host);
-        }
-        let (host, _) = view.terminal.ssh_endpoint()?;
-        scp_login(&view.terminal.ssh_user().unwrap_or_default(), &host)
-    }
-
-    fn pane_shell_cwd(&self, pane_id: u64, window: &Window, cx: &App) -> Option<String> {
-        let leaf = self
-            .tabs
-            .get(self.active)?
-            .pane
-            .focused_or_first(window, cx)?;
-        let leaf = leaf.read(cx);
-        if leaf.pane_id != pane_id {
-            return None;
-        }
-        let path = leaf.cwd()?;
-        let s = path.to_string_lossy().to_string();
-        s.starts_with('/').then_some(s)
+    /// The pane the panel is open over, if it is still in the tab in front.
+    fn sftp_open_leaf(&self, cx: &App) -> Option<Entity<TerminalView>> {
+        let panes = self.tabs.get(self.active)?.pane.terminals();
+        let mut panes = panes.into_iter();
+        panes.find(|leaf| self.sftp_is_over(&leaf.read(cx).local_pane()))
     }
 
     /// Goes somewhere the user asked to go. Whatever failed before was about
@@ -692,7 +705,7 @@ impl Tty7App {
     /// panel takes on its own — an upload settling must not wipe the word
     /// about another one that never started.
     fn sftp_list(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
         // Asked to list the current directory before there is one. The pane's
@@ -712,16 +725,16 @@ impl Tty7App {
                 .background_spawn(async move { route.list(&list_path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.sftp_panel.open_pane_id != Some(pane_id)
-                    || this.sftp_panel.nav_gen != generation
-                {
+                if !this.sftp_is_over(&pane) || this.sftp_panel.nav_gen != generation {
                     return;
                 }
                 this.sftp_panel.loading = false;
                 match result {
                     Ok(mut entries) => {
                         entries.sort_by(|a, b| a.name.cmp(&b.name));
-                        this.sftp_panel.cwds.insert(pane_id, path.clone());
+                        if let Some(by) = this.sftp_panel.known_by.clone() {
+                            this.sftp_panel.cwds.insert(by, path.clone());
+                        }
                         this.sftp_panel.cwd = path;
                         this.sftp_panel.entries = entries;
                         this.sftp_panel.list_error = None;
@@ -785,7 +798,7 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_begin_edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sftp_panel.open_pane_id.is_none() {
+        if self.sftp_panel.open_pane.is_none() {
             return;
         }
         let cwd = self.sftp_panel.cwd.clone();
@@ -863,14 +876,14 @@ impl Tty7App {
     ///
     /// [`Host`]: crate::ui::host_ops::Host
     fn sftp_editor_host(&self) -> Option<crate::ui::host_ops::SharedHost> {
-        self.sftp_panel.open_pane_id?;
+        self.sftp_panel.open_pane.as_ref()?;
         Some(std::sync::Arc::new(crate::ui::sftp_host::SftpHost::new(
             self.sftp_route(),
         )))
     }
 
     pub(crate) fn sftp_download_entry(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
         if !safe_local_name(&entry.name) {
@@ -902,7 +915,7 @@ impl Tty7App {
         self.sftp_panel.claimed_downloads.insert(local.clone());
         let recursive = matches!(entry.kind, SftpEntryKind::Dir);
         let spec = SftpTransferSpec {
-            pane_id,
+            pane_id: pane.id(),
             kind: SftpTransferKind::Download,
             local,
             remote,
@@ -923,7 +936,7 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
         let path = remote_join(&self.sftp_panel.cwd, &entry.name);
@@ -951,21 +964,21 @@ impl Tty7App {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(0) = answer.await else { return };
             let _ = own_window::update(&this, cx, |this, window, cx| {
-                if this.sftp_panel.open_pane_id != Some(pane_id) {
+                if !this.sftp_is_over(&pane) {
                     return;
                 }
                 let op = match is_dir {
                     true => SftpOp::RemoveDir { path },
                     false => SftpOp::RemoveFile { path },
                 };
-                this.sftp_run_op(pane_id, op, window, cx);
+                this.sftp_run_op(pane, op, window, cx);
             });
         })
         .detach();
     }
 
     pub(crate) fn sftp_follow_symlink(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
         let cwd = self.sftp_panel.cwd.clone();
@@ -976,7 +989,7 @@ impl Tty7App {
                 .background_spawn(async move { route.op(SftpOp::Readlink { path }) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.sftp_panel.open_pane_id != Some(pane_id) {
+                if !this.sftp_is_over(&pane) {
                     return;
                 }
                 match result {
@@ -1005,7 +1018,7 @@ impl Tty7App {
     /// form is still up, still holding the caret, while the far side works.
     fn sftp_run_op(
         &mut self,
-        pane_id: u64,
+        pane: LocalPane,
         op: SftpOp,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1014,7 +1027,7 @@ impl Tty7App {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { route.op(op) }).await;
             let _ = own_window::update(&this, cx, |this, window, cx| {
-                if this.sftp_panel.open_pane_id != Some(pane_id) {
+                if !this.sftp_is_over(&pane) {
                     return;
                 }
                 match result {
@@ -1145,7 +1158,7 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
         // The name typed is one in the directory the form was opened over.
@@ -1205,7 +1218,7 @@ impl Tty7App {
             None => None,
         };
         if let Some(op) = op {
-            self.sftp_run_op(pane_id, op, window, cx);
+            self.sftp_run_op(pane, op, window, cx);
         }
     }
 
@@ -1345,7 +1358,7 @@ impl Tty7App {
         keep_existing: bool,
     ) -> bool {
         let spec = SftpTransferSpec {
-            pane_id: route.pane_id,
+            pane_id: route.pane.id(),
             kind: SftpTransferKind::Upload,
             recursive: uploads_a_folder(&local),
             local,
@@ -1355,7 +1368,7 @@ impl Tty7App {
         match route.transfer_start(spec) {
             Ok(job_id) => {
                 let owed = &mut self.sftp_panel.uploads_awaiting_listing;
-                owed.entry(route.pane_id).or_default().insert(job_id);
+                owed.entry(route.pane.id()).or_default().insert(job_id);
                 true
             }
             Err(e) => {
@@ -1424,7 +1437,7 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
-        match RemoteTerminal::sftp_transfer_cancel(job_id) {
+        match self.sftp_route().transfer_cancel(job_id) {
             Ok(jobs) => {
                 self.sftp_panel.cancel_failed.remove(&job_id);
                 // A daemon that does not know the transfer names none at all,
@@ -1456,14 +1469,14 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_dismiss_tray(&mut self, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
         let panel = &mut self.sftp_panel;
         // The history is a tray too, also without a transfer in it.
         if !panel.jobs.is_empty() {
             let ids = panel.jobs.iter().map(|job| job.job_id);
-            let dismissed = panel.dismissed_jobs.entry(pane_id).or_default();
+            let dismissed = panel.dismissed_jobs.entry(pane.id()).or_default();
             dismissed.extend(ids);
         }
         panel.show_history = false;
@@ -1476,7 +1489,7 @@ impl Tty7App {
     }
 
     fn sftp_poll_jobs(&mut self, cx: &mut Context<Self>) {
-        if self.sftp_panel.open_pane_id.is_some() {
+        if self.sftp_panel.open_pane.is_some() {
             let jobs = self.sftp_route().transfer_list();
             self.sftp_apply_jobs(jobs, cx);
         }
@@ -1499,9 +1512,10 @@ impl Tty7App {
         reply: Result<Vec<SftpJobProgress>, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane_id) = self.sftp_panel.open_pane_id else {
+        let Some(pane) = self.sftp_panel.open_pane.clone() else {
             return;
         };
+        let pane_id = pane.id();
         let previous = std::mem::take(&mut self.sftp_panel.jobs);
         let (jobs, failure) = apply_poll(previous, reply);
         let failed = failure.is_some();
@@ -1578,7 +1592,7 @@ impl Tty7App {
                             return None;
                         }
                         this.sftp_panel
-                            .open_pane_id
+                            .open_pane
                             .is_some()
                             .then(|| this.sftp_route())
                     })
@@ -1754,8 +1768,8 @@ impl Tty7App {
             SftpMenuAction::NewFile => self.sftp_begin_new_file(window, cx),
             SftpMenuAction::Upload => self.sftp_pick_upload(window, cx),
             SftpMenuAction::GotoShellCwd => {
-                if let Some(pane_id) = self.sftp_panel.open_pane_id
-                    && let Some(cwd) = self.pane_shell_cwd(pane_id, window, cx)
+                if let Some(leaf) = self.sftp_open_leaf(cx)
+                    && let Some(cwd) = sftp_shell_cwd(leaf.read(cx))
                 {
                     self.sftp_navigate(cwd, cx);
                 }
@@ -2258,7 +2272,7 @@ impl Tty7App {
     }
 
     pub(crate) fn sftp_transfers_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pane_id = self.sftp_panel.open_pane_id?;
+        let pane_id = self.sftp_panel.open_pane.as_ref()?.id();
         let history = self.sftp_panel.show_history;
         let dismissed = self.sftp_panel.dismissed_jobs.get(&pane_id);
         let answered = &self.sftp_panel.replaced_jobs;
@@ -2591,6 +2605,23 @@ fn sftp_start_dir(
     } else {
         remembered.or(shell_cwd)
     }
+}
+
+/// The pane's SSH login as `scp` spells it: the spec it was dialled with, else
+/// what the session reported once it connected.
+fn sftp_scp_login(view: &TerminalView) -> Option<String> {
+    if let Some(spec) = view.ssh_spec() {
+        return scp_login(&spec.user, &spec.host);
+    }
+    let (host, _) = view.terminal.ssh_endpoint()?;
+    scp_login(&view.terminal.ssh_user().unwrap_or_default(), &host)
+}
+
+/// The directory the pane's shell is in, as far as it is one of the server's.
+fn sftp_shell_cwd(view: &TerminalView) -> Option<String> {
+    let path = view.cwd()?;
+    let s = path.to_string_lossy().to_string();
+    s.starts_with('/').then_some(s)
 }
 
 /// A menu item that puts `text` on the clipboard.
@@ -3217,6 +3248,9 @@ mod gpui_tests {
 }
 
 #[cfg(test)]
+mod same_number_tests;
+
+#[cfg(test)]
 mod transfer_tests;
 
 /// Two SSH panes in two tabs, the panel open over the first, and a daemon that
@@ -3229,6 +3263,7 @@ mod target_gpui_tests {
         SftpOpResult, SshPhase,
     };
     use crate::daemon::transport;
+    use crate::terminal::LocalPane;
     use crate::terminal::view::quiet_test_ssh_pane;
     use crate::ui::app::{Tab, Tty7App, test_window};
     use crate::ui::i18n::{L10nKey, t};
@@ -3356,7 +3391,9 @@ mod target_gpui_tests {
         fn shows(&mut self, pane: u64, dir: &str) -> bool {
             self.app.update_in(&mut self.vcx, |app, _, _| {
                 let panel = &app.sftp_panel;
-                panel.open_pane_id == Some(pane) && panel.cwd == dir && !panel.entries.is_empty()
+                panel.open_pane.as_ref().map(LocalPane::id) == Some(pane)
+                    && panel.cwd == dir
+                    && !panel.entries.is_empty()
             })
         }
 
@@ -3394,7 +3431,7 @@ mod target_gpui_tests {
         let mut s = Servers::new(cx, "/home/two");
         s.app.update_in(&mut s.vcx, |app, window, cx| {
             app.active = 1;
-            app.sftp_sync_pane(Some(2), window, cx);
+            app.sftp_to_the_pane_in_front(window, cx);
             app.sftp_upload_paths(vec![PathBuf::from("/here/notes.txt")], window, cx);
         });
         assert!(
@@ -3426,7 +3463,7 @@ mod target_gpui_tests {
         s.to_server(0);
         s.app.update_in(&mut s.vcx, |app, window, cx| {
             app.active = 1;
-            app.sftp_sync_pane(Some(2), window, cx);
+            app.sftp_to_the_pane_in_front(window, cx);
             app.sftp_refresh(cx);
         });
         s.settle();

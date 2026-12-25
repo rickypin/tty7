@@ -1397,12 +1397,14 @@ fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestApp
         (a, b)
     });
     app.update(&mut vcx, |app, cx| {
+        let ours = app.tabs[1].pane.terminals().remove(0);
+        let of_ours = ForwardOwnerKey::Pane(ours.read(cx).local_pane().key());
         let mut switched = |app: &mut Tty7App| {
             app.loopback_panel.managed = vec![forward.clone()];
             app.set_managed_forward_enabled(5, 1, false, cx);
             let of = app.forward_route(5, cx).owner_key();
             assert!(app.loopback_panel.requests.any_out(of), "asked of its own");
-            match &app.loopback_panel.requests.about(1).unwrap().wanted {
+            match &app.loopback_panel.requests.about(of, 1).unwrap().wanted {
                 Wanted::Enabled { profile, .. } => (of, *profile),
                 other => panic!("{other:?}"),
             }
@@ -1417,11 +1419,11 @@ fn a_pane_is_not_taken_for_the_other_daemons_of_the_same_number(cx: &mut TestApp
 
         app.active = 1;
         app.loopback_panel.requests = Default::default();
-        assert_eq!(switched(app), (ForwardOwnerKey::Pane(5), Some(id)));
+        assert_eq!(switched(app), (of_ours, Some(id)));
 
         // Side by side in one tab, it is the one in front of the two.
-        let [theirs, ours] = [0, 1].map(|tab| app.tabs[tab].pane.terminals().remove(0));
-        for (in_front, owner) in [(&theirs, of_the_machine), (&ours, ForwardOwnerKey::Pane(5))] {
+        let theirs = app.tabs[0].pane.terminals().remove(0);
+        for (in_front, owner) in [(&theirs, of_the_machine), (&ours, of_ours)] {
             let [a, b] = [&ours, &theirs].map(|view| Pane::leaf(PaneSlot::Ready(view.clone())));
             let mut tab = Tab::new(Pane::split_node(gpui::Axis::Horizontal, 0.5, a, b));
             tab.last_focused = Some(in_front.entity_id());

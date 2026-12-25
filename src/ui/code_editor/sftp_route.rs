@@ -28,7 +28,7 @@ use crate::ui::sftp_host::SftpHost;
 /// `None` when it cannot be told, which is no match for anything. That goes
 /// for every pane of a remote workspace: it was dialled from the machine it
 /// runs on, where an address can lead somewhere else than it does from here.
-fn server_of(view: &TerminalView, cx: &App) -> Option<ConnectionKey> {
+pub(crate) fn server_of(view: &TerminalView, cx: &App) -> Option<ConnectionKey> {
     if view.workspace().is_some() {
         return None;
     }
@@ -75,7 +75,7 @@ struct SftpPane {
 impl SftpPane {
     fn of(entity: EntityId, view: &TerminalView, cx: &App) -> Self {
         use crate::daemon::protocol::SshPhase;
-        let route = SftpRoute::new(view.pane_id, view.workspace().cloned());
+        let route = view.sftp_route();
         SftpPane {
             entity,
             id: view.pane_id,
@@ -152,7 +152,11 @@ impl Tty7App {
             }
             // The pane can have moved to another window, and is as good there.
             // But not if that id is a pane on another server by now.
-            let there = match own {
+            let in_its_place = || {
+                let of_here = panes.iter().filter(|pane| pane.server.is_some());
+                of_here.into_iter().find(|pane| pane.id == *id)
+            };
+            let there = match own.or_else(in_its_place) {
                 Some(pane) => pane.server.clone(),
                 None => server_on_record(*id, cx),
             };
@@ -234,15 +238,14 @@ mod gpui_tests {
     use crate::core::actions::CloseActiveTab;
     use crate::core::config::RightPanelTab;
     use crate::daemon::protocol::{
-        ClientMsg, DaemonMsg, NativeSshSpec, RemoteContext, RemoteKind, SftpEntry, SftpEntryKind,
-        SftpOp, SftpOpResult, SshPhase, SshProxy,
+        ClientMsg, DaemonMsg, DaemonVersion, NativeSshSpec, RemoteContext, RemoteKind, SftpEntry,
+        SftpEntryKind, SftpOp, SftpOpResult, SshPhase, SshProxy,
     };
     use crate::daemon::transport;
     use crate::terminal::view::{TerminalView, quiet_test_pane, quiet_test_ssh_pane_with};
     use crate::ui::app::{Tab, test_window};
     use crate::ui::machine_mirror::MachineMirrors;
     use crate::ui::pane::{Pane, PaneSlot};
-    use crate::ui::sftp::SftpRoute;
 
     const FILE: &str = "/srv/notes.txt";
     const MORE: &str = "/srv/more.txt";
@@ -264,6 +267,7 @@ mod gpui_tests {
         files: HashMap<(String, String), (String, u32)>,
         clock: u32,
         last_pane: u64,
+        restarts: u32,
         /// What reached a file: the pane it came through, and the text.
         writes: Vec<(u64, String)>,
         /// The kind of operation, and the pane, that is kept waiting.
@@ -359,6 +363,10 @@ mod gpui_tests {
                 Ok(ClientMsg::SftpTransferList { .. }) => {
                     DaemonMsg::SftpTransferProgress(Vec::new())
                 }
+                Ok(ClientMsg::Version) => DaemonMsg::Version(DaemonVersion {
+                    instance: format!("started {} times", self.far().restarts),
+                    ..DaemonVersion::current()
+                }),
                 Ok(ClientMsg::SpawnNativeSsh { spec, .. }) => {
                     let mut far = self.far();
                     far.last_pane += 1;
@@ -567,7 +575,12 @@ mod gpui_tests {
         /// Until the file is on the connection of `pane`.
         fn moved_to(&mut self, pane: u64) {
             self.wait("the file never moved to the new pane", |s| {
-                s.host() == SftpRoute::new(pane, None).host_id()
+                let host = s.host();
+                s.update(|app, _, cx| {
+                    app.sftp_panes(cx)
+                        .iter()
+                        .any(|there| there.id == pane && there.host == host)
+                })
             });
         }
 
@@ -644,10 +657,20 @@ mod gpui_tests {
             [on_web, self.id]
         }
 
-        /// The daemon was restarted, and has given pane ids out anew: each tab
-        /// has one pane by now, with this id, on this server or a plain shell.
-        /// All are connected by the time the window shows any of them.
+        /// The daemon was restarted, and has given pane ids out anew: these.
         fn restart(&mut self, panes: &[(u64, Option<&str>)]) {
+            let ended = {
+                let mut far = self.daemon.far();
+                far.restarts += 1;
+                std::mem::take(&mut far.streams)
+            };
+            self.put_in_tabs(panes);
+            drop(ended);
+        }
+
+        /// Each tab has one pane by now, with this id, on this server or a
+        /// plain shell. All are connected by the time the window shows any.
+        fn put_in_tabs(&mut self, panes: &[(u64, Option<&str>)]) {
             let daemon = self.daemon.clone();
             let views = self.update(|_, window, cx| {
                 let mut views = Vec::new();
@@ -938,6 +961,38 @@ mod gpui_tests {
         assert_eq!(s.on_server("db", FILE), "as db has it\n");
     }
 
+    /// The pane is in its tab yet, to be connected again, and no other window
+    /// has said what has its id by now.
+    #[gpui::test]
+    fn a_file_of_an_ended_session_is_not_saved_on_the_server_that_got_its_id(
+        cx: &mut TestAppContext,
+    ) {
+        let mut s = Open::new(cx);
+        let ended = {
+            let mut far = s.daemon.far();
+            far.restarts += 1;
+            far.conns = HashMap::from([(1, "db".to_string())]);
+            std::mem::take(&mut far.streams)
+        };
+        drop(ended);
+        let pane = s.ssh_pane(0);
+        s.wait("the pane is over", |s| {
+            pane.read_with(&s.vcx, |view, _| view.ssh_disconnected())
+        });
+        s.save();
+        s.settle();
+        assert_eq!(s.writes(), []);
+        assert_eq!(s.on_server("db", FILE), "as db has it\n");
+        assert!(s.dirty());
+        assert_eq!(s.toasts(), 1, "and says so");
+
+        s.reconnect_to(spec("web"));
+        s.moved_to(11);
+        s.save();
+        s.settle();
+        assert_eq!(s.writes(), [(11, "mine\n".to_string())]);
+    }
+
     /// What was asked through the pane can be answered before the window has
     /// been drawn, too.
     #[gpui::test]
@@ -994,7 +1049,7 @@ mod gpui_tests {
         s.restart(&[(3, Some("web"))]);
         s.moved_to(3);
         // Moved to another window: it is still the pane the file goes through.
-        s.restart(&[(5, None)]);
+        s.put_in_tabs(&[(5, None)]);
         s.daemon.far().conns.insert(3, "web".into());
         s.on_record(3, "web");
         s.save();

@@ -24,6 +24,7 @@ use crate::core::window_state::{WindowGeometry as _, WindowState};
 use crate::daemon::protocol::{RemoteKind, ShellSpec, ssh_option_takes_value};
 use crate::daemon::spawn::DaemonMismatch;
 use crate::terminal::view::{ChildExited, TerminalView};
+use crate::terminal::{LocalPane, PaneKey};
 use crate::ui::agent_session_attention::WaitingNotificationBackend as _;
 use crate::ui::agent_session_data::{
     AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
@@ -2316,11 +2317,8 @@ impl Tty7App {
             .flat_map(|tab| tab.pane.terminals())
             .find_map(|leaf| {
                 let view = leaf.read(cx);
-                let workspace = view.workspace().cloned()?;
-                Some(ForwardRoute {
-                    pane_id: view.pane_id,
-                    workspace: Some(workspace),
-                })
+                view.workspace()?;
+                Some(view.forward_route())
             })
         else {
             return;
@@ -4411,7 +4409,7 @@ impl Tty7App {
     pub(crate) fn forward_route(&self, pane_id: u64, cx: &gpui::App) -> ForwardRoute {
         match self.pane_of_panel(pane_id, cx) {
             Some(leaf) => leaf.read(cx).forward_route(),
-            None => ForwardRoute::new(pane_id, None),
+            None => ForwardRoute::new(LocalPane::gone(pane_id), None),
         }
     }
 
@@ -4505,7 +4503,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loopback_panel.requests.about(forward.id).is_some() {
+        let owner = self.forward_route(forward.pane_id, cx).owner_key();
+        let requests = &self.loopback_panel.requests;
+        if requests.about(owner, forward.id).is_some() {
             return;
         }
         self.loopback_panel.mf_request = None;
@@ -4572,20 +4572,23 @@ impl Tty7App {
         forward_id: u64,
         cx: &mut Context<Self>,
     ) {
-        let Some(forward) = self.loopback_panel.forward(forward_id) else {
+        let route = self.forward_route(pane_id, cx);
+        let owner = route.owner_key();
+        let Some(forward) = self.loopback_panel.forward(owner, forward_id) else {
             return;
         };
         // One that is being switched can still be removed, and nothing else.
-        let asked = self.loopback_panel.requests.about(forward_id);
+        let asked = self.loopback_panel.requests.about(owner, forward_id);
         if asked.is_some_and(|r| !matches!(r.wanted, Wanted::Enabled { .. })) {
             return;
         }
         // The port watch would otherwise put a deleted forward to a port that
         // is still listening straight back.
         if crate::ui::right_panel::targets_loopback_port(&forward, forward.target_port) {
+            let watched = self.right_panel.watched(&route);
             self.right_panel
                 .auto_dismissed
-                .entry(self.forward_route(pane_id, cx).owner_key())
+                .entry(watched)
                 .or_default()
                 .insert(forward.target_port);
         }
@@ -4602,10 +4605,12 @@ impl Tty7App {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.loopback_panel.requests.about(forward_id).is_some() {
+        let owner = self.forward_route(pane_id, cx).owner_key();
+        let requests = &self.loopback_panel.requests;
+        if requests.about(owner, forward_id).is_some() {
             return;
         }
-        let Some(forward) = self.loopback_panel.forward(forward_id) else {
+        let Some(forward) = self.loopback_panel.forward(owner, forward_id) else {
             return;
         };
         // Looked up now: the pane may be gone by the time there is an answer.
@@ -4670,9 +4675,37 @@ impl Tty7App {
         }
     }
 
-    pub(crate) fn open_forward_form(&mut self, pane_id: u64, cx: &gpui::App) {
+    pub(crate) fn open_forward_form(&mut self, pane_id: u64, cx: &mut Context<Self>) {
         self.loopback_panel.form_pane_id = Some(pane_id);
         self.loopback_panel.form_owner = Some(self.forward_route(pane_id, cx).owner_key());
+        self.loopback_panel.mf_subs = [
+            &self.loopback_panel.mf_bind_host,
+            &self.loopback_panel.mf_bind_port,
+            &self.loopback_panel.mf_target_host,
+            &self.loopback_panel.mf_target_port,
+            &self.loopback_panel.mf_description,
+        ]
+        .map(|input| {
+            own_window::subscribe(input, cx, |this, _input, ev: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.commit_forward_form(cx);
+                }
+            })
+        })
+        .into();
+    }
+
+    /// Return in the form, which is about the pane it was last opened for, as
+    /// its button is.
+    fn commit_forward_form(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane_id) = self.loopback_panel.form_pane_id
+            && self.forward_form_is_for(pane_id, cx)
+        {
+            // A no-op when the fields do not make a rule yet:
+            // `add_managed_forward` already guards on that and the form already
+            // says what is missing.
+            self.add_managed_forward(pane_id, cx);
+        }
     }
 
     pub(crate) fn toggle_managed_forward_form(
@@ -4690,10 +4723,10 @@ impl Tty7App {
         self.loopback_panel.mf_kind = crate::daemon::protocol::SshForwardKind::Local;
         self.cancel_managed_forward_edit(window, cx);
         self.refresh_managed_forwards(pane_id, cx);
-        self.arm_managed_forward_form(pane_id, window, cx);
+        self.focus_managed_forward_form(window, cx);
     }
 
-    /// Opens the form focused and listening for Return.
+    /// Opens the form focused. It listens for Return as soon as it is open.
     ///
     /// It had neither. Every other form in the app opens with the caret in the
     /// first field and answers Return — this one opened cold, so adding a rule
@@ -4702,37 +4735,9 @@ impl Tty7App {
     /// on the form itself in `forwards.rs`; a key event only reaches it while
     /// something inside it holds focus, so the focus below is what makes that
     /// work too.
-    fn arm_managed_forward_form(
-        &mut self,
-        pane_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let inputs = [
-            self.loopback_panel.mf_bind_host.clone(),
-            self.loopback_panel.mf_bind_port.clone(),
-            self.loopback_panel.mf_target_host.clone(),
-            self.loopback_panel.mf_target_port.clone(),
-            self.loopback_panel.mf_description.clone(),
-        ];
-        self.loopback_panel.mf_subs = inputs
-            .iter()
-            .map(|input| {
-                own_window::subscribe(
-                    input,
-                    cx,
-                    move |this, _input, ev: &InputEvent, _window, cx| {
-                        if let InputEvent::PressEnter { .. } = ev {
-                            // A no-op when the fields do not make a rule yet:
-                            // `add_managed_forward` already guards on that and
-                            // the form already says what is missing.
-                            this.add_managed_forward(pane_id, cx);
-                        }
-                    },
-                )
-            })
-            .collect();
-        inputs[0].update(cx, |s, cx| s.focus(window, cx));
+    fn focus_managed_forward_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first = self.loopback_panel.mf_bind_host.clone();
+        first.update(cx, |s, cx| s.focus(window, cx));
     }
 
     pub(crate) fn toggle_managed_forward_advanced(&mut self, cx: &mut Context<Self>) {
@@ -5823,9 +5828,7 @@ impl Tty7App {
                 }
             }
             CloseOutcome::Collapsed => {
-                if let Some((pane, route, _)) = ending {
-                    self.end_pane(route, pane, cx);
-                }
+                self.end_closed(ending, cx);
                 if let Some(pane) = focused.and_then(|l| still_coming(&l, cx)) {
                     pane.end(cx);
                 }
@@ -5926,8 +5929,7 @@ impl Tty7App {
             CloseOutcome::RemoveSelf => self.close_tab_inner(index, true, window, cx),
             CloseOutcome::NotFound => {}
             CloseOutcome::Collapsed => {
-                let (route, pane) = (view.read(cx).pane_route(), view.read(cx).pane_id);
-                self.end_pane(route, pane, cx);
+                self.end_closed(pane_to_end(&PaneSlot::Ready(view), cx), cx);
                 if index == self.active {
                     self.maximized = None;
                     self.focus_active(window, cx);
@@ -6869,7 +6871,7 @@ impl Tty7App {
         self.editor_forget_tab(closing, cx);
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);
-        let leaves: Vec<(u64, crate::terminal::PaneRoute, bool)> = self.tabs[index]
+        let leaves: Vec<PaneToEnd> = self.tabs[index]
             .pane
             .leaves()
             .iter()
@@ -6906,12 +6908,10 @@ impl Tty7App {
             self.remember_closed_here(snapshot.clone());
             coming.iter().for_each(|pane| pane.end(cx));
         }
-        for (pane, route) in match remembered {
-            true => here,
-            false => held.into_iter().chain(here).collect(),
-        } {
+        for (pane, route) in held.into_iter().filter(|_| !remembered) {
             self.end_pane(route, pane, cx);
         }
+        end_panes_of_no_layout(here, cx);
         self.tabs.remove(index);
         // Only losing the renaming tab itself ends the rename — closing an
         // unrelated tab must not throw the half-typed name away (#598).
@@ -6949,8 +6949,18 @@ impl Tty7App {
         self.offer_worktree_cleanup(worktree_cwd, cx);
     }
 
-    /// Ends `pane`, which `route` leads to: one of the window's machine, or an
-    /// SSH pane this computer connected.
+    /// Ends a pane that was closed while its tab goes on.
+    fn end_closed(&self, closed: Option<PaneToEnd>, cx: &mut App) {
+        let remote = WorkspaceStore::remote_ref(cx, self.workspace).is_some();
+        let (held, here) = split_machine_held(remote, closed.as_slice());
+        for (pane, route) in held {
+            self.end_pane(route, pane, cx);
+        }
+        end_panes_of_no_layout(here, cx);
+    }
+
+    /// Ends `pane`, which `route` leads to: one of the window's machine, which
+    /// has it in its layout.
     fn end_pane(&self, route: crate::terminal::PaneRoute, pane: u64, cx: &mut App) {
         let on = (WorkspaceStore::host_of(cx, self.workspace), self.workspace);
         crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
@@ -10541,9 +10551,9 @@ impl Tty7App {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ForwardRoute {
-    pane_id: u64,
+    pane: LocalPane,
     workspace: Option<crate::terminal::PaneWorkspace>,
 }
 
@@ -10555,13 +10565,26 @@ pub(crate) struct ForwardRoute {
 /// every port the workspace had already forwarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ForwardOwnerKey {
-    Pane(u64),
+    Pane(PaneKey),
+    Workspace(crate::core::session::WorkspaceId),
+}
+
+/// The same for what the port watch has done and is not to do again. That holds
+/// for as long as the forwards can, which is longer than a window goes on
+/// showing the pane.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WatchedKey {
+    /// A pane by its number and the daemon that gave that out.
+    Pane(u64, String),
+    /// One whose daemon has yet to say which it is. See
+    /// [`RightPanelState::watched`](crate::ui::right_panel::RightPanelState::watched).
+    Unnamed(PaneKey),
     Workspace(crate::core::session::WorkspaceId),
 }
 
 impl ForwardRoute {
-    pub(crate) fn new(pane_id: u64, workspace: Option<crate::terminal::PaneWorkspace>) -> Self {
-        Self { pane_id, workspace }
+    pub(crate) fn new(pane: LocalPane, workspace: Option<crate::terminal::PaneWorkspace>) -> Self {
+        Self { pane, workspace }
     }
 
     /// Which side of the daemon's own forward registry this route addresses —
@@ -10569,7 +10592,17 @@ impl ForwardRoute {
     pub(crate) fn owner_key(&self) -> ForwardOwnerKey {
         match &self.workspace {
             Some(ws) => ForwardOwnerKey::Workspace(ws.workspace),
-            None => ForwardOwnerKey::Pane(self.pane_id),
+            None => ForwardOwnerKey::Pane(self.pane.key()),
+        }
+    }
+
+    pub(crate) fn watched_key(&self) -> WatchedKey {
+        match &self.workspace {
+            Some(ws) => WatchedKey::Workspace(ws.workspace),
+            None => match self.pane.daemon() {
+                Some(daemon) => WatchedKey::Pane(self.pane.id(), daemon),
+                None => WatchedKey::Unnamed(self.pane.key()),
+            },
         }
     }
 
@@ -10588,7 +10621,7 @@ impl ForwardRoute {
         }
         Ok(crate::terminal::RemoteTerminal::workspace_request(
             ws,
-            self.pane_id,
+            self.pane.id(),
             op,
         ))
     }
@@ -10596,15 +10629,17 @@ impl ForwardRoute {
     /// The forwards, or `None` when the far side did not answer — which says
     /// nothing about what it still has.
     pub(crate) fn try_list(&self) -> Option<Vec<crate::daemon::protocol::ManagedForward>> {
-        let Some(req) = self
-            .workspace_op(crate::daemon::protocol::WorkspaceOp::ListForwards)
-            .ok()?
+        self.list().ok()
+    }
+
+    /// [`Self::try_list`], for somebody who says why there are none to be had.
+    pub(crate) fn list(&self) -> anyhow::Result<Vec<crate::daemon::protocol::ManagedForward>> {
+        let Some(req) = self.workspace_op(crate::daemon::protocol::WorkspaceOp::ListForwards)?
         else {
-            return crate::terminal::RemoteTerminal::try_list_forwards(self.pane_id);
+            return crate::terminal::RemoteTerminal::list_forwards(&self.pane);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
             .inspect_err(|e| log::warn!("a workspace forward request failed: {e}"))
-            .ok()
     }
 
     pub(crate) fn add(
@@ -10615,7 +10650,7 @@ impl ForwardRoute {
             rule: rule.clone(),
         })?
         else {
-            return crate::terminal::RemoteTerminal::add_forward(self.pane_id, rule);
+            return crate::terminal::RemoteTerminal::add_forward(&self.pane, rule);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
@@ -10649,7 +10684,7 @@ impl ForwardRoute {
             })?
         else {
             return crate::terminal::RemoteTerminal::ensure_loopback_forward(
-                self.pane_id,
+                &self.pane,
                 remote_host,
                 remote_port,
             );
@@ -10674,9 +10709,7 @@ impl ForwardRoute {
             })?
         else {
             return crate::terminal::RemoteTerminal::set_forward_enabled(
-                self.pane_id,
-                forward_id,
-                enabled,
+                &self.pane, forward_id, enabled,
             );
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
@@ -10689,7 +10722,7 @@ impl ForwardRoute {
         let Some(req) =
             self.workspace_op(crate::daemon::protocol::WorkspaceOp::RemoveForward { forward_id })?
         else {
-            return crate::terminal::RemoteTerminal::remove_forward(self.pane_id, forward_id);
+            return crate::terminal::RemoteTerminal::remove_forward(&self.pane, forward_id);
         };
         crate::terminal::RemoteTerminal::workspace_forwards(req)
     }
@@ -12244,7 +12277,7 @@ fn own_ssh_terminal(
                 let view = build_terminal_view(parts, spawn.font_size, window, cx);
                 // Without it there would be a shell in the pane's place once its
                 // tab had slept.
-                view.update(cx, |view, _| view.set_ssh_spec(spec));
+                view.update(cx, |view, cx| view.set_ssh_spec(spec, cx));
                 return Ok(view);
             }
             Err(e) => log::info!(
@@ -12550,25 +12583,60 @@ fn release_unplaced_pane(parts: crate::terminal::view::ShellParts, wanted: bool,
     crate::ui::remote_workspace::RemoteLinks::end_panes(cx, on, route, vec![pane]);
 }
 
-/// The pane that closing `slot` has to end: its id, the route to it, and
-/// whether it lives in this computer's daemon.
+/// Ends SSH panes this computer connected for the window of another machine,
+/// which have been closed.
+///
+/// No layout has them, so a daemon started after the one they were on can have
+/// given their numbers to other sessions. Those go on: the ones that were
+/// closed ended with their daemon.
+fn end_panes_of_no_layout(closed: Vec<Entity<TerminalView>>, cx: &mut App) {
+    if closed.is_empty() {
+        return;
+    }
+    let panes: Vec<LocalPane> = closed.iter().map(|v| v.read(cx).local_pane()).collect();
+    let told = cx.background_executor().spawn(async move {
+        for pane in panes {
+            if let Err(e) = crate::terminal::RemoteTerminal::end_local_pane(&pane) {
+                log::info!("the daemon was not told to end closed pane {pane:?}: {e:#}");
+            }
+        }
+    });
+    // Its link is what says that a pane is on the daemon there is, and is gone
+    // with the view.
+    cx.spawn(async move |_| {
+        told.await;
+        drop(closed);
+    })
+    .detach();
+}
+
+/// A pane to end: its id, the route to it, and the pane itself if it lives in
+/// this computer's daemon.
+type PaneToEnd = (
+    u64,
+    crate::terminal::PaneRoute,
+    Option<Entity<TerminalView>>,
+);
+
+/// The pane that closing `slot` has to end.
 ///
 /// A slot still reattaching stands for a pane that is running, and closing the
 /// slot is the only thing that will end it. One whose pane is still being
 /// started has no id to name yet; that pane is ended when it arrives. One of this
 /// computer's that is not up has an id the window may not own, and is left to
 /// [`Coming::end`](crate::ui::tree_sync::Coming::end).
-fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<(u64, crate::terminal::PaneRoute, bool)> {
+fn pane_to_end(slot: &PaneSlot, cx: &App) -> Option<PaneToEnd> {
     match slot {
-        PaneSlot::Ready(view) => {
-            let view = view.read(cx);
-            Some((view.pane_id, view.pane_route(), view.host_id().is_local()))
+        PaneSlot::Ready(leaf) => {
+            let view = leaf.read(cx);
+            let here = view.host_id().is_local().then(|| leaf.clone());
+            Some((view.pane_id, view.pane_route(), here))
         }
         PaneSlot::Connecting(pending) => {
             let spawn = &pending.read(cx).spawn;
             let on = spawn.workspace.as_ref()?;
             let route = crate::terminal::PaneRoute::for_workspace(Some(on));
-            Some((spawn.restore_pane?, route, false))
+            Some((spawn.restore_pane?, route, None))
         }
     }
 }
@@ -12697,28 +12765,24 @@ fn build_terminal_view(
 }
 
 /// Split a closing tab's panes into the ones its machine stops for it and the
-/// ones this window ends itself: `(pane id, route, is in this computer's daemon)`
-/// in, and the same pairs out, machine-held first.
+/// ones this window ends itself, machine-held first.
 ///
 /// An SSH pane this computer connected in a remote window lives in its own
 /// daemon, not on the window's machine — the tree never holds it (see
 /// `leaf_shares_the_window_daemon`) — so the machine cannot stop it and it is
 /// ended from here. Without `remote_window` every pane is the machine's.
-fn split_machine_held(
+fn split_machine_held<Here: Clone>(
     remote_window: bool,
-    leaves: &[(u64, crate::terminal::PaneRoute, bool)],
-) -> (
-    Vec<(u64, crate::terminal::PaneRoute)>,
-    Vec<(u64, crate::terminal::PaneRoute)>,
-) {
-    let (held, here): (Vec<_>, Vec<_>) = leaves
-        .iter()
-        .cloned()
-        .partition(|(_, _, here)| leaf_shares_the_window_daemon(remote_window, *here));
-    let strip = |v: Vec<(u64, crate::terminal::PaneRoute, bool)>| {
-        v.into_iter().map(|(id, route, _)| (id, route)).collect()
-    };
-    (strip(held), strip(here))
+    leaves: &[(u64, crate::terminal::PaneRoute, Option<Here>)],
+) -> (Vec<(u64, crate::terminal::PaneRoute)>, Vec<Here>) {
+    let (mut held, mut ours) = (Vec::new(), Vec::new());
+    for (id, route, here) in leaves.iter().cloned() {
+        match here {
+            Some(pane) if !leaf_shares_the_window_daemon(remote_window, true) => ours.push(pane),
+            _ => held.push((id, route)),
+        }
+    }
+    (held, ours)
 }
 
 /// Routes the file links clicked in a pane to whatever the app opens files
@@ -13742,14 +13806,14 @@ mod tests {
     #[test]
     fn a_remote_windows_native_ssh_pane_is_ended_here_and_the_rest_by_its_machine() {
         let local = crate::terminal::PaneRoute::Local;
-        let leaves = vec![(4, local.clone(), false), (5, local.clone(), true)];
+        let leaves = vec![(4, local.clone(), None), (5, local, Some("ours"))];
 
         let (held, here) = split_machine_held(true, &leaves);
         let ids = |v: &[(u64, crate::terminal::PaneRoute)]| {
             v.iter().map(|(id, _)| *id).collect::<Vec<_>>()
         };
         assert_eq!(ids(&held), vec![4]);
-        assert_eq!(ids(&here), vec![5]);
+        assert_eq!(here, ["ours"]);
 
         let (held, here) = split_machine_held(false, &leaves);
         assert_eq!(
@@ -15475,7 +15539,7 @@ pub(crate) mod unplaced_pane_gpui_tests {
         RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
     };
     use crate::daemon::protocol::{
-        ClientMsg, DaemonMsg, PaneInfo, WinSize, read_frame, write_frame,
+        ClientMsg, DaemonMsg, DaemonVersion, PaneInfo, WinSize, read_frame, write_frame,
     };
     use crate::daemon::router::{ROUTE_KIND, RouteAck};
     use crate::daemon::transport;
@@ -15533,6 +15597,14 @@ pub(crate) mod unplaced_pane_gpui_tests {
         open: u32,
         /// Those of them it has not taken a request off yet.
         unheard: u32,
+        /// How many there were before this one.
+        before: u32,
+        /// It predates the field that tells one from another.
+        nameless: bool,
+        /// Whoever asks which it is hears nothing.
+        keeps_its_name: bool,
+        /// How often it was asked.
+        name_asked: usize,
     }
 
     pub(crate) struct FakeDaemon {
@@ -15643,6 +15715,29 @@ pub(crate) mod unplaced_pane_gpui_tests {
             self.machine.lock().unwrap().lingering = lists;
         }
 
+        /// Another one is in its place, which has given these numbers out. The
+        /// panes that a window is on have to have their links dropped too.
+        pub(crate) fn start_afresh(&self, panes: &[u64]) {
+            let mut machine = self.machine.lock().unwrap();
+            machine.before += 1;
+            machine.running = panes.iter().copied().collect();
+        }
+
+        /// It does not say which it is, as one from before it could.
+        pub(crate) fn has_no_name(&self) {
+            self.machine.lock().unwrap().nameless = true;
+        }
+
+        /// It answers everything but which it is.
+        pub(crate) fn keep_its_name(&self) {
+            self.machine.lock().unwrap().keeps_its_name = true;
+        }
+
+        /// How often it was asked which it is.
+        pub(crate) fn times_asked_its_name(&self) -> usize {
+            self.machine.lock().unwrap().name_asked
+        }
+
         pub(crate) fn leave_lists_unanswered(&self) {
             self.machine.lock().unwrap().silent = true;
         }
@@ -15668,7 +15763,7 @@ pub(crate) mod unplaced_pane_gpui_tests {
         }
 
         /// How often it was asked what it runs.
-        pub(super) fn lists(&self) -> usize {
+        pub(crate) fn lists(&self) -> usize {
             self.machine.lock().unwrap().lists
         }
 
@@ -15679,7 +15774,7 @@ pub(crate) mod unplaced_pane_gpui_tests {
         /// Everything sent to the machine so far has reached it, and nobody is
         /// attached any more. Each kill has a connection of its own, which the
         /// machine can come to last.
-        fn wait_until_quiet(&self, cx: &VisualTestContext) {
+        pub(crate) fn wait_until_quiet(&self, cx: &VisualTestContext) {
             const NOBODY: u64 = 1;
             cx.background_executor.run_until_parked();
             // Connections are taken in turn, so this one is behind the rest.
@@ -15868,6 +15963,19 @@ pub(crate) mod unplaced_pane_gpui_tests {
                 ClientMsg::QueryProcs { pane_id } => {
                     machine.procs_asked.push(pane_id);
                     DaemonMsg::Procs(Default::default()).encode(&mut stream)?;
+                }
+                ClientMsg::Version if machine.keeps_its_name => machine.name_asked += 1,
+                ClientMsg::Version => {
+                    machine.name_asked += 1;
+                    let instance = match machine.nameless {
+                        true => String::new(),
+                        false => format!("number {}", machine.before),
+                    };
+                    DaemonMsg::Version(DaemonVersion {
+                        instance,
+                        ..DaemonVersion::current()
+                    })
+                    .encode(&mut stream)?;
                 }
                 ClientMsg::List if machine.silent => {
                     machine.lists += 1;

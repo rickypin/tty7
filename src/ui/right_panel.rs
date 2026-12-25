@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Window, div, prelude::*, px, rems};
+use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px, rems};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::{
@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 use crate::core::config::{Config, RightPanelTab};
 use crate::daemon::protocol::{ManagedForward, PaneProcs, PortProbe};
+use crate::terminal::view::TerminalView;
 use crate::ui::app::{
-    CONTENT_INSET, TILE_GLYPH_XS, TILE_SIZE_SM, TILE_SIZE_XS, TITLE_BAR_BORDER, TitleStripRow as _,
-    Tty7App, tile_trailing_inset,
+    CONTENT_INSET, ForwardOwnerKey, ForwardRoute, TILE_GLYPH_XS, TILE_SIZE_SM, TILE_SIZE_XS,
+    TITLE_BAR_BORDER, TitleStripRow as _, Tty7App, WatchedKey, tile_trailing_inset,
 };
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::own_window;
@@ -324,7 +325,7 @@ const SEARCH_GLYPH_GAP: f32 = 3.;
 pub(crate) struct RightPanelState {
     pub(crate) procs_pane: Option<u64>,
     /// Tells `procs_pane` from another daemon's pane of the same number.
-    pub(crate) procs_owner: Option<crate::ui::app::ForwardOwnerKey>,
+    pub(crate) procs_owner: Option<ForwardOwnerKey>,
     pub(crate) procs: Option<PaneProcs>,
     pub(crate) cpu: crate::ui::proc_usage::CpuTracker,
     pub(crate) procs_loading: bool,
@@ -360,15 +361,15 @@ pub(crate) struct RightPanelState {
     /// would otherwise re-announce every port the workspace had already
     /// forwarded.
     pub(crate) auto_forwarded:
-        std::collections::HashMap<crate::ui::app::ForwardOwnerKey, std::collections::HashSet<u16>>,
+        std::collections::HashMap<WatchedKey, std::collections::HashSet<u16>>,
     /// Ports whose forward the user deleted, per set of forwards. The watch
     /// does not rebuild these; asking for the port by hand (the Ports list)
     /// takes it off again.
     pub(crate) auto_dismissed:
-        std::collections::HashMap<crate::ui::app::ForwardOwnerKey, std::collections::HashSet<u16>>,
+        std::collections::HashMap<WatchedKey, std::collections::HashSet<u16>>,
     /// Automatic forwards asked for and not answered yet, so a poll that lands
     /// first does not ask a second time.
-    pub(crate) auto_pending: std::collections::HashSet<(crate::ui::app::ForwardOwnerKey, u16)>,
+    pub(crate) auto_pending: std::collections::HashSet<(WatchedKey, u16)>,
     /// Whether the last poll's forward list was an answer, not a failure.
     pub(crate) managed_fresh: bool,
     pub(crate) scroll: gpui::ScrollHandle,
@@ -380,6 +381,36 @@ pub(crate) struct RightPanelState {
     /// countdown is what stops a path that never arrives from being compared
     /// against every row forever.
     pub(crate) tree_reveal: Option<(PathBuf, u8)>,
+}
+
+impl RightPanelState {
+    /// Under which key the port watch remembers what it has to about `route`.
+    ///
+    /// A daemon can be slow to say which it is. What was remembered of a pane
+    /// until then goes over to the key it has from now on.
+    pub(crate) fn watched(&mut self, route: &ForwardRoute) -> WatchedKey {
+        let key = route.watched_key();
+        let ForwardOwnerKey::Pane(pane) = route.owner_key() else {
+            return key;
+        };
+        let before = WatchedKey::Unnamed(pane);
+        if key == before {
+            return key;
+        }
+        for ports in [&mut self.auto_forwarded, &mut self.auto_dismissed] {
+            if let Some(known) = ports.remove(&before) {
+                ports.entry(key.clone()).or_default().extend(known);
+            }
+        }
+        let pending = std::mem::take(&mut self.auto_pending).into_iter();
+        self.auto_pending = pending
+            .map(|(of, port)| match of == before {
+                true => (key.clone(), port),
+                false => (of, port),
+            })
+            .collect();
+        key
+    }
 }
 
 /// How many renders a reveal waits for its row to show up. Generous: it costs
@@ -655,8 +686,10 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let panel_open = self.right_panel_open(cx);
-        if let Some(open) = self.sftp_panel.open_pane_id
-            && (!panel_open || self.remote_files_pane(window, cx).map(|(id, _)| id) != Some(open))
+        if self.sftp_panel.open_pane.is_some()
+            && (!panel_open
+                || (self.remote_files_pane(window, cx)).map(|(leaf, _)| leaf.read(cx).local_pane())
+                    != self.sftp_panel.open_pane)
         {
             self.sftp_close_browser(cx);
         }
@@ -1789,19 +1822,20 @@ impl Tty7App {
                 let Some(route) = self.right_panel.procs_forwards.clone() else {
                     return;
                 };
-                let owner = route.owner_key();
                 cx.spawn(async move |this, cx| {
+                    let asked = route.clone();
                     let built = cx
                         .background_executor()
-                        .spawn(async move { route.ensure_loopback(far_host, port) })
+                        .spawn(async move { asked.ensure_loopback(far_host, port) })
                         .await;
                     let _ = own_window::update(&this, cx, |app, window, cx| match built {
                         Ok(f) => {
+                            let owner = app.right_panel.watched(&route);
                             // Asked for by hand: no announcement to follow, and
                             // an earlier deletion no longer stands.
                             app.right_panel
                                 .auto_forwarded
-                                .entry(owner)
+                                .entry(owner.clone())
                                 .or_default()
                                 .insert(port);
                             if let Some(d) = app.right_panel.auto_dismissed.get_mut(&owner) {
@@ -1954,7 +1988,7 @@ impl Tty7App {
                 .collect(),
             None => return,
         };
-        let owner = route.owner_key();
+        let owner = self.right_panel.watched(&route);
         let managed = &self.loopback_panel.managed;
         let dismissed = self.right_panel.auto_dismissed.get(&owner);
         let pending = &self.right_panel.auto_pending;
@@ -1966,7 +2000,7 @@ impl Tty7App {
             // Two rows may name one port — a pre-forking server puts one per
             // worker on screen — and they want one forward between them.
             if fresh.iter().any(|&(p, _)| p == port)
-                || pending.contains(&(owner, port))
+                || pending.contains(&(owner.clone(), port))
                 || dismissed.is_some_and(|d| d.contains(&port))
                 || managed.iter().any(|m| targets_loopback_port(m, port))
             {
@@ -1981,23 +2015,25 @@ impl Tty7App {
         // away, and this round trip crosses a network — does not ask again.
         self.right_panel
             .auto_pending
-            .extend(fresh.iter().map(|&(port, _)| (owner, port)));
+            .extend(fresh.iter().map(|&(port, _)| (owner.clone(), port)));
         cx.spawn(async move |this, cx| {
+            let asked = route.clone();
             let built = cx
                 .background_executor()
                 .spawn(async move {
                     fresh
                         .into_iter()
                         .map(|(port, far_host)| {
-                            let local = route.ensure_loopback(far_host, port).map(|f| f.local_port);
+                            let local = asked.ensure_loopback(far_host, port).map(|f| f.local_port);
                             (port, local)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = own_window::update(&this, cx, |app, window, cx| {
+                let owner = app.right_panel.watched(&route);
                 for (port, local) in built {
-                    app.right_panel.auto_pending.remove(&(owner, port));
+                    app.right_panel.auto_pending.remove(&(owner.clone(), port));
                     match local {
                         Ok(local) => {
                             // Said once per port. A forward rebuilt after the
@@ -2006,7 +2042,7 @@ impl Tty7App {
                             if app
                                 .right_panel
                                 .auto_forwarded
-                                .entry(owner)
+                                .entry(owner.clone())
                                 .or_default()
                                 .insert(port)
                             {
@@ -2197,9 +2233,8 @@ impl Tty7App {
     }
 
     fn render_panel_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let remote = self.remote_files_pane(window, cx);
-        let host = remote.as_ref().map(|(_, host)| host.clone());
-        if self.sftp_sync_pane(remote.map(|(id, _)| id), window, cx) {
+        let (leaf, host) = self.remote_files_pane(window, cx).unzip();
+        if self.sftp_sync_pane(leaf.as_ref(), cx) {
             return self.render_panel_sftp(host.unwrap_or_default(), window, cx);
         }
 
@@ -2282,11 +2317,11 @@ impl Tty7App {
         self.remote_files_pane(window, cx).map(|(_, host)| host)
     }
 
-    fn remote_files_pane(
+    pub(crate) fn remote_files_pane(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<(Entity<TerminalView>, String)> {
         use crate::daemon::protocol::{RemoteKind, SshPhase};
         let leaf = self.tabs.get(self.active)?.detail_pane(window, cx)?;
         let view = leaf.read(cx);
@@ -2297,7 +2332,7 @@ impl Tty7App {
         {
             return None;
         }
-        Some((view.pane_id, remote.target))
+        Some((leaf, remote.target))
     }
 }
 
@@ -2375,6 +2410,43 @@ fn compact_path(path: &std::path::Path, home: Option<&std::path::Path>) -> Strin
 
 #[cfg(test)]
 mod tests {
+    /// What there is under the key that a pane had before its daemon was known
+    /// goes over to the one it has then, whichever it is that is remembered.
+    #[test]
+    fn what_the_watch_remembers_goes_over_to_the_key_with_the_daemon() {
+        use super::{RightPanelState, WatchedKey};
+        use crate::terminal::LocalPane;
+        use crate::ui::app::ForwardRoute;
+        let [pane, other] = [4, 5].map(LocalPane::for_test);
+        let [ours, others] = [&pane, &other].map(|p| ForwardRoute::new(p.clone(), None));
+        let mut state = RightPanelState::default();
+        for route in [&ours, &others] {
+            let key = state.watched(route);
+            assert!(matches!(key, WatchedKey::Unnamed(_)));
+            state
+                .auto_forwarded
+                .entry(key.clone())
+                .or_default()
+                .insert(1);
+            state
+                .auto_dismissed
+                .entry(key.clone())
+                .or_default()
+                .insert(2);
+            state.auto_pending.insert((key, 3));
+        }
+
+        pane.leads_to_for_test("a daemon");
+        let key = state.watched(&ours);
+        assert_eq!(key, WatchedKey::Pane(4, "a daemon".into()));
+        for key in [key, state.watched(&others)] {
+            assert_eq!(state.auto_forwarded[&key], [1].into());
+            assert_eq!(state.auto_dismissed[&key], [2].into());
+            assert!(state.auto_pending.contains(&(key, 3)));
+        }
+        assert_eq!(state.auto_pending.len(), 2);
+    }
+
     use super::{InfoRow, InfoValue, auto_forwards_port, format_rtt, forwards_port};
     use crate::daemon::protocol::{ForwardStatus, ManagedForward, SshForwardKind};
 
