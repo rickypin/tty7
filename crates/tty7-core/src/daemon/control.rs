@@ -1718,13 +1718,18 @@ impl ControlClient {
         self.call_full(req, blob).map(|r| r.reply)
     }
 
-    /// Sends `req` without waiting for its answer. The reply, when it comes,
-    /// finds nobody waiting for its `req_id` and the reader drops it.
+    /// Has `req` sent, and waits neither for that nor for its answer. The
+    /// reply, when it comes, finds nobody waiting for its `req_id` and the
+    /// reader drops it.
     ///
     /// For requests whose answer nobody acts on, made from places that cannot
-    /// afford a round trip: a `Drop` that may run on the UI thread, where a
-    /// `call` parks every window for as long as the peer takes to answer — up
-    /// to the request's whole deadline on a link that has gone quiet.
+    /// afford a wait: a `Drop` that may run on the UI thread. There a `call`
+    /// parks every window for as long as the peer takes to answer, up to the
+    /// request's whole deadline on a link that has gone quiet, and so does a
+    /// mere write while the link is taken by a file on its way out.
+    ///
+    /// So it may be sent after a request that is made later. `Err` only says
+    /// that it will not be sent at all, `Ok` not that it was.
     pub fn post(&self, req: ControlRequest) -> io::Result<()> {
         if !self.is_connected() {
             return Err(io::Error::new(
@@ -1734,7 +1739,15 @@ impl ControlClient {
         }
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
         log::debug!(target: "tty7::control", "#{req_id} {req:?} (not awaited)");
-        self.inner.send(&ControlClientMsg::Request { req_id, req })
+        let inner = Arc::clone(&self.inner);
+        std::thread::Builder::new()
+            .name("tty7-control-post".into())
+            .spawn(move || {
+                if let Err(e) = inner.send(&ControlClientMsg::Request { req_id, req }) {
+                    log::debug!(target: "tty7::control", "#{req_id} was not sent: {e}");
+                }
+            })
+            .map(drop)
     }
 
     pub fn call_full(&self, req: ControlRequest, blob: &[u8]) -> io::Result<ControlResponse> {
@@ -3773,6 +3786,19 @@ mod tests {
     where
         F: FnOnce(TcpStream) + Send + 'static,
     {
+        client_over(|sock| sock, events, serve)
+    }
+
+    /// The same, with `link` around what the client writes to.
+    fn client_over<W, F>(
+        link: impl FnOnce(TcpStream) -> W,
+        events: EventSink,
+        serve: F,
+    ) -> ControlClient
+    where
+        W: Write + Send + 'static,
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
@@ -3788,7 +3814,9 @@ mod tests {
             serve(sock);
         });
         let sock = TcpStream::connect(addr).unwrap();
-        ControlClient::over_tcp(sock, &hello(), events).unwrap()
+        let r = sock.try_clone().unwrap();
+        let closer: Arc<dyn LinkShutdown> = Arc::new(sock.try_clone().unwrap());
+        ControlClient::connect_with(r, link(sock), Some(closer), &hello(), events).unwrap()
     }
 
     fn no_events() -> EventSink {
@@ -3950,6 +3978,73 @@ mod tests {
             })
             .unwrap();
         assert_eq!(next, ReplyOk::Path("/next".into()));
+    }
+
+    /// Nor for the link, which a file can have for as long as it takes to send.
+    #[test]
+    fn a_post_does_not_wait_for_a_file_that_is_being_sent() {
+        const FILE: usize = 4096;
+
+        /// Stops at the file, the only write of that length, until it may go on.
+        struct SlowLink {
+            sock: TcpStream,
+            stop: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        }
+        impl Write for SlowLink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.len() >= FILE
+                    && let Some((at_the_file, may_go_on)) = self.stop.take()
+                {
+                    at_the_file.send(()).unwrap();
+                    may_go_on.recv().unwrap();
+                }
+                self.sock.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.sock.flush()
+            }
+        }
+
+        let (at_the_file, is_at_the_file) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel();
+        let slow = |sock| SlowLink {
+            sock,
+            stop: Some((at_the_file, may_go_on)),
+        };
+        let client = Arc::new(client_over(slow, no_events(), |mut sock| {
+            let file = match ControlClientMsg::read(&mut sock).unwrap() {
+                ControlClientMsg::RequestBlob { req_id, .. } => req_id,
+                other => panic!("unexpected message {other:?}"),
+            };
+            match ControlClientMsg::read(&mut sock).unwrap() {
+                ControlClientMsg::Request {
+                    req: ControlRequest::WatchClose { id: 7 },
+                    ..
+                } => {}
+                other => panic!("unexpected message {other:?}"),
+            }
+            reply_to(&mut sock, file, ReplyOk::Path("/sent".into()));
+        }));
+
+        let sending = Arc::clone(&client);
+        let file = thread::spawn(move || {
+            let req = ControlRequest::WriteFile { path: "/f".into() };
+            sending.call_with_blob(req, &[7; FILE])
+        });
+        let limit = Duration::from_secs(10);
+        is_at_the_file.recv_timeout(limit).expect("it is sent");
+
+        let (posted, has_posted) = mpsc::channel();
+        let posting = Arc::clone(&client);
+        thread::spawn(move || {
+            let sent = posting.post(ControlRequest::WatchClose { id: 7 });
+            let _ = posted.send(sent.is_ok());
+        });
+        let posted = has_posted.recv_timeout(limit);
+        go_on.send(()).unwrap();
+        assert_eq!(posted, Ok(true), "it waited for the file");
+        // And it was sent after the file: the peer answers that only then.
+        assert_eq!(file.join().unwrap().unwrap(), ReplyOk::Path("/sent".into()));
     }
 
     #[test]
