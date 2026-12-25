@@ -1671,6 +1671,44 @@ mod tests {
         }
     }
 
+    /// Nothing here can be asked for a distro's packages, so the word gets what
+    /// it gets on a pane over SSH.
+    #[test]
+    fn a_word_for_a_generator_gets_the_files_on_a_foreign_pane() {
+        let dir = temp_tree("foreign-generator", &[("apple.txt", false)]);
+        let line = "yarn why ap";
+        let offered = |c: Option<Completion>| -> Vec<String> {
+            c.map(|c| c.candidates.into_iter().map(|c| c.text).collect())
+                .unwrap_or_default()
+        };
+        let foreign = complete_foreign(line, line.chars().count(), dir.as_path());
+        assert_eq!(offered(foreign), ["apple.txt"]);
+        let here = complete(line, line.chars().count(), Some(&dir), Some("zsh"));
+        assert!(!offered(here).contains(&"apple.txt".to_string()));
+    }
+
+    /// In quotes the shell takes a `~` for a name like any other.
+    #[cfg(unix)]
+    #[test]
+    fn a_quoted_tilde_is_not_the_home_directory() {
+        let home = temp_tree("quoted-tilde-home", &[("apple.txt", false)]);
+        let cwd = temp_tree("quoted-tilde-cwd", &[]);
+        let path: &Path = &home;
+        // SAFETY: each test has a process of its own, and in this one nothing
+        // looks at the environment yet.
+        unsafe { std::env::set_var("HOME", path) };
+        for (line, offered) in [
+            ("cat ~/ap", true),
+            ("cat ~/'ap", true),
+            ("cat '~/ap", false),
+            ("cat \"~/ap", false),
+            ("cat \\~/ap", false),
+        ] {
+            let got = complete(line, line.chars().count(), Some(&cwd), Some("zsh"));
+            assert_eq!(got.is_some(), offered, "{line}");
+        }
+    }
+
     #[test]
     fn remote_path_request_splits_the_word_and_resolves_against_the_remote_cwd() {
         let r = remote_path_request("cat fi", 6, "/home/me").unwrap();
