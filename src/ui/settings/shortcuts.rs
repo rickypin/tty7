@@ -165,7 +165,7 @@ impl Tty7App {
                     true => "—".to_string(),
                     false => shown
                         .iter()
-                        .map(|spec| crate::ui::keymap::key_tokens(spec).join(""))
+                        .map(|spec| crate::ui::keymap::key_text(spec))
                         .collect::<Vec<_>>()
                         .join(" "),
                 };
@@ -277,7 +277,7 @@ impl Tty7App {
                 let conflict_line = conflict_here.map(|(_, spec, other)| {
                     let keys = crate::ui::keymap::key_chords(spec)
                         .into_iter()
-                        .map(|chord| chord.concat())
+                        .map(|chord| crate::ui::keymap::chord_text(&chord))
                         .collect::<Vec<_>>()
                         .join(&format!(" {} ", t(L10nKey::SettingsKeyThen)));
                     let other = crate::ui::keymap::action_entry(other)

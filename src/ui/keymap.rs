@@ -1675,6 +1675,18 @@ pub(crate) fn key_chords(spec: &str) -> Vec<Vec<String>> {
     spec.split_whitespace().map(key_tokens).collect()
 }
 
+/// A chord's keys as text: `⇧⌘P` on macOS, whose glyphs read well as one word,
+/// and `Ctrl+Shift+P` elsewhere, where the keys are words themselves.
+pub(crate) fn chord_text(tokens: &[String]) -> String {
+    tokens.join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+/// A whole shortcut as text, for a sequence `Ctrl+B N`.
+pub(crate) fn key_text(spec: &str) -> String {
+    let chords: Vec<_> = key_chords(spec).iter().map(|c| chord_text(c)).collect();
+    chords.join(" ")
+}
+
 /// How to write the "secondary" modifier for this platform — ⌘ on macOS, Ctrl
 /// everywhere else. Anything spelling a shortcut out in the UI needs this
 /// rather than a literal ⌘.
@@ -2186,6 +2198,20 @@ mod tests {
             ]
         );
         assert_eq!(key_chords("secondary-t"), vec![vec![SECONDARY, "T"]]);
+    }
+
+    #[test]
+    fn a_shortcut_as_text_keeps_its_keys_apart() {
+        let shown = [
+            key_text("secondary-shift-p"),
+            key_text("ctrl-b n"),
+            key_text("f1"),
+        ];
+        #[cfg(target_os = "macos")]
+        assert_eq!(shown, ["⇧⌘P", "⌃B N", "F1"]);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(shown, ["Ctrl+Shift+P", "Ctrl+B N", "F1"]);
+        assert_eq!(key_text(""), "");
     }
 
     #[test]
