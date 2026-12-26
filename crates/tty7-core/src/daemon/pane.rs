@@ -3942,22 +3942,22 @@ impl DaemonPane {
                 // that finds it writing its history.
                 #[cfg(unix)]
                 {
-                    let front = Self::front_group(p);
                     let ended = || {
                         let mut child = p.child.lock().ok()?;
                         ended_in_grace(child.as_mut()).then_some(())
                     };
-                    Self::signal_group(p, libc::SIGHUP);
+                    let front = Self::signal_group(p, libc::SIGHUP);
                     let gone = ended();
                     Self::signal_group(p, libc::SIGKILL);
                     // A shell takes the terminal back as it goes. A program that
                     // reads it once more on its own way out is stopped for that,
                     // and stays so: the kernel wakes what a shell leaves stopped,
                     // but can miss one with many threads that is only just
-                    // stopping. Once the shell is gone a read fails instead, so
-                    // it is woken then, and ends.
-                    if let Some(front) = front {
-                        gone.or_else(ended);
+                    // stopping. With the shell gone a read stops nobody any more,
+                    // so it is woken then and not before, and goes on to its end.
+                    if let Some(front) = front
+                        && gone.or_else(ended).is_some()
+                    {
                         unsafe { libc::killpg(front, libc::SIGCONT) };
                     }
                 }
@@ -4029,24 +4029,23 @@ impl DaemonPane {
             .expect("spawn daemon pane exit monitor thread");
     }
 
+    /// Signals the shell's process group and the one the terminal is with,
+    /// which is returned if it is another.
     #[cfg(unix)]
-    fn signal_group(pty: &PtyBackend, sig: libc::c_int) {
+    fn signal_group(pty: &PtyBackend, sig: libc::c_int) -> Option<libc::pid_t> {
         if let Some(pid) = pty.shell_pid {
             unsafe {
                 libc::killpg(pid as libc::pid_t, sig);
             }
         }
-        if let Some(front) = Self::front_group(pty) {
-            unsafe { libc::killpg(front, sig) };
-        }
-    }
-
-    /// The process group the terminal is with, if that is not the shell's own.
-    #[cfg(unix)]
-    fn front_group(pty: &PtyBackend) -> Option<libc::pid_t> {
-        let master = pty.master.lock().ok()?;
-        let front = master.as_ref()?.process_group_leader()?;
-        (Some(front as u32) != pty.shell_pid).then_some(front)
+        let front = pty
+            .master
+            .lock()
+            .ok()
+            .and_then(|m| m.as_ref().and_then(|m| m.process_group_leader()))
+            .filter(|front| Some(*front as u32) != pty.shell_pid)?;
+        unsafe { libc::killpg(front, sig) };
+        Some(front)
     }
 
     /// By name: a pane whose directory no longer answers must not hold up
@@ -6359,28 +6358,40 @@ mod tests {
 
     /// Claude Code, stopped for reading the terminal its shell had just taken
     /// back, stayed for good, and so did the pane. Here a third process keeps
-    /// the kernel from waking what the shell leaves stopped.
+    /// the kernel from waking what the shell leaves stopped. Woken while the
+    /// shell is there, the program would be stopped again by its next read.
     #[cfg(unix)]
     #[test]
     fn a_program_stopped_while_its_pane_closes_still_ends() {
         const SCRIPT: &str = r#"
             use POSIX;
+            use Fcntl;
             $SIG{TTOU} = "IGNORE";
-            if (fork) { sleep 60; exit }
+            if (fork) {
+                $SIG{HUP} = sub {
+                    tcsetpgrp(0, $$);
+                    select undef, undef, undef, 0.1;
+                    exit;
+                };
+                sleep 1 while 1;
+            }
             setpgid(0, 0);
             $SIG{HUP} = "IGNORE";
             my $front = fork;
             if (!$front) {
                 setpgid(0, 0);
                 tcsetpgrp(0, $$);
-                $SIG{HUP} = "DEFAULT";
-                syswrite STDOUT, "front $$.";
+                fcntl STDIN, F_SETFL, O_RDWR | O_NONBLOCK;
                 kill STOP => $$;
+                select undef, undef, undef, 0.01 while (tcgetpgrp(0) // 0) == $$;
+                sysread STDIN, my $last, 1;
                 exit;
             }
             $SIG{ALRM} = sub { kill KILL => $front };
             alarm 30;
-            waitpid $front, 0;
+            waitpid $front, WUNTRACED;
+            syswrite STDOUT, "front $front.";
+            waitpid $front, 0 while kill 0 => $front;
         "#;
         let within = |limit: Duration, met: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + limit;
