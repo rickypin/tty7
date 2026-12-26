@@ -112,9 +112,10 @@ impl OscTokenizer {
     }
 
     /// Whether what was fed so far stops within a sequence that could still be
-    /// one of those asked for.
+    /// one of those asked for. An ESC at the end could begin one, whatever it
+    /// stands in.
     pub fn is_within_one(&self) -> bool {
-        matches!(self.state, State::Esc | State::Osc | State::OscEsc)
+        !matches!(self.state, State::Ground | State::Ignore)
     }
 
     fn identifier_could_match(&self) -> bool {
@@ -634,6 +635,28 @@ mod tests {
         let mut life = TitleLifetime::default();
         assert_eq!(life.saw(b"0;pinned"), TitleEffect::Set);
         assert_eq!(life.saw(b"133;D;0"), TitleEffect::None);
+    }
+
+    #[test]
+    fn it_is_known_whether_a_sequence_asked_for_may_be_under_way() {
+        for (fed, within) in [
+            ("", false),
+            ("text", false),
+            ("\x1b", true),
+            ("\x1b[", false),
+            ("\x1b]", true),
+            ("\x1b]133;D", true),
+            ("\x1b]133;D\x1b", true),
+            ("\x1b]133;D\x07", false),
+            ("\x1b]133;D\x1b\\", false),
+            ("\x1b]9;note", false),
+            ("\x1b]9;note\x1b", true),
+            ("\x1b]9;note\x1b]", true),
+        ] {
+            let mut tok = OscTokenizer::new(&[b"2", b"133"]);
+            tok.feed(fed.as_bytes(), |_| {});
+            assert_eq!(tok.is_within_one(), within, "{fed:?}");
+        }
     }
 
     /// A reattach whose replay ring no longer holds the running command's `C`:
