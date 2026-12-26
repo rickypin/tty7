@@ -791,6 +791,8 @@ impl Tty7App {
             .clamp(MIN_SIDEBAR_WIDTH, self.sidebar_max_px(window, cx))
     }
 
+    /// The sidebar. Not built for every frame of the window, see
+    /// [`crate::ui::side_panels`].
     pub(crate) fn tab_sidebar(
         &self,
         window: &mut Window,
@@ -6116,6 +6118,44 @@ mod fold_tests {
                 });
             }
         }
+    }
+
+    /// The sidebar says in every frame of a drag where it would land, so it is
+    /// drawn in each, also in one that only a printing pane asked for.
+    #[gpui::test]
+    fn a_drag_lands_while_a_pane_prints(cx: &mut TestAppContext) {
+        use crate::ui::app::test_window::drag;
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        let ids = app.update(&mut vcx, |app, cx| {
+            let ids = ["/w/a", "/w/b", "/w/c"].map(|dir| folder(app, dir, cx));
+            for (i, id) in ids.into_iter().enumerate() {
+                app.set_tab_group(i, Some(id), cx);
+            }
+            cx.notify();
+            ids
+        });
+        vcx.run_until_parked();
+        let (from, to) = app.read_with(&vcx, |app, _| {
+            let slots = app.sidebar_slots.borrow();
+            let header = gpui::point(slots[0].center().x, slots[0].top() - px(HEADER_HEIGHT / 2.));
+            (header, slots[2].bottom_right())
+        });
+        let pane = app.read_with(&vcx, |app, _| {
+            app.tabs[0].pane.leaves()[0].terminal().unwrap().clone()
+        });
+        // Twice, since the first frame after a move has no panels to keep.
+        drag(&mut vcx, from, to, true, |window, cx| {
+            pane.update(cx, |v, cx| v.woken(cx));
+            window.draw(cx).clear();
+            cx.background_executor()
+                .advance_clock(std::time::Duration::from_millis(17));
+            pane.update(cx, |v, cx| v.woken(cx));
+        });
+        app.read_with(&vcx, |app, _| {
+            let pinned: Vec<_> = app.sidebar_groups.pinned.iter().map(|g| g.id).collect();
+            assert_eq!(pinned, [ids[1], ids[2], ids[0]]);
+        });
     }
 
     /// A menu that names a group, or a drag over one, can outlive it.

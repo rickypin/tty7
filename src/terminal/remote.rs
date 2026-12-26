@@ -115,6 +115,8 @@ struct ReaderSignals {
     osc_notes: OscNotes,
     clipboard_write_busy: Arc<AtomicBool>,
     lease: Arc<Mutex<Option<String>>>,
+    /// See [`RemoteTerminal::take_news`].
+    news: Arc<AtomicBool>,
     /// See [`RemoteTerminal::link_death`].
     link_death: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     /// Whether this pane's pty is one a conhost renders into, and so whether
@@ -717,6 +719,8 @@ pub struct RemoteTerminal {
     /// Who runs this pane at their own size — a phone, by the name it paired
     /// under — while the daemon says so. See [`Self::take_back`].
     lease: Arc<Mutex<Option<String>>>,
+    /// See [`Self::take_news`].
+    news: Arc<AtomicBool>,
     /// See [`Self::link_death`].
     link_death: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     route: PaneRoute,
@@ -1110,6 +1114,7 @@ impl RemoteTerminal {
                 osc_notes: self.osc_notes.clone(),
                 clipboard_write_busy: self.clipboard_write_busy.clone(),
                 lease: self.lease.clone(),
+                news: self.news.clone(),
                 link_death: self.link_death.clone(),
                 // Deliberately the pane's existing answer rather than one
                 // rebuilt from `route`: the pty on the far side is the same pty
@@ -1219,6 +1224,7 @@ impl RemoteTerminal {
         let osc_notes = OscNotes::default();
         let clipboard_write_busy = Arc::new(AtomicBool::new(false));
         let lease = Arc::new(Mutex::new(None));
+        let news = Arc::new(AtomicBool::new(false));
 
         let reader_quit = Arc::new(AtomicBool::new(false));
         let local_conpty = Arc::new(AtomicBool::new(pty == PtySource::LocalConpty));
@@ -1252,6 +1258,7 @@ impl RemoteTerminal {
                 osc_notes: osc_notes.clone(),
                 clipboard_write_busy: clipboard_write_busy.clone(),
                 lease: lease.clone(),
+                news: news.clone(),
                 link_death: link_death.clone(),
                 local_conpty: local_conpty.clone(),
                 color_scheme_updates: color_scheme_updates.clone(),
@@ -1304,6 +1311,7 @@ impl RemoteTerminal {
             note_budget: Mutex::default(),
             clipboard_write_busy,
             lease,
+            news,
             link_death,
             route: PaneRoute::Local,
             proxy,
@@ -1382,6 +1390,7 @@ impl RemoteTerminal {
                     osc_notes,
                     clipboard_write_busy,
                     lease,
+                    news,
                     link_death,
                     local_conpty,
                     color_scheme_updates,
@@ -1662,6 +1671,17 @@ impl RemoteTerminal {
                             && modes.is_on(COLOR_SCHEME_UPDATES)
                         {
                             proxy.send_event(super::color_scheme::query_reply());
+                        }
+                        // Raised before the frame is dealt with, for the wakeup
+                        // that some of the arms send themselves, and again after
+                        // it, for the next one: what a frame changed is all
+                        // there only then.
+                        let is_news = !matches!(
+                            msg,
+                            DaemonMsg::Output(_) | DaemonMsg::Image(_) | DaemonMsg::DeleteImage(_)
+                        );
+                        if is_news {
+                            news.store(true, Ordering::Release);
                         }
                         match msg {
                             // Geometry, applied at this exact stream position.
@@ -2035,6 +2055,9 @@ impl RemoteTerminal {
                             }
                             _ => {}
                         }
+                        if is_news {
+                            news.store(true, Ordering::Release);
+                        }
                     }
                     flush_batch!();
 
@@ -2383,6 +2406,18 @@ impl RemoteTerminal {
 
     pub fn finish_clipboard_write(&self) {
         self.clipboard_write_busy.store(false, Ordering::Release);
+    }
+
+    /// Whether the daemon has said anything about this pane since this was last
+    /// asked, other than what its program printed: where the shell is, which
+    /// agent runs, how the ssh connection stands. A wakeup alone does not tell.
+    pub(super) fn take_news(&self) -> bool {
+        self.news.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_news(&self) -> bool {
+        self.news.load(Ordering::Acquire)
     }
 
     pub fn agent_session(&self) -> Option<AgentSessionState> {
