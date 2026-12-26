@@ -1480,6 +1480,11 @@ impl RemoteTerminal {
                     proxy.send_event(AlacEvent::Exit);
                 };
 
+                let wake_with_news = || {
+                    news.store(true, Ordering::Release);
+                    proxy.send_event(AlacEvent::Wakeup);
+                };
+
                 let mut out_batch: Vec<u8> = Vec::new();
                 // The last complaint the daemon sent on this link, and when.
                 // A daemon that gives up on a link can say why in an `Error`
@@ -1672,17 +1677,15 @@ impl RemoteTerminal {
                         {
                             proxy.send_event(super::color_scheme::query_reply());
                         }
-                        // Raised before the frame is dealt with, for the wakeup
-                        // that some of the arms send themselves, and again after
-                        // it, for the next one: what a frame changed is all
-                        // there only then.
+                        // Raised once what the frame changed is all there: by
+                        // an arm that sends a wakeup of its own, before that
+                        // (`wake_with_news`), and after the frame for the rest.
+                        // Any earlier, the window could take it for the wakeup
+                        // of the output in front, and this one for output.
                         let is_news = !matches!(
                             msg,
                             DaemonMsg::Output(_) | DaemonMsg::Image(_) | DaemonMsg::DeleteImage(_)
                         );
-                        if is_news {
-                            news.store(true, Ordering::Release);
-                        }
                         match msg {
                             // Geometry, applied at this exact stream position.
                             // During replay each ring segment is preceded by
@@ -1710,7 +1713,7 @@ impl RemoteTerminal {
                                         shell_redraws,
                                     );
                                 }
-                                proxy.send_event(AlacEvent::Wakeup);
+                                wake_with_news();
                             }
                             DaemonMsg::Snapshot(bytes) => {
                                 flush_batch!();
@@ -1786,7 +1789,7 @@ impl RemoteTerminal {
                                 if chunk_retires_the_title!(&bytes) {
                                     proxy.send_event(AlacEvent::ResetTitle);
                                 }
-                                proxy.send_event(AlacEvent::Wakeup);
+                                wake_with_news();
                             }
                             DaemonMsg::Output(bytes) => {
                                 // Live output only ever follows the whole
@@ -1904,7 +1907,7 @@ impl RemoteTerminal {
                                     {
                                         if let Ok(mut pending) = clipboard_writes.lock() {
                                             pending.push_back(write);
-                                            proxy.send_event(AlacEvent::Wakeup);
+                                            wake_with_news();
                                         } else {
                                             clipboard_write_busy.store(false, Ordering::Release);
                                         }
@@ -1972,7 +1975,7 @@ impl RemoteTerminal {
                                     term.reset_keyboard_modes();
                                     drop(term);
                                     if !resets.is_empty() {
-                                        proxy.send_event(AlacEvent::Wakeup);
+                                        wake_with_news();
                                     }
                                 }
                             }
@@ -2009,14 +2012,14 @@ impl RemoteTerminal {
                                 if let Ok(mut guard) = auth.lock() {
                                     guard.push_back((request_id, prompt));
                                 }
-                                proxy.send_event(AlacEvent::Wakeup);
+                                wake_with_news();
                             }
                             DaemonMsg::SshStatus { phase: p } => {
                                 flush_batch!();
                                 if let Ok(mut guard) = phase.lock() {
                                     *guard = Some(p);
                                 }
-                                proxy.send_event(AlacEvent::Wakeup);
+                                wake_with_news();
                             }
                             DaemonMsg::Agent(a) => {
                                 flush_batch!();
@@ -2033,13 +2036,13 @@ impl RemoteTerminal {
                                     // replayed, not a turn changing state now.
                                     guard.replayed = std::mem::take(&mut awaiting_replay);
                                 }
-                                proxy.send_event(AlacEvent::Wakeup);
+                                wake_with_news();
                             }
                             DaemonMsg::Lease(by) => {
                                 if let Ok(mut guard) = lease.lock() {
                                     *guard = by;
                                 }
-                                proxy.send_event(AlacEvent::Wakeup);
+                                wake_with_news();
                             }
                             DaemonMsg::Exited { .. } => {
                                 flush_batch!();
@@ -7962,6 +7965,53 @@ mod tests {
         DaemonMsg::Agent(None).encode(&mut daemon_side).unwrap();
         daemon_side.flush().unwrap();
         assert!(poll(None), "agent exit should clear it");
+    }
+
+    /// The window asks for news at each wakeup, and draws its side panels only
+    /// if there is any. So once it has dealt with the wakeup of a change, the
+    /// change is drawn, wherever the reader was as it dealt with the one before.
+    #[test]
+    fn a_change_is_drawn_by_the_wakeup_it_sent() {
+        crate::core::config::pin_test_config_dir();
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+        let wakeup = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                match term.events.try_recv() {
+                    Ok(AlacEvent::Wakeup) => return,
+                    Ok(_) => {}
+                    Err(_) => std::hint::spin_loop(),
+                }
+            }
+            panic!("no wakeup came");
+        };
+        for i in 0..500 {
+            let phase = match i % 2 {
+                0 => SshPhase::Connected,
+                _ => SshPhase::Authenticating,
+            };
+            // Together, so that the window takes the wakeup of the output
+            // while the reader is at the frame behind it.
+            let mut frames = Vec::new();
+            for msg in [
+                DaemonMsg::Output(b"x".to_vec()),
+                DaemonMsg::SshStatus {
+                    phase: phase.clone(),
+                },
+            ] {
+                msg.encode(&mut frames).unwrap();
+            }
+            daemon_side.write_all(&frames).unwrap();
+            let mut drawn = None;
+            for _ in 0..2 {
+                wakeup();
+                if term.take_news() {
+                    drawn = term.ssh_phase();
+                }
+            }
+            assert_eq!(drawn.as_ref(), Some(&phase), "round {i}");
+        }
     }
 
     /// The daemon replays a reattached pane's stored agent status as an

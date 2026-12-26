@@ -6459,15 +6459,15 @@ impl Tty7App {
     /// but panes asked for this one. Called once per frame, since what the
     /// panes asked for is taken from them here. Not during a drag, which the
     /// sidebar has to follow frame by frame.
-    fn keep_side_panels(&self, cx: &App) -> bool {
-        let by_a_pane = self
-            .tabs
+    fn keep_side_panels(&mut self, cx: &mut Context<Self>) -> bool {
+        let panes: Vec<PaneSlot> = self.tabs.iter().flat_map(|tab| tab.pane.leaves()).collect();
+        let by_a_pane = panes
             .iter()
-            .flat_map(|tab| tab.pane.leaves())
             .filter_map(|slot| Some(slot.terminal()?.read(cx).take_own_repaint()))
             .fold(false, |any, own| any | own);
+        let watched = self.side_panels.watch(&panes, cx);
         let read_aloud = self.side_panels.take_read_aloud();
-        by_a_pane && !read_aloud && !cx.has_active_drag()
+        by_a_pane && watched && !read_aloud && !cx.has_active_drag()
     }
 
     /// Stamps whichever tab is active right now. Called once per frame rather
@@ -12528,7 +12528,6 @@ fn waiting_slot(
     cx: &mut Context<Tty7App>,
 ) -> Entity<crate::ui::pending_pane::PendingPane> {
     let pending = cx.new(|cx| crate::ui::pending_pane::PendingPane::new(machine, spawn, cx));
-    watch_pane_changes(&pending, cx);
     // Not `subscribe_in`, see `start_pane_spawn`.
     let (this, own_window) = (cx.weak_entity(), window.window_handle());
     App::subscribe(
@@ -12848,7 +12847,6 @@ fn build_terminal_view(
     )
     .detach();
     watch_open_file_requests(&view, cx);
-    watch_pane_changes(&view, cx);
     let handle = view.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, view.entity_id(), window, cx);
     view
@@ -12887,13 +12885,6 @@ fn watch_open_file_requests(view: &Entity<TerminalView>, cx: &mut Context<Tty7Ap
         },
     )
     .detach();
-}
-
-/// The side panels show what a pane is doing, so they are drawn again when it
-/// changes, connecting or connected (see [`crate::ui::side_panels`]).
-fn watch_pane_changes<V: 'static>(view: &Entity<V>, cx: &mut Context<Tty7App>) {
-    cx.observe(view, |app, _, cx| app.side_panels.changed(cx))
-        .detach();
 }
 
 /// Record `leaf` as the pane the tab holding it comes back to.
@@ -12992,7 +12983,6 @@ pub(crate) fn new_terminal_native(
     )
     .detach();
     watch_open_file_requests(&view, cx);
-    watch_pane_changes(&view, cx);
     let handle = view.read(cx).focus_handle.clone();
     watch_pane_focus(&handle, view.entity_id(), window, cx);
     Ok(view)
@@ -14520,7 +14510,6 @@ pub(crate) mod test_window {
             let mut streams = Vec::new();
             for i in 0..n {
                 let (view, stream) = quiet_test_pane(i as u64 + 1, window, cx);
-                super::watch_pane_changes(&view, cx);
                 app.tabs
                     .push(super::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
                 streams.push(stream);
@@ -14605,7 +14594,6 @@ pub(crate) mod test_window {
         });
         let stream = app.update_in(&mut vcx, |app, window, cx| {
             let (view, stream) = quiet_test_pane(1, window, cx);
-            super::watch_pane_changes(&view, cx);
             app.tabs
                 .push(super::Tab::new(Pane::leaf(PaneSlot::Ready(view))));
             app.active = 0;

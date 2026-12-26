@@ -18,15 +18,17 @@
 //!   the cursor: a pane that drew output has everything drawn at the next one.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Element, ElementId, Empty, Entity,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Position, Render, Style,
-    StyleRefinement, Styled as _, WeakEntity, Window, px,
+    EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Position, Render,
+    Style, StyleRefinement, Styled as _, Subscription, WeakEntity, Window, px,
 };
 
 use crate::ui::app::Tty7App;
+use crate::ui::pane::PaneSlot;
 
 type Build = fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>) -> AnyElement;
 
@@ -56,8 +58,11 @@ impl Render for SidePanel {
 pub(crate) struct SidePanels {
     pub(crate) sidebar: Entity<SidePanel>,
     pub(crate) right: Entity<SidePanel>,
-    /// Whether the last frame was built for a screen reader as well.
+    /// Whether the last frame may have been built for a screen reader as well:
+    /// true unless a [`ReaderProbe`] in it found that none listens.
     read_aloud: Rc<Cell<bool>>,
+    /// The panes whose changes come to [`Self::changed`].
+    watched: HashMap<EntityId, Subscription>,
 }
 
 impl SidePanels {
@@ -77,7 +82,8 @@ impl SidePanels {
         Self {
             sidebar: panel(|app, window, cx| app.tab_sidebar(window, cx).into_any_element()),
             right: panel(|app, window, cx| app.render_right_panel(window, cx)),
-            read_aloud: Rc::new(Cell::new(false)),
+            read_aloud: Rc::new(Cell::new(true)),
+            watched: HashMap::new(),
         }
     }
 
@@ -88,15 +94,42 @@ impl SidePanels {
         }
     }
 
-    /// Whether the last frame was built for a screen reader. Asked once a
-    /// frame, before [`Self::reader_probe`] goes into the new one.
+    /// Have the changes of `panes`, all that the window has, come here. Whether
+    /// that was so already: of one that is new, a change may have been missed.
+    pub(crate) fn watch(&mut self, panes: &[PaneSlot], cx: &mut Context<Tty7App>) -> bool {
+        let known = panes
+            .iter()
+            .all(|p| self.watched.contains_key(&p.entity_id()));
+        if known && self.watched.len() == panes.len() {
+            return true;
+        }
+        self.watched = panes
+            .iter()
+            .map(|pane| {
+                let id = pane.entity_id();
+                let watch = self.watched.remove(&id).unwrap_or_else(|| match pane {
+                    PaneSlot::Ready(view) => watch(view, cx),
+                    PaneSlot::Connecting(view) => watch(view, cx),
+                });
+                (id, watch)
+            })
+            .collect();
+        known
+    }
+
+    /// Whether the last frame may have been built for a screen reader. Asked
+    /// once a frame, before [`Self::reader_probe`] goes into the new one.
     pub(crate) fn take_read_aloud(&self) -> bool {
-        self.read_aloud.take()
+        self.read_aloud.replace(true)
     }
 
     pub(crate) fn reader_probe(&self) -> impl IntoElement + use<> {
         ReaderProbe(self.read_aloud.clone())
     }
+}
+
+fn watch<V: 'static>(pane: &Entity<V>, cx: &mut Context<Tty7App>) -> Subscription {
+    cx.observe(pane, |app, _, cx| app.side_panels.changed(cx))
 }
 
 /// `panel` at `width`, and with `keep` as the last frame drew it unless it
@@ -150,6 +183,8 @@ impl Element for ReaderProbe {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
+        // The role is asked for after this, in the same frame.
+        self.0.set(false);
         let style = Style {
             position: Position::Absolute,
             ..Style::default()
@@ -194,6 +229,8 @@ mod tests {
     use crate::terminal::view::TerminalView;
     use crate::ui::app::render_probe;
     use crate::ui::app::test_window::harness_with_tabs;
+    use crate::ui::pane::Pane;
+    use crate::ui::pending_pane::{PendingPane, PendingSpawn};
 
     /// A window with both panels open on two quiet tabs, and nothing left to
     /// come from opening it. The cursor does not blink, and no timer fires
@@ -338,12 +375,11 @@ mod tests {
         DaemonMsg::Cwd(there.clone())
             .encode(&mut w.streams[0])
             .unwrap();
-        for _ in 0..1000 {
-            if pane.read_with(&w.vcx, |v, _| v.news_of(&there)) {
-                break;
-            }
+        let heard = (0..1000).any(|_| {
             std::thread::sleep(Duration::from_millis(5));
-        }
+            pane.read_with(&w.vcx, |v, _| v.news_of(&there))
+        });
+        assert!(heard, "the pane did not hear where the shell is");
         assert_eq!(w.drawn_by(|w| w.print(0)), Drawn(1, 1, 1));
         // The pane has questions of its own about where it is now.
         w.settle();
@@ -376,5 +412,47 @@ mod tests {
         assert!(heard.get(), "gpui asks for the role only when one listens");
         assert_eq!(w.drawn_by(|w| w.print(0)), Drawn(1, 1, 1));
         assert!(!heard.get(), "asked anew in each frame");
+    }
+
+    /// A pane that is still connecting is in the panels like any other, and so
+    /// is one that came to the window after it opened.
+    #[gpui::test]
+    fn a_change_of_a_connecting_pane_draws_the_panels(cx: &mut TestAppContext) {
+        let mut w = Panels::open(cx);
+        let pending = w.app.update(&mut w.vcx, |app, cx| {
+            let spawn = PendingSpawn {
+                workspace: None,
+                working_directory: None,
+                restore_pane: None,
+                attach_only: false,
+                ssh: None,
+                shell: None,
+                agent: None,
+                agent_session_id: None,
+                agent_launch_argv: None,
+                run_on_land: None,
+                owner: None,
+                font_size: 14.,
+            };
+            let pending = cx.new(|cx| PendingPane::new("test", spawn, cx));
+            let slot = PaneSlot::Connecting(pending.clone());
+            app.tabs.push(crate::ui::app::Tab::new(Pane::leaf(slot)));
+            cx.notify();
+            pending
+        });
+        w.settle();
+        w.later(1100);
+        w.print(0);
+        assert_eq!(w.drawn_by(|w| w.print(0)), Drawn(1, 0, 0));
+        let pane = w.pane(0);
+        w.later(17);
+        let together = w.drawn_by(|w| {
+            w.vcx.update(|_, cx| {
+                pane.update(cx, |v, cx| v.woken(cx));
+                pending.update(cx, |_, cx| cx.notify());
+            });
+            w.vcx.run_until_parked();
+        });
+        assert_eq!(together, Drawn(1, 1, 1));
     }
 }
