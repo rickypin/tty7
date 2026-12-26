@@ -1287,6 +1287,18 @@ fn tab_close(tab: &str, backend: &mut dyn Backend) -> Result<Outcome> {
     report("", json!({ "closed": tab.to_string() }))
 }
 
+/// Closes a pane that `workspace` holds. Hanging it up is only half of that: a
+/// tab left in the layout is put up again by the next window that opens, with
+/// a new shell and the agent resumed in it.
+fn take_out_and_hang_up(
+    workspace: WorkspaceId,
+    pane: u64,
+    backend: &mut dyn Backend,
+) -> Result<()> {
+    let reply = backend.control(ControlRequest::PaneClose { workspace, pane })?;
+    hang_up_removed_panes("PaneClose", reply, backend)
+}
+
 fn hang_up_removed_panes(request: &str, reply: ReplyOk, backend: &mut dyn Backend) -> Result<()> {
     let panes = match reply {
         ReplyOk::Panes(panes) => panes,
@@ -1549,8 +1561,14 @@ fn worktree_rm(
         // Nor does a change the index hides, which only this look sees.
         worktree::check_removal(&*host, &wt, force).map_err(anyhow::Error::msg)?;
     }
-    for pane in &occupying {
-        backend.kill_pane(*pane)?;
+    if !occupying.is_empty() {
+        let machine = fetch_machine(backend)?;
+        for pane in &occupying {
+            match resolve::workspace_of_pane(&machine, *pane) {
+                Ok(ws) => take_out_and_hang_up(ws.id, *pane, backend)?,
+                Err(_) => backend.kill_pane(*pane)?,
+            }
+        }
     }
     let removed = worktree::remove(&*host, &wt, force).map_err(anyhow::Error::msg)?;
     let mut notes = vec![format!("removed {}", wt.path.display())];
@@ -1719,13 +1737,7 @@ fn pane_close(
     let mut running: Option<Vec<u64>> = None;
     for pane in panes {
         let outcome = match resolve::workspace_of_pane(&machine, pane) {
-            Ok(ws) => {
-                let workspace = ws.id;
-                match backend.control(ControlRequest::PaneClose { workspace, pane }) {
-                    Ok(reply) => hang_up_removed_panes("PaneClose", reply, backend),
-                    Err(e) => Err(e),
-                }
-            }
+            Ok(ws) => take_out_and_hang_up(ws.id, pane, backend),
             // No workspace holds it, so PaneClose has nothing to route through.
             // Hang it up directly instead of refusing — this is exactly the
             // orphan `pane ls --all` points the user at.
@@ -6496,6 +6508,51 @@ mod tests {
         assert!(refused.contains("%5 still working in"), "{refused}");
         assert!(path.exists());
         assert!(backend.killed.is_empty());
+    }
+
+    /// A tab that stays in the layout is put up again by the next window that
+    /// opens, with the agent resumed in a directory that is gone.
+    #[test]
+    fn worktree_rm_takes_the_panes_it_closes_out_of_the_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_in(dir.path());
+        let path = worktree_in(&repo, "quiet-otter");
+
+        // %5 is a tab's only pane, %77 is in no workspace.
+        let mut backend = mock();
+        backend.registry = [5, 77]
+            .map(|id| tty7_core::daemon::protocol::PaneInfo {
+                cwd: Some(path.clone()),
+                ..pane_info(id, None)
+            })
+            .to_vec();
+        backend.replies.push_back(ReplyOk::Panes(vec![5]));
+        let json = json_of(run_cli(
+            &[
+                "tty7",
+                "worktree",
+                "rm",
+                "quiet-otter",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--close-panes",
+            ],
+            &Context::default(),
+            &mut backend,
+        ));
+        assert_eq!(
+            backend.control_calls,
+            vec![
+                ControlRequest::MachineGet,
+                ControlRequest::PaneClose {
+                    workspace: backend.machine.workspaces[1].id,
+                    pane: 5,
+                },
+            ]
+        );
+        assert_eq!(backend.killed, vec![5, 77]);
+        assert_eq!(json["closed_panes"], serde_json::json!([5, 77]));
+        assert!(!path.exists());
     }
 
     #[test]

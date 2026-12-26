@@ -2151,9 +2151,16 @@ fn worktree_new_sets_up_the_checkout_and_rm_takes_it_down(daemon: &Daemon) {
     );
     std::fs::write(&tracked, before).unwrap();
 
+    let holds = |daemon: &Daemon| {
+        let panes = daemon.run_json(&["pane", "ls", ws]);
+        let mut held = panes["panes"].as_array().expect("pane ls lists").iter();
+        held.any(|p| p["pane"].as_u64() == Some(pane))
+    };
+    assert!(holds(daemon), "the tab of the worktree is in the layout");
     let removed = daemon.run_json(&rm);
     assert_eq!(removed["snapshot"], "refs/tty7/trash/e2e-wt", "{removed}");
     assert!(!path.exists());
+    assert!(!holds(daemon), "a window would put the tab up again");
 }
 
 fn run_owned(daemon: &Daemon, args: &[String]) -> Output {
