@@ -111,6 +111,12 @@ impl OscTokenizer {
         }
     }
 
+    /// Whether what was fed so far stops within a sequence that could still be
+    /// one of those asked for.
+    pub fn is_within_one(&self) -> bool {
+        matches!(self.state, State::Esc | State::Osc | State::OscEsc)
+    }
+
     fn identifier_could_match(&self) -> bool {
         match self.buf.iter().position(|&b| b == b';') {
             Some(pos) => self.ids.iter().any(|&id| id == &self.buf[..pos]),

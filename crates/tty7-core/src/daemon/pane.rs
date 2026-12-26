@@ -5690,20 +5690,27 @@ impl OscSniffer {
     /// worked out from the output that is, as a window that attaches does.
     fn taking_over(st: &PaneState) -> Self {
         let mut sniffer = Self::new();
-        if st.shell.active && !st.shell.at_prompt {
-            // Not with the tokenizer that reads on: the output may have a gap
-            // here, and what comes after it does not complete what came before.
-            let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
-            let life = &mut sniffer.title_life;
-            for seg in &st.ring.segments {
-                let (a, b) = seg.bytes.as_slices();
-                for bytes in [a, b] {
-                    tok.feed(bytes, |payload| {
-                        life.saw(payload);
-                    });
-                }
+        if !st.shell.active || st.shell.at_prompt {
+            return sniffer;
+        }
+        // Not with the tokenizer that reads on: the output may have a gap here,
+        // and what comes after it does not complete what came before.
+        let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+        let mut life = crate::core::osc::TitleLifetime::default();
+        for seg in &st.ring.segments {
+            let (a, b) = seg.bytes.as_slices();
+            for bytes in [a, b] {
+                tok.feed(bytes, |payload| {
+                    life.saw(payload);
+                });
             }
+        }
+        // What the output stops within may be the mark for the command's end,
+        // and nobody will read that: a title set at the prompt after it would be
+        // taken for the command's. Better to know of no command.
+        if !tok.is_within_one() {
             life.joined_mid_command();
+            sniffer.title_life = life;
         }
         sniffer
     }
@@ -9652,6 +9659,20 @@ mod tests {
             writes(&mut st, &mut next, after.as_bytes());
             assert_eq!(st.osc_title.as_deref(), kept, "{before:?}, {after:?}");
         }
+
+        // The handoff has cut the mark for the end in two, and so it is lost. The
+        // title set after it is not taken for the command's all the same.
+        let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+        writes(
+            &mut st,
+            &mut sniffer,
+            b"\x1b]133;C\x07\x1b]2;pi\x07\x1b]133;D",
+        );
+        let mut next = OscSniffer::taking_over(&st);
+        let prompt = b";0\x07\x1b]2;prod\x07\x1b]133;A\x07\x1b]133;B\x07";
+        writes(&mut st, &mut next, prompt);
+        writes(&mut st, &mut next, b"\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert_eq!(st.osc_title.as_deref(), Some("prod"));
 
         // With nothing left to tell by, the title is taken for the command's: a
         // shell that names the pane does so again at the prompt.
