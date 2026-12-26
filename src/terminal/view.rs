@@ -249,6 +249,9 @@ pub struct ShellParts {
     pub(crate) owner: Option<crate::core::session::WorkspaceId>,
     /// See [`TerminalView::is_ssh_of_its_machine`].
     pub(crate) taken_for_ssh: bool,
+    /// The directory this shell was to start in, if that is known to be gone. It
+    /// is in another one then, the home directory as a rule.
+    pub(crate) lost_dir: Option<std::path::PathBuf>,
 }
 
 /// What the reader was last shown of each pane's finished agent turn, kept for
@@ -1854,15 +1857,19 @@ impl TerminalView {
             restored: true,
             owner,
             taken_for_ssh: false,
+            lost_dir: None,
         })
     }
 
+    /// `look` is asked for [`ShellParts::lost_dir`] right before a shell is
+    /// started, and not if there is a pane to attach to.
     pub fn spawn_shell_terminal_in(
         workspace: Option<crate::terminal::PaneWorkspace>,
         working_directory: Option<std::path::PathBuf>,
         restore_pane: Option<u64>,
         shell: Option<ShellSpec>,
         owner: Option<crate::core::session::WorkspaceId>,
+        look: &dyn Fn() -> Option<std::path::PathBuf>,
         wanted: &dyn Fn() -> bool,
     ) -> anyhow::Result<ShellParts> {
         let route = crate::terminal::PaneRoute::for_workspace(workspace.as_ref());
@@ -1901,6 +1908,7 @@ impl TerminalView {
             None => None,
         };
         let restored = attached.is_some();
+        let mut lost_dir = None;
         let (terminal, pane_id, shell_spec) = match attached {
             Some(parts) => parts,
             None => {
@@ -1916,6 +1924,7 @@ impl TerminalView {
                             .to_string(),
                     ),
                 });
+                lost_dir = look();
                 let (terminal, id) = RemoteTerminal::spawn_on(
                     &route,
                     size,
@@ -1938,6 +1947,7 @@ impl TerminalView {
             restored,
             owner,
             taken_for_ssh: false,
+            lost_dir,
         })
     }
 

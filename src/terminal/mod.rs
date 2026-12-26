@@ -19,7 +19,7 @@ pub mod input;
 mod link_hunt;
 mod link_probe;
 pub(crate) mod link_url;
-mod local_fs;
+pub(crate) mod local_fs;
 mod local_pane;
 mod loopback;
 pub mod palette;

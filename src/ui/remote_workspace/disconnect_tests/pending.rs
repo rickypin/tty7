@@ -3,13 +3,14 @@
 //! closed while it is.
 
 use super::*;
-use crate::core::actions::ReopenClosedTab;
+use crate::core::actions::{ActivateTab1, ReopenClosedTab};
 use crate::core::session::{RemoteRef, SessionPane, SessionTab, WindowView, WindowViews};
 use crate::terminal::PaneRoute;
 use crate::ui::app::{Asleep, Tab, attach_on_machine, new_terminal};
 use crate::ui::fake_machine::STARTED;
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::pending_pane::PendingPane;
+use tty7_core::core::cli_agent::CLIAgent;
 use tty7_core::core::tab_view::TabView;
 
 /// A pane of the machine the window is still to attach to, next to [`PANES`].
@@ -866,4 +867,188 @@ fn a_close_the_machine_did_not_get_ends_no_pane_after_a_disconnect(cx: &mut Test
         cx.update(pump_tick);
         !rig.machine.running().contains(&LATE)
     });
+}
+
+/// Reopens in `win` a tab whose pane, over by now, had an agent in `ran_in`.
+fn reopen_with_an_agent(win: &mut Win, ran_in: Option<PathBuf>) {
+    let SessionPane::Leaf { pane_id, .. } = layout_of(LATE) else {
+        unreachable!()
+    };
+    let app = win.app.clone();
+    win.vcx.update(|window, cx| {
+        window.clear_notifications(cx);
+        app.update(cx, |app, _| {
+            app.closed.push(SessionTab {
+                name: None,
+                pane: SessionPane::Leaf {
+                    cwd: ran_in,
+                    pane_id,
+                    shell: None,
+                    ssh: None,
+                    agent: Some(CLIAgent::Claude),
+                    agent_session_id: Some("sid".into()),
+                    agent_launch_argv: None,
+                },
+                group: None,
+                last_auto: None,
+                tree_id: None,
+                hibernated: false,
+                asleep_view: None,
+            })
+        })
+    });
+    // Only that: what comes of it takes its time.
+    win.vcx
+        .update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+}
+
+/// Everything typed so far into `shell`, which is in `win`.
+fn typed_by_now(
+    machine: &FakeMachine,
+    win: &mut Win,
+    shell: u64,
+    cx: &mut TestAppContext,
+) -> String {
+    let app = win.app.clone();
+    win.vcx.update(|_, cx| {
+        let app = app.read(cx);
+        let mut leaves = app.tabs.iter().flat_map(|tab| tab.pane.leaves());
+        let view = leaves.find_map(|leaf| match leaf {
+            PaneSlot::Ready(view) => Some(view).filter(|view| view.read(cx).pane_id == shell),
+            PaneSlot::Connecting(_) => None,
+        });
+        let view = view.expect("the shell is there");
+        // What went before it is there when this is.
+        view.read(cx).run_command_line("true");
+    });
+    let mut typed = String::new();
+    machine.wait_for(cx, "typed", |_| {
+        typed = machine.typed_into(shell);
+        typed.ends_with("true\r")
+    });
+    typed.truncate(typed.len() - "true\r".len());
+    typed
+}
+
+/// The shell in place of a pane that is over starts in the home directory when
+/// the pane's own is gone. An agent has no business there, and would ask whether
+/// it may read all of it. So in a window on a machine and in one on this computer.
+#[gpui::test]
+fn an_agent_is_not_resumed_when_its_directory_is_gone(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.refuse_attaches_to(LATE);
+    let dir = tempfile::tempdir().unwrap();
+    let (there, gone) = (dir.path().to_path_buf(), dir.path().join("gone"));
+    let mut here = open_window(cx);
+    let mut shell = STARTED;
+    for win in [&mut rig.win, &mut here] {
+        for (ran_in, resumed) in [
+            (Some(there.clone()), true),
+            (Some(gone.clone()), false),
+            (None, true),
+        ] {
+            reopen_with_an_agent(win, ran_in.clone());
+            rig.machine.wait_for(cx, "the shell is there", |cx| {
+                let app = win
+                    .app
+                    .read_with(cx, |app, _| app.tabs[app.active].pane.leaves());
+                rig.machine.attached().contains(&shell) && matches!(app[..], [PaneSlot::Ready(_)])
+            });
+            let typed = typed_by_now(&rig.machine, win, shell, cx);
+            let told = win.vcx.update(|window, cx| window.notifications(cx).len());
+            let as_wanted = match resumed {
+                true => typed.starts_with("claude --resume sid") && told == 0,
+                false => typed.is_empty() && told == 1,
+            };
+            assert!(as_wanted, "{ran_in:?}: typed {typed:?}, {told} notices");
+            shell += 1;
+        }
+    }
+
+    // Nobody knows whether it is gone.
+    rig.machine.cut_before_answering("stat");
+    reopen_with_an_agent(&mut rig.win, Some(gone));
+    rig.machine.wait_for(cx, "typed all the same", |_| {
+        rig.machine.typed_into(shell) == "claude --resume sid\r"
+    });
+}
+
+/// No shell is started before it is known, so none is left without its agent if
+/// they disconnect before that.
+#[gpui::test]
+fn an_agent_is_resumed_after_a_disconnect_while_its_directory_is_looked_for(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.refuse_attaches_to(LATE);
+    let dir = tempfile::tempdir().unwrap();
+    let before = rig.machine.asked().len();
+    rig.end_before_answering("stat", cx);
+    reopen_with_an_agent(&mut rig.win, Some(dir.path().into()));
+    rig.step_until(cx, |_| times(&rig, "stat", before) == 1);
+    assert_eq!(times(&rig, "spawn", before), 0);
+    // They are at another tab: a window with a slot in front keeps the link up.
+    rig.win
+        .vcx
+        .update(|window, cx| window.dispatch_action(Box::new(ActivateTab1), cx));
+    rig.disconnect(cx);
+    assert_left_alone(&rig, cx);
+    assert_eq!(rig.machine.typed_into(STARTED), "");
+
+    rig.dial(cx);
+    assert_shows(&rig, &[1, 2, STARTED], cx);
+    rig.machine.wait_for(cx, "it is typed", |_| {
+        rig.machine.typed_into(STARTED) == "claude --resume sid\r"
+    });
+}
+
+/// The user disconnects once the shell is up, which waits for its slot then. So
+/// does one that takes its place because the server was restarted.
+#[gpui::test]
+fn an_agent_is_not_resumed_in_a_shell_that_waited_for_its_slot(cx: &mut TestAppContext) {
+    let gone = tempfile::tempdir().unwrap().path().join("gone");
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.refuse_attaches_to(LATE);
+    let mut left = PANES.to_vec();
+    for (started, restarted, shell) in [(STARTED, false, STARTED), (STARTED + 1, true, STARTED + 2)]
+    {
+        reopen_with_an_agent(&mut rig.win, Some(gone.clone()));
+        rig.step_until(cx, |_| rig.machine.running().contains(&started));
+        rig.win
+            .vcx
+            .update(|window, cx| window.dispatch_action(Box::new(ActivateTab1), cx));
+        rig.disconnect(cx);
+        assert_left_alone(&rig, cx);
+        if restarted {
+            restart_the_server(&rig, cx);
+        }
+        connect_again(&rig, true, cx);
+        left.push(shell);
+        assert_shows(&rig, &left, cx);
+        let typed = typed_by_now(&rig.machine, &mut rig.win, shell, cx);
+        assert_eq!(typed, "", "restarted: {restarted}");
+    }
+}
+
+/// The user has turned that off, and has their shell without the wait.
+#[gpui::test]
+fn no_directory_is_looked_for_if_agents_are_not_resumed(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    cx.update(|cx| {
+        cx.global_mut::<crate::core::config::Config>()
+            .restore_agent_sessions = false
+    });
+    rig.machine.refuse_attaches_to(LATE);
+    let before = rig.machine.asked().len();
+    reopen_with_an_agent(&mut rig.win, Some("/gone".into()));
+    assert_shows(&rig, &[1, 2, STARTED], cx);
+    // The window looks at the pane's directory once it has the pane.
+    let asked = rig.machine.asked().split_off(before);
+    let until_it_starts: Vec<_> = asked.iter().take_while(|asked| *asked != "spawn").collect();
+    assert_eq!(
+        until_it_starts,
+        ["pane_route", "refuse", "pane_route"],
+        "{asked:?}"
+    );
+    assert_eq!(typed_by_now(&rig.machine, &mut rig.win, STARTED, cx), "");
 }
