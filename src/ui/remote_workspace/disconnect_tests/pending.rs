@@ -902,7 +902,7 @@ fn reopen_with_an_agent(win: &mut Win, ran_in: Option<PathBuf>) {
         .update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
 }
 
-/// Everything typed so far into `shell`, which the front tab of `win` has.
+/// Everything typed so far into `shell`, which is in `win`.
 fn typed_by_now(
     machine: &FakeMachine,
     win: &mut Win,
@@ -912,11 +912,12 @@ fn typed_by_now(
     let app = win.app.clone();
     win.vcx.update(|_, cx| {
         let app = app.read(cx);
-        let leaves = app.tabs[app.active].pane.leaves();
-        let [PaneSlot::Ready(view)] = &leaves[..] else {
-            panic!("the shell is not there")
-        };
-        assert_eq!(view.read(cx).pane_id, shell);
+        let mut leaves = app.tabs.iter().flat_map(|tab| tab.pane.leaves());
+        let view = leaves.find_map(|leaf| match leaf {
+            PaneSlot::Ready(view) => Some(view).filter(|view| view.read(cx).pane_id == shell),
+            PaneSlot::Connecting(_) => None,
+        });
+        let view = view.expect("the shell is there");
         // What went before it is there when this is.
         view.read(cx).run_command_line("true");
     });
@@ -972,8 +973,8 @@ fn an_agent_is_not_resumed_when_its_directory_is_gone(cx: &mut TestAppContext) {
     });
 }
 
-/// The user gets the shell once it is known, and the agent is resumed in it even
-/// if they disconnect before that.
+/// No shell is started before it is known, so none is left without its agent if
+/// they disconnect before that.
 #[gpui::test]
 fn an_agent_is_resumed_after_a_disconnect_while_its_directory_is_looked_for(
     cx: &mut TestAppContext,
@@ -985,7 +986,7 @@ fn an_agent_is_resumed_after_a_disconnect_while_its_directory_is_looked_for(
     rig.end_before_answering("stat", cx);
     reopen_with_an_agent(&mut rig.win, Some(dir.path().into()));
     rig.step_until(cx, |_| times(&rig, "stat", before) == 1);
-    assert_eq!(slots(&rig, cx).len(), 1, "the user has no shell yet");
+    assert_eq!(times(&rig, "spawn", before), 0);
     // They are at another tab: a window with a slot in front keeps the link up.
     rig.win
         .vcx
@@ -999,4 +1000,32 @@ fn an_agent_is_resumed_after_a_disconnect_while_its_directory_is_looked_for(
     rig.machine.wait_for(cx, "it is typed", |_| {
         rig.machine.typed_into(STARTED) == "claude --resume sid\r"
     });
+}
+
+/// The user disconnects once the shell is up, which waits for its slot then. So
+/// does one that takes its place because the server was restarted.
+#[gpui::test]
+fn an_agent_is_not_resumed_in_a_shell_that_waited_for_its_slot(cx: &mut TestAppContext) {
+    let gone = tempfile::tempdir().unwrap().path().join("gone");
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.refuse_attaches_to(LATE);
+    let mut left = PANES.to_vec();
+    for (started, restarted, shell) in [(STARTED, false, STARTED), (STARTED + 1, true, STARTED + 2)]
+    {
+        reopen_with_an_agent(&mut rig.win, Some(gone.clone()));
+        rig.step_until(cx, |_| rig.machine.running().contains(&started));
+        rig.win
+            .vcx
+            .update(|window, cx| window.dispatch_action(Box::new(ActivateTab1), cx));
+        rig.disconnect(cx);
+        assert_left_alone(&rig, cx);
+        if restarted {
+            restart_the_server(&rig, cx);
+        }
+        connect_again(&rig, true, cx);
+        left.push(shell);
+        assert_shows(&rig, &left, cx);
+        let typed = typed_by_now(&rig.machine, &mut rig.win, shell, cx);
+        assert_eq!(typed, "", "restarted: {restarted}");
+    }
 }

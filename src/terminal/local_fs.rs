@@ -65,6 +65,7 @@ pub(super) struct Room {
 pub(super) static LISTINGS: Room = Room::of("tty7-tab-listing", 8);
 pub(super) static GENERATORS: Room = Room::of("tty7-tab-generator", 16);
 pub(super) static HUNTS: Room = Room::of("tty7-link-hunt", 4);
+static DIRECTORIES: Room = Room::of("tty7-dir-probe", 4);
 const LINK_THREADS: usize = 8;
 
 struct Place(&'static Room);
@@ -134,6 +135,19 @@ pub(super) async fn next<T>(from: &Receiver<T>, until: Instant) -> Option<T> {
         None
     })
     .await
+}
+
+/// Whether `dir` is known not to be there. For the window's thread, which waits
+/// [`patience`] for it; what has not answered by then is not known.
+pub(crate) fn is_gone(dir: &Path) -> bool {
+    let (to, answer) = smol::channel::bounded(1);
+    let dir = dir.to_path_buf();
+    let asked = ask(&DIRECTORIES, to, move || {
+        #[cfg(test)]
+        dead::wait_out(&dir);
+        matches!(dir.try_exists(), Ok(false))
+    });
+    asked && wait(&answer, Instant::now() + patience()).unwrap_or(false)
 }
 
 struct Out {
@@ -516,6 +530,17 @@ mod tests {
         }
         assert!(ask(&FEW, to, look(3)));
         assert_eq!(wait(&from, soon()), Some(true));
+    }
+
+    #[test]
+    fn a_directory_is_gone_only_if_the_disk_says_so() {
+        let tree = tempfile::tempdir().unwrap();
+        assert!(!is_gone(tree.path()));
+        assert!(is_gone(&tree.path().join("gone")));
+
+        let mount = dead::Mount::at(tree.path().join("mnt"), Duration::from_millis(50));
+        assert!(!is_gone(&tree.path().join("mnt/gone")));
+        assert_eq!((mount.asked(), mount.held_the_window()), (1, 0));
     }
 
     #[test]
