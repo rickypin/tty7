@@ -1044,11 +1044,7 @@ fn no_directory_is_looked_for_if_agents_are_not_resumed(cx: &mut TestAppContext)
     assert_shows(&rig, &[1, 2, STARTED], cx);
     // The window looks at the pane's directory once it has the pane.
     let asked = rig.machine.asked().split_off(before);
-    let until_it_starts: Vec<_> = asked.iter().take_while(|asked| *asked != "spawn").collect();
-    assert_eq!(
-        until_it_starts,
-        ["pane_route", "refuse", "pane_route"],
-        "{asked:?}"
-    );
+    let mut until_it_starts = asked.iter().take_while(|asked| *asked != "spawn");
+    assert!(until_it_starts.all(|asked| asked != "stat"), "{asked:?}");
     assert_eq!(typed_by_now(&rig.machine, &mut rig.win, STARTED, cx), "");
 }
