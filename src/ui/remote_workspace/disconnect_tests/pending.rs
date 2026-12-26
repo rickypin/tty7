@@ -1029,3 +1029,26 @@ fn an_agent_is_not_resumed_in_a_shell_that_waited_for_its_slot(cx: &mut TestAppC
         assert_eq!(typed, "", "restarted: {restarted}");
     }
 }
+
+/// The user has turned that off, and has their shell without the wait.
+#[gpui::test]
+fn no_directory_is_looked_for_if_agents_are_not_resumed(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    cx.update(|cx| {
+        cx.global_mut::<crate::core::config::Config>()
+            .restore_agent_sessions = false
+    });
+    rig.machine.refuse_attaches_to(LATE);
+    let before = rig.machine.asked().len();
+    reopen_with_an_agent(&mut rig.win, Some("/gone".into()));
+    assert_shows(&rig, &[1, 2, STARTED], cx);
+    // The window looks at the pane's directory once it has the pane.
+    let asked = rig.machine.asked().split_off(before);
+    let until_it_starts: Vec<_> = asked.iter().take_while(|asked| *asked != "spawn").collect();
+    assert_eq!(
+        until_it_starts,
+        ["pane_route", "refuse", "pane_route"],
+        "{asked:?}"
+    );
+    assert_eq!(typed_by_now(&rig.machine, &mut rig.win, STARTED, cx), "");
+}

@@ -540,7 +540,8 @@ mod tests {
 
         let mount = dead::Mount::at(tree.path().join("mnt"), Duration::from_millis(50));
         assert!(!is_gone(&tree.path().join("mnt/gone")));
-        assert_eq!((mount.asked(), mount.held_the_window()), (1, 0));
+        eventually("it is asked", || mount.asked() == 1);
+        assert_eq!(mount.held_the_window(), 0);
     }
 
     #[test]

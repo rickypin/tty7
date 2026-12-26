@@ -12551,8 +12551,9 @@ fn start_pane_spawn(
         // Whom to ask whether the agent to be resumed has its directory still.
         // Only now: the slot is told of the agent once this has set out.
         let (host, unused) = pending.read_with(cx, |pending, cx| {
-            let on = pending.spawn.workspace.as_ref();
-            let on = on.filter(|_| pending.spawn.agent_session_id.is_some());
+            let resumed = cx.global::<Config>().restore_agent_sessions
+                && pending.spawn.agent_session_id.is_some();
+            let on = pending.spawn.workspace.as_ref().filter(|_| resumed);
             let host = on.and_then(|on| {
                 crate::ui::host_registry::HostRegistry::lookup(cx, on.target.host_id())
             });
