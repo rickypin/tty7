@@ -5835,8 +5835,13 @@ mod host_agent_forwarding_tests {
                 ] {
                     let desc = vcx.debug_bounds(text).unwrap();
                     let next = vcx.debug_bounds(below).unwrap();
-                    let full = desc.size.width == px(FORM_FIELD_W);
-                    assert_eq!(full, at_full_width, "{code}: {text} {:?}", desc.size);
+                    let (width, full) = (desc.size.width, px(FORM_FIELD_W));
+                    let as_meant = if at_full_width {
+                        width == full
+                    } else {
+                        width < full
+                    };
+                    assert!(as_meant, "{code} at {window_w}: {text} is {width:?} wide");
                     let (rows, height) = wrapped(t(key), desc.size.width, &mut vcx);
                     assert!(rows > 1, "{code}: {text}");
                     assert_eq!(desc.size.height, height, "{code}: {text}");
