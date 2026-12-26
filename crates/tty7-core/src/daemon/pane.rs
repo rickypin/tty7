@@ -3942,11 +3942,24 @@ impl DaemonPane {
                 // that finds it writing its history.
                 #[cfg(unix)]
                 {
-                    Self::signal_group(p, libc::SIGHUP);
-                    if let Ok(mut child) = p.child.lock() {
-                        ended_in_grace(child.as_mut());
-                    }
+                    let ended = || {
+                        let mut child = p.child.lock().ok()?;
+                        ended_in_grace(child.as_mut()).then_some(())
+                    };
+                    let front = Self::signal_group(p, libc::SIGHUP);
+                    let gone = ended();
                     Self::signal_group(p, libc::SIGKILL);
+                    // A shell takes the terminal back as it goes. A program that
+                    // reads it once more on its own way out is stopped for that,
+                    // and stays so: the kernel wakes what a shell leaves stopped,
+                    // but can miss one with many threads that is only just
+                    // stopping. With the shell gone a read stops nobody any more,
+                    // so it is woken then and not before, and goes on to its end.
+                    if let Some(front) = front
+                        && gone.or_else(ended).is_some()
+                    {
+                        unsafe { libc::killpg(front, libc::SIGCONT) };
+                    }
                 }
                 #[cfg(windows)]
                 {
@@ -4016,25 +4029,23 @@ impl DaemonPane {
             .expect("spawn daemon pane exit monitor thread");
     }
 
+    /// Signals the shell's process group and the one the terminal is with,
+    /// which is returned if it is another.
     #[cfg(unix)]
-    fn signal_group(pty: &PtyBackend, sig: libc::c_int) {
+    fn signal_group(pty: &PtyBackend, sig: libc::c_int) -> Option<libc::pid_t> {
         if let Some(pid) = pty.shell_pid {
             unsafe {
                 libc::killpg(pid as libc::pid_t, sig);
             }
         }
-        let fg = pty
+        let front = pty
             .master
             .lock()
             .ok()
-            .and_then(|m| m.as_ref().and_then(|m| m.process_group_leader()));
-        if let Some(fg) = fg {
-            if Some(fg as u32) != pty.shell_pid {
-                unsafe {
-                    libc::killpg(fg, sig);
-                }
-            }
-        }
+            .and_then(|m| m.as_ref().and_then(|m| m.process_group_leader()))
+            .filter(|front| Some(*front as u32) != pty.shell_pid)?;
+        unsafe { libc::killpg(front, sig) };
+        Some(front)
     }
 
     /// By name: a pane whose directory no longer answers must not hold up
@@ -6342,6 +6353,87 @@ mod tests {
             asked.kills.load(Ordering::SeqCst),
             0,
             "and no second one from `Child::kill`"
+        );
+    }
+
+    /// Claude Code, stopped for reading the terminal its shell had just taken
+    /// back, stayed for good, and so did the pane. Here a third process keeps
+    /// the kernel from waking what the shell leaves stopped. Woken while the
+    /// shell is there, the program would be stopped again by its next read.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_stopped_while_its_pane_closes_still_ends() {
+        const SCRIPT: &str = r#"
+            use POSIX;
+            use Fcntl;
+            $SIG{TTOU} = "IGNORE";
+            if (fork) {
+                $SIG{HUP} = sub {
+                    tcsetpgrp(0, $$);
+                    select undef, undef, undef, 0.1;
+                    exit;
+                };
+                sleep 1 while 1;
+            }
+            setpgid(0, 0);
+            $SIG{HUP} = "IGNORE";
+            my $front = fork;
+            if (!$front) {
+                setpgid(0, 0);
+                tcsetpgrp(0, $$);
+                fcntl STDIN, F_SETFL, O_RDWR | O_NONBLOCK;
+                kill STOP => $$;
+                select undef, undef, undef, 0.01 while (tcgetpgrp(0) // 0) == $$;
+                sysread STDIN, my $last, 1;
+                exit;
+            }
+            $SIG{ALRM} = sub { kill KILL => $front };
+            alarm 30;
+            waitpid $front, WUNTRACED;
+            syswrite STDOUT, "front $front.";
+            waitpid $front, 0 while kill 0 => $front;
+        "#;
+        let within = |limit: Duration, met: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + limit;
+            while !met() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            met()
+        };
+        let dir = std::env::temp_dir().join(format!("tty7-covtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::core::config::set_config_dir(dir);
+        let pane = DaemonPane::spawn(
+            91_203,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "perl".into(),
+                args: vec!["-e".into(), SCRIPT.into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let front = || {
+            let out = pane.state.lock().unwrap().ring.flatten();
+            let out = String::from_utf8_lossy(&out).into_owned();
+            let pid = out.split("front ").nth(1)?.split_once('.')?.0;
+            pid.parse::<libc::pid_t>().ok()
+        };
+        assert!(within(Duration::from_secs(20), &|| front().is_some()));
+        let front = front().unwrap();
+        let is_there = || unsafe { libc::kill(front, 0) } == 0;
+        assert!(is_there());
+
+        pane.close();
+        assert!(
+            within(Duration::from_secs(10), &|| !is_there()),
+            "the program that had the terminal is still there, stopped"
         );
     }
 
