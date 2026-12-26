@@ -5685,22 +5685,24 @@ impl OscSniffer {
         }
     }
 
-    /// For a pane the server before this one has read so far. Whether the
-    /// title is that of the command that runs is not carried over, so it is
+    /// For a pane the server before this one has read so far. That a command
+    /// runs, and whether the title is its own, is not carried over, so it is
     /// worked out from the output that is, as a window that attaches does.
     fn taking_over(st: &PaneState) -> Self {
         let mut sniffer = Self::new();
-        if st.osc_title.is_some() && st.shell.active && !st.shell.at_prompt {
-            let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+        if st.shell.active && !st.shell.at_prompt {
+            let Self {
+                tok, title_life, ..
+            } = &mut sniffer;
             for seg in &st.ring.segments {
                 let (a, b) = seg.bytes.as_slices();
                 for bytes in [a, b] {
                     tok.feed(bytes, |payload| {
-                        sniffer.title_life.saw(payload);
+                        title_life.saw(payload);
                     });
                 }
             }
-            sniffer.title_life.joined_mid_command();
+            title_life.joined_mid_command();
         }
         sniffer
     }
@@ -9632,27 +9634,34 @@ mod tests {
     }
 
     /// The next server has the title and what is left of the output, and goes
-    /// on where the last one stopped reading.
+    /// on where the last one stopped reading, in the middle of a mark for one.
     #[test]
     fn a_title_goes_with_its_command_when_another_server_sees_that_end() {
-        for (written, kept) in [
-            (&b"\x1b]133;C\x07\x1b]2;pi\x07"[..], None),
-            (b"\x1b]2;prod\x07\x1b]133;C\x07", Some("prod")),
+        for (before, after, kept) in [
+            ("\x1b]133;C\x07\x1b]2;pi\x07", "\x1b]133;D;0\x07", None),
+            ("\x1b]133;C\x07", "\x1b]2;pi\x07\x1b]133;D;0\x07", None),
+            ("\x1b]133;C\x07\x1b]2;pi\x07\x1b]133;D", ";0\x07", None),
+            (
+                "\x1b]2;prod\x07\x1b]133;C\x07",
+                "\x1b]133;D;0\x07",
+                Some("prod"),
+            ),
         ] {
-            for rolled_out in [false, true] {
-                let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
-                writes(&mut st, &mut sniffer, written);
-                if rolled_out {
-                    writes(&mut st, &mut sniffer, &vec![b'.'; RING_CAP]);
-                }
-                let mut next = OscSniffer::taking_over(&st);
-                writes(&mut st, &mut next, b"\x1b]133;D;0\x07");
-                // With nothing left to tell by, it is taken for the command's:
-                // a shell that names the pane does so again at the prompt.
-                let kept = kept.filter(|_| !rolled_out);
-                assert_eq!(st.osc_title.as_deref(), kept, "{rolled_out}");
-            }
+            let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+            writes(&mut st, &mut sniffer, before.as_bytes());
+            let mut next = OscSniffer::taking_over(&st);
+            writes(&mut st, &mut next, after.as_bytes());
+            assert_eq!(st.osc_title.as_deref(), kept, "{before:?}, {after:?}");
         }
+
+        // With nothing left to tell by, the title is taken for the command's: a
+        // shell that names the pane does so again at the prompt.
+        let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+        writes(&mut st, &mut sniffer, b"\x1b]133;C\x07\x1b]2;pi\x07");
+        writes(&mut st, &mut sniffer, &vec![b'.'; RING_CAP]);
+        let mut next = OscSniffer::taking_over(&st);
+        writes(&mut st, &mut next, b"\x1b]133;D;0\x07");
+        assert_eq!(st.osc_title, None);
     }
 
     /// #1074: an agent CLI pushes its kitty keyboard flags once at startup,
