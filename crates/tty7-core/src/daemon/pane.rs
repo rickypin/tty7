@@ -5691,18 +5691,19 @@ impl OscSniffer {
     fn taking_over(st: &PaneState) -> Self {
         let mut sniffer = Self::new();
         if st.shell.active && !st.shell.at_prompt {
-            let Self {
-                tok, title_life, ..
-            } = &mut sniffer;
+            // Not with the tokenizer that reads on: the output may have a gap
+            // here, and what comes after it does not complete what came before.
+            let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+            let life = &mut sniffer.title_life;
             for seg in &st.ring.segments {
                 let (a, b) = seg.bytes.as_slices();
                 for bytes in [a, b] {
                     tok.feed(bytes, |payload| {
-                        title_life.saw(payload);
+                        life.saw(payload);
                     });
                 }
             }
-            title_life.joined_mid_command();
+            life.joined_mid_command();
         }
         sniffer
     }
@@ -9633,14 +9634,12 @@ mod tests {
         assert_eq!(titled(&mut st, ends).as_deref(), Some("prod"));
     }
 
-    /// The next server has the title and what is left of the output, and goes
-    /// on where the last one stopped reading, in the middle of a mark for one.
+    /// The next server has the title and what is left of the output.
     #[test]
     fn a_title_goes_with_its_command_when_another_server_sees_that_end() {
         for (before, after, kept) in [
             ("\x1b]133;C\x07\x1b]2;pi\x07", "\x1b]133;D;0\x07", None),
             ("\x1b]133;C\x07", "\x1b]2;pi\x07\x1b]133;D;0\x07", None),
-            ("\x1b]133;C\x07\x1b]2;pi\x07\x1b]133;D", ";0\x07", None),
             (
                 "\x1b]2;prod\x07\x1b]133;C\x07",
                 "\x1b]133;D;0\x07",
