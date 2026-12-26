@@ -5225,21 +5225,23 @@ impl Tty7App {
         let was_focused = pending.read(cx).focus_handle.contains_focused(window, cx);
         let restored = parts.restored && !pending.read(cx).unused;
         let view = build_terminal_view(parts, font_size, window, cx);
-        let resume = (!restored)
-            .then(|| {
-                let spawn = &pending.read(cx).spawn;
-                agent_resume_command(
-                    &spawn.agent,
-                    spawn.agent_session_id.as_deref(),
-                    spawn.agent_launch_argv.as_deref(),
-                    view.read(cx),
-                    cx,
-                )
-                .or_else(|| spawn.run_on_land.clone())
-            })
-            .flatten();
-        if let Some(cmd) = resume {
-            view.read(cx).run_command_line(&cmd);
+        if !restored {
+            let spawn = &pending.read(cx).spawn;
+            let resume = agent_resume_command(
+                &spawn.agent,
+                spawn.agent_session_id.as_deref(),
+                spawn.agent_launch_argv.as_deref(),
+                view.read(cx),
+                cx,
+            );
+            match (resume, spawn.run_on_land.clone()) {
+                (Some(cmd), _) => {
+                    let ran_in = spawn.working_directory.clone();
+                    resume_agent_where_it_ran(&view, cmd, ran_in, window, cx);
+                }
+                (None, Some(cmd)) => view.read(cx).run_command_line(&cmd),
+                (None, None) => {}
+            }
         }
         let slot = PaneSlot::Ready(view.clone());
         replace_leaf_in(&mut self.tabs, slot_id, slot.clone());
@@ -11776,6 +11778,47 @@ fn agent_resume_command(
     )
 }
 
+/// Types `cmd`, which resumes an agent, into `view`, the shell started in place
+/// of the pane the agent was in. Not if `ran_in`, the agent's directory, is gone:
+/// the shell is in another one then, the home directory as a rule, and what the
+/// agent was working on is not there. If that cannot be found out, it is typed.
+fn resume_agent_where_it_ran(
+    view: &Entity<TerminalView>,
+    cmd: String,
+    ran_in: Option<std::path::PathBuf>,
+    window: &Window,
+    cx: &mut Context<Tty7App>,
+) {
+    let known = ran_in.zip(view.read(cx).host(cx));
+    // On Windows that is a path inside WSL or of Git Bash, which only they know.
+    let known = known.filter(|(dir, host)| {
+        !(host.separator() == '\\' && dir.to_string_lossy().starts_with('/'))
+    });
+    let Some((dir, host)) = known else {
+        view.read(cx).run_command_line(&cmd);
+        return;
+    };
+    let view = view.clone();
+    crate::ui::host_ops::HostOps::run_in(
+        host,
+        window,
+        cx,
+        move |host| (matches!(host.exists(&dir), Ok(false)), dir),
+        move |_, (gone, dir), window, cx| {
+            if !gone {
+                view.read(cx).run_command_line(&cmd);
+                return;
+            }
+            let dir = dir.display().to_string();
+            log::info!("not resuming an agent whose directory is gone: {dir}");
+            window.push_notification(
+                t_fmt(L10nKey::AppSessionDirectoryGone, &[("path", &dir)]),
+                cx,
+            );
+        },
+    );
+}
+
 /// The shell `view` is running, for deciding what a line typed into it may
 /// use. A pane spawned without an explicit shell got the configured one or,
 /// failing that, the login shell — but only a local pane got this machine's;
@@ -12224,7 +12267,7 @@ fn session_to_pane(
                         terminal.read(cx),
                         cx,
                     ) {
-                        terminal.read(cx).run_command_line(&cmd);
+                        resume_agent_where_it_ran(terminal, cmd, cwd.clone(), window, cx);
                     }
                 }
                 PaneSlot::Ready(_) => {}

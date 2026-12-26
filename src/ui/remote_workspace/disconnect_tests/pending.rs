@@ -10,6 +10,7 @@ use crate::ui::app::{Asleep, Tab, attach_on_machine, new_terminal};
 use crate::ui::fake_machine::STARTED;
 use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::pending_pane::PendingPane;
+use tty7_core::core::cli_agent::CLIAgent;
 use tty7_core::core::tab_view::TabView;
 
 /// A pane of the machine the window is still to attach to, next to [`PANES`].
@@ -865,5 +866,78 @@ fn a_close_the_machine_did_not_get_ends_no_pane_after_a_disconnect(cx: &mut Test
     rig.machine.wait_for(cx, "it is ended", |cx| {
         cx.update(pump_tick);
         !rig.machine.running().contains(&LATE)
+    });
+}
+
+/// Reopens in `win` a tab whose pane, over by now, had an agent in `ran_in`.
+fn reopen_with_an_agent(win: &mut Win, ran_in: Option<PathBuf>) {
+    let SessionPane::Leaf { pane_id, .. } = layout_of(LATE) else {
+        unreachable!()
+    };
+    let app = win.app.clone();
+    win.vcx.update(|window, cx| {
+        window.clear_notifications(cx);
+        app.update(cx, |app, _| {
+            app.closed.push(SessionTab {
+                name: None,
+                pane: SessionPane::Leaf {
+                    cwd: ran_in,
+                    pane_id,
+                    shell: None,
+                    ssh: None,
+                    agent: Some(CLIAgent::Claude),
+                    agent_session_id: Some("sid".into()),
+                    agent_launch_argv: None,
+                },
+                group: None,
+                last_auto: None,
+                tree_id: None,
+                hibernated: false,
+                asleep_view: None,
+            })
+        })
+    });
+    win.vcx.dispatch_action(ReopenClosedTab);
+}
+
+/// The shell in place of a pane that is over starts in the home directory when
+/// the pane's own is gone. An agent has no business there, and would ask whether
+/// it may read all of it. So in a window on a machine and in one on this computer.
+#[gpui::test]
+fn an_agent_is_not_resumed_when_its_directory_is_gone(cx: &mut TestAppContext) {
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.refuse_attaches_to(LATE);
+    let dir = tempfile::tempdir().unwrap();
+    let (there, gone) = (dir.path().to_path_buf(), dir.path().join("gone"));
+    let mut here = open_window(cx);
+    let mut shell = STARTED;
+    for win in [&mut rig.win, &mut here] {
+        for (ran_in, resumed) in [
+            (Some(there.clone()), true),
+            (Some(gone.clone()), false),
+            (None, true),
+        ] {
+            reopen_with_an_agent(win, ran_in.clone());
+            let mut told = 0;
+            rig.machine.wait_for(cx, "typed, or said why not", |_| {
+                told = win.vcx.update(|window, cx| window.notifications(cx).len());
+                told > 0 || !rig.machine.typed_into(shell).is_empty()
+            });
+            cx.run_until_parked();
+            let typed = rig.machine.typed_into(shell);
+            let as_wanted = match resumed {
+                true => typed.starts_with("claude --resume sid") && told == 0,
+                false => typed.is_empty() && told == 1,
+            };
+            assert!(as_wanted, "{ran_in:?}: typed {typed:?}, {told} notices");
+            shell += 1;
+        }
+    }
+
+    // Nobody knows whether it is gone.
+    rig.machine.cut_before_answering("stat");
+    reopen_with_an_agent(&mut rig.win, Some(gone));
+    rig.machine.wait_for(cx, "typed all the same", |_| {
+        rig.machine.typed_into(shell) == "claude --resume sid\r"
     });
 }
